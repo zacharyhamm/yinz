@@ -91,7 +91,7 @@ use crate::geometry::{Direction, Resize, ResizeStrategy};
 /// Each wheel direction has its own variant, carrying a count rather than a sign, because
 /// horizontal scrolling exists alongside vertical. The middle button is not delivered.
 ///
-/// The variants mirror the Scheme SDK event values.
+/// The variants mirror the public plugin event values.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Mouse {
@@ -1419,9 +1419,8 @@ pub struct PaneInfoProcess {
 /// `PaneInfo`'s serialized form: the flat field list it had before its fields were grouped,
 /// kept field for field so every key, default, omission and the key order stay byte-identical.
 ///
-/// Serializer inventory: serde_json is the only serde format that carries `PaneInfo`. Plugin
-/// events go through `serde_json::to_value` (`yinz-plugin-host` `event.rs`, `response.rs`) and
-/// then the Steel bridge (`yinz-steel` `bridge.rs`, `Value` to a Steel hash map); `yinz action
+/// The public v1 JSON event and reply codecs in `yinz-plugin-protocol` carry `PaneInfo`.
+/// `yinz action
 /// list-panes --json` pretty-prints `PaneListEntry`, which flattens `PaneInfo`
 /// (`yinz-routing` `queries.rs`); web payloads embed it (`yinz-bus` `web.rs`). Session metadata
 /// uses a hand-written KDL codec, not serde. No protobuf, bincode or other non-self-describing

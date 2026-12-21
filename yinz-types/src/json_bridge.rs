@@ -1,4 +1,4 @@
-//! Limits shared by the Steel JSON bridge and engine-free decoders.
+//! JSON limits for plugin messages.
 
 use serde_json::Value;
 use std::fmt;

@@ -114,7 +114,7 @@ impl Fixture {
         Self { root, binary, data }
     }
     fn built_binary() -> PathBuf {
-        std::env::var_os("YINZ_COMPILATION_WORKER")
+        std::env::var_os("YINZ_TEST_WORKER_BINARY")
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/yinz"))
     }

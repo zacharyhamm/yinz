@@ -222,7 +222,7 @@ pub(crate) fn apply_pipe_message_to_plugin(
                 .as_ref()
                 .and_then(|m| m.runner.as_deref())
                 .or_else(|| env.runner.as_ref().map(|ready| ready.runner.name.as_str()))
-                .unwrap_or("steel");
+                .unwrap_or("sdk");
             let message = format!("plugin {plugin_id} selected runner {selected:?}: {error:#}");
             log::error!("{message}");
             Err(message)

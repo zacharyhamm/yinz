@@ -190,11 +190,12 @@ fn web_agents_native_snapshot_blocks_quiescence_and_paused_calls_never_dispatch(
 #[test]
 fn typed_worker_ops_retirement_skips_queued_guest_work() {
     use crate::background_worker::tests::{Live, B_BYTES};
-    let mut worker = Live::new(
-        r#"(yinz-register-workers (hash "task" (lambda (_ payload) (yinz-log "unexpected"))))
-        (define (unload) (yinz-log "guest unload"))"#,
-    );
+    let trace = crate::plugin_process::peer::Trace::default();
+    let mut worker = Live::start("", Some(&trace));
     worker.bind();
+    // Finish the peer’s deferred initialization before pausing delivery.
+    worker.send(crate::background_worker::Message::Tick);
+    worker.turn(false, 0, 0);
     let gate = PauseGate::default();
     let arrival = worker
         .task
@@ -218,6 +219,6 @@ fn typed_worker_ops_retirement_skips_queued_guest_work() {
     gate.retire();
     worker.task.owner.wait(|r| r.has("worker returned"));
     worker.charge(0);
-    assert!(worker.lines().is_empty());
+    trace.check(worker.generation, &["Tick"], 1);
     worker.finish(false);
 }

@@ -5,7 +5,6 @@ edition.workspace = true
 
 
 [dependencies]
-toml = "0.9"
 yinz-test-support = { path = "../yinz-test-support", features = ["remote-fixture"] }
 yinz-runtime = { workspace = true }
 libc = { workspace = true }

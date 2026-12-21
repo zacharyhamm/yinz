@@ -19,7 +19,7 @@ fn command(dir: &Path) -> Command {
         // Keep plugin caches and grants in one place across server restarts.
         .env("YINZ_TEST_CACHE_DIR", dir.join("cache"))
         // SDK builtins run from the server's own verified image, not from these.
-        .env_remove("YINZ_COMPILATION_WORKER")
+        .env_remove("YINZ_TEST_WORKER_BINARY")
         .env_remove("YINZ_TEST_WORKER_GENERATION")
         .env_remove("YINZ")
         .env_remove("YINZ_SESSION_NAME")

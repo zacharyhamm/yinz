@@ -230,10 +230,10 @@ impl AgentSource {
 }
 
 /// Everything it takes to start a coding agent, in terms every caller has: agent's
-/// `agent_spawn` tool, the `new-agent` modal, and a Scheme plugin's `yinz-agent-spawn`.
+/// `agent_spawn` tool, the `new-agent` modal, and plugin commands.
 ///
 /// Every field is optional because every caller has partial inputs - a form with blank
-/// fields, a tool call with omitted keys, a Scheme hash naming two of them - and the defaults
+/// fields, a tool call with omitted keys, a JSON object naming two of them - and the defaults
 /// belong in `agent::launch::plan`, where all of them get the same ones.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

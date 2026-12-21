@@ -36,7 +36,7 @@ use crate::data::PluginTag;
 ///
 /// The KDL spelling is the snake_case name; `FromStr`/`Display` are the whole of the mapping,
 /// so adding a point is adding a variant, its name and its [shape](HookPoint::shape). The serde
-/// spelling is the same name, so a Scheme plugin reading the event point sees what it wrote in its
+/// spelling is the same name, so a plugin reading the event point sees what it wrote in its
 /// config.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

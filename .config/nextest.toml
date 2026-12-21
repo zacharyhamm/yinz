@@ -85,112 +85,6 @@ priority = 50
 fail-fast = false
 slow-timeout = { period = "15s", terminate-after = 4 }
 
-# Keep these two complete rules first. xtask verifies each winning field.
-[[profile.unit.overrides]]
-filter = '''
-package(=yinz-steel) & kind(lib) & binary(=yinz_steel) & (
-    test(=worker::client::tests::worker_send_deadline_kills_a_child_with_a_full_input_pipe) |
-    test(=worker::client::tests::worker_send_cancellation_releases_a_full_input_pipe) |
-    test(=worker::client::tests::worker_transports_large_requests_and_host_replies_after_forced_backpressure) |
-    test(=worker::client::tests::worker_control_eof_exits_during_pending_host_reply) |
-    test(=worker::client::tests::worker_early_setup_unwind_reaps_owned_child) |
-    test(=worker::client::tests::worker_rescues_blocked_native_wait) |
-    test(=worker::client::tests::worker_native_guard_rejects_unverified_or_terminal_child) |
-    test(=worker::client::tests::worker_startup_pending) |
-    test(=worker::client::tests::worker_startup_revoked) |
-    test(=worker::client::tests::worker_startup_exec_revoked) |
-    test(=worker::client::tests::worker_startup_promotion_queued) |
-    test(=worker::client::tests::worker_startup_exec_queued) |
-    test(=worker::client::tests::worker_startup_refused) |
-    test(=worker::client::tests::worker_startup_short_publication) |
-    test(=worker::client::tests::worker_startup_short_ack) |
-    test(=worker::client::tests::worker_startup_short_promotion_grant) |
-    test(=worker::client::tests::worker_startup_short_exec_grant) |
-    test(=worker::client::tests::worker_startup_exec_enoent) |
-    test(=worker::client::tests::worker_startup_witness_closed) |
-    test(=worker::client::tests::worker_startup_before_ready) |
-    test(=worker::client::tests::worker_startup_unpublished) |
-    test(=worker::client::tests::worker_startup_report_stop) |
-    test(=worker::client::tests::worker_startup_report_unwind) |
-    test(=worker::client::tests::worker_startup_late_child)
-)
-'''
-test-group = "steel-native"
-threads-required = "num-test-threads"
-priority = 100
-slow-timeout = { period = "15s", terminate-after = 4 }
-
-[[profile.unit.overrides]]
-filter = '''
-package(=yinz-steel) & kind(lib) & binary(=yinz_steel) & (
-    test(=worker::client::tests::worker_confined_large_invoke_and_host_reply_round_trip) |
-    test(=worker::client::tests::worker_call_cap_rejection_is_unsent_and_preserves_pid) |
-    test(=worker::client::tests::worker_host_reply_cap_rejection_sends_only_small_fallback) |
-    test(=worker::client::tests::worker_host_reply_fallback_reserve_failure_retires_owned_child) |
-    test(=worker::tests::oversized_finished_render_falls_back_and_preserves_worker) |
-    test(=worker::server::tests::finished_fallback_failures_exit_worker_loop) |
-    test(=binary_tests::large_git_reply_inbound_aggregate_boundary) |
-    test(=worker::tests::history_worker_releases_transcripts_between_refreshes) |
-    test(=worker::tests::large_image_frames_fit_transport_and_keep_the_worker_healthy)
-)
-'''
-threads-required = "num-test-threads"
-priority = 100
-slow-timeout = { period = "15s", terminate-after = 4 }
-
-# These worker and host fixtures still need the full pool.
-[[profile.unit.overrides]]
-filter = '''
-(package(=yinz-steel) & test(=worker::protocol::tests::describe_legacy_value_accounting)) |
-(package(=yinz-steel) & test(=worker::client::tests::describe_configuration_fit_and_unsent_over)) |
-(package(=yinz-steel) & test(=worker::tests::describe_evaluated_hooks_and_bridge_errors)) |
-(package(=yinz-steel) & test(=worker::tests::describe_pane_value_fit)) |
-(package(=yinz-steel) & test(=worker::tests::describe_pane_value_over)) |
-(package(=yinz-steel) & test(=worker::tests::describe_names_value_fit)) |
-(package(=yinz-steel) & test(=worker::tests::describe_names_value_over)) |
-(package(=yinz-steel) & test(=worker::tests::describe_malformed_names_error_frame)) |
-(package(=yinz-steel) & test(=worker::tests::describe_malformed_names_one_over)) |
-(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::describe_independent_port_budgets)) |
-(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::describe_pane_display_eligibility)) |
-(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::describe_names_display_eligibility)) |
-(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::describe_capture_failure_precedence)) |
-(package(=yinz-plugin-host) & test(=plugin_bridge::plugin_bridge_tests::pane_load_preserves_prior_configuration)) |
-(package(=yinz-plugin-host) & test(=plugin_bridge::plugin_bridge_tests::headless_load_preserves_prior_configuration)) |
-(package(=yinz-plugin-host) & test(=plugin_bridge::plugin_bridge_tests::loader_tests::describe_admitted_scalar_keeps_loader_cause)) |
-(package(=yinz-plugin-host) & test(=plugin_bridge::plugin_bridge_tests::loader_tests::describe_admitted_list_reaches_name_limit)) |
-(package(=yinz-plugin-host) & test(=plugin_bridge::plugin_bridge_tests::loader_tests::describe_pane_over_limit_keeps_captures)) |
-(package(=yinz-plugin-host) & test(=plugin_bridge::plugin_bridge_tests::loader_tests::describe_names_over_limit_keeps_captures)) |
-(package(=yinz-steel) & test(=worker::tests::worker_capture_limits_and_recovery)) |
-(package(=yinz-steel) & test(=worker::tests::worker_callback_port_budgets_and_recovery)) |
-(package(=yinz-steel) & test(=worker::tests::worker_render_and_log_fit_together)) |
-(package(=yinz-steel) & test(=worker::tests::worker_render_error_at_frame_limit_keeps_captures)) |
-(package(=yinz-steel) & test(=worker::tests::worker_render_error_over_frame_limit_keeps_fallback)) |
-(package(=yinz-steel) & test(=worker::tests::worker_render_direct_text_at_frame_limit_and_one_over)) |
-(package(=yinz-steel) & test(=worker::tests::worker_render_text_at_frame_limit_and_one_over)) |
-(package(=yinz-steel) & test(=worker::tests::worker_module_values_and_captures_fit_together)) |
-(package(=yinz-steel) & test(=worker::tests::worker_invoke_value_and_captures_fit_together)) |
-(package(=yinz-steel) & test(=worker::tests::worker_callback_error_and_captures_fit_together)) |
-(package(=yinz-steel) & test(=worker::tests::worker_result_prefix_preserves_owned_outcome)) |
-(package(=yinz-steel) & test(=worker::tests::worker_nested_invoke_preserves_captures)) |
-(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::large_module_initialization_keeps_generation)) |
-(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::steel_load_preserves_shared_display_budget)) |
-(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::steel_update_preserves_output_limit)) |
-(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::steel_load_preserves_grouped_output_limit)) |
-(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::steel_output_limit_stops_batch)) |
-(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::update_hook_and_queued_jobs_share_the_log_budget)) |
-(package(=yinz-plugin-host) & test(=plugin_process::tests::git_probe_encoding_error_keeps_guest_chain)) |
-(package(=yinz-plugin-host) & test(=plugin_process::tests::data_fetch_encoding_error_keeps_guest_chain)) |
-(package(=yinz-plugin-host) & test(=plugin_process::tests::data_watch_encoding_error_preserves_registered_watch_and_guest_chain)) |
-(package(=yinz-plugin-host) & test(=plugin_process::tests::data_catalog_encoding_error_keeps_guest_chain)) |
-(package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_command_helper_receives_eight_mib_in_each_output_stream)) |
-(package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_data_blobs_preserve_eight_mib_through_apply_fetch_and_watch)) |
-(package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_file_read_and_write_preserve_the_full_eight_mib_limit)) |
-(package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_large_png_survives_repeated_navigation_and_open_in_the_same_instance)) |
-(package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_web_helper_receives_the_full_sixty_four_mib_buffered_body))
-'''
-threads-required = "num-test-threads"
-priority = 100
-
 # A 64 MiB legacy numeric array peaked at 4.64 GiB as JSON. Three fit in
 # half a 32 GiB test budget. Start them after the exclusive fixtures.
 [[profile.unit.overrides]]
@@ -315,7 +209,6 @@ filter = '(binary(yinz) & (test(=live_update::tests::client_update_real::same_ve
 priority = 50
 
 [test-groups]
-steel-native = { max-threads = 1 }
 protocol-large = { max-threads = 3 }
 native-coordinator = { max-threads = 2 }
 # Each fixture writes and syncs up to 1.5 GB. With eight at once on a busy disk, other writes

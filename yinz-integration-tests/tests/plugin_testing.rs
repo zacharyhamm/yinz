@@ -211,7 +211,7 @@ mod external_sessions {
     struct Session(tempfile::TempDir);
     impl Session {
         fn command(&self) -> Command {
-            let mut cmd = Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap());
+            let mut cmd = Command::new(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap());
             let dir = self.0.path();
             cmd.arg("--data-dir")
                 .arg(dir.join("data"))

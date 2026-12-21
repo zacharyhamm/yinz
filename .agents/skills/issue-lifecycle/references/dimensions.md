@@ -184,8 +184,8 @@ Source: [Conventions](../../../../AGENTS.md#conventions).
 
 ## local-area-instructions
 
-Applies to the Steel runtime or SDK and Kitty graphics conformance. Read the
-[Steel instructions](../../../../yinz-plugin-host/src/steel/CLAUDE.md) before
+Applies to the plugin runtime or SDK and Kitty graphics conformance. Read the
+[runner instructions](../../../../yinz-plugin-host/src/plugin_process/CLAUDE.md) before
 reviewing runtime or SDK changes. Check relevant host authority, confinement,
 generation/lifetime, event-shape and worker/test contracts, and SDK
 documentation. Read the
@@ -210,7 +210,7 @@ the linked subsystem instructions.
 Applies when user-facing behavior, commands, configuration, developer workflows
 or plugin contracts change. Inspect affected [docs/](../../../../docs/) and
 [repository skills](../../), including their reference files, examples and
-command instructions. Steel changes may affect the
+command instructions. Plugin changes may affect the
 [plugin guide](../../../../docs/PLUGINS.md),
 [SDK guide](../../../../docs/PLUGIN_SDK.md) and
 [testing guide](../../../../docs/PLUGIN_TESTING.md). Lifecycle changes may
@@ -225,5 +225,5 @@ affect the [design reference](../../../../docs/ISSUE_LIFECYCLE.md) and
 
 Sources:
 [Plugins, hooks, and skills](../../../../AGENTS.md#plugins-hooks-and-skills),
-[Steel instructions](../../../../yinz-plugin-host/src/steel/CLAUDE.md) and the
+[runner instructions](../../../../yinz-plugin-host/src/plugin_process/CLAUDE.md) and the
 linked guides.

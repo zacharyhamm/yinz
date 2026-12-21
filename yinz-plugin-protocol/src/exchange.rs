@@ -19,7 +19,7 @@
 //! Final collection fills the remaining 64 KiB prefix through short reads,
 //! stopping on no progress or the sixteenth interruption.
 //!
-//! [`FrameExchange::spawn_steel_compatible`] selects Steel ordering for the
+//! [`FrameExchange::spawn_ordered`] selects Ordered ordering for the
 //! lifetime of the exchange. Set the deadline before staging and adjust it
 //! only for host callbacks. Each write checks stderr, deadline, token and
 //! child status, then just the token again. Expiry during status cannot veto
@@ -38,17 +38,19 @@
 //! can resume. After reap or lost ownership the first quiet read permanently
 //! ends output, with a sticky truncation error for an incomplete frame.
 //!
-//! [Attaching](FrameExchange::attach) a fresh Steel exchange instead gives
+//! [Attaching](FrameExchange::attach) a fresh Ordered exchange instead gives
 //! the typed runtime exclusive pipe access, owned errors and synchronous
 //! retirement. It reads before probing exit, retains up to 8192 bytes of
-//! read-ahead and delegates diagnostics to Steel. It has no raw recovery path.
+//! read-ahead and delegates diagnostics to Ordered. It has no raw recovery path.
 
 mod attached;
-mod steel;
+mod ordered;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use attached::Transfer;
-pub use attached::{AttachedError, AttachedExchange, DiagnosticPipe, RetirementHandle, SteelHooks};
+pub use attached::{
+    AttachedError, AttachedExchange, DiagnosticPipe, OrderedHooks, RetirementHandle,
+};
 
 use crate::frame::{FrameCodec, FrameError, FrameSize, HEADER_LEN};
 use crate::supervisor::{
@@ -196,7 +198,7 @@ enum Progress {
 #[derive(PartialEq, Eq)]
 enum Policy {
     Neutral,
-    Steel,
+    Ordered,
 }
 
 /// The pipes precede the supervisor so Drop closes them before cleanup.
@@ -227,10 +229,10 @@ impl FrameExchange {
         Self::spawn_with(command, codec, Policy::Neutral)
     }
 
-    /// Start a runner with Steel-compatible admission and error ordering.
+    /// Start a runner with Ordered-compatible admission and error ordering.
     /// See the [module documentation](crate::exchange) for host and deadline requirements.
-    pub fn spawn_steel_compatible(command: Command, codec: FrameCodec) -> Result<Self, SetupError> {
-        Self::spawn_with(command, codec, Policy::Steel)
+    pub fn spawn_ordered(command: Command, codec: FrameCodec) -> Result<Self, SetupError> {
+        Self::spawn_with(command, codec, Policy::Ordered)
     }
 
     fn spawn_with(command: Command, codec: FrameCodec, policy: Policy) -> Result<Self, SetupError> {
@@ -325,9 +327,9 @@ impl FrameExchange {
         }
         self.fresh = false;
         let controls = Controls { deadline, token };
-        if self.policy == Policy::Steel {
+        if self.policy == Policy::Ordered {
             return self
-                .steel_send(payload, size, controls)
+                .ordered_send(payload, size, controls)
                 .map_err(|error| self.stop(error, None));
         }
         let header = size.header();
@@ -403,8 +405,8 @@ impl FrameExchange {
     ) -> Result<Vec<u8>, ExchangeError> {
         self.fresh = false;
         let controls = Controls { deadline, token };
-        if self.policy == Policy::Steel {
-            return self.steel_receive(controls).map_err(|error| {
+        if self.policy == Policy::Ordered {
+            return self.ordered_receive(controls).map_err(|error| {
                 if self.terminal.is_some() {
                     error
                 } else {
@@ -526,7 +528,7 @@ impl FrameExchange {
         }
     }
 
-    // A full header can survive a failed Steel checkpoint undecoded. Once
+    // A full header can survive a failed Ordered checkpoint undecoded. Once
     // checked, the body capacity separately records whether we reserved it.
     fn retain(&mut self, bytes: &[u8]) {
         if self.cursor.length.is_some() {
@@ -771,7 +773,7 @@ impl FrameExchange {
 
     fn now(&self, _controls: Controls<'_>, _budget: bool) -> Instant {
         #[cfg(test)]
-        if self.policy == Policy::Steel {
+        if self.policy == Policy::Ordered {
             let now = self.hook.clock.get().unwrap_or_else(Instant::now);
             self.event(Event::Time(_controls.deadline, now, _budget));
             return now;
@@ -782,7 +784,7 @@ impl FrameExchange {
     fn interrupted(&self, controls: Controls<'_>) -> bool {
         let set = controls.token.is_interrupted();
         #[cfg(test)]
-        if self.policy == Policy::Steel {
+        if self.policy == Policy::Ordered {
             self.event(Event::Token(controls.token, set));
         }
         set
@@ -879,5 +881,5 @@ impl FrameExchange {
 mod tests;
 
 #[cfg(test)]
-#[path = "unit/exchange_steel.rs"]
-mod steel_tests;
+#[path = "unit/exchange_ordered.rs"]
+mod ordered_tests;

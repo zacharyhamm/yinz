@@ -869,7 +869,7 @@ fn native_update_inventory_reports_running_image_and_selected_installation() {
     let selected = root.join("explicit");
     assert_ne!(selected, default_dir);
     let executable = Path::new(
-        &std::env::var_os("YINZ_COMPILATION_WORKER")
+        &std::env::var_os("YINZ_TEST_WORKER_BINARY")
             .expect("cargo x test provides the worktree helper"),
     )
     .canonicalize()

@@ -597,7 +597,7 @@ fn body(request: &WebRequest) -> Result<Fields, WebResponse> {
     Ok(fields)
 }
 
-// Steel visits the retained JSON values from depth zero after serde has parsed the whole body.
+// Visit the retained JSON values from depth zero after serde has parsed the whole body.
 fn bridge_depth(value: &Value, depth: usize) -> bool {
     depth <= 64
         && match value {

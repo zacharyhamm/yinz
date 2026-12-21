@@ -22,7 +22,11 @@ fn command(dir: &Path) -> Command {
 }
 
 fn isolated_command(dir: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yinz"));
+    isolated_command_at(dir, Path::new(env!("CARGO_BIN_EXE_yinz")))
+}
+
+fn isolated_command_at(dir: &Path, binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
     for key in [
         "HOME",
         "XDG_CONFIG_HOME",
@@ -57,6 +61,69 @@ fn success(out: Output) -> Value {
     );
     serde_json::from_slice(&out.stdout).expect("exactly one JSON value")
 }
+#[test]
+fn builtin_packaging_clean_install_and_live_reinstall() {
+    use std::fs;
+    let session = Session::start_with_command(
+        |dir, start| {
+            let binary = dir.join("bin/yinz");
+            fs::create_dir(dir.join("bin")).unwrap();
+            fs::copy(env!("CARGO_BIN_EXE_yinz"), &binary).unwrap();
+            *start = isolated_command_at(dir, &binary);
+            start
+                .arg("--data-dir")
+                .arg(dir.join("yinz"))
+                .env_remove("YINZ_TEST_WORKER_BINARY")
+                .env_remove("YINZ_TEST_WORKER_GENERATION");
+        },
+        false,
+    );
+    let dir = session.0.path();
+    let data = dir.join("yinz");
+    let root = data.join("plugins/builtins");
+    let verify = || {
+        session.wait_for_agent_service();
+        let list = success(
+            isolated_command_at(dir, &dir.join("bin/yinz"))
+                .env_remove("YINZ_TEST_WORKER_BINARY")
+                .env_remove("YINZ_TEST_WORKER_GENERATION")
+                .arg("--data-dir")
+                .arg(&data)
+                .args(["plugins", "list"])
+                .output()
+                .unwrap(),
+        );
+        let rows = list["builtins"].as_array().unwrap();
+        assert_eq!(rows.len(), yinz_builtins::registrations().count());
+        for builtin in yinz_builtins::registrations() {
+            assert!(rows
+                .contains(&json!({"location":format!("yinz:{}",builtin.tag),"runner_kind":"sdk"})));
+        }
+        assert_eq!(
+            fs::read(root.join("web/static/app.js")).unwrap(),
+            fs::read(yinz_runtime::builtin_generation::asset_dir().join("web/static/app.js"))
+                .unwrap()
+        );
+    };
+    verify();
+    fs::write(root.join("agent-service.scm"), "(void)").unwrap();
+    fs::write(root.join("personal"), "keep").unwrap();
+    std::os::unix::fs::symlink("personal", root.join("web.scm")).unwrap();
+    yinz_runtime::builtin_generation::install(&data).unwrap();
+    verify();
+    assert_eq!(fs::read(root.join("agent-service.scm")).unwrap(), b"(void)");
+    assert_eq!(
+        fs::read_link(root.join("web.scm")).unwrap(),
+        Path::new("personal")
+    );
+    assert_eq!(fs::read(root.join("personal")).unwrap(), b"keep");
+    assert!(command(dir)
+        .args(["kill-session", "portable-test"])
+        .status()
+        .unwrap()
+        .success());
+}
+
 #[test]
 fn plugins_docs_navigation_and_skill_commands() {
     let directory = tempfile::tempdir().unwrap();
@@ -599,7 +666,7 @@ impl Session {
         let mut start = command(dir);
         // SDK builtins run from the server's own verified image.
         start
-            .env_remove("YINZ_COMPILATION_WORKER")
+            .env_remove("YINZ_TEST_WORKER_BINARY")
             .env_remove("YINZ_TEST_WORKER_GENERATION");
         setup(dir, &mut start);
         let out = start

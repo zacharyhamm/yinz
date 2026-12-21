@@ -28,7 +28,7 @@ fn preflight(fixture: &Fixture, b: &Path) {
     assert!(stdout.is_empty());
     assert!(String::from_utf8_lossy(&stderr).contains("unknown builtin SDK identity"));
 
-    use yinz_steel::runner_client::{Client, CommandLaunch, Initialization, Payload};
+    use yinz_plugin_host::runner_client::{Client, CommandLaunch, Initialization, Payload};
     let mut client = Client::command(
         CommandLaunch {
             program: &fixture.binary,
@@ -568,7 +568,7 @@ fn builtin_sdk_generation_live() {
     {
         const IN_NAMESPACE: &str = "YINZ_TEST_BUILTIN_IMAGE_NAMESPACE";
         if std::env::var_os(IN_NAMESPACE).is_none() {
-            // Steel disables dumpability. Keep CAP_SYS_PTRACE private to the fixture's
+            // Keep CAP_SYS_PTRACE private to the fixture's
             // user namespace so the test can inspect the actual running image.
             let name = module_path!().split_once("::").unwrap().1;
             let (status, stdout, stderr) = supervise(

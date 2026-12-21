@@ -37,7 +37,7 @@ pub enum Preset {
     UnlockFirst,
 }
 
-/// Render a complete preset fragment with the current Steel binding order.
+/// Render a complete preset fragment with the established binding order.
 pub fn generate(
     preset: Preset,
     primary: &BTreeSet<KeyModifier>,

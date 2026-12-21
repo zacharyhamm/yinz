@@ -53,13 +53,6 @@ impl TestRun {
         std::fs::write(worker.with_extension("receipt"), receipt).context("retain worker identity")
     }
 
-    pub fn retain_reference(&self, binary: &Path, name: &str) -> anyhow::Result<PathBuf> {
-        let history = self.path().join("worker").join(name);
-        std::fs::copy(binary, &history).context("retain Steel test worker")?;
-        self.witness(&history)?;
-        Ok(history)
-    }
-
     /// Snapshot once, before launching any tests. All nextest processes borrow this
     /// immutable generation, and the inherited run lease keeps it alive for them.
     /// Never link a mutable Cargo artifact into the run.

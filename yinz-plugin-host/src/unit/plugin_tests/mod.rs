@@ -52,47 +52,6 @@ use yinz_test_support::Watched;
 /// bound the wait, not to police it.
 const FAKE_SCREEN_RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Answers permissions before logging the request; joins only after teardown.
-fn permissions_and_log_until_disconnect(
-    log: &Watched<Vec<ScreenInstruction>>,
-    screen_receiver: Receiver<(ScreenInstruction, ErrorContext)>,
-    cache_path: PathBuf,
-    plugin_thread_sender: SenderWithContext<PluginInstruction>,
-    _client_id: ClientId,
-    status: PermissionStatus,
-) -> std::thread::JoinHandle<()> {
-    let log = log.clone();
-    std::thread::Builder::new()
-        .name("fake_screen_thread".to_string())
-        .spawn(move || loop {
-            match screen_receiver.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT) {
-                Ok((event, _err_ctx)) => {
-                    if let ScreenInstruction::RequestPluginPermissions(_plugin_id, permission) =
-                        &event
-                    {
-                        let _ = plugin_thread_sender.send(PluginInstruction::PermissionAnswer {
-                            request_id: permission.request_id,
-                            status,
-                            cache_path: Some(cache_path.clone()),
-                        });
-                    }
-                    log.lock().push(event);
-                },
-                Err(channels::RecvTimeoutError::Disconnected) => break,
-                Err(err @ channels::RecvTimeoutError::Timeout) => panic!(
-                    "fake screen thread waited {:?} for the next event and gave up ({err}). It \
-                     had logged {} instruction(s) and the channel never disconnected, so some \
-                     sender is still alive - was `teardown()` called before joining this thread? \
-                     Fixture in use: {}",
-                    FAKE_SCREEN_RECV_TIMEOUT,
-                    log.lock().len(),
-                    "SDK runner"
-                ),
-            }
-        })
-        .unwrap()
-}
-
 /// Logs every instruction on `receiver` until its channel disconnects.
 pub(crate) fn log_until_disconnect<T: Send + 'static>(
     log: &Watched<Vec<T>>,
@@ -278,7 +237,6 @@ fn owned_with_hooks(
     (sender, screen, teardown)
 }
 
-mod reply_verification;
 mod teardown;
 use crate::reply_verifier as rv;
 use yinz_types::data::CommandType as Cmd;
@@ -829,10 +787,10 @@ mod pane_id_commands;
 mod permissions;
 mod plugin_lifecycle_commands;
 mod run_and_pipe_commands;
-mod script_harness;
+
 mod script_plugins;
 mod self_and_pane_commands;
-mod steel_filesystem;
+
 mod tab_commands;
 
 mod agent_exit_parity;
@@ -860,4 +818,4 @@ mod tab_bar;
 
 mod compact_bar;
 
-mod steel_builtin_parity;
+mod builtin_reference;

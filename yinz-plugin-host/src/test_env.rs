@@ -56,15 +56,15 @@ pub(crate) fn test_env() -> PluginEnv {
         client_id: crate::ClientId::new(1),
         owner_client_id: crate::ClientId::new(1),
         data_owner: yinz_runtime::plugin_location::location_url(&RunPluginLocation::File(
-            "test.scm".into(),
+            "test-plugin.kdl".into(),
         )),
         plugin_config: PluginConfig {
             repository_root: None,
             installed_commit: None,
             manifest: None,
-            path: PathBuf::from("test.scm"),
+            path: PathBuf::from("test-plugin.kdl"),
             _allow_exec_host_cmd: false,
-            location: RunPluginLocation::File(PathBuf::from("test.scm")),
+            location: RunPluginLocation::File(PathBuf::from("test-plugin.kdl")),
             initial_userspace_configuration: Default::default(),
             initial_cwd: None,
             relative_path: None,
@@ -95,12 +95,6 @@ pub(crate) fn test_env() -> PluginEnv {
         input_pipes_to_block: Arc::new(Mutex::new(HashSet::new())),
         layout_dir: None,
         user_plugin_dir: None,
-        owned_steel: false,
-        reduced_steel: false,
-        #[cfg(test)]
-        strict_peer: None,
-        #[cfg(test)]
-        steel_fixture: None,
         resolved_source_path: None,
         default_mode: Default::default(),
         subscriptions: Arc::new(Mutex::new(HashSet::new())),
@@ -143,4 +137,20 @@ pub(crate) fn queued(
         panic!("missing mailbox")
     };
     reply
+}
+
+pub(crate) fn reference_config(path: std::path::PathBuf) -> yinz_config::plugins::PluginConfig {
+    use yinz_config::plugins::PluginConfig;
+    use yinz_types::input::layout::RunPluginLocation;
+    PluginConfig {
+        location: RunPluginLocation::File(path.clone()),
+        path,
+        initial_userspace_configuration: Default::default(),
+        _allow_exec_host_cmd: false,
+        initial_cwd: None,
+        relative_path: None,
+        repository_root: None,
+        installed_commit: None,
+        manifest: None,
+    }
 }

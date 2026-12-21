@@ -18,7 +18,7 @@ pub fn integration_test(sh: &Shell, flags: flags::IntegrationTest) -> anyhow::Re
     println!("{}", msg);
 
     crate::build::run_proto_codegen(sh, false);
-    // Native compiler workers must re-exec this checkout's production binary, never libtest.
+    // Builtin runners must re-exec this checkout's production binary, never libtest.
     cmd!(sh, "{cargo} build --bin yinz")
         .run()
         .context(err_context)?;
@@ -27,7 +27,7 @@ pub fn integration_test(sh: &Shell, flags: flags::IntegrationTest) -> anyhow::Re
     let _sdk = sh.push_env("YINZ_TEST_SDK_RUNNER", run.retain_sdk_runner(sh)?);
     let _examples = sh.push_env("YINZ_TEST_EXAMPLES", run.retain_examples(sh)?);
     let _clock = sh.push_env("YINZ_TEST_RUST_CLOCK", run.retain_rust_clock(sh)?);
-    let _worker = sh.push_env("YINZ_COMPILATION_WORKER", &worker);
+    let _worker = sh.push_env("YINZ_TEST_WORKER_BINARY", &worker);
     let _generation = sh.push_env("YINZ_TEST_WORKER_GENERATION", &worker);
 
     let nextest_available = cmd!(sh, "{cargo} nextest --version")

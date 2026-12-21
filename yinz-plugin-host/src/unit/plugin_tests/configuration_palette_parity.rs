@@ -1,5 +1,5 @@
 //! Replay the original configuration-palette recording against the Rust plugin.
-use super::{reference_trace::Scenario, steel_builtin_parity::Reference};
+use super::{builtin_reference::Reference, reference_trace::Scenario};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,

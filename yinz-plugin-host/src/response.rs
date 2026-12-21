@@ -1,4 +1,4 @@
-//! Guest-visible replies to synchronous Steel host commands.
+//! Guest-visible replies to synchronous plugin host commands.
 use serde::Serialize;
 use yinz_plugin_protocol::{encode_host_reply, reply_model, TypedReply};
 use yinz_runtime::errors::prelude::*;
@@ -14,7 +14,7 @@ pub enum DecodedResponse {
 }
 
 /// Guest errors are the operation's answer. Only a failure to dispatch a command
-/// carries the additional Steel host-command context.
+/// carries the additional host-command context.
 #[derive(Debug)]
 pub(crate) struct GuestError(String);
 
@@ -48,7 +48,7 @@ pub(crate) fn layout_parsing_error(error: LayoutParsingError) -> anyhow::Error {
 pub(crate) fn granted(kind: &CommandType, reply: TypedReply) -> Result<DecodedResponse> {
     #[cfg(test)]
     crate::reply_verifier::preflight(kind, &reply);
-    // Direct callers consume the original buffer. Only Steel needs the marker.
+    // Direct callers consume the original buffer. Only the guest needs the marker.
     if let TypedReply::FsRead(bytes) = reply {
         anyhow::ensure!(
             reply_model(kind) == yinz_plugin_protocol::ReplyModel::FsRead,
@@ -64,7 +64,7 @@ pub(crate) fn granted(kind: &CommandType, reply: TypedReply) -> Result<DecodedRe
     result.map(DecodedResponse::Json)
 }
 
-/// Direct host callers receive command-specific denials. The Steel dispatcher reports
+/// Direct host callers receive command-specific denials. The v1 dispatcher reports
 /// missing and pending permissions before invoking a handler.
 pub(crate) fn denied(
     kind: CommandType,

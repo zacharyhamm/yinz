@@ -937,7 +937,7 @@ impl PluginMap {
             // Manifest identities are published separately from the declaration.
             return None;
         }
-        // Keep Steel's declared identity even when it loads through a fallback.
+        // Keep the declared identity even when it loads through a fallback.
         let path = &metadata.config.path;
         let location =
             RunPluginLocation::File(path.canonicalize().unwrap_or_else(|_| path.clone()));
@@ -1043,14 +1043,6 @@ pub struct PluginEnv {
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
     pub(crate) manifest_attempt: Arc<crate::plugin_loader::ManifestAttempt>,
     pub(crate) runner: Option<yinz_plugin_protocol::v1::Ready>,
-    #[cfg(test)]
-    pub(crate) owned_steel: bool,
-    #[cfg(test)]
-    pub(crate) reduced_steel: bool,
-    #[cfg(test)]
-    pub(crate) strict_peer: Option<PathBuf>,
-    #[cfg(test)]
-    pub(crate) steel_fixture: Option<PathBuf>,
     /// The session's paths: the plugin `/tmp`, the log, caches and config search.
     pub paths: Arc<yinz_runtime::RuntimePaths>,
     pub(crate) web: crate::web_host::WebHost,
@@ -1629,17 +1621,11 @@ impl RunningPlugin {
         self.runtime.pipe(message).map(Some)
     }
 
-    /// Call the plugin's `render` entrypoint and collect the frame it produced. The bytes are a
-    /// full-screen ANSI frame - the pane replaces its whole viewport with them.
-    #[cfg(test)]
-    pub fn render(&mut self, rows: usize, columns: usize) -> Result<Vec<u8>> {
-        self.runtime.render(rows, columns)
-    }
-
     pub(crate) fn ribbon_arrows(&self) -> Option<bool> {
         self.runtime.ribbon_arrows
     }
 
+    /// A rendered ANSI frame replaces the pane’s whole viewport.
     pub fn render_optional(&mut self, rows: usize, columns: usize) -> Result<Option<Vec<u8>>> {
         self.runtime.render_optional(rows, columns)
     }

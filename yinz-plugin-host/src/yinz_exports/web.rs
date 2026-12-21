@@ -1,4 +1,4 @@
-//! Steel HTTP commands. All callers pass through the RunCommands dispatcher.
+//! Plugin HTTP commands. All callers pass through the RunCommands dispatcher.
 use crate::plugin_map::PluginEnv;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::web::{WebReply, WebResponse, MAX_RESPONSE_BODY};

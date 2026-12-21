@@ -1092,7 +1092,7 @@ fn manifest_runner_failed_update_is_retired() {
                 let expired = AtomicBool::new(false);
                 w.observe(move |event| {
                     if armed.load(Ordering::Acquire)
-                        && matches!(event, yinz_steel::worker::Observation::Read)
+                        && matches!(event, crate::plugin_process::client::Observation::Read)
                     {
                         expired.store(true, Ordering::Release);
                     }

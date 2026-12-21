@@ -43,7 +43,7 @@ use crate::reply_verifier as rv;
 use yinz_types::data::CommandType as Cmd;
 #[test]
 fn reply_verification_web_both_faults() {
-    for fault in rv::BOTH {
+    for fault in [rv::Fault::Model, rv::Fault::Wire] {
         restart(Some(fault))
     }
 }
@@ -66,16 +66,11 @@ fn restart(fault: Option<rv::Fault>) {
     let owner = rv::Owner::new();
     let data = tempfile::tempdir().unwrap();
     yinz_runtime::builtin_generation::install(data.path()).unwrap();
-    let source = data.path().join("fixture.scm");
-    std::fs::write(
-        &source,
-        r#"
-(define (load config)
- (define ids (yinz-command "GetPluginIds"))
- (when (= (hash-ref ids "client_id") 1)
-   (yinz-post-plugin "restart" (number->string (hash-ref ids "plugin_id")))) #f)"#,
-    )
-    .unwrap();
+    let source = yinz_test_support::stage_sdk_peer(
+        data.path(),
+        "web-restart",
+        "permissions \"RunCommands\"",
+    );
     let (tx, events) = yinz_runtime::channels::unbounded();
     let w = owner.witness.clone();
     w.watch(&[Cmd::GetPluginIds]);
@@ -113,7 +108,7 @@ fn restart(fault: Option<rv::Fault>) {
     let mut requests = WebRequests::new(
         Some(WebPluginParams {
             plugin: RunPluginOrAlias::RunPlugin(RunPlugin {
-                location: crate::steel::preparation::fixture(&source),
+                location: yinz_types::input::layout::RunPluginLocation::File(source),
                 ..Default::default()
             }),
             site,

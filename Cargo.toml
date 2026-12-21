@@ -100,7 +100,7 @@ yinz-bus = { path = "yinz-bus" }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 insta = "1.48"
 yinz-test-support = { path = "yinz-test-support", features = ["remote-fixture"] }
-yinz-steel = { workspace = true, features = ["test-support"] }
+yinz-plugin-host = { path = "yinz-plugin-host", features = ["runner-tests"] }
 rand = { workspace = true }
 regex = { workspace = true }
 vte = { workspace = true }
@@ -147,7 +147,6 @@ members = [
     "yinz-server",
     "yinz-config",
     "yinz-project-config",
-    "yinz-steel",
     "yinz-ipc",
     "yinz-session",
     "yinz-cli",
@@ -214,7 +213,6 @@ yinz-plugin-protocol = { path = "yinz-plugin-protocol", version = "0.1.2-alpha.4
 yinz-builtins = { path = "yinz-builtins", version = "0.1.2-alpha.44" }
 yinz-config = { path = "yinz-config", version = "0.1.2-alpha.44" }
 yinz-project-config = { path = "yinz-project-config", version = "0.1.2-alpha.44" }
-yinz-steel = { path = "yinz-steel", version = "0.1.2-alpha.44" }
 yinz-storage = { path = "yinz-storage", version = "0.1.2-alpha.44" }
 yinz-types = { path = "yinz-types", version = "0.1.2-alpha.44" }
 yinz-core = { path = "yinz-core", version = "0.1.2-alpha.44" }

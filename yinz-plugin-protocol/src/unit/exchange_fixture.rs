@@ -591,13 +591,8 @@ impl Case {
     pub fn cap(config: Config, cap: usize) -> Self {
         Self::with_peer(spawn(config, cap, 45))
     }
-    pub fn steel(config: Config, cap: usize) -> Self {
-        Self::with_peer(spawn_with(
-            config,
-            cap,
-            45,
-            FrameExchange::spawn_steel_compatible,
-        ))
+    pub fn ordered(config: Config, cap: usize) -> Self {
+        Self::with_peer(spawn_with(config, cap, 45, FrameExchange::spawn_ordered))
     }
     fn with_peer((w, peer): (Rc<Worker>, Result<FrameExchange, SetupError>)) -> Self {
         let mut case = Self {

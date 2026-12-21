@@ -22,22 +22,17 @@ pub(crate) fn run(
     generation: u64,
     receiver: Receiver<Message>,
     startup: &mut crate::background_worker::Startup,
-    source_guard: Option<Arc<std::fs::File>>,
 ) -> Result<()> {
     #[cfg(test)]
     let path = &spec.path.clone();
     let manifest = startup.is_some();
     let mut plugin =
         PluginProcess::start_generation(spec, env, cancel, generation, Some(name), startup)?;
-    // Finished(Eval) confirms graph loading and the worker now retains its own root.
-    drop(source_guard);
     #[cfg(test)]
     source_observation::report(path, generation, source_observation::Phase::Released);
     #[cfg(test)]
     observe(path, Step::Bind);
-    let Some(binding) = plugin.with_runtime(false, |runtime| {
-        runtime.bind_worker(name.to_owned()).map(Some)
-    })?
+    let Some(binding) = plugin.with_runtime(false, |runtime| runtime.bind_worker().map(Some))?
     else {
         return Ok(());
     };

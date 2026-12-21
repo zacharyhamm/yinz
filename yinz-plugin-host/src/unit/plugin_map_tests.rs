@@ -11,7 +11,7 @@ fn reload_matches_symlinked_plugin_directory_and_missing_paths() {
     let canonical = plugins.join("main.scm");
     let symlinked = linked.join("main.scm");
     std::fs::write(&canonical, "(void)").unwrap();
-    let config = crate::steel::preparation::reference_config(cwd.join("main.scm"));
+    let config = crate::test_env::reference_config(cwd.join("main.scm"));
     let id = PluginId::new(7);
     let mut map = PluginMap::default();
     for resolved in [&canonical, &symlinked] {

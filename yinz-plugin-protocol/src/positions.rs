@@ -194,8 +194,7 @@ pub(crate) fn command_blob_position(path: &[String]) -> Option<CommandBlobPositi
 }
 
 /// Event and reply paths describe canonical output and, where serde accepts a
-/// positional struct, an additional Rust input path. Steel sees only the
-/// canonical spelling, with its existing string-based array index matching.
+/// positional struct, an additional Rust input path.
 #[derive(Clone, Copy)]
 enum Segment {
     Key(&'static str),

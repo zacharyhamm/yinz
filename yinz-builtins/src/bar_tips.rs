@@ -32,7 +32,7 @@ const TIP_NAMES: [&str; 10] = [
 ];
 const CACHE_PATH: &str = "/tmp/status-bar-tips.cache";
 const MAX_COUNT: f64 = 9_007_199_254_740_991.0;
-// Match the Steel bridge limits used by the status bar's load hook.
+// Match the bridge limits used by the status bar's load hook.
 const INPUT_VISITS: usize = 4 * 1024 * 1024;
 const INPUT_DEPTH: usize = 64;
 const JSON_OUTPUT_VISITS: usize = 100_000;

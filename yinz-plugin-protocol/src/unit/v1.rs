@@ -49,7 +49,7 @@ fn v1_all_message_goldens() {
     let HostMessage::Call(call) = &hosts[3] else {
         panic!()
     };
-    let mut session = Session::negotiate(&Hello::new(false), Ready::steel(false)).unwrap();
+    let mut session = Session::negotiate(&Hello::default(), Ready::fixture()).unwrap();
     session.initialize(parent).unwrap();
     // Only module evaluation reports the limit; a later call cannot.
     let mut loading = session.clone();
@@ -71,7 +71,7 @@ fn v1_all_message_goldens() {
         let RunnerMessage::Finished(mut f) = message.clone() else {
             panic!()
         };
-        let mut session = Session::negotiate(&Hello::new(false), Ready::steel(false)).unwrap();
+        let mut session = Session::negotiate(&Hello::default(), Ready::fixture()).unwrap();
         session.initialize(worker).unwrap();
         session
             .finish_with(
@@ -114,11 +114,14 @@ fn v1_strict_shapes_and_session_transitions() {
         assert!(serde_json::from_str::<Operation>(text).is_err(), "{text}");
     }
     assert!(serde_json::from_str::<Value>(r#"{"Unit":null}"#).is_err());
-    let mut r = Ready::steel(false);
+    let mut r = Ready::fixture();
+    let mut retired = r.clone();
+    retired.capabilities.push("yinz-steel-native/1".into());
+    assert!(Session::negotiate(&Hello::default(), retired).is_err());
     assert!(!r.capabilities.iter().any(|name| name == "eval"));
     // An unknown name is ignored, including one an older runner still advertises.
     r.capabilities.extend(["future", "eval"].map(String::from));
-    let mut s = Session::negotiate(&Hello::new(false), r).unwrap();
+    let mut s = Session::negotiate(&Hello::default(), r).unwrap();
     assert!(!s.ready().supports("future") && !s.ready().supports("eval"));
     let messages: Vec<HostMessage> = serde_json::from_str(include_str!("v1/host.json")).unwrap();
     let HostMessage::Initialize(init) = &messages[1] else {
@@ -157,23 +160,27 @@ fn v1_strict_shapes_and_session_transitions() {
     s.finish(&mut Finished::success(5, Value::Unit)).unwrap();
     assert!(s.finish(&mut Finished::success(5, Value::Unit)).is_err());
 
-    for native_bind in [false, true] {
-        let mut state =
-            Session::negotiate(&Hello::new(native_bind), Ready::steel(native_bind)).unwrap();
+    for named in [false, true] {
+        let mut state = Session::negotiate(&Hello::default(), Ready::fixture()).unwrap();
         let HostMessage::Initialize(worker) = &messages[2] else {
             panic!()
         };
-        state
-            .initialize(if native_bind { worker } else { init })
-            .unwrap();
-        if native_bind {
-            state.continue_init(2, 3).unwrap();
-        }
+        state.initialize(if named { worker } else { init }).unwrap();
         let mut runner = state.clone();
         runner.complete_sent(false).unwrap();
         let mut error = Finished::success(state.current(), Value::Unit);
         error.value = Err("failed".into());
-        error.busy = native_bind.then_some(false);
+        error.busy = named.then_some(false);
+        if named {
+            assert!(state.clone().finish(&mut error).is_err());
+            error.worker_init = Some(WorkerInit {
+                phase: Phase::Bind,
+                eval: Capture {
+                    output: Port::Text(String::new()),
+                    diagnostics: Port::Text(String::new()),
+                },
+            });
+        }
         state.finish(&mut error).unwrap();
         for mut endpoint in [state, runner] {
             let mut next = call.clone();

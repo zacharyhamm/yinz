@@ -17,9 +17,14 @@ mod permissions;
 mod plugin_process;
 mod runner;
 mod runner_registry;
+#[cfg(feature = "runner-tests")]
+#[doc(hidden)]
+pub mod runner_client {
+    pub use crate::plugin_process::client::runner::{
+        Client, CommandLaunch, Entry, Group, Initialization, LifecycleResult, Payload,
+    };
+}
 pub use plugin_process::probe_manifest;
-#[cfg(test)]
-mod steel;
 #[doc(hidden)]
 pub mod testing;
 pub use host_bridge::ServerSession;

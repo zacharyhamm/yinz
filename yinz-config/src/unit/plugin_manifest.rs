@@ -373,7 +373,12 @@ fn runner_names_are_case_sensitive() {
     let empty = r#"runner """#;
     assert_diagnostic(&invalid(empty), "runner", RUNNER, span_of(empty, r#""""#));
     let steel = invalid(r#"runner "steel""#);
-    assert!(steel.to_string().contains("Scheme entry file"), "{steel}");
+    assert!(
+        steel
+            .to_string()
+            .contains("Select a v1 runner in plugin.kdl"),
+        "{steel}"
+    );
 }
 
 #[test]

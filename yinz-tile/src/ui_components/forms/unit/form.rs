@@ -1629,7 +1629,7 @@ fn viewport_choice_refresh_distinguishes_new_options_from_identical_updates() {
     );
     assert_eq!(unchanged.text("mode"), "Two");
 
-    // The handler used by Steel retains its original index-based behavior.
+    // The direct handler retains its original index-based behavior.
     assert_eq!(direct.handle_mouse(press), FocusMoved);
     direct
         .select_by_id_mut("mode")
@@ -1709,7 +1709,7 @@ fn viewport_restored_clone_cannot_supply_hits_from_another_filter() {
     assert_eq!(form.text("mode"), "");
     assert!(form.is_editing());
 
-    // Steel's direct handler continues to use the widget's own rectangles.
+    // The direct handler continues to use the widget's own rectangles.
     assert_eq!(form.handle_mouse(press), FocusMoved);
     assert_eq!(form.handle_mouse(release), FieldChanged("mode".into()));
     assert_eq!(form.text("mode"), "Two");
@@ -1737,7 +1737,7 @@ fn viewport_dropdown_keeps_the_combo_draft_active_on_press() {
     assert!(form.is_editing());
     assert_eq!(form.text("mode"), "O");
 
-    // Steel still uses the direct handler, including its press-time focus reset.
+    // The direct handler resets focus on press.
     assert_eq!(direct.handle_mouse(press), FocusMoved);
     assert!(!direct.is_editing());
     assert_eq!(
@@ -1797,7 +1797,7 @@ fn viewport_mouse_pins_a_scrolled_combo_until_keyboard_navigation() {
     form.handle_key(key(BareKey::Down));
     form.handle_key(key(BareKey::Down));
     assert_eq!(draw(&mut form), [Some(2), Some(3), Some(4)]);
-    // The direct handler used by Steel still centers on every highlight.
+    // The direct handler still centers on every highlight.
     assert_eq!(original.handle_mouse(hover), FormEvent::FocusMoved);
     assert_eq!(draw(&mut original), [Some(0), Some(1), Some(2)]);
 }

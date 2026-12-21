@@ -1,4 +1,4 @@
-//! Launch defaults and chooser options shared by native and Steel consumers.
+//! Launch defaults and chooser options shared by native and plugin consumers.
 
 use crate::provider::{provider, providers};
 

@@ -1058,7 +1058,6 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
     std::fs::create_dir_all(protocol::socket_dir(sockets)).unwrap();
     let owner = "0123456789ab";
     let listener = UnixListener::bind(protocol::socket_path(sockets, &owner.into())).unwrap();
-    let mut steel = yinz_steel::Runtime::new(|_, _, _| panic!("unexpected host command")).unwrap();
     let input = json!({
         "command": "printf fixture > fixture.txt",
         "nested": (0..80).fold(json!("leaf"), |value, _| Value::Array(vec![value])),
@@ -1181,9 +1180,7 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
             );
             let envelope = json!({"id":"history","reply":response}).to_string();
             assert!(envelope.len() <= MAX_RESPONSE_BODY);
-            let decoded = steel
-                .invoke("yinz-json-parse", vec![json!(envelope)])
-                .unwrap();
+            let decoded: Value = serde_json::from_str(&envelope).unwrap();
             assert_eq!(decoded["reply"], response);
             let page = &decoded["reply"]["ok"];
             assert!(!page["events"].as_array().unwrap().is_empty());
@@ -2672,7 +2669,7 @@ fn web_agents_annotations_projection_uses_the_resolved_row_for_list_and_history(
 }
 
 #[test]
-fn web_agents_annotations_projection_limits_entries_before_the_steel_bridge() {
+fn web_agents_annotations_projection_limits_entries_before_delivery() {
     let (_dir, data) = history_navigation_data();
     let mut peer = live("peer", AgentState::Idle, false);
     let nested = |depth| (1..depth).fold(json!(null), |v, _| Value::Array(vec![v]));
@@ -2704,7 +2701,6 @@ fn web_agents_annotations_projection_limits_entries_before_the_steel_bridge() {
         let local = live("local", AgentState::Idle, true);
         let reply = with_snapshot(op.clone(), vec![local, peer.clone()], &data);
         assert!(reply.get("ok").is_some(), "{reply}");
-        yinz_steel::to_scheme(&reply).unwrap();
         let row = if op["op"] == "list" {
             let rows = reply["ok"]["agents"].as_array().unwrap();
             assert_eq!(rows.len(), 2);

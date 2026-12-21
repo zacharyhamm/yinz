@@ -1484,7 +1484,7 @@ fn plugin_panes_notifications_name_the_cause_of_a_failure() {
         summary("failed to start\n\nCaused by:\n    (yinz-declare-pane) must appear"),
         "(yinz-declare-pane) must appear"
     );
-    // A crash report, as painted into a pane, around a Steel diagnostic.
+    // A crash report, as painted into a pane, around a runner diagnostic.
     assert_eq!(
         summary(
             "Failed to apply event: note: \n\r   ┌─ :51:8\n\r51 │ (%async-native-command\n\r   │  \

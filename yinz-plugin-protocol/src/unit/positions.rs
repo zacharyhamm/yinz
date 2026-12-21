@@ -140,7 +140,7 @@ fn typed_blob_positions_distinguish_legacy_arrays_from_unknown_paths() {
 }
 
 #[test]
-fn event_and_reply_paths_select_only_canonical_slots_for_steel() {
+fn event_and_reply_paths_select_only_canonical_output_slots() {
     use crate::{is_event_byte_path, is_reply_byte_path};
     use yinz_types::data::CommandType::*;
 

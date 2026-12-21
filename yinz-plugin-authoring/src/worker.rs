@@ -13,7 +13,7 @@ use yinz_runtime::own_binary::{generation_identity, VerifiedImage};
 /// builtin sources or pinning workers. Explicit test executables are independent
 /// of the native test launcher and are validated by their fixture instead.
 pub fn verify_server_generation() -> Result<()> {
-    if std::env::var_os("YINZ_COMPILATION_WORKER").is_some() {
+    if std::env::var_os("YINZ_TEST_WORKER_BINARY").is_some() {
         return Ok(());
     }
     generation_identity::verify(&unpinned_server_executable()?)
@@ -37,13 +37,13 @@ pub fn server_executable() -> Result<PathBuf> {
 }
 
 fn unpinned_server_executable() -> Result<PathBuf> {
-    let binary = std::env::var_os("YINZ_COMPILATION_WORKER")
+    let binary = std::env::var_os("YINZ_TEST_WORKER_BINARY")
         .map(PathBuf::from)
         .or_else(|| yinz_runtime::own_binary::server_binary().cloned())
         .context("resolve server executable")?;
     // Direct cargo/libtest launches must opt in with the freshly built executable.
     if binary.parent().is_some_and(|dir| dir.ends_with("deps")) {
-        bail!("test launcher must supply YINZ_COMPILATION_WORKER; use cargo x test");
+        bail!("test launcher must supply YINZ_TEST_WORKER_BINARY; use cargo x test");
     }
     Ok(binary)
 }
@@ -102,7 +102,7 @@ pub fn pin_server_executable() -> Result<std::sync::Arc<PinnedExecutable>> {
         .lock()
         .to_anyhow()
         .context("lock worker executable generation")?;
-    let installed = std::env::var_os("YINZ_COMPILATION_WORKER").is_none();
+    let installed = std::env::var_os("YINZ_TEST_WORKER_BINARY").is_none();
     if installed {
         verify_server_generation()?;
     }

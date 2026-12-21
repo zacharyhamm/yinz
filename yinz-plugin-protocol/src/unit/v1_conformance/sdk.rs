@@ -401,7 +401,7 @@ fn sdk_inherited_stdio_cleanup() -> Result<()> {
     let end = Instant::now() + Duration::from_secs(25);
     let mut writer = Timed(child.pipes.stdin, end);
     let mut reader = Timed(child.pipes.stdout, end);
-    let hello = Hello::new(false);
+    let hello = Hello::default();
     CODEC.write_json(&mut writer, &HostMessage::Hello(hello.clone()))?;
     let RunnerMessage::Ready(r) = CODEC.read_json(&mut reader)? else {
         bail!("expected Ready")
@@ -504,7 +504,7 @@ fn sdk_setup_and_bad_input() -> Result<()> {
         match mode {
             "malformed" => writer.write_all(&[0, 0, 0, 1, 255])?,
             "surplus" => {
-                let mut bytes = CODEC.encode_json(&HostMessage::Hello(Hello::new(false)))?;
+                let mut bytes = CODEC.encode_json(&HostMessage::Hello(Hello::default()))?;
                 bytes.push(0);
                 writer.write_all(&bytes)?;
             },

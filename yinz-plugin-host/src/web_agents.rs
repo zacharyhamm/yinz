@@ -2081,7 +2081,7 @@ fn execute(
                             && let Some(fields) = permission.as_object_mut()
                             && let Some(input) = fields.remove("input")
                         {
-                            // Keep nested arguments in a string for the Steel JSON bridge.
+                            // Keep nested arguments in a string for the JSON bridge.
                             // Indentation can inflate a valid input beyond the web response limit.
                             let preview = tool_input_preview(&input).map_err(|e| {
                                 error(

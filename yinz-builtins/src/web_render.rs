@@ -241,7 +241,7 @@ fn charge_json_bridge(remaining: &mut usize, amount: usize) -> Result<()> {
     Ok(())
 }
 
-// Match Steel's preflight and JSON bridge before copying or sorting the config.
+// Apply the preflight and JSON bridge limits before copying or sorting the config.
 fn bootstrap_budget(
     value: &Value,
     depth: usize,
@@ -362,7 +362,7 @@ pub fn document_with(
     } else {
         shell(context)?
     };
-    // Steel inserts each fragment under head or body, then under html.
+    // Insert each fragment under head or body, then under html.
     let depth = head.depth.max(body.depth) + 2;
     if depth > MAX_HTML_DEPTH {
         bail!("HTML depth exceeds {MAX_HTML_DEPTH}");
@@ -790,7 +790,7 @@ pub fn enrich_history(
         result["events"][index]["html"] = Value::String(rendered.html.markup);
         left -= cost as i128;
     }
-    // A tie goes to the earlier event, as in Steel's stable sort.
+    // A tie goes to the earlier event for a stable sort.
     if left < 0 {
         candidates.sort_by_key(|&(_, cost)| Reverse(cost));
         for (index, old_cost) in candidates {

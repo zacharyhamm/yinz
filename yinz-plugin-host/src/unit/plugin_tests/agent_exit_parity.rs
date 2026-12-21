@@ -1,8 +1,8 @@
 //! Replay the original agent-exit recordings against the Rust plugin.
 use super::{
+    builtin_reference::Reference,
     reference_trace::Scenario,
     runtime_parity::{assert_same_cells, cells},
-    steel_builtin_parity::Reference,
 };
 use serde_json::{json, Value};
 use std::{

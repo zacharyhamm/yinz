@@ -98,7 +98,6 @@ pub(crate) enum Fault {
     Model,
     Wire,
 }
-pub(crate) const BOTH: [Fault; 2] = [Fault::Model, Fault::Wire];
 #[derive(Clone, Debug)]
 pub(crate) struct Checked {
     pub origin: Origin,
@@ -143,7 +142,7 @@ thread_local! {
     static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 // Scopes never hold the TLS borrow across a callback. A binary result
-// crosses one extra scope before Steel projects its compact marker.
+// crosses one extra scope before the runner projects its compact marker.
 #[must_use]
 pub(crate) struct Scope(Option<Local>);
 impl Drop for Scope {
@@ -186,18 +185,6 @@ pub(crate) struct Direct {
 impl Direct {
     pub fn witness(&self) -> Witness {
         self.owner.witness.clone()
-    }
-
-    pub fn finish_fault(self, faults: &[Fault]) -> Report {
-        let witness = self.witness();
-        let pending = witness.snapshot();
-        assert!(pending.first.is_some() && pending.finished.is_none() && !pending.disconnected);
-        let panic = catch_unwind(AssertUnwindSafe(|| drop(self))).expect_err("missing mismatch");
-        let report = witness.snapshot();
-        report.failure_check(faults, panic);
-        assert_eq!(report.first, pending.first);
-        report.direct_completed();
-        report
     }
 }
 
@@ -337,7 +324,7 @@ fn check_wire(kind: &CommandType, original: &Value, copy: Value) -> Result<(), D
 pub(crate) fn wire(kind: &CommandType, value: &Value) {
     let Some((p, o)) = current(kind) else { return };
     // FsRead is projected outside run_plugin_command. Its preflight is
-    // recorded before the raw Vec transfer in the surrounding Steel scope.
+    // recorded before the raw Vec transfer in the surrounding runner scope.
     let model = LOCAL.with_borrow_mut(|l| l.model.take());
     let kind = &o.command;
     let actual = model.unwrap_or_else(|| reply_model(kind));
@@ -371,15 +358,31 @@ pub(crate) fn wire(kind: &CommandType, value: &Value) {
 #[derive(Debug, Clone)]
 pub(crate) enum Event {
     Runtime(ThreadId, Site),
+    #[expect(
+        dead_code,
+        reason = "thread identities, timestamps and queue contents appear in failure traces"
+    )]
     Enqueue(Key, String),
     Spawn(ThreadId, String, String),
+    #[expect(
+        dead_code,
+        reason = "thread identities, timestamps and queue contents appear in failure traces"
+    )]
     Started(ThreadId, ThreadId),
     Mark(ThreadId, &'static str),
     Send(ThreadId, &'static str, bool),
     Submitted(ThreadId),
     Unconfirmed(ThreadId),
+    #[expect(
+        dead_code,
+        reason = "thread identities, timestamps and queue contents appear in failure traces"
+    )]
     Joined(ThreadId, bool, Instant),
     Expired(ThreadId),
+    #[expect(
+        dead_code,
+        reason = "thread identities, timestamps and queue contents appear in failure traces"
+    )]
     Released(ThreadId, Instant),
 }
 enum Message {
@@ -589,28 +592,6 @@ impl Report {
             "{self:?}"
         );
     }
-    pub fn direct_completed(&self) {
-        self.completed();
-        assert!(capture().is_none());
-        let caller = thread::current();
-        assert!(!self
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::Spawn(..) | Event::Joined(..))));
-        for c in &self.checked {
-            Self::verify_model(c);
-            let o = &c.origin;
-            assert_eq!(o.role, "owner");
-            assert_eq!(o.thread, caller.id());
-            assert_eq!(o.name, short(caller.name().unwrap_or_default()));
-            if o.site().generation.is_some() {
-                self.verify_runtime(o);
-            } else {
-                assert_eq!(o.site().parent, None);
-                assert!(!self.events.iter().any(|e| matches!(e, Event::Runtime(..))));
-            }
-        }
-    }
     pub fn injected(&self, faults: &[Fault]) {
         assert_eq!(
             self.injections,
@@ -685,12 +666,6 @@ impl Witness {
     }
     pub fn panic_plugin(&self, p: Panic) {
         self.filter.lock().unwrap().panic = Some(("plugin".into(), p))
-    }
-    pub fn panic_worker(&self, name: &str, panic: Panic) {
-        self.filter.lock().unwrap().panic = Some((format!("worker:{name}"), panic))
-    }
-    pub fn hold_worker(&self, name: &str, gate: Gate) {
-        self.filter.lock().unwrap().hold = Some((format!("worker:{name}"), gate))
     }
     fn update(&self, f: impl FnOnce(&mut Report)) {
         f(&mut self.report.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1015,9 +990,6 @@ impl Owner {
         );
         self.snapshot()
     }
-    pub fn on_drain(&self, signal: Sender<()>) {
-        *self.draining.lock().unwrap() = Some(signal)
-    }
     pub fn drain(&mut self) {
         self.start(Instant::now());
         self.producer.take();
@@ -1176,86 +1148,8 @@ impl Hold {
         }
     }
 }
-impl Owner {
-    pub fn hold(&mut self, target: ThreadId, sibling: Option<ThreadId>) -> Gate {
-        let (close, rx) = unbounded();
-        let observer =
-            crate::plugin_tests::log_until_disconnect(&yinz_test_support::Watched::new(vec![]), rx);
-        let id = observer.thread().id();
-        self.life.handle("observer", observer);
-        let (tx, rx) = bounded(1);
-        let (open, release) = bounded(1);
-        let life = self.life.clone();
-        let start = Instant::now();
-        self.life.handle(
-            "releaser",
-            thread::spawn(move || {
-                if rx.recv_deadline(start + Duration::from_secs(4)).is_err() {
-                    life.error("emergency release")
-                }
-                life.mark("opening");
-                let _ = open.try_send(());
-            }),
-        );
-        self.hold = Some(Hold {
-            target,
-            sibling,
-            cutoff: None,
-            close: Some(close),
-            release: Some(tx),
-            observer: id,
-        });
-        Gate {
-            life: self.life.clone(),
-            release,
-            end: start + Duration::from_secs(5),
-        }
-    }
-}
-impl Report {
-    pub fn held(&self, id: ThreadId) {
-        let index = |f: &dyn Fn(&Event) -> bool| {
-            self.events
-                .iter()
-                .position(f)
-                .unwrap_or_else(|| panic!("{self:?}"))
-        };
-        let expiry = index(&|e| matches!(e,Event::Expired(t) if *t==id));
-        let observer = index(&|e| matches!(e,Event::Joined(t,true,_) if *t==self.id("observer")));
-        let opening = index(&|e| matches!(e, Event::Mark(_, "opening")));
-        let released = index(&|e| matches!(e,Event::Released(t,_) if *t==id));
-        let joined = index(&|e| matches!(e,Event::Joined(t,_,_) if *t==id));
-        assert!(index(&|e| matches!(e,Event::Started(t,_) if *t==id)) < expiry);
-        assert!(index(&|e| matches!(e,Event::Mark(t,"held") if *t==id)) < expiry);
-        assert!(
-            expiry < observer && observer < opening && opening < released,
-            "{self:?}"
-        );
-        // The release message can still be queued when the join task is ready.
-        // Compare the TLS (or worker) release and native return at their sources.
-        assert!(
-            matches!(
-                (&self.events[released], &self.events[joined]),
-                (Event::Released(_, release), Event::Joined(_, _, returned)) if release <= returned
-            ),
-            "{self:?}"
-        );
-        assert_eq!(
-            self.events
-                .iter()
-                .filter(|e| matches!(e, Event::Expired(_)))
-                .count(),
-            1
-        );
-        assert_eq!(self.joined(self.id("releaser")), Some(true));
-        assert!(
-            self.errors.iter().all(|s| s.starts_with("join timeout")
-                || s.starts_with("panic ")
-                || s.starts_with("incomplete shutdown")),
-            "{self:?}"
-        )
-    }
-}
+impl Owner {}
+impl Report {}
 
 #[cfg(test)]
 mod tests {

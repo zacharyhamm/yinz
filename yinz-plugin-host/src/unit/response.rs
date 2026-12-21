@@ -24,7 +24,10 @@ fn remote_git_probe_keeps_large_metadata_and_config_compact() {
             value[field].is_object(),
             "probe {field} expanded into a JSON array"
         );
-        assert_eq!(yinz_steel::binary::decode(&value[field]).unwrap(), bytes);
+        assert_eq!(
+            yinz_types::compact_bytes::decode(&value[field]).unwrap(),
+            bytes
+        );
     }
 }
 

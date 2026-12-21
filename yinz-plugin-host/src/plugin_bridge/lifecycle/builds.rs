@@ -334,17 +334,6 @@ impl PluginBridge {
             );
             return Ok(());
         }
-        #[cfg(test)]
-        if config.manifest.is_none() && matches!(config.location, RunPluginLocation::File(_)) {
-            let selection = Selection {
-                registry: attempt.registry.clone(),
-                config,
-                runner: Ok(self.runner.clone()),
-                marker: None,
-                reservation: None,
-            };
-            return self.publish(attempt, selection, false);
-        }
         let result = if matches!(attempt.purpose, Purpose::Reload(_)) {
             config.reselect_manifest(
                 [

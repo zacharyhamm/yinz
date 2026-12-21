@@ -300,14 +300,6 @@ fn plugin_schema_host_omissions() {
     assert!(hello["Hello"]["host"].get("extensions").is_none());
     hello["Hello"]["host"]["extensions"] = json!([]);
     normalize(hello, &host[0]);
-    for native in [false, true] {
-        let hello = json!(v1::HostMessage::Hello(v1::Hello::new(native)));
-        assert_eq!(
-            hello.pointer("/Hello/host/extensions").cloned(),
-            native.then(|| json!([v1::NATIVE]))
-        );
-        message(&hello, true, true, "Hello");
-    }
     for (base, path, key, values) in [
         (load, "/Call", "entry", vec![Value::Null, json!("new")]),
         (load, "/Call", "group", vec![Value::Null, json!("new")]),

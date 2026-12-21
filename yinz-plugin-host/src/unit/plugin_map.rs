@@ -6,8 +6,7 @@ fn reload_metadata_lookup_needs_no_guest_and_deduplicates_clients() {
     use super::{ClientId, PluginId, PluginMap, RunPluginLocation};
     let mut map = PluginMap::default();
     for (id, extension) in [(7, "scm"), (8, "ss"), (9, "sld")] {
-        let config =
-            crate::steel::preparation::reference_config(format!("/cwd/plugin.{extension}").into());
+        let config = crate::test_env::reference_config(format!("/cwd/plugin.{extension}").into());
         let resolved = std::path::PathBuf::from(format!("/plugins/plugin.{extension}"));
         // No runtime assets: every lookup below must be served from cached metadata.
         for client in [1, 2] {

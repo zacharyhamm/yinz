@@ -5,9 +5,7 @@ use crate::runner_registry::RunnerRegistry;
 use std::{
     collections::BTreeMap,
     fmt::Debug,
-    fs::File,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 use yinz_config::plugins::PluginConfig;
 use yinz_runtime::errors::prelude::*;
@@ -16,20 +14,11 @@ use yinz_types::pane_declaration::PaneDeclaration;
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub path: PathBuf,
-    #[cfg(test)]
-    pub source: Option<Arc<str>>,
-    #[cfg(test)]
-    /// Keep the selected installation stable through evaluation, including
-    /// each asynchronous worker's first evaluation.
-    pub guard: Option<Arc<File>>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedEntry {
     pub path: PathBuf,
-    #[cfg(test)]
-    pub source: Option<Arc<str>>,
-    pub guard: Option<Arc<File>>,
     /// Unknown or unscanned is distinct from a known headless declaration.
     pub declaration: Option<PaneDeclaration>,
     /// Confirmation can also use an existing scan in the pane ledger.

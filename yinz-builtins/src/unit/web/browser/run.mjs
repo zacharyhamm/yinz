@@ -4,7 +4,7 @@
 //   node run.mjs <base-url> [--suite=default|sections] [filter]
 //                                      password from YINZ_WEB_PASSWORD or one stdin line;
 //                                      filter (or YINZ_WEB_BROWSER_FILTER) selects scenario names;
-//                                      the sections suite expects testing-fixtures/web-sections.scm;
+//                                      the sections suite expects the web-sections manifest fixture;
 //                                      YINZ_WEB_BROWSER_SHARD=k/n runs every n-th scenario
 //   PLAYWRIGHT_BROWSERS_PATH=<dir>     required: the provisioned Playwright Firefox
 //
@@ -159,8 +159,7 @@ function row(fx, id, state, extra = {}) {
     usage_unavailable: null, ...extra,
   };
   if (r.detail_id && r.ref) r.ref = { ...r.ref, id: r.detail_id };
-  // Mirror the default Scheme hook's structure, paired with real /api/agents Scheme
-  // assertions in web-app.test.scm; this fixture is not evidence of Scheme execution.
+  // Mirror the default agent view for browser tests.
   const source = r.last_reply?.text || '';
   const chars = Array.from(source);
   const preview = chars.slice(0, 160).join('') + (chars.length > 160 || r.last_reply?.truncated ? '…' : '');
@@ -228,8 +227,7 @@ function headerFields(fx, run) {
   };
 }
 
-// Mirror %web-app-header in yinz-steel/src/web_app.scm; its real Scheme assertions
-// and web_builtin_production_http cover the production hook, not this imitation.
+// Production header behavior is covered by web_builtin_production_http.
 function headerHtml(fx, header, live) {
   if (fx.header === 'absent') return '';
   const trim = (s) => (typeof s === 'string' ? s.trim() : '');
@@ -6903,7 +6901,7 @@ async function logoutFlows(open) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Plugin sections (--suite=sections runs against testing-fixtures/web-sections.scm; the
+// Plugin sections (--suite=sections runs against the web-sections manifest fixture; the
 // default suite checks that the builtin app without sections is unchanged).
 // LIVE in the sections suite: /api/fixture-section/status and the fixture's frozen
 // /static/plugins/fixture/ modules.

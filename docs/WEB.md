@@ -1022,7 +1022,7 @@ are recorded in the implementation evidence, not here.
 | Layer | Command | Real | Mocked |
 | --- | --- | --- | --- |
 | Builtin plugin: publication, routes, replies, expiry and unload | `cargo x test -- -p yinz-builtins --features web-render --no-tests fail -E 'test(/web/)'` | The Rust `web` plugin, its actions and page rendering in the SDK harness | Every host command: `AgentView` replies, `HttpRespond`, `HttpAssets`, `HttpPublish`; timers |
-| Builtin request decoding and SDK parity | `cargo x test -p yinz-plugin-host -E 'test(/web_routes/)'` | Production decoder and the Rust and Steel apps' requests and responses | Agent-view replies |
+| Builtin request decoding and SDK parity | `cargo x test -p yinz-plugin-host -E 'test(/web_routes/)'` | Production decoder and SDK requests and responses | Agent-view replies |
 | Builtin loading | `cargo x test -p yinz-plugin-host -E 'test(migrated_builtins_load_through_the_real_host_dispatcher)'` | Host dispatcher publishing the installed `web` tree | No listener |
 | Static tree | `cargo x test -p yinz --bin yinz -E 'test(/web_tests::/)'` | Shipped `web/static` files: installation, served-file allowlist and limits, page and manifest references, import graph, vendor provenance and digests, the single HTML sink, CSP-safe templates | — |
 | Retained builtin assets | `cargo x test -p yinz-runtime -E 'test(nested_static_assets_survive_exchange_without_unserved_records)'` | Nested `web/static` files across installation exchange | Temporary data directory |
@@ -1034,7 +1034,6 @@ are recorded in the implementation evidence, not here.
 | Startup recovery | `cargo x integration-test -E 'test(web_startup_)' -j 16` | Production listener/pulse/host/publication, GET/login/HEAD recovery, finite budget, real 60-second unpublished deadline, native auth/subscriptions | Disposable fault in a custom app or in the builtin's static tree; fake PTY for the custom app |
 | Live update and rollback | `cargo x test -p yinz -E 'test(web_startup_live_update_)' -j 4` | Real source/destination binaries, headless inventory, paused restoration, pages/assets and existing browser identity | Disposable local installation |
 | Custom app compatibility | `cargo x integration-test -- -E 'test(enabled_health_starting_rename_clear_and_terminal_usable) \| test(missing_invalid_password_then_write_binds_and_config_waits_for_next_start) \| test(web_transport_authenticated_external_fixture_and_native_frozen_site) \| test(web_sdk_authenticated_routes_pages_assets_and_failures)' -j 16` | Existing auth, permission, publication, reload/stop and startup-only configuration callers | Disposable sessions; fake PTY |
-| Deferred load readiness | `cargo x test -- -p yinz-steel -E 'test(web_startup_load_completion_waits_for_its_deferred_and_rejects_failure)'` | Successful and failed deferred load completion consumed by host readiness | Confined runtime |
 | Browser flows | `web_builtin_browser_phone_flows` and `web_builtin_browser_phone_flows_plugin_sections`, see below | Headless Firefox via Playwright, frozen pages, native login; the sections test also runs the fixture's modules and live section route | Agent-data API, intercepted with fixed fixtures |
 
 The default app runs the server's executable, which in-process test sessions do

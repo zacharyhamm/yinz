@@ -1,10 +1,8 @@
 //! A spec is consumed once, on the owning thread. Command recipes use public v1.
 use super::*;
-#[cfg(test)]
-use crate::steel;
+use crate::plugin_process::client::runner::{Initialization, Payload};
 use std::{ffi::OsString, path::PathBuf};
 use yinz_runtime::{builtins::BUILTIN_SDK_RUNNER_ARG, own_binary::VerifiedImage};
-use yinz_steel::runner_client::{Initialization, Payload};
 
 pub(crate) struct RunnerSpec {
     pub path: PathBuf,
@@ -14,8 +12,6 @@ pub(crate) struct RunnerSpec {
 }
 
 pub(crate) enum Recipe {
-    #[cfg(test)]
-    Steel(steel::Spec),
     BuiltinSdk {
         tag: &'static str,
         server_environment: fn() -> std::env::VarsOs,
@@ -29,43 +25,25 @@ pub(crate) enum Recipe {
     },
 }
 
-pub(super) enum Module {
-    #[cfg(test)]
-    Steel(steel::Module),
-    Command(Payload),
-}
-pub(super) enum Launch {
-    #[cfg(test)]
-    Steel(steel::Launch),
-    Command {
-        server_environment: fn() -> std::env::VarsOs,
-        env: BTreeMap<String, String>,
-        program: PathBuf,
-        args: Vec<OsString>,
-        root: PathBuf,
-        image: Option<Arc<VerifiedImage>>,
-    },
+pub(super) struct Launch {
+    server_environment: fn() -> std::env::VarsOs,
+    env: BTreeMap<String, String>,
+    program: PathBuf,
+    args: Vec<OsString>,
+    root: PathBuf,
+    image: Option<Arc<VerifiedImage>>,
 }
 
 impl Recipe {
     pub(super) fn prepare(
         self,
-        _path: &Path,
         env: &PluginEnv,
         worker: Option<&str>,
-    ) -> Result<(Module, Launch, v::Role)> {
+    ) -> Result<(Payload, Launch, v::Role)> {
         let role = worker.map_or(v::Role::Parent, |name| {
             v::Role::Worker(v::Worker { name: name.into() })
         });
         let (module, launch) = match self {
-            #[cfg(test)]
-            Self::Steel(spec) => {
-                let module = spec.prepare(_path, env)?;
-                (
-                    Module::Steel(module),
-                    Launch::Steel(steel::Launch::resolve(env)?),
-                )
-            },
             Self::BuiltinSdk {
                 tag,
                 server_environment,
@@ -101,10 +79,8 @@ impl Recipe {
         };
         Ok((module, launch, role))
     }
-    fn prepare_command(self, image: Option<Arc<VerifiedImage>>) -> Result<(Module, Launch)> {
+    fn prepare_command(self, image: Option<Arc<VerifiedImage>>) -> Result<(Payload, Launch)> {
         match self {
-            #[cfg(test)]
-            Self::Steel(_) => bail!("expected ordinary runner"),
             Self::BuiltinSdk { .. } => bail!("expected ordinary runner"),
             Self::Command {
                 server_environment,
@@ -120,8 +96,8 @@ impl Recipe {
                 );
                 let root = payload.root.clone();
                 Ok((
-                    Module::Command(payload),
-                    Launch::Command {
+                    payload,
+                    Launch {
                         server_environment,
                         env: overlay,
                         program,
@@ -143,54 +119,35 @@ impl Launch {
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
         report: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Client> {
-        match self {
-            #[cfg(test)]
-            Self::Steel(launch) => launch.start(cancel, host, report),
-            Self::Command {
-                server_environment,
-                env: overlay,
-                program,
-                args,
-                root,
-                image,
-            } => {
-                if let Some(image) = &image {
-                    image
-                        .checked_path()
-                        .context("validate retained SDK executable")?;
-                }
-                Client::command(
-                    yinz_steel::runner_client::CommandLaunch {
-                        program: &program,
-                        args: &args,
-                        root: &root,
-                        label,
-                        id,
-                        overlay,
-                        inherited: server_environment().collect(),
-                    },
-                    cancel,
-                    host,
-                    report,
-                )
+        let Self {
+            server_environment,
+            env: overlay,
+            program,
+            args,
+            root,
+            image,
+        } = self;
+        if let Some(image) = &image {
+            image
+                .checked_path()
+                .context("validate retained SDK executable")?;
+        }
+        Client::command(
+            crate::plugin_process::client::runner::CommandLaunch {
+                program: &program,
+                args: &args,
+                root: &root,
+                label,
+                id,
+                overlay,
+                inherited: server_environment().collect(),
             },
-        }
+            cancel,
+            host,
+            report,
+        )
     }
 }
-impl Module {
-    pub(super) fn initialize(
-        self,
-        worker: &mut Group<'_>,
-        identity: Initialization,
-    ) -> Result<Outcome<(), EvalError>> {
-        match self {
-            #[cfg(test)]
-            Self::Steel(module) => module.initialize(worker, identity),
-            Self::Command(payload) => worker.initialize(identity, payload),
-        }
-    }
-}
-
 /// Offline parent only. The client and its process group retire on every return.
 pub fn probe_manifest(
     launch: yinz_plugin_authoring::manifest::Launch,
@@ -221,14 +178,8 @@ pub fn probe_manifest(
     };
     let spec =
         RunnerRegistry(runners.clone(), std::env::vars_os).resolve(name, &path, input, &[])?;
-    let (module, command) = spec.recipe.prepare_command(None)?;
-    #[cfg(not(test))]
-    let Module::Command(payload) = module;
-    #[cfg(test)]
-    let payload = match module {
-        Module::Command(payload) => payload,
-        Module::Steel(_) => bail!("expected command payload"),
-    };
+    let (payload, command) = spec.recipe.prepare_command(None)?;
+
     let identity = Initialization {
         plugin: v::Plugin {
             id: 1,
@@ -284,24 +235,6 @@ pub fn probe_manifest(
         "Describe pane {pane} disagrees with manifest pane {expected}"
     );
     Ok(())
-}
-
-#[cfg(test)]
-impl RunnerSpec {
-    pub(crate) fn inspect_steel(
-        self,
-        env: &PluginEnv,
-        worker: Option<&str>,
-        pin: &Arc<crate::plugin_authoring::worker::PinnedExecutable>,
-    ) -> v::Role {
-        let (_, Launch::Steel(launch), role) =
-            self.recipe.prepare(&self.path, env, worker).unwrap()
-        else {
-            panic!("expected Steel")
-        };
-        crate::steel::launch_tests::check(&launch, Some(pin));
-        role
-    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

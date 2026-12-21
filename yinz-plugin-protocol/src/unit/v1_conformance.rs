@@ -10,7 +10,7 @@ use std::{
 use yinz_plugin_protocol::{
     encode_host_reply,
     exchange::{
-        AttachedExchange, DiagnosticPipe, FrameExchange, RetirementHandle, SteelHooks, Transfer,
+        AttachedExchange, DiagnosticPipe, FrameExchange, OrderedHooks, RetirementHandle, Transfer,
     },
     v1::*,
     TypedReply,
@@ -27,7 +27,7 @@ struct Hooks {
     expired: bool,
     waiting: Option<sdk::Waiting>,
 }
-impl SteelHooks for Hooks {
+impl OrderedHooks for Hooks {
     fn live(&mut self, pipe: DiagnosticPipe<'_>) -> Result<()> {
         for _ in 0..16 {
             let mut buf = [0; 4096];
@@ -77,7 +77,7 @@ impl Peer {
         Self::spawn(command)
     }
     fn spawn(command: Command) -> Self {
-        let (io, owner) = FrameExchange::spawn_steel_compatible(command, CODEC)
+        let (io, owner) = FrameExchange::spawn_ordered(command, CODEC)
             .unwrap()
             .attach()
             .unwrap();
@@ -114,7 +114,7 @@ impl Peer {
             .receive(self.deadline, &mut self.hooks)
             .map_err(|e| anyhow!("{e:?}"))?;
         let m =
-            serde_json::from_slice(&bytes).with_context(|| Hello::new(false).diagnostic(&bytes))?;
+            serde_json::from_slice(&bytes).with_context(|| Hello::default().diagnostic(&bytes))?;
         let id = match &m {
             RunnerMessage::Ready(r) => r.exchange_id,
             RunnerMessage::HostCall(c) => c.exchange_id,
@@ -127,7 +127,7 @@ impl Peer {
         Ok(m)
     }
     fn start(&mut self, worker: bool) -> Result<Finished> {
-        let hello = Hello::new(false);
+        let hello = Hello::default();
         self.send(HostMessage::Hello(hello.clone()))?;
         let RunnerMessage::Ready(r) = self.receive().with_context(|| hello.diagnostic(&[]))? else {
             bail!("expected Ready")
@@ -315,7 +315,7 @@ fn v1_lifecycle_one_host_call() -> Result<()> {
 fn v1_manifest_discovery() {
     for pane in [false, true] {
         for names in [false, true] {
-            let mut ready = Ready::steel(false);
+            let mut ready = Ready::fixture();
             assert!(!ready.supports("describe") && !ready.supports("describe-names"));
             if pane {
                 ready.capabilities.push("describe".into());
@@ -323,7 +323,7 @@ fn v1_manifest_discovery() {
             if names {
                 ready.capabilities.push("describe-names".into());
             }
-            let session = Session::negotiate(&Hello::new(false), ready).unwrap();
+            let session = Session::negotiate(&Hello::default(), ready).unwrap();
             assert_eq!(session.ready().supports("describe"), pane);
             assert_eq!(session.ready().supports("describe-names"), names);
         }

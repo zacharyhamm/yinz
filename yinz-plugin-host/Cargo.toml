@@ -3,10 +3,13 @@ name = "yinz-plugin-host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The yinz server's plugin host: Steel Scheme plugin loading, execution, and job queues"
+description = "The yinz server's plugin host: manifest plugin loading, execution, and job queues"
 
 [lints]
 workspace = true
+
+[features]
+runner-tests = ["yinz-plugin-protocol/test-support"]
 
 [dependencies]
 agent-proto = { path = "../default-plugins/agent-proto" }
@@ -24,7 +27,6 @@ yinz-ipc = { workspace = true }
 yinz-key-codec = { workspace = true }
 yinz-plugin-authoring = { workspace = true, features = ["worker"] }
 yinz-session = { workspace = true }
-yinz-steel = { path = "../yinz-steel" }
 yinz-storage = { workspace = true }
 yinz-runtime = { workspace = true }
 yinz-agent-runtime = { workspace = true }
@@ -59,11 +61,11 @@ close_fds = "0.3.2"
 nix = { workspace = true, features = ["fs", "hostname", "poll", "process", "signal", "socket", "term", "uio", "user"] }
 
 [dev-dependencies]
+yinz-plugin-protocol = { workspace = true, features = ["test-support"] }
 agent-service = { path = "../default-plugins/agent-service" }
 project-store = { path = "../default-plugins/project-store" }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["test-support"] }
 yinz-panes = { path = "../yinz-panes" }
-yinz-steel = { path = "../yinz-steel", features = ["test-support"] }
 yinz-bus = { path = "../yinz-bus", features = ["test-support"] }
 rusqlite = { version = "0.30", default-features = false, features = ["bundled"] }
 interprocess = { workspace = true }

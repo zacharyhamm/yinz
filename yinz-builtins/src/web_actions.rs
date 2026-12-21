@@ -683,12 +683,12 @@ fn walk_json(
             Value::Array(values) => values.len(),
             _ => 0,
         };
-        // Steel checks container width before discarding annotations.
+        // Check container width before discarding annotations.
         if budget.projection_values.saturating_add(width) > MAX_JSON_ITEMS {
             bail!("web action JSON exceeds traversal limits");
         }
     }
-    // Steel's public-row validation charges object keys and string bytes as additional visits.
+    // Public-row validation charges object keys and string bytes as additional visits.
     match value {
         Value::Object(fields) => {
             if strip_annotations {

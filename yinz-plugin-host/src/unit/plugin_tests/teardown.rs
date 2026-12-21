@@ -121,17 +121,6 @@ impl Teardown {
         *self.proxy.lock().unwrap() = Some(sender.clone());
         self.observe("proxy", h)
     }
-    pub fn pty_sender(&self) -> SenderWithContext<PtyInstruction> {
-        self.outputs.as_ref().unwrap().pty.clone()
-    }
-    pub fn server(&self) -> Sender<(ServerInstruction, ErrorContext)> {
-        self.outputs
-            .as_ref()
-            .unwrap()
-            .server
-            .clone()
-            .expect("observed server")
-    }
     pub fn discard_server(&mut self) {
         self.outputs.as_mut().unwrap().server = None;
     }
@@ -329,112 +318,7 @@ fn exit_jobs(
     }
 }
 
-use super::script_harness::Harness;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-
-#[test]
-fn malformed_wait_fails_without_collection_errors() {
-    // Exercise one caller of each builder in isolation so the bad override
-    // cannot affect other tests, and inspect the captured unwind diagnostics.
-    for test in [
-        "plugin_tests::focused_pane_commands::resize_focused_pane_plugin_command",
-        "plugin_tests::mode_and_tab_commands::switch_to_mode_plugin_command",
-        "plugin_tests::open_and_session_commands::open_file_plugin_command",
-        "plugin_tests::run_and_pipe_commands::run_command_plugin_command",
-    ] {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test])
-            .env(yinz_test_support::TIMEOUT_ENV_VAR, "5s")
-            .output()
-            .expect("run plugin fixture with a malformed wait");
-        let diagnostic = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(!output.status.success(), "{test} accepted the invalid wait");
-        assert!(
-            diagnostic.contains("YINZ_TEST_WAIT_TIMEOUT_MS must be a whole number of milliseconds")
-                && !diagnostic.contains("reply collection:"),
-            "{test} produced unexpected diagnostics: {diagnostic}"
-        );
-    }
-}
-
-fn mismatch() -> Harness {
-    let mut h = Harness::new(
-        "scm",
-        r#"
-(yinz-declare-pane)
-(define (load cfg) (yinz-command "GetPluginIds"))
-(define (render r c) "ready-for-collection")"#,
-        PermissionStatus::Granted,
-    );
-    h.witness()
-        .inject(rv::Fault::Model, Cmd::GetPluginIds, |o| o.at("Load"));
-    h.load();
-    h.rendered("ready-for-collection");
-    h.teardown
-        .as_mut()
-        .unwrap()
-        .owner
-        .wait(|r| r.first.is_some() && !r.checked.is_empty());
-    h
-}
-#[test]
-fn held_producer_preserves_failure() {
-    let mut h = mismatch();
-    let w = h.witness();
-    let prior = w.snapshot().first;
-    let owner = &mut h.teardown.as_mut().unwrap().owner;
-    let (tx, rx) = channels::bounded(1);
-    owner.expired = Some(tx);
-    owner.drain_limit = Some(Duration::from_millis(100));
-    let producer = owner.producer();
-    owner.life.handle(
-        "held",
-        std::thread::spawn(move || {
-            rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            drop(producer)
-        }),
-    );
-    let panic = catch_unwind(AssertUnwindSafe(|| h.finish())).unwrap_err();
-    let r = w.snapshot();
-    assert_eq!(r.first, prior);
-    assert_eq!(r.errors, ["recorder timeout"]);
-    assert!(r.disconnected);
-    assert_eq!(r.joined(r.id("held")), Some(true));
-    r.fault(rv::Fault::Model, panic);
-}
-#[test]
-fn mixed_failure_retains_first_mismatch() {
-    let h = mismatch();
-    let w = h.witness();
-    let prior = w.snapshot().first;
-    {
-        let _s = h.owned().owner.scope();
-        assert!(crate::response::granted(
-            &Cmd::Subscribe,
-            yinz_plugin_protocol::TypedReply::Boolean(false)
-        )
-        .is_err())
-    }
-    w.panic_plugin(Box::new("plugin panic"));
-    h.owned()
-        .observe("panic", std::thread::spawn(|| panic!("observer panic")));
-    let panic = catch_unwind(AssertUnwindSafe(|| h.finish())).unwrap_err();
-    let r = w.snapshot();
-    assert_eq!(prior, r.first);
-    assert_eq!(r.errors.len(), 2, "{r:?}");
-    assert!(r.disconnected);
-    for role in ["plugin", "panic"] {
-        assert_eq!(r.joined(r.id(role)), Some(false))
-    }
-    for role in ["slot:0", "screen", "server"] {
-        assert_eq!(r.joined(r.id(role)), Some(true))
-    }
-    assert_eq!(*panic.downcast::<&str>().unwrap(), "plugin panic");
-}
 #[test]
 fn jobs_exit_requires_join_then_disconnect() {
     for early in [false, true] {

@@ -1,8 +1,8 @@
 use super::*;
 use anyhow::{bail, ensure, Context, Result};
 
-impl Hello {
-    pub fn new(native: bool) -> Self {
+impl Default for Hello {
+    fn default() -> Self {
         Self {
             exchange_id: 1,
             versions: vec![VERSION],
@@ -14,15 +14,17 @@ impl Hello {
             host: Host {
                 name: "yinz".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
-                extensions: if native { vec![NATIVE.into()] } else { vec![] },
+                extensions: vec![],
             },
         }
     }
-    pub fn validate(&self) -> Result<bool> {
+}
+impl Hello {
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             self.exchange_id == 1
                 && self.versions == [VERSION]
-                && self.limits == Self::new(false).limits,
+                && self.limits == Self::default().limits,
             "unsupported Hello offer"
         );
         ensure!(
@@ -30,10 +32,10 @@ impl Hello {
             "missing host identity"
         );
         ensure!(
-            self.host.extensions.is_empty() || self.host.extensions == [NATIVE],
+            self.host.extensions.is_empty(),
             "unsupported host extension"
         );
-        Ok(!self.host.extensions.is_empty())
+        Ok(())
     }
     pub fn diagnostic(&self, payload: &[u8]) -> String {
         let json = serde_json::from_slice::<Json>(payload).unwrap_or_default();
@@ -60,16 +62,14 @@ impl Hello {
     }
 }
 impl Ready {
-    pub fn steel(native: bool) -> Self {
-        let mut capabilities: Vec<_> = CAPABILITIES.into_iter().map(String::from).collect();
-        if native {
-            capabilities.push(NATIVE.into())
-        }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture() -> Self {
+        let capabilities: Vec<_> = CAPABILITIES.into_iter().map(String::from).collect();
         Self {
             exchange_id: 1,
             version: VERSION,
             runner: Identity {
-                name: "steel".into(),
+                name: "fixture".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
             },
             capabilities,
@@ -110,7 +110,6 @@ impl Actor {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Expected {
     Init,
-    Bind,
     Unit,
     Frame,
     Status,
@@ -137,7 +136,7 @@ pub struct Session {
 }
 impl Session {
     pub fn negotiate(hello: &Hello, ready: Ready) -> Result<Self> {
-        let native = hello.validate()?;
+        hello.validate()?;
         ensure!(
             ready.exchange_id == 1
                 && ready.version == VERSION
@@ -153,17 +152,7 @@ impl Session {
             .capabilities
             .iter()
             .filter(|s| s.starts_with("yinz-steel-native/"));
-        ensure!(
-            extensions.next().map(String::as_str) == native.then_some(NATIVE)
-                && extensions.next().is_none(),
-            "unexpected native selection"
-        );
-        if native {
-            ensure!(
-                ready.runner == Ready::steel(true).runner,
-                "wrong native runner build"
-            )
-        }
+        ensure!(extensions.next().is_none(), "unexpected native selection");
         Ok(Self {
             ready,
             id: 1,
@@ -325,10 +314,7 @@ impl Session {
     pub fn finish_with(&mut self, f: &mut Finished, limits: PortLimits) -> Result<()> {
         let p = self.pending(f.exchange_id)?;
         ensure!(self.worker == f.busy.is_some(), "wrong busy presence");
-        if self.worker
-            && p.expected == Expected::Init
-            && !self.ready.capabilities.iter().any(|s| s == NATIVE)
-        {
+        if self.worker && p.expected == Expected::Init {
             f.validate_named(limits)?;
         } else {
             ensure!(
@@ -336,12 +322,6 @@ impl Session {
                     && matches!(f.output, Port::Text(_))
                     && matches!(f.diagnostics, Port::Text(_)),
                 "unexpected named ports"
-            );
-        }
-        if self.worker && p.expected == Expected::Init && f.worker_init.is_none() {
-            ensure!(
-                f.value.is_err(),
-                "native worker skipped evaluation checkpoint"
             );
         }
         if let (Port::Text(out), Port::Text(log)) = (&f.output, &f.diagnostics) {
@@ -354,9 +334,7 @@ impl Session {
             Ok(value) => {
                 ensure!(f.error_detail.is_none(), "detail on success");
                 let kind = match value {
-                    Value::Unit if matches!(p.expected, Expected::Init | Expected::Bind) => {
-                        p.expected
-                    },
+                    Value::Unit if matches!(p.expected, Expected::Init) => p.expected,
                     Value::Unit => Expected::Unit,
                     Value::Frame(_) | Value::Unchanged => Expected::Frame,
                     Value::Status(_) => Expected::Status,
@@ -383,7 +361,7 @@ impl Session {
         }
         if matches!(
             p.expected,
-            Expected::Init | Expected::Bind | Expected::Pane | Expected::Names
+            Expected::Init | Expected::Pane | Expected::Names
         ) {
             ensure!(
                 !f.render_requested && !f.loaded,
@@ -398,10 +376,6 @@ impl Session {
     /// A failed initialization or a forbidden exchange closes this session.
     pub fn failed(&self) -> bool {
         self.failed
-    }
-    /// Module evaluation precedes the optional native binding continuation.
-    pub fn evaluating_module(&self) -> bool {
-        self.pending.is_some_and(|p| p.expected == Expected::Init)
     }
     pub fn generation(&self) -> Option<u64> {
         self.generation
@@ -421,37 +395,10 @@ impl Session {
     /// Runner-side completion after the response was successfully flushed.
     pub fn complete_sent(&mut self, success: bool) -> Result<()> {
         let p = self.pending(self.id)?;
-        let initializing = matches!(p.expected, Expected::Init | Expected::Bind);
+        let initializing = matches!(p.expected, Expected::Init);
         self.failed = initializing && !success;
         self.completed = !initializing;
         self.pending = None;
-        Ok(())
-    }
-}
-
-impl Session {
-    fn native_init(&self) -> Result<()> {
-        ensure!(
-            self.ready.capabilities.iter().any(|s| s == NATIVE)
-                && self.worker
-                && self.pending(self.id)?.expected == Expected::Init,
-            "unexpected initialization checkpoint"
-        );
-        Ok(())
-    }
-    /// Private continuation consumes the evaluation grant and starts binding.
-    pub fn continue_init(&mut self, id: u64, next: u64) -> Result<()> {
-        self.native_init()?;
-        ensure!(
-            id == self.id && next == self.next_id()?,
-            "invalid initialization grant"
-        );
-        self.id = next;
-        self.pending = Some(Pending {
-            expected: Expected::Bind,
-            acting: false,
-            reply: false,
-        });
         Ok(())
     }
 }

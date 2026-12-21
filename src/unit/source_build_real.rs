@@ -63,6 +63,14 @@ fn build_in_real_pane(mode: &str) {
     let fixture = Fixture::new();
     let tools = fixture.root.path().join("build-tools");
     fs::create_dir(&tools).unwrap();
+    // Resolve before isolating HOME so version-manager shims keep their configured interpreter.
+    let python = Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .unwrap();
+    assert!(python.status.success(), "{python:?}");
+    let python = String::from_utf8(python.stdout).unwrap();
+    std::os::unix::fs::symlink(python.trim(), tools.join("python3")).unwrap();
     for tool in ["cargo-zigbuild", "zig", "protoc", "file", "readelf"] {
         std::os::unix::fs::symlink("/usr/bin/true", tools.join(tool)).unwrap();
     }
@@ -137,6 +145,7 @@ fn build_in_real_pane(mode: &str) {
     }
     let mut child = command
         .current_dir(environment.get_current_dir().unwrap())
+        .env("PATH", build_path)
         .env("YINZ_TEST_SOURCE_BUILD", &request_path)
         .args([
             "--exact",

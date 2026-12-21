@@ -90,10 +90,6 @@ impl ConfiguredPlugin {
 
 impl PluginBridge {
     pub(crate) fn select_plugin(&self, run: &RunPlugin) -> Result<PluginConfig> {
-        #[cfg(test)]
-        if let Some(config) = crate::steel::preparation::lookup_fixture(run) {
-            return Ok(config);
-        }
         PluginConfig::select_in(
             run,
             [

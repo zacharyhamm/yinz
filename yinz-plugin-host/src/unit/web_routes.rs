@@ -1,9 +1,5 @@
 use super::*;
 use crate::{web_requests::guest_request, ServerSession};
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
-};
 use yinz_types::web::WebAuth;
 
 #[path = "web_routes/web_actions_sdk.rs"]
@@ -90,82 +86,14 @@ fn check_error(actual: &Envelope, status: u16, code: &str, message: Option<&str>
     assert_eq!(actual, &(status, headers, body));
 }
 
-struct Steel {
-    runtime: yinz_steel::Runtime,
-    sent: Arc<Mutex<Vec<Value>>>,
-    clock: Arc<AtomicU64>,
-    refuse_timer_subscription: Arc<AtomicBool>,
-    refuse_timer: Arc<AtomicU64>,
-    id: u64,
+struct Routes {
     keys: Vec<String>,
     owns_read: bool,
 }
 
-impl Steel {
+impl Routes {
     fn new(annotations: bool) -> Self {
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let out = sent.clone();
-        let clock = Arc::new(AtomicU64::new(0));
-        let now = clock.clone();
-        let refuse_timer_subscription = Arc::new(AtomicBool::new(false));
-        let subscription_refusal = refuse_timer_subscription.clone();
-        let refuse_timer = Arc::new(AtomicU64::new(0));
-        let refusal = refuse_timer.clone();
-        let mut runtime = yinz_steel::Runtime::new_with_clocks(
-            move |_, _, command| {
-                let mut sent = out.lock().unwrap();
-                match command.as_str() {
-                    Some("GetPluginIds") => Ok(json!({"client_id":2,"plugin_id":7})),
-                    _ if ["AgentView", "HttpRespond"]
-                        .iter()
-                        .any(|name| command.get(*name).is_some()) =>
-                    {
-                        sent.push(command);
-                        Ok(Value::Null)
-                    },
-                    _ if command.get("SetTimeout").is_some() => {
-                        let remaining = refusal.load(Ordering::SeqCst);
-                        if remaining > 0 && refusal.fetch_sub(1, Ordering::SeqCst) == 1 {
-                            anyhow::bail!("fixture timer refusal");
-                        }
-                        Ok(Value::Null)
-                    },
-                    _ if command.get("Subscribe") == Some(&json!(["Timer"]))
-                        && subscription_refusal.swap(false, Ordering::SeqCst) =>
-                    {
-                        anyhow::bail!("fixture timer subscription refusal");
-                    },
-                    _ if ["HttpAssets", "HttpPublish", "Subscribe", "Unsubscribe"]
-                        .iter()
-                        .any(|name| command.get(*name).is_some()) =>
-                    {
-                        Ok(Value::Null)
-                    },
-                    _ => {
-                        sent.push(command.clone());
-                        anyhow::bail!("unexpected test command {command}")
-                    },
-                }
-            },
-            move || now.load(Ordering::SeqCst),
-            || 0,
-        )
-        .unwrap();
-        runtime.invoke("yinz-async-enter", vec![json!(2)]).unwrap();
-        let source = if annotations {
-            r#"(yinz-web-agent-app (hash) '("build.state"))"#
-        } else {
-            "(yinz-web-agent-app (hash))"
-        };
-        runtime.eval(source).unwrap();
-        assert!(sent.lock().unwrap().is_empty());
         Self {
-            runtime,
-            sent,
-            clock,
-            refuse_timer_subscription,
-            refuse_timer,
-            id: 0,
             keys: if annotations {
                 vec!["build.state".into()]
             } else {
@@ -192,103 +120,21 @@ impl Steel {
         decoded
     }
 
-    fn send(&mut self, request: &WebRequest) -> Vec<Value> {
-        self.id += 1;
-        let mut request = request.clone();
-        request.id = self.id;
-        request.deadline_ms += self.clock.load(Ordering::SeqCst) as i64;
-        self.runtime
-            .web(guest_request(
-                &request,
-                None,
-                &ServerSession::Fixed("test".into()),
-            ))
-            .unwrap();
-        self.take_commands()
-    }
-
-    fn take_commands(&self) -> Vec<Value> {
-        std::mem::take(&mut *self.sent.lock().unwrap())
-    }
-
-    fn response(&self, commands: Vec<Value>) -> Envelope {
-        assert_eq!(commands.len(), 1, "{commands:?}");
-        let response = &commands[0]["HttpRespond"];
-        assert_eq!(response["request_id"], self.id);
-        let normalized: Value =
-            serde_json::from_str(response["response"].as_str().unwrap()).unwrap();
-        (
-            normalized["status"].as_u64().unwrap() as u16,
-            normalized["headers"].as_object().unwrap().clone(),
-            serde_json::from_str(normalized["body"].as_str().unwrap()).unwrap(),
-        )
-    }
-
-    fn view(&mut self, request: &WebRequest) -> (Value, Value) {
-        let commands = self.send(request);
-        assert_eq!(commands.len(), 1, "{request:?}: {commands:?}");
-        let view = &commands[0]["AgentView"];
-        let op = serde_json::from_str(view["request"].as_str().unwrap()).unwrap();
-        (view["id"].clone(), op)
-    }
-
-    fn reply(&mut self, id: Value, reply: Value) -> Envelope {
-        self.runtime.update(json!({"CustomMessage":["agent-view-response",json!({"id":id,"reply":reply}).to_string()]})).unwrap();
-        self.response(self.take_commands())
-    }
-
     fn accepted(&mut self, request: &WebRequest, op: &str) -> Value {
         let rust = self.decode(request).unwrap();
-        let (id, steel) = self.view(request);
-        assert_eq!(rust, steel, "{request:?}");
         assert_eq!(rust["op"], op);
-        assert!(
-            self.reply(
-                id,
-                json!({"error":{"code":"not_found","message":"fixture target"}})
-            )
-            .0 == 404
-        );
         rust
     }
 
     fn rejected(&mut self, request: &WebRequest, status: u16, code: &str, message: Option<&str>) {
         let rust = envelope(self.decode(request).unwrap_err());
         check_error(&rust, status, code, message, false);
-        let commands = self.send(request);
-        assert_eq!(rust, self.response(commands), "{request:?}");
     }
 
     fn invalid(&mut self, request: &WebRequest, message: &str) {
         self.rejected(request, 400, "invalid", Some(message));
     }
-
-    fn early_rejection(
-        &mut self,
-        request: &WebRequest,
-        native_parse_error: bool,
-        message: &str,
-        reply: Value,
-        status: u16,
-    ) {
-        let rust = envelope(self.decode(request).unwrap_err());
-        check_error(&rust, 400, "invalid", Some(message), false);
-        let (id, operation) = self.view(request);
-        assert_eq!(
-            Operation::parse(&operation.to_string()).is_err(),
-            native_parse_error
-        );
-        let expected_error = reply.get("error").cloned();
-        let actual = self.reply(id, reply);
-        assert_eq!(actual.0, status);
-        if let Some(error) = expected_error {
-            assert_eq!(actual.2, json!({"error":error}));
-        } else {
-            assert_eq!(actual.2["response"]["outcome"], "rejected");
-        }
-    }
 }
-
 fn standard_routes() -> [(WebRequest, &'static str, Option<&'static str>); 27] {
     let submission = json!({"agent":agent(),"submission_id":"retry"});
     let launch_submission = json!({"agent":agent(),"submission_id":format!("{TOKEN}.retry")});
@@ -451,9 +297,9 @@ fn standard_routes() -> [(WebRequest, &'static str, Option<&'static str>); 27] {
 
 #[test]
 fn all_routes_and_methods() {
-    let mut steel = Steel::new(true);
+    let mut routes = Routes::new(true);
     for (mut request, op, missing) in standard_routes() {
-        let value = steel.accepted(&request, op);
+        let value = routes.accepted(&request, op);
         if matches!(op, "list" | "history") {
             assert_eq!(value["pane_annotation_keys"], json!(["build.state"]));
         } else {
@@ -464,42 +310,42 @@ fn all_routes_and_methods() {
         }
         assert!(value.get("input").is_none());
         request.path.push('/');
-        assert_eq!(steel.accepted(&request, op), value);
+        assert_eq!(routes.accepted(&request, op), value);
         let mut wrong = request.clone();
         wrong.method = if request.method == WebMethod::Get {
             request.method = WebMethod::Head;
-            assert_eq!(steel.accepted(&request, op), value);
+            assert_eq!(routes.accepted(&request, op), value);
             WebMethod::Post
         } else {
             wrong.method = WebMethod::Head;
-            steel.rejected(&wrong, 405, "method_not_allowed", None);
+            routes.rejected(&wrong, 405, "method_not_allowed", None);
             WebMethod::Get
         };
         wrong.body = Some("{".into());
-        steel.rejected(&wrong, 405, "method_not_allowed", None);
+        routes.rejected(&wrong, 405, "method_not_allowed", None);
 
         let mut bad = request.clone();
         if request.method == WebMethod::Post {
             let mut body: Value = serde_json::from_str(bad.body.as_deref().unwrap()).unwrap();
             body["pane_annotation_keys"] = json!(["forged"]);
             bad.body = Some(body.to_string());
-            steel.invalid(&bad, "unknown parameter");
+            routes.invalid(&bad, "unknown parameter");
             bad.body = Some("{}".into());
         } else {
             bad.query
                 .push(("pane_annotation_keys".into(), "forged".into()));
-            steel.invalid(&bad, "unknown parameter");
+            routes.invalid(&bad, "unknown parameter");
             bad.query.clear();
         }
         if let Some(message) = missing {
-            steel.invalid(&bad, message);
+            routes.invalid(&bad, message);
         }
     }
 
     let mut decoded = get("/%61pi/agents/", &[]);
     decoded.segments[0] = "api".into();
     assert_eq!(
-        steel.accepted(&decoded, "list")["pane_annotation_keys"],
+        routes.accepted(&decoded, "list")["pane_annotation_keys"],
         json!(["build.state"])
     );
     for path in [
@@ -508,17 +354,17 @@ fn all_routes_and_methods() {
         "/prefix/api/agents",
         "/api/Agents",
     ] {
-        steel.rejected(&get(path, &[]), 404, "not_found", None);
+        routes.rejected(&get(path, &[]), 404, "not_found", None);
     }
     assert_eq!(
-        Steel::new(false).accepted(&get("/api/agents", &[]), "list"),
+        Routes::new(false).accepted(&get("/api/agents", &[]), "list"),
         json!({"op":"list"})
     );
 }
 
 #[test]
 fn paging_and_query_bounds() {
-    let mut steel = Steel::new(false);
+    let mut routes = Routes::new(false);
     let cursor = r#"{"created_at_ms":-377705116800000,"revision":2}"#;
     let null_cursor = r#"{"created_at_ms":null,"revision":3}"#;
     let scope = r#"{"start":null,"end":null,"worker":null}"#;
@@ -531,7 +377,7 @@ fn paging_and_query_bounds() {
     ] {
         let mut query = query;
         query.insert(0, ("run", "r"));
-        steel.accepted(&get("/api/history", &query), "history");
+        routes.accepted(&get("/api/history", &query), "history");
     }
     for (query, message) in [
         (
@@ -567,11 +413,11 @@ fn paging_and_query_bounds() {
     ] {
         let mut query = query;
         query.insert(0, ("run", "r"));
-        steel.invalid(&get("/api/history", &query), message);
+        routes.invalid(&get("/api/history", &query), message);
     }
     let last = r#"{"created_at_ms":0,"revision":"old","revision":2}"#;
     assert_eq!(
-        steel.accepted(
+        routes.accepted(
             &get("/api/history", &[("run", "r"), ("before", last)]),
             "history"
         )["before"],
@@ -588,13 +434,13 @@ fn paging_and_query_bounds() {
         r#"{"created_at_ms":null,"revision":1,"extra":true}"#,
         "null",
     ] {
-        steel.invalid(
+        routes.invalid(
             &get("/api/history", &[("run", "r"), ("before", bad)]),
             "invalid before",
         );
     }
     let max_time = r#"{"created_at_ms":253402300799999,"revision":9223372036854775806}"#;
-    steel.accepted(
+    routes.accepted(
         &get("/api/history", &[("run", "r"), ("before", max_time)]),
         "history",
     );
@@ -610,13 +456,13 @@ fn paging_and_query_bounds() {
         "00000000000000000001",
         "1\n",
     ] {
-        steel.invalid(
+        routes.invalid(
             &get("/api/hit", &[("run", "r"), ("revision", bad)]),
             "invalid revision",
         );
     }
     assert_eq!(
-        steel.accepted(
+        routes.accepted(
             &get(
                 "/api/event",
                 &[("run", "r"), ("revision", "0000000000000000001")]
@@ -626,18 +472,18 @@ fn paging_and_query_bounds() {
         1
     );
     let run = [("run", "r")];
-    steel.invalid(
+    routes.invalid(
         &get("/api/tools", &run),
         "tools requires exactly one of revisions or range",
     );
-    steel.invalid(
+    routes.invalid(
         &get(
             "/api/tools",
             &[run[0], ("revisions", "1"), ("range", scope)],
         ),
         "tools requires exactly one of revisions or range",
     );
-    steel.invalid(
+    routes.invalid(
         &get(
             "/api/tools",
             &[run[0], ("revisions", "1"), ("before", cursor)],
@@ -645,13 +491,13 @@ fn paging_and_query_bounds() {
         "before requires range",
     );
     for bad in ["0", "", ",", "1,", "1, 2", &vec!["1"; 31].join(",")] {
-        steel.invalid(
+        routes.invalid(
             &get("/api/tools", &[run[0], ("revisions", bad)]),
             "invalid revisions",
         );
     }
     assert_eq!(
-        steel.accepted(
+        routes.accepted(
             &get(
                 "/api/tools",
                 &[run[0], ("revisions", &vec!["2"; 30].join(","))]
@@ -665,7 +511,7 @@ fn paging_and_query_bounds() {
         r#"{"start":null,"end":null,"worker":""}"#,
         r#"{"start":3,"end":null,"worker":null}"#,
     ] {
-        steel.invalid(
+        routes.invalid(
             &get("/api/tools", &[run[0], ("range", bad)]),
             "invalid range",
         );
@@ -674,7 +520,7 @@ fn paging_and_query_bounds() {
         scope.to_owned(),
         format!(r#"{{"start":{null_cursor},"end":{cursor},"worker":"w"}}"#),
     ] {
-        steel.accepted(
+        routes.accepted(
             &get(
                 "/api/tools",
                 &[run[0], ("range", &range), ("before", cursor)],
@@ -684,19 +530,16 @@ fn paging_and_query_bounds() {
     }
     for end in [null_cursor, r#"{"created_at_ms":null,"revision":2}"#] {
         let range = format!(r#"{{"start":{null_cursor},"end":{end},"worker":null}}"#);
-        steel.early_rejection(
+        routes.invalid(
             &get("/api/tools", &[run[0], ("range", &range)]),
-            true,
             "range endpoints must be ordered",
-            json!({"error":{"code":"invalid","message":"range endpoints must be ordered"}}),
-            400,
         );
     }
 }
 
 #[test]
 fn post_media_json_and_depth_precedence() {
-    let mut steel = Steel::new(false);
+    let mut routes = Routes::new(false);
     let path = "/api/agent/focus";
     let normal = json!({"agent":agent()});
     let mut media = post(path, normal.clone());
@@ -704,39 +547,39 @@ fn post_media_json_and_depth_precedence() {
         .headers
         .insert(0, ("content-type".into(), "text/plain".into()));
     media.headers[1].1 = " Application/JSON ; charset=UTF-8".into();
-    steel.accepted(&media, "focus");
+    routes.accepted(&media, "focus");
     media.headers.reverse();
-    steel.rejected(&media, 400, "bad_json", None);
+    routes.rejected(&media, 400, "bad_json", None);
     media.headers.clear();
-    steel.rejected(&media, 400, "bad_json", None);
+    routes.rejected(&media, 400, "bad_json", None);
     let mut absent = raw(path, "");
     absent.body = None;
-    steel.rejected(&absent, 400, "bad_json", None);
+    routes.rejected(&absent, 400, "bad_json", None);
     let arrays = |depth: usize| format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
     let objects = |depth: usize| format!("{}null{}", r#"{"x":"#.repeat(depth), "}".repeat(depth));
 
     for body in ["", "{", "{} {}", &arrays(128), &format!("{}x", arrays(65))] {
-        steel.rejected(&raw(path, body), 400, "bad_json", None);
+        routes.rejected(&raw(path, body), 400, "bad_json", None);
     }
     for body in ["null", "3", "[]", &arrays(64)] {
-        steel.invalid(&raw(path, body), "request body must be a JSON object");
+        routes.invalid(&raw(path, body), "request body must be a JSON object");
     }
-    steel.rejected(&raw(path, arrays(65)), 500, "internal", None);
+    routes.rejected(&raw(path, arrays(65)), 500, "internal", None);
 
     for nested in [arrays(63), objects(63)] {
-        steel.invalid(
+        routes.invalid(
             &raw(path, format!(r#"{{"x":1,"x":{nested}}}"#)),
             "duplicate field",
         );
     }
     for nested in [arrays(64), objects(64)] {
-        steel.rejected(
+        routes.rejected(
             &raw(path, format!(r#"{{"x":1,"x":{nested}}}"#)),
             500,
             "internal",
             None,
         );
-        steel.invalid(
+        routes.invalid(
             &raw(path, format!(r#"{{"x":{nested},"x":1}}"#)),
             "duplicate field",
         );
@@ -745,13 +588,12 @@ fn post_media_json_and_depth_precedence() {
         r#"{"agent":[],"\u0061gent":{}}"#,
         r#"{"stuff":[{"x":1,"\u0078":2}]}"#,
     ] {
-        steel.invalid(&raw(path, body), "duplicate field");
+        routes.invalid(&raw(path, body), "duplicate field");
     }
     let mixed = raw(path, r#"{"agent":null,"unknown":true}"#);
     let rust = envelope(decode(&mixed, &[], true).unwrap_err());
-    let commands = steel.send(&mixed);
-    let legacy = steel.response(commands);
-    for result in [rust, legacy] {
+    {
+        let result = rust;
         let message = result.2["error"]["message"].as_str().unwrap();
         assert!(["invalid agent", "unknown parameter"].contains(&message));
         check_error(&result, 400, "invalid", Some(message), false);
@@ -759,8 +601,8 @@ fn post_media_json_and_depth_precedence() {
 
     let body = normal.to_string();
     let padding = " ".repeat(MAX_REQUEST_BODY - body.len());
-    steel.accepted(&raw(path, format!("{body}{padding}")), "focus");
-    // This request would be blocked by the listener before reaching the Steel app.
+    routes.accepted(&raw(path, format!("{body}{padding}")), "focus");
+    // This request would be blocked by the listener before reaching the Routes app.
     check_error(
         &envelope(decode(&raw(path, format!("{body}{padding} ")), &[], true).unwrap_err()),
         400,
@@ -772,7 +614,7 @@ fn post_media_json_and_depth_precedence() {
 
 #[test]
 fn input_bounds_and_post_shapes() {
-    let mut steel = Steel::new(false);
+    let mut routes = Routes::new(false);
     for (field, limit, stem) in [
         ("run", 512, "/api/history"),
         ("query", 1024, "/api/history"),
@@ -787,12 +629,12 @@ fn input_bounds_and_post_shapes() {
             };
             get(stem, &query)
         };
-        steel.accepted(&query(&text), "history");
-        steel.invalid(&query(&(text + "é")), &format!("invalid {field}"));
+        routes.accepted(&query(&text), "history");
+        routes.invalid(&query(&(text + "é")), &format!("invalid {field}"));
     }
     let path = "é".repeat(2048);
-    steel.accepted(&post("/api/file", json!({"run":"r","path":path})), "file");
-    steel.invalid(
+    routes.accepted(&post("/api/file", json!({"run":"r","path":path})), "file");
+    routes.invalid(
         &post("/api/file", json!({"run":"r","path":path+"x"})),
         "invalid path",
     );
@@ -802,16 +644,16 @@ fn input_bounds_and_post_shapes() {
             json!({"agent":agent(),"text":text,"submission_id":id}),
         )
     };
-    steel.accepted(&prompt("é".repeat(16384), "x".repeat(64)), "prompt");
-    steel.invalid(
+    routes.accepted(&prompt("é".repeat(16384), "x".repeat(64)), "prompt");
+    routes.invalid(
         &prompt("é".repeat(16384) + "x", "id".into()),
         "invalid text",
     );
     for bad in ["", " \t\n", "a\r", "a\u{85}"] {
-        steel.invalid(&prompt(bad.into(), "id".into()), "invalid text");
+        routes.invalid(&prompt(bad.into(), "id".into()), "invalid text");
     }
     for bad in ["", "ä", "a b", &"x".repeat(65)] {
-        steel.invalid(&prompt("text".into(), bad.into()), "invalid submission_id");
+        routes.invalid(&prompt("text".into(), bad.into()), "invalid submission_id");
     }
     let dupe = |id: String| {
         post(
@@ -819,8 +661,8 @@ fn input_bounds_and_post_shapes() {
             json!({"agent":agent(),"submission_id":id}),
         )
     };
-    steel.accepted(&dupe(format!("{TOKEN}.{}", "x".repeat(91))), "dupe");
-    steel.invalid(&dupe("x".repeat(129)), "invalid submission_id");
+    routes.accepted(&dupe(format!("{TOKEN}.{}", "x".repeat(91))), "dupe");
+    routes.invalid(&dupe("x".repeat(129)), "invalid submission_id");
     let launch = |checkout: Value, group: Value| {
         post(
             "/api/agent/launch",
@@ -830,21 +672,18 @@ fn input_bounds_and_post_shapes() {
         )
     };
     let checkout = json!({"type":"existing","path":"/tmp/checkout"});
-    steel.accepted(&launch(checkout.clone(), json!(u32::MAX)), "launch");
+    routes.accepted(&launch(checkout.clone(), json!(u32::MAX)), "launch");
     for bad in [json!(-1), json!(4294967296u64), json!(0.0), Value::Null] {
-        steel.invalid(&launch(checkout.clone(), bad), "invalid group");
+        routes.invalid(&launch(checkout.clone(), bad), "invalid group");
     }
-    steel.early_rejection(
+    routes.invalid(
         &launch(json!({"type":"existing","path":"relative"}), json!(0)),
-        true,
         "Choose an absolute checkout path",
-        json!({"error":{"code":"invalid","message":"Choose an absolute checkout path"}}),
-        400,
     );
 
     for lines in [json!(1), json!(200)] {
         assert_eq!(
-            steel.accepted(
+            routes.accepted(
                 &post("/api/agent/screen", json!({"agent":agent(),"lines":lines})),
                 "screen"
             )["lines"],
@@ -852,17 +691,17 @@ fn input_bounds_and_post_shapes() {
         );
     }
     for lines in [json!(0), json!(201), json!(80.0), Value::Null] {
-        steel.invalid(
+        routes.invalid(
             &post("/api/agent/screen", json!({"agent":agent(),"lines":lines})),
             "invalid lines",
         );
     }
-    steel.invalid(
+    routes.invalid(
         &post("/api/agent/keys", json!({"agent":agent()})),
         "required field is missing",
     );
     for keys in [json!([]), json!(["ctrl-c"]), json!(vec!["y"; 9])] {
-        steel.invalid(
+        routes.invalid(
             &post("/api/agent/keys", json!({"agent":agent(),"keys":keys})),
             "invalid keys",
         );
@@ -872,13 +711,13 @@ fn input_bounds_and_post_shapes() {
         json!({"id":"a","kind":"codex","session_id":"s","host":"x"}),
         json!({"id":" ","kind":"codex","session_id":"s"}),
     ] {
-        steel.invalid(
+        routes.invalid(
             &post("/api/agent/focus", json!({"agent":bad})),
             "invalid agent",
         );
     }
     let terminal = |after: Value| post("/api/agent/term", json!({"agent":agent(),"after":after}));
-    assert!(steel
+    assert!(routes
         .accepted(
             &post("/api/agent/term", json!({"agent":agent()})),
             "terminal"
@@ -886,7 +725,7 @@ fn input_bounds_and_post_shapes() {
         .get("after")
         .is_none());
     for bad in [Value::Null, json!("")] {
-        steel.invalid(&terminal(bad), "invalid after");
+        routes.invalid(&terminal(bad), "invalid after");
     }
 
     for request in [
@@ -911,13 +750,6 @@ fn input_bounds_and_post_shapes() {
             json!(0),
         ),
     ] {
-        let (id, operation) = steel.view(&request);
-        let error = Operation::parse(&operation.to_string()).unwrap_err();
-        let legacy = steel.reply(
-            id,
-            json!({"error":{"code":error.code,"message":error.message}}),
-        );
-        assert_eq!(legacy.0, 400);
         check_error(
             &envelope(decode(&request, &[], true).unwrap_err()),
             400,
@@ -930,7 +762,7 @@ fn input_bounds_and_post_shapes() {
 
 #[test]
 fn encoded_operation_limit_and_agent_errors() {
-    let mut steel = Steel::new(false);
+    let mut routes = Routes::new(false);
     for (prefix, lines, size) in [
         ("x", 32719, 65535),
         ("xx", 32719, 65536),
@@ -945,14 +777,14 @@ fn encoded_operation_limit_and_agent_errors() {
         assert!(request.body.as_ref().unwrap().len() <= MAX_REQUEST_BODY);
         assert!(text.len() <= 32768);
         if size <= 65536 {
-            assert_eq!(steel.accepted(&request, "prompt"), operation);
+            assert_eq!(routes.accepted(&request, "prompt"), operation);
         } else {
-            steel.rejected(&request, 502, "failed", Some("Agent view failed"));
+            routes.rejected(&request, 502, "failed", Some("Agent view failed"));
         }
     }
     let focus = post("/api/agent/focus", json!({"agent":agent()}));
     let list = get("/api/agents", &[]);
-    for (request, op, code, status, retry) in [
+    for (_request, op, code, status, retry) in [
         (&focus, "focus", "unavailable", 409, false),
         (&list, "list", "unavailable", 503, true),
         (&list, "list", "paused", 503, true),
@@ -967,19 +799,10 @@ fn encoded_operation_limit_and_agent_errors() {
         (&list, "list", "invalid", 400, false),
         (&list, "list", "failed", 502, false),
     ] {
-        let (id, _) = steel.view(request);
-        let actual = steel.reply(id, json!({"error":{"code":code,"message":"native detail"}}));
+        let actual = envelope(agent_error(op, ViewFailure::Native(code, "native detail")));
         check_error(&actual, status, code, Some("native detail"), retry);
-        assert_eq!(
-            envelope(agent_error(op, ViewFailure::Native(code, "native detail"))),
-            actual
-        );
     }
-
-    steel.view(&focus);
-    steel.clock.store(40_000, Ordering::SeqCst);
-    steel.runtime.update(json!({"Timer":0.0})).unwrap();
-    let actual = steel.response(steel.take_commands());
+    let actual = envelope(agent_error("focus", ViewFailure::Timeout));
     check_error(
         &actual,
         503,
@@ -987,25 +810,7 @@ fn encoded_operation_limit_and_agent_errors() {
         Some("Agent view timed out"),
         true,
     );
-    assert_eq!(envelope(agent_error("focus", ViewFailure::Timeout)), actual);
-
-    // Cancel the real view deferred while allowing its web response observer to run.
-    steel
-        .runtime
-        .eval(
-            r#"
-        (define original-agent-view yinz-agent-view)
-        (define captured-view #f)
-        (set! yinz-agent-view (lambda (request)
-           (set! captured-view (original-agent-view request))
-           captured-view))
-    "#,
-        )
-        .unwrap();
-    steel.view(&focus);
-    steel.runtime.eval("(yinz-cancel! captured-view)").unwrap();
-    steel.runtime.invoke("yinz-async-poll", vec![]).unwrap();
-    let actual = steel.response(steel.take_commands());
+    let actual = envelope(agent_error("focus", ViewFailure::Cancel));
     check_error(
         &actual,
         503,
@@ -1013,12 +818,11 @@ fn encoded_operation_limit_and_agent_errors() {
         Some("Agent view was cancelled"),
         true,
     );
-    assert_eq!(envelope(agent_error("focus", ViewFailure::Cancel)), actual);
 }
 
 #[test]
 fn terminal_prompt_and_fork_early_rejections() {
-    let mut steel = Steel::new(false);
+    let mut routes = Routes::new(false);
     let input = |data: Value| {
         post(
             "/api/agent/term/input",
@@ -1032,7 +836,7 @@ fn terminal_prompt_and_fork_early_rejections() {
         json!({"mouse":"G1s8MDsxOzJN"}),
         json!({"mouse":"G1s8MDswOzBN"}),
     ] {
-        steel.accepted(&input(valid), "terminal_input");
+        routes.accepted(&input(valid), "terminal_input");
     }
     for bad in [
         json!("bad base64"),
@@ -1040,13 +844,7 @@ fn terminal_prompt_and_fork_early_rejections() {
         json!({"mouse":"YQ=="}),
         json!({"mouse":"G1tNICEhYQ=="}),
     ] {
-        steel.early_rejection(
-            &input(bad),
-            false,
-            "invalid data",
-            json!({"ok":{"response":{"outcome":"rejected"}}}),
-            200,
-        );
+        routes.invalid(&input(bad), "invalid data");
     }
     let answer = |agent: Value, submission: Value| {
         post(
@@ -1056,8 +854,8 @@ fn terminal_prompt_and_fork_early_rejections() {
     };
     let permission = json!({"token":TOKEN,"decision":"allow"});
     let claude = json!({"id":"a","kind":"claude","session_id":"s"});
-    steel.accepted(&answer(claude, permission), "answer_question");
-    steel.accepted(
+    routes.accepted(&answer(claude, permission), "answer_question");
+    routes.accepted(
         &answer(
             agent(),
             json!({"token":TOKEN,"answers":[{"id":"color","choices":[],"text":"blue"}]}),
@@ -1070,40 +868,27 @@ fn terminal_prompt_and_fork_early_rejections() {
         json!([{"id":"color","choices":[0,0]}]),
         json!([{"id":"color","choices":[]}]),
     ] {
-        steel.early_rejection(
+        routes.invalid(
             &answer(agent(), json!({"token":TOKEN,"answers":answers})),
-            false,
             message,
-            json!({"error":{"code":"invalid","message":message}}),
-            400,
         );
     }
-    steel.early_rejection(
+    routes.invalid(
         &answer(
             json!({"id":"a","kind":"claude","session_id":"s"}),
             json!({"token":TOKEN,"answers":[{"id":"color","choices":[0],"text":" \t"}]}),
         ),
-        false,
         "Enter text for the custom answer or clear it if you selected a choice.",
-        json!({"error":{"code":"invalid","message":message}}),
-        400,
     );
     let fork = post(
         "/api/agent/fork",
         json!({"agent":agent(),"kind":"codex","submission_id":format!("{TOKEN}.retry")}),
     );
     let message = "Choose a different provider";
-    steel.early_rejection(
-        &fork,
-        false,
-        message,
-        json!({"error":{"code":"invalid","message":message}}),
-        400,
-    );
+    routes.invalid(&fork, message);
 
-    steel.runtime.eval(r#"(yinz-web-route "POST" "/api/agent/term" (lambda (_) (yinz-web-error 403 "read_only")))"#).unwrap();
-    steel.owns_read = false;
-    steel.rejected(
+    routes.owns_read = false;
+    routes.rejected(
         &raw("/api/agent/term/stream", "{"),
         403,
         "stream_refused",
@@ -1113,7 +898,7 @@ fn terminal_prompt_and_fork_early_rejections() {
 
 #[test]
 fn launch_admission_checks_stateless_inputs() {
-    let mut steel = Steel::new(false);
+    let mut routes = Routes::new(false);
     let qualified = format!("{TOKEN}.retry");
     let launch = |id: &str, kind: &str, checkout: Value| {
         post(
@@ -1140,8 +925,6 @@ fn launch_admission_checks_stateless_inputs() {
         )
     };
     let existing = json!({"type":"existing","path":"/tmp/checkout"});
-    let unknown = json!({"error":{"code":"launch_unknown","message":"No launch receipt"}});
-    let restarted = json!({"error":{"code":"target_changed","message":"The server restarted after this launch."}});
     for bad in [
         "retry".to_owned(),
         TOKEN.to_owned(),
@@ -1157,55 +940,40 @@ fn launch_admission_checks_stateless_inputs() {
             dupe(&bad),
             fork(&bad, "claude"),
         ] {
-            steel.early_rejection(
-                &request,
-                false,
-                "Use a server-qualified launch submission ID.",
-                unknown.clone(),
-                503,
-            );
+            routes.invalid(&request, "Use a server-qualified launch submission ID.");
         }
-        steel.early_rejection(
+        routes.invalid(
             &status(&bad),
-            false,
             "Use a server-qualified launch submission ID.",
-            restarted.clone(),
-            409,
         );
     }
     // The decoder forwards the original ID so the native owner can check receipts or staleness.
-    steel.accepted(&dupe(&format!("{TOKEN}.")), "dupe");
+    routes.accepted(&dupe(&format!("{TOKEN}.")), "dupe");
     for (request, op) in [
         (launch(&qualified, "codex", existing.clone()), "launch"),
         (dupe(&qualified), "dupe"),
         (fork(&qualified, "custom_provider-2"), "fork"),
         (status(&qualified), "launch_status"),
     ] {
-        assert_eq!(steel.accepted(&request, op)["submission_id"], qualified);
+        assert_eq!(routes.accepted(&request, op)["submission_id"], qualified);
     }
 
-    let unavailable = json!({"error":{"code":"invalid","message":"Choose an offered provider"}});
     for kind in ["bad kind", "Codex", &"a".repeat(33)] {
         for request in [
             launch(&qualified, kind, existing.clone()),
             fork(&qualified, kind),
         ] {
-            steel.early_rejection(
-                &request,
-                false,
-                "Choose an offered provider.",
-                unavailable.clone(),
-                400,
-            );
+            routes.invalid(&request, "Choose an offered provider.");
         }
     }
 
-    steel.early_rejection(
-        &launch(&qualified, "codex", json!({"type":"existing","path":"/tmp/bad\u{0}checkout"})),
-        false,
+    routes.invalid(
+        &launch(
+            &qualified,
+            "codex",
+            json!({"type":"existing","path":"/tmp/bad\u{0}checkout"}),
+        ),
         "Choose a valid absolute checkout path.",
-        json!({"error":{"code":"invalid","message":"Selected worktree no longer belongs to this project"}}),
-        400,
     );
     let branch = |name| launch(&qualified, "codex", json!({"type":"new","branch":name}));
     for valid in [
@@ -1217,7 +985,7 @@ fn launch_admission_checks_stateless_inputs() {
         "\u{2003}topic\u{2003}",
     ] {
         assert_eq!(
-            steel.accepted(&branch(valid), "launch")["checkout"]["branch"],
+            routes.accepted(&branch(valid), "launch")["checkout"]["branch"],
             valid
         );
     }
@@ -1234,30 +1002,21 @@ fn launch_admission_checks_stateless_inputs() {
         "a b",
         "a\\b",
     ] {
-        steel.early_rejection(
-            &branch(bad),
-            false,
-            "Enter a valid Git branch name.",
-            json!({"error":{"code":"invalid","message":"Git rejected the branch"}}),
-            400,
-        );
+        routes.invalid(&branch(bad), "Enter a valid Git branch name.");
     }
 }
 
 #[test]
 fn file_and_move_admission_leave_live_checks_to_owners() {
-    let mut steel = Steel::new(false);
+    let mut routes = Routes::new(false);
     let file = |path| post("/api/file", json!({"run":"r","path":path}));
     for valid in ["./notes.txt", "/tmp/run/notes.txt"] {
-        steel.accepted(&file(valid), "file");
+        routes.accepted(&file(valid), "file");
     }
     for bad in ["../notes.txt", "a/../notes.txt", "/tmp/../notes.txt", "."] {
-        steel.early_rejection(
+        routes.invalid(
             &file(bad),
-            false,
             "Choose a file inside the run’s working directory.",
-            json!({"error":{"code":"not_found","message":"Could not open the file in this run’s working directory."}}),
-            404,
         );
     }
     let move_tab = |incarnation| {
@@ -1266,21 +1025,15 @@ fn file_and_move_admission_leave_live_checks_to_owners() {
             json!({"agent":agent(),"destination":{"type":"tab","group":0,"tab":1,"incarnation":incarnation}}),
         )
     };
-    steel.accepted(&move_tab(TOKEN), "move");
+    routes.accepted(&move_tab(TOKEN), "move");
     for bad in ["not-a-uuid"].into_iter().chain(UNISSUABLE_INCARNATIONS) {
-        steel.early_rejection(
-            &move_tab(bad),
-            false,
-            "Invalid destination tab incarnation.",
-            json!({"error":{"code":"unavailable","message":"Destination changed. Refresh destinations and choose again."}}),
-            503,
-        );
+        routes.invalid(&move_tab(bad), "Invalid destination tab incarnation.");
     }
 }
 
 #[test]
 fn question_admission_checks_token_variant_and_typed_size() {
-    let mut steel = Steel::new(false);
+    let mut routes = Routes::new(false);
     let answer = |agent, submission| {
         post(
             "/api/agent/question/answer",
@@ -1288,36 +1041,26 @@ fn question_admission_checks_token_variant_and_typed_size() {
         )
     };
     let claude = json!({"id":"a","kind":"claude","session_id":"s"});
-    let invalid = json!({"error":{"code":"invalid","message":"Choose a valid response for the open prompt."}});
-    steel.early_rejection(
+    routes.invalid(
         &answer(
             agent(),
             json!({"token":"not-a-uuid","answers":[{"id":"color","choices":[0]}]}),
         ),
-        false,
         "Invalid prompt token.",
-        json!({"error":{"code":"question_closed","message":"This prompt has closed."}}),
-        409,
     );
-    steel.early_rejection(
+    routes.invalid(
         &answer(agent(), json!({"token":TOKEN,"decision":"allow"})),
-        false,
         "Only Claude supports permission responses.",
-        invalid.clone(),
-        400,
     );
     let submission = json!({"token":TOKEN,"answers":[{"id":"color","choices":[0]}]});
-    steel.early_rejection(
+    routes.invalid(
         &answer(
             json!({"id":"a","kind":"pi","session_id":"s"}),
             submission.clone(),
         ),
-        false,
         "Only Claude and Codex support question responses.",
-        json!({"error":{"code":"target_changed","message":"Agent or run changed"}}),
-        409,
     );
-    steel.accepted(&answer(claude.clone(), submission), "answer_question");
+    routes.accepted(&answer(claude.clone(), submission), "answer_question");
 
     let mut answers: Vec<_> = (0..12)
         .map(|index| json!({"id":format!("choice-{index}"),"choices":[0]}))
@@ -1332,14 +1075,11 @@ fn question_admission_checks_token_variant_and_typed_size() {
         assert_eq!(serde_json::to_vec(&typed).unwrap().len(), size);
         let request = answer(claude.clone(), submission.clone());
         if size == 65_536 {
-            steel.accepted(&request, "answer_question");
+            routes.accepted(&request, "answer_question");
         } else {
-            steel.early_rejection(
+            routes.invalid(
                 &request,
-                false,
                 "Answers exceed 64 KiB. Shorten the text and try again.",
-                invalid.clone(),
-                400,
             );
         }
     }

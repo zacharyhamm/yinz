@@ -1803,8 +1803,8 @@ fn ordinary_remote_probe_batches_retry_and_publish_locations() {
 
 fn probe_reply(host: &str, cwd: &str, metadata: &str) -> super::runtime_parity::Reply {
     json_reply(json!({"host":host,"cwd":cwd,"exit_code":0,
-        "metadata":yinz_steel::binary::encode(metadata.as_bytes()).unwrap(),
-        "config":yinz_steel::binary::encode(&[]).unwrap()}))
+        "metadata":yinz_types::compact_bytes::encode(metadata.as_bytes()).unwrap(),
+        "config":yinz_types::compact_bytes::encode(&[]).unwrap()}))
 }
 
 use yinz_plugin_sdk::{

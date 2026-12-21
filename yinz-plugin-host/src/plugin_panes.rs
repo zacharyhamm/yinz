@@ -394,7 +394,7 @@ pub(crate) fn send_effects(senders: &ThreadSenders, effects: Vec<PaneEffect>) {
 }
 
 /// One line of `error` for a notification, saying what went wrong rather than what was being
-/// attempted: the message under a Steel diagnostic's carets, else the first line of the root
+/// attempted: the message under a runner diagnostic's carets, else the first line of the root
 /// cause of an `anyhow` chain (`Caused by:`), else the first line. Crash reports end their
 /// lines with `\n\r` for the pane they were written for, so carriage returns are not text.
 fn summary(error: &str) -> &str {

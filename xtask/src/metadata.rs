@@ -180,19 +180,6 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-test-support",
         ],
     ),
-    (
-        "yinz-steel",
-        &[
-            "yinz-runtime",
-            "yinz-test-support",
-            "yinz-config",
-            "yinz-tile",
-            "yinz-tile-markdown",
-            "yinz-types",
-            "agent-proto",
-            "yinz-plugin-protocol",
-        ],
-    ),
     ("yinz-plugin-protocol", &["yinz-test-support", "yinz-types"]),
     (
         "yinz-builtins",
@@ -383,7 +370,6 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-key-codec",
             "yinz-storage",
             "yinz-config",
-            "yinz-steel",
             "yinz-plugin-authoring",
             "yinz-plugin-protocol",
             "yinz-ipc",
@@ -488,7 +474,6 @@ const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-config", &["yinz-test-support"]),
     ("yinz-plugin-authoring", &["yinz-test-support"]),
     ("yinz-plugin-protocol", &["yinz-test-support"]),
-    ("yinz-steel", &["yinz-test-support"]),
     ("yinz-screen", &["yinz-cli", "yinz-test-support"]),
     ("yinz-agent-control", &["yinz-test-support"]),
     (
@@ -528,11 +513,9 @@ const ROOT_ONLY_DEV_EXCEPTIONS: &[(&str, &str)] = &[
 /// Features that exist only for other crates' tests. Enabled from a normal or build dependency,
 /// one is compiled into everything that links the crate, the release binary included, and every
 /// build has it on, so a `cfg(any(test, feature = "test-support"))` gate excludes nothing.
-const TEST_ONLY_FEATURES: &[&str] = &["test-support"];
+const TEST_ONLY_FEATURES: &[&str] = &["test-support", "runner-tests"];
 
 /// Crates that must build no guest-language engine and nothing that links one.
-/// `yinz-plugin-authoring` reaches the interpreter only through the compilation worker subprocess,
-/// and Agent's native tests check plugin sources through it without waiting for the plugin host.
 /// `yinz-config` provides the manifest validator to consumers without pulling in an engine.
 /// `yinz-plugin-protocol` provides command decoding and byte positions to runners and SDKs.
 const ENGINE_FREE: &[&str] = &[

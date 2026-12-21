@@ -735,3 +735,18 @@ impl Plugin for ActorProbe {
         }
     }
 }
+
+pub struct WebRestart;
+impl Plugin for WebRestart {
+    const CAPABILITIES: Capabilities = Capabilities {
+        web: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        let ids = h.raw_json(json!("GetPluginIds")).unwrap();
+        if ids["client_id"] == 1 {
+            h.post_plugin("restart", &ids["plugin_id"].to_string())
+                .unwrap();
+        }
+    }
+}

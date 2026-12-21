@@ -198,11 +198,9 @@ fn stopped_workers_keep_their_inflight_answer_and_disposal_clears_the_fifo() {
 fn cancellation_leaves_answered_permissions_queued_for_ticks_and_events() {
     let cancel_client = Arc::new(AtomicBool::new(false));
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("permissions.scm");
-    std::fs::write(&path, "(void)").unwrap();
-    let mut plugin = crate::plugin_process::PluginProcess::new(
-        "(void)",
-        &path,
+    let path = directory.path().canonicalize().unwrap().join("plugin.kdl");
+    let mut plugin = crate::plugin_process::PluginProcess::start(
+        crate::plugin_process::peer::spec(&path, "host-interrupt"),
         crate::test_env::test_env(),
         cancel_client.clone(),
     )

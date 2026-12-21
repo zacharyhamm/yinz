@@ -1,4 +1,3 @@
-mod steel;
 use crate::flags;
 use anyhow::{anyhow, Context};
 use std::ffi::OsString;
@@ -23,7 +22,7 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     let cargo = crate::cargo().context(err_context)?;
 
     crate::build::run_proto_codegen(sh, false);
-    // Native compiler workers must re-exec this checkout's production binary, never libtest.
+    // Builtin runners must re-exec this checkout's production binary, never libtest.
     cmd!(sh, "{cargo} build --bin yinz")
         .run()
         .context(err_context)?;
@@ -46,11 +45,8 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     };
     let (selection, filtered) = selection(&flags.args);
     // Cargo only provides CARGO_BIN_EXE_v1_runner to the protocol crate's tests.
-    // Retain the same independent peer for the CLI, Steel client and host process checks.
-    let _peer = if selects(&selection, "yinz")
-        || selects(&selection, "yinz-steel")
-        || selects(&selection, "yinz-plugin-host")
-    {
+    // Retain the same independent peer for the CLI and host process checks.
+    let _peer = if selects(&selection, "yinz") || selects(&selection, "yinz-plugin-host") {
         let peer = run.retain_v1_runner(sh)?;
         Some(sh.push_env("YINZ_TEST_V1_RUNNER", peer))
     } else {
@@ -62,20 +58,7 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     } else {
         None
     };
-    let _history = if selects(&selection, "yinz-steel") || selects(&selection, "yinz-plugin-host") {
-        cmd!(sh,"{cargo} build --locked --offline -p yinz-steel --example worker --example steel_history --features test-support").run().context("build historical Steel test worker")?;
-        let examples = crate::project_root().join("target/debug/examples");
-        let history = run.retain_reference(&examples.join("steel_history"), "steel_history")?;
-        let reference = run.retain_reference(&examples.join("worker"), "steel_reference")?;
-        Some((
-            sh.push_env("YINZ_STEEL_HISTORY", history),
-            sh.push_env("YINZ_STEEL_REFERENCE", &reference),
-            sh.push_env("YINZ_STEEL_GENERATION", reference),
-        ))
-    } else {
-        None
-    };
-    let _worker = sh.push_env("YINZ_COMPILATION_WORKER", &worker);
+    let _worker = sh.push_env("YINZ_TEST_WORKER_BINARY", &worker);
     let _generation = sh.push_env("YINZ_TEST_WORKER_GENERATION", &worker);
 
     println!();
@@ -118,7 +101,7 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     if !use_nextest {
         cmd = cmd.arg("--");
     }
-    if let Err(error) = steel::execute(cmd, run.path(), version.as_deref(), &flags.args) {
+    if let Err(error) = cmd.args(&flags.args).run() {
         eprintln!("{error:#}");
         failed.push("tests");
     }

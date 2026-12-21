@@ -20,7 +20,7 @@ const OUTPUT_LIMIT: usize = 32 * 1024;
 use yinz_types::authoring::{PluginTestKind, PluginTestResult};
 
 pub fn binary() -> Result<PathBuf> {
-    std::env::var_os("YINZ_COMPILATION_WORKER")
+    std::env::var_os("YINZ_TEST_WORKER_BINARY")
         .map(PathBuf::from)
         .or_else(|| yinz_runtime::own_binary::server_binary().cloned())
         .or_else(|| std::env::current_exe().ok())

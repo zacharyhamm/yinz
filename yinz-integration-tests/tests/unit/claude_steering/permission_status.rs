@@ -144,7 +144,7 @@ impl Drop for Resolution {
 #[test]
 fn claude_permission_latency_parent_and_background_worker_reach_all_consumers() {
     let binary = PathBuf::from(
-        std::env::var_os("YINZ_COMPILATION_WORKER").expect("run via cargo x integration-test"),
+        std::env::var_os("YINZ_TEST_WORKER_BINARY").expect("run via cargo x integration-test"),
     );
     assert!(Command::new(&binary)
         .arg("--version")

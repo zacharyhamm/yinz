@@ -22,7 +22,7 @@ fn hook_command(root: &Path, args: &[&str]) -> Command {
         .env("CODEX_HOME", root.join("codex"))
         .env("PI_CODING_AGENT_DIR", root.join("pi"))
         .env("TMPDIR", root)
-        .env_remove("YINZ_COMPILATION_WORKER")
+        .env_remove("YINZ_TEST_WORKER_BINARY")
         .env_remove("YINZ_PANE_REF")
         .env_remove("YINZ_REMOTE_PANE_TOKEN");
     command
@@ -174,7 +174,7 @@ agent-provider "./provider.json"
     fs::write(&descriptor, json).unwrap();
     let run = |args: &[&str]| {
         hook_command(root, args)
-            .env("YINZ_COMPILATION_WORKER", root.join("worker"))
+            .env("YINZ_TEST_WORKER_BINARY", root.join("worker"))
             .output()
             .unwrap()
     };

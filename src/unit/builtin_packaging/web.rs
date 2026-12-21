@@ -1,4 +1,4 @@
-//! Asset checks and live Steel parity fixtures for the builtin web app.
+//! Asset checks and template checks for the builtin web app.
 //!
 //! These run without Node so the asset tree, its import graph, the vendored
 //! libraries and the HTML sinks are verified by every `cargo x test`.
@@ -11,7 +11,6 @@ use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use yinz_builtins::web_render as rust;
-use yinz_steel::Runtime;
 
 use yinz_runtime::builtin_generation::{asset_dir, install};
 
@@ -52,11 +51,14 @@ fn static_dir() -> PathBuf {
 }
 
 fn web_app_source() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("yinz-steel/src/web_app.scm");
-    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path:?}: {error}"))
+    ["app", "login"]
+        .map(|page| {
+            rust::document(&rust::standard_context(page, &json!({}), &[]))
+                .unwrap()
+                .into_string()
+        })
+        .join("\n")
 }
-
-/// Every regular file beneath `root`, as sorted `/`-separated relative paths.
 fn tree_files(root: &Path) -> Vec<String> {
     fn walk(root: &Path, directory: &Path, files: &mut Vec<String>) {
         for entry in std::fs::read_dir(directory).unwrap() {
@@ -194,7 +196,7 @@ fn page_and_manifest_references_exist() {
         }
         assert!(
             static_url_exists(url),
-            "web_app.scm references missing {url}"
+            "rendered page references missing {url}"
         );
         referenced.insert(url.to_owned());
     }
@@ -210,7 +212,6 @@ fn page_and_manifest_references_exist() {
             "pages no longer load {expected}"
         );
     }
-    assert!(source.contains(r#"(yinz-web-assets "/static/" "builtin:web/static")"#));
     // Every `/static/` literal inside the static tree must exist too.
     let embedded = Regex::new(r#"(/static/[^"'`)\s]+)"#).unwrap();
     for path in tree_files(&static_dir()) {
@@ -245,7 +246,6 @@ fn manifest_icons_and_ios_installation_metadata_match_files() {
     assert!(web_app_source().contains("apple-mobile-web-app-capable"));
     assert!(web_app_source().contains("apple-touch-icon"));
     // start_url is the app page the builtin publishes.
-    assert!(web_app_source().contains(r#"(yinz-web-page "/" "#));
     assert!(
         manifest
             .as_object()
@@ -727,90 +727,10 @@ fn page_templates_load_external_modules_without_inline_code() {
         assert!(!html.contains("<style"), "{html}");
         assert!(!inline.is_match(&html), "{html}");
     }
-
-    // The public Steel app's templates.
-    let source = web_app_source();
-    // Raw HTML is permitted only from string literals written in this file.
-    for (offset, _) in source.match_indices("(yinz-html-raw") {
-        let argument = source[offset + "(yinz-html-raw".len()..].trim_start();
-        assert!(
-            argument.starts_with('"'),
-            "yinz-html-raw with a computed argument"
-        );
-    }
-    let scripts: Vec<&str> = Regex::new(r#"\(yinz-h\s+"script"[^\n]*"#)
-        .unwrap()
-        .find_iter(&source)
-        .map(|found| found.as_str())
-        .collect();
-    assert_eq!(
-        scripts,
-        [r#"(yinz-h "script" (hash "type" "module" "src" src))) (hash-ref context "scripts"))))"#],
-        "pages must load only external module scripts"
-    );
-    assert!(source.contains(r#"(if (equal? page "login") "/static/login.js" "/static/app.js")"#));
-    assert!(source.contains(r#"(yinz-html-json-script "yinz-config" (hash-ref context "config"))"#));
-    assert!(
-        Regex::new(r#""viewport" "content" "[^"]*viewport-fit=cover[^"]*""#)
-            .unwrap()
-            .is_match(&source)
-    );
-    assert!(
-        !source.contains(r#""style""#),
-        "templates must not use inline style"
-    );
-    assert!(
-        !Regex::new(r#""on[a-z]+""#).unwrap().is_match(&source),
-        "templates must not use inline event handlers"
-    );
 }
-
+const CONFIG_TAG: &str = r#"<script type="application/json" id="yinz-config">"#;
 const MIB: usize = 1024 * 1024;
 const HTML_LIMIT: usize = 4 * MIB;
-const CONFIG_TAG: &str = r#"<script type="application/json" id="yinz-config">"#;
-
-fn renderer_oracle() -> Runtime {
-    // The public Steel app is the reference for the Rust renderer.
-    let (mut runtime, _) = super::tests::plugin_with_source(
-        "web-app",
-        include_str!("../../../yinz-steel/fixtures/testing-fixtures/web-app.scm"),
-        json!({}),
-        BTreeMap::new(),
-        "",
-    );
-    runtime
-        .eval(
-            r#"
-        (define (render-context configuration page)
-          (set! %web-app-config (%web-app-bootstrap configuration))
-          (%web-app-context page))
-        (define (render-piece name input)
-          (yinz-html (yinz-web-hook name input)))
-        (define (render-badge input) (yinz-html (%web-app-badge input)))
-        (define (render-attempt name input budget plain)
-          (define result (%web-app-with-markdown-state (if (json-null? budget) #f budget) plain
-            (lambda () (%web-app-html name input))))
-          (list (car result) (cdr result)))
-        (define (render-history input) (%web-app-page input #f))
-        (define (render-reader input) (%web-app-reader input))
-        (define (render-validate input)
-          (%web-validate-response (yinz-web-json input)))
-    "#,
-        )
-        .unwrap();
-    runtime
-}
-
-fn invoke(runtime: &mut Runtime, name: &str, arguments: Vec<Value>) -> Value {
-    runtime
-        .invoke(name, arguments)
-        .unwrap_or_else(|err| panic!("{name}: {err:#}"))
-}
-
-fn steel_piece(runtime: &mut Runtime, name: &str, input: &Value) -> Value {
-    invoke(runtime, "render-piece", vec![json!(name), input.clone()])
-}
-
 fn bootstrap_payload(html: &str) -> (&str, &str, &str) {
     assert_eq!(html.matches("id=\"yinz-config\"").count(), 1);
     let (before, script) = html.split_once(CONFIG_TAG).unwrap();
@@ -818,20 +738,14 @@ fn bootstrap_payload(html: &str) -> (&str, &str, &str) {
     (before, script, after)
 }
 
-fn assert_document(rust: &str, steel: &str, config: &Value) {
-    let (rust_before, rust_script, rust_after) = bootstrap_payload(rust);
-    let (steel_before, steel_script, steel_after) = bootstrap_payload(steel);
-    assert_eq!(rust_before, steel_before);
-    assert_eq!(rust_after, steel_after);
-    for script in [rust_script, steel_script] {
-        assert_eq!(&serde_json::from_str::<Value>(script).unwrap(), config);
-        assert!(!script.contains(['<', '>', '&', '\u{2028}', '\u{2029}']));
-    }
+fn assert_document(html: &str, config: &Value) {
+    let (_, script, _) = bootstrap_payload(html);
+    assert_eq!(&serde_json::from_str::<Value>(script).unwrap(), config);
+    assert!(!script.contains(['<', '>', '&', '\u{2028}', '\u{2029}']));
 }
 
 #[test]
 fn rust_render_documents_and_title_boundaries() {
-    let mut steel = renderer_oracle();
     let assets = Regex::new(r#"(?:href|src)="(/static/[^"]+)""#).unwrap();
     let special = "a </script>&'\u{2028}\u{2029}🦀";
     for (title, expected) in [
@@ -848,18 +762,9 @@ fn rust_render_documents_and_title_boundaries() {
             let configuration = json!({"title": title, "poll": null, "sections": [0]});
             let context = rust::standard_context(page, &configuration, &[]);
             assert_eq!(context["title"], expected);
-            assert_eq!(
-                invoke(
-                    &mut steel,
-                    "render-context",
-                    vec![configuration, json!(page)]
-                ),
-                context
-            );
             let document = rust::document(&context).unwrap();
             let html = document.as_str();
-            let reference = steel_piece(&mut steel, "document", &context);
-            assert_document(html, reference.as_str().unwrap(), &context["config"]);
+            assert_document(html, &context["config"]);
             let marker = if page == "login" {
                 "id=\"login-form\""
             } else {
@@ -885,138 +790,7 @@ fn rust_render_documents_and_title_boundaries() {
 }
 
 #[test]
-fn rust_render_document_forwards_context_and_composes_nested_hooks() {
-    let mut steel = renderer_oracle();
-    steel.eval(r#"
-        (define render-captured (hash))
-        (define (render-args) render-captured)
-        (define (capture name next context)
-          (set! render-captured (hash-insert render-captured name context))
-          (next context))
-        (yinz-web-hook-wrap! "document" (lambda (next context)
-          (capture "document" next (%async-get context "next" context))))
-        (yinz-web-hook-wrap! "head" (lambda (next context)
-          (if (hash-contains? context "head_styles")
-            (cons (yinz-h "meta" (hash "name" "renderer-test" "content" "head"))
-              (capture "head" next (hash-insert context "styles" (hash-ref context "head_styles"))))
-            (next context))))
-        (define (wrap-body name next context)
-          (if (hash-contains? context "body_scripts")
-            (cons (yinz-h "p" (hash "class" (string-append "custom-" name)) "wrapper")
-              (capture name next (hash-insert (hash-insert context "scripts" (hash-ref context "body_scripts"))
-                "config" (hash-ref context "body_config"))))
-            (next context)))
-        (yinz-web-hook-wrap! "shell" (lambda (next context) (wrap-body "shell" next context)))
-        (yinz-web-hook-wrap! "login" (lambda (next context) (wrap-body "login" next context)))
-        (define (render-default name context)
-          (yinz-html ((cond ((equal? name "head") %web-app-head)
-                           ((equal? name "shell") %web-app-shell)
-                           (else %web-app-login)) context)))
-    "#).unwrap();
-
-    for (initial_page, page, styles, scripts, render_body) in [
-        (
-            "login",
-            "app",
-            json!(["/z.css?x=1&y=2", "/a.css"]),
-            json!(["/z.js", "/a.js"]),
-            rust::shell as fn(&Value) -> _,
-        ),
-        ("app", "login", json!([]), json!([]), rust::login),
-    ] {
-        let body_name = if page == "login" { "login" } else { "shell" };
-        let sections = [
-            json!({"id": "z", "label": "Z < &", "module": "/static/plugins/z/index.js"}),
-            json!({"id": "a", "label": "A", "module": "/static/plugins/a/index.js"}),
-        ];
-        let config = rust::standard_context(page, &json!({"title": "a </script>&"}), &sections)
-            ["config"]
-            .clone();
-        let mut context = rust::standard_context(page, &json!({"title": "new <title>&"}), &[]);
-        context["head_styles"] = styles.clone();
-        context["body_scripts"] = scripts.clone();
-        context["body_config"] = config.clone();
-        let mut original = rust::standard_context(initial_page, &Value::Null, &[]);
-        original["next"] = context.clone();
-        let reference = steel_piece(&mut steel, "document", &original);
-        let captured = invoke(&mut steel, "render-args", vec![]);
-        assert_eq!(captured["document"], context);
-        let mut head_input = context.clone();
-        head_input["styles"] = styles;
-        assert_eq!(captured["head"], head_input);
-        let mut body_input = context.clone();
-        body_input["scripts"] = scripts;
-        body_input["config"] = config.clone();
-        assert_eq!(captured[body_name], body_input);
-        assert_eq!(config["sections"], json!(sections));
-
-        let reference_head = invoke(
-            &mut steel,
-            "render-default",
-            vec![json!("head"), head_input.clone()],
-        );
-        let reference_body = invoke(
-            &mut steel,
-            "render-default",
-            vec![json!(body_name), body_input.clone()],
-        );
-        let composed_head = |received: &Value| {
-            assert_eq!(received, &context);
-            let head = rust::head(&head_input)?;
-            assert_eq!(head.as_str(), reference_head.as_str().unwrap());
-            let mut composed =
-                rust::Html::from_trusted("<meta content=\"head\" name=\"renderer-test\">".into())?;
-            composed.append(&head)?;
-            Ok(composed)
-        };
-        let composed_body = |received: &Value| {
-            assert_eq!(received, &context);
-            let body = render_body(&body_input)?;
-            assert_document(body.as_str(), reference_body.as_str().unwrap(), &config);
-            let mut composed =
-                rust::Html::from_trusted(format!("<p class=\"custom-{body_name}\">wrapper</p>"))?;
-            composed.append(&body)?;
-            Ok(composed)
-        };
-        let wrong_body = |_: &Value| panic!("selected the initial page's body");
-        let rendered = if page == "login" {
-            rust::document_with(&context, composed_head, wrong_body, composed_body)
-        } else {
-            rust::document_with(&context, composed_head, composed_body, wrong_body)
-        }
-        .unwrap();
-        let html = rendered.as_str();
-        assert_document(html, reference.as_str().unwrap(), &config);
-        assert!(html.contains("<title>new &lt;title&gt;&amp;</title>"));
-        if page == "app" {
-            assert!(html.contains("<body><p class=\"custom-shell\">wrapper</p><div id=\"app\">"));
-            assert!(html.find("/z.css?x=1&amp;y=2").unwrap() < html.find("/a.css").unwrap());
-            assert!(html.find("/z.js").unwrap() < html.find("/a.js").unwrap());
-        } else {
-            assert!(
-                html.contains("<body><p class=\"custom-login\">wrapper</p><main class=\"login\">")
-            );
-            assert!(!html.contains("rel=\"stylesheet\""));
-            assert!(!html.contains("type=\"module\""));
-        }
-    }
-}
-
-#[test]
 fn rust_render_documents_with_replacement_title_children() {
-    let mut steel = renderer_oracle();
-    steel
-        .eval(
-            r#"
-        (define (replace-title next context)
-          (next (if (hash-contains? context "replacement_title")
-            (hash-insert context "title" (hash-ref context "replacement_title")) context)))
-        (yinz-web-hook-wrap! "head" replace-title)
-        (yinz-web-hook-wrap! "login" replace-title)
-    "#,
-        )
-        .unwrap();
-
     for (title, expected) in [
         (Value::Null, ""),
         (json!(false), ""),
@@ -1032,7 +806,6 @@ fn rust_render_documents_with_replacement_title_children() {
                 replaced["title"] = received["replacement_title"].clone();
                 piece(&replaced)
             };
-            let reference = steel_piece(&mut steel, "document", &context);
             let document = rust::document_with(
                 &context,
                 |received| render(rust::head, received),
@@ -1041,7 +814,7 @@ fn rust_render_documents_with_replacement_title_children() {
             )
             .unwrap();
             let html = document.as_str();
-            assert_document(html, reference.as_str().unwrap(), &context["config"]);
+            assert_document(html, &context["config"]);
             assert!(html.contains(&format!("<title>{expected}</title>")));
             if page == "login" {
                 assert!(html.contains(&format!("<h1>{expected}</h1>")));
@@ -1065,33 +838,12 @@ fn rust_render_documents_with_replacement_title_children() {
                 render(&context).is_err(),
                 "Rust {name} accepted an invalid child"
             );
-            assert!(
-                steel
-                    .invoke("render-piece", vec![json!(name), context.clone()])
-                    .is_err(),
-                "Steel {name} accepted an invalid child"
-            );
         }
     }
 }
 
 #[test]
 fn rust_render_document_replacement_title_depth() {
-    let mut steel = renderer_oracle();
-    steel
-        .eval(
-            r#"
-        (define (replace-title next context)
-          (if (hash-contains? context "replacement_title")
-            (cons (yinz-h "script" (hash "src" "/wrapper.js" "type" "module"))
-              (next (hash-insert context "title" (hash-ref context "replacement_title"))))
-            (next context)))
-        (yinz-web-hook-wrap! "head" replace-title)
-        (yinz-web-hook-wrap! "login" replace-title)
-    "#,
-        )
-        .unwrap();
-
     let with_title = |piece: fn(&Value) -> anyhow::Result<rust::Html>, context: &Value| {
         let mut replaced = context.clone();
         replaced["title"] = context["replacement_title"].clone();
@@ -1101,7 +853,7 @@ fn rust_render_document_replacement_title_depth() {
         fragment.append(&piece(&replaced)?)?;
         Ok(fragment)
     };
-    for (page, piece, render_piece, limit) in [
+    for (page, _piece, render_piece, limit) in [
         ("app", "head", rust::head as fn(&Value) -> _, 60),
         ("login", "login", rust::login, 59),
     ] {
@@ -1109,19 +861,10 @@ fn rust_render_document_replacement_title_depth() {
         for lists in limit..=limit + 2 {
             context["replacement_title"] =
                 (0..lists).fold(json!("<depth>"), |child, _| json!([child, false]));
-            let reference = steel_piece(&mut steel, piece, &context);
-            let standalone = with_title(render_piece, &context).unwrap();
-            if page == "login" {
-                assert_document(
-                    standalone.as_str(),
-                    reference.as_str().unwrap(),
-                    &context["config"],
-                );
-            } else {
-                assert_eq!(standalone.as_str(), reference.as_str().unwrap());
-            }
-
-            let reference = steel.invoke("render-piece", vec![json!("document"), context.clone()]);
+            assert!(with_title(render_piece, &context)
+                .unwrap()
+                .as_str()
+                .contains("&lt;depth&gt;"));
             let document = rust::document_with(
                 &context,
                 |context| with_title(rust::head, context),
@@ -1129,14 +872,8 @@ fn rust_render_document_replacement_title_depth() {
                 |context| with_title(rust::login, context),
             );
             if lists == limit {
-                assert_document(
-                    document.unwrap().as_str(),
-                    reference.unwrap().as_str().unwrap(),
-                    &context["config"],
-                );
+                assert_document(document.unwrap().as_str(), &context["config"]);
             } else {
-                let err = reference.unwrap_err();
-                assert!(format!("{err:#}").contains("HTML depth exceeds 64"));
                 assert_eq!(
                     document
                         .expect_err("over-depth document must fail")
@@ -1151,7 +888,6 @@ fn rust_render_document_replacement_title_depth() {
 
 #[test]
 fn rust_render_document_rejects_invalid_assets_and_oversized_bootstrap_input() {
-    let mut steel = renderer_oracle();
     let mut context = rust::standard_context("app", &Value::Null, &[]);
     for url in [
         "//remote",
@@ -1170,10 +906,6 @@ fn rust_render_document_rejects_invalid_assets_and_oversized_bootstrap_input() {
             ("login", rust::login),
         ] {
             assert!(render(&context).is_err(), "{name}: {url}");
-            let err = steel
-                .invoke("render-piece", vec![json!(name), context.clone()])
-                .unwrap_err();
-            assert!(format!("{err:#}").contains("unsafe HTML URL"), "{err:#}");
         }
     }
 
@@ -1183,139 +915,24 @@ fn rust_render_document_rejects_invalid_assets_and_oversized_bootstrap_input() {
     for length in [exact, exact + 1, 2_600_000] {
         context["config"] = json!({"n": zeros, "s": "a".repeat(length)});
         assert!(serde_json::to_vec(&context["config"]).unwrap().len() < HTML_LIMIT);
-        for (name, render) in [
+        for (_name, render) in [
             ("shell", rust::shell as fn(&Value) -> _),
             ("login", rust::login),
         ] {
-            let reference = steel.invoke("render-piece", vec![json!(name), context.clone()]);
             if length == exact {
                 let html = render(&context).unwrap();
-                assert_document(
-                    html.as_str(),
-                    reference.unwrap().as_str().unwrap(),
-                    &context["config"],
-                );
+                assert_document(html.as_str(), &context["config"]);
             } else {
                 assert!(render(&context)
                     .unwrap_err()
                     .to_string()
                     .contains("JSON script exceeds 4 MiB"));
-                let err = reference.unwrap_err();
-                assert!(
-                    format!("{err:#}").contains("JSON script exceeds 4 MiB"),
-                    "{err:#}"
-                );
             }
         }
     }
 }
 
-#[test]
-fn rust_render_agent_rows_badges_headers_and_details() {
-    let mut steel = renderer_oracle();
-    let empty_row = rust::row(&json!({})).unwrap();
-    assert_eq!(
-        empty_row.as_str(),
-        steel_piece(&mut steel, "agent-row", &json!({}))
-            .as_str()
-            .unwrap()
-    );
-    assert!(!empty_row.as_str().contains("agent-reply"));
-    let badge = json!({"text": "<&", "tone": "info\"'&"});
-    assert_eq!(
-        rust::badge(&badge).unwrap().as_str(),
-        invoke(&mut steel, "render-badge", vec![badge.clone()])
-            .as_str()
-            .unwrap()
-    );
-    assert!(rust::badge(&badge)
-        .unwrap()
-        .as_str()
-        .contains(r#"data-tone="info&quot;&#39;&amp;">&lt;&amp;"#));
-    for (len, truncated, state, status) in [
-        (159, false, "waiting", "needs input"),
-        (160, false, "busy", "working"),
-        (161, false, "idle", "idle"),
-        (161, true, "waiting", "needs input"),
-        (159, true, "waiting", "custom status"),
-    ] {
-        let row = json!({
-            "title": "\u{2003}", "pane": "π<&", "glyph": "🦀", "provider": "Codex",
-            "project": " <repo> ", "branch": "branch", "state": state, "status": status,
-            "badges": [badge, null, {"tone": false, "text": "🦀"}],
-            "last_reply": {"text": "é".repeat(len), "truncated": truncated},
-        });
-        let html = rust::row(&row).unwrap();
-        assert_eq!(
-            html.as_str(),
-            steel_piece(&mut steel, "agent-row", &row).as_str().unwrap()
-        );
-        assert!(html.as_str().contains("[π&lt;&amp;] Codex"));
-        assert!(html.as_str().contains(&format!(
-            "<p class=\"agent-reply\">{}{}</p>",
-            "é".repeat(len.min(160)),
-            if truncated || len > 160 { "…" } else { "" }
-        )));
-        assert_eq!(
-            html.as_str().contains("data-redundant-state"),
-            status != "custom status"
-        );
-    }
-
-    let row = json!({"provider": "Codex", "project": null, "branch": "main"});
-    let html = rust::row(&row).unwrap();
-    assert_eq!(
-        html.as_str(),
-        steel_piece(&mut steel, "agent-row", &row).as_str().unwrap()
-    );
-    assert!(html
-        .as_str()
-        .contains("<div class=\"agent-meta\">Codex · main</div>"));
-
-    for (live, header, id) in [
-        (
-            json!({"host": " target<& ", "provider": "\u{00a0}", "activity": " now ",
-            "glyph": "🦀", "state": " busy ", "pane": " 9 ", "status": " working "}),
-            json!({"session_id": "run Ω", "task": "before", "branch": "no branch"}),
-            "<dt>Run</dt><dd>Ω</dd>",
-        ),
-        (
-            Value::Null,
-            json!({"session_id": "session ", "status": "\u{2003}", "task": "<&",
-            "project": " repo ", "branch": " main ", "location": "here", "started": "then"}),
-            "<dt>Session</dt><dd>—</dd>",
-        ),
-        (Value::Null, json!({}), "<dt>Session</dt><dd>—</dd>"),
-    ] {
-        let context = json!({"live": live, "header": header});
-        let html = rust::header(&context).unwrap();
-        assert_eq!(
-            html.as_str(),
-            steel_piece(&mut steel, "agent-header", &context)
-                .as_str()
-                .unwrap()
-        );
-        assert!(html.as_str().contains(id));
-        if live.is_object() {
-            assert!(html.as_str().contains(" @target&lt;&amp;"));
-            assert!(html.as_str().contains("<dd>now</dd>"));
-        } else {
-            assert!(html.as_str().contains("Agent · —"));
-        }
-    }
-
-    for text in [json!("details\n<&'"), Value::Null] {
-        let input = json!({"details": text});
-        let details = rust::details(&input).unwrap();
-        assert_eq!(
-            details.as_str(),
-            steel_piece(&mut steel, "details", &input).as_str().unwrap()
-        );
-    }
-}
-
 fn check_attempt(
-    steel: &mut Runtime,
     name: &str,
     input: &Value,
     budget: Option<usize>,
@@ -1327,30 +944,15 @@ fn check_attempt(
         "reader" => rust::reader(input, budget, plain),
         _ => panic!("unexpected attempt {name}"),
     };
-    let reference = steel.invoke(
-        "render-attempt",
-        vec![json!(name), input.clone(), json!(budget), json!(plain)],
-    );
     if let Some(rich) = expected_rich {
         let rendered = result.unwrap();
-        let reference = reference.unwrap();
         assert_eq!(rendered.used_markdown, rich, "{name}");
-        assert_eq!(reference[1], rich, "{name}");
-        let steel_html = reference[0].as_str().unwrap();
-        assert!(
-            rendered.html.as_str() == steel_html,
-            "{name}: Rust HTML {} bytes, Steel HTML {} bytes",
-            rendered.html.as_str().len(),
-            steel_html.len()
-        );
         Some(rendered.html)
     } else {
         assert!(result
             .unwrap_err()
             .to_string()
             .contains("HTML exceeds 4 MiB"));
-        let err = reference.unwrap_err();
-        assert!(format!("{err:#}").contains("HTML exceeds 4 MiB"), "{err:#}");
         None
     }
 }
@@ -1361,11 +963,10 @@ fn string_cost(text: &str) -> usize {
 
 #[test]
 fn rust_render_rich_literal_and_exact_json_escape_budget() {
-    let mut steel = renderer_oracle();
     let input = json!({"markdown":
         "See docs/guide.md:3 and [ok](https://example.org) [no](javascript:bad).\n\n| a | b |\n| - | - |\n| `z` | w |"
     });
-    let rich = check_attempt(&mut steel, "event-body", &input, None, false, Some(true)).unwrap();
+    let rich = check_attempt("event-body", &input, None, false, Some(true)).unwrap();
     let html = rich.as_str();
     for marker in [
         "<table>",
@@ -1377,23 +978,8 @@ fn rust_render_rich_literal_and_exact_json_escape_budget() {
     assert!(!html.contains("href=\"javascript:"));
     let cost = string_cost(html);
     assert!(cost > html.len());
-    check_attempt(
-        &mut steel,
-        "event-body",
-        &input,
-        Some(cost),
-        false,
-        Some(true),
-    );
-    let plain = check_attempt(
-        &mut steel,
-        "event-body",
-        &input,
-        Some(cost - 1),
-        false,
-        Some(false),
-    )
-    .unwrap();
+    check_attempt("event-body", &input, Some(cost), false, Some(true));
+    let plain = check_attempt("event-body", &input, Some(cost - 1), false, Some(false)).unwrap();
     assert!(plain
         .as_str()
         .starts_with("<pre class=\"markdown\">See docs/guide.md:3"));
@@ -1403,8 +989,7 @@ fn rust_render_rich_literal_and_exact_json_escape_budget() {
         json!({"kind": "tool_result", "markdown": "<b>&"}),
         json!({"range": {}, "markdown": "<b>&"}),
     ] {
-        let html =
-            check_attempt(&mut steel, "event-body", &literal, None, false, Some(false)).unwrap();
+        let html = check_attempt("event-body", &literal, None, false, Some(false)).unwrap();
         assert_eq!(
             html.as_str(),
             "<pre class=\"event-tool\">&lt;b&gt;&amp;</pre>"
@@ -1412,20 +997,13 @@ fn rust_render_rich_literal_and_exact_json_escape_budget() {
     }
 
     let input = json!({"header": "Header<&", "markdown": "**hello**", "tool": "literal<&\n"});
-    let reader = check_attempt(&mut steel, "reader", &input, None, false, Some(true)).unwrap();
+    let reader = check_attempt("reader", &input, None, false, Some(true)).unwrap();
     let html = reader.as_str();
     assert!(html.starts_with("<article class=\"reader\"><h2>Header&lt;&amp;</h2>"));
     assert!(html.ends_with("<pre class=\"reader-tool\">literal&lt;&amp;\n</pre></article>"));
     let cost = string_cost(html);
-    check_attempt(&mut steel, "reader", &input, Some(cost), false, Some(true));
-    check_attempt(
-        &mut steel,
-        "reader",
-        &input,
-        Some(cost - 1),
-        false,
-        Some(false),
-    );
+    check_attempt("reader", &input, Some(cost), false, Some(true));
+    check_attempt("reader", &input, Some(cost - 1), false, Some(false));
 
     let mut payload = input;
     payload["navigation"] = json!({"before": 3, "after": 5});
@@ -1435,11 +1013,6 @@ fn rust_render_rich_literal_and_exact_json_escape_budget() {
     for (budget, expected_rich) in [(cost, true), (cost - 1, false)] {
         payload["padding"] = json!("x".repeat(HTML_LIMIT - skeleton - budget));
         let result = rust::enrich_reader(&payload, rust::reader).unwrap();
-        let reference = invoke(&mut steel, "render-reader", vec![payload.clone()]);
-        assert!(
-            result == reference,
-            "reader enrichment differs at budget {budget}"
-        );
         assert_eq!(result["navigation"], payload["navigation"]);
         let html = result["html"].as_str().unwrap();
         assert_eq!(html.contains("<div class=\"markdown\">"), expected_rich);
@@ -1453,17 +1026,9 @@ fn expands_to(bytes: usize) -> String {
 
 #[test]
 fn rust_render_source_and_raw_html_limits() {
-    let mut steel = renderer_oracle();
     for size in [MIB - 1, MIB, MIB + 1] {
         let input = json!({"markdown": "x".repeat(size)});
-        check_attempt(
-            &mut steel,
-            "event-body",
-            &input,
-            None,
-            false,
-            Some(size <= MIB),
-        );
+        check_attempt("event-body", &input, None, false, Some(size <= MIB));
     }
     for size in [HTML_LIMIT - 1, HTML_LIMIT, HTML_LIMIT + 1] {
         let plain_size = "<pre class=\"markdown\"></pre>".len();
@@ -1492,21 +1057,14 @@ fn rust_render_source_and_raw_html_limits() {
             ),
         ] {
             let expected = (size <= HTML_LIMIT).then_some(false);
-            if let Some(html) = check_attempt(&mut steel, name, &input, None, true, expected) {
+            if let Some(html) = check_attempt(name, &input, None, true, expected) {
                 assert_eq!(html.as_str().len(), size, "{name}");
             }
         }
         let rich_size = "<div class=\"markdown\"><p></p>\n</div>".len();
         let input = json!({"markdown": expands_to(size - rich_size)});
-        let rendered = check_attempt(
-            &mut steel,
-            "event-body",
-            &input,
-            None,
-            false,
-            Some(size <= HTML_LIMIT),
-        )
-        .unwrap();
+        let rendered =
+            check_attempt("event-body", &input, None, false, Some(size <= HTML_LIMIT)).unwrap();
         assert_eq!(
             rendered.as_str().len(),
             if size <= HTML_LIMIT {
@@ -1518,7 +1076,6 @@ fn rust_render_source_and_raw_html_limits() {
     }
 
     check_attempt(
-        &mut steel,
         "event-body",
         &json!({"markdown": "<".repeat(1_100_000)}),
         None,
@@ -1584,28 +1141,10 @@ fn wrapped_event(
     })
 }
 
-fn compare_history(steel: &mut Runtime, payload: &Value, result: &Value) {
-    let reference = invoke(steel, "render-history", vec![payload.clone()]);
-    assert!(*result == reference, "enriched history differs");
-}
-
 #[test]
 fn rust_render_history_hook_budget_and_stable_retries() {
-    let mut steel = renderer_oracle();
-    steel
-        .eval(
-            r#"
-        (yinz-web-hook-wrap! "event-body" (lambda (next event)
-          (define result (next (hash-insert event "markdown" (%async-get event "next_text"
-            (%async-get event "markdown" "")))))
-          (define rich (starts-with? (yinz-html result) "<div class=\"markdown\">"))
-          (list result (%async-get event (if rich "rich_pad" "plain_pad") ""))))
-    "#,
-        )
-        .unwrap();
     let empty = history(json!([]));
     let result = rust_history(&empty, wrapped_event);
-    compare_history(&mut steel, &empty, &result);
     assert_eq!(result["events"], json!([]));
     assert_eq!(result["before"], empty["before"]);
     assert_eq!(
@@ -1626,7 +1165,6 @@ fn rust_render_history_hook_budget_and_stable_retries() {
         let mut payload = history(json!([first, second, last]));
         pad_history(&mut payload, initial_costs.iter().sum::<usize>() - saving);
         let result = rust_history(&payload, wrapped_event);
-        compare_history(&mut steel, &payload, &result);
         assert_eq!(serde_json::to_vec(&result).unwrap().len(), HTML_LIMIT);
         for index in [0, 1, 2] {
             let event = &result["events"][index];
@@ -1667,7 +1205,6 @@ fn rust_render_history_hook_budget_and_stable_retries() {
             wrapped_event(input, budget, plain)
         });
         assert_eq!(attempts, [(Some(budget), false), (Some(0), true)]);
-        compare_history(&mut steel, &payload, &result);
         let html = result["events"][0]["html"].as_str().unwrap();
         assert_eq!(html.starts_with("<div class=\"markdown\">"), rich_expected);
         assert_eq!(html.ends_with("wrapper output"), rich_expected);
@@ -1679,7 +1216,6 @@ fn rust_render_history_hook_budget_and_stable_retries() {
         assert_eq!((budget, plain), (Some(0), false));
         wrapped_event(input, budget, plain)
     });
-    compare_history(&mut steel, &payload, &result);
     assert!(result["events"][0]["html"]
         .as_str()
         .unwrap()
@@ -1688,21 +1224,6 @@ fn rust_render_history_hook_budget_and_stable_retries() {
 
 #[test]
 fn rust_render_enrichment_skeleton_limits_precede_callbacks() {
-    let mut steel = renderer_oracle();
-    steel
-        .eval(
-            r#"
-        (define render-calls 0)
-        (define (render-call-count) render-calls)
-        (define (count-render next context)
-          (set! render-calls (+ render-calls 1))
-          (next context))
-        (yinz-web-hook-wrap! "event-body" count-render)
-        (yinz-web-hook-wrap! "reader" count-render)
-    "#,
-        )
-        .unwrap();
-
     for (name, overhead) in [("render-history", 34), ("render-reader", 39)] {
         // Each skeleton visit counts once for a key or value, plus one extra per string value.
         for items in [Some(100_000), Some(100_001), None] {
@@ -1722,10 +1243,6 @@ fn rust_render_enrichment_skeleton_limits_precede_callbacks() {
             if items.is_some() {
                 assert!(serde_json::to_vec(&payload).unwrap().len() < HTML_LIMIT);
             }
-            let before = invoke(&mut steel, "render-call-count", vec![])
-                .as_u64()
-                .unwrap();
-            let reference = steel.invoke(name, vec![payload.clone()]);
             let mut calls = 0;
             let result = if name == "render-history" {
                 let (header, details) = history_chrome(&payload);
@@ -1739,24 +1256,13 @@ fn rust_render_enrichment_skeleton_limits_precede_callbacks() {
                     rust::reader(input, budget, plain)
                 })
             };
-            let after = invoke(&mut steel, "render-call-count", vec![])
-                .as_u64()
-                .unwrap();
             if items == Some(100_000) {
-                assert_eq!(after - before, 1, "Steel {name}");
                 assert_eq!(calls, 1, "Rust {name}");
-                assert!(result.unwrap() == reference.unwrap(), "{name} differs");
+                result.unwrap();
             } else {
-                assert_eq!(after - before, 0, "Steel {name}");
                 assert_eq!(calls, 0, "Rust {name}");
-                let reference_err = reference.unwrap_err();
-                assert!(
-                    reference_err
-                        .to_string()
-                        .starts_with(&format!("calling Steel function {name}:")),
-                    "{reference_err:#}"
-                );
-                for err in [result.unwrap_err(), reference_err] {
+                {
+                    let err = result.unwrap_err();
                     assert!(
                         format!("{err:#}").contains("JSON bridge value exceeds size limit"),
                         "{err:#}"
@@ -1769,11 +1275,9 @@ fn rust_render_enrichment_skeleton_limits_precede_callbacks() {
 
 #[test]
 fn rust_render_http_body_limit_is_after_enrichment() {
-    let mut steel = renderer_oracle();
     let markdown = "x".repeat(2_100_000);
     let payload = history(json!([{"revision": 4, "markdown": markdown}]));
     let rendered_history = rust_history(&payload, rust::event);
-    compare_history(&mut steel, &payload, &rendered_history);
     assert!(
         rendered_history["events"][0]["html"]
             .as_str()
@@ -1789,30 +1293,17 @@ fn rust_render_http_body_limit_is_after_enrichment() {
     let reader =
         json!({"header": "Title", "markdown": markdown, "tool": "<&", "navigation": [4, 3]});
     let rendered_reader = rust::enrich_reader(&reader, rust::reader).unwrap();
-    let reference = invoke(&mut steel, "render-reader", vec![reader.clone()]);
-    assert!(
-        rendered_reader == reference,
-        "large enriched reader differs"
-    );
     let fragment = rendered_reader["html"].as_str().unwrap();
     assert!(fragment.len() < HTML_LIMIT && fragment.contains("<pre class=\"markdown\">"));
     assert_eq!(rendered_reader["navigation"], reader["navigation"]);
 
     for rendered in [rendered_history, rendered_reader] {
         assert!(serde_json::to_vec(&rendered).unwrap().len() > HTML_LIMIT);
-        let err = steel.invoke("render-validate", vec![rendered]).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("invalid HTTP body size"),
-            "{err:#}"
-        );
     }
 
     let mut payload = history(json!([{"kind": "tool_result", "markdown": "é<&\"\n"}]));
     let fragment = rust::event(&payload["events"][0], None, false).unwrap();
     pad_history(&mut payload, string_cost(fragment.html.as_str()));
     let exact = rust_history(&payload, rust::event);
-    compare_history(&mut steel, &payload, &exact);
     assert_eq!(serde_json::to_vec(&exact).unwrap().len(), HTML_LIMIT);
-    let validated = invoke(&mut steel, "render-validate", vec![exact]);
-    assert_eq!(validated["body"].as_str().unwrap().len(), HTML_LIMIT);
 }

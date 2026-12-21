@@ -1,6 +1,6 @@
-//! A live Steel session has a single reader and writer, even while an
+//! A live Ordered session has a single reader and writer, even while an
 //! interrupt handle on another thread retires the process.
-use super::{steel::SteelIo, *};
+use super::{ordered::OrderedIo, *};
 use std::process::ExitStatus;
 use std::sync::{Mutex, MutexGuard};
 
@@ -107,8 +107,8 @@ pub struct DiagnosticPipe<'a> {
     pub stdout: &'a mut ChildStdout,
 }
 
-/// Steel owns the record parser and retains its terminal cause between calls.
-pub trait SteelHooks {
+/// Ordered owns the record parser and retains its terminal cause between calls.
+pub trait OrderedHooks {
     fn live(&mut self, pipe: DiagnosticPipe<'_>) -> anyhow::Result<()>;
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
@@ -156,22 +156,19 @@ pub enum Transfer<'a> {
     Poll(bool, &'a [libc::pollfd; 3], i32, i32, Instant, Instant),
 }
 
-/// Exclusive live transport for a typed Steel session. The caller must retire
+/// Exclusive live transport for a typed Ordered session. The caller must retire
 /// on a failed transfer or failed typed decode before releasing the pipes.
 pub struct AttachedExchange {
     exchange: FrameExchange,
     pending: Vec<u8>,
     unparsed: bool,
     guarded: bool,
-    native: bool,
-    control: [u8; 20],
-    control_used: usize,
 }
 
 impl FrameExchange {
-    /// Consume a fresh Steel exchange before transferring the first frame.
+    /// Consume a fresh Ordered exchange before transferring the first frame.
     pub fn attach(self) -> Result<(AttachedExchange, RetirementHandle), AttachedError> {
-        if self.policy != Policy::Steel || !self.fresh {
+        if self.policy != Policy::Ordered || !self.fresh {
             return Err(AttachedError::Interrupted);
         }
         let handle = self.owner.clone();
@@ -182,9 +179,6 @@ impl FrameExchange {
                 pending: Vec::with_capacity(8192),
                 unparsed: false,
                 guarded: false,
-                native: false,
-                control: [0; 20],
-                control_used: 0,
             },
             handle,
         ))
@@ -205,61 +199,16 @@ impl FrameExchange {
             None,
             |pid| Some(observe(pid)),
         )?;
-        Ok(Self::from_runner(runner, codec, Policy::Steel))
+        Ok(Self::from_runner(runner, codec, Policy::Ordered))
     }
 }
 
 impl AttachedExchange {
-    /// One negotiated record. The inner frame retains the original codec limit.
-    pub fn send_native(
-        &mut self,
-        header: &[u8; 20],
-        actor: Option<&[u8; 25]>,
-        payload: &[u8],
-        deadline: Instant,
-        hooks: &mut impl SteelHooks,
-    ) -> Result<(), AttachedError> {
-        let size = self
-            .exchange
-            .codec
-            .checked_size(payload.len())
-            .map_err(AttachedError::Frame)?;
-        let mut prefix = [0u8; 49];
-        prefix[..20].copy_from_slice(header);
-        let offset = if let Some(a) = actor {
-            prefix[20..45].copy_from_slice(a);
-            45
-        } else {
-            20
-        };
-        prefix[offset..offset + 4].copy_from_slice(&size.header());
-        Operation {
-            session: self,
-            deadline,
-            hooks,
-        }
-        .send_parts(&prefix[..offset + 4], payload, 0)
-    }
-
-    /// Read either public framing or a negotiated Steel correlation header.
-    pub fn receive_native(
-        &mut self,
-        deadline: Instant,
-        hooks: &mut impl SteelHooks,
-    ) -> Result<(Option<[u8; 20]>, Vec<u8>), AttachedError> {
-        self.native = true;
-        let bytes = self.receive(deadline, hooks)?;
-        self.native = false;
-        let control = (self.control_used == 20).then_some(self.control);
-        self.control_used = 0;
-        Ok((control, bytes))
-    }
-
     /// Opt into the typed turn boundary. Raw exchanges keep their read-ahead policy.
     pub fn boundary(
         &mut self,
         deadline: Instant,
-        hooks: &mut impl SteelHooks,
+        hooks: &mut impl OrderedHooks,
     ) -> Result<(), AttachedError> {
         self.guarded = true;
         let mut op = Operation {
@@ -276,7 +225,7 @@ impl AttachedExchange {
         &mut self,
         payload: &[u8],
         deadline: Instant,
-        hooks: &mut impl SteelHooks,
+        hooks: &mut impl OrderedHooks,
     ) -> Result<(), AttachedError> {
         self.send_from(payload, deadline, hooks, 0)
     }
@@ -287,7 +236,7 @@ impl AttachedExchange {
         &mut self,
         payload: &[u8],
         deadline: Instant,
-        hooks: &mut impl SteelHooks,
+        hooks: &mut impl OrderedHooks,
     ) -> Result<(), AttachedError> {
         let guarded = std::mem::replace(&mut self.guarded, false);
         let result = self.send(payload, deadline, hooks);
@@ -295,38 +244,11 @@ impl AttachedExchange {
         result
     }
 
-    /// Same-build Steel requests only. The prelude is outside the JSON budget.
-    pub fn send_acting(
-        &mut self,
-        prelude: &[u8; 25],
-        payload: &[u8],
-        deadline: Instant,
-        hooks: &mut impl SteelHooks,
-    ) -> Result<(), AttachedError> {
-        let size = self
-            .exchange
-            .codec
-            .checked_size(payload.len())
-            .map_err(AttachedError::Frame)?;
-        size.frame_len()
-            .checked_add(prelude.len())
-            .ok_or(AttachedError::Frame(FrameError::UnrepresentableLength))?;
-        let mut header = [0; 25 + HEADER_LEN];
-        header[..25].copy_from_slice(prelude);
-        header[25..].copy_from_slice(&size.header());
-        Operation {
-            session: self,
-            deadline,
-            hooks,
-        }
-        .send_parts(&header, payload, 0)
-    }
-
     fn send_from(
         &mut self,
         payload: &[u8],
         deadline: Instant,
-        hooks: &mut impl SteelHooks,
+        hooks: &mut impl OrderedHooks,
         offset: usize,
     ) -> Result<(), AttachedError> {
         let size = self
@@ -345,7 +267,7 @@ impl AttachedExchange {
     pub fn receive(
         &mut self,
         deadline: Instant,
-        hooks: &mut impl SteelHooks,
+        hooks: &mut impl OrderedHooks,
     ) -> Result<Vec<u8>, AttachedError> {
         let mut op = Operation {
             session: self,
@@ -380,7 +302,7 @@ impl AttachedExchange {
         &mut self,
         payload: &[u8],
         deadline: Instant,
-        hooks: &mut impl SteelHooks,
+        hooks: &mut impl OrderedHooks,
         offset: usize,
     ) -> Result<(), AttachedError> {
         self.send_from(payload, deadline, hooks, offset)
@@ -418,14 +340,13 @@ struct Operation<'a, H> {
     deadline: Instant,
 }
 
-impl<H: SteelHooks> Operation<'_, H> {
+impl<H: OrderedHooks> Operation<'_, H> {
     fn quiet(&mut self) -> Result<(), AttachedError> {
         let x = &mut self.session.exchange;
         let c = &x.cursor;
         let surplus =
             || AttachedError::Diagnostic(anyhow::anyhow!("unexpected bytes at runner boundary"));
-        if self.session.control_used != 0
-            || self.session.unparsed
+        if self.session.unparsed
             || !self.session.pending.is_empty()
             || c.used != 0
             || c.length.is_some()
@@ -535,26 +456,6 @@ impl<H: SteelHooks> Operation<'_, H> {
         if !self.session.unparsed {
             return Ok(None);
         }
-        if self.session.native && x.cursor.length.is_none() && self.session.control_used < 20 {
-            let mut used = self.session.control_used;
-            let mut n = 0;
-            while used < 20 && n < pending.len() {
-                self.session.control[used] = pending[n];
-                used += 1;
-                n += 1;
-                if used == 4 && &self.session.control[..4] != b"YZC1" {
-                    x.retain(&self.session.control[..4]);
-                    used = 0;
-                    break;
-                }
-            }
-            pending.drain(..n);
-            self.session.control_used = used;
-            if (1..20).contains(&used) {
-                self.session.unparsed = false;
-                return Ok(None);
-            }
-        }
         let mut consumed = 0;
         if x.cursor.length.is_none() {
             let n = (HEADER_LEN - x.cursor.used).min(pending.len());
@@ -606,7 +507,7 @@ impl<H: SteelHooks> Operation<'_, H> {
     }
 }
 
-impl<H: SteelHooks> SteelIo for Operation<'_, H> {
+impl<H: OrderedHooks> OrderedIo for Operation<'_, H> {
     type Failure = AttachedError;
     fn pre_write(&mut self) -> Result<(), AttachedError> {
         #[cfg(feature = "test-support")]

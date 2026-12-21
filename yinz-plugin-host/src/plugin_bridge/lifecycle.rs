@@ -54,12 +54,6 @@ pub struct LoadingContext {
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
-    #[cfg(test)]
-    pub(crate) owned_steel: bool,
-    #[cfg(test)]
-    pub(crate) strict_peer: Option<PathBuf>,
-    #[cfg(test)]
-    pub(crate) steel_fixture: Option<PathBuf>,
     /// The session's paths, from the bridge's senders.
     pub(crate) paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     pub(crate) web: crate::web_host::WebHost,
@@ -346,20 +340,9 @@ impl LoadingContext {
         }
 
         Ok(LoadingContext {
-            #[cfg(not(test))]
             runner: None,
-            #[cfg(test)]
-            runner: (plugin_config.manifest.is_none()
-                && matches!(plugin_config.location, RunPluginLocation::File(_)))
-            .then(|| plugin_bridge.runner.clone()),
             manifest_attempt: plugin_bridge.manifest_attempts.get(&plugin_id).cloned(),
             registry: plugin_bridge.registry.clone(),
-            #[cfg(test)]
-            owned_steel: false,
-            #[cfg(test)]
-            strict_peer: None,
-            #[cfg(test)]
-            steel_fixture: None,
             paths,
             worker_image: plugin_bridge.worker_image.clone(),
             web: plugin_bridge.web.clone(),
@@ -708,10 +691,6 @@ impl PluginBridge {
                         return Err(error);
                     },
                 };
-                #[cfg(test)]
-                if loading_context.runner.is_some() && self.worker_image.is_some() {
-                    loading_context.owned_steel = true;
-                }
                 loading_context.pane_ticket = Some(PaneTicket {
                     load_id,
                     reload: false,

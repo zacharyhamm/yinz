@@ -22,7 +22,7 @@ struct Pipe {
 impl Pipe {
     fn handshake() -> Self {
         Self {
-            input: frame(HostMessage::Hello(Hello::new(false))).into(),
+            input: frame(HostMessage::Hello(Hello::default())).into(),
             after_flush: [frame(HostMessage::Initialize(parent()))].into(),
             ..Self::default()
         }
@@ -131,7 +131,11 @@ fn raw(bytes: &[u8]) -> Vec<u8> {
 fn sdk_invalid_turns_and_eof() {
     for input in [
         vec![],
-        frame(HostMessage::Hello(Hello::new(true))),
+        frame(HostMessage::Hello({
+            let mut hello = Hello::default();
+            hello.host.extensions.push("yinz-steel-native/1".into());
+            hello
+        })),
         frame(HostMessage::Call(update())),
     ] {
         let mut p = Pipe::handshake();
@@ -148,7 +152,7 @@ fn sdk_invalid_turns_and_eof() {
         ((MAX_FRAME+1) as u32).to_be_bytes().to_vec(),raw(&[255]),raw(br#"{"Call":[3,1,null,"Tick"]}"#),
         raw(br#"{"Call":{"exchange_id":3,"exchange_id":3,"generation":1,"actor":{"id":1,"generation":null},"operation":"Tick"}}"#),
         raw(br#"{"Call":{"exchange_id":3,"generation":1,"actor":{"id":1,"generation":null},"operation":{"Tick":null}}}"#),
-        raw(br#"{"Finished":{}}"#),frame(HostMessage::Initialize(parent())),frame(HostMessage::Hello(Hello::new(false)))]{
+        raw(br#"{"Finished":{}}"#),frame(HostMessage::Initialize(parent())),frame(HostMessage::Hello(Hello::default()))]{
         let mut d=driver();
         d.wire.io.input=bytes.into();
         assert!(d.step().is_err());

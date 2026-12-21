@@ -528,7 +528,7 @@ impl Memory {
             terminals: vec![],
             failure: None,
         };
-        io.queue(HostMessage::Hello(v1::Hello::new(false)))?;
+        io.queue(HostMessage::Hello(v1::Hello::default()))?;
         Ok(io)
     }
     fn check_turn(&self) -> Result<(), Error> {

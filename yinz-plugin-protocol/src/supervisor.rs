@@ -395,7 +395,7 @@ impl ProcessSupervisor {
             if let Some(observer) = &self.observer
                 && observer.suppress_pair(&mut self.child)
             {
-                // Qualified Steel rescue exercises the blocking Child wait itself.
+                // Qualified Ordered rescue exercises the blocking Child wait itself.
                 return self.reap(false);
             }
             self.initial_group = self.signal(SignalStep::InitialGroup);

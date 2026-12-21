@@ -1,4 +1,4 @@
-//! The native-to-Steel seam of the mobile web interface.
+//! The plugin interface of the mobile web interface.
 //!
 //! `yinz-web` turns an authenticated HTTP request into a [`WebRequest`], the plugin thread hands
 //! it to the configured web plugin, and the plugin answers with a [`WebReply`]. Public pages and
@@ -18,7 +18,7 @@ pub const MAX_REQUEST_BODY: usize = 64 * 1024;
 pub const MAX_RESPONSE_BODY: usize = 4 * 1024 * 1024;
 
 /// Whether JSON text has no object with a repeated key. Native operations reject
-/// duplicate fields, but parsing into a Scheme hash keeps only the last value.
+/// duplicate fields, but parsing into a JSON object keeps only the last value.
 pub fn json_has_unique_keys(text: &str) -> bool {
     use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
     struct Unique;

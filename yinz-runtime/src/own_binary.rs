@@ -34,7 +34,7 @@ impl VerifiedImage {
     pub fn retain_current() -> anyhow::Result<Self> {
         use anyhow::Context;
         anyhow::ensure!(
-            std::env::var_os("YINZ_COMPILATION_WORKER").is_none(),
+            std::env::var_os("YINZ_TEST_WORKER_BINARY").is_none(),
             "explicit worker override"
         );
         let binary = server_binary().context("resolve running executable")?;

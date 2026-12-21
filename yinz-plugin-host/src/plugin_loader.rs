@@ -138,12 +138,6 @@ pub struct PluginLoader {
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
-    #[cfg(test)]
-    owned_steel: bool,
-    #[cfg(test)]
-    strict_peer: Option<PathBuf>,
-    #[cfg(test)]
-    steel_fixture: Option<PathBuf>,
     paths: Arc<yinz_runtime::RuntimePaths>,
     web: crate::web_host::WebHost,
     panes: crate::plugin_panes::PluginPanes,
@@ -213,12 +207,6 @@ impl PluginLoader {
             reload_owner_preference: None,
             reload_actor: None,
             initial_client: loading_context.client_id,
-            #[cfg(test)]
-            owned_steel: loading_context.owned_steel,
-            #[cfg(test)]
-            strict_peer: loading_context.strict_peer.clone(),
-            #[cfg(test)]
-            steel_fixture: loading_context.steel_fixture.clone(),
             worker_image: loading_context.worker_image.clone(),
             paths: loading_context.paths.clone(),
             web: loading_context.web.clone(),
@@ -407,7 +395,6 @@ impl PluginLoader {
                 client: self.client_id,
                 ticket: self.load_id,
                 scanned: self.prefetched_declaration,
-                prefetch: self.prefetched_source.as_ref().map(trace::Input::prepared),
                 thread: std::thread::current().id(),
             });
         }
@@ -638,12 +625,7 @@ impl PluginLoader {
 
     /// An instance that read the entry again must find the declaration the plugin's pane was
     /// decided on. The plugin has one surface for every client, so an entry whose declaration
-    /// changed since the plugin was loaded can only take effect through a reload. Keeping the
-    /// loaded entry instead would not do: the instance would pair it with the imports as they
-    /// are now, a version of the plugin that never existed on disk.
-    ///
-    /// An entry Steel cannot read is left to evaluation, which names its syntax error: what such
-    /// source declares is only a guess, and a mismatch of the guess would hide that error.
+    /// changes, reload the plugin to apply it to every client.
     fn check_declaration_unchanged(&self, entry: Entry) -> Result<PreparedEntry> {
         let loaded = self.panes.lock().unwrap().scanned(self.plugin_id);
         let prepared = self.runner()?.prepare(entry, loaded.is_some())?;
@@ -708,14 +690,6 @@ impl PluginLoader {
                     }))
     }
 
-    #[cfg(test)]
-    pub(crate) fn role_envs(&self) -> [PluginEnv; 2] {
-        let mut parent = self.create_plugin_env();
-        parent.resolved_source_path = Some(parent.plugin_config.path.clone());
-        let worker = self.worker_env(&parent);
-        [parent, worker]
-    }
-
     fn start_workers(
         &self,
         parent: &PluginEnv,
@@ -748,15 +722,9 @@ impl PluginLoader {
             let spec = self.runner()?.spec(prepared, &self.registry)?;
             let env = self.worker_env(parent);
             if let Some((sender, _, _)) = &admission {
-                workers.spawn_with_startup(
-                    name,
-                    spec,
-                    env,
-                    prepared.guard.clone(),
-                    Some(sender.clone()),
-                )?;
+                workers.spawn_with_startup(name, spec, env, Some(sender.clone()))?;
             } else {
-                workers.spawn(name, spec, env, prepared.guard.clone())?;
+                workers.spawn(name, spec, env)?;
             }
         }
         let Some((sender, receiver, deadline)) = admission else {
@@ -878,14 +846,6 @@ impl PluginLoader {
             input_pipes_to_block: Arc::new(Mutex::new(HashSet::new())),
             layout_dir: self.layout_dir.clone(),
             user_plugin_dir: self.user_plugin_dir.clone(),
-            #[cfg(test)]
-            owned_steel: self.owned_steel,
-            #[cfg(test)]
-            reduced_steel: false,
-            #[cfg(test)]
-            strict_peer: self.strict_peer.clone(),
-            #[cfg(test)]
-            steel_fixture: self.steel_fixture.clone(),
             resolved_source_path: None,
             default_mode: self.default_mode,
             subscriptions: Arc::new(Mutex::new(HashSet::new())),

@@ -192,8 +192,6 @@ mod permission_requests;
 pub(crate) mod picker;
 
 pub struct PluginBridge {
-    #[cfg(test)]
-    runner: Arc<dyn crate::runner::Runner>,
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
@@ -425,8 +423,6 @@ impl PluginBridge {
             &connected_clients,
         ));
         Ok(PluginBridge {
-            #[cfg(test)]
-            runner: Arc::new(crate::steel::preparation::Steel),
             registry: Default::default(),
             worker_image: None,
             web: Default::default(),
@@ -2727,7 +2723,7 @@ impl PluginBridge {
                 scoped.sort_by_key(|(position, _)| *position);
                 messages = scoped.into_iter().map(|(_, message)| message).collect();
             }
-            // The persisted opening must reach Steel before initial updates clear first-run.
+            // The persisted opening must reach the plugin before initial updates clear first-run.
             if self.tooltips.contains_key(&plugin_id)
                 && let Some(index) = messages.iter().position(|msg| {
                     matches!(msg, EventOrPipeMessage::PipeMessage(_, pipe, _, route)

@@ -12,25 +12,19 @@ fn builtin_resolution_sdk_worker_origin() {
         let pin = worker::pin_server_executable().unwrap();
         let expected = pin.image().expect("verified image");
         env.worker_image = Some(pin);
-        let (module, launch, role) = prepare(&env).unwrap();
+        let (payload, launch, role) = prepare(&env).unwrap();
         assert_eq!(role, v::Role::Parent);
-        let Module::Command(payload) = module else {
-            panic!("expected public v1 payload")
-        };
         assert_eq!(payload.root, env.plugin_own_data_dir);
         assert!(payload.entry.is_none());
         assert_eq!(payload.runner, v::BUILTIN_PERMISSION_CANCELLATION);
-        let Launch::Command {
+        let Launch {
             program,
             args,
             env,
             root,
             image,
             ..
-        } = launch
-        else {
-            panic!("expected public v1 launch")
-        };
+        } = launch;
         assert_eq!(program, expected.checked_path().unwrap());
         assert!(env.is_empty() && root.is_absolute());
         assert_eq!(root, payload.root);
@@ -48,28 +42,25 @@ fn builtin_resolution_sdk_worker_origin() {
         env.worker_image = Some(companion.clone());
         let (_, launch, role) = prepare(&env).unwrap();
         assert_eq!(role, v::Role::Parent);
-        let Launch::Command {
+        let Launch {
             program,
             args,
             image,
             ..
-        } = launch
-        else {
-            panic!("expected public v1 launch")
-        };
+        } = launch;
         assert_eq!(program, companion.path());
         assert_eq!(args, [BUILTIN_SDK_RUNNER_ARG, "test-fixture"]);
         assert!(image.is_none());
-        crate::steel::launch_tests::exact_child(NAME);
+        exact_child(NAME);
     }
 }
 
-fn prepare(env: &PluginEnv) -> Result<(Module, Launch, v::Role)> {
+fn prepare(env: &PluginEnv) -> Result<(Payload, Launch, v::Role)> {
     Recipe::BuiltinSdk {
         tag: "test-fixture",
         server_environment: std::env::vars_os,
     }
-    .prepare(Path::new("test-fixture"), env, None)
+    .prepare(env, None)
 }
 
 fn assert_refused(env: &PluginEnv) {
@@ -81,5 +72,25 @@ fn assert_refused(env: &PluginEnv) {
             .to_string()
             .contains("builtin yinz:test-fixture requires a verified server executable"),
         "{error:#}"
+    );
+}
+
+pub(crate) fn exact_child(name: &str) {
+    let scratch = tempfile::tempdir_in(std::env::var_os("YINZ_TEST_CACHE_ROOT").unwrap()).unwrap();
+    let binary = scratch.path().join("pin-inspection");
+    std::fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    let mut command = std::process::Command::new(binary);
+    command
+        .args(["--exact", name, "--nocapture"])
+        .env_remove("YINZ_TEST_WORKER_BINARY")
+        .env_remove("YINZ_TEST_WORKER_GENERATION")
+        .env("YINZ_PIN_PROBE", name);
+    let (status, out, err) =
+        worker::supervise(&mut command, &[], crate::reply_verifier::default_timeout()).unwrap();
+    let out = String::from_utf8_lossy(&out);
+    assert!(
+        status.success() && out.contains(&format!("verified-pin {name}")),
+        "{status}: {out} {}",
+        String::from_utf8_lossy(&err)
     );
 }

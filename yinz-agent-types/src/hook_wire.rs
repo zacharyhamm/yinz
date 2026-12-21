@@ -2,7 +2,7 @@
 //!
 //! Inside the host a hook is an [`AgentHook`]. The flat struct here, [`HookEvent`], is the wire
 //! shape, and nothing outside this module names it. [`AgentHook`]'s own `Serialize` and
-//! `Deserialize` delegate to it, so every serializer (JSON, the Steel encoder) reads and writes
+//! `Deserialize` delegate to it, so every JSON serializer reads and writes
 //! exactly the bytes the flat struct does: its key order, its explicit `null`s for the fields it
 //! always writes, its skipped defaults, the `tool_call_id` and `isError` input aliases, unknown
 //! keys dropped, a repeated known key rejected as a duplicate field, and serde's own error text

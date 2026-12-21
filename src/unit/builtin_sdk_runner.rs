@@ -218,11 +218,11 @@ mod fixture_tests {
         time::{Duration, Instant},
     };
     pub(super) use v1::{Actor, Operation as Op};
-    use yinz_plugin_sdk::{json, protocol, v1, Event};
-    pub(super) use yinz_steel::runner_client::Entry;
-    use yinz_steel::runner_client::{
+    pub(super) use yinz_plugin_host::runner_client::Entry;
+    use yinz_plugin_host::runner_client::{
         Client, CommandLaunch, Group, Initialization, LifecycleResult, Payload,
     };
+    use yinz_plugin_sdk::{json, protocol, v1, Event};
     use yinz_types::{data::PluginTag, input::layout::RunPluginLocation};
 
     const DEADLINE: Duration = Duration::from_secs(20);
@@ -445,7 +445,7 @@ mod fixture_tests {
     ) -> Result<()> {
         use v1::{Finished, HostMessage, RunnerMessage, Session, CODEC};
 
-        let hello = v1::Hello::new(false);
+        let hello = v1::Hello::default();
         CODEC
             .write_json(writer, &HostMessage::Hello(hello.clone()))
             .context("send Hello")?;

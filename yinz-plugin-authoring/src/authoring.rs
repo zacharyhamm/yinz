@@ -91,7 +91,7 @@ pub fn all_permission_names() -> Vec<String> {
 }
 
 /// [`nearest_permission`] for a name in either spelling, answering the permission itself so
-/// the caller can spell the suggestion its own way (`ReadFiles` for Scheme).
+/// the caller can spell the suggestion its own way.
 pub fn nearest_permission_type(typo: &str) -> Option<PermissionType> {
     let mut snake = String::new();
     for (i, c) in typo.trim().chars().enumerate() {

@@ -16,7 +16,7 @@ pub const VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const CODEC: FrameCodec = FrameCodec::new(MAX_FRAME);
 pub const CAPABILITIES: [&str; 5] = ["render", "pipe", "palette", "web", "workers"];
-pub const NATIVE: &str = "yinz-steel-native/1";
+
 /// Private builtin runner payload and permission cancellation marker.
 #[doc(hidden)]
 pub const BUILTIN_PERMISSION_CANCELLATION: &str = "yinz-builtin-sdk:cancel-permission";
@@ -81,7 +81,7 @@ pub struct Host {
     pub extensions: Vec<String>,
 }
 
-/// First host grant. Only a verified launch may offer the native extension.
+/// First host grant. The host offers no extensions.
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

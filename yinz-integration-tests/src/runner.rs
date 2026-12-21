@@ -125,7 +125,7 @@ impl TestRunner {
         let mut server = std::process::Command::new(binary);
         server
             .arg("--plugin-test-server")
-            .env_remove("YINZ_COMPILATION_WORKER")
+            .env_remove("YINZ_TEST_WORKER_BINARY")
             .env_remove("YINZ_TEST_WORKER_GENERATION")
             .env("YINZ_TEST_CACHE_DIR", test_env::paths().cache_dir());
         self.with_config(&format!("default_shell \"{}\"", shell.display()))

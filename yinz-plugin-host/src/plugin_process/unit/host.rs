@@ -1,22 +1,17 @@
+use super::client::WorkerRuntime as Runtime;
 use super::*;
 use crate::plugin_map::{PluginMap, RunningPlugin};
 use crate::test_env::test_env;
 use serde_json::json;
 use std::collections::HashSet;
 use yinz_runtime::channels::{self, SenderWithContext};
-use yinz_steel::manifest::{pane_declaration, PaneDeclaration};
-use yinz_steel::worker::{SourceParams, WorkerRuntime as Runtime};
-use yinz_types::data::{EventType, PermissionType, PipeSource};
 use yinz_types::input::layout::RunPluginLocation;
-
-#[path = "direct_replies.rs"]
-mod direct_replies;
-
+use yinz_types::pane_declaration::PaneDeclaration;
 pub(crate) mod source_observation {
     use super::*;
     pub(crate) enum Phase<'a> {
         Ready(&'a mut Runtime),
-        Evaluated(&'a mut Runtime),
+        Initialized,
         Released,
     }
 
@@ -48,350 +43,12 @@ pub(crate) mod source_observation {
     }
 }
 
-fn plugin(source: &str) -> PluginProcess {
-    PluginProcess::new(source, Path::new("test.scm"), env(), Arc::default()).unwrap()
-}
-
-fn historical_plugin(source: &str) -> PluginProcess {
-    let mut env = env();
-    env.steel_fixture = Some(std::env::var_os("YINZ_STEEL_HISTORY").unwrap().into());
-    PluginProcess::new(source, Path::new("test.scm"), env, Arc::default()).unwrap()
-}
-
 fn env() -> PluginEnv {
     let mut env = test_env();
-    env.plugin_config.path = "test.scm".into();
-    env.plugin_config.location = RunPluginLocation::File("test.scm".into());
+    env.plugin_config.path = "plugin.kdl".into();
+    env.plugin_config.location = RunPluginLocation::File("plugin.kdl".into());
     env
 }
-
-#[test]
-fn lifecycle_uses_shared_subscriptions_commands_and_replies() {
-    let _owner = crate::reply_verifier::direct();
-    let mut plugin = plugin(
-        r#"
-        (yinz-declare-pane)
-        (define text "initial")
-        (define (load configuration)
-          (yinz-command (hash "Subscribe" (list "CustomMessage")))
-          (set! text (string-append
-            (hash-ref configuration "prefix")
-            (number->string (hash-ref (yinz-command "GetPluginIds") "plugin_id")))))
-        (define (update event)
-          (set! text (car (hash-ref event "CustomMessage")))
-          #t)
-        (define (pipe message) (set! text (hash-ref message "payload")) #t)
-        (define (render rows columns) text)
-        (define (unload) (yinz-command (hash "Unsubscribe" (list "CustomMessage"))))
-    "#,
-    );
-    plugin
-        .load(&BTreeMap::from([("prefix".into(), "plugin-".into())]), true)
-        .unwrap();
-    assert_eq!(plugin.render(10, 80).unwrap(), b"plugin-1");
-    assert!(plugin
-        .env()
-        .subscriptions
-        .lock()
-        .unwrap()
-        .contains(&EventType::CustomMessage));
-    assert!(plugin
-        .update(&Event::CustomMessage("event".into(), "payload".into()))
-        .unwrap());
-    assert_eq!(plugin.render(10, 80).unwrap(), b"event");
-    assert!(plugin
-        .pipe(&PipeMessage::new(
-            PipeSource::Keybind,
-            "test",
-            &Some("pipe\nframe".into()),
-            &None,
-            false
-        ))
-        .unwrap());
-    assert_eq!(plugin.render(10, 80).unwrap(), b"pipe\n\rframe");
-    let generation = plugin.generation();
-    plugin.dispose_with_cleanup(true);
-    assert!(!plugin
-        .env()
-        .subscriptions
-        .lock()
-        .unwrap()
-        .contains(&EventType::CustomMessage));
-    assert!(RUNTIMES.with(|runtimes| !runtimes.borrow().contains_key(&generation)));
-}
-
-#[test]
-fn failed_and_interrupted_generations_cancel_preparations_before_replacement() {
-    use crate::ClientId;
-    use yinz_bus::server_instruction::ServerInstruction;
-    use yinz_types::diagnostics::ErrorContext;
-    use yinz_types::session_destination::*;
-
-    for interrupted in [false, true] {
-        let (server, requests) = channels::unbounded::<(ServerInstruction, ErrorContext)>();
-        let server = SenderWithContext::new(server);
-        let worker = std::thread::spawn(move || {
-            let mut pending = std::collections::HashMap::new();
-            let mut retired_id = None;
-            for index in 0..6 {
-                let ServerInstruction::SessionRequest {
-                    client,
-                    request,
-                    reply,
-                } = requests.recv_timeout(Duration::from_secs(10)).unwrap().0
-                else {
-                    panic!("expected session request")
-                };
-                assert!([ClientId::new(2), ClientId::new(3)].contains(&client));
-                match request.request {
-                    ClientRequest::Switch(SwitchRequest::Prepare { id, .. }) => {
-                        if index == 4 {
-                            assert_ne!(Some(&id), retired_id.as_ref());
-                        } else {
-                            assert!(index < 2);
-                            retired_id = Some(id.clone());
-                        }
-                        assert!(pending.insert(client, id).is_none());
-                        reply.send(Ok(ClientReply::Pending)).unwrap();
-                    },
-                    ClientRequest::Switch(SwitchRequest::Cancel(id)) => {
-                        assert_eq!(pending.remove(&client), Some(id));
-                        let _ = reply.send(Ok(ClientReply::Complete));
-                    },
-                    _ => panic!("unexpected session operation"),
-                }
-            }
-            assert!(pending.is_empty());
-            assert!(requests.try_recv().is_err());
-        });
-        let prepare = |plugin: &mut PluginProcess, client| {
-            plugin.env_mut().client_id = client;
-            crate::session_destinations::switch(
-                plugin.env_mut(),
-                SwitchRequest::Prepare {
-                    id: "picker".into(),
-                    target: SwitchTarget {
-                        destination: Destination::Local,
-                        name: "target".into(),
-                        saved: false,
-                    },
-                },
-            )
-            .unwrap();
-        };
-        let mut old = plugin("(yinz-declare-pane) (define (render rows columns) \"old\")");
-        old.env_mut().senders.to_server = Some(server.clone());
-        prepare(&mut old, ClientId::new(2));
-        prepare(&mut old, ClientId::new(3));
-        old.env_mut().client_id = ClientId::new(4);
-        old.env()
-            .cancel_tripped
-            .store(interrupted, Ordering::Release);
-        old.dispose_with_cleanup(interrupted);
-        old.dispose_with_cleanup(interrupted);
-        assert!(old.env().session_preparations.is_empty());
-
-        let mut replacement =
-            plugin("(yinz-declare-pane) (define (render rows columns) \"replacement\")");
-        replacement.env_mut().senders.to_server = Some(server);
-        prepare(&mut replacement, ClientId::new(2));
-        assert_eq!(replacement.env().session_preparations.len(), 1);
-        replacement.dispose_with_cleanup(false);
-        worker.join().unwrap();
-    }
-}
-
-#[test]
-fn denied_commands_are_errors_and_host_state_survives_them() {
-    let mut plugin = plugin(
-        r#"
-        (yinz-declare-pane)
-        (define (load configuration)
-          (yinz-command (hash "RenameTabWithId" (list 1 "denied"))))
-        (define (render rows columns) (yinz-command "GetYinzVersion"))
-    "#,
-    );
-    let error = plugin.load(&BTreeMap::new(), true).unwrap_err();
-    assert!(format!("{error:#}").contains("ChangeApplicationState"));
-    assert!(!plugin.render(10, 80).unwrap().is_empty());
-    plugin
-        .env_mut()
-        .permissions_requested
-        .store(true, Ordering::Release);
-    let error = plugin.load(&BTreeMap::new(), true).unwrap_err();
-    assert!(format!("{error:#}").contains("PermissionRequestResult"));
-    plugin
-        .env_mut()
-        .set_permissions([PermissionType::ChangeApplicationState].into());
-    plugin.load(&BTreeMap::new(), true).unwrap();
-}
-
-#[test]
-fn module_initialization_cannot_issue_host_commands() {
-    let result = PluginProcess::new(
-        "(yinz-command \"GetPluginIds\")",
-        Path::new("test.scm"),
-        env(),
-        Arc::default(),
-    );
-    let error = match result {
-        Ok(_) => panic!("module initialization acquired host authority"),
-        Err(error) => error,
-    };
-    assert!(format!("{error:#}").contains("unavailable during module initialization"));
-}
-
-#[test]
-fn replacement_and_disconnect_reject_old_generations() {
-    let _owner = crate::reply_verifier::direct();
-    let mut map = PluginMap::default();
-    let first = plugin("(yinz-declare-pane) (define (render rows columns) \"old\")");
-    let old = first.generation();
-    let id = first.env().plugin_id;
-    let client = first.env().client_id;
-    let subscriptions = first.env().subscriptions.clone();
-    let first = Arc::new(Mutex::new(RunningPlugin::new(first, 10, 80)));
-    let previous = map.insert(id, client, first.clone(), subscriptions);
-    assert!(previous.is_none());
-    assert!(map.contains_generation(id, old));
-    let second = plugin("(yinz-declare-pane) (define (render rows columns) \"new\")");
-    let new = second.generation();
-    let cancel = second.client_cancel();
-    let subscriptions = second.env().subscriptions.clone();
-    let previous = map.insert(
-        id,
-        client,
-        Arc::new(Mutex::new(RunningPlugin::new(second, 10, 80))),
-        subscriptions,
-    );
-    previous.unwrap().0.lock().unwrap().dispose();
-    assert!(map.remove_matching_instance(id, &first).is_none());
-    assert!(!map.contains_generation(id, old));
-    assert!(map.contains_generation(id, new));
-    assert!(RUNTIMES.with(|runtimes| !runtimes.borrow().contains_key(&old)));
-    cancel.store(true, Ordering::Release);
-    assert!(!map.contains_generation(id, new));
-    assert_eq!(map.remove_disconnected_instances(id, &[]).len(), 1);
-}
-
-#[test]
-fn cancellation_interrupts_guest_loops_and_skips_unload() {
-    let mut env = env();
-    let cancel = env.cancel.clone();
-    let (sender, receiver) = channels::unbounded();
-    env.senders.to_plugin = Some(SenderWithContext::new(sender));
-    let mut plugin = PluginProcess::new(
-        r#"
-        (define (load configuration)
-          (yinz-command (hash "Subscribe" (list "Key")))
-          (let loop () (loop)))
-        (define (unload) (yinz-command (hash "Subscribe" (list "CustomMessage"))))
-    "#,
-        Path::new("cancel.scm"),
-        env,
-        Arc::default(),
-    )
-    .unwrap();
-    let canceller = thread::spawn(move || {
-        let (instruction, _) = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(matches!(
-            instruction,
-            PluginInstruction::PluginSubscribedToEvents(..)
-        ));
-        cancel.store(true, Ordering::Release);
-    });
-    assert!(plugin.load(&BTreeMap::new(), true).is_err());
-    canceller.join().unwrap();
-    assert!(plugin.env().cancel_tripped.load(Ordering::Acquire));
-    plugin.dispose_with_cleanup(true);
-    assert!(!plugin
-        .env()
-        .subscriptions
-        .lock()
-        .unwrap()
-        .contains(&EventType::CustomMessage));
-}
-
-#[test]
-fn invalid_commands_are_rejected_before_dispatch() {
-    let mut env = env();
-    assert!(dispatch(&mut env, None, None, json!({"Subscribe": ["NotAnEvent"]})).is_err());
-    assert!(env.subscriptions.lock().unwrap().is_empty());
-}
-
-#[test]
-fn notification_history_waits_for_a_busy_screen() {
-    let mut env = env();
-    env.set_permissions(HashSet::from([PermissionType::ReadApplicationState]));
-    let (sender, receiver) = channels::unbounded();
-    env.senders.to_screen = Some(SenderWithContext::new(sender));
-    let (finished, completion) = std::sync::mpsc::channel();
-    let screen = thread::spawn(move || {
-        let (instruction, _) = receiver
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
-        let yinz_bus::screen::ScreenInstruction::ListNotifications { response_channel } =
-            instruction
-        else {
-            panic!("expected notification history request");
-        };
-        // Reattachment can exceed the old 100ms deadline; the query must keep waiting.
-        assert!(matches!(
-            completion.recv_timeout(Duration::from_millis(250)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ));
-        response_channel.send(vec![]).unwrap();
-    });
-    let result = dispatch(&mut env, None, None, json!("ListNotifications"));
-    let _ = finished.send(());
-    screen.join().unwrap();
-    assert_eq!(result.unwrap(), json!([]));
-}
-
-#[test]
-fn runtime_is_bound_to_its_executor_thread() {
-    let plugin = plugin("(yinz-declare-pane) (define (render rows columns) \"frame\")");
-    let mut plugin = thread::spawn(move || {
-        let mut plugin = plugin;
-        let error = plugin.render(10, 80).unwrap_err();
-        assert!(format!("{error:#}").contains("pinned executor"));
-        plugin
-    })
-    .join()
-    .unwrap();
-    assert_eq!(plugin.render(10, 80).unwrap(), b"frame");
-}
-
-#[test]
-fn pane_declaration_is_read_from_the_evaluated_module_and_sealed() {
-    let duplicate = BTreeMap::from([("duplicate_focused".to_owned(), "true".to_owned())]);
-    assert!(!plugin("(define x 1)")
-        .pane_declared(&BTreeMap::new())
-        .unwrap());
-    assert!(plugin("(yinz-declare-pane)")
-        .pane_declared(&duplicate)
-        .unwrap());
-    let conditional = "(yinz-declare-pane-unless \"duplicate_focused\" \"true\")";
-    assert!(plugin(conditional).pane_declared(&BTreeMap::new()).unwrap());
-    assert!(!plugin(conditional).pane_declared(&duplicate).unwrap());
-
-    let mut discovery = plugin("(set! yinz-worker-names (lambda () (yinz-declare-pane)))");
-    assert!(!discovery.pane_declared(&BTreeMap::new()).unwrap());
-    assert!(discovery
-        .worker_names()
-        .unwrap_err()
-        .to_string()
-        .contains("must be a top-level form"));
-
-    let mut plugin = plugin("(define (load configuration) (yinz-declare-pane))");
-    assert!(!plugin.pane_declared(&BTreeMap::new()).unwrap());
-    let error = plugin.load(&BTreeMap::new(), true).unwrap_err();
-    assert!(
-        format!("{error:#}").contains("must be a top-level form"),
-        "{error:#}"
-    );
-}
-
 /// The pane each builtin declares; every other builtin runs headless.
 fn expected_builtin_pane(name: &str) -> PaneDeclaration {
     match name {
@@ -430,7 +87,7 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
             expected_builtin_pane(name),
             "{name}"
         );
-        for suffix in ["scm", "test.scm", "integration.test.scm"] {
+        for suffix in ["scm", "plugin.kdl", "integration.plugin.kdl"] {
             assert!(!installed.join(format!("{name}.{suffix}")).exists());
         }
         if name == "web" {
@@ -439,94 +96,6 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
                 assert!(file.is_file(), "missing {}", file.display());
             }
         }
-    }
-}
-
-/// Test fixtures and examples are loaded as plugin entry files, so the host's static scan must
-/// find their declarations. Libraries and the documented headless examples declare nothing.
-#[test]
-fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let folders = [
-        "yinz-plugin-host/src/unit/plugin_tests/fixtures",
-        "yinz-steel/fixtures",
-        "yinz-steel/fixtures/testing-fixtures",
-        "example-plugins",
-    ];
-    let mut checked = 0;
-    for folder in folders {
-        for entry in std::fs::read_dir(root.join(folder)).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.ends_with(".scm") || name.ends_with(".test.scm") {
-                continue;
-            }
-            let expected = match name.as_str() {
-                "fixture_command.scm"
-                | "fixture_runaway.scm"
-                | "fixture-plugin-for-tests.scm"
-                | "forms.scm" => PaneDeclaration::Always,
-                "data_helpers.scm"
-                | "agent-provider.scm"
-                | "secondary-agent.scm"
-                | "web-app.scm"
-                | "web-custom.scm"
-                | "web-annotations.scm"
-                | "web-sections.scm" => PaneDeclaration::None,
-                other => panic!("{folder}/{other} has no expected pane declaration"),
-            };
-            let source = std::fs::read_to_string(&path).unwrap();
-            let declaration = pane_declaration(&source)
-                .unwrap_or_else(|error| panic!("{folder}/{name}: {error:#}"));
-            assert_eq!(declaration, expected, "{folder}/{name}");
-            checked += 1;
-        }
-    }
-    assert_eq!(
-        checked, 11,
-        "every fixture and example entry file was classified"
-    );
-}
-
-#[test]
-fn callback_context_preserves_and_restores_the_acting_client() {
-    let mut env = env();
-    let numeric = crate::ClientId::new(9);
-    let attached = crate::ClientId::for_attachment(
-        9,
-        yinz_types::render_negotiation::AttachmentGeneration([3; 16]),
-    );
-    let original = env.client_id;
-    for (owner, requester) in [
-        (original, numeric),
-        (attached, numeric),
-        (numeric, attached),
-    ] {
-        env.client_id = owner;
-        if owner != original {
-            env.issued_actors.insert(requester);
-        }
-        let mut call = |command| {
-            let result = dispatch(&mut env, Some(actor_context(requester)), None, command);
-            assert_eq!(env.client_id, owner);
-            result
-        };
-        assert_eq!(call(json!("GetPluginIds")).unwrap()["client_id"], 9);
-        assert!(call(json!({"Subscribe": ["invalid"]})).is_err());
-        assert_eq!(
-            call(json!({"RequestPluginPermissions": ["ReadFiles"]}))
-                .unwrap_err()
-                .to_string(),
-            "missing Steel coordinator"
-        );
-        let error = call(json!({"FsRead":{"path":"/host/file","offset":null,"max_bytes":null}}))
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("request it with RequestPluginPermissions"),
-            "{error:#}"
-        );
     }
 }
 
@@ -559,222 +128,365 @@ fn retained_builtin_generation_excludes_scheme_sources() {
 }
 
 #[test]
-fn unload_drains_replies_already_queued_for_its_generation() {
-    use yinz_bus::background_jobs::BackgroundJob;
-    use yinz_bus::screen::ScreenInstruction;
-    let (jobs, requests) = channels::unbounded();
-    let (notifications, queued) = channels::unbounded();
-    let (screen, observed) = channels::unbounded();
+fn callback_rejects_attachment_and_cancellation_before_decoding() {
     let mut env = env();
-    env.set_permissions([PermissionType::RunCommands].into());
-    env.senders.to_background_jobs = Some(SenderWithContext::new(jobs));
-    env.senders.to_plugin = Some(SenderWithContext::new(notifications));
-    env.senders.to_screen = Some(SenderWithContext::new(screen));
-    let senders = env.senders.clone();
-    let mut plugin = PluginProcess::new(
-        r#"
-      (define pending #f)
-      (define (load config)
-        (set! pending (yinz-run-command (hash "command" (list "/usr/bin/true")))))
-      (define (unload)
-        (yinz-then pending
-          (lambda (reply)
-            (unless (= (hash-ref reply "exit-code") 0) (error "command failed"))
-            (yinz-command (hash "SetSelectable" #f)))))
-    "#,
-        Path::new("cleanup.scm"),
-        env,
-        Arc::default(),
-    )
-    .unwrap();
-    plugin.load(&BTreeMap::new(), true).unwrap();
-    let (id, client, generation, context) = loop {
-        if let BackgroundJob::RunCommand(id, client, _, _, _, _, context, _, _, generation) =
-            requests.recv_timeout(Duration::from_secs(10)).unwrap().0
-        {
-            break (id, client, generation.unwrap(), context);
-        }
-    };
-    senders
-        .send_plugin_event(
-            id,
-            client,
-            Some(generation),
-            Event::RunCommandResult(Some(0), vec![], vec![], context),
-        )
-        .unwrap();
-    let reply = loop {
-        if let PluginInstruction::PluginReply(_, _, _, Event::RunCommandResult(..), reply) =
-            queued.recv_timeout(Duration::from_secs(10)).unwrap().0
-        {
-            break reply;
-        }
-    };
-    plugin.dispose_with_cleanup(true);
-    assert!(observed
-        .try_iter()
-        .any(|(instruction, _)| matches!(instruction, ScreenInstruction::SetSelectable(_, false))));
-    assert!(reply.claim().is_none());
-}
-
-#[test]
-fn unload_mailbox_drains_replies_under_their_original_attachments() {
-    use yinz_bus::background_jobs::BackgroundJob;
-    use yinz_types::render_negotiation::AttachmentGeneration;
-    let old = crate::ClientId::for_attachment(2, AttachmentGeneration([1; 16]));
-    let replacement = crate::ClientId::for_attachment(2, AttachmentGeneration([2; 16]));
-    let (jobs, requests) = channels::unbounded();
-    let (notifications, _queued) = channels::unbounded();
-    let (screen, observed) = channels::unbounded();
-    let mut env = env();
-    env.client_id = old;
-    env.senders.to_screen = Some(SenderWithContext::new(screen));
-    env.set_permissions([PermissionType::RunCommands].into());
-    env.senders.to_background_jobs = Some(SenderWithContext::new(jobs));
-    env.senders.to_plugin = Some(SenderWithContext::new(notifications));
-    let senders = env.senders.clone();
-    senders.session.register_attachment(old);
-    let mut plugin = PluginProcess::new(
-        r#"
-        (define finished (yinz-deferred))
-        (define count 0)
-        (define (update event)
-          (when (hash-contains? event "CustomMessage")
-            (yinz-then (yinz-run-command (hash "command" (list "/usr/bin/true")))
-              (lambda (reply)
-                (define stdout (hash-ref reply "stdout"))
-                (define stderr (hash-ref reply "stderr"))
-                (unless (and (bytevector? stdout) (bytevector? stderr)
-                             (equal? (bytes->list stdout) (if (= count 0) '(0 128 255) '(254 3)))
-                             (equal? (bytes->list stderr) (if (= count 0) '(129 1) '(7 240 0))))
-                  (error "wrong unload reply bytes"))
-                (yinz-command (hash "ShowCursor" (list 2 3)))
-                (set! count (+ count 1))
-                (when (= count 2) (yinz-resolve! finished #t))))) #f)
-        (define (unload) finished)
-    "#,
-        Path::new("cleanup.scm"),
-        env,
-        Arc::default(),
-    )
-    .unwrap();
-    plugin.load(&BTreeMap::new(), true).unwrap();
-    for (client, stdout, stderr) in [
-        (old, vec![0, 128, 255], vec![129, 1]),
-        (replacement, vec![254, 3], vec![7, 240, 0]),
-    ] {
-        senders.session.register_attachment(client);
-        plugin.env_mut().client_id = client;
-        plugin
-            .update(&Event::CustomMessage("start".into(), String::new()))
-            .unwrap();
-        let (id, generation, context) = loop {
-            if let BackgroundJob::RunCommand(
-                id,
-                actor,
-                _,
-                _,
-                _,
-                _,
-                context,
-                _,
-                _,
-                Some(generation),
-            ) = requests.recv_timeout(Duration::from_secs(10)).unwrap().0
-            {
-                assert_eq!(actor, client);
-                break (id, generation, context);
-            }
-        };
-        senders
-            .send_plugin_event(
-                id,
-                client,
-                Some(generation),
-                Event::RunCommandResult(Some(0), stdout, stderr, context),
-            )
-            .unwrap();
-    }
-    plugin.dispose_with_cleanup(true);
-    let completed: Vec<_> = observed
-        .try_iter()
-        .filter_map(|(instruction, _)| match instruction {
-            yinz_bus::screen::ScreenInstruction::ShowPluginCursor(_, actor, Some((2, 3))) => {
-                Some(actor)
-            },
-            _ => None,
-        })
-        .collect();
-    assert_eq!(completed, [old, replacement]);
-}
-
-#[test]
-fn unload_deadline_bounds_both_pending_deferreds_and_guest_loops() {
-    for body in ["(yinz-deferred)", "(let loop () (loop))"] {
-        let mut plugin = plugin(&format!("(define (unload) {body})"));
-        let started = std::time::Instant::now();
-        let generation = plugin.generation();
-        plugin.dispose_with_cleanup(true);
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "unload was not bounded"
-        );
-        assert!(RUNTIMES.with(|runtimes| !runtimes.borrow().contains_key(&generation)));
-    }
-}
-
-#[test]
-fn steel_diagnostics_are_drained_without_becoming_rendered_content() {
-    let mut plugin = historical_plugin(
-        r#"
-        (yinz-declare-pane)
-        (yinz-log "initialization diagnostic")
-        (define (load config) (yinz-log "load diagnostic"))
-        (define (render rows columns)
-          (yinz-log "render diagnostic")
-          (display "visible frame"))
-        "#,
+    let original = env.client_id;
+    let generation = uuid::Uuid::from_u128(9);
+    let actor = crate::ClientId::for_attachment(
+        9,
+        yinz_types::render_negotiation::AttachmentGeneration(*generation.as_bytes()),
     );
-    plugin.load(&BTreeMap::new(), true).unwrap();
-    assert_eq!(plugin.render(10, 80).unwrap(), b"visible frame");
-    assert!(plugin
-        .with_runtime(false, |runtime| {
-            let outcome = runtime.worker.steel()?.value("%async-loaded")?;
-            outcome.result?;
-            Ok(outcome.logs)
-        })
-        .unwrap()
-        .is_empty());
-    plugin.dispose_with_cleanup(true);
+    let wire = json!({"Write":{"$yinz-bytes":"!"}});
+    env.cancel.store(true, Ordering::Release);
+    let reject = |env: &mut PluginEnv, context, message| {
+        let owner = env.client_id;
+        let error = dispatch(env, Some(context), None, wire.clone()).unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert!(!env.cancel_tripped.load(Ordering::Acquire));
+        assert_eq!(env.client_id, owner);
+    };
+    reject(
+        &mut env,
+        Actor {
+            id: 9,
+            generation: Some("invalid".into()),
+        },
+        "invalid plugin callback context",
+    );
+    reject(
+        &mut env,
+        actor_context(actor),
+        "unknown plugin acting attachment",
+    );
+    env.client_id = actor;
+    let numeric = crate::ClientId::new(9);
+    reject(
+        &mut env,
+        actor_context(numeric),
+        "missing plugin acting attachment",
+    );
+    env.client_id = original;
+    env.issued_actors.insert(crate::ClientId::new(8));
+    reject(
+        &mut env,
+        actor_context(numeric),
+        "missing plugin acting attachment",
+    );
+    env.issued_actors.insert(actor);
+    reject(
+        &mut env,
+        Actor {
+            id: 9,
+            generation: Some(uuid::Uuid::from_u128(10).to_string()),
+        },
+        "unknown plugin acting attachment",
+    );
+    assert_eq!(
+        dispatch(&mut env, Some(actor_context(actor)), None, wire.clone())
+            .unwrap_err()
+            .to_string(),
+        CANCELLED_BY_HOST
+    );
+    assert!(env.cancel_tripped.load(Ordering::Acquire));
+    assert_eq!(env.client_id, original);
+
+    let mut uncancelled = self::env();
+    uncancelled.issued_actors.insert(actor);
+    let original = uncancelled.client_id;
+    let error = dispatch(&mut uncancelled, Some(actor_context(actor)), None, wire).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "invalid yinz command or arguments: decode command bytes: invalid binary payload base64"
+    );
+    assert!(!uncancelled.cancel_tripped.load(Ordering::Acquire));
+    assert_eq!(uncancelled.client_id, original);
+}
+
+// Keep the instruction queue under test control so no scheduled tick or
+// permission wake can advance the guest between a call and its observation.
+type Instructions = channels::Receiver<(PluginInstruction, yinz_types::diagnostics::ErrorContext)>;
+
+fn controlled_env() -> (PluginEnv, Instructions) {
+    let mut env = env();
+    let (sender, receiver) = channels::unbounded();
+    env.senders.to_plugin = Some(SenderWithContext::new(sender));
+    (env, receiver)
+}
+
+pub(super) fn register_parent(process: PluginProcess) -> (PluginMap, Arc<Mutex<RunningPlugin>>) {
+    let mut map = PluginMap::default();
+    let id = process.env().plugin_id;
+    let owner = process.env().owner_client_id;
+    let subscriptions = process.env().subscriptions.clone();
+    let running = Arc::new(Mutex::new(RunningPlugin::new(process, 5, 40)));
+    assert!(map
+        .insert(id, owner, running.clone(), subscriptions)
+        .is_none());
+    (map, running)
+}
+
+fn attachment(id: u32, generation: u8) -> crate::ClientId {
+    crate::ClientId::for_attachment(
+        id,
+        yinz_types::render_negotiation::AttachmentGeneration([generation; 16]),
+    )
+}
+
+/// Scoped to the canonical entry, including clones on the same executor.
+pub(crate) mod describe_observation {
+    use super::*;
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum Event {
+        Initialized,
+        CleanupAttempt(&'static str),
+        Command(String),
+        Finish(bool),
+        Published,
+        Inactive,
+        Comparing(bool, bool),
+        Matched,
+        Registered,
+        RegistrationSkipped,
+        Interrupted,
+        Disposed,
+    }
+
+    type Hook = Arc<dyn Fn(crate::ClientId, u64, bool, Event) + Send + Sync>;
+    static HOOKS: std::sync::LazyLock<Mutex<HashMap<std::path::PathBuf, Hook>>> =
+        std::sync::LazyLock::new(Mutex::default);
+
+    pub(crate) struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOKS.lock().unwrap().remove(&self.0);
+        }
+    }
+    pub(crate) fn observe(
+        path: &Path,
+        hook: impl Fn(crate::ClientId, u64, bool, Event) + Send + Sync + 'static,
+    ) -> Guard {
+        assert!(HOOKS
+            .lock()
+            .unwrap()
+            .insert(path.into(), Arc::new(hook))
+            .is_none());
+        Guard(path.into())
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Probe(Option<Arc<dyn Fn(Event) + Send + Sync>>);
+    impl Probe {
+        pub(crate) fn new(
+            path: &Path,
+            client: crate::ClientId,
+            generation: u64,
+            active: Arc<Mutex<bool>>,
+        ) -> Self {
+            let hook = HOOKS.lock().unwrap().get(path).cloned();
+            Self(hook.map(|hook| {
+                Arc::new(move |event| {
+                    let running = *active.lock().unwrap();
+                    hook(client, generation, running, event);
+                }) as _
+            }))
+        }
+        pub(crate) fn record(&self, event: Event) {
+            if let Some(hook) = &self.0 {
+                hook(event);
+            }
+        }
+    }
+}
+
+pub(super) fn assert_sites(
+    w: &crate::reply_verifier::Witness,
+    env: &PluginEnv,
+    actors: &[crate::ClientId],
+) {
+    let report = w.snapshot();
+    assert_eq!(report.checked.len(), actors.len(), "{report:?}");
+    for (check, actor) in report.checked.iter().zip(actors) {
+        assert_eq!(
+            check.origin.site(),
+            &crate::reply_verifier::Site {
+                actor: *actor,
+                ..crate::reply_verifier::Site::new(env)
+            }
+        );
+    }
+}
+
+pub(crate) mod preparation_observation {
+    use super::*;
+    use crate::{ClientId, PluginId};
+    use std::{path::PathBuf, sync::LazyLock};
+    use yinz_bus::plugins::PluginInstanceId;
+    use yinz_test_support::Watched;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct ProcessId {
+        pub plugin: PluginId,
+        pub client: ClientId,
+        pub instance: PluginInstanceId,
+        pub generation: u64,
+        pub path: Option<PathBuf>,
+    }
+    impl ProcessId {
+        pub fn new(env: &PluginEnv, generation: u64) -> Self {
+            Self {
+                plugin: env.plugin_id,
+                client: env.client_id,
+                instance: env.instance_id,
+                generation,
+                path: env.resolved_source_path.clone(),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum Event {
+        Loader {
+            plugin: PluginId,
+            client: ClientId,
+            ticket: Option<u64>,
+            scanned: Option<bool>,
+            thread: ThreadId,
+        },
+        Consume(ProcessId, v::Role, PathBuf),
+        Capability(u64, &'static str),
+        Spawn(ProcessId, u64, String),
+        Bound(u64, String),
+    }
+
+    pub(crate) type Trace = Watched<Vec<Event>>;
+    static TRACES: LazyLock<Mutex<HashMap<PathBuf, Trace>>> = LazyLock::new(Mutex::default);
+    pub(crate) struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TRACES.lock().unwrap().remove(&self.0);
+        }
+    }
+    pub(crate) fn observe(path: &Path, trace: Trace) -> Guard {
+        assert!(TRACES.lock().unwrap().insert(path.into(), trace).is_none());
+        Guard(path.into())
+    }
+    pub(crate) fn record(path: &Path, event: impl FnOnce() -> Event) {
+        let trace = TRACES.lock().unwrap().get(path).cloned();
+        if let Some(trace) = trace {
+            trace.lock().push(event());
+        }
+    }
+    pub(crate) fn capability(process: &PluginProcess, name: &'static str) {
+        if let Some(path) = &process.env().resolved_source_path {
+            record(path, || Event::Capability(process.generation(), name));
+        }
+    }
 }
 
 #[test]
-fn steel_load_schedules_its_initial_render_while_permissions_are_unanswered() {
-    let (sender, receiver) = channels::unbounded();
+fn builtin_sdk_pane_policy() {
+    use crate::{builtin_sdk::Sdk, runner::Runner};
+
+    let root = tempfile::tempdir().unwrap();
+    let entry = root.path().join("source-free");
+    let mut spec = super::peer::spec(&entry, "manifest-logs");
+    let Recipe::Command { payload, .. } = &mut spec.recipe else {
+        unreachable!()
+    };
+    payload.runner = Value::Null;
     let mut env = env();
-    env.senders.to_plugin = Some(SenderWithContext::new(sender));
-    let mut plugin = PluginProcess::new(
-        r#"
-        (yinz-declare-pane)
-        (define (load config)
-          (yinz-command (hash "RequestPluginPermissions" '("PluginData")))
-          (yinz-request-render))
-        (define (render rows columns) "waiting for permission")
-        "#,
-        Path::new("test.scm"),
-        env,
-        Arc::default(),
-    )
-    .unwrap();
-    plugin.load(&BTreeMap::new(), true).unwrap();
-    assert_eq!(receiver.try_iter().filter(|(instruction, _)| matches!(instruction,
-        PluginInstruction::PluginTick(id, client, generation)
-            if *id == plugin.env().plugin_id && *client == plugin.env().client_id && *generation == plugin.generation()
-    )).count(), 1);
-    assert!(plugin.tick().unwrap());
-    assert!(!plugin.tick().unwrap());
-    assert_eq!(plugin.render(2, 40).unwrap(), b"waiting for permission");
-    plugin.dispose_with_cleanup(true);
+    env.plugin_config.location = RunPluginLocation::File(root.path().join("plugin.kdl"));
+    let mut process = PluginProcess::start(spec, env, Arc::default()).unwrap();
+    for pane in [
+        PaneDeclaration::Always,
+        PaneDeclaration::None,
+        expected_builtin_pane("new-agent"),
+    ] {
+        let sdk = Sdk {
+            tag: "unused-fixture",
+            pane: pane.clone(),
+        };
+        let input = sdk
+            .read_entry(&process.env().plugin_config, [None, None], root.path())
+            .unwrap();
+        assert!(!input.path.exists());
+        assert_eq!(
+            sdk.prepare(input, false).unwrap().declaration,
+            Some(pane.clone())
+        );
+        for (value, conditional) in [(None, true), (Some("true"), false), (Some("false"), true)] {
+            let config = value
+                .into_iter()
+                .map(|value| ("duplicate_focused".into(), value.into()))
+                .collect();
+            let expected = match pane {
+                PaneDeclaration::Always => true,
+                PaneDeclaration::None => false,
+                PaneDeclaration::Unless { .. } => conditional,
+            };
+            assert_eq!(sdk.pane_declared(&mut process, &config).unwrap(), expected);
+        }
+    }
+    process.dispose_with_cleanup(false);
+}
+
+#[test]
+fn builtin_permission_cancellation_preserves_detached_owner_wait_in_same_drain() {
+    use yinz_bus::ServerInstruction;
+
+    let (mut env, _instructions) = controlled_env();
+    let owner = attachment(1, 1);
+    env.client_id = owner;
+    env.owner_client_id = owner;
+    env.surface = crate::plugin_panes::Surface::Headless;
+    env.plugin_config.location =
+        RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("new-agent"));
+    let session = env.senders.session.clone();
+    session.register_attachment(owner);
+    let (server_tx, server) = channels::unbounded();
+    env.senders.to_server = Some(SenderWithContext::new(server_tx));
+    let root = tempfile::tempdir().unwrap();
+    let spec = RunnerSpec {
+        path: root.path().join("sdk"),
+        label: "sdk-permission-fixture".into(),
+        required: &[],
+        recipe: Recipe::Command {
+            server_environment: std::env::vars_os,
+            env: Default::default(),
+            program: std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap().into(),
+            args: vec!["deferred".into()],
+            payload: client::runner::Payload {
+                root: root.path().canonicalize().unwrap(),
+                entry: None,
+                runner: v::BUILTIN_PERMISSION_CANCELLATION.into(),
+            },
+        },
+    };
+    let mut process = PluginProcess::start(spec, env, Arc::default()).unwrap();
+    process.env_mut().builtin_sdk = true;
+    process.load(&BTreeMap::new(), false).unwrap();
+    let stale = Event::CustomMessage("permission".into(), "stale".into());
+    process
+        .with_runtime(true, |callback| {
+            session.retire_attachment(owner);
+            callback.update(crate::event::event_to_json(&stale)?)?;
+            Ok(())
+        })
+        .unwrap();
+    process
+        .update(&Event::CustomMessage(
+            "permission".into(),
+            "detached".into(),
+        ))
+        .unwrap();
+    assert!(server.is_empty());
+    process.tick().unwrap();
+    let (ServerInstruction::CliPipeOutput(pipe, output), _) = server.try_recv().unwrap() else {
+        panic!("expected the detached owner's permission continuation");
+    };
+    assert_eq!((pipe.as_str(), output.as_str()), ("permission", "detached"));
+    assert!(server.is_empty());
+    process.dispose_with_cleanup(false);
 }
 
 #[test]
@@ -818,142 +530,6 @@ fn cell_pixel_size_dispatch_uses_acting_client_without_permissions() {
         assert_eq!(env.client_id, owner);
     }
     responder.join().unwrap();
-}
-
-#[test]
-fn restart_agent_pane_requires_run_commands_and_returns_the_screen_reply() {
-    let mut env = env();
-    env.steel_fixture = Some(std::env::var_os("YINZ_STEEL_HISTORY").unwrap().into());
-    let (to_screen, screen) = channels::unbounded();
-    env.senders.to_screen = Some(SenderWithContext::new(to_screen));
-    let mut plugin = PluginProcess::new(
-        r#"(yinz-declare-pane) (define result #f) (define failure #f)
-        (define (load config)
-          (yinz-catch (yinz-then (yinz-agent-restart 7 (hash "session" "resume" "prompt" "P" "context" (hash "job" "fix")))
-            (lambda (reply) (set! result reply))) (lambda (error) (set! failure error))))
-        (define (render rows columns) (yinz-json-string result))"#,
-        Path::new("test.scm"), env, Arc::default(),
-    ).unwrap();
-    // The helper returns a rejected deferred when dispatch is denied.
-    plugin.load(&BTreeMap::new(), true).unwrap();
-    assert!(screen.try_recv().is_err());
-    assert!(plugin
-        .with_runtime(false, |runtime| runtime.value("failure"))
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .contains("RunCommands"));
-    plugin
-        .env_mut()
-        .set_permissions([PermissionType::RunCommands].into());
-    let handler = std::thread::spawn(move || {
-        let (
-            yinz_bus::screen::ScreenInstruction::RestartAgentPane {
-                pane_id,
-                prompt,
-                session,
-                originating_plugin,
-                response,
-            },
-            _,
-        ) = screen.recv().unwrap()
-        else {
-            panic!("expected restart")
-        };
-        assert_eq!(pane_id.to_string(), "terminal_7");
-        assert_eq!(prompt.as_deref(), Some("P"));
-        assert_eq!(
-            session,
-            yinz_types::agent::control::AgentRestartSession::Resume
-        );
-        assert_eq!(originating_plugin.context["job"], "fix");
-        response
-            .send(Ok(yinz_types::agent::control::RestartedAgent {
-                pane_id,
-                session_id: Some("sid".into()),
-                command: vec!["claude".into(), "P".into()],
-            }))
-            .unwrap();
-    });
-    plugin.load(&BTreeMap::new(), true).unwrap();
-    handler.join().unwrap();
-    let result: serde_json::Value =
-        serde_json::from_slice(&plugin.render(10, 80).unwrap()).unwrap();
-    assert_eq!(result["pane_id"], json!({"Terminal":7}));
-    assert_eq!(result["session_id"], "sid");
-    assert_eq!(result["command"], json!(["claude", "P"]));
-}
-
-#[test]
-fn plugin_pane_in_place_of_pane_id_requires_open_terminals_or_plugins_and_reports_refusals() {
-    let mut env = env();
-    let (to_screen, screen) = channels::unbounded();
-    env.senders.to_screen = Some(SenderWithContext::new(to_screen));
-    let mut plugin = PluginProcess::new(
-        r#"(yinz-declare-pane) (define result #f) (define failure #f)
-        (define (open)
-          (set! result #f) (set! failure #f)
-          (yinz-catch (yinz-then (yinz-open-plugin-in-place-of 7 "file:/hook.scm"
-              (hash "configuration" (hash "job" "42")))
-            (lambda (reply) (set! result reply))) (lambda (error) (set! failure error))))
-        (define (load config) (yinz-command (hash "Subscribe" (list "CustomMessage"))) (open))
-        (define (update event) (open) #t)
-        (define (render rows columns) (yinz-json-string (list result failure)))"#,
-        Path::new("test.scm"),
-        env,
-        Arc::default(),
-    )
-    .unwrap();
-    let outcome = |plugin: &mut PluginProcess| -> serde_json::Value {
-        serde_json::from_slice(&plugin.render(10, 80).unwrap()).unwrap()
-    };
-    // Covering a pane is opening one: denied before anything reaches the screen.
-    plugin.load(&BTreeMap::new(), true).unwrap();
-    assert!(screen.try_recv().is_err());
-    assert!(outcome(&mut plugin)[1]
-        .as_str()
-        .unwrap()
-        .contains("OpenTerminalsOrPlugins"));
-    plugin
-        .env_mut()
-        .set_permissions([PermissionType::OpenTerminalsOrPlugins].into());
-    let handler = std::thread::spawn(move || {
-        for refusal in [None, Some("pane terminal_7 is suppressed")] {
-            let (
-                yinz_bus::screen::ScreenInstruction::OpenPluginPaneInPlaceOfPaneId {
-                    pane_id,
-                    plugin_url,
-                    configuration,
-                    mut completion,
-                    ..
-                },
-                _,
-            ) = screen.recv().unwrap()
-            else {
-                panic!("expected an in-place plugin pane")
-            };
-            assert_eq!(pane_id.to_string(), "terminal_7");
-            assert_eq!(plugin_url, "file:/hook.scm");
-            assert_eq!(configuration["job"], "42");
-            match refusal {
-                None => completion.set_affected_pane_id(yinz_bus::PaneId::Plugin(
-                    yinz_types::internal_ids::PluginId::new(12),
-                )),
-                Some(error) => {
-                    completion.set_exit_status(1);
-                    completion.set_error_message(error.into());
-                },
-            }
-        }
-    });
-    let event = Event::CustomMessage("open".into(), String::new());
-    plugin.update(&event).unwrap();
-    assert_eq!(outcome(&mut plugin), json!([{"Plugin":12}, false]));
-    plugin.update(&event).unwrap();
-    let refused = outcome(&mut plugin);
-    assert_eq!(refused[0], false);
-    assert!(refused[1].as_str().unwrap().contains("is suppressed"));
-    handler.join().unwrap();
 }
 
 #[test]
@@ -1065,48 +641,6 @@ fn client_timezone_real_dispatch_selects_actor_and_preserves_server_local_offset
 }
 
 #[test]
-fn web_sdk_startup_phase_timings() {
-    struct Capture(std::sync::Mutex<Vec<String>>);
-    impl log::Log for Capture {
-        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-            true
-        }
-        fn log(&self, record: &log::Record<'_>) {
-            let message = record.args().to_string();
-            if message.starts_with("startup:") {
-                self.0.lock().unwrap().push(message);
-            }
-        }
-        fn flush(&self) {}
-    }
-    static CAPTURE: Capture = Capture(std::sync::Mutex::new(Vec::new()));
-    log::set_logger(&CAPTURE).unwrap();
-    log::set_max_level(log::LevelFilter::Info);
-    for sample in 0..12 {
-        CAPTURE.0.lock().unwrap().clear();
-        let mut instance = plugin("(yinz-declare-pane) (define (load config) (void)) (define (render rows columns) \"ready\")");
-        instance.load(&BTreeMap::new(), true).unwrap();
-        assert_eq!(instance.render(10, 80).unwrap(), b"ready");
-        let records = CAPTURE.0.lock().unwrap().clone();
-        for phase in ["worker_ready", "module_eval", "load", "first_render"] {
-            assert_eq!(
-                records
-                    .iter()
-                    .filter(|line| line.contains(&format!("phase={phase} ")))
-                    .count(),
-                1
-            );
-        }
-        if sample >= 2 {
-            for record in records {
-                println!("sample={} {record}", sample - 2);
-            }
-        }
-        instance.dispose_with_cleanup(true);
-    }
-}
-
-#[test]
 fn granted_cwd_queries_preserve_distinct_guest_path_projections() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
@@ -1159,230 +693,6 @@ fn granted_cwd_queries_preserve_distinct_guest_path_projections() {
         );
         responder.join().unwrap();
     }
-}
-
-/// One synchronous host command per `CustomMessage`, recording its value or error message.
-fn command_outcome_plugin(command: &str, permission: PermissionType) -> PluginProcess {
-    let mut env = env();
-    env.set_permissions([permission].into());
-    let source = format!(
-        r#"(yinz-declare-pane) (define outcome #f)
-        (define (load config) (yinz-command (hash "Subscribe" (list "CustomMessage"))))
-        (define (update event)
-          (set! outcome (with-handler (lambda (failure) (list "error" (error-object-message failure)))
-            {command}))
-          #t)
-        (define (render rows columns) (yinz-json-string outcome))"#
-    );
-    let mut plugin =
-        PluginProcess::new(&source, Path::new("test.scm"), env, Arc::default()).unwrap();
-    plugin.load(&BTreeMap::new(), true).unwrap();
-    plugin
-}
-
-fn next_command_outcome(plugin: &mut PluginProcess) -> serde_json::Value {
-    plugin
-        .update(&Event::CustomMessage("run".into(), String::new()))
-        .unwrap();
-    serde_json::from_slice(&plugin.render(10, 80).unwrap()).unwrap()
-}
-
-fn error_outcome(outcome: &serde_json::Value) -> &str {
-    assert_eq!(outcome[0], "error", "{outcome}");
-    outcome[1].as_str().unwrap()
-}
-
-#[test]
-fn save_session_is_true_only_after_the_checkpoint_is_confirmed() {
-    let mut plugin = command_outcome_plugin(
-        r#"(yinz-command "SaveSession")"#,
-        PermissionType::ReadApplicationState,
-    );
-    let (to_screen, screen) = channels::unbounded();
-    plugin.env_mut().senders.to_screen = Some(SenderWithContext::new(to_screen));
-    let handler = std::thread::spawn(move || {
-        let mut unanswered = None;
-        for step in 0..5 {
-            let (yinz_bus::screen::ScreenInstruction::SaveSession(_, Some(mut completion)), _) =
-                screen.recv().unwrap()
-            else {
-                panic!("expected a save with a completion")
-            };
-            match step {
-                // The disk writer published the checkpoint.
-                0 => completion.confirm(),
-                // The disk writer failed and said why.
-                1 => completion.set_error_message(
-                    "Failed to save session: No space left on device (os error 28)".into(),
-                ),
-                // Dropped before reaching the disk writer.
-                2 => {},
-                // Published by a slow disk, after the general action timeout of one second.
-                3 => {
-                    std::thread::sleep(Duration::from_millis(1500));
-                    completion.confirm();
-                },
-                // Never answered within the deadline.
-                _ => unanswered = Some(completion),
-            }
-        }
-        unanswered
-    });
-    assert_eq!(next_command_outcome(&mut plugin), json!(true));
-    let storage = next_command_outcome(&mut plugin);
-    assert!(error_outcome(&storage).contains("No space left on device"));
-    let dropped = next_command_outcome(&mut plugin);
-    assert!(error_outcome(&dropped).contains("Session was not saved"));
-    assert_eq!(next_command_outcome(&mut plugin), json!(true));
-    let unconfirmed = next_command_outcome(&mut plugin);
-    assert!(error_outcome(&unconfirmed).contains("not confirmed in time"));
-    drop(handler.join().unwrap());
-}
-
-#[test]
-fn floating_pane_visibility_replies_keep_the_screens_reason() {
-    for show in [true, false] {
-        let command = if show {
-            "ShowFloatingPanes"
-        } else {
-            "HideFloatingPanes"
-        };
-        let mut plugin = command_outcome_plugin(
-            &format!(r#"(yinz-command (hash "{command}" (hash "tab_id" 3)))"#),
-            PermissionType::ChangeApplicationState,
-        );
-        let (to_screen, screen) = channels::unbounded();
-        plugin.env_mut().senders.to_screen = Some(SenderWithContext::new(to_screen));
-        let handler = std::thread::spawn(move || {
-            let mut unanswered = None;
-            for step in 0..6 {
-                let (instruction, _) = screen.recv().unwrap();
-                let (tab_id, mut completion) = match instruction {
-                    yinz_bus::screen::ScreenInstruction::ShowFloatingPanes {
-                        tab_id,
-                        completion: Some(completion),
-                        ..
-                    } if show => (tab_id, completion),
-                    yinz_bus::screen::ScreenInstruction::HideFloatingPanes {
-                        tab_id,
-                        completion: Some(completion),
-                        ..
-                    } if !show => (tab_id, completion),
-                    other => panic!("unexpected instruction: {other:?}"),
-                };
-                assert_eq!(tab_id, Some(yinz_types::internal_ids::TabId::new(3)));
-                match step {
-                    0 => completion.set_exit_status(0),
-                    1 => completion.set_exit_status(2),
-                    // An existing tab with no selectable floating pane to show.
-                    2 => completion.set_exit_status(1),
-                    // The screen's missing-tab refusal.
-                    3 => {
-                        completion.set_exit_status(1);
-                        completion.set_error_message("Tab not found".into());
-                    },
-                    // Acknowledged without a result.
-                    4 => {},
-                    _ => unanswered = Some(completion),
-                }
-            }
-            unanswered
-        });
-        assert_eq!(next_command_outcome(&mut plugin), json!(true));
-        assert_eq!(next_command_outcome(&mut plugin), json!(false));
-        // Hiding never reports 1 without the screen's message: not an empty-tab claim.
-        let empty = next_command_outcome(&mut plugin);
-        if show {
-            assert_eq!(
-                error_outcome(&empty),
-                "No floating panes to show in this tab"
-            );
-        } else {
-            assert!(error_outcome(&empty).contains("completed without reporting a result"));
-        }
-        let missing = next_command_outcome(&mut plugin);
-        assert_eq!(error_outcome(&missing), "Tab not found");
-        let silent = next_command_outcome(&mut plugin);
-        assert!(error_outcome(&silent).contains("completed without reporting a result"));
-        let unconfirmed = next_command_outcome(&mut plugin);
-        assert!(error_outcome(&unconfirmed).contains("not confirmed in time"));
-        drop(handler.join().unwrap());
-    }
-}
-
-#[test]
-fn callback_rejects_attachment_and_cancellation_before_decoding() {
-    let mut env = env();
-    let original = env.client_id;
-    let generation = uuid::Uuid::from_u128(9);
-    let actor = crate::ClientId::for_attachment(
-        9,
-        yinz_types::render_negotiation::AttachmentGeneration(*generation.as_bytes()),
-    );
-    let wire = json!({"Write":{"$yinz-bytes":"!"}});
-    env.cancel.store(true, Ordering::Release);
-    let reject = |env: &mut PluginEnv, context, message| {
-        let owner = env.client_id;
-        let error = dispatch(env, Some(context), None, wire.clone()).unwrap_err();
-        assert_eq!(error.to_string(), message);
-        assert!(!env.cancel_tripped.load(Ordering::Acquire));
-        assert_eq!(env.client_id, owner);
-    };
-    reject(
-        &mut env,
-        Actor {
-            id: 9,
-            generation: Some("invalid".into()),
-        },
-        "invalid Steel callback context",
-    );
-    reject(
-        &mut env,
-        actor_context(actor),
-        "unknown Steel acting attachment",
-    );
-    env.client_id = actor;
-    let numeric = crate::ClientId::new(9);
-    reject(
-        &mut env,
-        actor_context(numeric),
-        "missing Steel acting attachment",
-    );
-    env.client_id = original;
-    env.issued_actors.insert(crate::ClientId::new(8));
-    reject(
-        &mut env,
-        actor_context(numeric),
-        "missing Steel acting attachment",
-    );
-    env.issued_actors.insert(actor);
-    reject(
-        &mut env,
-        Actor {
-            id: 9,
-            generation: Some(uuid::Uuid::from_u128(10).to_string()),
-        },
-        "unknown Steel acting attachment",
-    );
-    assert_eq!(
-        dispatch(&mut env, Some(actor_context(actor)), None, wire.clone())
-            .unwrap_err()
-            .to_string(),
-        CANCELLED_BY_HOST
-    );
-    assert!(env.cancel_tripped.load(Ordering::Acquire));
-    assert_eq!(env.client_id, original);
-
-    let mut uncancelled = self::env();
-    uncancelled.issued_actors.insert(actor);
-    let original = uncancelled.client_id;
-    let error = dispatch(&mut uncancelled, Some(actor_context(actor)), None, wire).unwrap_err();
-    assert_eq!(
-        format!("{error:#}"),
-        "invalid yinz command or arguments: decode command bytes: invalid binary payload base64"
-    );
-    assert!(!uncancelled.cancel_tripped.load(Ordering::Acquire));
-    assert_eq!(uncancelled.client_id, original);
 }
 
 #[test]
@@ -1702,7 +1012,7 @@ use yinz_bus::{
 use yinz_types::{
     data::*,
     input::command::TerminalAction,
-    internal_ids::{DataWatchId, ProcessId, TabId, TerminalId},
+    internal_ids::{ProcessId, TabId, TerminalId},
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -1720,14 +1030,6 @@ fn callback(env: &mut PluginEnv, command: Value) -> Result<Value> {
     let result = dispatch(env, Some(actor_context(actor())), None, command);
     assert_eq!(env.client_id, owner);
     result
-}
-
-fn guest(command: &Value, permission: PermissionType) -> PluginProcess {
-    let expression = format!(
-        "(yinz-command (yinz-json-parse {}))",
-        json!(command.to_string())
-    );
-    command_outcome_plugin(&expression, permission)
 }
 
 fn guest_failure(result: Result<Value>, message: &str) {
@@ -2177,45 +1479,6 @@ fn editor_new_tab_keeps_absent_pane_key() {
 }
 
 #[test]
-fn granted_floating_plugin_decline_returns_bare_null() {
-    let mut command = json!({"OpenPluginPaneFloating":{"plugin_url":"file:/unsupported.lua","configuration":{},"floating_pane_coordinates":null,"context":{}}});
-    let mut env = env();
-    let (tx, rx) = channels::unbounded();
-    env.senders.to_screen = Some(SenderWithContext::new(tx));
-    let permission = PermissionType::OpenTerminalsOrPlugins;
-    before_launch(&mut env, &command, permission);
-    assert_eq!(callback(&mut env, command.clone()).unwrap(), Value::Null);
-    assert_eq!(
-        run_plugin_command(&mut env, serde_json::from_value(command.clone()).unwrap()).unwrap(),
-        DecodedResponse::Json(Value::Null)
-    );
-    let mut plugin = guest(&command, permission);
-    plugin.env_mut().senders.to_screen = env.senders.to_screen.clone();
-    assert_eq!(next_command_outcome(&mut plugin), Value::Null);
-    assert!(rx.try_recv().is_err());
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("plugin.kdl");
-    std::fs::write(&path, "runner \"exec\"\ncommand \"demo\"\npane\n").unwrap();
-    command["OpenPluginPaneFloating"]["plugin_url"] = json!(format!("file:{}", path.display()));
-    let result = screen_call(&mut env, command, |request| {
-        let ScreenInstruction::NewFloatingPluginPane(request) = request else {
-            panic!("{request:?}")
-        };
-        let yinz_bus::screen::NewFloatingPluginPaneRequest {
-            client_id: client,
-            completion_tx: Some(done),
-            ..
-        } = *request
-        else {
-            panic!("{request:?}")
-        };
-        assert_eq!(client, actor());
-        drop(done);
-    });
-    assert_eq!(result.unwrap(), Value::Null);
-}
-
-#[test]
 fn terminal_placement_returns_routed_identity_or_null() {
     for (editor, name, permission) in [
         (
@@ -2260,113 +1523,6 @@ fn terminal_placement_returns_routed_identity_or_null() {
             );
         }
     }
-}
-
-fn checkout_current(placed: bool) {
-    let root = tempfile::tempdir().unwrap();
-    let cwd = root.path().canonicalize().unwrap();
-    std::fs::create_dir(cwd.join("subdir")).unwrap();
-    for args in [
-        &["init", "-q"][..],
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "--allow-empty",
-            "--no-gpg-sign",
-            "-qm",
-            "base",
-        ],
-    ] {
-        assert!(std::process::Command::new("git")
-            .current_dir(&cwd)
-            .args(args)
-            .status()
-            .unwrap()
-            .success());
-    }
-    let command = json!({"OpenCommandPaneInGitCheckoutNearPlugin":[{"path":"/usr/bin/true"},"/host/subdir","Current"]});
-    let mut env = env();
-    env.plugin_cwd = cwd.clone();
-    let (tx, rx) = channels::unbounded();
-    env.senders.to_pty = Some(SenderWithContext::new(tx));
-    before_launch(&mut env, &command, PermissionType::RunCommands);
-    assert!(rx.try_recv().is_err());
-    let mut plugin = guest(&command, PermissionType::RunCommands);
-    plugin.env_mut().senders.to_pty = env.senders.to_pty.clone();
-    plugin.env_mut().plugin_cwd = cwd.clone();
-    let id = env.plugin_id;
-    let failure = "Yinz did not open the agent pane";
-    for boundary in 0..3 {
-        let client = if boundary == 1 {
-            actor()
-        } else {
-            env.client_id
-        };
-        thread::scope(|scope| {
-            let handler = scope.spawn(|| {
-                let PtyInstruction::SpawnTerminal(
-                    Some(TerminalAction::RunCommand(run)),
-                    _,
-                    NewPanePlacement::Tiled { .. },
-                    false,
-                    route,
-                    Some(mut done),
-                    false,
-                ) = rx.recv_timeout(WAIT).unwrap().0
-                else {
-                    panic!()
-                };
-                assert_eq!(run.command, Path::new("/usr/bin/true"));
-                assert_eq!(run.cwd.as_ref(), Some(&cwd));
-                let origin = run.originating_plugin.unwrap();
-                assert_eq!((origin.plugin_id, origin.client_id), (id, client));
-                assert_eq!(
-                    route,
-                    ClientTabIndexOrPaneId::PaneIdOrClient(PaneId::Plugin(id), client)
-                );
-                assert!(done.wait_for_agent_start);
-                done.set_affected_tab_id(TabId::new(11));
-                if placed {
-                    done.set_affected_pane_id(PaneId::Terminal(TerminalId::new(37)));
-                }
-            });
-            if boundary == 2 {
-                let value = next_command_outcome(&mut plugin);
-                if placed {
-                    assert_eq!(value, json!({"Terminal":37}));
-                } else {
-                    assert_eq!(error_outcome(&value), failure);
-                }
-            } else {
-                let result = if boundary == 0 {
-                    run_plugin_command(&mut env, serde_json::from_value(command.clone()).unwrap())
-                        .map(DecodedResponse::expect_json)
-                } else {
-                    callback(&mut env, command.clone())
-                };
-                if placed {
-                    assert_eq!(result.unwrap(), json!({"Terminal":37}));
-                } else {
-                    guest_failure(result, failure);
-                }
-            }
-            handler.join().unwrap();
-            assert!(rx.try_recv().is_err());
-        });
-    }
-}
-
-#[test]
-fn checkout_current_returns_required_terminal() {
-    checkout_current(true)
-}
-
-#[test]
-fn checkout_current_missing_identity_preserves_guest_error() {
-    checkout_current(false)
 }
 
 fn multipane_wire() -> Value {
@@ -2530,51 +1686,6 @@ fn shared_namespace_denial_and_conflict_keep_guest_text() {
 }
 
 const TOO_LARGE: usize = 67_108_865;
-
-fn with_oversized_git_probe(plugin: &mut PluginProcess, check: impl FnOnce(&mut PluginProcess)) {
-    // Prepare one reply per call, outside the host's 100 ms PTY response window.
-    let response = GetPaneGitProbeResponse::Ok(PaneGitProbe {
-        host: "local".into(),
-        cwd: "/repo".into(),
-        exit_code: Some(0),
-        metadata: vec![1; TOO_LARGE],
-        config: vec![],
-    });
-    let (tx, rx) = channels::unbounded();
-    let (ready, started) = channels::bounded(1);
-    plugin.env_mut().senders.to_pty = Some(SenderWithContext::new(tx));
-    thread::scope(|scope| {
-        let responder = scope.spawn(move || {
-            ready.send_timeout((), WAIT).unwrap();
-            let PtyInstruction::GetPaneGitProbe {
-                response_channel, ..
-            } = rx.recv_timeout(WAIT).unwrap().0
-            else {
-                panic!("expected Git probe instruction");
-            };
-            response_channel.send_timeout(response, WAIT).unwrap();
-        });
-        started.recv_timeout(WAIT).unwrap();
-        check(plugin);
-        plugin.env_mut().senders.to_pty.take();
-        responder.join().unwrap();
-    });
-}
-
-#[test]
-fn git_probe_encoding_error_keeps_guest_chain() {
-    let wire =
-        json!({"GetPaneGitProbe":{"pane_id":{"Terminal":7},"cwd":"/repo","refresh_token":null}});
-    let mut plugin = guest(&wire, PermissionType::ReadApplicationState);
-    let expected = "encoding GetPaneGitProbe success reply: binary slot GitMetadata: binary payload exceeds 67108864 decoded bytes";
-    with_oversized_git_probe(&mut plugin, |plugin| {
-        guest_failure(callback(plugin.env_mut(), wire), expected);
-    });
-    with_oversized_git_probe(&mut plugin, |plugin| {
-        assert_eq!(error_outcome(&next_command_outcome(plugin)), expected);
-    });
-}
-
 // Only the initial fetch is oversized. Every refresh returns a distinct small
 // value so registration is observable even after a failed response.
 struct ReplyBackend {
@@ -2632,25 +1743,6 @@ fn fresh_backend(env: &mut PluginEnv) {
         fetches: AtomicU64::new(0),
     })));
 }
-fn data_failure(command: PluginCommand, expected: &str) {
-    let wire = json!(command);
-    let mut plugin = guest(&wire, PermissionType::PluginData);
-    fresh_backend(plugin.env_mut());
-    guest_failure(callback(plugin.env_mut(), wire), expected);
-    fresh_backend(plugin.env_mut());
-    assert_eq!(error_outcome(&next_command_outcome(&mut plugin)), expected);
-}
-#[test]
-fn data_fetch_encoding_error_keeps_guest_chain() {
-    data_failure(PluginCommand::DataFetch{request:FetchRequest::entity("records")},
-        "encoding DataFetch success reply: binary slot RowBlob: binary payload exceeds 67108864 decoded bytes");
-}
-#[test]
-fn data_catalog_encoding_error_keeps_guest_chain() {
-    data_failure(PluginCommand::DataCatalog{namespace:None},
-        "encoding DataCatalog success reply: binary slot CatalogDefault: binary payload exceeds 67108864 decoded bytes");
-}
-
 fn watch_wire(entity: &str) -> Value {
     json!(PluginCommand::DataWatch {
         request: FetchRequest::entity(entity),
@@ -2658,31 +1750,6 @@ fn watch_wire(entity: &str) -> Value {
     })
 }
 
-fn assert_registered(env: &PluginEnv, id: DataWatchId, client: crate::ClientId) {
-    assert_eq!(
-        env.watch_generations.lock().unwrap().get(&id).copied(),
-        env.generation
-    );
-    assert!(env
-        .subscriptions
-        .lock()
-        .unwrap()
-        .contains(&EventType::PluginDataChanged));
-    let changes = env
-        .data_access
-        .plugin_data()
-        .refresh_watches(
-            &private_namespace(env.data_owner.as_str()),
-            &["records".into()].into(),
-        )
-        .unwrap();
-    assert_eq!(changes.len(), 1);
-    let change = &changes[0];
-    assert_eq!(
-        (change.watch_id, change.plugin_id, change.client_id),
-        (id, env.plugin_id, client)
-    );
-}
 fn assert_unregistered(env: &PluginEnv, entity: &str, subscribed: bool) {
     assert!(env.watch_generations.lock().unwrap().is_empty());
     assert_eq!(
@@ -2715,65 +1782,6 @@ fn failed_watch_registration_keeps_store_generation_and_subscription_unchanged()
         "initial fetch failed",
     );
     assert_unregistered(&env, "missing", false);
-}
-
-#[test]
-fn data_watch_encoding_error_preserves_registered_watch_and_guest_chain() {
-    let expected="encoding DataWatch success reply: binary slot RowBlob: binary payload exceeds 67108864 decoded bytes";
-    for supervised in [false, true] {
-        let wire = watch_wire("records");
-        let mut plugin = guest(&wire, PermissionType::PluginData);
-        let generation = plugin.generation();
-        let env = plugin.env_mut();
-        fresh_backend(env);
-        let (send, receive) = channels::unbounded();
-        env.senders.to_plugin = Some(SenderWithContext::new(send));
-        assert_unregistered(env, "records", false);
-        crate::yinz_exports::WATCH_REGISTERED
-            .set(Some(|env, id| assert_registered(env, id, env.client_id)));
-        let client = if supervised {
-            let client = env.client_id;
-            assert_eq!(error_outcome(&next_command_outcome(&mut plugin)), expected);
-            client
-        } else {
-            assert_ne!(env.client_id, actor());
-            guest_failure(callback(env, wire), expected);
-            actor()
-        };
-        assert!(crate::yinz_exports::WATCH_REGISTERED.take().is_none());
-        let env = plugin.env_mut();
-        let id = DataWatchId::new(1);
-        assert_registered(env, id, client);
-        crate::yinz_exports::notify_data_watchers(
-            env.data_access.plugin_data(),
-            &env.watch_generations,
-            &env.senders,
-            &private_namespace(env.data_owner.as_str()),
-            &["records".into()].into(),
-        );
-        let PluginInstruction::PluginReply(recipient, who, epoch, event, reply) =
-            receive.recv_timeout(WAIT).unwrap().0
-        else {
-            panic!()
-        };
-        assert_eq!((recipient, who, epoch), (env.plugin_id, client, generation));
-        assert!(matches!(event,Event::PluginDataChanged{watch_id,..} if watch_id==id));
-        assert!(receive.try_recv().is_err());
-        if supervised {
-            plugin.dispose_with_cleanup(false);
-            assert!(reply.claim().is_none());
-            // Disposal drops the mailbox and watches. The retired environment
-            // retains its subscriptions until the environment itself is dropped.
-            assert_unregistered(plugin.env(), "records", true);
-        } else {
-            assert_eq!(reply.claim(), Some((client, event)));
-            assert_eq!(
-                callback(env, json!({"DataUnwatch":{"watch_id":1}})).unwrap(),
-                json!(true)
-            );
-            assert_unregistered(env, "records", true);
-        }
-    }
 }
 
 fn finder_request(cwd: &Path, check: impl FnOnce(yinz_types::pick::PickRequest)) {
@@ -2879,1947 +1887,79 @@ fn picker_request_non_utf8_cwd_keeps_guest_error() {
 }
 
 #[test]
-fn steel_picker_request_preserves_literal_options_cwd_and_nulls() {
-    let mut plugin = guest(
-        &json!({"Pick":"Request"}),
-        PermissionType::ReadApplicationState,
-    );
-    assert_eq!(next_command_outcome(&mut plugin), Value::Null);
-    finder_request(Path::new("/work"), |request| {
-        plugin.env_mut().pick_request = Some(request);
-        let expected = json!({"options":{"kind":"file","roots":null,"extensions":["pdf"],"timeoutMs":30000,"hidden":true},"cwd":"/work"});
-        assert_eq!(
-            callback(plugin.env_mut(), json!({"Pick":"Request"})).unwrap(),
-            expected
-        );
-        assert_eq!(next_command_outcome(&mut plugin), expected);
-    });
-}
-
-#[cfg(unix)]
-#[test]
-fn steel_picker_request_non_utf8_cwd_keeps_guest_error() {
-    use std::os::unix::ffi::OsStrExt;
-    let root = tempfile::tempdir().unwrap();
-    let cwd = root
-        .path()
-        .join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
-    // Only the PTY reply needs the native bytes. APFS rejects this directory name.
-    let wire = json!({"Pick":"Request"});
-    let mut plugin = guest(&wire, PermissionType::ReadApplicationState);
-    finder_request(&cwd, |request| {
-        assert_eq!(request.cwd, cwd);
-        plugin.env_mut().pick_request = Some(request);
-        let expected =
-            "yinz's answer could not be serialized: path contains invalid UTF-8 characters";
-        guest_failure(callback(plugin.env_mut(), wire), expected);
-        assert_eq!(error_outcome(&next_command_outcome(&mut plugin)), expected);
-    });
-}
-
-fn mutation(root: &Path, wire: &Value) -> PluginProcess {
-    let mut plugin = guest(wire, PermissionType::ReadApplicationState);
-    plugin.env_mut().paths = private_paths(root);
-    std::fs::create_dir_all(plugin.env().paths.socket_dir()).unwrap();
-    plugin
-}
-
-fn require_change(plugin: &mut PluginProcess, wire: &Value) {
-    let name = wire
-        .as_str()
-        .unwrap_or_else(|| wire.as_object().unwrap().keys().next().unwrap());
-    let expected = format!(
-        "'{name}' requires 'ChangeApplicationState'; request it with RequestPluginPermissions"
-    );
-    assert_eq!(
-        callback(plugin.env_mut(), wire.clone())
-            .unwrap_err()
-            .to_string(),
-        expected
-    );
-    assert_eq!(error_outcome(&next_command_outcome(plugin)), expected);
-    plugin
-        .env_mut()
-        .set_permissions([PermissionType::ChangeApplicationState].into());
-}
-
-fn checkpoint(env: &PluginEnv, name: &str) -> std::path::PathBuf {
-    let folder = env.paths.session_info_dir().join(name);
-    yinz_runtime::session_checkpoint::write_checkpoint(
-        &folder,
-        "",
-        &("layout { pane; }".into(), Default::default()),
-    )
-    .unwrap();
-    folder
-}
-
-fn operation_error(plugin: &mut PluginProcess, wire: &Value, prefix: &str) {
-    let error = callback(plugin.env_mut(), wire.clone()).unwrap_err();
-    assert!(error.is::<GuestError>(), "{error:#}");
-    assert!(error.to_string().starts_with(prefix), "{error:#}");
-    assert_eq!(
-        error_outcome(&next_command_outcome(plugin)),
-        error.to_string()
-    );
-}
-
-#[test]
-fn kill_sessions_replies_true_after_acknowledgment() {
-    use std::io::{Read, Write};
-    let root = tempfile::tempdir().unwrap();
-    let wire = json!({"KillSessionsAndReply":["other"]});
-    let mut plugin = mutation(root.path(), &wire);
-    let socket = plugin.env().paths.socket_dir().join("other");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    require_change(&mut plugin, &wire);
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
-    for supervised in [false, true] {
-        thread::scope(|scope| {
-            let (send, acked) = channels::bounded(1);
-            let listener = &listener;
-            let peer = scope.spawn(move || {
-                let deadline = Instant::now() + WAIT;
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
-                            thread::yield_now()
-                        },
-                        Err(e) => panic!("{e}"),
-                    }
-                };
-                // macOS can inherit the listener's nonblocking mode on accept.
-                stream.set_nonblocking(false).unwrap();
-                stream.set_read_timeout(Some(WAIT)).unwrap();
-                stream.set_write_timeout(Some(WAIT)).unwrap();
-                let mut len = [0; 4];
-                stream.read_exact(&mut len).unwrap();
-                let mut payload = vec![0; u32::from_le_bytes(len) as usize];
-                stream.read_exact(&mut payload).unwrap();
-                assert!(!payload.is_empty());
-                send.send(()).unwrap();
-                stream.write_all(&[0; 4]).unwrap();
-            });
-            let result = if supervised {
-                next_command_outcome(&mut plugin)
-            } else {
-                callback(plugin.env_mut(), wire.clone()).unwrap()
-            };
-            acked.try_recv().unwrap();
-            peer.join().unwrap();
-            assert_eq!(result, json!(true));
-        });
-    }
-    drop(listener);
-    std::fs::remove_file(socket).unwrap();
-    operation_error(&mut plugin, &wire, "Failed to kill session other:");
-}
-
-#[test]
-fn delete_dead_session_replies_true_after_removal() {
-    let root = tempfile::tempdir().unwrap();
-    let wire = json!({"DeleteDeadSessionAndReply":"other"});
-    let mut plugin = mutation(root.path(), &wire);
-    let dir = checkpoint(plugin.env(), "other");
-    require_change(&mut plugin, &wire);
-    assert!(dir.exists());
-    assert_eq!(
-        callback(plugin.env_mut(), wire.clone()).unwrap(),
-        json!(true)
-    );
-    assert!(!dir.exists());
-    checkpoint(plugin.env(), "other");
-    assert_eq!(next_command_outcome(&mut plugin), json!(true));
-    assert!(!dir.exists());
-    operation_error(&mut plugin, &wire, "Failed to delete dead session:");
-}
-
-fn held_bulk(plugin: &mut PluginProcess, supervised: bool, timeout: bool) {
-    let dead = [
-        checkpoint(plugin.env(), "first"),
-        checkpoint(plugin.env(), "second"),
-    ];
-    let (entered, entry) = channels::bounded(1);
-    let (release, resume) = channels::bounded(1);
-    let (finished, complete) = channels::bounded(1);
-    let (returned, replies) = channels::bounded(1);
-    crate::yinz_exports::DELETE_BARRIER.set(Some(crate::yinz_exports::DeleteBarrier {
-        entered,
-        release: resume,
-        finished,
-    }));
-    thread::scope(|scope| {
-        let folders = &dead;
-        let observer = scope.spawn(move || {
-            entry.recv_timeout(WAIT).unwrap();
-            if timeout {
-                replies.recv_timeout(WAIT).unwrap();
-            } else {
-                assert!(replies.try_recv().is_err());
-            }
-            assert!(folders.iter().all(|path| path.exists()));
-            release.send(()).unwrap();
-        });
-        let result = if supervised {
-            Ok(next_command_outcome(plugin))
-        } else {
-            callback(plugin.env_mut(), json!("DeleteAllDeadSessionsAndReply"))
-        };
-        returned.send(()).ok();
-        if timeout {
-            if supervised {
-                assert_eq!(
-                    error_outcome(&result.unwrap()),
-                    "Timed out deleting dead sessions"
-                );
-            } else {
-                guest_failure(result, "Timed out deleting dead sessions");
-            }
-            complete.recv_timeout(WAIT).unwrap();
-        } else {
-            complete.try_recv().unwrap();
-            assert_eq!(result.unwrap(), json!(true));
-        }
-        observer.join().unwrap();
-    });
-    assert!(dead.iter().all(|path| !path.exists()));
-}
-
-#[test]
-fn delete_all_dead_sessions_waits_for_filesystem_completion() {
-    let root = tempfile::tempdir().unwrap();
-    let wire = json!("DeleteAllDeadSessionsAndReply");
-    let mut plugin = mutation(root.path(), &wire);
-    let live = checkpoint(plugin.env(), "live");
-    let _listener =
-        std::os::unix::net::UnixListener::bind(plugin.env().paths.socket_dir().join("live"))
-            .unwrap();
-    let saved = checkpoint(plugin.env(), "first");
-    require_change(&mut plugin, &wire);
-    assert!(saved.exists());
-    for supervised in [false, true] {
-        held_bulk(&mut plugin, supervised, false);
-        assert!(live.exists());
-    }
-}
-
-#[test]
-fn bulk_delete_preserves_timeout_and_inventory_errors() {
-    let root = tempfile::tempdir().unwrap();
-    let wire = json!("DeleteAllDeadSessionsAndReply");
-    let mut plugin = mutation(root.path(), &wire);
-    plugin
-        .env_mut()
-        .set_permissions([PermissionType::ChangeApplicationState].into());
-    for supervised in [false, true] {
-        held_bulk(&mut plugin, supervised, true);
-    }
-    let saved = checkpoint(plugin.env(), "first");
-    let socket = plugin.env().paths.socket_dir();
-    std::fs::rename(socket, socket.with_extension("original")).unwrap();
-    std::fs::write(socket, "not a directory").unwrap();
-    operation_error(
-        &mut plugin,
-        &wire,
-        "Failed to delete dead sessions: failed to read ",
-    );
-    assert!(saved.exists());
-}
-
-// Keep the instruction queue under test control so no scheduled tick or
-// permission wake can advance the guest between a call and its observation.
-type Instructions = channels::Receiver<(PluginInstruction, yinz_types::diagnostics::ErrorContext)>;
-
-fn controlled_env() -> (PluginEnv, Instructions) {
+fn invalid_commands_are_rejected_before_dispatch() {
     let mut env = env();
+    assert!(dispatch(&mut env, None, None, json!({"Subscribe": ["NotAnEvent"]})).is_err());
+    assert!(env.subscriptions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn notification_history_waits_for_a_busy_screen() {
+    let mut env = env();
+    env.set_permissions(HashSet::from([PermissionType::ReadApplicationState]));
     let (sender, receiver) = channels::unbounded();
-    env.senders.to_plugin = Some(SenderWithContext::new(sender));
-    (env, receiver)
-}
-
-fn grant_request(map: &PluginMap, running: &RunningPlugin, instructions: &Instructions) {
-    let env = running.env();
-    let (plugin, instance, client, permissions) = instructions
-        .try_iter()
-        .find_map(|(instruction, _)| match instruction {
-            PluginInstruction::RequestPermissions {
-                plugin_id,
-                instance_id,
-                client_id,
-                permissions,
-            } => Some((plugin_id, instance_id, client_id, permissions)),
-            _ => None,
-        })
-        .expect("pending permission request");
-    assert_eq!(
-        (plugin, instance, client),
-        (env.plugin_id, running.instance_id, env.client_id)
-    );
-    assert_eq!(permissions, [PermissionType::ReadFiles]);
-    let target = map.permission_instance(plugin, instance).unwrap();
-    assert_eq!(target.owner, client);
-    let workers = target.workers.unwrap();
-    assert_eq!(Some(workers.parent_generation), running.generation());
-    let mut grants = target.host.permissions().unwrap_or_default();
-    grants.extend(&permissions);
-    target.host.set_permissions(grants);
-    workers.permission_answer(
-        &env.senders,
-        plugin,
-        target.owner,
-        &permissions,
-        PermissionStatus::Granted,
-    );
-}
-
-pub(super) fn register_parent(steel: PluginProcess) -> (PluginMap, Arc<Mutex<RunningPlugin>>) {
-    let mut map = PluginMap::default();
-    let id = steel.env().plugin_id;
-    let owner = steel.env().owner_client_id;
-    let subscriptions = steel.env().subscriptions.clone();
-    let running = Arc::new(Mutex::new(RunningPlugin::new(steel, 5, 40)));
-    assert!(map
-        .insert(id, owner, running.clone(), subscriptions)
-        .is_none());
-    (map, running)
-}
-
-#[test]
-fn typed_permission_delivery_preserves_order_and_dirty() {
-    let (env, instructions) = controlled_env();
-    let steel = PluginProcess::new(
-        r#"
-        (yinz-declare-pane)
-        (define trace "")
-        (define pending #f)
-        (define (wait dirty)
-          (set! pending (yinz-wait-for-permissions '("ReadFiles")))
-          (yinz-then pending (lambda (_)
-            (set! trace (string-append trace "private"))
-            (when dirty (yinz-request-render))))
-          (void))
-        (define (load _) (wait #f))
-        (define (update event)
-          (if (hash-contains? event "PermissionRequestResult")
-              (begin
-                (unless (yinz-pending? pending) (error "private answer came first"))
-                (set! trace "ordinary-") #t)
-              (begin (wait #t) #f)))
-        (define (render rows cols) trace)"#,
-        Path::new("test.scm"),
-        env,
-        Arc::default(),
-    )
-    .unwrap();
-    let (map, parent) = register_parent(steel);
-    let mut running = parent.lock().unwrap();
-    running.load(&Default::default()).unwrap();
-    assert!(running.plugin_tick().unwrap());
-    assert!(!running.plugin_tick().unwrap());
-    grant_request(&map, &running, &instructions);
-    assert!(running
-        .update(&Event::PermissionRequestResult(PermissionStatus::Granted))
-        .unwrap());
-    assert!(!running.plugin_tick().unwrap());
-    assert_eq!(running.render(5, 40).unwrap(), b"ordinary-private");
-
-    assert!(!running
-        .update(&Event::CustomMessage("next".into(), String::new()))
-        .unwrap());
-    grant_request(&map, &running, &instructions);
-    assert!(running.plugin_tick().unwrap());
-    assert!(!running.plugin_tick().unwrap());
-    assert_eq!(running.render(5, 40).unwrap(), b"ordinary-privateprivate");
-    running.dispose();
-}
-
-#[test]
-fn headless_private_permission_makes_selected_parent_ready_on_update() {
-    use yinz_types::input::layout::{RunPlugin, RunPluginOrAlias};
-    use yinz_types::web::{ApplicationPhase, SiteHandle};
-    let verifier = crate::reply_verifier::direct().expect("direct web parent");
-    let witness = verifier.witness();
-    let (mut env, instructions) = controlled_env();
-    env.surface = crate::plugin_panes::Surface::Headless;
-    env.set_permissions([PermissionType::RunCommands].into());
-    let id = env.plugin_id;
-    let site = SiteHandle::default();
-    let web = crate::web_host::WebHost::new(Some(site.clone()));
-    web.configure(&yinz_bus::web::WebPluginParams {
-        plugin: RunPluginOrAlias::RunPlugin(RunPlugin {
-            location: env.plugin_config.location.clone(),
-            ..Default::default()
-        }),
-        site: site.clone(),
-        application: Default::default(),
-    });
-    web.reserve(id);
-    let load = 392;
-    web.begin_load(id, load);
-    env.web = web.clone();
-    let mut steel = PluginProcess::new(r#"
-        (define pending #f)
-        (define phase "waiting")
-        (define (publish body)
-          (yinz-command (hash "HttpPublish" (hash "path" "/" "content_type" "text/plain; charset=utf-8" "body" body))))
-        (define (load _)
-          (publish phase)
-          (set! pending (yinz-wait-for-permissions '("ReadFiles")))
-          (yinz-then pending (lambda (_)
-            (unless (equal? phase "ordinary") (error "out of order or duplicate"))
-            (set! phase "granted")
-            (publish phase))))
-        (define (update event)
-          (unless (and (equal? (hash-ref event "PermissionRequestResult") "Granted")
-                       (yinz-pending? pending)) (error "expected ordinary grant first"))
-          (set! phase "ordinary") #f)"#, Path::new("test.scm"), env, Arc::default()).unwrap();
-    assert!(!steel.pane_declared(&BTreeMap::new()).unwrap());
-    let generation = steel.generation();
-    let (map, parent) = register_parent(steel);
-    let mut running = parent.lock().unwrap();
-    assert!(!running.has_area());
-    let check = |phase, body: &[u8]| {
-        let status = web.status().unwrap();
-        let selected = web.selected(id);
-        let current = site.current().unwrap();
-        assert_eq!(status.phase, phase);
-        assert_eq!(status.ready(), phase == ApplicationPhase::Ready);
-        assert_eq!(
-            (
-                status.target,
-                status.load,
-                status.generation,
-                status.attempts
-            ),
-            (Some(id), Some(load), Some(generation), 1)
-        );
-        assert_eq!(selected, Some(generation));
-        assert_eq!(
-            (current.plugin_id, current.generation),
-            (Some(id), generation)
-        );
-        assert_eq!(current.pages["/"].bytes.as_ref(), body);
-    };
-    running.load(&Default::default()).unwrap();
-    check(ApplicationPhase::Loading, b"waiting");
-    web.permissions_pending(id, load, &HashSet::from([generation]));
-    check(ApplicationPhase::PermissionBlocked, b"waiting");
-    grant_request(&map, &running, &instructions);
-    web.permissions_pending(id, load, &HashSet::new());
-    check(ApplicationPhase::Loading, b"waiting");
-    // Watch only the new publication made by the private continuation.
-    witness.watch(&[CommandType::HttpPublish]);
-    let redraw = running
-        .update(&Event::PermissionRequestResult(PermissionStatus::Granted))
-        .unwrap();
-    check(ApplicationPhase::Ready, b"granted");
-    assert!(redraw);
-    running.dispose();
-    // The verifier owner collects enqueue events when it drains the fixture.
-    drop(verifier);
-    let report = witness.snapshot();
-    report.direct_completed();
-    let [published] = report.checked.as_slice() else {
-        panic!("expected one grant publication: {report:?}");
-    };
-    let origin = &published.origin;
-    assert_eq!(
-        origin.callbacks,
-        ["Update(PermissionRequestResult)", "Permission"]
-    );
-    let request = origin.request.as_ref().expect("private permission request");
-    assert!(report.events.iter().any(|event| {
-        matches!(event, crate::reply_verifier::Event::Enqueue(key, _) if key == request)
-    }));
-}
-
-fn loaded_pane(env: PluginEnv, source: &str) -> RunningPlugin {
-    let configuration = env.plugin_config.initial_userspace_configuration.clone();
-    let mut steel = PluginProcess::new(source, Path::new("test.scm"), env, Arc::default()).unwrap();
-    assert!(steel.pane_declared(configuration.inner()).unwrap());
-    let mut running = RunningPlugin::new(steel, 5, 40);
-    assert!(running.has_area());
-    running.load(&configuration).unwrap();
-    assert!(running.plugin_tick().unwrap());
-    running
-}
-
-#[test]
-fn palette_delivery_returns_render_once() {
-    use yinz_bus::command_palette::Instruction;
-    use yinz_types::command_palette::{Command, Context, Message, Reply, Scope};
-    let mut env = env();
-    env.set_permissions([PermissionType::ReadApplicationState].into());
-    let (sender, screen) = channels::unbounded();
     env.senders.to_screen = Some(SenderWithContext::new(sender));
-    let mut running = loaded_pane(
-        env,
-        r#"
-        (yinz-declare-pane)
-        (define marker "initial")
-        (define (load _)
-          (yinz-palette-register "fixture" "Fixture" (list
-            (hash "id" "draw" "label" "Draw" "run" (lambda (_ context)
-              (set! marker "palette") (yinz-request-render) (hash "type" "close")))))
-          (void))
-        (define (render rows cols) marker)"#,
-    );
-    let command = || {
-        screen
-            .try_iter()
-            .find_map(|(instruction, _)| match instruction {
-                ScreenInstruction::CommandPalette(Instruction::Command { command, .. }) => {
-                    Some(command)
-                },
-                _ => None,
-            })
-            .expect("palette command")
-    };
-    let Command::Register {
-        registration,
-        static_actions: true,
-        ..
-    } = command()
-    else {
-        panic!("missing registration")
-    };
-    let mut scope = Scope {
-        registration,
-        opening: 1,
-        view: 1,
-        revision: 1,
-    };
-    let context = Context {
-        client_id: running.env().client_id.get(),
-        pane_id: PaneId::Plugin(running.env().plugin_id),
-        tab_id: 1,
-        current_project: None,
-        timezone: None,
-        viewport: None,
-    };
-    assert_eq!(running.render(5, 40).unwrap(), b"initial");
-    assert!(!running.plugin_tick().unwrap());
-    assert!(!running
-        .plugin_palette(&Message::Discover {
-            scope: scope.clone(),
-            context: context.clone(),
-            query: String::new(),
-            source: None
-        })
-        .unwrap());
-    let Command::Reply {
-        scope: discovered,
-        result: Ok(Reply::Actions { actions }),
-    } = command()
-    else {
-        panic!("missing actions")
-    };
-    assert_eq!(discovered, scope);
-    assert_eq!(actions.len(), 1);
-    scope.revision += 1;
-    assert!(!running.plugin_tick().unwrap());
-    assert!(running
-        .plugin_palette(&Message::Execute {
-            scope: scope.clone(),
-            context,
-            handle: actions[0].handle.clone(),
-            values: None
-        })
-        .unwrap());
-    assert!(!running.plugin_tick().unwrap());
-    assert_eq!(
-        command(),
-        Command::Reply {
-            scope,
-            result: Ok(Reply::Close)
-        }
-    );
-    assert_eq!(running.render(5, 40).unwrap(), b"palette");
-    running.dispose();
-}
-
-#[test]
-fn web_delivery_returns_render_once() {
-    use yinz_types::web::{WebAuth, WebMethod, WebReply, WebRequest};
-    let verifier = crate::reply_verifier::direct().expect("direct web parent");
-    let witness = verifier.witness();
-    witness.watch(&[CommandType::HttpRespond]);
-    let mut env = env();
-    let id = env.plugin_id;
-    let web = env.web.clone();
-    web.set_target(Some(id));
-    env.set_permissions([PermissionType::RunCommands].into());
-    let mut running = loaded_pane(
-        env,
-        r#"
-        (yinz-declare-pane)
-        (define marker "initial")
-        (yinz-web-route "GET" "/api/quiet" (lambda (_) (yinz-web-text "quiet")))
-        (yinz-web-route "GET" "/api/draw" (lambda (_)
-          (set! marker "web") (yinz-request-render) (yinz-web-text "draw")))
-        (define (render rows cols) marker)"#,
-    );
-    let generation = running.generation().unwrap();
-    assert_eq!(web.selected(id), Some(generation));
-    assert_eq!(running.render(5, 40).unwrap(), b"initial");
-    for (request_id, route, redraw) in [(1, "quiet", false), (2, "draw", true)] {
-        let (slot, mut response) = yinz_bus::web::ReplySlot::new();
-        web.admit(id, generation, request_id, slot).unwrap();
-        let request = WebRequest {
-            id: request_id,
-            method: WebMethod::Get,
-            path: format!("/api/{route}"),
-            segments: vec!["api".into(), route.into()],
-            query: vec![],
-            headers: vec![],
-            body: None,
-            auth: WebAuth {
-                session: "public".into(),
-                label: "fixture".into(),
-            },
-            deadline_ms: 9_000_000_000_000,
-        };
-        let request = crate::web_requests::guest_request(
-            &request,
-            Some(running.env().client_id),
-            &running.env().server_session,
-        );
-        assert!(!running.plugin_tick().unwrap());
-        assert_eq!(running.plugin_web(request).unwrap(), redraw);
-        assert!(!running.plugin_tick().unwrap());
-        let WebReply::Response(reply) = response.try_recv().unwrap() else {
-            panic!("missing HTTP reply")
-        };
-        assert_eq!(reply.status, 200);
-        assert_eq!(reply.body, route);
-    }
-    assert_eq!(running.render(5, 40).unwrap(), b"web");
-    running.dispose();
-    drop(verifier);
-    let report = witness.snapshot();
-    report.direct_completed();
-    assert_eq!(report.checked.len(), 2);
-    for reply in &report.checked {
-        assert_eq!(reply.origin.callbacks, ["Web"]);
-        assert_eq!(reply.origin.site().generation, Some(generation));
-    }
-}
-
-fn attachment(id: u32, generation: u8) -> crate::ClientId {
-    crate::ClientId::for_attachment(
-        id,
-        yinz_types::render_negotiation::AttachmentGeneration([generation; 16]),
-    )
-}
-
-#[test]
-fn typed_retirement_respects_watch_and_attachment_reuse() {
-    for explicit in [true, false] {
-        let mut env = env();
-        let old = attachment(2, 1);
-        let new = attachment(2, 2);
-        let session = env.senders.session.clone();
-        session.register_attachment(env.client_id);
-        session.register_attachment(old);
-        let (sender, screen) = channels::unbounded();
-        env.senders.to_screen = Some(SenderWithContext::new(sender));
-        env.plugin_config
-            .initial_userspace_configuration
-            .insert("shared", "true");
-        let mut plugin = PluginProcess::new(
-            r#"
-            (yinz-declare-pane)
-            (define n 0)
-            (define gate (yinz-deferred))
-            (define late #f)
-            (define (render rows cols)
-              (set! n (+ n 1))
-              (cond
-                ((= n 1) (yinz-command (hash "ShowCursor" '(1 1))) "old")
-                ((= n 2) (yinz-then gate (lambda (_)
-                  (display "obsolete") (set! late #t) (error "retired frame failed"))))
-                ((= n 3) (yinz-deferred))
-                (else (yinz-resolve! gate #t)
-                      (yinz-then "fresh" (lambda (text)
-                        (unless late (error "missing retired callback"))
-                        (yinz-command (hash "ShowCursor" '(3 1))) text)))))"#,
-            Path::new("test.scm"),
-            env,
-            Arc::default(),
-        )
-        .unwrap();
-        let cursors = || {
-            screen
-                .try_iter()
-                .filter_map(|(message, _)| match message {
-                    ScreenInstruction::ShowPluginCursor(_, client, position) => {
-                        Some((client, position))
-                    },
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        plugin.load(&BTreeMap::new(), true).unwrap();
-        plugin.env_mut().client_id = old;
-        assert_eq!(plugin.render(5, 40).unwrap(), b"old");
-        session.retire_attachment(old);
-        session.set_watched_source(Some(old));
-        plugin.retire_render(old).unwrap();
-        assert!(plugin.render_owners.contains(&old));
-        assert_eq!(plugin.render(5, 40).unwrap(), b"old");
-        assert_eq!(cursors(), [(old, Some((1, 1))), (old, Some((1, 1)))]);
-        session.set_watched_source(None);
-        plugin.env_mut().client_id = plugin.env().owner_client_id;
-        assert!(plugin.render_owners.contains(&old));
-        if explicit {
-            plugin.retire_render(old).unwrap();
-        } else {
-            plugin.tick().unwrap();
-        }
-        assert!(!plugin.render_owners.contains(&old));
-        // Probe the identical key. A different generation alone would hide a missed eviction.
-        session.set_watched_source(Some(old));
-        plugin.env_mut().client_id = old;
-        assert!(plugin.render(5, 40).unwrap().is_empty());
-        assert!(cursors().is_empty());
-        session.set_watched_source(None);
-        session.register_attachment(new);
-        plugin.env_mut().client_id = new;
-        assert_eq!(plugin.render(5, 40).unwrap(), b"fresh");
-        assert_eq!(cursors(), [(new, Some((3, 1)))]);
-        assert!(plugin.tick().unwrap());
-        assert!(!plugin.tick().unwrap());
-        plugin.dispose_with_cleanup(true);
-    }
-}
-
-fn check_survivor_redraw(explicit: bool) {
-    use crate::plugin_bridge::render_plugin_for_clients;
-    for deferred in [true, false] {
-        let (mut env, instructions) = controlled_env();
-        let id = env.plugin_id;
-        let survivor = attachment(1, 1);
-        let departing = attachment(2, 2);
-        env.client_id = survivor;
-        env.owner_client_id = survivor;
-        let session = env.senders.session.clone();
-        session.register_attachment(survivor);
-        session.register_attachment(departing);
-        let (sender, screen) = channels::unbounded();
-        env.senders.to_screen = Some(SenderWithContext::new(sender));
-        let config = &mut env.plugin_config.initial_userspace_configuration;
-        config.insert("shared", "true");
-        config.insert("deferred", if deferred { "true" } else { "false" });
-        assert!(env.plugin_config.is_shared());
-        let mut running = loaded_pane(
-            env,
-            r#"
-            (yinz-declare-pane)
-            (define delayed #f)
-            (define gate (yinz-deferred))
-            (define started #f)
-            (define departed #f)
-            (define (load config) (set! delayed (equal? (hash-ref config "deferred") "true")))
-            (define (render rows cols)
-              (cond
-                ((= 1 (hash-ref (yinz-command "GetPluginIds") "client_id"))
-                 (cond ((not delayed) "quiet")
-                       (started (error "settled frame was not cached"))
-                       (else (set! started #t) (display "survivor")
-                         (yinz-then gate (lambda (_)
-                           (display "-late")
-                           (yinz-command (hash "Subscribe" '("CustomMessage")))
-                           "-done")))))
-                (departed (yinz-deferred))
-                (else (set! departed #t)
-                      (when delayed (yinz-resolve! gate #t))
-                      (yinz-command (hash "ShowCursor" '(1 1))) "departing")))"#,
-        );
-        let generation = running.generation().unwrap();
-        assert!(!running.plugin_tick().unwrap());
-        let assets = render_plugin_for_clients(id, &mut running, &[departing]).unwrap();
-        assert_eq!(assets.len(), 2);
-        assert_eq!(assets[0].client_id, survivor);
-        assert_eq!(
-            assets[0].bytes,
-            if deferred { b"".as_slice() } else { b"quiet" }
-        );
-        assert_eq!(assets[1].client_id, departing);
-        assert_eq!(assets[1].bytes, b"departing");
-        let marker = instructions
-            .try_iter()
-            .find_map(|(instruction, _)| match instruction {
-                PluginInstruction::PluginSubscribedToEvents(
-                    plugin,
-                    actor,
-                    events,
-                    _,
-                    instance,
-                    ..,
-                ) if events.contains(&EventType::CustomMessage) => Some((plugin, actor, instance)),
-                _ => None,
-            });
-        assert_eq!(
-            marker,
-            deferred.then_some((id, survivor, running.instance_id))
-        );
-        let cursor = || {
-            screen
-                .try_iter()
-                .find_map(|(instruction, _)| match instruction {
-                    ScreenInstruction::ShowPluginCursor(_, actor, position) => {
-                        Some((actor, position))
-                    },
-                    _ => None,
-                })
-        };
-        assert_eq!(cursor(), Some((departing, Some((1, 1)))));
-        session.retire_attachment(departing);
-        assert_eq!(session.watched_source(), None);
-        assert!(!session.has_render_recipient(departing));
-        assert!(session.has_render_recipient(survivor));
-        running.env_mut().client_id = survivor;
-        if explicit {
-            running.retire_render(departing).unwrap();
-        }
-        // No draw or guest probe may consume the survivor's pending redraw.
-        assert_eq!(running.plugin_tick().unwrap(), deferred);
-        assert!(!running.plugin_tick().unwrap());
-        let assets = render_plugin_for_clients(id, &mut running, &[departing]).unwrap();
-        assert_eq!(assets.len(), 1);
-        assert_eq!(assets[0].client_id, survivor);
-        assert_eq!(
-            assets[0].bytes,
-            if deferred {
-                b"survivor-late-done".as_slice()
-            } else {
-                b"quiet"
-            }
-        );
-        if deferred {
-            session.set_watched_source(Some(departing));
-            let assets = render_plugin_for_clients(id, &mut running, &[]).unwrap();
-            assert_eq!(assets.len(), 2);
-            assert_eq!(assets[1].client_id, departing);
-            assert!(assets[1].bytes.is_empty());
-            assert_eq!(cursor(), None);
-            session.set_watched_source(None);
-        }
-        assert_eq!(running.generation(), Some(generation));
-        running.dispose();
-    }
-}
-
-#[test]
-fn explicit_retirement_preserves_survivor_redraw() {
-    check_survivor_redraw(true);
-}
-
-#[test]
-fn swept_retirement_preserves_survivor_redraw() {
-    check_survivor_redraw(false);
-}
-
-/// Scoped to the canonical entry, including clones on the same executor.
-pub(crate) mod describe_observation {
-    use super::*;
-    #[derive(Clone, Debug, PartialEq)]
-    pub(crate) enum Event {
-        Initialized,
-        Describe(Value),
-        Names,
-        Invoke(String),
-        CleanupAttempt(&'static str),
-        Command(String),
-        Finish(bool),
-        Published,
-        Inactive,
-        Comparing(bool, bool),
-        Matched,
-        Registered,
-        RegistrationSkipped,
-        Interrupted,
-        Disposed,
-    }
-
-    type Hook = Arc<dyn Fn(crate::ClientId, u64, bool, Event) + Send + Sync>;
-    static HOOKS: std::sync::LazyLock<Mutex<HashMap<std::path::PathBuf, Hook>>> =
-        std::sync::LazyLock::new(Mutex::default);
-
-    pub(crate) struct Guard(std::path::PathBuf);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            HOOKS.lock().unwrap().remove(&self.0);
-        }
-    }
-    pub(crate) fn observe(
-        path: &Path,
-        hook: impl Fn(crate::ClientId, u64, bool, Event) + Send + Sync + 'static,
-    ) -> Guard {
-        assert!(HOOKS
-            .lock()
-            .unwrap()
-            .insert(path.into(), Arc::new(hook))
-            .is_none());
-        Guard(path.into())
-    }
-
-    #[derive(Clone, Default)]
-    pub(crate) struct Probe(Option<Arc<dyn Fn(Event) + Send + Sync>>);
-    impl Probe {
-        pub(crate) fn new(
-            path: &Path,
-            client: crate::ClientId,
-            generation: u64,
-            active: Arc<Mutex<bool>>,
-        ) -> Self {
-            let hook = HOOKS.lock().unwrap().get(path).cloned();
-            Self(hook.map(|hook| {
-                Arc::new(move |event| {
-                    let running = *active.lock().unwrap();
-                    hook(client, generation, running, event);
-                }) as _
-            }))
-        }
-        pub(crate) fn describe(&self, configuration: &Value) {
-            if let Some(hook) = &self.0 {
-                hook(Event::Describe(configuration.clone()));
-            }
-        }
-        pub(crate) fn record(&self, event: Event) {
-            if let Some(hook) = &self.0 {
-                hook(event);
-            }
-        }
-    }
-}
-
-pub(super) fn assert_sites(
-    w: &crate::reply_verifier::Witness,
-    env: &PluginEnv,
-    actors: &[crate::ClientId],
-) {
-    let report = w.snapshot();
-    assert_eq!(report.checked.len(), actors.len(), "{report:?}");
-    for (check, actor) in report.checked.iter().zip(actors) {
-        assert_eq!(
-            check.origin.site(),
-            &crate::reply_verifier::Site {
-                actor: *actor,
-                ..crate::reply_verifier::Site::new(env)
-            }
-        );
-    }
-}
-
-#[test]
-fn actor_call_host_pre_hook_actor() {
-    let owner = crate::reply_verifier::direct().unwrap();
-    let witness = owner.witness();
-    witness.watch(&[CommandType::GetPluginIds]);
-    let mut p = plugin(
-        r#"
-      (define original yinz-async-enter)
-      (define gate #f)
-      (define old #f)
-      (define fail #f)
-      (define (record) (yinz-command "GetPluginIds"))
-      (define (wrapper actor)
-        (set! yinz-async-enter original)
-        (record)
-        (set! gate (yinz-deferred))
-        (yinz-then gate (lambda (_) (record)))
-        (when fail (error "early failure"))
-        (original old))
-      (define (update event)
-        (if old (record) (begin (set! old %async-actor) (set! yinz-async-enter wrapper))) #f)
-      (define (pipe msg)
-        (yinz-resolve! gate #t)
-        (yinz-async-poll)
-        (record)
-        (set! fail #t)
-        (set! yinz-async-enter wrapper)
-        #f)"#,
-    );
-    let (a, b) = (attachment(2, 1), attachment(2, 2));
-    p.env_mut().client_id = a;
-    p.update(&Event::BeforeClose).unwrap();
-    p.env_mut().client_id = b;
-    p.update(&Event::BeforeClose).unwrap();
-    p.env_mut().client_id = a;
-    p.pipe(&PipeMessage::new(
-        PipeSource::Keybind,
-        "resume",
-        &None,
-        &None,
-        false,
-    ))
-    .unwrap();
-    assert_eq!(p.env().client_id, a);
-    p.env_mut().client_id = b;
-    assert!(p
-        .update(&Event::BeforeClose)
-        .unwrap_err()
-        .to_string()
-        .contains("early failure"));
-    assert_eq!(p.env().client_id, b);
-    assert_sites(&witness, p.env(), &[b, b, b, a, b]);
-    p.dispose_with_cleanup(false);
-}
-
-#[test]
-fn actor_call_deferred_reuse() {
-    let owner = crate::reply_verifier::direct().unwrap();
-    let w = owner.witness();
-    w.watch(&[CommandType::GetPluginIds]);
-    let mut p = plugin(
-        r#"
-      (define gate #f)
-      (define (record) (yinz-command "GetPluginIds"))
-      (define (update event)
-        (if gate
-            (begin (record) (yinz-resolve! gate #t) (yinz-async-poll) (record))
-            (begin (set! gate (yinz-deferred)) (yinz-then gate (lambda (_) (record)))))
-        #f)"#,
-    );
-    let (a, b) = (attachment(2, 1), attachment(2, 2));
-    for client in [a, b] {
-        p.env_mut().client_id = client;
-        p.update(&Event::BeforeClose).unwrap();
-        assert_eq!(p.env().client_id, client);
-    }
-    assert_sites(&w, p.env(), &[b, a, b]);
-}
-
-#[test]
-fn actor_call_real_host_delivery() {
-    let mut p = plugin(
-        r#"
-      (yinz-declare-pane)
-      (define (load config) (void))
-      (define (render rows columns) (hash-ref %async-actor "generation"))"#,
-    );
-    let (tx, _rx) = channels::unbounded();
-    p.env_mut().senders.to_plugin = Some(SenderWithContext::new(tx));
-    p.env_mut().client_id = attachment(2, 1);
-    p.load(&Default::default(), true).unwrap();
-    for client in [attachment(2, 1), attachment(2, 2), attachment(2, 1)] {
-        p.env_mut().client_id = client;
-        p.env().senders.session.register_attachment(client);
-        assert_eq!(
-            p.render(3, 80).unwrap(),
-            actor_context(client).generation.unwrap().as_bytes()
-        );
-        assert_eq!(p.env().client_id, client);
-    }
-}
-
-#[test]
-fn actor_call_real_cleanup_cancel() {
-    let owner = crate::reply_verifier::direct().unwrap();
-    let w = owner.witness();
-    w.watch(&[CommandType::GetPluginIds]);
-    let mut p = plugin(
-        r#"
-      (define pending (yinz-deferred))
-      (define count 0)
-      (define (record) (yinz-command "GetPluginIds"))
-      (define (unload) (record) pending)
-      ;; During unload the SDK skips the ordinary update hook. Observe
-      ;; the event before deferred callbacks switch to their saved origins.
-      (define cache yinz-agent-cache-event)
-      (set! yinz-agent-cache-event (lambda (event)
-        (record)
-        (set! count (+ count 1))
-        (when (= count 3) (yinz-resolve! pending #t)) (cache event)))
-      (define cancel yinz-async-cancel)
-      (set! yinz-async-cancel (lambda () (record) (cancel)))"#,
-    );
-    let (tx, rx) = channels::unbounded();
-    p.env_mut().senders.to_plugin = Some(SenderWithContext::new(tx));
-    let u = attachment(2, 3);
-    p.env_mut().client_id = u;
-    let clients = [attachment(2, 1), crate::ClientId::new(7), attachment(2, 2)];
-    for client in clients {
-        p.env()
-            .senders
-            .send_plugin_event(
-                p.env().plugin_id,
-                client,
-                Some(p.generation()),
-                Event::BeforeClose,
-            )
+    let (finished, completion) = std::sync::mpsc::channel();
+    let screen = thread::spawn(move || {
+        let (instruction, _) = receiver
+            .recv_timeout(yinz_test_support::default_timeout())
             .unwrap();
-    }
-    p.dispose_with_cleanup(true);
-    assert_eq!(p.env().client_id, u);
-    let owner_client = p.env().owner_client_id;
-    assert_sites(
-        &w,
-        p.env(),
-        &[
-            owner_client,
-            clients[0],
-            clients[1],
-            clients[2],
-            owner_client,
-        ],
-    );
-    let mut claimed = 0;
-    for (instruction, _) in rx.try_iter() {
-        if let PluginInstruction::PluginReply(_, _, _, _, reply) = instruction {
-            assert!(reply.claim().is_none());
-            claimed += 1;
-        }
-    }
-    assert_eq!(claimed, 3);
-}
-
-#[test]
-fn actor_call_pure_in_group() {
-    let mut p = plugin(
-        r#"
-        (define (attempt . ignored) (yinz-command "GetPluginIds"))
-        (set! yinz-async-retire attempt)
-        (set! yinz-async-unloaded attempt)
-        (define (update e) (attempt) #t)"#,
-    );
-    let client = p.env().client_id;
-    p.with_runtime(true, |c| {
-        assert!(c.update(json!("BeforeClose"))?.render_requested);
-        for error in [
-            c.retire_client(client).unwrap_err(),
-            c.unload_status().unwrap_err(),
-        ] {
-            assert!(
-                error.to_string().contains("host commands are unavailable"),
-                "{error:#}"
-            );
-        }
-        c.tick()?;
-        Ok(())
-    })
-    .unwrap();
-}
-
-#[test]
-fn actor_call_host_entry_failure() {
-    let mut p = historical_plugin(
-        r#"
-      (yinz-declare-pane)
-      (define polls 0)
-      (define poll yinz-async-poll)
-      (set! yinz-async-poll (lambda () (set! polls (+ polls 1)) (poll)))
-      (define original yinz-async-enter)
-      (define (arm)
-        (set! yinz-async-enter (lambda (actor)
-          (set! yinz-async-enter original)
-          (display "early") (yinz-log "hook") (error "entry error"))) json-null)
-      (define (update event) (error "update body"))
-      (define (render rows cols) (error "render body"))
-      (arm)"#,
-    );
-    p.with_runtime(true, |c| {
-        let error = c.update(json!("InputReceived")).unwrap_err();
-        assert!(error.to_string().contains("entry error"));
-        assert_eq!(c.output, "early");
-        assert_eq!(std::mem::take(&mut c.logs).finish(), "hook\n");
-        assert_eq!(c.value("polls")?, 0);
-        c.invoke("arm", vec![])?;
-        Ok(())
-    })
-    .unwrap();
-    p.with_runtime(true, |c| {
-        c.output.push_str("prior");
-        assert!(c
-            .render(2, 10)
-            .unwrap_err()
-            .to_string()
-            .contains("entry error"));
-        assert_eq!(c.output, "priorearly");
-        assert_eq!(std::mem::take(&mut c.logs).finish(), "hook\n");
-        Ok(())
-    })
-    .unwrap();
-    p.with_runtime(true, |c| {
-        c.output.push_str("stale");
-        assert!(c
-            .render(2, 10)
-            .unwrap_err()
-            .to_string()
-            .contains("render body"));
-        assert!(c.output.is_empty());
-        Ok(())
-    })
-    .unwrap();
-    p.with_runtime(true, |c| {
-        let error = c.update(json!("InputReceived")).unwrap_err();
-        assert!(error.to_string().contains("update body"));
-        assert_eq!(c.value("polls")?, 0);
-        c.tick()?;
-        assert_eq!(c.value("polls")?, 1);
-        Ok(())
-    })
-    .unwrap();
-}
-
-#[test]
-fn actor_call_stationary_cancellation() {
-    let before = runtime_count();
-    let cancel = Arc::new(AtomicBool::new(true));
-    assert!(PluginProcess::new("", Path::new("test.scm"), env(), cancel).is_err());
-    let mut p = plugin(r#"(define (unload) (yinz-command "GetPluginIds"))"#);
-    p.client_cancel.store(true, Ordering::Release);
-    p.dispose_with_cleanup(true);
-    assert!(p.disposed && p.replies.is_none());
-    assert!(p.env().issued_actors.is_empty());
-    assert_eq!(runtime_count(), before);
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn observe_frames(p: &PluginProcess) -> impl Fn() -> [Vec<Value>; 2] + use<> {
-    RUNTIMES.with(|r| {
-        observe_runtime_frames(
-            r.borrow_mut()
-                .get_mut(&p.generation())
-                .unwrap()
-                .test_runtime(),
-        )
-    })
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn observe_runtime_frames(runtime: &mut Runtime) -> impl Fn() -> [Vec<Value>; 2] + use<> {
-    let frames = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
-    let sink = frames.clone();
-    runtime
-        .trace_wire(move |write, b| sink.lock().unwrap()[usize::from(write)].extend_from_slice(b));
-    move || {
-        std::mem::take(&mut *frames.lock().unwrap()).map(|bytes| {
-            let mut slice = bytes.as_slice();
-            let mut decoded = vec![];
-            while !slice.is_empty() {
-                decoded.push(
-                    yinz_plugin_protocol::v1::CODEC
-                        .read_json(&mut slice)
-                        .unwrap(),
-                );
-            }
-            decoded
-        })
-    }
-}
-
-#[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn v1_strict_entry_overflow_skips_the_operation() {
-    use yinz_plugin_protocol::v1;
-    let mut runtime = Runtime::reduced_test(false, |_, _, _| panic!(), |_| Ok(())).unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().canonicalize().unwrap().join("entry.scm");
-    let location = RunPluginLocation::File(path.clone());
-    let identity = yinz_steel::worker::Initialization {
-        plugin: v1::Plugin {
-            id: 1,
-            generation: 7,
-            location: location.clone(),
-        },
-        role: v1::Role::Parent,
-        server: v1::ServerMetadata {
-            binary: "yinz".into(),
-            session: None,
-            incarnation: None,
-        },
-    };
-    // Both standalone results fit. Escaping the display alone costs 7740 bytes,
-    // so the original error cannot share the 8192-byte public terminal.
-    let source = r#"
-        (set! yinz-async-enter (lambda (actor)
-          (display (make-string 1290 (integer->char 0)))
-          (yinz-log "entry")
-          (error (make-string 512 #\x))))"#;
-    let params = SourceParams {
-        entry: path.clone(),
-        repository_root: None,
-        location,
-    };
-    runtime
-        .initialize(identity, source, &path, params)
-        .unwrap()
-        .result
-        .unwrap();
-    let frames = observe_runtime_frames(&mut runtime);
-    let environment = env();
-    let client = environment.client_id;
-    let mut env = Some(environment);
-    let mut runtime = Client::steel(runtime);
-    let mut callback = Callback::new(&mut runtime, Some(&mut env), Arc::default(), client);
-    let error = callback.update(json!("InputReceived")).unwrap_err();
-    assert_eq!(error.to_string(), v1::EVAL_LIMIT);
-    assert_eq!(callback.output, "\0".repeat(1290));
-    assert_eq!(std::mem::take(&mut callback.logs).finish(), "entry\n");
-    let [read, write] = frames();
-    assert_eq!((read.len(), write.len()), (1, 1));
-    assert_eq!(
-        write[0]["Call"]["operation"],
-        json!({"Update":{"event":"InputReceived"}})
-    );
-    assert_eq!(read[0]["Finished"]["error_detail"], "Entry");
-    assert!(!callback.worker.steel().unwrap().failed());
-}
-
-#[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn v1_plugin_ordinary_update_wire() {
-    let mut p = plugin(r#"(define (update event) (display "once") (yinz-log "diagnostic") #t)"#);
-    let who = attachment(7, 3);
-    p.env_mut().client_id = who;
-    let frames = observe_frames(&p);
-    assert!(p.update(&Event::BeforeClose).unwrap());
-    let [read, write] = frames();
-    assert_eq!(
-        write,
-        [
-            json!({"Call":{"exchange_id":3,"actor":actor_context(who),"generation":p.generation(),"operation":{"Update":{"event":"BeforeClose"}}}})
-        ]
-    );
-    assert_eq!(
-        read,
-        [
-            json!({"Finished":{"exchange_id":3,"value":{"Ok":"Unit"},"output":"once","diagnostics":"diagnostic\n","render_requested":true,"loaded":false}})
-        ]
-    );
-}
-
-#[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn v1_caught_pure_denials_without_host_frames() {
-    let mut p = plugin(
-        r#"
-        (define (caught)
-          (equal? "host commands are unavailable during module initialization"
-            (with-handler (lambda (e) (error-object-message e)) (yinz-command "GetPluginIds"))))
-        (unless (caught) (error "source had authority"))
-        (set! yinz-pane-declared? (lambda (cfg) (caught)))
-        (set! yinz-worker-names (lambda () (if (caught) '() '("bad"))))"#,
-    );
-    let frames = observe_frames(&p);
-    assert!(p.pane_declared(&Default::default()).unwrap());
-    assert!(p.worker_names().unwrap().is_empty());
-    let [read, write] = frames();
-    assert_eq!((read.len(), write.len()), (2, 2));
-    assert!(read.iter().all(|m| m.get("Finished").is_some()));
-    assert_eq!(
-        write[0]["Call"]["operation"],
-        json!({"Describe":{"configuration":{}}})
-    );
-    assert_eq!(write[1]["Call"]["operation"], "DescribeNames");
-    assert!(write.iter().all(|m| m["Call"]["actor"].is_null()));
-}
-
-#[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn v1_missing_capabilities_and_pending_requests() {
-    let mut p = plugin("(void)");
-    p.env_mut().runner.as_mut().unwrap().capabilities.clear();
-    let frames = observe_frames(&p);
-    let msg = PipeMessage::new(PipeSource::Keybind, "ordinary", &None, &None, false);
-    for (cap, error) in [
-        ("render", p.render(4, 10).unwrap_err()),
-        ("pipe", p.pipe(&msg).unwrap_err()),
-        (
-            "palette",
-            p.palette(&yinz_types::command_palette::Message::Disconnect)
-                .unwrap_err(),
-        ),
-        ("web", p.web(json!({})).unwrap_err()),
-        (
-            "workers",
-            p.env().require_capability("workers").unwrap_err(),
-        ),
-    ] {
-        let text = format!("{error:#}");
-        assert!(
-            text.contains("plugin") && text.contains("steel") && text.contains(cap),
-            "{text}"
-        );
-    }
-    assert!(p.env().web_pending.lock().unwrap().is_empty());
-    assert!(frames().iter().all(Vec::is_empty));
-    assert!(p.env().issued_actors.is_empty());
-}
-
-#[test]
-fn v1_prepublication_cancellation_and_worker_failure() {
-    let before = runtime_count();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().canonicalize().unwrap().join("pre.scm");
-    let cancel = Arc::new(AtomicBool::new(false));
-    let tripped = cancel.clone();
-    let _watch = source_observation::observe(&path, move |_, phase| {
-        assert!(matches!(phase, source_observation::Phase::Ready(_)));
-        tripped.store(true, Ordering::Release);
+        let yinz_bus::screen::ScreenInstruction::ListNotifications { response_channel } =
+            instruction
+        else {
+            panic!("expected notification history request");
+        };
+        // Reattachment can exceed the old 100ms deadline; the query must keep waiting.
+        assert!(matches!(
+            completion.recv_timeout(Duration::from_millis(250)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        response_channel.send(vec![]).unwrap();
     });
-    let error = PluginProcess::new("(error \"entered\")", &path, env(), cancel)
-        .err()
-        .unwrap();
-    assert!(format!("{error:#}").contains(CANCELLED_BY_HOST));
-    let error = PluginProcess::with_generation(
-        crate::steel::spec("(error \"task failed\")".into(), Path::new("test.scm")),
-        env(),
-        Arc::default(),
-        next_generation().unwrap(),
-        Some("task"),
-    )
-    .err()
-    .unwrap();
-    assert!(format!("{error:#}").contains("task failed"));
-    assert_eq!(runtime_count(), before);
+    let result = dispatch(&mut env, None, None, json!("ListNotifications"));
+    let _ = finished.send(());
+    screen.join().unwrap();
+    assert_eq!(result.unwrap(), json!([]));
 }
 
 #[test]
-fn v1_parent_generation_and_web_readiness() {
-    let e = env();
-    let web = e.web.clone();
-    let id = e.plugin_id;
-    web.set_target(Some(id));
-    let mut p = PluginProcess::new(
-        "(define (load cfg) (void))",
-        Path::new("test.scm"),
-        e,
-        Arc::default(),
-    )
-    .unwrap();
-    let g = p.generation();
-    assert_eq!(web.selected(id), Some(g));
-    let mut child = env();
-    child.web = web.clone();
-    child.workers = p.env().workers.clone();
-    let mut w = PluginProcess::with_generation(
-        crate::steel::spec(
-            r#"(yinz-register-workers (hash "task" (lambda (a b) #f)))"#.into(),
-            Path::new("test.scm"),
-        ),
-        child,
-        Arc::default(),
-        next_generation().unwrap(),
-        Some("task"),
-    )
-    .unwrap();
-    assert_ne!(w.generation(), g);
-    w.dispose_with_cleanup(false);
-    assert_eq!(web.selected(id), Some(g));
-    web.loaded(id, w.generation());
-    let (tx, _rx) = channels::unbounded();
-    p.env_mut().senders.to_plugin = Some(SenderWithContext::new(tx));
-    p.load(&Default::default(), false).unwrap();
-    assert_eq!(web.selected(id), Some(g));
-    p.dispose_with_cleanup(false);
-    assert_eq!(web.selected(id), None);
-}
-
-#[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn v1_grouped_actor_cleanup_and_stale_generations() {
-    let mut p = plugin("(define (unload) (void))");
-    let a = attachment(2, 1);
-    p.env_mut().client_id = a;
-    let frames = observe_frames(&p);
-    p.with_runtime(true, |c| {
-        c.unload()?;
-        c.unload_status()?;
-        c.cancel()?;
-        Ok(())
-    })
-    .unwrap();
-    let [read, write] = frames();
-    assert_eq!((read.len(), write.len()), (3, 3));
-    for (i, op) in ["Unload", "UnloadStatus", "Cancel"].into_iter().enumerate() {
-        let c = &write[i]["Call"];
-        assert_eq!(c["operation"], op);
-        assert_eq!(c["generation"], p.generation());
-        assert_eq!(
-            c["actor"],
-            if i == 1 {
-                Value::Null
-            } else {
-                json!(actor_context(a))
-            }
-        );
-        assert_eq!(
-            c["group"],
-            if i == 0 {
-                Value::Null
-            } else {
-                json!("continue")
-            }
-        );
-    }
-    assert_eq!(write[2]["Call"]["entry"], "restore");
-    let g = p.generation();
-    dispose_generation(g + 1);
-    p.dispose_with_cleanup(false);
-    assert!(!p.update(&Event::BeforeClose).unwrap());
-    assert!(frames().iter().all(Vec::is_empty));
-}
-
-#[test]
-fn v1_guest_context_to_issued_dispatch() {
-    let owner = crate::reply_verifier::direct().unwrap();
-    let w = owner.witness();
-    w.watch(&[CommandType::GetPluginIds]);
-    let mut p = plugin(r#"(define (update event) (yinz-command "GetPluginIds") #f)"#);
-    let a = attachment(2, 1);
-    let b = attachment(2, 2);
-    p.env_mut().client_id = a;
-    p.update(&Event::BeforeClose).unwrap();
-    p.env_mut().client_id = b;
-    assert!(dispatch(
-        p.env_mut(),
-        Some(actor_context(b)),
-        None,
-        json!("GetPluginIds")
-    )
-    .unwrap_err()
-    .to_string()
-    .contains("unknown Steel acting attachment"));
-    dispatch(
-        p.env_mut(),
-        Some(actor_context(a)),
-        None,
-        json!("GetPluginIds"),
-    )
-    .unwrap();
-    assert_eq!(p.env().client_id, b);
-    assert_sites(&w, p.env(), &[a, a]);
-}
-
-#[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn v1_web_capture_boundaries() {
-    let mut p =
-        plugin(r#"(set! yinz-web-dispatch (lambda (r) (display "web") (yinz-log "message") #f))"#);
-    let frames = observe_frames(&p);
-    p.web(json!({})).unwrap();
-    let [read, write] = frames();
-    assert_eq!(write[0]["Call"]["operation"], json!({"Web":{"request":{}}}));
-    assert_eq!(read[0]["Finished"]["output"], "web");
-    assert_eq!(read[0]["Finished"]["diagnostics"], "message\n");
-}
-
-/// A single ordered trace per stationary entry. Neither the hooks nor the
-/// recorded identities keep the entry or its publication lease alive.
-pub(crate) mod preparation_observation {
-    use super::*;
-    use crate::plugin_panes::Surface;
-    use crate::runner::PreparedEntry;
-    use crate::{ClientId, PluginId};
-    use std::{
-        fs::File,
-        path::PathBuf,
-        sync::{LazyLock, Weak},
-    };
-    use yinz_bus::plugins::PluginInstanceId;
-    use yinz_test_support::Watched;
-
-    #[derive(Debug)]
-    pub(crate) struct Allocation<T: ?Sized>(Weak<T>);
-    impl<T: ?Sized> Allocation<T> {
-        pub fn of(value: &Arc<T>) -> Self {
-            Self(Arc::downgrade(value))
-        }
-        pub fn expired(&self) -> bool {
-            self.0.upgrade().is_none()
-        }
-    }
-    impl<T: ?Sized> Clone for Allocation<T> {
-        fn clone(&self) -> Self {
-            Self(self.0.clone())
-        }
-    }
-    impl<T: ?Sized> PartialEq for Allocation<T> {
-        fn eq(&self, other: &Self) -> bool {
-            self.0.ptr_eq(&other.0)
-        }
-    }
-
-    #[derive(Clone, Debug, PartialEq)]
-    pub(crate) struct Input {
-        pub path: PathBuf,
-        pub source: Option<Allocation<str>>,
-        pub guard: Option<Allocation<File>>,
-    }
-    impl Input {
-        pub fn selected(entry: &crate::runner::Entry) -> Self {
-            Self {
-                path: entry.path.clone(),
-                source: entry.source.as_ref().map(Allocation::of),
-                guard: entry.guard.as_ref().map(Allocation::of),
-            }
-        }
-        pub fn prepared(entry: &PreparedEntry) -> Self {
-            Self {
-                path: entry.path.clone(),
-                source: entry.source.as_ref().map(Allocation::of),
-                guard: entry.guard.as_ref().map(Allocation::of),
-            }
-        }
-    }
-
-    #[derive(Clone, Debug, PartialEq)]
-    pub(crate) struct ProcessId {
-        pub plugin: PluginId,
-        pub client: ClientId,
-        pub instance: PluginInstanceId,
-        pub generation: u64,
-        pub path: Option<PathBuf>,
-    }
-    impl ProcessId {
-        pub fn new(env: &PluginEnv, generation: u64) -> Self {
-            Self {
-                plugin: env.plugin_id,
-                client: env.client_id,
-                instance: env.instance_id,
-                generation,
-                path: env.resolved_source_path.clone(),
-            }
-        }
-    }
-
-    pub(crate) type Stamp = Option<(Option<usize>, Allocation<str>)>;
-    pub(crate) fn stamp(recipe: &Recipe) -> Stamp {
-        let Recipe::Steel(spec) = recipe else {
-            return None;
-        };
-        let (serial, source) = spec.observation();
-        Some((serial, Allocation(source)))
-    }
-
-    #[derive(Clone, Debug, PartialEq)]
-    pub(crate) enum Event {
-        Read(usize, ThreadId),
-        Resolved,
-        Selected(usize, Input),
-        Prepare(Input, bool, ThreadId),
-        Prepared(
-            Input,
-            Option<yinz_types::pane_declaration::PaneDeclaration>,
-            bool,
-        ),
-        Enqueue(Option<(Option<bool>, Option<Surface>, bool)>, Vec<PluginId>),
-        Loader {
-            plugin: PluginId,
-            client: ClientId,
-            ticket: Option<u64>,
-            scanned: Option<bool>,
-            prefetch: Option<Input>,
-            thread: ThreadId,
-        },
-        Factory(usize, Input),
-        Consume(ProcessId, v::Role, PathBuf, Stamp),
-        Evaluated(u64),
-        Host(ClientId, u64, describe_observation::Event),
-        Call(u64, &'static str),
-        Confirm(ProcessId, BTreeMap<String, String>),
-        Confirmed(ProcessId, bool),
-        Capability(u64, &'static str),
-        Discover(ProcessId, Input),
-        Names(ProcessId, Input, Vec<String>, Vec<String>),
-        Spawn(ProcessId, u64, String, Stamp, Option<Allocation<File>>),
-        Released(u64),
-        Bound(u64, String),
-    }
-
-    pub(crate) type Trace = Watched<Vec<Event>>;
-    static TRACES: LazyLock<Mutex<HashMap<PathBuf, Trace>>> = LazyLock::new(Mutex::default);
-    pub(crate) struct Guard(PathBuf);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            TRACES.lock().unwrap().remove(&self.0);
-        }
-    }
-    pub(crate) fn observe(path: &Path, trace: Trace) -> Guard {
-        assert!(TRACES.lock().unwrap().insert(path.into(), trace).is_none());
-        Guard(path.into())
-    }
-    pub(crate) fn record(path: &Path, event: impl FnOnce() -> Event) {
-        let trace = TRACES.lock().unwrap().get(path).cloned();
-        if let Some(trace) = trace {
-            trace.lock().push(event());
-        }
-    }
-    pub(crate) fn resolved(path: &Path) {
-        record(path, || Event::Resolved);
-    }
-    pub(crate) fn capability(process: &PluginProcess, name: &'static str) {
-        if let Some(path) = &process.env().resolved_source_path {
-            record(path, || Event::Capability(process.generation(), name));
-        }
-    }
-}
-
-#[test]
-fn builtin_sdk_pane_policy() {
-    use crate::{builtin_sdk::Sdk, runner::Runner};
-
-    let root = tempfile::tempdir().unwrap();
-    let entry = root.path().join("source-free");
-    let mut spec = super::peer::spec(&entry, "manifest-logs");
-    let Recipe::Command { payload, .. } = &mut spec.recipe else {
-        unreachable!()
-    };
-    payload.runner = Value::Null;
+fn callback_context_preserves_and_restores_the_acting_client() {
     let mut env = env();
-    env.plugin_config.location = RunPluginLocation::File(root.path().join("plugin.kdl"));
-    let mut process = PluginProcess::start(spec, env, Arc::default()).unwrap();
-    for pane in [
-        PaneDeclaration::Always,
-        PaneDeclaration::None,
-        expected_builtin_pane("new-agent"),
+    let numeric = crate::ClientId::new(9);
+    let attached = crate::ClientId::for_attachment(
+        9,
+        yinz_types::render_negotiation::AttachmentGeneration([3; 16]),
+    );
+    let original = env.client_id;
+    for (owner, requester) in [
+        (original, numeric),
+        (attached, numeric),
+        (numeric, attached),
     ] {
-        let sdk = Sdk {
-            tag: "unused-fixture",
-            pane: pane.clone(),
-        };
-        let input = sdk
-            .read_entry(&process.env().plugin_config, [None, None], root.path())
-            .unwrap();
-        assert!(!input.path.exists() && input.source.is_none());
-        assert_eq!(
-            sdk.prepare(input, false).unwrap().declaration,
-            Some(pane.clone())
-        );
-        for (value, conditional) in [(None, true), (Some("true"), false), (Some("false"), true)] {
-            let config = value
-                .into_iter()
-                .map(|value| ("duplicate_focused".into(), value.into()))
-                .collect();
-            let expected = match pane {
-                PaneDeclaration::Always => true,
-                PaneDeclaration::None => false,
-                PaneDeclaration::Unless { .. } => conditional,
-            };
-            assert_eq!(sdk.pane_declared(&mut process, &config).unwrap(), expected);
+        env.client_id = owner;
+        if owner != original {
+            env.issued_actors.insert(requester);
         }
-    }
-    process.dispose_with_cleanup(false);
-}
-
-#[test]
-fn builtin_permission_cancellation_preserves_detached_owner_wait_in_same_drain() {
-    use yinz_bus::ServerInstruction;
-
-    let (mut env, _instructions) = controlled_env();
-    let owner = attachment(1, 1);
-    env.client_id = owner;
-    env.owner_client_id = owner;
-    env.surface = crate::plugin_panes::Surface::Headless;
-    env.plugin_config.location =
-        RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("new-agent"));
-    let session = env.senders.session.clone();
-    session.register_attachment(owner);
-    let (server_tx, server) = channels::unbounded();
-    env.senders.to_server = Some(SenderWithContext::new(server_tx));
-    let root = tempfile::tempdir().unwrap();
-    let spec = RunnerSpec {
-        path: root.path().join("sdk"),
-        label: "sdk-permission-fixture".into(),
-        required: &[],
-        recipe: Recipe::Command {
-            server_environment: std::env::vars_os,
-            env: Default::default(),
-            program: std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap().into(),
-            args: vec!["deferred".into()],
-            payload: yinz_steel::runner_client::Payload {
-                root: root.path().canonicalize().unwrap(),
-                entry: None,
-                runner: v::BUILTIN_PERMISSION_CANCELLATION.into(),
-            },
-        },
-    };
-    let mut process = PluginProcess::start(spec, env, Arc::default()).unwrap();
-    process.env_mut().builtin_sdk = true;
-    process.load(&BTreeMap::new(), false).unwrap();
-    let stale = Event::CustomMessage("permission".into(), "stale".into());
-    process
-        .with_runtime(true, |callback| {
-            session.retire_attachment(owner);
-            callback.update(crate::event::event_to_json(&stale)?)?;
-            Ok(())
-        })
-        .unwrap();
-    process
-        .update(&Event::CustomMessage(
-            "permission".into(),
-            "detached".into(),
-        ))
-        .unwrap();
-    assert!(server.is_empty());
-    process.tick().unwrap();
-    let (ServerInstruction::CliPipeOutput(pipe, output), _) = server.try_recv().unwrap() else {
-        panic!("expected the detached owner's permission continuation");
-    };
-    assert_eq!((pipe.as_str(), output.as_str()), ("permission", "detached"));
-    assert!(server.is_empty());
-    process.dispose_with_cleanup(false);
-}
-
-#[test]
-fn builtin_sdk_host_authority() {
-    use yinz_types::data::Mouse;
-    use yinz_types::keys::{BareKey, KeyWithModifier};
-
-    let (mut env, instructions) = controlled_env();
-    let owner = attachment(1, 1);
-    let peer = attachment(2, 1);
-    env.client_id = owner;
-    env.owner_client_id = owner;
-    let session = env.senders.session.clone();
-    session.register_attachment(owner);
-    session.register_attachment(peer);
-    let (screen_tx, screen) = channels::unbounded();
-    env.senders.to_screen = Some(SenderWithContext::new(screen_tx));
-    let mut process = PluginProcess::new(
-        r#"
-        (yinz-declare-pane)
-        (define count 0)
-        (define (update event)
-          (when (or (equal? event "InputReceived")
-                    (hash-contains? event "CustomMessage")
-                    (hash-contains? event "Key")
-                    (hash-contains? event "Mouse")
-                    (hash-contains? event "ModeUpdate"))
-            (yinz-then (yinz-wait-for-permissions '("RunCommands"))
-              (lambda (_) (set! count (+ 1 count))))) #f)
-        (define (render rows cols) (number->string count))
-        "#,
-        Path::new("test.scm"),
-        env,
-        Arc::default(),
-    )
-    .unwrap();
-    let rename = PluginCommand::RenamePluginPane(process.env().plugin_id, "allowed".into());
-    process
-        .env_mut()
-        .set_permissions([PermissionType::ChangeApplicationState].into());
-    process.label = "builtin-sdk".into();
-    let grant = PluginCommand::GrantPluginPermissions {
-        plugin_url: "yinz:new-agent".into(),
-        permissions: vec![PermissionType::RunCommands],
-    };
-    assert_eq!(
-        check_command_permission(process.env(), &grant).0,
-        PermissionStatus::Granted
-    );
-    let error = crate::yinz_exports::run_plugin_command(process.env_mut(), grant).unwrap_err();
-    assert!(error.to_string().contains("builtin"));
-    process.env_mut().plugin_config.location =
-        RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("new-agent"));
-    process.env_mut().builtin_sdk = true;
-    process.env_mut().surface = crate::plugin_panes::Surface::Headless;
-    let error = crate::yinz_exports::run_plugin_command(process.env_mut(), rename).unwrap_err();
-    assert!(error.to_string().contains("declares no pane"));
-    assert!(!error.to_string().contains("yinz-declare-pane"));
-    assert!(screen.is_empty());
-
-    process.load(&BTreeMap::new(), true).unwrap();
-    instructions.try_iter().for_each(drop);
-    process.env_mut().client_id = peer;
-    let request = Event::CustomMessage("request".into(), String::new());
-    process.update(&request).unwrap();
-    session.retire_attachment(peer);
-    session.register_attachment(attachment(2, 2));
-    process.env_mut().client_id = owner;
-    process
-        .update(&Event::PermissionRequestResult(PermissionStatus::Granted))
-        .unwrap();
-    assert_eq!(process.render(1, 5).unwrap(), b"0");
-    process.update(&request).unwrap();
-    process.tick().unwrap();
-    assert_eq!(process.render(1, 5).unwrap(), b"1");
-    let instructions: Vec<_> = instructions
-        .try_iter()
-        .map(|(instruction, _)| instruction)
-        .collect();
-    assert_eq!(
-        instructions
-            .iter()
-            .filter(|instruction| matches!(instruction, PluginInstruction::PluginTick(..)))
-            .count(),
-        2
-    );
-    assert!(!instructions
-        .iter()
-        .any(|instruction| matches!(instruction, PluginInstruction::RequestPermissions { .. })));
-    let rendered_peer = attachment(2, 2);
-    process.env_mut().client_id = rendered_peer;
-    process.render(1, 5).unwrap();
-    process.update(&request).unwrap();
-    session.retire_attachment(rendered_peer);
-    process.env_mut().client_id = owner;
-    process.retire_render(rendered_peer).unwrap();
-    process.tick().unwrap();
-    assert!(process.permission_completions().unwrap().is_empty());
-    assert_eq!(process.render(1, 5).unwrap(), b"1");
-
-    let terminal_input = [
-        Event::Key(KeyWithModifier::new(BareKey::Char('a'))),
-        Event::Mouse(Mouse::LeftClick(0, 0)),
-        Event::InputReceived,
-        Event::ModeUpdate(Default::default()),
-    ];
-    for event in &terminal_input {
-        process.update(event).unwrap();
-        let live = process.permission_completions().unwrap();
-        assert_eq!(live.len(), 1, "{event:?}");
-        assert!(!live[0].request.detached_owner, "{event:?}");
-    }
-
-    // The same owner remains on the map after the last attachment leaves.
-    // Its in-flight callback must keep its original admission.
-    let host = process.host.clone();
-    process
-        .with_runtime(true, |callback| {
-            callback.selected(owner, true, |_, _| {
-                session.retire_attachment(owner);
-                let mut host = host.lock().unwrap();
-                let request =
-                    PluginCommand::RequestPluginPermissions(vec![PermissionType::RunCommands]);
-                dispatch(
-                    host.as_mut().unwrap(),
-                    Some(actor_context(owner)),
-                    Some("held".into()),
-                    yinz_plugin_protocol::encode_command(request).unwrap(),
-                )
-                .unwrap();
-                Ok(())
-            })
-        })
-        .unwrap();
-    let held = process.permission_completions().unwrap();
-    assert_eq!(held.len(), 1);
-    assert!(!held[0].request.detached_owner);
-    assert_eq!(held[0].request.client, owner);
-
-    // Enter at the runtime boundary with the actor already selected by the bridge.
-    for event in &terminal_input {
-        process.update(event).unwrap();
+        let mut call = |command| {
+            let result = dispatch(&mut env, Some(actor_context(requester)), None, command);
+            assert_eq!(env.client_id, owner);
+            result
+        };
+        assert_eq!(call(json!("GetPluginIds")).unwrap()["client_id"], 9);
+        assert!(call(json!({"Subscribe": ["invalid"]})).is_err());
+        assert_eq!(
+            call(json!({"RequestPluginPermissions": ["ReadFiles"]}))
+                .unwrap_err()
+                .to_string(),
+            "missing plugin coordinator"
+        );
+        let error = call(json!({"FsRead":{"path":"/host/file","offset":null,"max_bytes":null}}))
+            .unwrap_err();
         assert!(
-            process.permission_completions().unwrap().is_empty(),
-            "{event:?}"
+            error
+                .to_string()
+                .contains("request it with RequestPluginPermissions"),
+            "{error:#}"
         );
     }
-    process.update(&request).unwrap();
-    let detached = process.permission_completions().unwrap();
-    assert_eq!(detached.len(), 1);
-    assert!(detached[0].request.detached_owner);
-    process.dispose_with_cleanup(false);
 }

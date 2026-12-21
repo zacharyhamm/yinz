@@ -129,10 +129,7 @@ fn boundaries_cover_all_dependency_kinds_targets_and_aliases() {
                 .iter()
                 .map(move |&destination| (source, destination))
         })
-        .chain([
-            ("yinz-plugin-protocol", "yinz-test-support"),
-            ("yinz-steel", "yinz-test-support"),
-        ])
+        .chain([("yinz-plugin-protocol", "yinz-test-support")])
         .collect();
     for (source, destination) in dev_only_edges {
         let index = metadata["packages"]
@@ -307,7 +304,6 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
     let cargo = crate::cargo().unwrap();
     let root = "yinz-plugin-protocol";
     let metadata = get_cargo_metadata(&sh).unwrap();
-    steel_protocol_edges(&metadata);
     let protocol = metadata["packages"]
         .as_array()
         .unwrap()
@@ -551,42 +547,7 @@ fn vendored_parser_is_not_a_yinz_dependency_layer() {
     validate_dependency_boundaries(&metadata).unwrap();
 }
 
-const STEEL_OS: &str = r#"any(target_os="linux",target_os="macos")"#;
-
-fn steel_protocol_edges(metadata: &Value) {
-    let steel = metadata["packages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "yinz-steel")
-        .unwrap();
-    let edges: Vec<_> = steel["dependencies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|d| d["name"] == "yinz-plugin-protocol")
-        .collect();
-    assert_eq!(edges.len(), 3);
-    for (kind, target, features) in [
-        (Value::Null, Value::Null, json!([])),
-        (
-            Value::Null,
-            json!(r#"cfg(any(target_os = "linux", target_os = "macos"))"#),
-            json!(["process-supervisor"]),
-        ),
-        (json!("dev"), Value::Null, json!(["test-support"])),
-    ] {
-        let edge = edges
-            .iter()
-            .find(|d| d["kind"] == kind && d["target"] == target)
-            .unwrap();
-        assert_eq!(edge["features"], features);
-        assert_eq!(edge["optional"], false);
-        assert_eq!(edge["rename"], Value::Null);
-        assert_eq!(edge["path"], edges[0]["path"]);
-    }
-}
-
+const SUPERVISOR_OS: &str = r#"any(target_os="linux",target_os="macos")"#;
 // Check the attribute at the actual declaration. A successful Cargo tree
 // cannot prove that the selected Rust modules exist on that target.
 fn declaration(source: &str, item: &str, predicate: &str) {
@@ -608,56 +569,36 @@ fn declaration(source: &str, item: &str, predicate: &str) {
     assert!(!before.ends_with(']'), "unexpected attribute on {item}");
 }
 
-fn steel_sources() {
-    let client =
-        fs::read_to_string(crate::project_root().join("yinz-steel/src/worker/client.rs")).unwrap();
-    let unix =
-        fs::read_to_string(crate::project_root().join("yinz-steel/src/worker/client/unix.rs"))
-            .unwrap();
-    let attached =
-        fs::read_to_string(crate::project_root().join("yinz-steel/src/worker/client/attached.rs"))
-            .unwrap();
-    let worker =
-        fs::read_to_string(crate::project_root().join("yinz-steel/src/worker/mod.rs")).unwrap();
-    let steel = fs::read_to_string(crate::project_root().join("yinz-steel/src/lib.rs")).unwrap();
+fn runner_sources() {
+    let root = crate::project_root().join("yinz-plugin-host/src/plugin_process");
+    let client = fs::read_to_string(root.join("client.rs")).unwrap();
+    let unix = fs::read_to_string(root.join("client/unix.rs")).unwrap();
+    let attached = fs::read_to_string(root.join("client/attached.rs")).unwrap();
     let protocol =
         fs::read_to_string(crate::project_root().join("yinz-plugin-protocol/src/lib.rs")).unwrap();
-    let reference = r#"any(test,feature="test-support")"#;
-    declaration(&steel, "pub mod worker;", reference);
-    declaration(&steel, "pub use worker::runner as runner_client;", "");
-    for item in [
-        "mod client;",
-        "pub(crate) use client::Process;",
-        "pub use client::runner;",
-    ] {
-        declaration(&worker, item, "");
-    }
-    for item in [
-        "mod server;",
-        "pub use client::WorkerRuntime;",
-        "pub use server::run_worker;",
-    ] {
-        declaration(&worker, item, reference);
-    }
     declaration(&client, "pub(crate) use transport::Process;", "");
     declaration(&client, "pub struct WorkerRuntime {", "");
     for item in ["mod attached;", "use attached as transport;"] {
-        declaration(&client, item, STEEL_OS);
+        declaration(&client, item, SUPERVISOR_OS);
     }
-    declaration(&client, "mod unix;", &format!("any(test,not({STEEL_OS}))"));
+    declaration(
+        &client,
+        "mod unix;",
+        &format!("any(test,not({SUPERVISOR_OS}))"),
+    );
     declaration(
         &client,
         "use unix as transport;",
-        &format!("not({STEEL_OS})"),
+        &format!("not({SUPERVISOR_OS})"),
     );
     for item in ["pub mod supervisor;", "pub mod exchange;"] {
         declaration(
             &protocol,
             item,
-            &format!(r#"all(feature="process-supervisor",{STEEL_OS})"#),
+            &format!(r#"all(feature="process-supervisor",{SUPERVISOR_OS})"#),
         );
     }
-    assert!(attached.contains("FrameExchange::spawn_steel_compatible"));
+    assert!(attached.contains("FrameExchange::spawn_ordered"));
     for source in [&unix, &client] {
         for prefix in ["exchange::", "supervisor::", "::exchange", "::supervisor"] {
             assert!(!source.contains(prefix), "shared process import {prefix}");
@@ -666,12 +607,11 @@ fn steel_sources() {
 }
 
 #[test]
-fn steel_worker_target_boundary() {
+fn runner_transport_target_boundary() {
+    runner_sources();
     let sh = Shell::new().unwrap();
     let _dir = sh.push_dir(crate::project_root());
     let cargo = crate::cargo().unwrap();
-    steel_protocol_edges(&get_cargo_metadata(&sh).unwrap());
-    steel_sources();
     for (triple, os, attached) in [
         ("x86_64-unknown-linux-gnu", "linux", true),
         ("aarch64-apple-darwin", "macos", true),
@@ -684,7 +624,6 @@ fn steel_worker_target_boundary() {
         assert!(cfg
             .lines()
             .any(|line| line == format!("target_os=\"{os}\"")));
-        assert_eq!(STEEL_OS.contains(&format!("target_os=\"{os}\"")), attached);
         let tree = |package: &str, edges: &str, flags: &[&str]| {
             let format = "{p}\t{f}";
             let output=cmd!(sh,"{cargo} tree --locked -p {package} --target {triple} --edges {edges} --depth 1 --prefix depth --format {format} --color never")
@@ -696,16 +635,13 @@ fn steel_worker_target_boundary() {
         };
         let protocol = "yinz-plugin-protocol";
         for edges in ["normal", "normal,dev"] {
-            let rows = tree("yinz-steel", edges, &[]);
+            let rows = tree("yinz-plugin-host", edges, &[]);
             let direct: Vec<_> = rows
                 .iter()
                 .filter(|row| row.starts_with("1yinz-plugin-protocol "))
                 .collect();
             assert_eq!(direct.len(), 1, "{triple} {edges}");
-            let mut features = Vec::new();
-            if attached {
-                features.push("process-supervisor");
-            }
+            let mut features = vec!["process-supervisor"];
             if edges == "normal,dev" {
                 features.push("test-support");
             }
@@ -745,7 +681,6 @@ fn v1_runner_is_test_only() {
     for (package, name, kind) in [
         ("yinz-plugin-protocol", "v1_runner", "bin"),
         ("yinz-plugin-sdk", "sdk_runner", "bin"),
-        ("yinz-steel", "steel_history", "example"),
     ] {
         let pkg = metadata["packages"]
             .as_array()
@@ -1124,7 +1059,6 @@ fn plugin_schema_is_opt_in_and_validator_is_dev_only() {
         "yinz",
         "yinz-plugin-host",
         "yinz-plugin-sdk",
-        "yinz-steel",
         "yinz-tile",
         "yinz-tile-markdown",
     ]) {
@@ -1189,4 +1123,43 @@ fn standalone_builtin_dependency_boundaries() {
             "the binary runs the bundled {builtin}"
         );
     }
+}
+
+#[test]
+fn workspace_excludes_retired_engine() {
+    let sh = Shell::new().unwrap();
+    let root = crate::project_root();
+    let _dir = sh.push_dir(&root);
+    let cargo = crate::cargo().unwrap();
+    let metadata = cmd!(
+        sh,
+        "{cargo} metadata --format-version 1 --locked --offline --all-features"
+    )
+    .read()
+    .unwrap();
+    let graph: Value = serde_json::from_str(&metadata).unwrap();
+    let check = |text: &str| {
+        for name in [
+            "yinz-steel",
+            "yinz_steel",
+            "steel-core",
+            "steel_core",
+            "steel-parser",
+            "steel-derive",
+            "steel-gen",
+            "steel-quickscope",
+            "zacharyhamm/steel",
+            "steel_history",
+        ] {
+            assert!(!text.contains(name), "retired dependency or target {name}");
+        }
+    };
+    check(&metadata);
+    check(&fs::read_to_string(root.join("Cargo.lock")).unwrap());
+    for pkg in graph["packages"].as_array().unwrap() {
+        if pkg["source"].is_null() {
+            check(&fs::read_to_string(pkg["manifest_path"].as_str().unwrap()).unwrap());
+        }
+    }
+    assert!(!root.join("yinz-steel").exists());
 }

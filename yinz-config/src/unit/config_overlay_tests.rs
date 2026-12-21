@@ -1367,6 +1367,11 @@ fn plugin_runners_invalid_layer() {
         let ConfigError::KdlError(error) = Config::from_kdl(&text, None).unwrap_err() else {
             panic!("{text}")
         };
+        if bad.starts_with("steel") {
+            assert!(error
+                .error_message
+                .contains("Select a v1 runner in plugin.kdl"));
+        }
         assert!(
             error.offset.is_some_and(|v| v > 0) && error.len.is_some_and(|v| v > 0),
             "{text}"

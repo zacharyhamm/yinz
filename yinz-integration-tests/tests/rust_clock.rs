@@ -44,7 +44,7 @@ fn stage(root: &Path) {
 }
 
 fn cli(session: &TestSession, operation: &str, target: &str, id: PluginId) -> PluginState {
-    let mut child = Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap())
+    let mut child = Command::new(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap())
         .args([
             "--session",
             session.session_name(),

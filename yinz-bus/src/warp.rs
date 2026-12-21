@@ -16,7 +16,7 @@
 //!
 //! Everything in here returns `Result<String, String>` rather than reporting to
 //! a client. Both halves of that pair are prose meant for whoever asked: the CLI
-//! path writes them to a CLI client and the plugin path returns them to Steel. The failure
+//! path writes them to a CLI client and the plugin path returns them to the runner. The failure
 //! strings already carry recovery instructions.
 
 use std::path::Path;

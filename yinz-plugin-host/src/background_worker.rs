@@ -151,9 +151,8 @@ impl Workers {
         name: String,
         spec: crate::plugin_process::RunnerSpec,
         env: PluginEnv,
-        source_guard: Option<Arc<std::fs::File>>,
     ) -> Result<()> {
-        self.spawn_with_startup(name, spec, env, source_guard, None)
+        self.spawn_with_startup(name, spec, env, None)
     }
 
     pub(crate) fn spawn_with_startup(
@@ -161,7 +160,6 @@ impl Workers {
         name: String,
         spec: crate::plugin_process::RunnerSpec,
         env: PluginEnv,
-        source_guard: Option<Arc<std::fs::File>>,
         mut startup: Startup,
     ) -> Result<()> {
         #[cfg(test)]
@@ -175,8 +173,6 @@ impl Workers {
                     trace::ProcessId::new(&env, self.parent_generation),
                     generation,
                     name.clone(),
-                    trace::stamp(&spec.recipe),
-                    source_guard.as_ref().map(trace::Allocation::of),
                 )
             });
         }
@@ -233,7 +229,6 @@ impl Workers {
                     generation,
                     receiver,
                     &mut startup,
-                    source_guard,
                 );
                 if let Err(error) = run.with_context(|| {
                     if report.is_some() {

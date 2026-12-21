@@ -96,7 +96,7 @@ fn binary_events_use_compact_fields_without_changing_metadata() {
                 field.is_object(),
                 "{position} was expanded into a JSON array"
             );
-            assert_eq!(yinz_steel::binary::decode(field).unwrap(), bytes);
+            assert_eq!(yinz_types::compact_bytes::decode(field).unwrap(), bytes);
             *field = json!(bytes);
         }
         assert_eq!(encoded, serde_json::to_value(event).unwrap());

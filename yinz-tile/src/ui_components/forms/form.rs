@@ -937,8 +937,7 @@ impl Form {
     /// Wheel events scroll the open list under the preceding hover.
     /// Keep hovered options and pressed controls in place, and reject clicks
     /// on stale options. Hit the visible combo arrow and treat caret movement
-    /// as an undo boundary. Use this for the whole gesture. Steel retains the
-    /// original [Self::handle_mouse] rules.
+    /// as an undo boundary. Use this for the whole gesture.
     pub fn handle_mouse_in_viewport(&mut self, mouse: Mouse) -> FormEvent {
         self.with_viewport_input(|form| form.route_mouse(mouse, true))
     }

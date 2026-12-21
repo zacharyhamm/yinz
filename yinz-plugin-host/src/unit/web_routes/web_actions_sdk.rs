@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::Context;
+use std::sync::Arc;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -389,16 +390,14 @@ impl Fixture {
 #[test]
 fn all_validated_actions_and_admission_errors() {
     let mut fx = Fixture::new(true);
-    let mut steel = Steel::new(true);
     for (mut request, op, _) in standard_routes() {
         request.id = fx.serial + 1;
-        let (steel_id, operation) = steel.view(&request);
+        let operation = decode(&request, &["build.state".into()], true).unwrap();
         assert_eq!(operation["op"], op);
         let view = fx.admit_reference(&request, operation);
         let origin = actor(2);
         fx.web(origin.clone(), &request);
         let native = json!({"error":{"code":"not_found","message":"fixture target"}});
-        assert_eq!(steel.reply(steel_id, native.clone()).0, 404);
         fx.respond(
             origin,
             request.id,
@@ -418,14 +417,13 @@ fn all_validated_actions_and_admission_errors() {
     );
     head.id = 100;
     head.method = WebMethod::Head;
-    let (steel_id, expected) = steel.view(&head);
+    let expected = decode(&head, &["build.state".into()], true).unwrap();
     let view = fx.admit_reference(&head, expected);
     let native = json!({"ok":{"live":null,"header":{"details":null},"events":[],"before":{"revision":2},"more":true}});
     let mut enriched = native["ok"].clone();
     enriched["header_html"] = "<header>".into();
     enriched["details_html"] = "<details>".into();
     fx.respond(actor(2), head.id, &view, native.clone(), success(enriched));
-    assert_eq!(steel.reply(steel_id, native).0, 200);
 
     for (index, (mut request, code, status, message)) in [
         (
@@ -461,7 +459,7 @@ fn all_validated_actions_and_admission_errors() {
 }
 
 #[test]
-fn initial_timer_refusals_keep_steel_error_parity() {
+fn initial_timer_refusals_return_http_errors() {
     let mut request = post("/api/agent/focus", json!({"agent":agent()}));
     for (deadline, timer_refusal, status, code, message) in [
         (45_000, None, 500, "internal", None),
@@ -476,20 +474,13 @@ fn initial_timer_refusals_keep_steel_error_parity() {
         (5_000, Some((5.0, 1)), 500, "internal", None),
     ] {
         request.deadline_ms = deadline;
-        let mut steel = Steel::new(false);
         let mut fx = Fixture::new(false);
-        if let Some((delay, refusal)) = timer_refusal {
-            steel.refuse_timer.store(refusal, Ordering::SeqCst);
+        if let Some((delay, _refusal)) = timer_refusal {
             fx.subscribe_timer();
             fx.fail_command(timer_cmd(delay));
         } else {
-            steel
-                .refuse_timer_subscription
-                .store(true, Ordering::SeqCst);
             fx.fail_command(C::Subscribe([EventType::Timer].into()));
         }
-        let commands = steel.send(&request);
-        check_error(&steel.response(commands), status, code, message, false);
 
         fx.unit(http(request.id, response(status, code, message)));
         // A refused subscription is reconciled on the replay turn.
@@ -861,7 +852,6 @@ fn opted_in_list_checks_public_traversal_before_rendering() {
     let public = json!({"id":"a","badge":"ready","link":"/agent/a"});
     let mut annotated = public.clone();
     annotated["pane_annotations"] = json!({"build.state":"green"});
-    // Each clean row takes ten Steel bridge visits before rendering.
     for (copies, fits) in [(7_600, true), (10_000, false)] {
         let mut fx = Fixture::with_list_copies(true, Some(copies));
         let origin = actor(2);
@@ -1088,8 +1078,7 @@ fn success_keeps_native_objects_and_raw_terminal_input() {
             json!({"response":{"outcome":"accepted","receipt":{"submission_id":"retry","launch_id":TOKEN}}})),
     ].into_iter().enumerate() {
         request.id = index as u64;
-        let mut steel = Steel::new(false);
-        let (_, expected) = steel.view(&request);
+        let expected=decode(&request,&[],true).unwrap();
         assert_eq!(expected["op"], expected_op);
         let view = fx.admit_reference(&request, expected);
         let mut output = payload.clone();

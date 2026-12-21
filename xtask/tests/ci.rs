@@ -82,24 +82,12 @@ case "$*" in
     cp /usr/bin/true target/debug/v1_runner || exit 1 ;;
   'build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support,ui')
     cp /usr/bin/true target/debug/sdk_runner || exit 1 ;;
-  'build --locked --offline -p yinz-steel --example worker --example steel_history --features test-support')
-    mkdir -p target/debug/examples && cp /usr/bin/true target/debug/examples/worker &&
-      cp /usr/bin/true target/debug/examples/steel_history || exit 1 ;;
   'nextest run --profile unit'*|'test --no-fail-fast'*|'test --doc'*)
     [ "$YINZ_TEST_V1_RUNNER" = "$YINZ_TEST_CACHE_ROOT/worker/v1_runner" ] &&
       [ -x "$YINZ_TEST_V1_RUNNER" ] || exit 96
     [ "$YINZ_TEST_SDK_RUNNER" = "$YINZ_TEST_CACHE_ROOT/worker/sdk_runner" ] &&
       [ -f "$YINZ_TEST_SDK_RUNNER" ] && [ -x "$YINZ_TEST_SDK_RUNNER" ] || exit 94
     echo 'sdk runner validated' >> "$GATE_LOG"
-    [ "$YINZ_STEEL_HISTORY" = "$YINZ_TEST_CACHE_ROOT/worker/steel_history" ] &&
-      [ -x "$YINZ_STEEL_HISTORY" ] && [ -s "$YINZ_STEEL_HISTORY.receipt" ] || exit 97
-    [ "$YINZ_STEEL_REFERENCE" = "$YINZ_TEST_CACHE_ROOT/worker/steel_reference" ] &&
-      [ "$YINZ_STEEL_GENERATION" = "$YINZ_STEEL_REFERENCE" ] &&
-      [ -x "$YINZ_STEEL_REFERENCE" ] && [ -s "$YINZ_STEEL_REFERENCE.receipt" ] || exit 91
-    case "$*" in
-      'nextest run --profile unit'*) [ "$YINZ_STEEL_UNIT" = unqualified ] && [ -z "$YINZ_STEEL_CONFIG" ] || exit 98 ;;
-      'test --no-fail-fast'*) [ "$YINZ_STEEL_UNIT" = fallback ] && [ -z "$YINZ_STEEL_CONFIG" ] || exit 98 ;;
-    esac
     [ "$YINZ_SOCKET_DIR" = "$YINZ_TEST_CACHE_ROOT/sockets" ] || exit 99
     exit "$GATE_FAILURE" ;;
   'build --locked --offline -p rust-plugin-examples --bins')

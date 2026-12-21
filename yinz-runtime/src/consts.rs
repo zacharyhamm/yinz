@@ -32,16 +32,11 @@ pub const CLIENT_SERVER_CONTRACT_VERSION: usize = 1;
 pub const REMOTE_BOOTSTRAP_VERSION: usize = 3;
 
 /// Maximum protobuf frame length, excluding its four-byte length prefix. `yinz_ipc` re-exports
-/// it for the socket transport; the plugin compilation worker bounds its requests and responses
+/// it for the socket transport; the plugin authoring worker bounds its requests and responses
 /// with it without linking that transport.
 pub const MAX_IPC_FRAME_LEN: usize = 64 * 1024 * 1024;
 
 pub use yinz_builtins::BUILTIN_PLUGIN_NAMES;
-
-/// The per-file source budget of a script plugin: configuration applies it when it reads one,
-/// and `yinz_plugin_authoring::limits` before a source reaches the compilation worker, the
-/// loader or the checker. It lives here so authoring need not link configuration.
-pub const MAX_PLUGIN_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 
 const fn system_default_data_dir() -> &'static str {
     if let Some(data_dir) = std::option_env!("PREFIX") {

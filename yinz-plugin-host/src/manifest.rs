@@ -30,10 +30,6 @@ impl Runner for Manifest {
     fn read_entry(&self, _: &PluginConfig, _: [Option<&Path>; 2], _: &Path) -> Result<Entry> {
         Ok(Entry {
             path: self.file.selected.clone(),
-            #[cfg(test)]
-            source: None,
-            #[cfg(test)]
-            guard: None,
         })
     }
 
@@ -48,9 +44,6 @@ impl Runner for Manifest {
         };
         Ok(PreparedEntry {
             path: entry.path,
-            #[cfg(test)]
-            source: None,
-            guard: None,
             declaration: Some(declaration),
             confirm_if_scanned: true,
         })

@@ -2682,8 +2682,7 @@ fn stage_site(dir: &Path, mode: &str) -> (PathBuf, String) {
     copy_tree(&asset_dir().join("web/static"), &root.join("static")).unwrap();
     if mode == "sections" {
         copy_tree(
-            &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../yinz-steel/fixtures/testing-fixtures/static/web-sections"),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/web-sections"),
             &root.join("sections"),
         )
         .unwrap();

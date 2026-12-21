@@ -135,7 +135,7 @@ struct Bar<'a> {
 #[derive(Clone, Default)]
 pub(super) struct Line {
     pub(super) ansi: String,
-    // Steel selects candidates using scalars, bytes or text width depending on the component.
+    // Select candidates using scalars, bytes or text width depending on the component.
     pub(super) len: usize,
     /// The columns the terminal fills when it draws this.
     pub(super) cols: usize,

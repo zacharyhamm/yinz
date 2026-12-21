@@ -196,7 +196,7 @@ public serde contract lives in `yinz_plugin_protocol::v1`. See the [host](../yin
 Each frame starts with an unsigned four-byte big-endian payload length. The
 inclusive encoded JSON payload limit is 100,663,296 bytes (96 MiB). The maximum
 complete frame is 100,663,300 bytes including the prefix. The worker keeps up to
-64 KiB of stderr and uses a 30 s call deadline (`yinz-steel/src/worker/mod.rs`).
+64 KiB of stderr and uses a 30 s call deadline (`yinz-plugin-host/src/plugin_process/client.rs`).
 
 ## Handshake
 
@@ -226,7 +226,7 @@ sends it once per process.
 
 **Decision**: server metadata is supplied by the host before evaluation and
 cannot be replaced through guest configuration or the runner payload
-(`yinz-plugin-host/src/steel/CLAUDE.md`, Host authority).
+(`yinz-plugin-host/src/plugin_process/CLAUDE.md`, Host authority).
 
 **Decision**: `Initialize` evaluates the entry and has no host-call authority. A
 `HostCall` during `Initialize` is refused with a diagnostic and `Initialize`
@@ -268,7 +268,7 @@ the acting client it acts for and an optional permission-request id. The runner
 waits for the matching `HostReply` before it continues.
 
 **Decision**: the acting-client invariants of
-`yinz-plugin-host/src/steel/CLAUDE.md` apply to every runner unchanged:
+`yinz-plugin-host/src/plugin_process/CLAUDE.md` apply to every runner unchanged:
 
 - A host call acts for the client the call names, or for the client a deferred
   continuation retained. It never acts for the instance's map owner.
@@ -1464,7 +1464,6 @@ if binary.resolve() != binary or not binary.is_file() or not os.access(binary,os
 m = json.loads(subprocess.check_output(["cargo","metadata","--locked","--offline","--format-version","1"]))
 if Path(m["workspace_root"]) != root or Path(m["target_directory"]) != target or Path(m.get("build_directory",str(target))) != target:
     sys.exit("unexpected Cargo workspace or output path")
-subprocess.run([sys.executable,"-I","yinz-steel/src/unit/check_worker_native.py","--freshness-only"],check=True)
 os.execvp(sys.argv[1],sys.argv[1:])
 '
 

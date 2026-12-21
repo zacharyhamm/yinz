@@ -71,7 +71,13 @@ pub(crate) fn parse(doc: &KdlDocument) -> Result<PluginRunners, ConfigError> {
     };
     for node in block(root)? {
         let name = node.name().value();
-        if name.is_empty() || name.contains('\0') || matches!(name, "exec" | "steel") {
+        if name == "steel" {
+            return Err(invalid(
+                node,
+                "Steel is retired. Select a v1 runner in plugin.kdl",
+            ));
+        }
+        if name.is_empty() || name.contains('\0') || name == "exec" {
             return Err(invalid(node, "invalid or reserved runner name"));
         }
         let mut tokens = strings(node)?.into_iter();

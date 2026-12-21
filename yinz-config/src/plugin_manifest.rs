@@ -1,4 +1,4 @@
-//! Typed declarations for non-Steel plugins, validated independently of any runner.
+//! Typed declarations for manifest plugins, validated independently of any runner.
 
 use icu_properties::{
     props::{DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup},
@@ -586,7 +586,10 @@ impl<'a> Declaration<'a> {
         let runner = self.argument(entry)?;
         match runner {
             "" => Err(self.error(Some(entry), "runner name is empty")),
-            "steel" => Err(self.error(Some(entry), "use a Scheme entry file for Steel plugins")),
+            "steel" => Err(self.error(
+                Some(entry),
+                "Steel is retired. Select a v1 runner in plugin.kdl",
+            )),
             _ => Ok(runner),
         }
     }

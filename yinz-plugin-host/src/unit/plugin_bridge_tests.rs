@@ -341,6 +341,22 @@ impl TestBridge {
             .collect()
     }
 
+    // Exercise the bridge's interactive queue with a live peer. Manifest loads
+    // normally resolve permissions privately and bypass this queue.
+    fn interactive_permissions(&self, id: PluginId, client: ClientId) {
+        let mut map = self.bridge.plugin_map.lock().unwrap();
+        let (plugin, subscriptions) = map
+            .get_running_plugin_and_subscriptions(id, client)
+            .unwrap();
+        {
+            let mut plugin = plugin.lock().unwrap();
+            let env = plugin.env_mut();
+            env.fixed_grants = false;
+            *env.permissions.lock().unwrap() = None;
+        }
+        map.insert(id, client, plugin, subscriptions);
+    }
+
     fn instance_id(&self, plugin: PluginId, client: ClientId) -> PluginInstanceId {
         self.bridge
             .plugin_map
@@ -1902,177 +1918,6 @@ fn removing_an_instance_fails_only_its_pipe_holds_and_ignores_late_completions()
 }
 
 #[test]
-fn steel_host_folder_changes_report_only_the_active_parent_cwd() {
-    let mut test = TestBridge::new();
-    let id = PluginId::new(1);
-    let client = ClientId::new(1);
-    let source = r#"
-(yinz-declare-pane)
-(define replies 0)
-(define fences 0)
-(yinz-register-workers (hash "probe" (lambda (name payload) (yinz-command (hash "SetTimeout" 0)))))
-(define (load config)
-  (yinz-command (hash "Subscribe" (list "HostFolderChanged" "FailedToChangeHostFolder" "CustomMessage")))
-  (yinz-post-worker "probe" "start" ""))
-(define (update event)
-  (when (hash? event)
-    (when (or (hash-contains? event "HostFolderChanged") (hash-contains? event "FailedToChangeHostFolder")) (set! replies (+ replies 1)))
-    (when (hash-contains? event "CustomMessage") (set! fences (+ fences 1)))) #t)
-(define (render rows cols) (string-append "replies=" (number->string replies) " fences=" (number->string fences)))
-"#;
-    let context = test.context(1, 1, source);
-    test.load(context).unwrap();
-    let instructions = test.receiver::<PluginInstruction>();
-    let pty = test.receiver::<yinz_bus::pty::PtyInstruction>();
-    let worker_generation = loop {
-        let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
-        if let PluginInstruction::PluginReply(_, _, generation, Event::Timer(_), _) = instruction {
-            break generation;
-        }
-    };
-    let parent_generation = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(id, Some(client))
-        .unwrap()
-        .lock()
-        .unwrap()
-        .generation()
-        .unwrap();
-    let original_cwd = test.bridge.get_plugin_cwd(id, client).unwrap();
-    let moved = tempdir().unwrap();
-    instructions.try_iter().for_each(drop);
-    pty.try_iter().for_each(drop);
-    let mut replies = vec![];
-    for generation in [worker_generation, parent_generation] {
-        test.bridge
-            .change_plugin_host_dir(moved.path().to_path_buf(), id, client, Some(generation))
-            .unwrap();
-        test.settle(id);
-        let reply = instructions
-            .try_iter()
-            .find_map(|(instruction, _)| match instruction {
-                PluginInstruction::PluginReply(
-                    _,
-                    _,
-                    reply_generation,
-                    event @ Event::HostFolderChanged(_),
-                    _,
-                ) => {
-                    assert_eq!(reply_generation, generation);
-                    Some(event)
-                },
-                _ => None,
-            })
-            .expect("host folder change must produce a scoped reply");
-        replies.push((generation, reply));
-        let reports: Vec<_> = pty
-            .try_iter()
-            .filter_map(|(instruction, _)| match instruction {
-                yinz_bus::pty::PtyInstruction::ReportPluginCwd(plugin, path) => {
-                    Some((plugin, path))
-                },
-                _ => None,
-            })
-            .collect();
-        if generation == worker_generation {
-            assert!(
-                reports.is_empty(),
-                "worker must not report the parent pane's cwd"
-            );
-            assert_eq!(
-                test.bridge.get_plugin_cwd(id, client),
-                Some(original_cwd.clone())
-            );
-        } else {
-            assert_eq!(reports, vec![(id, moved.path().to_path_buf())]);
-            assert_eq!(
-                test.bridge.get_plugin_cwd(id, client),
-                Some(moved.path().to_path_buf())
-            );
-        }
-    }
-    // Hold the executor so invalidation happens after submission, before validation or mutation.
-    let (release, blocked) = std::sync::mpsc::channel();
-    test.bridge
-        .plugin_executor
-        .execute_for_plugin(id, move |_, _, _| {
-            blocked.recv_timeout(rv::default_timeout()).unwrap();
-        });
-    for generation in [worker_generation, parent_generation] {
-        test.bridge
-            .change_plugin_host_dir(original_cwd.clone(), id, client, Some(generation))
-            .unwrap();
-    }
-    test.bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .invalidate_generations(id);
-    release.send(()).unwrap();
-    test.settle(id);
-    assert_eq!(
-        test.bridge.get_plugin_cwd(id, client),
-        Some(moved.path().to_path_buf())
-    );
-    assert!(instructions.try_iter().next().is_none());
-    assert!(pty.try_iter().next().is_none());
-
-    let context = test.context(1, 1, source);
-    test.load(context).unwrap();
-    let replacement_cwd = test.bridge.get_plugin_cwd(id, client).unwrap();
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    for (generation, reply) in replies {
-        test.bridge
-            .change_plugin_host_dir(moved.path().to_path_buf(), id, client, Some(generation))
-            .unwrap();
-        test.bridge
-            .plugin_event(id, generation, vec![(client, reply)], shutdown.clone())
-            .unwrap();
-    }
-    test.bridge
-        .update_plugins(
-            vec![(
-                Some(id),
-                Some(client),
-                Event::CustomMessage("fence".into(), String::new()),
-            )],
-            shutdown,
-        )
-        .unwrap();
-    test.settle(id);
-    assert_eq!(
-        test.bridge.get_plugin_cwd(id, client),
-        Some(replacement_cwd)
-    );
-    assert!(pty.try_iter().next().is_none());
-    assert!(!instructions.try_iter().any(|(instruction, _)| matches!(
-        instruction,
-        PluginInstruction::PluginReply(
-            _,
-            _,
-            _,
-            Event::HostFolderChanged(_) | Event::FailedToChangeHostFolder(_),
-            _
-        )
-    )));
-    let frames: Vec<_> = test
-        .receiver::<ScreenInstruction>()
-        .try_iter()
-        .flat_map(|(instruction, _)| match instruction {
-            ScreenInstruction::PluginBytes(assets) => assets,
-            _ => vec![],
-        })
-        .collect();
-    assert!(frames
-        .iter()
-        .any(|asset| String::from_utf8_lossy(&asset.bytes).contains("replies=0 fences=1")));
-    test.bridge.unload_plugin(id).unwrap();
-}
-
-#[test]
 fn attaching_during_startup_keeps_the_queued_plugin_instance() {
     let mut test = TestBridge::new();
     let client = ClientId::new(1);
@@ -2363,48 +2208,18 @@ fn manifest_bridge_pane_events_reach_cli_subscribers_once_even_after_reload() {
 }
 
 #[test]
-fn steel_tagged_output_batch_renders_once_per_client_and_replays_cached_identities() {
-    tagged_output_batch(true);
-}
-#[test]
 fn manifest_bridge_tagged_output_batch() {
-    tagged_output_batch(false);
+    tagged_output_batch();
 }
-fn tagged_output_batch(steel: bool) {
+fn tagged_output_batch() {
     let mut test = TestBridge::new();
     let first = ClientId::new(1);
     let second = ClientId::new(2);
     test.bridge.add_client(first).unwrap();
     test.bridge.add_client(second).unwrap();
-    let path = if steel {
-        let path = test._dirs[0].path().join("batch.scm");
-        std::fs::write(
-            &path,
-            r#"
-(yinz-declare-pane)
-(define chunks '())
-(define (load config) (yinz-command (hash "Subscribe" (list "RunCommandOutput"))))
-(define (update event)
-  (if (and (hash? event) (hash-contains? event "RunCommandOutput"))
-    (let ((payload (hash-ref event "RunCommandOutput")))
-      (unless (bytevector? (hash-ref payload "data")) (error "expected bytes"))
-      (set! chunks (append chunks (list (string-append
-        (number->string (hash-ref (yinz-command "GetPluginIds") "client_id")) ":"
-        (number->string (bytes-ref (hash-ref payload "data") 0)))))) #t) #f))
-(define (render rows cols) (string-join chunks ","))
-"#,
-        )
-        .unwrap();
-        path
-    } else {
-        yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "actor-batch", "pane")
-    };
+    let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "actor-batch", "pane");
     let mut run = RunPlugin {
-        location: if steel {
-            crate::steel::preparation::fixture(&path)
-        } else {
-            RunPluginLocation::File(path)
-        },
+        location: RunPluginLocation::File(path),
         ..Default::default()
     };
     run.configuration.insert("shared", "true");
@@ -2523,44 +2338,14 @@ fn tagged_output_batch(steel: bool) {
 }
 
 #[test]
-fn steel_cli_pipe_render_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey(true, "render", false);
-}
-
-#[test]
-fn steel_cli_pipe_without_render_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey(true, "no_render", false);
-}
-
-#[test]
-fn steel_cli_pipe_error_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey(true, "error", false);
-}
-
-#[test]
-fn cached_steel_cli_pipe_render_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey(true, "render", true);
-}
-
-#[test]
-fn cached_steel_cli_pipe_without_render_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey(true, "no_render", true);
-}
-
-#[test]
-fn cached_steel_cli_pipe_error_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey(true, "error", true);
-}
-
-#[test]
 fn manifest_bridge_cli_pipe_after_queued_rekey() {
     for cached in [false, true] {
         for outcome in ["render", "no_render", "error"] {
-            cli_pipe_after_queued_rekey(false, outcome, cached);
+            cli_pipe_after_queued_rekey(outcome, cached);
         }
     }
 }
-fn cli_pipe_after_queued_rekey(steel: bool, outcome: &str, cached: bool) {
+fn cli_pipe_after_queued_rekey(outcome: &str, cached: bool) {
     let mut test = TestBridge::new();
     let owner = ClientId::new(1);
     let new_owner = ClientId::new(2);
@@ -2568,31 +2353,9 @@ fn cli_pipe_after_queued_rekey(steel: bool, outcome: &str, cached: bool) {
     for client in [owner, new_owner, acting_client] {
         test.bridge.add_client(client).unwrap();
     }
-    let path = if steel {
-        let path = test._dirs[0].path().join("pipe.scm");
-        std::fs::write(
-        &path,
-        r#"
-(yinz-declare-pane)
-(define (pipe message)
-  (unless (and (equal? %async-actor 3) (equal? %async-client 3)) (error "wrong SDK pipe actor"))
-  (unless (= (hash-ref (yinz-command "GetPluginIds") "client_id") 3) (error "wrong acting client"))
-  (when (equal? (hash-ref message "name") "error") (error "pipe callback failed"))
-  (equal? (hash-ref message "name") "render"))
-(define (render rows cols) (string-append "rendered for " (number->string (hash-ref (yinz-command "GetPluginIds") "client_id"))))
-"#,
-    )
-    .unwrap();
-        path
-    } else {
-        yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "actor-pipe", "pane")
-    };
+    let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "actor-pipe", "pane");
     let mut run = RunPlugin {
-        location: if steel {
-            crate::steel::preparation::fixture(&path)
-        } else {
-            RunPluginLocation::File(path)
-        },
+        location: RunPluginLocation::File(path),
         ..Default::default()
     };
     run.configuration.insert("shared", "true");
@@ -2789,7 +2552,7 @@ fn unloading_pending_plugin_stops_animation_before_executor_retirement() {
 }
 
 #[test]
-fn a_stale_steel_failure_does_not_paint_an_error() {
+fn a_stale_runner_failure_does_not_paint_an_error() {
     let mut test = TestBridge::new();
     let plugin_id = PluginId::new(7);
     let screen = test._receivers.iter().find_map(|receiver| {
@@ -2812,7 +2575,7 @@ fn a_stale_steel_failure_does_not_paint_an_error() {
     );
     assert!(
         screen.try_recv().is_err(),
-        "Steel failures must wait for generation validation before painting"
+        "Runner failures must wait for generation validation before painting"
     );
     let (
         PluginInstruction::PluginFailed {
@@ -2993,20 +2756,6 @@ impl TestBridge {
         let mut panes = self.bridge.panes.lock().unwrap();
         panes.request(plugin, 0, shown());
         let _ = panes.declare(plugin, 0, true);
-    }
-
-    fn context(&mut self, id: u32, client: u32, source: &str) -> LoadingContext {
-        self.attachment_context(id, ClientId::new(client), source)
-    }
-
-    fn attachment_context(&mut self, id: u32, client_id: ClientId, source: &str) -> LoadingContext {
-        let path = self._dirs[0].path().join(format!("{id}.scm"));
-        std::fs::write(&path, source).unwrap();
-        let config = crate::steel::preparation::reference_config(path);
-        // The declaration the prepare step would have recorded; these loads skip that step.
-        let declared = yinz_steel::manifest::pane_declaration(source)
-            .is_ok_and(|declaration| declaration.applies(&BTreeMap::new()));
-        self.selected_context(id, client_id, config, declared)
     }
 
     fn peer_context(&mut self, id: u32, client: u32, mode: &str) -> LoadingContext {
@@ -3362,14 +3111,6 @@ fn overlapping_reloads_retain_data_until_success_failure_or_unload() {
     }
 }
 
-const RECOVERABLE_SCHEME: &str = r#"
-(yinz-declare-pane)
-(define (load config) (void))
-(define (update event) #f)
-(define (pipe message) #f)
-(define (render rows cols) "")
-"#;
-
 #[test]
 fn resizing_after_the_screen_exits_keeps_the_executor_and_plugin_usable() {
     let mut test = TestBridge::new();
@@ -3410,164 +3151,6 @@ fn resizing_after_the_screen_exits_keeps_the_executor_and_plugin_usable() {
     drop(plugin);
     test.bridge.unload_plugin(plugin_id).unwrap();
     events.wait("resized plugin cleanup", || !scratch.exists());
-}
-
-fn assert_reload_recovers(absolute: bool, by_url: bool) {
-    let mut test = TestBridge::new();
-    let id = PluginId::new(1);
-    let owner = ClientId::new(7);
-    let good = RECOVERABLE_SCHEME;
-    let bad = "(yinz-declare-pane) (define (load config) (error \"load failed\"))".to_owned();
-    let mut context = test.context(1, 1, good);
-    let source = context.plugin_config.path.with_extension("scm");
-    std::fs::write(&source, good).unwrap();
-    context.plugin_config.path = source.clone();
-    context.plugin_config.location = RunPluginLocation::File(source.clone());
-    if !absolute {
-        // A relative Scheme URL resolves through the user's plugin folder. Recovery must also
-        // recognize the full source path after the instance that resolved it has gone.
-        let named = test._dirs[0].path().join("missing/1.scm");
-        context.plugin_config.path = named.clone();
-        context.plugin_config.location = RunPluginLocation::File(named);
-        context.plugin_config.relative_path = Some(PathBuf::from("1.scm"));
-        context.user_plugin_dir = Some(test._dirs[0].path().to_path_buf());
-        test.bridge.user_plugin_dir = context.user_plugin_dir.clone();
-    }
-    context.plugin_config.initial_userspace_configuration = PluginUserConfiguration::new(
-        BTreeMap::from([("setting".to_owned(), "preserved".to_owned())]),
-    );
-    let mut config = context.plugin_config.clone();
-    let cache = crate::test_env::test_paths()
-        .cache_dir()
-        .to_path_buf()
-        .join(yinz_runtime::plugin_location::location_url(&config.location).to_string())
-        .join("plugin_cache");
-    context.plugin_own_cache_dir = cache.clone();
-    std::fs::create_dir_all(&cache).unwrap();
-    std::fs::write(cache.join("saved"), "persistent state").unwrap();
-    let scratch = context.plugin_own_data_dir.clone();
-    let events = FileEvents::new(scratch.parent().unwrap());
-    test.load(context).unwrap();
-    let cwd = test._dirs[0].path().to_path_buf();
-    let weak = {
-        let mut map = test.bridge.plugin_map.lock().unwrap();
-        assert!(map.rekey_client(id, ClientId::new(1), owner));
-        let plugin = map.get_running_plugin(id, Some(owner)).unwrap();
-        let mut running = plugin.lock().unwrap();
-        // Live values must win over the original insertion snapshot - the size included,
-        // asked and not yet drawn.
-        running.resize.request(13, 37);
-        running.env_mut().plugin_cwd = cwd.clone();
-        running.env_mut().tab_index = Some(TabId::new(4));
-        Arc::downgrade(&plugin)
-    };
-    assert!(test.bridge.connected_clients.lock().unwrap().is_empty());
-    for _ in 0..2 {
-        let scratch = test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(id, None)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .env()
-            .plugin_own_data_dir
-            .clone();
-        std::fs::write(&source, &bad).unwrap();
-        test.bridge.reload_plugin_with_id(id).unwrap();
-        test.finish_reload(id);
-        assert!(weak.upgrade().is_none());
-        events.wait("failed runtime and workers release /data", || {
-            !scratch.exists()
-        });
-        assert!(test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(id, None)
-            .is_none());
-        assert_eq!(
-            test.bridge.plugin_config_of_plugin_id(id),
-            Some(config.clone())
-        );
-        assert_eq!(test.bridge.size_of_plugin_id(id), Some((13, 37)));
-        assert_eq!(test.bridge.cwd_of_plugin_id(id), Some(cwd.clone()));
-        assert_eq!(test.bridge.tab_index_of_plugin_id(id), Some(TabId::new(4)));
-        let location = RunPluginLocation::File(source.clone());
-        assert_eq!(
-            test.bridge
-                .all_plugin_ids_for_plugin_location(&location, &PluginUserConfiguration::default())
-                .unwrap(),
-            vec![id]
-        );
-        assert!(test
-            .bridge
-            .all_plugin_ids_for_plugin_location(
-                &location,
-                &PluginUserConfiguration::new(BTreeMap::from([(
-                    "setting".to_owned(),
-                    "different".to_owned()
-                )]))
-            )
-            .is_err());
-        std::fs::write(&source, good).unwrap();
-        if by_url {
-            let error = test
-                .bridge
-                .reload_plugin(&RunPlugin {
-                    location,
-                    ..Default::default()
-                })
-                .unwrap_err();
-            assert!(format!("{error:#}").contains("plugin.kdl"));
-        }
-        test.bridge.reload_plugin_with_id(id).unwrap();
-        test.finish_reload(id);
-        let map = test.bridge.plugin_map.lock().unwrap();
-        assert_eq!(map.all_plugin_ids(), vec![(id, owner)]);
-        let plugin = map.get_running_plugin(id, Some(owner)).unwrap();
-        let running = plugin.lock().unwrap();
-        assert_ne!(running.env().plugin_own_data_dir, scratch);
-        assert!(running.env().plugin_own_data_dir.exists());
-        assert_eq!(running.env().plugin_own_cache_dir, cache);
-        assert_eq!(
-            std::fs::read_to_string(cache.join("saved")).unwrap(),
-            "persistent state"
-        );
-        config.location = RunPluginLocation::File(
-            config
-                .path
-                .canonicalize()
-                .unwrap_or_else(|_| config.path.clone()),
-        );
-        assert_eq!(
-            running.env().resolved_source_path,
-            Some(source.canonicalize().unwrap())
-        );
-        assert_eq!(running.env().plugin_config, config);
-        assert_eq!(map.plugin_config_of_plugin_id(id), Some(config.clone()));
-        assert_eq!(
-            map.run_plugin_of_plugin_id(id).unwrap().location,
-            config.location
-        );
-        assert_eq!((running.rows, running.columns), (13, 37));
-        assert_eq!(running.env().plugin_cwd, cwd);
-        assert_eq!(running.env().tab_index, Some(TabId::new(4)));
-    }
-    assert!(!scratch.exists());
-    test.bridge.unload_plugin(id).unwrap();
-    assert!(test.bridge.run_plugin_of_plugin_id(id).is_none());
-    assert!(test.bridge.plugin_config_of_plugin_id(id).is_none());
-    assert!(test
-        .bridge
-        .all_plugin_ids_for_plugin_location(
-            &RunPluginLocation::File(source),
-            &PluginUserConfiguration::default()
-        )
-        .is_err());
 }
 
 #[test]
@@ -3676,26 +3259,6 @@ fn deferred_url_reload_recovers_after_load_failure() {
 }
 
 #[test]
-fn steel_reload_recovers_by_id_after_load_failure() {
-    assert_reload_recovers(false, false);
-}
-
-#[test]
-fn steel_reload_rejects_url_after_load_failure() {
-    assert_reload_recovers(false, true);
-}
-
-#[test]
-fn steel_absolute_reload_recovers_by_id_after_load_failure() {
-    assert_reload_recovers(true, false);
-}
-
-#[test]
-fn steel_absolute_reload_rejects_url_after_load_failure() {
-    assert_reload_recovers(true, true);
-}
-
-#[test]
 fn removing_an_instance_retains_latest_values_and_url_lookup_deduplicates_ids() {
     let mut test = TestBridge::new();
     let one = test.peer_context(1, 1, "idle");
@@ -3736,17 +3299,6 @@ fn removing_an_instance_retains_latest_values_and_url_lookup_deduplicates_ids() 
     assert_eq!(retained.owner_client_id, ClientId::new(2));
     map.remove_plugins(id);
     assert!(map.reload_metadata(id).is_none());
-}
-
-#[test]
-fn steel_failed_loads_release_temporary_data() {
-    let mut test = TestBridge::new();
-    for source in ["(define", "(define (load config) (error \"load failed\"))"] {
-        let context = test.context(1, 1, source);
-        let path = context.plugin_own_data_dir.clone();
-        assert!(test.load(context).is_err());
-        assert!(!path.exists());
-    }
 }
 
 #[test]
@@ -4087,137 +3639,6 @@ fn deferred_reload_whose_data_cannot_be_prepared_does_not_fail_the_replay() {
 }
 
 #[test]
-fn failed_reload_preparation_cleans_up_instances_and_workers_before_recovery() {
-    for failure in ["unreadable", "declaration", "repository"] {
-        let mut test = TestBridge::new();
-        let plugin = PluginId::new(1);
-        let client = ClientId::new(1);
-        test.connect(&[client]);
-        let source = r#"
-(yinz-declare-pane)
-(yinz-register-workers (hash "probe" (lambda (name payload) (yinz-command (hash "SetTimeout" 0)))))
-(define (load config)
-  (yinz-command (hash "Subscribe" '("BeforeClose")))
-  (yinz-post-worker "probe" "ready" ""))
-(define (update event)
-  (when (equal? event "BeforeClose") (yinz-command (hash "SetSelectable" #f))) #f)
-(define (unload) (yinz-command (hash "SetSelectable" #t)))
-(define (render rows cols) "ready")
-"#;
-        let mut context = test.context(1, 1, source);
-        let path = context.plugin_config.path.clone();
-        if failure == "repository" {
-            context.plugin_config.location =
-                RunPluginLocation::Git(yinz_types::input::git_plugin::GitPlugin {
-                    repo: test._dirs[0].path().display().to_string(),
-                    entrypoint: "declared/plugin.kdl".into(),
-                    revision: None,
-                });
-            context.plugin_config.repository_root = Some(test._dirs[0].path().to_owned());
-        }
-        let scratch = context.plugin_own_data_dir.clone();
-        let events = FileEvents::new(scratch.parent().unwrap());
-        test.load(context).unwrap();
-        let instructions = test.receiver::<PluginInstruction>();
-        let worker_generation = loop {
-            let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
-            if let PluginInstruction::PluginReply(_, _, generation, Event::Timer(_), _) =
-                instruction
-            {
-                break generation;
-            }
-        };
-        let original = test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(plugin, Some(client))
-            .unwrap();
-        let workers = {
-            let running = original.lock().unwrap();
-            *running.env().permissions.lock().unwrap() =
-                Some(HashSet::from([PermissionType::ChangeApplicationState]));
-            running.env().workers.clone().unwrap()
-        };
-        assert!(workers.contains(worker_generation));
-        if failure == "declaration" {
-            std::fs::write(&path, "(yinz-declare-pane 42)").unwrap();
-        } else {
-            std::fs::remove_file(&path).unwrap();
-        }
-        test.bridge.reload_plugin_with_id(plugin).unwrap();
-        test.finish_failed_reload(plugin);
-        assert!(original.lock().unwrap().is_disposed(), "{failure}");
-        assert!(!workers.contains(worker_generation), "{failure}");
-        assert!(test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(plugin, None)
-            .is_none());
-        let cleanup: Vec<_> = test
-            .receiver::<ScreenInstruction>()
-            .try_iter()
-            .filter_map(|(instruction, _)| match instruction {
-                ScreenInstruction::SetSelectable(_, value) => Some(value),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            cleanup,
-            [false, true],
-            "{failure}: BeforeClose and unload run once"
-        );
-        drop(original);
-        events.wait("failed reload releases runtime and worker data", || {
-            !scratch.exists()
-        });
-
-        if failure == "repository" {
-            yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "declared", "pane");
-        } else {
-            std::fs::write(
-                &path,
-                "(yinz-declare-pane) (define (render rows cols) \"recovered\")",
-            )
-            .unwrap();
-        }
-        let failed_load = test.bridge.load_ids[&plugin];
-        test.bridge.reload_plugin_with_id(plugin).unwrap();
-        // Repository preparation runs outside the executor, so wait for its completion message.
-        loop {
-            let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
-            if let PluginInstruction::ManifestPrepared(ticket) = instruction {
-                test.bridge.manifest_prepared(ticket).unwrap();
-                continue;
-            }
-            if matches!(instruction, PluginInstruction::ApplyCachedEvents { load_id, .. } if load_id != failed_load && test.bridge.load_is_current(plugin, load_id))
-            {
-                break;
-            }
-        }
-        test.finish_reload(plugin);
-        assert!(
-            !test.bridge.latest_plugin_errors.contains_key(&plugin),
-            "{failure}"
-        );
-        assert!(!test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(plugin, None)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .is_disposed());
-        test.bridge.unload_plugin(plugin).unwrap();
-    }
-}
-
-#[test]
 fn departing_client_releases_its_data_while_another_client_stays() {
     let mut test = TestBridge::new();
     test.connect(&[ClientId::new(1), ClientId::new(2)]);
@@ -4290,34 +3711,6 @@ fn outstanding_work_keeps_data_alive_after_host_drop() {
     r.clean();
     r.id("disposer");
     assert!(r.has("map dropped"));
-}
-
-#[test]
-fn steel_workers_release_their_shared_temporary_data_after_unload() {
-    let mut test = TestBridge::new();
-    let context = test.context(
-        1,
-        1,
-        r#"
-(yinz-register-workers (hash "probe" (lambda (name payload) (yinz-command (hash "SetTimeout" 0)))))
-(define (load config) (yinz-post-worker "probe" "ready" ""))
-"#,
-    );
-    let path = context.plugin_own_data_dir.clone();
-    let events = FileEvents::new(path.parent().unwrap());
-    test.load(context).unwrap();
-    let instructions = test.receiver::<PluginInstruction>();
-    loop {
-        let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
-        if matches!(
-            instruction,
-            PluginInstruction::PluginReply(_, _, _, Event::Timer(_), _)
-        ) {
-            break;
-        }
-    }
-    test.bridge.unload_plugin(PluginId::new(1)).unwrap();
-    events.wait("Scheme instance and worker cleanup", || !path.exists());
 }
 
 fn fail_load(manifest: &std::path::Path, pane: bool) {
@@ -4607,50 +4000,6 @@ fn manifest_bridge_reject_repeated_id_url_and_alias_pipes_until_explicit_reload(
             test.settle(plugin);
             assert_eq!(test.pipe_acknowledgements(), ["recovered"]);
             test.bridge.unload_plugin(plugin).unwrap();
-        }
-    }
-}
-
-#[test]
-fn runtime_failure_while_waiting_for_permissions_rejects_cached_and_new_pipes() {
-    for source in [RECOVERABLE_SCHEME, "(void)"] {
-        for fail_before_load_report in [false, true] {
-            let mut test = TestBridge::new();
-            let plugin = PluginId::new(1);
-            let context = test.context(1, 1, source);
-            test.load(context).unwrap();
-            let instance = test.instance_id(plugin, ClientId::new(1));
-            let run = test.bridge.run_plugin_of_plugin_id(plugin).unwrap();
-            test.bridge.loading_plugins.insert((plugin, run));
-            test.bridge.cache_plugin_events(plugin);
-            test.pipe(plugin, "cached");
-            let (shutdown, _) = tokio::sync::mpsc::channel(1);
-            if !fail_before_load_report {
-                test.bridge
-                    .apply_cached_events(vec![plugin], false, shutdown.clone())
-                    .unwrap();
-            }
-            test.bridge
-                .plugin_failed(
-                    plugin,
-                    None,
-                    None,
-                    Some(instance),
-                    "runtime failed while awaiting permissions".into(),
-                    false,
-                )
-                .unwrap();
-            if fail_before_load_report {
-                test.bridge
-                    .apply_cached_events(vec![plugin], false, shutdown)
-                    .unwrap();
-            }
-            test.settle(plugin);
-            assert_eq!(test.pipe_failures(), ["cached"]);
-            test.pipe(plugin, "retry");
-            assert_eq!(test.pipe_failures(), ["retry"]);
-            test.bridge.unload_plugin(plugin).unwrap();
-            assert!(test.pipe_outcomes().is_empty());
         }
     }
 }
@@ -5280,126 +4629,6 @@ fn poisoned_plugin_teardown_releases_resources_without_calling_guest_cleanup() {
 }
 
 #[test]
-fn queued_steel_reply_survives_map_removal_and_cannot_reach_replacement() {
-    for cached in [false, true] {
-        let mut test = TestBridge::new();
-        let w = test.witness();
-        w.watch(&[Cmd::SetSelectable]);
-        let id = PluginId::new(1);
-        let client = ClientId::new(1);
-        let context = test.context(
-            1,
-            1,
-            r#"
-(yinz-declare-pane)
-(define pending #f)
-(define (load config) (set! pending (yinz-sleep 0)))
-(define (unload) (yinz-then pending (lambda (ignored) (yinz-command (hash "SetSelectable" #f)))))
-"#,
-        );
-        test.load(context).unwrap();
-        let original = test.instance_id(id, client);
-        {
-            let map = test.bridge.plugin_map.lock().unwrap();
-            let plugin = map.get_running_plugin(id, Some(client)).unwrap();
-            *plugin.lock().unwrap().env().permissions.lock().unwrap() =
-                Some(HashSet::from([PermissionType::ChangeApplicationState]));
-        }
-        let instructions = test.receiver::<PluginInstruction>();
-        let (generation, event, reply) = loop {
-            if let PluginInstruction::PluginReply(
-                _,
-                _,
-                generation,
-                event @ Event::Timer(_),
-                reply,
-            ) = instructions.recv_timeout(rv::default_timeout()).unwrap().0
-            {
-                break (generation, event, reply);
-            }
-        };
-        let release = test.hold_executor(id);
-        let (shutdown, _) = tokio::sync::mpsc::channel(1);
-        if cached {
-            test.bridge
-                .cached_events_for_pending_plugins
-                .insert(id, vec![]);
-        }
-        test.bridge
-            .plugin_replies(
-                id,
-                generation,
-                vec![(client, event.clone(), Some(reply))],
-                shutdown.clone(),
-            )
-            .unwrap();
-        if cached {
-            test.bridge
-                .apply_cached_events(vec![id], false, shutdown.clone())
-                .unwrap();
-        }
-        // Both normal and cached notifications are queued behind the channel gate.
-        test.bridge.unload_plugin(id).unwrap();
-        assert!(!test.bridge.plugin_map.lock().unwrap().contains(id, client));
-        let (done, finished) = std::sync::mpsc::channel();
-        test.bridge
-            .plugin_executor
-            .execute_for_plugin(id, move |_, _, _| {
-                done.send(()).unwrap();
-            });
-        release.send(()).unwrap();
-        finished.recv_timeout(rv::default_timeout()).unwrap();
-        assert!(test
-            .receiver::<ScreenInstruction>()
-            .try_iter()
-            .any(|(instruction, _)| matches!(
-                instruction,
-                ScreenInstruction::SetSelectable(_, false)
-            )));
-        assert!(reply.claim().is_none());
-        let r = test.owner().wait(|r| !r.checked.is_empty());
-        let o = r.one(Cmd::SetSelectable, "Unload");
-        assert_eq!(
-            (
-                o.site().plugin,
-                o.site().actor,
-                o.site().instance,
-                o.site().generation
-            ),
-            (id, client, original, Some(generation))
-        );
-        assert_eq!(o.thread, r.id("slot:0"));
-
-        let context = test.context(
-            1,
-            1,
-            r#"
-(define (load config) (yinz-command (hash "Subscribe" (list "Timer"))))
-(define (update event) (error "stale notification reached replacement"))
-"#,
-        );
-        test.load(context).unwrap();
-        test.bridge
-            .plugin_replies(id, generation, vec![(client, event, Some(reply))], shutdown)
-            .unwrap();
-        test.settle(id);
-        let map = test.bridge.plugin_map.lock().unwrap();
-        let plugin = map.get_running_plugin(id, Some(client)).unwrap();
-        assert!(!plugin.lock().unwrap().is_unavailable());
-        drop(map);
-        assert!(!instructions
-            .try_iter()
-            .any(|(instruction, _)| matches!(instruction, PluginInstruction::PluginFailed { .. })));
-        drop(plugin);
-        drop(test);
-        let end = w.snapshot();
-        end.clean();
-        assert_eq!(end.checked.len(), 1);
-        assert_eq!(end.one(Cmd::SetSelectable, "Unload"), o);
-    }
-}
-
-#[test]
 fn pipe_launch_focus_preserves_ui_ownership() {
     // A cold pipe floats a recipient that declares a pane; one that does not receives the
     // message headless, with no pane record at all.
@@ -5725,7 +4954,7 @@ fn plugin_status_bounds_only_the_outgoing_error() {
     let cause = serde_json::from_value::<Vec<String>>(serde_json::json!("山🌊\n".repeat(7200)))
         .unwrap_err();
     let error = format!(
-        "failed to start the script plugin at 'sample.scm'\n\nCaused by:\n    0: reading Steel worker names\n    1: {cause}\n\nStack backtrace:\n{}",
+        "failed to start the script plugin at 'sample.scm'\n\nCaused by:\n    0: reading manifest worker names\n    1: {cause}\n\nStack backtrace:\n{}",
         "frame\n".repeat(500)
     );
     assert!(serde_json::to_vec(&error).unwrap().len() > 64 * 1024);
@@ -5754,7 +4983,7 @@ fn plugin_status_bounds_only_the_outgoing_error() {
         let diagnostic = status.latest_error.as_deref().unwrap();
         assert!(diagnostic.len() <= 8192);
         assert!(diagnostic.contains("sample.scm"));
-        assert!(diagnostic.contains("reading Steel worker names"));
+        assert!(diagnostic.contains("reading manifest worker names"));
         assert!(diagnostic.contains("invalid type: string"));
         assert!(diagnostic.contains("[elided]"));
         assert!(diagnostic.ends_with("expected a sequence"));
@@ -5948,8 +5177,9 @@ fn background_permission_answers_cannot_grant_replacements_or_stopped_instances(
     let mut test = TestBridge::new();
     let id = PluginId::new(1);
     let client = ClientId::new(1);
-    let context = test.context(1, 1, "(void)");
+    let context = test.peer_context(1, 1, "idle");
     test.load(context).unwrap();
+    test.interactive_permissions(id, client);
     let instance = test.instance_id(id, client);
     let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
     test.bridge
@@ -5974,6 +5204,7 @@ fn background_permission_answers_cannot_grant_replacements_or_stopped_instances(
         )
         .unwrap();
     assert!(!cache.exists());
+    test.interactive_permissions(id, client);
     let instance = test.instance_id(id, client);
     test.bridge
         .request_permissions(
@@ -6421,10 +5652,10 @@ fn background_identity_mapping_survives_other_retained_identities() {
 #[test]
 fn background_permissions_coalesce_an_identity_and_retire_only_removed_instances() {
     let mut test = TestBridge::new();
-    let first = test.context(1, 1, "(void)");
+    let first = test.peer_context(1, 1, "idle");
     let config = first.plugin_config.clone();
     test.load(first).unwrap();
-    let mut second = test.context(2, 2, "(void)");
+    let mut second = test.peer_context(2, 2, "idle");
     second.plugin_config = config;
     test.load(second).unwrap();
     let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
@@ -6432,6 +5663,7 @@ fn background_permissions_coalesce_an_identity_and_retire_only_removed_instances
         (PluginId::new(1), ClientId::new(1)),
         (PluginId::new(2), ClientId::new(2)),
     ] {
+        test.interactive_permissions(id, client);
         let instance = test.instance_id(id, client);
         test.bridge
             .request_permissions(
@@ -6470,66 +5702,6 @@ fn background_permissions_coalesce_an_identity_and_retire_only_removed_instances
         .as_ref()
         .unwrap()
         .contains(&PermissionType::RunCommands));
-}
-
-#[test]
-fn permission_callbacks_wait_for_cache_persistence() {
-    let mut test = TestBridge::new();
-    let id = PluginId::new(1);
-    let client = ClientId::new(1);
-    let context = test.context(
-        1,
-        1,
-        r#"
-(yinz-declare-pane)
-(define (update event) #t)
-(define (render rows columns) "size permission callback;")
-"#,
-    );
-    test.load(context).unwrap();
-    let instance = test.instance_id(id, client);
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    test.bridge
-        .request_permissions(
-            id,
-            instance,
-            client,
-            vec![PermissionType::RunCommands],
-            shutdown.clone(),
-        )
-        .unwrap();
-    let token = *test.bridge.permission_requests.keys().next().unwrap();
-    let cache = test._dirs[0].path().join("permissions.kdl");
-    let lock_path = cache.with_added_extension("lock");
-    let screen = test.receiver::<ScreenInstruction>();
-    screen.try_iter().for_each(drop);
-    let (locked, ready) = std::sync::mpsc::channel();
-    let blocker = std::thread::spawn(move || {
-        let lock = std::fs::File::create(lock_path).unwrap();
-        lock.lock().unwrap();
-        locked.send(()).unwrap();
-        // A cache lock can outlast a synchronous host query's one-second deadline.
-        let deadline = std::time::Instant::now() + rv::remaining(std::time::Duration::from_secs(2));
-        let mut callback_before_save = false;
-        while let Ok((instruction, _)) = screen.recv_deadline(deadline) {
-            if matches!(instruction, ScreenInstruction::PluginBytes(_)) {
-                callback_before_save = true;
-                break;
-            }
-        }
-        lock.unlock().unwrap();
-        callback_before_save
-    });
-    ready.recv_timeout(rv::default_timeout()).unwrap();
-    test.bridge
-        .answer_permissions(token, PermissionStatus::Granted, Some(cache), shutdown)
-        .unwrap();
-    test.settle(id);
-    assert!(
-        !blocker.join().unwrap(),
-        "callback ran while its permission save blocked the plugin thread"
-    );
-    assert_eq!(frames(&mut test, id), ["size permission callback"]);
 }
 
 #[test]
@@ -6680,394 +5852,6 @@ fn background_storage_preserves_initial_owner_on_reload() {
             rows.rows[0][text],
             yinz_types::plugin_data::DataValue::Text("seed!!".into())
         );
-        test.bridge.unload_plugin(id).unwrap();
-    }
-}
-
-#[test]
-fn background_permissions_preserve_each_requesting_client_including_cached_grants() {
-    let mut test = TestBridge::new();
-    let id = PluginId::new(1);
-    let owner = ClientId::new(1);
-    let other = ClientId::new(2);
-    let mut context = test.context(
-        1,
-        1,
-        r#"
-(yinz-declare-pane)
-(define clients '())
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "PermissionRequestResult"))
-    (set! clients (append clients (list (hash-ref (yinz-command "GetPluginIds") "client_id"))))) #t)
-(define (render rows cols) (string-append "size " (string-join (map number->string clients) ",") ";"))
-"#,
-    );
-    context
-        .plugin_config
-        .initial_userspace_configuration
-        .insert("shared", "true");
-    test.load(context).unwrap();
-    test.bridge.shared_plugin_ids.insert(id);
-    test.connect(&[owner, other]);
-    let instance = test.instance_id(id, owner);
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    for client in [other, other, owner] {
-        test.bridge
-            .request_permissions(
-                id,
-                instance,
-                client,
-                vec![PermissionType::RunCommands],
-                shutdown.clone(),
-            )
-            .unwrap();
-    }
-    assert_eq!(test.bridge.permission_requests.len(), 1);
-    let token = *test.bridge.permission_requests.keys().next().unwrap();
-    // The default cache is isolated by the xtask test environment; this fixture has a unique URL.
-    test.bridge
-        .answer_permissions(token, PermissionStatus::Granted, None, shutdown.clone())
-        .unwrap();
-    test.settle(id);
-    let rendered = frames(&mut test, id);
-    assert!(
-        rendered
-            .iter()
-            .any(|frame| frame == "size 1,2" || frame == "size 2,1"),
-        "{rendered:?}"
-    );
-    test.receiver::<ScreenInstruction>()
-        .try_iter()
-        .for_each(drop);
-    test.bridge
-        .request_permissions(
-            id,
-            instance,
-            other,
-            vec![PermissionType::RunCommands],
-            shutdown,
-        )
-        .unwrap();
-    assert!(
-        test.bridge.permission_requests.is_empty(),
-        "grant should be cached"
-    );
-    test.settle(id);
-    let rendered = frames(&mut test, id);
-    assert!(
-        rendered
-            .iter()
-            .any(|frame| frame == "size 1,2,2" || frame == "size 2,1,2"),
-        "{rendered:?}"
-    );
-    test.bridge.unload_plugin(id).unwrap();
-}
-
-#[test]
-fn attachment_generation_public_permission_result_preserves_requester() {
-    use yinz_types::render_negotiation::AttachmentGeneration;
-    for status in [PermissionStatus::Granted, PermissionStatus::Denied] {
-        let mut test = TestBridge::new();
-        let id = PluginId::new(1);
-        let shared = ClientId::for_attachment(1, AttachmentGeneration([1; 16]));
-        let old = ClientId::for_attachment(2, AttachmentGeneration([2; 16]));
-        let new = ClientId::for_attachment(2, AttachmentGeneration([3; 16]));
-        let owners = test.bridge.senders.session.clone();
-        owners.register_attachment(shared);
-        owners.register_attachment(old);
-        let mut context = test.context(
-            1,
-            1,
-            r#"
-            (yinz-declare-pane)
-            (define (update event)
-              (when (hash-contains? event "PermissionRequestResult")
-                (yinz-post-plugin "observed" "permission")) #f)
-        "#,
-        );
-        context.client_id = shared;
-        context
-            .plugin_config
-            .initial_userspace_configuration
-            .insert("shared", "true");
-        test.load(context).unwrap();
-        test.bridge.shared_plugin_ids.insert(id);
-        test.connect(&[shared, old]);
-        let instance = test.instance_id(id, shared);
-        let (shutdown, _) = tokio::sync::mpsc::channel(1);
-        let gate = test.hold_executor(id);
-        test.bridge
-            .request_permissions(
-                id,
-                instance,
-                old,
-                vec![PermissionType::RunCommands],
-                shutdown.clone(),
-            )
-            .unwrap();
-        let token = *test.bridge.permission_requests.keys().next().unwrap();
-        test.bridge
-            .answer_permissions(token, status, None, shutdown.clone())
-            .unwrap();
-        owners.register_attachment(new);
-        test.connect(&[shared, new]);
-        gate.send(()).unwrap();
-        test.settle(id);
-        let observations = |test: &TestBridge| {
-            test.receiver::<PluginInstruction>()
-                .try_iter()
-                .filter_map(|(msg, _)| match msg {
-                    PluginInstruction::PluginReply(
-                        _,
-                        client,
-                        _,
-                        Event::CustomMessage(name, _),
-                        _,
-                    ) if name == "observed" => Some(client),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert!(observations(&test).is_empty());
-        test.bridge
-            .request_permissions(
-                id,
-                instance,
-                new,
-                vec![PermissionType::ReadFiles],
-                shutdown.clone(),
-            )
-            .unwrap();
-        let token = *test.bridge.permission_requests.keys().next().unwrap();
-        test.bridge
-            .answer_permissions(token, status, None, shutdown)
-            .unwrap();
-        test.settle(id);
-        assert_eq!(observations(&test), [new]);
-        test.bridge.unload_plugin(id).unwrap();
-    }
-}
-
-#[test]
-fn background_permission_cancellation_replays_in_order_and_rechecks_pending_requests() {
-    for another_request in [false, true] {
-        let mut test = TestBridge::new();
-        let id = PluginId::new(1);
-        let first = ClientId::new(1);
-        let second = ClientId::new(2);
-        test.connect(&[first, second]);
-        let load_id = test.bridge.begin_plugin_load(id);
-        for client in [1, 2] {
-            let context = test.context(
-                1,
-                client,
-                r#"
-(yinz-declare-pane)
-(define events '())
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "CustomMessage"))
-    (set! events (append events (list (list-ref (hash-ref event "CustomMessage") 1))))) #t)
-(define (pipe message) (set! events (append events (list "pipe"))) #t)
-(define (render rows cols) (string-append "size " (string-join events ",") ";"))
-"#,
-            );
-            test.load(context).unwrap();
-        }
-        for (_, _, _, subscriptions) in test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .running_plugins_and_subscriptions()
-        {
-            subscriptions
-                .lock()
-                .unwrap()
-                .insert(EventType::CustomMessage);
-        }
-        let probe = |client: ClientId| Event::CustomMessage("probe".into(), client.to_string());
-        let (shutdown, _) = tokio::sync::mpsc::channel(1);
-        let instance = test.instance_id(id, first);
-        test.bridge
-            .request_permissions(
-                id,
-                instance,
-                first,
-                vec![PermissionType::RunCommands],
-                shutdown.clone(),
-            )
-            .unwrap();
-        test.bridge
-            .update_plugins(
-                vec![(Some(id), Some(second), probe(first))],
-                shutdown.clone(),
-            )
-            .unwrap();
-        test.pipe(id, "cached-permission-pipe");
-        test.bridge.remove_client(first);
-        test.settle(id);
-        let released = test.receiver::<PluginInstruction>().try_iter().any(|(event, _)| matches!(event, PluginInstruction::ReleasePluginInstancePipes(plugin, retired) if plugin == id && retired == instance));
-        assert!(released);
-        test.bridge.cancel_permission_requests(id, Some(instance));
-        let replay = test
-            .receiver::<PluginInstruction>()
-            .try_iter()
-            .find_map(|(event, _)| match event {
-                PluginInstruction::ApplyCachedEvents {
-                    load_id,
-                    plugin_ids,
-                    done_receiving_permissions,
-                } => Some((load_id, plugin_ids, done_receiving_permissions)),
-                _ => None,
-            })
-            .expect("cancelling the last recipient schedules replay");
-        assert_eq!(replay.0, load_id);
-        if another_request {
-            let instance = test.instance_id(id, second);
-            test.bridge
-                .request_permissions(
-                    id,
-                    instance,
-                    second,
-                    vec![PermissionType::ReadFiles],
-                    shutdown.clone(),
-                )
-                .unwrap();
-        }
-        test.bridge
-            .apply_cached_events_for_load(replay.0, replay.1, replay.2, shutdown.clone())
-            .unwrap();
-        if another_request {
-            assert_eq!(test.bridge.cached_events_for_pending_plugins[&id].len(), 2);
-            let token = *test.bridge.permission_requests.keys().next().unwrap();
-            test.bridge
-                .answer_permissions(token, PermissionStatus::Denied, None, shutdown.clone())
-                .unwrap();
-        }
-        test.bridge
-            .update_plugins(vec![(Some(id), Some(second), probe(second))], shutdown)
-            .unwrap();
-        test.settle(id);
-        assert!(frames(&mut test, id)
-            .iter()
-            .any(|frame| frame == "size 1,pipe,2"));
-        assert_eq!(test.pipe_acknowledgements(), vec!["cached-permission-pipe"]);
-        assert!(!test
-            .bridge
-            .cached_events_for_pending_plugins
-            .contains_key(&id));
-        test.bridge.unload_plugin(id).unwrap();
-    }
-}
-
-#[test]
-fn background_permission_callback_and_render_failures_retire_exact_instances() {
-    use yinz_types::cli::{PluginOperation, PluginState};
-    for render_failure in [false, true] {
-        let mut test = TestBridge::new();
-        let id = PluginId::new(1);
-        let client = ClientId::new(1);
-        let source = if render_failure {
-            "(yinz-declare-pane) (define answered #f) (define (update event) (set! answered #t) #t) (define (render rows cols) (when answered (error \"permission render failed\")) \"\")"
-        } else {
-            "(define (update event) (error \"permission callback failed\"))"
-        };
-        let context = test.context(1, 1, source);
-        test.load(context).unwrap();
-        let context = test.context(1, 2, "(void)");
-        test.load(context).unwrap();
-        let runtime = test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(id, Some(client))
-            .unwrap();
-        let generation = runtime.lock().unwrap().generation();
-        let instance = test.instance_id(id, client);
-        let (shutdown, _) = tokio::sync::mpsc::channel(1);
-        test.bridge
-            .request_permissions(
-                id,
-                instance,
-                client,
-                vec![PermissionType::RunCommands],
-                shutdown.clone(),
-            )
-            .unwrap();
-        let token = *test.bridge.permission_requests.keys().next().unwrap();
-        test.receiver::<ScreenInstruction>()
-            .try_iter()
-            .for_each(drop);
-        test.bridge
-            .answer_permissions(token, PermissionStatus::Denied, None, shutdown)
-            .unwrap();
-        test.settle(id);
-        assert!(!test
-            .receiver::<ScreenInstruction>()
-            .try_iter()
-            .any(|(event, _)| matches!(event, ScreenInstruction::PluginBytes(_))));
-        let failure = test
-            .receiver::<PluginInstruction>()
-            .try_iter()
-            .find_map(|(event, _)| match event {
-                PluginInstruction::PluginFailed {
-                    plugin_id,
-                    generation,
-                    instance_id,
-                    error,
-                    failed_to_load,
-                    load_id,
-                    ..
-                } => Some((
-                    plugin_id,
-                    generation,
-                    instance_id,
-                    error,
-                    failed_to_load,
-                    load_id,
-                )),
-                _ => None,
-            })
-            .expect("permission failures must reach host cleanup");
-        assert_eq!(
-            (failure.0, failure.1, failure.2),
-            (id, generation, Some(instance))
-        );
-        assert!(failure.3.contains(if render_failure {
-            "permission render failed"
-        } else {
-            "permission callback failed"
-        }));
-        test.bridge
-            .plugin_failed(
-                failure.0, failure.5, failure.1, failure.2, failure.3, failure.4,
-            )
-            .unwrap();
-        test.settle(id);
-        assert!(runtime.lock().unwrap().is_disposed());
-        assert!(!test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(id, Some(ClientId::new(2)))
-            .unwrap()
-            .lock()
-            .unwrap()
-            .is_unavailable());
-        let run = test.bridge.run_plugin_of_plugin_id(id).unwrap();
-        let mut request = lifecycle_request(PluginOperation::Inspect, &run);
-        request.target = Some(format!("plugin_{id}"));
-        request.fallback = None;
-        let status = test
-            .bridge
-            .plugin_request(request, client)
-            .unwrap()
-            .plugins
-            .remove(0);
-        assert_eq!(status.state, PluginState::Failed);
-        assert!(status.latest_error.unwrap().contains("permission"));
         test.bridge.unload_plugin(id).unwrap();
     }
 }
@@ -8767,34 +7551,11 @@ impl HeldGuest {
 fn plugin_thread_handlers_never_wait_for_a_busy_guest() {
     busy_handlers(false);
 }
-#[test]
-fn steel_busy_permission_handlers() {
-    busy_handlers(true);
-}
 fn busy_handlers(prompt: bool) {
     let mut test = TestBridge::new();
     let plugin = PluginId::new(1);
     let client = ClientId::new(1);
-    let context = if prompt {
-        test.context(
-            1,
-            1,
-            r#"
-(yinz-declare-pane)
-(define theme "none")
-(define changes 0)
-(define (load config) (yinz-command (hash "Subscribe" (list "PluginConfigurationChanged"))))
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "PluginConfigurationChanged"))
-    (set! theme (hash-ref (hash-ref event "PluginConfigurationChanged") "theme"))
-    (set! changes (+ changes 1)))
-  #t)
-(define (render rows cols) (string-append "size " theme "/" (number->string changes) ";"))
-"#,
-        )
-    } else {
-        test.peer_context(1, 1, "theme")
-    };
+    let context = test.peer_context(1, 1, "theme");
     let source = context
         .plugin_config
         .local_manifest()
@@ -8815,18 +7576,7 @@ fn busy_handlers(prompt: bool) {
     let (shutdown, _shutdown_receiver) = tokio::sync::mpsc::channel(1);
 
     let busy = HeldGuest::hold(instance.clone());
-    if prompt {
-        test.bridge
-            .grant_permissions_to_location(
-                yinz_runtime::plugin_location::location_url(&crate::steel::preparation::fixture(
-                    &source,
-                ))
-                .as_str(),
-                vec![PermissionType::ReadApplicationState],
-                shutdown.clone(),
-            )
-            .unwrap();
-    }
+
     let mut aliases = PluginAliases::default();
     aliases.aliases.insert(
         "busy".into(),
@@ -9079,33 +7829,6 @@ fn external_fixture_web_publish_denial_is_recoverable() {
     test.bridge.unload_plugin(plugin).unwrap();
 }
 
-// Steel timer exception propagation is specific to the evaluator's deferred adapter.
-fn steel_timer_fixture(
-    source: &str,
-    site: yinz_types::web::SiteHandle,
-) -> (TestBridge, PluginId, u64) {
-    let mut test = TestBridge::new();
-    test.bridge.web = crate::web_host::WebHost::new(Some(site));
-    let id = PluginId::new(501);
-    test.bridge.web.set_target(Some(id));
-    test.connect(&[ClientId::new(1)]);
-    let context = test.context(501, 1, source);
-    test.load(context).unwrap();
-    let instance = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(id, None)
-        .unwrap();
-    let plugin = instance.lock().unwrap();
-    *plugin.env().permissions.lock().unwrap() = Some(HashSet::from([
-        yinz_types::data::PermissionType::RunCommands,
-    ]));
-    let generation = plugin.generation().unwrap();
-    drop(plugin);
-    (test, id, generation)
-}
 fn web_transport_request(
     test: &TestBridge,
     plugin: PluginId,
@@ -9533,96 +8256,6 @@ fn web_sdk_real_host_sync_deferred_and_detached_actor() {
     test.bridge.unload_plugin(plugin).unwrap();
 }
 
-#[test]
-fn web_sdk_timer_failure_keeps_generation_publication_and_concurrent_requests_alive() {
-    use yinz_types::web::{SiteHandle, WebReply};
-    let site = SiteHandle::default();
-    let (mut test, plugin, generation) = steel_timer_fixture(
-        r#"
-      (define held (yinz-deferred))
-      (yinz-web-route "GET" "/api/publish" (lambda (_)
-        (yinz-web-page "/" "text/html; charset=utf-8" (lambda () (yinz-h "p" (hash) "published")))
-        (yinz-web-text "published")))
-      (yinz-web-route "GET" "/api/wait" (lambda (_) (yinz-then held (lambda (_) (yinz-web-text "concurrent")))))
-      (yinz-web-route "GET" "/api/bad" (lambda (_)
-        (yinz-then (yinz-after 0 (lambda () (error "private host timer failure")))
-          (lambda (_) (yinz-web-text "unexpected")))))
-      (yinz-web-route "GET" "/api/finish" (lambda (_) (yinz-resolve! held #t) (yinz-web-text "healthy")))
-    "#,
-        site.clone(),
-    );
-    let instance = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(plugin, None)
-        .unwrap();
-    let (_, mut publication) = web_transport_request(&test, plugin, generation, 1, "/api/publish");
-    test.wait_for_executor(plugin);
-    assert!(matches!(
-        publication.try_recv().unwrap(),
-        WebReply::Response(_)
-    ));
-    let published = site.current().expect("page published");
-    assert_eq!(published.generation, generation);
-    assert_eq!(published.pages["/"].bytes.as_ref(), b"<p>published</p>");
-    let (_, mut concurrent) = web_transport_request(&test, plugin, generation, 2, "/api/wait");
-    let (_, mut failure) = web_transport_request(&test, plugin, generation, 3, "/api/bad");
-    test.wait_for_executor(plugin);
-    assert!(matches!(
-        concurrent.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
-    // Use normal host event routing with a zero-duration guest timer; no timing sleep is needed.
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    test.bridge
-        .update_plugins(
-            vec![(
-                Some(plugin),
-                None,
-                Event::Timer(yinz_types::units::FractionalSeconds::new(0.0)),
-            )],
-            shutdown,
-        )
-        .unwrap();
-    test.wait_for_executor(plugin);
-    let WebReply::Response(response) = failure.try_recv().unwrap() else {
-        panic!("missing isolated 500")
-    };
-    assert_eq!(response.status, 500);
-    assert_eq!(response.body, r#"{"error":{"code":"internal"}}"#);
-    assert!(!instance.lock().unwrap().is_unavailable());
-    assert_eq!(test.bridge.web.selected(plugin), Some(generation));
-    assert!(Arc::ptr_eq(
-        &published,
-        &site.current().expect("publication survives")
-    ));
-    assert!(matches!(
-        concurrent.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
-    let (_, mut healthy) = web_transport_request(&test, plugin, generation, 4, "/api/finish");
-    test.wait_for_executor(plugin);
-    for (receiver, body) in [(&mut concurrent, "concurrent"), (&mut healthy, "healthy")] {
-        let WebReply::Response(response) = receiver.try_recv().unwrap() else {
-            panic!("unaffected request unavailable")
-        };
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, body);
-    }
-    let current = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(plugin, None)
-        .unwrap();
-    assert!(Arc::ptr_eq(&instance, &current));
-    assert_eq!(current.lock().unwrap().generation(), Some(generation));
-    test.bridge.unload_plugin(plugin).unwrap();
-}
-
 fn web_publisher(test: &TestBridge) -> RunPluginOrAlias {
     let dir = yinz_test_support::stage_sdk_peer(
         test._dirs[0].path(),
@@ -9637,32 +8270,6 @@ fn web_publisher(test: &TestBridge) -> RunPluginOrAlias {
 
 /// A custom web plugin in the bridge's data directory. The builtin app needs a verified server
 /// executable, so these tests of the host drive a Scheme plugin with a cached grant.
-fn custom_web_plugin(test: &TestBridge, source: &str) -> RunPluginOrAlias {
-    let path = test._dirs[0].path().join("custom-web.scm");
-    std::fs::write(
-        &path,
-        format!(
-            r#"(define (request-grants)
-                 (yinz-command (hash "RequestPluginPermissions" '("RunCommands"))))
-               {source}"#
-        ),
-    )
-    .unwrap();
-    let mut cache = PermissionCache::from_path(
-        crate::test_env::test_paths()
-            .permissions_cache()
-            .to_path_buf(),
-    );
-    cache.grant(
-        path.to_string_lossy().into_owned(),
-        vec![PermissionType::RunCommands],
-    );
-    cache.write_to_file().unwrap();
-    RunPluginOrAlias::RunPlugin(RunPlugin {
-        location: crate::steel::preparation::fixture(&path),
-        ..Default::default()
-    })
-}
 
 #[test]
 fn web_startup_restored_background_publishes_before_listener_activation() {
@@ -9954,598 +8561,6 @@ fn web_startup_peer_generic_failure_cleanup_and_survivor_requirement() {
 }
 
 #[test]
-fn web_startup_peer_pending_primary_keeps_deadline_and_later_failure_retries() {
-    use yinz_types::web::ApplicationPhase as Phase;
-    let mut test = TestBridge::new();
-    let client = ClientId::new(1);
-    test.connect(&[client, ClientId::new(2)]);
-    let declaration = custom_web_plugin(
-        &test,
-        r#"
-(define pending (yinz-deferred))
-(define (load config)
-  (request-grants)
-  (yinz-command (hash "HttpPublish" (hash "path" "/" "content_type" "text/plain; charset=utf-8" "body" "partial")))
-  pending)
-(define (pipe message) (yinz-reject! pending "primary deferred failed"))
-"#,
-    );
-    let site = yinz_types::web::SiteHandle::default();
-    test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
-    let mut requests = crate::web_requests::WebRequests::new(
-        Some(yinz_bus::web::WebPluginParams {
-            plugin: declaration,
-            site: site.clone(),
-            application: Default::default(),
-        }),
-        &test.bridge.web,
-    );
-    requests.activate(&mut test.bridge, client);
-    let id = test.bridge.web.target().unwrap();
-    test.finish_reload(id);
-    for (i, _) in test.receiver::<PluginInstruction>().try_iter() {
-        if let PluginInstruction::PluginFailed { error, .. } = i {
-            panic!("unexpected initial failure: {error}");
-        }
-    }
-    assert!(site.current().is_some());
-    assert_eq!(test.bridge.web.status().unwrap().phase, Phase::Loading);
-    assert_eq!(test.bridge.web.status().unwrap().attempts, 1);
-    assert_eq!(
-        test.bridge
-            .web
-            .pulse(std::time::Instant::now() + Duration::from_secs(2)),
-        crate::web_startup::Action::None
-    );
-    test.pipe(id, "reject-primary-deferred");
-    test.wait_for_executor(id);
-    let mut failed = false;
-    for (instruction, _) in test.receiver::<PluginInstruction>().try_iter() {
-        if let PluginInstruction::PluginFailed {
-            plugin_id,
-            load_id,
-            generation,
-            instance_id,
-            error,
-            failed_to_load,
-            ..
-        } = instruction
-        {
-            assert!(generation.is_some());
-            test.bridge
-                .plugin_failed(
-                    plugin_id,
-                    load_id,
-                    generation,
-                    instance_id,
-                    error,
-                    failed_to_load,
-                )
-                .unwrap();
-            failed = true;
-        }
-    }
-    assert!(
-        failed,
-        "deferred primary failure must reach the plugin thread"
-    );
-    assert_eq!(test.bridge.web.status().unwrap().phase, Phase::Retrying);
-    assert_eq!(
-        test.bridge
-            .web
-            .pulse(std::time::Instant::now() + Duration::from_secs(3)),
-        crate::web_startup::Action::Start
-    );
-    test.bridge.unload_plugin(id).unwrap();
-}
-
-/// Real supervised parents share a declaration, but only client 1 publishes. Every request
-/// below goes through Steel's permission FIFO and the plugin-thread coordinator.
-fn permission_web_fixture() -> (TestBridge, PluginId, crate::web_requests::WebRequests) {
-    permission_web_fixture_with_prerequisites(true)
-}
-fn permission_web_fixture_with_prerequisites(
-    granted: bool,
-) -> (TestBridge, PluginId, crate::web_requests::WebRequests) {
-    let mut test = TestBridge::new();
-    test.connect(&[ClientId::new(1), ClientId::new(2)]);
-    let source = test._dirs[0].path().join("permission-web.scm");
-    std::fs::write(&source, r#"
-(yinz-declare-pane)
-(define answers 0)
-(yinz-register-workers (hash "probe" (lambda (name payload)
-  (define (done _) (yinz-command (hash "SetTimeout" 0)))
-  (yinz-catch (yinz-then (yinz-wait-for-permissions '("ReadFiles")) done) done))))
-(define (load config)
-  (yinz-then (yinz-wait-for-permissions '("RunCommands")) (lambda (_)
-    (when (= (hash-ref (yinz-command "GetPluginIds") "client_id") 1)
-      (yinz-command (hash "HttpPublish" (hash "path" "/" "content_type" "text/plain; charset=utf-8" "body" "selected publication")))))))
-(define (pipe message)
-  (define (done _) (set! answers (+ answers 1)) #t)
-  (yinz-catch (yinz-then (yinz-wait-for-permissions '("ReadFiles")) done) done))
-(define (render rows cols) (string-append "size answers=" (number->string answers) ";"))
-"#).unwrap();
-    let mut cache = PermissionCache::from_path(
-        crate::test_env::test_paths()
-            .permissions_cache()
-            .to_path_buf(),
-    );
-    if granted {
-        cache.grant(
-            source.to_string_lossy().into_owned(),
-            vec![PermissionType::RunCommands],
-        );
-        cache.write_to_file().unwrap();
-    }
-    let site = yinz_types::web::SiteHandle::default();
-    test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
-    let declaration = RunPluginOrAlias::RunPlugin(RunPlugin {
-        location: crate::steel::preparation::fixture(&source),
-        ..Default::default()
-    });
-    let mut requests = crate::web_requests::WebRequests::new(
-        Some(yinz_bus::web::WebPluginParams {
-            plugin: declaration,
-            site,
-            application: Default::default(),
-        }),
-        &test.bridge.web,
-    );
-    requests.activate(&mut test.bridge, ClientId::new(1));
-    let id = test.bridge.web.target().unwrap();
-    test.finish_reload(id);
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    for (instruction, _) in test.receiver::<PluginInstruction>().try_iter() {
-        match instruction {
-            PluginInstruction::RequestPermissions {
-                plugin_id,
-                instance_id,
-                client_id,
-                permissions,
-            } => {
-                test.bridge
-                    .request_permissions(
-                        plugin_id,
-                        instance_id,
-                        client_id,
-                        permissions,
-                        shutdown.clone(),
-                    )
-                    .unwrap();
-            },
-            PluginInstruction::PluginFailed { error, .. } => panic!("fixture load failed: {error}"),
-            _ => {},
-        }
-    }
-    test.wait_for_executor(id);
-    if granted {
-        assert!(
-            test.bridge.web.status().unwrap().ready(),
-            "{:?}",
-            test.bridge.web.status()
-        );
-    }
-    assert_eq!(test.bridge.all_plugin_ids().len(), 2);
-    test.bridge.resize_plugin(id, 40, 5, shutdown).unwrap();
-    test.wait_for_executor(id);
-    (test, id, requests)
-}
-
-fn permission_web_send(test: &mut TestBridge, id: PluginId, client: ClientId) {
-    test.bridge
-        .pipe_messages(
-            vec![(
-                Some(id),
-                Some(client),
-                PipeMessage::new(
-                    PipeSource::Cli(format!("permission-{client}")),
-                    "permission",
-                    &None,
-                    &None,
-                    true,
-                ),
-            )],
-            tokio::sync::mpsc::channel(1).0,
-            None,
-        )
-        .unwrap();
-}
-fn permission_web_request(test: &mut TestBridge, id: PluginId, client: ClientId) -> u64 {
-    permission_web_send(test, id, client);
-    permission_web_admit(test, id, client)
-}
-fn permission_web_admit(test: &mut TestBridge, id: PluginId, client: ClientId) -> u64 {
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    let receiver = test.receiver::<PluginInstruction>();
-    loop {
-        let (instruction, _) = receiver.recv_timeout(rv::default_timeout()).unwrap();
-        match instruction {
-            PluginInstruction::RequestPermissions {
-                plugin_id,
-                instance_id,
-                client_id,
-                permissions,
-            } => {
-                assert_eq!((plugin_id, client_id), (id, client));
-                assert_eq!(instance_id, test.instance_id(id, client));
-                test.bridge
-                    .request_permissions(plugin_id, instance_id, client_id, permissions, shutdown)
-                    .unwrap();
-                break;
-            },
-            PluginInstruction::PluginFailed { error, .. } => panic!("unexpected failure: {error}"),
-            _ => {},
-        }
-    }
-    test.wait_for_executor(id);
-    *test.bridge.permission_requests.keys().max().unwrap()
-}
-
-#[test]
-fn web_startup_permission_peer_pending_preserves_ready_publication() {
-    let (mut test, id, mut requests) = permission_web_fixture();
-    let before = test.bridge.web.status().unwrap();
-    permission_web_request(&mut test, id, ClientId::new(2));
-    assert_eq!(test.bridge.web.status().unwrap(), before);
-    requests.activate(&mut test.bridge, ClientId::new(1));
-    assert_eq!(test.bridge.web.status().unwrap(), before);
-    let peer = test.instance_id(id, ClientId::new(2));
-    test.bridge.remove_client(ClientId::new(2));
-    test.wait_for_executor(id);
-    test.bridge.cancel_permission_requests(id, Some(peer));
-    assert!(test.bridge.permission_requests.is_empty());
-    assert_eq!(test.bridge.web.status().unwrap(), before);
-    test.bridge.unload_plugin(id).unwrap();
-}
-
-#[test]
-fn web_startup_permission_peer_denial_preserves_ready_publication() {
-    let (mut test, id, mut requests) = permission_web_fixture();
-    let before = test.bridge.web.status().unwrap();
-    let token = permission_web_request(&mut test, id, ClientId::new(2));
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    test.bridge
-        .answer_permissions(token, PermissionStatus::Denied, None, shutdown)
-        .unwrap();
-    test.wait_for_executor(id);
-    assert_eq!(test.bridge.web.status().unwrap(), before);
-    // Both request and answer batches have completed; pulses cannot consume a retry.
-    let starts = test.bridge.next_load_id;
-    for _ in 0..8 {
-        requests.activate(&mut test.bridge, ClientId::new(1));
-        assert_eq!(
-            test.bridge
-                .web
-                .pulse(std::time::Instant::now() + Duration::from_secs(2)),
-            crate::web_startup::Action::None
-        );
-    }
-    assert_eq!(test.bridge.next_load_id, starts);
-    permission_web_completion(&mut test, id, ClientId::new(2), 1);
-    test.bridge.unload_plugin(id).unwrap();
-}
-
-fn permission_web_completion(test: &mut TestBridge, id: PluginId, client: ClientId, count: usize) {
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    loop {
-        test.wait_for_executor(id);
-        let drawn = frames_by_client(test, id);
-        if drawn
-            .iter()
-            .any(|(owner, f)| *owner == client && f == &format!("size answers={count}"))
-        {
-            break;
-        }
-        let (instruction, _) = test
-            .receiver::<PluginInstruction>()
-            .recv_timeout(rv::default_timeout())
-            .unwrap();
-        match instruction {
-            PluginInstruction::PluginTick(plugin, _, generation) => {
-                test.bridge
-                    .plugin_tick(plugin, generation, shutdown.clone())
-            },
-            PluginInstruction::PluginFailed { error, .. } => panic!("unexpected failure: {error}"),
-            _ => {},
-        }
-    }
-}
-
-#[test]
-fn web_startup_permission_coalesced_parents_in_both_orders_and_selected_denial() {
-    use yinz_types::web::{ApplicationFailure as Failure, ApplicationPhase as Phase};
-    for order in [[2, 1], [1, 2]] {
-        for answer in [PermissionStatus::Granted, PermissionStatus::Denied] {
-            let (mut test, id, mut requests) = permission_web_fixture();
-            let before = test.bridge.web.status().unwrap();
-            // Queue both guest calls before admitting either host request: once admitted,
-            // the coordinator intentionally caches later ordinary events for the plugin ID.
-            for client in order {
-                permission_web_send(&mut test, id, ClientId::new(client));
-            }
-            test.wait_for_executor(id);
-            let mut token = 0;
-            for client in order {
-                token = permission_web_admit(&mut test, id, ClientId::new(client));
-            }
-            assert_eq!(test.bridge.permission_requests.len(), 1);
-            assert_eq!(
-                test.bridge.web.status().unwrap().phase,
-                Phase::PermissionBlocked
-            );
-            let starts = test.bridge.next_load_id;
-            // The request batch is drained. Active-time pulses while blocked cannot expire or
-            // restart it, even beyond the production unpublished deadline.
-            for _ in 0..4 {
-                requests.activate(&mut test.bridge, ClientId::new(1));
-                assert_eq!(
-                    test.bridge
-                        .web
-                        .pulse(std::time::Instant::now() + Duration::from_secs(120)),
-                    crate::web_startup::Action::None
-                );
-            }
-            let (shutdown, _) = tokio::sync::mpsc::channel(1);
-            test.bridge
-                .answer_permissions(token, answer, None, shutdown)
-                .unwrap();
-            permission_web_completion(&mut test, id, ClientId::new(1), 1);
-            // Ask the runtime to draw both parents after both private FIFO completions.
-            test.bridge
-                .resize_plugin(id, 41, 5, tokio::sync::mpsc::channel(1).0)
-                .unwrap();
-            permission_web_completion(&mut test, id, ClientId::new(2), 1);
-            requests.activate(&mut test.bridge, ClientId::new(1));
-            let status = test.bridge.web.status().unwrap();
-            assert_eq!(
-                (
-                    status.target,
-                    status.load,
-                    status.generation,
-                    status.attempts
-                ),
-                (
-                    before.target,
-                    before.load,
-                    before.generation,
-                    before.attempts
-                )
-            );
-            if answer == PermissionStatus::Denied {
-                assert_eq!(status.phase, Phase::Failed);
-                assert_eq!(status.failure, Some(Failure::PermissionDenied));
-                assert_eq!(status.retry_after_s, None);
-            } else {
-                assert!(status.ready());
-            }
-            assert_eq!(test.bridge.next_load_id, starts);
-            for client in [1, 2] {
-                let instance = test.instance_id(id, ClientId::new(client));
-                let target = test
-                    .bridge
-                    .plugin_map
-                    .lock()
-                    .unwrap()
-                    .permission_instance(id, instance)
-                    .unwrap();
-                let permissions = target.host.permissions().unwrap();
-                assert!(permissions.contains(&PermissionType::RunCommands));
-                assert_eq!(
-                    permissions.contains(&PermissionType::ReadFiles),
-                    answer == PermissionStatus::Granted
-                );
-            }
-            test.bridge.unload_plugin(id).unwrap();
-        }
-    }
-}
-
-#[test]
-fn web_startup_permission_distinct_peer_answer_and_cancellation_keep_selected_wait() {
-    use yinz_types::web::ApplicationPhase as Phase;
-    for cancel in [false, true] {
-        let (mut test, id, mut requests) = permission_web_fixture();
-        let selected = permission_web_request(&mut test, id, ClientId::new(1));
-        let peer = test.instance_id(id, ClientId::new(2));
-        let (shutdown, _) = tokio::sync::mpsc::channel(1);
-        // Distinct sets cannot coalesce; this also exercises ID-wide callers that are not
-        // Steel FIFO requests, without changing generic permission/cache semantics.
-        test.bridge
-            .request_permissions(
-                id,
-                peer,
-                ClientId::new(2),
-                vec![PermissionType::PluginData],
-                shutdown.clone(),
-            )
-            .unwrap();
-        let other = *test
-            .bridge
-            .permission_requests
-            .keys()
-            .find(|token| **token != selected)
-            .unwrap();
-        if cancel {
-            test.bridge.remove_client(ClientId::new(2));
-            test.wait_for_executor(id);
-            test.bridge.cancel_permission_requests(id, Some(peer));
-        } else {
-            test.bridge
-                .answer_permissions(other, PermissionStatus::Denied, None, shutdown.clone())
-                .unwrap();
-        }
-        requests.activate(&mut test.bridge, ClientId::new(1));
-        assert_eq!(
-            test.bridge.web.status().unwrap().phase,
-            Phase::PermissionBlocked
-        );
-        assert_eq!(test.bridge.permission_requests.len(), 1);
-        assert!(test.bridge.permission_requests.contains_key(&selected));
-        test.bridge
-            .answer_permissions(selected, PermissionStatus::Granted, None, shutdown)
-            .unwrap();
-        permission_web_completion(&mut test, id, ClientId::new(1), 1);
-        requests.activate(&mut test.bridge, ClientId::new(1));
-        assert!(test.bridge.web.status().unwrap().ready());
-        test.bridge.unload_plugin(id).unwrap();
-    }
-}
-
-#[test]
-fn web_startup_permission_retired_answer_cannot_change_replacement_or_stop() {
-    for stop in [false, true] {
-        let (mut test, id, mut requests) = permission_web_fixture();
-        let token = permission_web_request(&mut test, id, ClientId::new(2));
-        let old = test.bridge.web.status().unwrap();
-        if stop {
-            test.bridge.unload_plugin(id).unwrap();
-        } else {
-            test.bridge.reload_plugin_with_id(id).unwrap();
-            test.finish_reload(id);
-            // Cached prerequisite grants still travel through the same coordinator.
-            let (shutdown, _) = tokio::sync::mpsc::channel(1);
-            for (instruction, _) in test.receiver::<PluginInstruction>().try_iter() {
-                if let PluginInstruction::RequestPermissions {
-                    plugin_id,
-                    instance_id,
-                    client_id,
-                    permissions,
-                } = instruction
-                {
-                    test.bridge
-                        .request_permissions(
-                            plugin_id,
-                            instance_id,
-                            client_id,
-                            permissions,
-                            shutdown.clone(),
-                        )
-                        .unwrap();
-                }
-            }
-            test.wait_for_executor(id);
-            assert!(test.bridge.web.status().unwrap().ready());
-            assert_ne!(test.bridge.web.status().unwrap().generation, old.generation);
-        }
-        let before = test.bridge.web.status().unwrap();
-        for answer in [PermissionStatus::Denied, PermissionStatus::Granted] {
-            test.bridge
-                .answer_permissions(token, answer, None, tokio::sync::mpsc::channel(1).0)
-                .unwrap();
-            requests.activate(&mut test.bridge, ClientId::new(1));
-            assert_eq!(test.bridge.web.status().unwrap(), before);
-        }
-        test.bridge.unload_plugin(id).unwrap();
-    }
-}
-
-#[test]
-fn web_startup_permission_peer_worker_uses_parent_and_cached_grant_stays_ready() {
-    let (mut test, id, mut requests) = permission_web_fixture();
-    let before = test.bridge.web.status().unwrap();
-    test.bridge
-        .post_messages_to_plugin_worker(
-            id,
-            ClientId::new(2),
-            "probe".into(),
-            vec![("request".into(), "".into())],
-        )
-        .unwrap();
-    let token = permission_web_admit(&mut test, id, ClientId::new(2));
-    assert_eq!(test.bridge.web.status().unwrap(), before);
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    test.bridge
-        .answer_permissions(token, PermissionStatus::Granted, None, shutdown.clone())
-        .unwrap();
-    let instructions = test.receiver::<PluginInstruction>();
-    let worker_generation = loop {
-        let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
-        match instruction {
-            PluginInstruction::PluginTick(plugin, _, generation) => {
-                test.bridge
-                    .plugin_tick(plugin, generation, shutdown.clone())
-            },
-            PluginInstruction::PluginReply(_, client, generation, Event::Timer(_), _) => {
-                assert_eq!(client, ClientId::new(2));
-                break generation;
-            },
-            PluginInstruction::PluginFailed { error, .. } => panic!("worker failed: {error}"),
-            _ => {},
-        }
-    };
-    assert_ne!(Some(worker_generation), before.generation);
-    // A cached parent request must still complete through the FIFO, without becoming an
-    // application permission block or changing this healthy parent's previous grants.
-    permission_web_send(&mut test, id, ClientId::new(2));
-    test.wait_for_executor(id);
-    loop {
-        let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
-        if let PluginInstruction::RequestPermissions {
-            plugin_id,
-            instance_id,
-            client_id,
-            permissions,
-        } = instruction
-        {
-            test.bridge
-                .request_permissions(
-                    plugin_id,
-                    instance_id,
-                    client_id,
-                    permissions,
-                    shutdown.clone(),
-                )
-                .unwrap();
-            break;
-        }
-    }
-    assert!(test.bridge.permission_requests.is_empty());
-    permission_web_completion(&mut test, id, ClientId::new(2), 1);
-    requests.activate(&mut test.bridge, ClientId::new(1));
-    assert_eq!(test.bridge.web.status().unwrap(), before);
-    test.bridge.unload_plugin(id).unwrap();
-}
-
-#[test]
-fn web_startup_permission_selected_initializer_wait_freezes_deadline_and_grant_publishes() {
-    use yinz_types::web::ApplicationPhase as Phase;
-    let (mut test, id, mut requests) = permission_web_fixture_with_prerequisites(false);
-    assert_eq!(
-        test.bridge.web.status().unwrap().phase,
-        Phase::PermissionBlocked
-    );
-    assert!(test.bridge.web.selected(id).is_some());
-    assert_eq!(test.bridge.permission_requests.len(), 1);
-    let starts = test.bridge.next_load_id;
-    test.bridge.web.paused(true);
-    requests.activate(&mut test.bridge, ClientId::new(1));
-    test.bridge.web.paused(false);
-    // Both real initializing recipients have joined. Crossing deadlines with the controlled
-    // monotonic input cannot cancel their undecided permission obligation or add a load.
-    assert_eq!(
-        test.bridge
-            .web
-            .pulse(std::time::Instant::now() + Duration::from_secs(120)),
-        crate::web_startup::Action::None
-    );
-    let token = *test.bridge.permission_requests.keys().next().unwrap();
-    test.bridge
-        .answer_permissions(
-            token,
-            PermissionStatus::Granted,
-            None,
-            tokio::sync::mpsc::channel(1).0,
-        )
-        .unwrap();
-    test.wait_for_executor(id);
-    requests.activate(&mut test.bridge, ClientId::new(1));
-    assert!(test.bridge.web.status().unwrap().ready());
-    assert_eq!(test.bridge.next_load_id, starts);
-    assert_eq!(test.bridge.web.status().unwrap().attempts, 1);
-    test.bridge.unload_plugin(id).unwrap();
-}
-
-#[test]
 fn attachment_generation_delayed_registration_and_cleanup_preserve_live_plugin() {
     use yinz_types::render_negotiation::AttachmentGeneration;
     let mut test = TestBridge::new();
@@ -10587,140 +8602,6 @@ fn attachment_generation_delayed_registration_and_cleanup_preserve_live_plugin()
     assert!(token.load(Ordering::Acquire));
     assert!(!test.bridge.plugin_map.lock().unwrap().contains(plugin, b));
     assert_eq!(test.instance_id(plugin, c), sibling_instance);
-}
-
-#[test]
-fn attachment_generation_shared_render_starts_empty_and_keeps_deferred_prints_and_cursor() {
-    use yinz_types::render_negotiation::AttachmentGeneration;
-    let mut test = TestBridge::new();
-    let plugin = PluginId::new(1);
-    let c = ClientId::for_attachment(2, AttachmentGeneration([3; 16]));
-    let a = ClientId::for_attachment(1, AttachmentGeneration([1; 16]));
-    let b = ClientId::for_attachment(1, AttachmentGeneration([2; 16]));
-    let owners = test.bridge.senders.session.clone();
-    owners.register_attachment(c);
-    owners.register_attachment(a);
-    test.connect(&[c, a]);
-    let mut context = test.attachment_context(1,c,r#"
-        (yinz-declare-pane)
-        (define runs 0)
-        (define gates (list (yinz-deferred) (yinz-deferred)))
-        (define loads 0)
-        (define old-done #f)
-        (define (load _) (set! loads (+ loads 1)))
-        (define (update event)
-          (when (and (hash? event) (hash-contains? event "CustomMessage"))
-            (yinz-resolve! (cadr gates) #t)) #f)
-        (define (render rows cols)
-          (cond ((= 2 (hash-ref (yinz-command "GetPluginIds") "client_id")) "other")
-                (else
-                  (set! runs (+ runs 1))
-                  (cond ((= runs 1) (yinz-command (hash "ShowCursor" '(1 1))) "old")
-                        ((= runs 2) (display "old-part")
-                         (yinz-then (car gates) (lambda (_)
-                           (display "-late") (set! old-done #t) (error "old render"))))
-                        (else
-                         (display "fresh")
-                         (yinz-resolve! (car gates) #t)
-                         (yinz-then (cadr gates) (lambda (_)
-                            (unless (and old-done (= loads 1)) (error "lost old continuation or reloaded"))
-                            (display "-late") (yinz-command (hash "ShowCursor" '(3 1))) "-done")))))))
-    "#);
-    context
-        .plugin_config
-        .initial_userspace_configuration
-        .insert("shared", "true");
-    test.load(context).unwrap();
-    test.bridge.shared_plugin_ids.insert(plugin);
-    let draw = |test: &TestBridge, actor, settle| {
-        let (send, recv) = std::sync::mpsc::channel();
-        test.bridge
-            .plugin_executor
-            .execute_for_plugin(plugin, move |_, map, _| {
-                let running = map
-                    .lock()
-                    .unwrap()
-                    .get_running_plugin(plugin, None)
-                    .unwrap();
-                let mut running = running.lock().unwrap();
-                if settle {
-                    running.env_mut().client_id = actor;
-                    running
-                        .update(&Event::CustomMessage("finish".into(), String::new()))
-                        .unwrap();
-                }
-                send.send(render_plugin_for_clients(plugin, &mut running, &[actor]).unwrap())
-                    .unwrap();
-            });
-        recv.recv_timeout(rv::default_timeout()).unwrap()
-    };
-    let cursor = |test: &TestBridge| {
-        test.receiver::<ScreenInstruction>()
-            .try_iter()
-            .filter_map(|(msg, _)| match msg {
-                ScreenInstruction::ShowPluginCursor(_, owner, position) => Some((owner, position)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let text = |assets: Vec<PluginRenderAsset>, owner| {
-        assert_eq!(assets[0].client_id, c);
-        assert_eq!(assets[0].bytes, b"other");
-        assert_eq!(assets[1].client_id, owner);
-        String::from_utf8(assets[1].bytes.clone()).unwrap()
-    };
-    assert_eq!(text(draw(&test, a, false), a), "old");
-    assert_eq!(cursor(&test), vec![(a, Some((1, 1)))]);
-    assert_eq!(text(draw(&test, a, false), a), "old");
-    assert_eq!(cursor(&test), vec![(a, Some((1, 1)))]);
-    owners.retire_attachment(a);
-    // The retained viewport still contains "old". No asset for it may
-    // be emitted, while the other live recipient keeps rendering.
-    let retired = draw(&test, a, false);
-    assert_eq!(retired.len(), 1);
-    assert_eq!(retired[0].client_id, c);
-    assert_eq!(retired[0].bytes, b"other");
-    owners.register_attachment(b);
-    test.bridge.add_client(b).unwrap();
-    test.wait_for_executor(plugin);
-    assert_eq!(text(draw(&test, b, false), b), "");
-    assert!(cursor(&test).is_empty());
-    let fresh = text(draw(&test, b, true), b);
-    assert_eq!(fresh, "fresh-late-done");
-    assert_eq!(cursor(&test), vec![(b, Some((3, 1)))]);
-    // The map owner is always considered for a render, even when the
-    // last viewer has left and only a watcher of its viewport remains.
-    owners.retire_attachment(c);
-    assert!(draw(&test, c, false).is_empty());
-    let still_live = draw(&test, b, false);
-    assert_eq!(still_live.len(), 1);
-    assert_eq!(still_live[0].client_id, b);
-    assert_eq!(still_live[0].bytes, fresh.as_bytes());
-    let mut grid = yinz_terminal::panes::grid::Grid::new(
-        5,
-        20,
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        false,
-        false,
-        true,
-        true,
-        false,
-    );
-    vte::Parser::new().advance(&mut grid, fresh.as_bytes());
-    assert_eq!(
-        grid.as_character_lines()[0]
-            .iter()
-            .map(|c| c.character)
-            .collect::<String>()
-            .trim_end(),
-        "fresh-late-done"
-    );
 }
 
 fn pane_render_gate_messages(test: &TestBridge) -> Vec<bool> {
@@ -10803,186 +8684,11 @@ fn pane_render_report_gate_follows_subscribers_and_forgets_history_on_close() {
     test.bridge.unload_plugin(plugin).unwrap();
 }
 
-/// Pass the request owned by a real, opened strider pane to a host callback
-/// fixture while its loader is held on the executor.
-pub(crate) fn with_open_picker(
-    cwd: PathBuf,
-    command: yinz_types::pick::PickCommand,
-    check: impl FnOnce(yinz_types::pick::PickRequest),
-) {
-    let mut test = TestBridge::new();
-    let client = ClientId::new(1);
-    test.connect(&[client]);
-    let caller = PluginId::new(99);
-    let context = test.peer_context(99, 1, "idle");
-    test.load(context).unwrap();
-    let instance = test.instance_id(caller, client);
-    let finder = test.bridge.next_plugin_id();
-    test.bridge.plugin_executor.register_plugin(finder);
-    let release = test.hold_executor(finder);
-    test.bridge
-        .pick_command(caller, instance, Some(1), client, cwd, command)
-        .unwrap();
-    assert_eq!(
-        test.bridge.panes.lock().unwrap().surface(finder),
-        Some(Surface::Pane)
-    );
-    let pending = &test.bridge.picks[&finder];
-    assert_eq!(pending.pane, Some(PaneId::Plugin(finder)));
-    let request = pending.request.clone();
-    test.bridge
-        .pick_command(
-            caller,
-            instance,
-            Some(1),
-            client,
-            PathBuf::new(),
-            yinz_types::pick::PickCommand::Cancel {
-                request_id: "one".into(),
-                timeout: false,
-            },
-        )
-        .unwrap();
-    release.send(()).unwrap();
-    test.settle(finder);
-    check(request);
-}
-
 fn probe_client() -> ClientId {
     ClientId::for_attachment(
         2,
         yinz_types::render_negotiation::AttachmentGeneration([13; 16]),
     )
-}
-#[test]
-fn reply_verification_bridge_both_faults() {
-    for f in rv::BOTH {
-        let mut test = TestBridge::new();
-        let w = test.witness();
-        let client = probe_client();
-        test.connect(&[client]);
-        let id = PluginId::new(7);
-        let context = test.attachment_context(
-            7,
-            client,
-            r#"
-(yinz-declare-pane)
-(define (load config)
- (define ids (yinz-command "GetPluginIds"))
- (when (and (= (hash-ref ids "plugin_id") 7) (= (hash-ref ids "client_id") 2))
-  (yinz-command (hash "SetSelectable" #f))))"#,
-        );
-        w.inject(f, Cmd::GetPluginIds, |o| o.at("Load"));
-        test.load(context).unwrap();
-        test.wait_for_executor(id);
-        let instance = test.instance_id(id, client);
-        let effects = test.receiver::<ScreenInstruction>().try_iter().filter(|(i, _)| {
-            matches!(i, ScreenInstruction::SetSelectable(PaneId::Plugin(p), false) if *p == id)
-        }).count();
-        assert_eq!(effects, 1);
-        let panic =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(test))).unwrap_err();
-        let r = w.snapshot();
-        r.completed();
-        let o = r.fault(f, panic);
-        assert_eq!(
-            (o.site().plugin, o.site().instance, o.site().actor, o.thread),
-            (id, instance, client, r.id("slot:0"))
-        );
-        r.id("disposer");
-    }
-}
-
-#[test]
-fn implicit_bridge_drop_collects_held_named_worker_after_mismatch() {
-    let mut test = TestBridge::new();
-    let w = test.witness();
-    let client = probe_client();
-    test.connect(&[client]);
-    let id = PluginId::new(8);
-    let context = test.attachment_context(
-        8,
-        client,
-        r#"
-(yinz-register-workers (hash "probe" (lambda (name payload)
- (define ids (yinz-command "GetPluginIds"))
- (when (and (= (hash-ref ids "plugin_id") 8) (= (hash-ref ids "client_id") 2))
-   (yinz-post-plugin "verified" "bridge")))))
-(define (load config) (yinz-post-worker "probe" "start" ""))"#,
-    );
-    w.inject(rv::Fault::Model, Cmd::GetPluginIds, |o| {
-        o.at("Job") && o.role == "worker:probe"
-    });
-    test.load(context).unwrap();
-    test.wait_for_executor(id);
-    let prior = test.owner().wait(|r| r.first.is_some() && r.has("idle"));
-    let worker = prior.id("worker:probe");
-    let slot = prior.id("slot:0");
-    let disposer = prior.id("disposer");
-    let o = prior.one(Cmd::GetPluginIds, "Job");
-    assert_eq!(o.thread, worker);
-    let (parent, instance, workers) = {
-        let p = test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(id, Some(client))
-            .unwrap();
-        let p = p.lock().unwrap();
-        (
-            p.generation().unwrap(),
-            p.instance_id,
-            p.env().workers.as_ref().unwrap().generations().unwrap(),
-        )
-    };
-    assert_eq!(
-        (
-            o.site().plugin,
-            o.site().actor,
-            o.site().instance,
-            o.site().parent
-        ),
-        (id, client, instance, Some(parent))
-    );
-    assert_eq!(workers, [o.site().generation.unwrap()]);
-    let markers = test
-        .receiver::<PluginInstruction>()
-        .try_iter()
-        .filter(|(i, _)| {
-            matches!(i, PluginInstruction::PluginReply(p,c,g,Event::CustomMessage(n,b),_)
-            if (*p,*c,*g) == (id,client,parent) && n == "verified" && b == "bridge")
-        })
-        .count();
-    assert_eq!(markers, 1);
-    test.collection.after_slot = Some(slot);
-    w.hold_worker("probe", test.owner().hold(worker, None));
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let _fixture = test;
-    }))
-    .unwrap_err();
-    let r = w.snapshot();
-    r.held(worker);
-    assert_eq!(r.first, prior.first);
-    assert_eq!(r.fault(rv::Fault::Model, panic), o);
-    assert_eq!(r.finished, Some(std::thread::current().id()));
-    assert!(r.disconnected);
-    assert_ne!(slot, disposer);
-    assert_ne!(disposer, std::thread::current().id());
-    assert!(r.marked(disposer, "sole map") && r.marked(disposer, "map dropped"));
-    assert!(r.marked(worker, "cancelled") && r.marked(worker, "worker returned"));
-    assert!(r
-        .events
-        .iter()
-        .any(|e| matches!(e,rv::Event::Started(t,by) if *t==worker && *by==disposer)));
-    assert!(r
-        .events
-        .iter()
-        .any(|e| matches!(e,rv::Event::Send(t,"worker exit",true) if *t==worker)));
-    for t in [slot, disposer, worker] {
-        assert_eq!(r.joined(t), Some(true))
-    }
-    assert_eq!(r.errors.len(), 1);
 }
 
 #[test]
@@ -11049,635 +8755,6 @@ fn owned_cli_pipe_records_command_output_and_unblock() {
             );
         }
     }
-}
-
-#[test]
-fn actor_call_pane_budget() {
-    let limit = 96 * 1024 * 1024;
-    assert_eq!(54 + 6 * 16_777_207, limit);
-    assert!(26 + 6 * 16_777_207 + 1 < limit);
-    for pane in [true, false] {
-        for owned_steel in [false, true] {
-            check_configuration(pane, 3, owned_steel);
-        }
-    }
-}
-
-fn check_prior_configuration(pane: bool) {
-    // The exact-fit Describe needs the extension negotiated with xtask's retained worker.
-    check_configuration(pane, 16_777_207, true);
-}
-
-fn check_configuration(pane: bool, escapes: usize, owned_steel: bool) {
-    let mut test = TestBridge::new();
-    let id = PluginId::new(392);
-    let client = ClientId::new(1);
-    test.connect(&[client]);
-    let declaration = if pane { "(yinz-declare-pane)" } else { "" };
-    let source = format!(
-        r#"
-        {declaration}
-        (define checked #f)
-        (define original yinz-pane-declared?)
-        (define (verify config)
-          (unless (and (equal? (hash-keys->list config) (list "x"))
-                       (equal? (hash-ref config "x") (make-string {escapes} (integer->char 27))))
-            (error "configuration changed")))
-        (set! yinz-pane-declared? (lambda (config)
-          (verify config)
-          (set! checked #t)
-          (original config)))
-        (define (load config)
-          (unless (and checked %yinz-pane-sealed) (error "missing declaration check"))
-          (verify config)
-          (yinz-command (hash "Subscribe" '("CustomMessage")))
-          (void))
-        (define (render rows cols) "intact")"#
-    );
-    let mut context = test.context(392, 1, &source);
-    context.owned_steel = owned_steel;
-    // The original pane Invoke spends 46 bytes on its envelope at exactly 96 MiB.
-    let configuration =
-        PluginUserConfiguration::new(BTreeMap::from([("x".into(), "\u{1b}".repeat(escapes))]));
-    let scanned = yinz_steel::manifest::pane_declaration(&source)
-        .unwrap()
-        .applies(configuration.inner());
-    assert_eq!(scanned, pane);
-    assert_eq!(test.bridge.panes.lock().unwrap().scanned(id), Some(scanned));
-    context.plugin_config.initial_userspace_configuration = configuration;
-    test.load(context).unwrap();
-    let instance = test.instance_id(id, client);
-    let instructions: Vec<_> = test
-        .receiver::<PluginInstruction>()
-        .try_iter()
-        .map(|(i, _)| i)
-        .collect();
-    assert!(instructions.iter().any(|i| matches!(i, PluginInstruction::PluginSubscribedToEvents(plugin, owner, events, _, token, ..)
-        if (*plugin,*owner,*token)==(id,client,instance) && events.contains(&EventType::CustomMessage))));
-    let generation = instructions
-        .iter()
-        .find_map(|i| match i {
-            PluginInstruction::PluginTick(plugin, owner, generation)
-                if (*plugin, *owner) == (id, client) =>
-            {
-                Some(*generation)
-            },
-            _ => None,
-        })
-        .expect("scheduled initial tick");
-    let (tx, rx) = std::sync::mpsc::channel();
-    test.bridge
-        .plugin_executor
-        .execute_for_plugin(id, move |_, map, _| {
-            let running = map
-                .lock()
-                .unwrap()
-                .get_running_plugin(id, Some(client))
-                .unwrap();
-            let mut running = running.lock().unwrap();
-            assert_eq!(running.instance_id, instance);
-            assert_eq!(running.generation(), Some(generation));
-            assert!(!running.is_unavailable());
-            assert_eq!(running.has_area(), pane);
-            assert_eq!(
-                running.env().surface,
-                if pane {
-                    Surface::Pane
-                } else {
-                    Surface::Headless
-                }
-            );
-            assert_eq!(running.plugin_tick().unwrap(), pane);
-            assert!(!running.plugin_tick().unwrap());
-            if pane {
-                assert_eq!(running.render(5, 20).unwrap(), b"intact");
-            }
-            tx.send(()).unwrap();
-        });
-    rx.recv_timeout(yinz_test_support::default_timeout())
-        .unwrap();
-    test.bridge.unload_plugin(id).unwrap();
-}
-
-#[test]
-fn pane_load_preserves_prior_configuration() {
-    check_prior_configuration(true);
-}
-
-#[test]
-fn headless_load_preserves_prior_configuration() {
-    check_prior_configuration(false);
-}
-
-#[test]
-fn typed_deferred_load_publishes_only_after_successful_delivery() {
-    use yinz_types::web::{ApplicationPhase, SiteHandle};
-    for success in [true, false] {
-        let mut test = TestBridge::new();
-        let client = ClientId::new(1);
-        test.connect(&[client]);
-        let plugin = custom_web_plugin(
-            &test,
-            r#"
-            (define gate (yinz-deferred))
-            (define (load config)
-              (request-grants)
-              (yinz-command (hash "HttpPublish" (hash "path" "/" "content_type" "text/plain; charset=utf-8" "body" "partial")))
-              gate)
-            (define (pipe message)
-              (if (equal? (hash-ref message "name") "resolve")
-                  (yinz-resolve! gate #t)
-                  (yinz-reject! gate "load rejected"))
-              #f)"#,
-        );
-        let site = SiteHandle::default();
-        test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
-        let mut requests = crate::web_requests::WebRequests::new(
-            Some(yinz_bus::web::WebPluginParams {
-                plugin,
-                site: site.clone(),
-                application: Default::default(),
-            }),
-            &test.bridge.web,
-        );
-        requests.activate(&mut test.bridge, client);
-        let id = test.bridge.web.target().unwrap();
-        test.finish_reload(id);
-        let generation = test.bridge.web.selected(id).unwrap();
-        let current = site.current().unwrap();
-        assert_eq!(
-            (current.plugin_id, current.generation),
-            (Some(id), generation)
-        );
-        assert_eq!(current.pages["/"].bytes.as_ref(), b"partial");
-        let before = test.bridge.web.status().unwrap();
-        assert_eq!(before.phase, ApplicationPhase::Loading);
-        assert_eq!(before.generation, Some(generation));
-        test.pipe(id, if success { "resolve" } else { "reject" });
-        test.wait_for_executor(id);
-        let after = test.bridge.web.status().unwrap();
-        assert_eq!(after.ready(), success);
-        assert_eq!(
-            (after.target, after.load, after.attempts),
-            (Some(id), before.load, 1)
-        );
-        if success {
-            assert_eq!(after.generation, Some(generation));
-            assert_eq!(test.bridge.web.selected(id), Some(generation));
-        } else {
-            assert!(test
-                .receiver::<PluginInstruction>()
-                .try_iter()
-                .any(|(i, _)| matches!(i,
-                PluginInstruction::PluginFailed { plugin_id, generation:Some(g), error, .. }
-                if plugin_id == id && g == generation && error.contains("load rejected"))));
-        }
-        test.bridge.unload_plugin(id).unwrap();
-    }
-}
-
-#[test]
-fn typed_worker_ops_name_limits() {
-    use crate::background_worker::tests::Observations;
-    use crate::plugin_process::PluginProcess;
-    let names = (0..16)
-        .map(|i| match i {
-            0 => "a".into(),
-            1 => "é".repeat(64),
-            _ => format!("worker-{i}"),
-        })
-        .collect::<Vec<_>>();
-    let source = |names: &[String]| {
-        format!(
-            r#"
-        (set! yinz-worker-names (lambda () (list {})))
-        (define (load config) (yinz-command (hash "Subscribe" (list "CustomMessage"))))"#,
-            names
-                .iter()
-                .map(|name| format!("{name:?}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        )
-    };
-    let mut env = crate::test_env::test_env();
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("list.scm");
-    let valid = source(&names);
-    std::fs::write(&path, &valid).unwrap();
-    env.plugin_config.path = path.clone();
-    let mut steel = PluginProcess::new(&valid, &path, env, Default::default()).unwrap();
-    assert_eq!(steel.worker_names().unwrap(), names);
-    drop(steel);
-
-    let mut test = TestBridge::new();
-    let client = ClientId::new(1);
-    test.connect(&[client]);
-    let mut too_many = names;
-    too_many.push("extra".into());
-    for (index, list) in [
-        too_many,
-        vec!["ok".into(), String::new()],
-        vec!["ok".into(), "x".repeat(129)],
-        vec!["ok".into(), format!("{}x", "é".repeat(64))],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let context = test.context(393 + index as u32, 1, &source(&list));
-        let id = context.plugin_id;
-        let path = context.plugin_config.path.clone();
-        let observations = Observations::new(&path);
-        let error = test.load(context).unwrap_err();
-        let reason = "a Steel plugin supports up to 16 workers with names of 1–128 bytes";
-        assert_eq!(
-            format!("{error:#}"),
-            format!(
-                "failed to start the script plugin at '{}': {reason}",
-                path.display()
-            )
-        );
-        observations.no_more();
-        assert!(test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(id, None)
-            .is_none());
-        assert!(!test
-            .receiver::<PluginInstruction>()
-            .try_iter()
-            .any(|(i, _)| matches!(
-                i,
-                PluginInstruction::PluginSubscribedToEvents(..) | PluginInstruction::PluginTick(..)
-            )));
-        let (tx, rx) = std::sync::mpsc::channel();
-        test.bridge
-            .plugin_executor
-            .execute_for_plugin(id, move |_, _, _| {
-                tx.send(crate::plugin_process::runtime_count()).unwrap()
-            });
-        assert_eq!(rx.recv_timeout(rv::default_timeout()).unwrap(), 0);
-    }
-    let context = test.context(
-        400,
-        1,
-        r#"(yinz-register-workers (hash "ok" (lambda (a b) #f))) (define (load c) (void))"#,
-    );
-    let observations = Observations::new(&context.plugin_config.path);
-    test.load(context).unwrap();
-    observations.spawned();
-    drop(observations);
-    test.bridge.unload_plugin(PluginId::new(400)).unwrap();
-}
-
-#[test]
-fn describe_shape_precedes_roster_limits() {
-    use crate::background_worker::tests::Observations;
-    use crate::plugin_process::describe_observation::{observe, Event as Report};
-    let _owner = rv::direct().expect("direct owner");
-    let dir = tempdir().unwrap();
-    let path = dir.path().canonicalize().unwrap().join("roster.scm");
-    let before = crate::plugin_process::runtime_count();
-    for (body, valid) in [
-        (r#"'("z" "é" "a" "é" "z")"#, true),
-        (r#"(list "" #f)"#, false),
-        (
-            r#"(append (map (lambda (i) "x") (range 17)) (list #f))"#,
-            false,
-        ),
-    ] {
-        let source = format!("(set! yinz-worker-names (lambda () {body}))");
-        std::fs::write(&path, &source).unwrap();
-        let mut env = crate::test_env::test_env();
-        env.plugin_config.path = path.clone();
-        env.plugin_config.location = RunPluginLocation::File(path.clone());
-        let client = env.client_id;
-        let spawns = Observations::new(&path);
-        let (sent, received) = std::sync::mpsc::channel();
-        let _guard = observe(&path, move |c, g, active, event| {
-            if matches!(
-                event,
-                Report::Names | Report::Describe(_) | Report::Invoke(_)
-            ) {
-                sent.send((c, g, active, event)).unwrap();
-            }
-        });
-        let mut plugin =
-            crate::plugin_process::PluginProcess::new(&source, &path, env, Default::default())
-                .unwrap();
-        let generation = plugin.generation();
-        let result = plugin.worker_names();
-        if valid {
-            assert_eq!(result.unwrap(), ["z", "é", "a", "é", "z"]);
-        } else {
-            let error = result.unwrap_err();
-            assert_eq!(error.to_string(), "reading Steel worker names");
-            assert_eq!(
-                error
-                    .downcast_ref::<serde_json::Error>()
-                    .unwrap()
-                    .to_string(),
-                "invalid type: boolean \x60false\x60, expected a string"
-            );
-        }
-        plugin.dispose_with_cleanup(false);
-        assert_eq!(
-            received.try_iter().collect::<Vec<_>>(),
-            [(client, generation, true, Report::Names)]
-        );
-        assert_eq!(crate::plugin_process::runtime_count(), before);
-        spawns.no_more();
-    }
-}
-
-fn strict_peer(test: &TestBridge, context: &mut LoadingContext, caps: &str) -> std::path::PathBuf {
-    let dir = test._dirs[0].path().canonicalize().unwrap();
-    let path = dir.join("v1_peer.py");
-    std::fs::write(&path, include_str!("v1_peer.py")).unwrap();
-    let script = dir.join("v1_peer");
-    yinz_test_support::write_warm_script(&script, &format!(r#"exec python3 -I -B "$0.py" {caps}"#));
-    context.strict_peer = Some(script);
-    path.with_extension("log")
-}
-
-fn wire_ops(log: &std::path::Path) -> Vec<String> {
-    std::fs::read_to_string(log)
-        .unwrap()
-        .lines()
-        .filter_map(|line| {
-            let m: serde_json::Value = serde_json::from_str(line).unwrap();
-            let op = &m.get("Call")?["operation"];
-            Some(
-                op.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| op.as_object().unwrap().keys().next().unwrap().clone()),
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn v1_render_assets_distinguish_unchanged_empty_and_tick() {
-    use yinz_types::internal_ids::AttachmentGeneration;
-    let mut test = TestBridge::new();
-    let plugin = PluginId::new(1);
-    let a = ClientId::for_attachment(1, AttachmentGeneration([1; 16]));
-    let b = ClientId::for_attachment(2, AttachmentGeneration([2; 16]));
-    test.bridge.senders.session.register_attachment(a);
-    test.bridge.senders.session.register_attachment(b);
-    test.connect(&[a, b]);
-    let mut context = test.attachment_context(1, a, "(yinz-declare-pane)");
-    context
-        .plugin_config
-        .initial_userspace_configuration
-        .insert("shared", "true");
-    let log = strict_peer(&test, &mut context, "render");
-    test.load(context).unwrap();
-    test.bridge.shared_plugin_ids.insert(plugin);
-    let draw = || {
-        let (tx, rx) = std::sync::mpsc::channel();
-        test.bridge
-            .plugin_executor
-            .execute_for_plugin(plugin, move |_, map, _| {
-                let instance = map
-                    .lock()
-                    .unwrap()
-                    .get_running_plugin(plugin, None)
-                    .unwrap();
-                let mut p = instance.lock().unwrap();
-                tx.send((
-                    p.generation().unwrap(),
-                    render_plugin_for_clients(plugin, &mut p, &[a, b]).unwrap(),
-                ))
-                .unwrap();
-            });
-        rx.recv_timeout(rv::default_timeout()).unwrap()
-    };
-    let (g, old) = draw();
-    assert_eq!(old.len(), 2);
-    assert_eq!(old[0].bytes, b"prior A");
-    assert_eq!(old[1].bytes, b"prior B");
-    let (_, assets) = draw();
-    assert_eq!(assets.len(), 1);
-    assert_eq!(assets[0].plugin_id, plugin);
-    assert_eq!(assets[0].client_id, b);
-    assert!(assets[0].bytes.is_empty());
-    let screen = test.receiver::<ScreenInstruction>();
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    test.bridge.plugin_tick(plugin, g + 1, shutdown.clone());
-    test.settle(plugin);
-    assert!(!screen
-        .try_iter()
-        .any(|(msg, _)| matches!(msg, ScreenInstruction::PluginBytes(_))));
-    test.bridge.plugin_tick(plugin, g, shutdown);
-    test.settle(plugin);
-    let output: Vec<_> = screen
-        .try_iter()
-        .filter_map(|(msg, _)| {
-            if let ScreenInstruction::PluginBytes(bytes) = msg {
-                Some(bytes)
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert_eq!(output.len(), 1);
-    assert_eq!(output[0].len(), 1);
-    assert_eq!(output[0][0].plugin_id, plugin);
-    assert_eq!(output[0][0].client_id, a);
-    assert_eq!(output[0][0].bytes, b"settled\n\rA");
-    let ops = wire_ops(&log);
-    assert!(
-        ops.ends_with(
-            &["Render", "Render", "Render", "Render", "Tick", "Render", "Render"].map(String::from)
-        ),
-        "{ops:?}"
-    );
-}
-
-#[test]
-fn v1_cached_pipe_refusal_and_instance_completion() {
-    let mut test = TestBridge::new();
-    let client = probe_client();
-    test.connect(&[client]);
-    let plugin = PluginId::new(41);
-    let mut context = test.attachment_context(41, client, "(void)");
-    let run = RunPlugin {
-        location: context.plugin_config.location.clone(),
-        ..Default::default()
-    };
-    let log = strict_peer(&test, &mut context, "");
-    test.bridge.loading_plugins.insert((plugin, run));
-    test.bridge.cache_plugin_events(plugin);
-    test.pipe(plugin, "A");
-    test.pipe(plugin, "B");
-    assert!(test.bridge.pending_pipes.has_recipient(plugin));
-    test.load(context).unwrap();
-    let before = wire_ops(&log);
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    test.bridge
-        .apply_cached_events_and_resizes_for_plugin(plugin, shutdown)
-        .unwrap();
-    test.settle(plugin);
-    let mut failures = test.pipe_failures();
-    failures.sort();
-    assert_eq!(failures, ["A", "B"]);
-    assert!(!test.bridge.pending_pipes.has_recipient(plugin));
-    assert_eq!(wire_ops(&log), before);
-}
-
-#[test]
-fn v1_pipe_refusal_never_reaches_the_runner() {
-    let mut test = TestBridge::new();
-    let mut ctx = test.context(43, 1, "(void)");
-    let plugin = ctx.plugin_id;
-    let log = strict_peer(&test, &mut ctx, "");
-    test.load(ctx).unwrap();
-    let before = wire_ops(&log);
-    for name in ["first", "second"] {
-        test.pipe(plugin, name);
-        test.settle(plugin);
-        assert_eq!(test.pipe_failures(), [name]);
-        assert!(!test.bridge.pending_pipes.has_recipient(plugin));
-    }
-    assert_eq!(wire_ops(&log), before);
-}
-
-#[test]
-fn v1_stable_worker_names_and_routing() {
-    let mut test = TestBridge::new();
-    let context = test.context(
-        62,
-        1,
-        r#"
-        (yinz-register-workers (hash "first" (lambda (n p) #f) "second" (lambda (n p) #f)))
-        (set! yinz-worker-names (lambda () '("first" "second" "first")))"#,
-    );
-    let id = context.plugin_id;
-    test.load(context).unwrap();
-    let running = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(id, None)
-        .unwrap();
-    let workers = running.lock().unwrap().env().workers.clone().unwrap();
-    let gens = workers.generations().unwrap();
-    assert_eq!(gens.len(), 2);
-    assert_ne!(gens[0], gens[1]);
-    for name in ["first", "second"] {
-        workers
-            .post(name, ClientId::new(1), "job".into(), "payload".into())
-            .unwrap();
-    }
-    assert!(workers
-        .post("third", ClientId::new(1), "job".into(), String::new())
-        .is_err());
-    test.bridge.unload_plugin(id).unwrap();
-    drop(running);
-    drop(test);
-    assert!(workers.generations().unwrap().is_empty());
-}
-
-#[test]
-fn v1_palette_capability_registration_and_delivery() {
-    use yinz_types::command_palette::{Command, Message};
-    use yinz_types::data::{PermissionType, PluginCommand};
-    let mut test = TestBridge::new();
-    let client = ClientId::new(1);
-    test.connect(&[client]);
-    let mut context = test.context(63, 1, "(void)");
-    let id = context.plugin_id;
-    let log = strict_peer(&test, &mut context, "");
-    test.load(context).unwrap();
-    let running = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(id, None)
-        .unwrap();
-    let mut instance = running.lock().unwrap();
-    let generation = instance.generation().unwrap();
-    *instance.env().permissions.lock().unwrap() =
-        Some(HashSet::from([PermissionType::ReadApplicationState]));
-    let register = PluginCommand::CommandPalette(Command::Register {
-        id: "action".into(),
-        title: "Action".into(),
-        registration: "test".into(),
-        static_actions: true,
-    });
-    let result = crate::yinz_exports::run_plugin_command(instance.env_mut(), register);
-    assert!(format!("{:#}", result.err().unwrap()).contains("capability palette"));
-    drop(instance);
-    let before = wire_ops(&log);
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    test.bridge.plugin_palette(
-        yinz_bus::command_palette::Delivery {
-            owner: yinz_bus::command_palette::Owner {
-                plugin_id: id,
-                generation,
-                client_id: Some(client),
-            },
-            client,
-            message: Message::Disconnect,
-            active: None,
-        },
-        shutdown,
-    );
-    test.settle(id);
-    assert_eq!(wire_ops(&log), before);
-    assert!(!running.lock().unwrap().is_disposed());
-}
-
-#[test]
-fn v1_web_capability_publication_delivery_and_pending() {
-    use yinz_types::data::{PermissionType, PluginCommand};
-    let mut test = TestBridge::new();
-    let id = PluginId::new(64);
-    test.bridge.web = crate::web_host::WebHost::new(Some(Default::default()));
-    test.bridge.web.set_target(Some(id));
-    test.connect(&[ClientId::new(1)]);
-    let mut context = test.context(64, 1, "(void)");
-    let log = strict_peer(&test, &mut context, "");
-    test.load(context).unwrap();
-    let running = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(id, None)
-        .unwrap();
-    let mut instance = running.lock().unwrap();
-    let generation = instance.generation().unwrap();
-    assert_eq!(test.bridge.web.selected(id), None);
-    *instance.env().permissions.lock().unwrap() =
-        Some(HashSet::from([PermissionType::RunCommands]));
-    let publish = PluginCommand::HttpAssets {
-        prefix: "/".into(),
-        directory: "static".into(),
-    };
-    let result = crate::yinz_exports::run_plugin_command(instance.env_mut(), publish);
-    assert!(format!("{:#}", result.err().unwrap()).contains("capability web"));
-    drop(instance);
-    let before = wire_ops(&log);
-    let (_, mut rx) = web_transport_request(&test, id, generation, 1, "/api/test");
-    test.settle(id);
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        yinz_types::web::WebReply::Unavailable { .. }
-    ));
-    assert_eq!(wire_ops(&log), before);
-    assert!(running
-        .lock()
-        .unwrap()
-        .env()
-        .web_pending
-        .lock()
-        .unwrap()
-        .is_empty());
 }
 
 #[test]
@@ -11854,102 +8931,6 @@ fn live_cached_claim_order() {
     }
 }
 
-#[test]
-fn foreign_drop_disposes_only_retired_generation() {
-    use crate::{
-        plugin_process::{generations, PluginProcess},
-        test_env::{notification, queued, test_env},
-    };
-    let test = TestBridge::new();
-    let id = PluginId::new(1);
-    let client = ClientId::new(1);
-    let executor = &test.bridge.plugin_executor;
-    executor.register_plugin(id);
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    assert!(executor.execute_for_plugin_tagged(
-        id,
-        "two generations",
-        false,
-        move |senders, _, _| {
-            let baseline = generations();
-            let make = |source| {
-                let mut env = test_env();
-                env.senders = senders.clone();
-                let mut p = PluginProcess::new(
-                    source,
-                    std::path::Path::new("instance.scm"),
-                    env,
-                    Arc::default(),
-                )
-                .unwrap();
-                p.load(&Default::default(), true).unwrap();
-                p
-            };
-            let old = make(r#"(define (render r c) "old")"#);
-            let new = make(r#"(define (render r c) "survivor")"#);
-            let mut both = baseline.clone();
-            assert!(both.insert(old.generation()));
-            assert!(both.insert(new.generation()));
-            assert_eq!(generations(), both);
-            for g in [old.generation(), new.generation()] {
-                assert!(queued(g, client, Event::InputReceived).claim().is_some());
-            }
-            tx.send((std::thread::current().id(), baseline, both, old, new))
-                .unwrap();
-        }
-    ));
-    let (owner, baseline, both, old, mut survivor) =
-        rx.recv_timeout(rv::default_timeout()).unwrap();
-    assert_ne!(owner, std::thread::current().id());
-    let retired = old.generation();
-    let live = survivor.generation();
-    drop(old);
-    let messages = test.receiver::<PluginInstruction>();
-    let deadline = Instant::now() + rv::default_timeout();
-    let (plugin, generation) = loop {
-        if let PluginInstruction::PluginDispose(plugin, generation) = messages
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap()
-            .0
-        {
-            break (plugin, generation);
-        }
-    };
-    assert_eq!((plugin, generation), (id, retired));
-    assert!(
-        matches!(notification(retired,client,Event::InputReceived),PluginInstruction::PluginEvent(_,_,g,_) if g==retired)
-    );
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    assert!(
-        executor.execute_for_plugin_tagged(id, "before dispose", false, move |_, _, _| {
-            assert_eq!(owner, std::thread::current().id());
-            assert_eq!(generations(), both);
-            tx.send(()).unwrap();
-        })
-    );
-    rx.recv_timeout(rv::default_timeout()).unwrap();
-    test.bridge.plugin_dispose(plugin, generation);
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    assert!(
-        executor.execute_for_plugin_tagged(id, "after dispose", false, move |_, _, _| {
-            let mut expected = baseline.clone();
-            expected.insert(live);
-            assert_eq!(generations(), expected);
-            assert!(queued(live, client, Event::InputReceived).claim().is_some());
-            assert_eq!(survivor.render(5, 40).unwrap(), b"survivor");
-            survivor.dispose_with_cleanup(true);
-            drop(survivor);
-            assert_eq!(generations(), baseline);
-            tx.send(std::thread::current().id()).unwrap();
-        })
-    );
-    assert_eq!(rx.recv_timeout(rv::default_timeout()).unwrap(), owner);
-    assert!(!messages
-        .try_iter()
-        .any(|(i, _)| matches!(i, PluginInstruction::PluginDispose(..))));
-    executor.unregister_plugin(id);
-}
-
 pub(super) struct WatchdogGate {
     pub armed: tokio::sync::oneshot::Sender<Duration>,
     pub start: tokio::sync::oneshot::Receiver<()>,
@@ -11962,130 +8943,6 @@ pub(super) fn watchdog(cancel: &Arc<AtomicBool>) -> Option<WatchdogGate> {
         .lock()
         .unwrap()
         .remove(&(Arc::as_ptr(cancel) as usize))
-}
-
-#[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn active_unload_watchdog_retires_call() {
-    use crate::plugin_process::{
-        describe_observation::{self, Event as Phase},
-        peer::{removed, Gate, Trace},
-    };
-    let mut test = TestBridge::new();
-    let id = PluginId::new(1);
-    let client = ClientId::new(1);
-    let context=test.context(1,1,r#"
-        (yinz-declare-pane)
-        (define (load config) (yinz-command (hash "Subscribe" (list "BeforeClose" "InputReceived"))))
-        (define (update event) (yinz-command "GetPluginIds") #f)
-        (define (unload) (yinz-command "GetPluginIds"))"#);
-    let cancel = context.cancel.clone();
-    let path = context.plugin_config.path.canonicalize().unwrap();
-    let trace = Trace::default();
-    let gate = Gate::new(&trace, &path);
-    let (tx, rx) = crossbeam::channel::bounded(1);
-    let (done, disposed) = crossbeam::channel::bounded(1);
-    let _hook = describe_observation::observe(&path, move |_, g, _, event| match event {
-        Phase::Interrupted => {
-            let _ = tx.try_send(g);
-        },
-        Phase::Disposed => {
-            removed(g);
-            done.send((g, std::thread::current().id())).unwrap();
-        },
-        _ => {},
-    });
-    test.load(context).unwrap();
-    let (running, subscriptions) = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin_and_subscriptions(id, client)
-        .unwrap();
-    assert!(subscriptions
-        .lock()
-        .unwrap()
-        .contains(&EventType::BeforeClose));
-    let (generation, tripped) = {
-        let plugin = running.lock().unwrap();
-        assert!(Arc::ptr_eq(&cancel, &plugin.env().cancel));
-        (
-            plugin.generation().unwrap(),
-            plugin.env().cancel_tripped.clone(),
-        )
-    };
-    assert!(!test
-        .bridge
-        .loading_plugins
-        .iter()
-        .any(|(pid, _)| *pid == id));
-    let (armed, ready) = tokio::sync::oneshot::channel();
-    let (go, start) = tokio::sync::oneshot::channel();
-    let (expired, fired) = tokio::sync::oneshot::channel();
-    assert!(WATCHDOGS
-        .lock()
-        .unwrap()
-        .insert(
-            Arc::as_ptr(&cancel) as usize,
-            WatchdogGate {
-                armed,
-                start,
-                expired
-            }
-        )
-        .is_none());
-    gate.enable();
-    let (tx, failed) = crossbeam::channel::bounded(1);
-    assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
-        id,
-        "active update",
-        false,
-        move |_, _, _| {
-            let result = running.lock().unwrap().update(&Event::InputReceived);
-            tx.send((result.is_err(), std::thread::current().id()))
-                .unwrap();
-        }
-    ));
-    gate.wait();
-    test.bridge.unload_plugin(id).unwrap();
-    assert!(!test.bridge.plugin_map.lock().unwrap().contains(id, client));
-    let rt = yinz_bus::global_async_runtime::get_tokio_runtime();
-    let grace = rt.block_on(async {
-        tokio::time::timeout(rv::default_timeout(), ready)
-            .await
-            .unwrap()
-            .unwrap()
-    });
-    assert_eq!(grace, Duration::from_secs(3));
-    assert!(!cancel.load(Ordering::Acquire));
-    assert!(!tripped.load(Ordering::Acquire));
-    go.send(()).unwrap();
-    rt.block_on(async {
-        tokio::time::timeout(rv::default_timeout(), fired)
-            .await
-            .unwrap()
-            .unwrap()
-    });
-    assert!(cancel.load(Ordering::Acquire));
-    assert_eq!(rx.recv_timeout(rv::default_timeout()).unwrap(), generation);
-    assert!(tripped.load(Ordering::Acquire));
-    gate.reaped();
-    drop(gate);
-    let (error, owner) = failed.recv_timeout(rv::default_timeout()).unwrap();
-    assert!(error);
-    assert_eq!(
-        disposed.recv_timeout(rv::default_timeout()).unwrap(),
-        (generation, owner)
-    );
-    test.owner()
-        .wait(|r| r.marked(owner, "plugin unregistered"));
-    assert!(!test.bridge.plugin_executor.registered(id));
-    trace.check(
-        generation,
-        &["Describe", "DescribeNames", "Load", "Update"],
-        3,
-    );
 }
 
 #[test]
@@ -12851,4 +9708,320 @@ fn queued_compact_tooltip(first: &str, disconnect: bool) {
         .bridge
         .cached_events_for_pending_plugins
         .contains_key(&replacement));
+}
+
+pub(crate) fn with_open_picker(
+    cwd: PathBuf,
+    command: yinz_types::pick::PickCommand,
+    check: impl FnOnce(yinz_types::pick::PickRequest),
+) {
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let caller = PluginId::new(99);
+    let context = test.peer_context(99, 1, "idle");
+    test.load(context).unwrap();
+    let instance = test.instance_id(caller, client);
+    let finder = test.bridge.next_plugin_id();
+    test.bridge.plugin_executor.register_plugin(finder);
+    let release = test.hold_executor(finder);
+    test.bridge
+        .pick_command(caller, instance, Some(1), client, cwd, command)
+        .unwrap();
+    assert_eq!(
+        test.bridge.panes.lock().unwrap().surface(finder),
+        Some(Surface::Pane)
+    );
+    let pending = &test.bridge.picks[&finder];
+    assert_eq!(pending.pane, Some(PaneId::Plugin(finder)));
+    let request = pending.request.clone();
+    test.bridge
+        .pick_command(
+            caller,
+            instance,
+            Some(1),
+            client,
+            PathBuf::new(),
+            yinz_types::pick::PickCommand::Cancel {
+                request_id: "one".into(),
+                timeout: false,
+            },
+        )
+        .unwrap();
+    release.send(()).unwrap();
+    test.settle(finder);
+    check(request);
+}
+
+fn strict_peer(
+    test: &mut TestBridge,
+    id: u32,
+    client: ClientId,
+    pane: bool,
+) -> (LoadingContext, PathBuf) {
+    let dir = test._dirs[0].path().canonicalize().unwrap();
+    let caps = if pane { "render" } else { "" };
+    let path = dir.join("v1_peer.py");
+    std::fs::write(&path, include_str!("v1_peer.py")).unwrap();
+    let script = dir.join("v1_peer");
+    yinz_test_support::write_warm_script(&script, &format!(r#"exec python3 -I -B "$0.py" {caps}"#));
+    let declaration = if pane { "pane" } else { "" };
+    std::fs::write(
+        dir.join("plugin.kdl"),
+        format!(
+            r#"runner "exec"
+command "./v1_peer"
+{declaration}
+"#
+        ),
+    )
+    .unwrap();
+    let config = test
+        .bridge
+        .select_plugin(&RunPlugin {
+            location: RunPluginLocation::File(dir),
+            ..Default::default()
+        })
+        .unwrap();
+    (
+        test.selected_context(id, client, config, pane),
+        path.with_extension("log"),
+    )
+}
+
+fn wire_ops(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let m: serde_json::Value = serde_json::from_str(line).unwrap();
+            let op = &m.get("Call")?["operation"];
+            Some(
+                op.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| op.as_object().unwrap().keys().next().unwrap().clone()),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn v1_render_assets_distinguish_unchanged_empty_and_tick() {
+    use yinz_types::internal_ids::AttachmentGeneration;
+    let mut test = TestBridge::new();
+    let plugin = PluginId::new(1);
+    let a = ClientId::for_attachment(1, AttachmentGeneration([1; 16]));
+    let b = ClientId::for_attachment(2, AttachmentGeneration([2; 16]));
+    test.bridge.senders.session.register_attachment(a);
+    test.bridge.senders.session.register_attachment(b);
+    test.connect(&[a, b]);
+    let (mut context, log) = strict_peer(&mut test, 1, a, true);
+    context
+        .plugin_config
+        .initial_userspace_configuration
+        .insert("shared", "true");
+    test.load(context).unwrap();
+    test.bridge.shared_plugin_ids.insert(plugin);
+    let draw = || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        test.bridge
+            .plugin_executor
+            .execute_for_plugin(plugin, move |_, map, _| {
+                let instance = map
+                    .lock()
+                    .unwrap()
+                    .get_running_plugin(plugin, None)
+                    .unwrap();
+                let mut p = instance.lock().unwrap();
+                tx.send((
+                    p.generation().unwrap(),
+                    render_plugin_for_clients(plugin, &mut p, &[a, b]).unwrap(),
+                ))
+                .unwrap();
+            });
+        rx.recv_timeout(rv::default_timeout()).unwrap()
+    };
+    let (g, old) = draw();
+    assert_eq!(old.len(), 2);
+    assert_eq!(old[0].bytes, b"prior A");
+    assert_eq!(old[1].bytes, b"prior B");
+    let (_, assets) = draw();
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0].plugin_id, plugin);
+    assert_eq!(assets[0].client_id, b);
+    assert!(assets[0].bytes.is_empty());
+    let screen = test.receiver::<ScreenInstruction>();
+    let (shutdown, _) = tokio::sync::mpsc::channel(1);
+    test.bridge.plugin_tick(plugin, g + 1, shutdown.clone());
+    test.settle(plugin);
+    assert!(!screen
+        .try_iter()
+        .any(|(msg, _)| matches!(msg, ScreenInstruction::PluginBytes(_))));
+    test.bridge.plugin_tick(plugin, g, shutdown);
+    test.settle(plugin);
+    let output: Vec<_> = screen
+        .try_iter()
+        .filter_map(|(msg, _)| {
+            if let ScreenInstruction::PluginBytes(bytes) = msg {
+                Some(bytes)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].len(), 1);
+    assert_eq!(output[0][0].plugin_id, plugin);
+    assert_eq!(output[0][0].client_id, a);
+    assert_eq!(output[0][0].bytes, b"settled\n\rA");
+    let ops = wire_ops(&log);
+    assert!(
+        ops.ends_with(
+            &["Render", "Render", "Render", "Render", "Tick", "Render", "Render"].map(String::from)
+        ),
+        "{ops:?}"
+    );
+}
+
+#[test]
+fn v1_cached_pipe_refusal_and_instance_completion() {
+    let mut test = TestBridge::new();
+    let client = probe_client();
+    test.connect(&[client]);
+    let plugin = PluginId::new(41);
+    let (context, log) = strict_peer(&mut test, 41, client, false);
+    let run = RunPlugin {
+        location: context.plugin_config.location.clone(),
+        ..Default::default()
+    };
+    test.bridge.loading_plugins.insert((plugin, run));
+    test.bridge.cache_plugin_events(plugin);
+    test.pipe(plugin, "A");
+    test.pipe(plugin, "B");
+    assert!(test.bridge.pending_pipes.has_recipient(plugin));
+    test.load(context).unwrap();
+    let before = wire_ops(&log);
+    let (shutdown, _) = tokio::sync::mpsc::channel(1);
+    test.bridge
+        .apply_cached_events_and_resizes_for_plugin(plugin, shutdown)
+        .unwrap();
+    test.settle(plugin);
+    let mut failures = test.pipe_failures();
+    failures.sort();
+    assert_eq!(failures, ["A", "B"]);
+    assert!(!test.bridge.pending_pipes.has_recipient(plugin));
+    assert_eq!(wire_ops(&log), before);
+}
+
+#[test]
+fn v1_pipe_refusal_never_reaches_the_runner() {
+    let mut test = TestBridge::new();
+    let (ctx, log) = strict_peer(&mut test, 43, ClientId::new(1), false);
+    let plugin = ctx.plugin_id;
+    test.load(ctx).unwrap();
+    let before = wire_ops(&log);
+    for name in ["first", "second"] {
+        test.pipe(plugin, name);
+        test.settle(plugin);
+        assert_eq!(test.pipe_failures(), [name]);
+        assert!(!test.bridge.pending_pipes.has_recipient(plugin));
+    }
+    assert_eq!(wire_ops(&log), before);
+}
+
+#[test]
+fn v1_palette_capability_registration_and_delivery() {
+    use yinz_types::command_palette::{Command, Message};
+    use yinz_types::data::{PermissionType, PluginCommand};
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let (context, log) = strict_peer(&mut test, 63, client, false);
+    let id = context.plugin_id;
+    test.load(context).unwrap();
+    let running = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, None)
+        .unwrap();
+    let mut instance = running.lock().unwrap();
+    let generation = instance.generation().unwrap();
+    *instance.env().permissions.lock().unwrap() =
+        Some(HashSet::from([PermissionType::ReadApplicationState]));
+    let register = PluginCommand::CommandPalette(Command::Register {
+        id: "action".into(),
+        title: "Action".into(),
+        registration: "test".into(),
+        static_actions: true,
+    });
+    let result = crate::yinz_exports::run_plugin_command(instance.env_mut(), register);
+    assert!(format!("{:#}", result.err().unwrap()).contains("capability palette"));
+    drop(instance);
+    let before = wire_ops(&log);
+    let (shutdown, _) = tokio::sync::mpsc::channel(1);
+    test.bridge.plugin_palette(
+        yinz_bus::command_palette::Delivery {
+            owner: yinz_bus::command_palette::Owner {
+                plugin_id: id,
+                generation,
+                client_id: Some(client),
+            },
+            client,
+            message: Message::Disconnect,
+            active: None,
+        },
+        shutdown,
+    );
+    test.settle(id);
+    assert_eq!(wire_ops(&log), before);
+    assert!(!running.lock().unwrap().is_disposed());
+}
+
+#[test]
+fn v1_web_capability_publication_delivery_and_pending() {
+    use yinz_types::data::{PermissionType, PluginCommand};
+    let mut test = TestBridge::new();
+    let id = PluginId::new(64);
+    test.bridge.web = crate::web_host::WebHost::new(Some(Default::default()));
+    test.bridge.web.set_target(Some(id));
+    test.connect(&[ClientId::new(1)]);
+    let (context, log) = strict_peer(&mut test, 64, ClientId::new(1), false);
+    test.load(context).unwrap();
+    let running = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, None)
+        .unwrap();
+    let mut instance = running.lock().unwrap();
+    let generation = instance.generation().unwrap();
+    assert_eq!(test.bridge.web.selected(id), None);
+    *instance.env().permissions.lock().unwrap() =
+        Some(HashSet::from([PermissionType::RunCommands]));
+    let publish = PluginCommand::HttpAssets {
+        prefix: "/".into(),
+        directory: "static".into(),
+    };
+    let result = crate::yinz_exports::run_plugin_command(instance.env_mut(), publish);
+    assert!(format!("{:#}", result.err().unwrap()).contains("capability web"));
+    drop(instance);
+    let before = wire_ops(&log);
+    let (_, mut rx) = web_transport_request(&test, id, generation, 1, "/api/test");
+    test.settle(id);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        yinz_types::web::WebReply::Unavailable { .. }
+    ));
+    assert_eq!(wire_ops(&log), before);
+    assert!(running
+        .lock()
+        .unwrap()
+        .env()
+        .web_pending
+        .lock()
+        .unwrap()
+        .is_empty());
 }

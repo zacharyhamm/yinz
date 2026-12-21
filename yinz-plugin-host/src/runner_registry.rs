@@ -1,4 +1,5 @@
 //! One immutable selection table per load, including any named workers.
+use crate::plugin_process::client::runner::Payload;
 use crate::plugin_process::{Recipe, RunnerSpec};
 use std::{
     ffi::OsString,
@@ -7,7 +8,6 @@ use std::{
 };
 use yinz_config::config::PluginRunners;
 use yinz_runtime::errors::prelude::*;
-use yinz_steel::runner_client::Payload;
 
 const MANIFEST_REASON: &str = "\nReason: ";
 
@@ -38,8 +38,6 @@ impl Default for RunnerRegistry {
 }
 
 pub(crate) enum Input {
-    #[cfg(test)]
-    Steel(Arc<str>),
     Exec {
         program: PathBuf,
         args: Vec<OsString>,
@@ -150,10 +148,6 @@ impl RunnerRegistry {
         }
     }
 
-    #[cfg(test)]
-    pub fn steel(&self, source: Arc<str>, path: &Path) -> Result<RunnerSpec> {
-        self.resolve("steel", path, Input::Steel(source), &[])
-    }
     pub fn resolve(
         &self,
         name: &str,
@@ -162,8 +156,6 @@ impl RunnerRegistry {
         required: &'static [&'static str],
     ) -> Result<RunnerSpec> {
         let (program, args, env, payload) = match (name, input) {
-            #[cfg(test)]
-            ("steel", Input::Steel(source)) => return Ok(crate::steel::spec(source, path)),
             ("steel", _) => bail!("runner steel is retired. Select a v1 runner in plugin.kdl"),
             (
                 "exec",

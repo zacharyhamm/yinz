@@ -48,9 +48,7 @@ impl<T: Transport> Wire<T> {
         let Some(HostMessage::Hello(hello)) = receive(&mut io)? else {
             return Err(Error::wire("expected Hello"));
         };
-        if hello.validate().map_err(Error::wire)? {
-            return Err(Error::wire("native extension unsupported"));
-        }
+        hello.validate().map_err(Error::wire)?;
         let mut capabilities = P::CAPABILITIES.names();
         if workers {
             capabilities.extend(["workers", "describe", "describe-names"].map(String::from));

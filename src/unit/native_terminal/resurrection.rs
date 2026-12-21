@@ -1389,7 +1389,7 @@ keybinds { normal { bind "Ctrl Alt p" { ToggleCommandPalette; }; }; }
         .arg(&f.layout)
         .args(["attach", "source", "--create"])
         // SDK builtins run only from a server that verified its own executable.
-        .env_remove("YINZ_COMPILATION_WORKER")
+        .env_remove("YINZ_TEST_WORKER_BINARY")
         .env_remove("YINZ_TEST_WORKER_GENERATION");
     let (mut child, mut terminal) = super::index::ansi_client(&mut command);
     let mut parser = vte::Parser::new();

@@ -112,14 +112,13 @@ fn worker_snapshot_survives_source_writes_and_replacement_until_runner_exit() {
 }
 
 #[test]
-fn v1_retained_worker_and_history_have_distinct_owners() {
+fn v1_retained_worker_is_a_private_copy() {
     use std::os::unix::fs::MetadataExt;
     let run = TestRun::new().unwrap();
     let binary = std::env::current_exe().unwrap();
     let main = run.retain_worker(&binary).unwrap();
-    let history = run.retain_reference(&binary, "steel_history").unwrap();
-    assert_ne!(main, history);
-    for worker in [&main, &history] {
+    {
+        let worker = &main;
         let m = worker.symlink_metadata().unwrap();
         assert!(m.is_file());
         assert!(std::fs::read_to_string(worker.with_extension("receipt"))
@@ -128,8 +127,8 @@ fn v1_retained_worker_and_history_have_distinct_owners() {
     }
     assert_ne!(
         main.metadata().unwrap().ino(),
-        history.metadata().unwrap().ino()
+        binary.metadata().unwrap().ino()
     );
     drop(run);
-    assert!(!main.exists() && !history.exists());
+    assert!(!main.exists());
 }

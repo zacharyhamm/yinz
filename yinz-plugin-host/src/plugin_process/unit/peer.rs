@@ -1,5 +1,7 @@
 //! Real host deliveries to the independent public v1 fixture.
+use super::client::Observation;
 use super::*;
+use crate::plugin_process::client::runner::Payload;
 use crate::{
     reply_verifier as rv,
     test_env::{notification, queued, test_env},
@@ -7,8 +9,6 @@ use crate::{
 };
 use serde_json::json;
 use std::sync::atomic::AtomicUsize;
-use yinz_steel::runner_client::Payload;
-use yinz_steel::worker::Observation;
 use yinz_types::{
     data::PermissionType, input::layout::PluginUserConfiguration,
     render_negotiation::AttachmentGeneration,
@@ -438,29 +438,18 @@ impl CleanupProbe {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pending_unload_grace_retires_process() {
     capture_history();
-    for (steel, expire_clock) in [(false, true), (false, false), (true, true), (true, false)] {
+    for expire_clock in [true, false] {
         let direct = rv::direct().unwrap();
         let witness = direct.witness();
         witness.watch(&[CommandType::GetPluginIds]);
         let dir = tempfile::tempdir().unwrap();
-        let path = if steel {
-            path(&dir).with_extension("scm")
-        } else {
-            path(&dir)
-        };
+        let path = path(&dir);
         let trace = Trace::default();
         let gate = Gate::new(&trace, &path);
         let mut env = test_env();
         env.resolved_source_path = Some(path.clone());
-        let mut plugin = if steel {
-            PluginProcess::new(r#"
-                (define (unload) (yinz-deferred))
-                (define cache yinz-agent-cache-event)
-                (set! yinz-agent-cache-event (lambda (event) (yinz-command "GetPluginIds") (cache event)))
-            "#, &path, env, Arc::default()).unwrap()
-        } else {
-            PluginProcess::start(spec(&path, "host-pending"), env, Arc::default()).unwrap()
-        };
+        let mut plugin =
+            PluginProcess::start(spec(&path, "host-pending"), env, Arc::default()).unwrap();
         let g = plugin.generation();
         let actor = ClientId::for_attachment(3, AttachmentGeneration([4; 16]));
         let reply = queued(g, actor, Event::InputReceived);
@@ -471,7 +460,7 @@ fn pending_unload_grace_retires_process() {
         let (interrupted, rx) = crossbeam::channel::bounded(1);
         let events = Arc::new(Mutex::new(vec![]));
         plugin.cleanup_probe = Some(CleanupProbe {
-            label: if steel { "Steel" } else { "fixture" },
+            label: "fixture",
             expire_clock,
             start,
             interrupted,
@@ -498,7 +487,7 @@ fn pending_unload_grace_retires_process() {
         }
         drop(plugin);
         removed(g);
-        if !steel {
+        {
             let history = history(&path);
             assert!(history.contains("unloading fixture plugin"), "{history}");
             assert!(!history.contains("Steel"), "{history}");
@@ -530,6 +519,7 @@ fn pending_unload_grace_retires_process() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod registry {
     use super::*;
+    use crate::plugin_process::client::runner::with_startup_probe;
     use crate::runner_registry::{Input, RunnerRegistry};
     use std::{
         ffi::OsString,
@@ -543,7 +533,6 @@ pub(crate) mod registry {
         process::{Command, Stdio},
     };
     use yinz_config::config::Config;
-    use yinz_steel::runner_client::with_startup_probe;
 
     const KEY: &str = "custom\nrunner";
     fn peer() -> PathBuf {
@@ -623,13 +612,6 @@ pub(crate) mod registry {
             .unwrap()
             .to_string()
             .contains("missing"));
-        assert!(registry
-            .resolve(KEY, root, Input::Steel("".into()), &[])
-            .is_err());
-        assert!(matches!(
-            registry.steel("".into(), root).unwrap().recipe,
-            Recipe::Steel(_)
-        ));
         assert!(selected(&registry, Path::new("relative")).is_err());
         for exec in [false, true] {
             let spec = command(root, &peer(), "registry-ok", None, exec);
@@ -728,29 +710,6 @@ pub(crate) mod registry {
             for exec in [false, true] {
                 success(root, &peer(), &peer(), None, exec);
             }
-        });
-    }
-    #[test]
-    fn plugin_runners_strict_steel_inheritance() {
-        isolated(|cwd, root| {
-            let path = root.join("entry.data");
-            let mut env = test_env();
-            env.strict_peer = Some(peer());
-            let spec = RunnerRegistry::default()
-                .steel("module".into(), &path)
-                .unwrap();
-            let mut plugin = PluginProcess::start(spec, env, Arc::default()).unwrap();
-            let entry = read(cwd.join("steel-entry.json"));
-            assert_eq!(entry["cwd"], json!(cwd));
-            assert_eq!(entry["id"], "inherited-id");
-            assert_eq!(entry["key"], "inherited-key");
-            assert_eq!(entry["sentinel"], "inherited");
-            assert_eq!(
-                read(root.join("observed.json"))["init"]["plugin"]["generation"],
-                plugin.generation()
-            );
-            plugin.dispose_with_cleanup(false);
-            success(root, &peer(), &peer(), None, false);
         });
     }
 
@@ -1012,7 +971,7 @@ pub(crate) mod registry {
                 );
                 let bytes = writes.lock().unwrap();
                 let hello = v::CODEC
-                    .encode_json(&v::HostMessage::Hello(v::Hello::new(false)))
+                    .encode_json(&v::HostMessage::Hello(v::Hello::default()))
                     .unwrap();
                 assert!(hello.starts_with(&bytes));
                 if !matches!(mode, "registry-closed" | "registry-exit") {
@@ -1216,7 +1175,7 @@ pub(crate) mod registry {
 }
 
 #[test]
-fn slow_host_command_preserves_steel_wording_and_manifest_tag() {
+fn slow_host_command_preserves_manifest_tag() {
     capture_history();
     let env = test_env();
     let marker = env.log_identity();
@@ -1231,7 +1190,7 @@ fn slow_host_command_preserves_steel_wording_and_manifest_tag() {
     assert_eq!(
         lines,
         [
-            format!("{marker} Steel host command {command} took 1s"),
+            format!("{marker} plugin host command {command} took 1s"),
             format!("{marker} [fixture:/tools/entry.data] host command {command} took 2s"),
         ]
     );

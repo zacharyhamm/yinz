@@ -70,13 +70,6 @@ pub(crate) struct Permissions {
 }
 
 impl Permissions {
-    #[cfg(test)]
-    pub fn requested(&self) -> Option<Vec<PermissionType>> {
-        self.active
-            .as_ref()
-            .map(|request| request.permissions.clone())
-    }
-
     pub fn enqueue(&mut self, mut request: Request) -> Result<()> {
         if self.stopped {
             bail!(CANCELLED_BY_HOST);

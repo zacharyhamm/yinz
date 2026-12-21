@@ -104,8 +104,8 @@ fn public_exchange_round_trips() {
 }
 
 #[test]
-fn public_steel_compatible_exchange_round_trips() {
-    round_trip(FrameExchange::spawn_steel_compatible);
+fn public_ordered_exchange_round_trips() {
+    round_trip(FrameExchange::spawn_ordered);
 }
 
 fn round_trip(spawn: fn(Command, FrameCodec) -> Result<FrameExchange, SetupError>) {

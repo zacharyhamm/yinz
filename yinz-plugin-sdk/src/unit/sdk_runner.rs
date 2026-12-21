@@ -403,6 +403,7 @@ mod native {
             Some("paneless") => return Ok(run(super::peers::Placement::<false>)?),
             Some("load-error") => return Ok(run(super::peers::Marker("fail:failed load".into()))?),
             Some("idle") => return Ok(run(super::peers::Marker("idle".into()))?),
+            Some("web-restart") => return Ok(run(super::peers::WebRestart)?),
             Some("marker") => return Ok(run(super::peers::Marker(env::args().nth(2).unwrap()))?),
             Some(
                 mode @ ("peer-failure" | "hold" | "owned" | "crash" | "claims" | "layout-import"),

@@ -120,7 +120,7 @@ fn reply_value(command: &PluginCommand, reply: Option<super::runtime_parity::Rep
             // full contents without making the current compact transport part of the fixture.
             if matches!(command, PluginCommand::GetPaneGitProbe { .. }) && value.is_object() {
                 for field in ["metadata", "config"] {
-                    value[field] = json!(yinz_steel::binary::decode(&value[field])
+                    value[field] = json!(yinz_types::compact_bytes::decode(&value[field])
                         .expect("valid Git probe bytes in reference reply"));
                 }
             }

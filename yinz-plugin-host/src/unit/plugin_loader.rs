@@ -42,7 +42,6 @@ fn builtin_resolution_loader() {
             let runner = registry.select(&mut config, None).unwrap();
             let prepared = read(&config, runner.as_ref());
             assert_eq!(prepared.path, Path::new("test-fixture"));
-            assert!(prepared.source.is_none() && prepared.guard.is_none());
             assert!(runner.resolved_source_path(&prepared.path).is_none());
             assert_eq!(
                 prepared.declaration,
@@ -74,7 +73,6 @@ fn builtin_resolution_loader() {
             let runner = registry.select(&mut config, None).unwrap();
             let prepared = read(&config, runner.as_ref());
             assert_eq!(prepared.path, Path::new(tag));
-            assert!(prepared.source.is_none() && prepared.guard.is_none());
             assert!(runner.resolved_source_path(&prepared.path).is_none());
             assert!(matches!(
                 runner.spec(&prepared, &registry).unwrap().recipe,

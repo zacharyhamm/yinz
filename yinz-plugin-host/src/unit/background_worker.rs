@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_runtime::channels::{self, SenderWithContext};
 use yinz_test_support::Watched;
-use yinz_types::data::{CommandType, PermissionStatus, PermissionType};
+use yinz_types::data::CommandType;
 use yinz_types::render_negotiation::AttachmentGeneration;
 
 const CLIENT: ClientId = ClientId::new(1);
@@ -285,11 +285,10 @@ pub(crate) struct Live {
     pub(crate) tag: String,
     pub(crate) generation: u64,
     pub(crate) actor: ClientId,
-    pub(crate) other: ClientId,
     parent: PluginEnv,
     used: Arc<AtomicUsize>,
-    instructions: Inbox<PluginInstruction>,
-    screen: Inbox<ScreenInstruction>,
+    _instructions: Inbox<PluginInstruction>,
+    _screen: Inbox<ScreenInstruction>,
     gate: PauseGate,
 }
 
@@ -301,24 +300,12 @@ impl Drop for Live {
 
 pub(crate) const A_BYTES: usize = POST_OVERHEAD + 17 + 31;
 pub(crate) const B_BYTES: usize = POST_OVERHEAD + 23 + 43;
-pub(crate) const BOTH: usize = A_BYTES + B_BYTES;
 
 impl Live {
-    pub(crate) fn new(source: &str) -> Self {
-        Self::with_transport(source, false)
-    }
-
-    pub(crate) fn with_transport(source: &str, native: bool) -> Self {
-        Self::start(source, native, None)
-    }
-    fn start(
-        source: &str,
-        native: bool,
-        trace: Option<&crate::plugin_process::peer::Trace>,
-    ) -> Self {
+    pub(crate) fn start(source: &str, trace: Option<&crate::plugin_process::peer::Trace>) -> Self {
         LazyLock::force(&INSTALL);
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap().join("worker.scm");
+        let path = dir.path().canonicalize().unwrap().join("worker.kdl");
         std::fs::write(&path, source).unwrap();
         let task = Task::with_parent(if trace.is_some() {
             next_generation().unwrap()
@@ -326,20 +313,15 @@ impl Live {
             0
         });
         let _trace = trace.map(|t| t.observe(&path));
-        let spec = if trace.is_some() {
-            crate::plugin_process::peer::spec(&path, "host-worker")
-        } else {
-            crate::steel::spec(source.into(), &path)
-        };
+        let spec = { crate::plugin_process::peer::spec(&path, "host-worker") };
         let observations = Observations::new(&path);
         let mut env = crate::test_env::test_env();
-        env.owned_steel = native;
-        env.plugin_config.path = path.with_file_name("configured.scm");
+        env.plugin_config.path = path.with_file_name("plugin.kdl");
         env.resolved_source_path = Some(path.clone());
         let identity = env.log_identity();
         let tag = format!(
             "{identity} [{}:{}]",
-            if trace.is_some() { "fixture" } else { "steel" },
+            "fixture",
             env.plugin_config.path.display()
         );
         let (tx, instructions) = channels::unbounded();
@@ -365,7 +347,7 @@ impl Live {
         task.owner.witness.watch(&[CommandType::GetPluginIds]);
         {
             let _scope = task.owner.scope();
-            task.workers.spawn("task".into(), spec, env, None).unwrap();
+            task.workers.spawn("task".into(), spec, env).unwrap();
         }
         observations.spawned();
         let generation = task.workers.generations().unwrap()[0];
@@ -381,11 +363,10 @@ impl Live {
             tag,
             generation,
             actor,
-            other,
             parent,
             used,
-            instructions,
-            screen,
+            _instructions: instructions,
+            _screen: screen,
             gate: Default::default(),
         }
     }
@@ -403,8 +384,12 @@ impl Live {
     }
 
     pub(crate) fn bind(&self) {
+        self.observations
+            .next(Step::Capture(true, "eval-out".into(), "eval-log".into()));
         self.enter(Step::Bind);
-        self.bound(false);
+        self.observations
+            .next(Step::Capture(false, "bind-out".into(), "bind-log".into()));
+        self.bound(true);
     }
 
     pub(crate) fn charge(&self, n: usize) {
@@ -427,44 +412,12 @@ impl Live {
         self.task.workers.send(self.generation, message);
     }
 
-    pub(crate) fn resolve(&self) {
-        self.send(Message::Event(
-            self.other,
-            Event::CustomMessage("done".into(), "".into()),
-            None,
-        ));
-    }
-
-    pub(crate) fn pause(&self) -> mpsc::Receiver<()> {
-        self.task
-            .workers
-            .pause_for_update(&self.gate)
-            .unwrap()
-            .pop()
-            .unwrap()
-    }
-
     pub(crate) fn turn(&mut self, busy: bool, waiting: usize, bytes: usize) {
         self.observations.next(Step::Turn { busy, waiting });
         self.charge(bytes);
         if busy {
             assert!(!self.task.owner.wait(|_| true).has("idle"));
         }
-    }
-
-    pub(crate) fn queue(&mut self) {
-        self.bind();
-        self.post("A");
-        self.enter(Step::Job("A".into()));
-        self.turn(true, 0, A_BYTES);
-        self.post("B");
-        self.turn(true, 1, BOTH);
-    }
-
-    pub(crate) fn successor(&self) {
-        let release = self.hold(Step::Job("B".into()));
-        self.charge(B_BYTES);
-        release.send(()).unwrap();
     }
 
     pub(crate) fn idle(&mut self) {
@@ -479,59 +432,6 @@ impl Live {
             .filter(|(_, line)| line.starts_with(&self.identity))
             .cloned()
             .collect()
-    }
-
-    pub(crate) fn lines(&self) -> Vec<String> {
-        self.records()
-            .into_iter()
-            .filter_map(|(level, line)| {
-                let body = line.strip_prefix(&self.tag)?.strip_prefix(' ')?;
-                assert_eq!(level, log::Level::Info);
-                Some(body.to_owned())
-            })
-            .collect()
-    }
-
-    pub(crate) fn failed(&mut self, reason: &str) {
-        let prefix = format!("{} Plugin worker task failed: ", self.identity);
-        // Steel diagnostics can span several records. The first line alone
-        // does not guarantee that the logger has received the cause yet.
-        LOGS.0
-            .wait_until("worker failure", rv::default_timeout(), |records| {
-                records
-                    .iter()
-                    .any(|(level, line)| *level == log::Level::Error && line.starts_with(&prefix))
-                    .then_some(())
-            });
-        let report = self.task.owner.wait(|r| r.has("worker failure logged"));
-        let records = self.records();
-        let errors: Vec<_> = records
-            .iter()
-            .filter(|(level, _)| *level == log::Level::Error)
-            .map(|(_, line)| line)
-            .collect();
-        assert!(
-            errors.first().is_some_and(|line| line.starts_with(&prefix)),
-            "{records:?}"
-        );
-        assert!(
-            errors.iter().any(|line| line.contains(reason)),
-            "{records:?}"
-        );
-        self.charge(0);
-        let error = self
-            .task
-            .workers
-            .post("task", self.actor, "late".into(), String::new())
-            .unwrap_err();
-        assert_eq!(error.root_cause().to_string(), "Plugin worker has stopped");
-        self.charge(0);
-        assert!(!report.has("idle"));
-        assert!(report.marked(report.id("worker:task"), "runtime removed"));
-        assert!(self.screen.try_iter().any(|(i,_)| matches!(
-            i, ScreenInstruction::UnsubscribePaneOutput(id,Some(g)) if g==self.generation && id==self.parent.plugin_id
-        )));
-        self.observations.no_more();
     }
 
     pub(crate) fn finish(self, live: bool) -> rv::Report {
@@ -567,254 +467,12 @@ impl Live {
     }
 }
 
-const SHADOWS: [&str; 3] = [
-    "",
-    "(define yinz-worker-pending #t)",
-    "(define yinz-worker-pending #f)",
-];
-
-fn deferred(shadow: &str, job: &str) -> Live {
-    Live::new(&format!(
-        r#"
-        {shadow}
-        (define gate (yinz-deferred))
-        (define settled #f)
-        (define poll yinz-async-poll)
-        (define (actor) (hash-ref (yinz-command "GetPluginIds") "client_id"))
-        (define (finish value)
-          (set! settled (actor))
-          (yinz-log "settled"))
-        (yinz-register-workers (hash "task" (lambda (name payload)
-          (if (equal? name "A")
-            (begin (yinz-log "A") (yinz-then {job} finish))
-            (if (and (equal? name "B") (equal? settled 2) (= (actor) 2))
-                (yinz-log "B") (error "wrong settlement"))))))
-        (yinz-register-worker-events (lambda (event)
-          (when (= (actor) 9) (yinz-log "event"))
-          (when (hash-contains? event "CustomMessage") (yinz-resolve! gate json-null))
-          #f))"#
-    ))
-}
-
-fn verify_drain(worker: &mut Live, scope: &str, via_event: bool) {
-    worker.successor();
-    worker.idle();
-    let lines = worker.lines();
-    if via_event {
-        assert_eq!(lines, ["A", "event", "settled", "B"]);
-    } else {
-        assert_eq!(lines, ["A", "settled", "B"]);
-    }
-    let r = worker.task.owner.snapshot();
-    let job = r.one(CommandType::GetPluginIds, "Job");
-    assert_eq!(job.callbacks, ["Job"]);
-    assert_eq!(job.site().actor, worker.actor);
-    let settlement = r.one(CommandType::GetPluginIds, scope);
-    assert_eq!(settlement.site().actor, worker.actor);
-    assert_eq!(settlement.site().generation, Some(worker.generation));
-    assert!(settlement.sequence < job.sequence);
-}
-
-#[test]
-fn typed_worker_ops_tick_drains_fifo() {
-    for shadow in SHADOWS {
-        let mut worker = deferred(
-            shadow,
-            r#"(begin
-            (set! yinz-async-poll (lambda ()
-              (set! yinz-async-poll poll)
-              (let ((dirty (poll)))
-                (%async-enqueue %async-actor #f (lambda () (yinz-resolve! gate json-null)))
-                dirty))) gate)"#,
-        );
-        worker.queue();
-        assert_eq!(worker.lines(), ["A"]);
-        worker.send(Message::Tick);
-        verify_drain(&mut worker, "Tick", false);
-        worker.finish(true);
-    }
-}
-
-#[test]
-fn typed_worker_ops_private_permission_drains_fifo() {
-    use crate::permissions::{Completion, Request};
-    use PermissionStatus::Granted;
-    for shadow in SHADOWS {
-        let mut w = deferred(shadow, r#"(yinz-wait-for-permissions (list "ReadFiles"))"#);
-        w.queue();
-        let permissions = vec![PermissionType::ReadFiles];
-        assert_eq!(
-            w.task.workers.permissions.lock().unwrap().requested(),
-            Some(permissions.clone())
-        );
-        let report = w.task.owner.snapshot();
-        let requests: Vec<_> = report
-            .events
-            .iter()
-            .filter_map(|e| match e {
-                rv::Event::Enqueue(key, ps) => Some((key, ps)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(requests.len(), 1);
-        let (key, ps) = requests[0];
-        assert_eq!(ps, "[ReadFiles]");
-        assert_eq!((key.generation, key.actor), (w.generation, w.actor));
-        assert!(!key.id.is_empty());
-        assert!(w.instructions.try_iter().any(|(msg, _)| matches!(
-            msg, PluginInstruction::RequestPermissions{client_id, permissions:ref p, ..}
-                if client_id==w.actor && p==&permissions
-        )));
-        w.task.workers.permission_answer(
-            &w.parent.senders,
-            w.parent.plugin_id,
-            w.actor,
-            &permissions,
-            Granted,
-        );
-        assert!(w.instructions.try_iter().any(
-            |(msg, _)| matches!(msg,PluginInstruction::PluginTick(_,client,0) if client==w.actor)
-        ));
-        w.send(Message::Event(
-            w.other,
-            Event::PermissionRequestResult(Granted),
-            None,
-        ));
-        w.turn(true, 1, BOTH);
-        assert_eq!(w.lines(), ["A", "event"]);
-        for (generation, id) in [(0, key.id.clone()), (w.generation, "wrong".into())] {
-            w.send(Message::Permission(Completion {
-                request: Request::new(generation, w.actor, permissions.clone(), id),
-                result: Ok(Granted),
-            }));
-            w.turn(true, 1, BOTH);
-            assert_eq!(w.lines(), ["A", "event"]);
-        }
-        assert!(w
-            .task
-            .workers
-            .take_permission_completions(&mut w.parent)
-            .unwrap()
-            .is_empty());
-        verify_drain(&mut w, "Permission", true);
-        let other = w.other;
-        let report = w.finish(true);
-        assert_eq!(
-            report
-                .one(CommandType::GetPluginIds, "Permission")
-                .request
-                .as_ref(),
-            Some(key)
-        );
-        assert_eq!(
-            report
-                .one(CommandType::GetPluginIds, "Event(PermissionRequestResult)")
-                .site()
-                .actor,
-            other
-        );
-    }
-}
-
-#[test]
-fn typed_worker_ops_pending_binding_fifo() {
-    for shadow in &SHADOWS[1..] {
-        let mut w = deferred(shadow, "gate");
-        w.queue();
-        assert_eq!(w.lines(), ["A"]);
-        w.resolve();
-        w.successor();
-        w.idle();
-        assert_eq!(w.lines(), ["A", "event", "settled", "B"]);
-        let report = w.finish(true);
-        assert_eq!(
-            report.one(CommandType::GetPluginIds, "Job").callbacks,
-            ["Job"]
-        );
-    }
-}
-
-#[test]
-fn typed_worker_ops_busy_bind_holds_first_post() {
-    let mut w = Live::new(
-        r#"
-        (define gate (yinz-deferred))
-        (yinz-register-workers (hash "task" (lambda (name payload)
-            (yinz-log name)
-            (if (equal? name "bootstrap") gate (void)))))
-        (define bind yinz-worker-bind)
-        (set! yinz-worker-bind (lambda (name)
-           (bind name) (yinz-worker-message "bootstrap" "")))
-        (yinz-register-worker-events (lambda (_) (yinz-resolve! gate json-null) #f))"#,
-    );
-    w.enter(Step::Bind);
-    w.bound(true);
-    w.post("A");
-    w.turn(true, 1, A_BYTES);
-    assert_eq!(w.lines(), ["bootstrap"]);
-    w.resolve();
-    w.enter(Step::Job("A".into()));
-    w.idle();
-    assert_eq!(w.lines(), ["bootstrap", "A"]);
-    w.finish(true);
-}
-
-#[test]
-fn typed_worker_ops_pause_and_resume() {
-    let mut w = deferred("", "gate");
-    w.queue();
-    let arrival = w.pause();
-    w.turn(true, 1, BOTH);
-    assert!(matches!(arrival.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    w.resolve();
-    let entry = w.hold(Step::Job("B".into()));
-    w.charge(B_BYTES);
-    assert!(matches!(arrival.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    entry.send(()).unwrap();
-    arrival.recv_timeout(rv::default_timeout()).unwrap();
-    w.charge(0);
-    assert_eq!(w.lines(), ["A", "event", "settled", "B"]);
-    w.post("B");
-    w.charge(B_BYTES);
-    w.observations.no_more();
-    w.gate.resume();
-    w.turn(false, 0, B_BYTES);
-    w.successor();
-    w.idle();
-    assert_eq!(w.lines(), ["A", "event", "settled", "B", "B"]);
-    w.finish(true);
-
-    for cancel in [true, false] {
-        let mut w = deferred("", "gate");
-        w.queue();
-        if cancel {
-            w.parent.cancel.store(true, Ordering::Release);
-            w.resolve();
-        } else {
-            w.send(Message::Exit);
-        }
-        w.task.owner.wait(|r| r.has("worker returned"));
-        w.charge(0);
-        assert_eq!(w.lines(), ["A"]);
-        w.observations.no_more();
-        w.finish(false);
-    }
-}
-
-impl Live {
-    pub(crate) fn resume_after(&self, arrival: mpsc::Receiver<()>) {
-        arrival.recv_timeout(rv::default_timeout()).unwrap();
-        self.charge(0);
-        self.gate.resume();
-    }
-}
-
 #[test]
 fn v1_partial_spawn_and_stop_join_all() {
     let task = Task::new();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().canonicalize().unwrap().join("worker.scm");
-    let source = r#"(yinz-register-workers (hash "task" (lambda (a b) #f)))"#;
+    let path = dir.path().canonicalize().unwrap().join("worker.kdl");
+    let source = "";
     std::fs::write(&path, source).unwrap();
     let obs = Observations::new(&path);
     let spawn = || {
@@ -823,9 +481,8 @@ fn v1_partial_spawn_and_stop_join_all() {
         let _scope = task.owner.scope();
         task.workers.spawn(
             "task".into(),
-            crate::steel::spec(source.into(), &path),
+            crate::plugin_process::peer::spec(&path, "host-worker"),
             env,
-            None,
         )
     };
     spawn().unwrap();
@@ -836,7 +493,7 @@ fn v1_partial_spawn_and_stop_join_all() {
     assert_eq!(task.workers.generations().unwrap(), first);
     gate.send(()).unwrap();
     obs.spawned();
-    obs.next(Step::Bound(false));
+    obs.next(Step::Bound(true));
     task.workers.stop();
     assert!(task.workers.generations().unwrap().is_empty());
     assert!(spawn().unwrap_err().to_string().contains("closed"));
@@ -847,45 +504,9 @@ fn v1_partial_spawn_and_stop_join_all() {
 }
 
 #[test]
-fn worker_claim_order() {
-    let mut worker = Live::new(
-        r#"
-    (yinz-register-workers (hash "task" (lambda (name payload) #f)))
-    (yinz-register-worker-events (lambda (event)
-      (unless (hash-contains? event "CustomMessage") (error "filtered event reached worker"))
-      (yinz-log "entered") #f))"#,
-    );
-    worker.bind();
-    let mut ids = vec![];
-    for (client, event) in [
-        (
-            ClientId::for_attachment(2, AttachmentGeneration([3; 16])),
-            Event::PermissionRequestResult(PermissionStatus::Granted),
-        ),
-        (worker.actor, Event::InputReceived),
-        (worker.actor, Event::CustomMessage("ok".into(), "".into())),
-    ] {
-        let reply = crate::test_env::queued(worker.generation, client, event.clone());
-        ids.push(reply);
-        worker.send(Message::Event(client, event, Some(reply)));
-    }
-    let pending = crate::test_env::queued(worker.generation, worker.actor, Event::InputReceived);
-    let (tx, rx) = mpsc::channel();
-    worker.send(Message::Probe(Box::new(move || {
-        tx.send(ids.into_iter().all(|i| i.claim().is_none()) && pending.claim().is_some())
-            .unwrap();
-    })));
-    assert!(rx.recv_timeout(rv::default_timeout()).unwrap());
-    worker.turn(false, 0, 0);
-    worker.turn(false, 0, 0);
-    assert_eq!(worker.lines(), ["entered"]);
-    worker.finish(true);
-}
-
-#[test]
 fn ordinary_named_worker_binding() {
     let trace = crate::plugin_process::peer::Trace::default();
-    let mut w = Live::start("", false, Some(&trace));
+    let mut w = Live::start("", Some(&trace));
     let g = w.generation;
     let parent = w.task.workers.parent_generation;
     assert_ne!(g, 0);

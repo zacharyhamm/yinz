@@ -6,8 +6,7 @@ using protocol v1. Configuration uses KDL.
 ## Build and test
 
 Use `cargo x` (`cargo xtask`). See `cargo x --help` for all commands.
-The toolchain is `stable`, with no MSRV policy. Install `protoc` and `cargo-nextest` 0.9.148 (Steel tests refuse other
-versions). Git plugin tests run `git daemon` (Fedora: the `git-daemon` package).
+The toolchain is `stable`, with no MSRV policy. Install `protoc` and `cargo-nextest`. Git plugin tests run `git daemon` (Fedora: the `git-daemon` package).
 The Linux source-update fixture also uses `strip` from binutils to package the
 executable with release-like symbol removal.
 
@@ -169,7 +168,6 @@ first attempt.
 | `yinz-server-os/` | OS API backend: ptys, supervisors, remote panes, client writers |
 | `yinz-routing/` | Action dispatch and completion waits |
 | `yinz-plugin-host/` | Runner registry, manifest preparation, supervised plugin processes, host commands, events, pipes and jobs |
-| `yinz-steel/` | Shared runner client, private Steel test infrastructure |
 | `yinz-plugin-protocol/` | Engine-free public v1 messages, framing, sessions, command, event and reply codecs and schema |
 | `yinz-plugin-sdk/` | Rust parent and named worker hooks, public v1 stdio runner and in-memory testing host |
 | `yinz-plugin-authoring/` | Manifest checks, repository installation and plugin logs |
@@ -254,8 +252,8 @@ One SQLite `plugin-data.db` serves all local servers using the same data directo
 
 ## Plugins, hooks, and skills
 
-- Before changing the Steel runtime or SDK, read
-  [its local instructions](yinz-plugin-host/src/steel/CLAUDE.md).
+- Before changing the plugin runtime or SDK, read
+  [its local instructions](yinz-plugin-host/src/plugin_process/CLAUDE.md).
 - For Kitty graphics conformance, read
   [the graphics instructions](yinz-terminal-graphics/src/kitty_graphics/CLAUDE.md).
 - For render benchmarks, use [the bench skill](.agents/skills/bench/SKILL.md).

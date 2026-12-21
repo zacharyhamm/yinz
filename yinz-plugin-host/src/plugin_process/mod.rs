@@ -1,4 +1,5 @@
 //! Each supervised client lives on its pinned thread. Only host-owned state travels.
+pub(crate) mod client;
 mod spec;
 pub use spec::probe_manifest;
 pub(crate) mod workers;
@@ -12,15 +13,15 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 use yinz_plugin_protocol::v1::{self as v, Operation as Op};
 
+use client::runner::{
+    check_output, Actor, Client, Entry, EvalError, Group, Initialization, LifecycleResult,
+    LogBuffer, Outcome,
+};
+use client::InterruptHandle;
 use serde_json::Value;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::thread_bus::PluginReplies;
 use yinz_runtime::errors::prelude::*;
-use yinz_steel::runner_client::{
-    check_output, Actor, Client, Entry, EvalError, Group, Initialization, LifecycleResult,
-    LogBuffer, Outcome,
-};
-use yinz_steel::InterruptHandle;
 use yinz_types::data::{CommandType, Event, PermissionStatus, PipeMessage, PluginCommand};
 
 use crate::plugin_map::{PluginEnv, CANCELLED_BY_HOST};
@@ -233,8 +234,8 @@ impl<'a> Callback<'a> {
         let env = self
             .env
             .as_deref_mut()
-            .context("missing Steel delivery environment")?;
-        let selected = env.as_mut().context("missing Steel environment")?;
+            .context("missing plugin delivery environment")?;
+        let selected = env.as_mut().context("missing plugin environment")?;
         selected.issued_actors.insert(client);
         let previous = std::mem::replace(&mut selected.client_id, client);
         *self.host.lock().unwrap_or_else(|e| e.into_inner()) = env.take();
@@ -275,15 +276,13 @@ impl<'a> Callback<'a> {
         #[cfg(test)]
         self.probe.record(Report::Published);
         let value = result?;
-        eligible.context("reading Steel plugin output")?;
+        eligible.context("reading plugin output")?;
         Ok(value)
     }
 
     #[cfg(test)]
     fn capture<T, E>(&self, outcome: &Outcome<T, E>) {
-        if let Some(path) = &self.capture_path
-            && self.worker.ordinary()
-        {
+        if let Some(path) = &self.capture_path {
             use crate::background_worker::tests::{observe, Step};
             observe(
                 path,
@@ -298,19 +297,15 @@ impl<'a> Callback<'a> {
 
     fn module(
         &mut self,
-        module: spec::Module,
+        payload: client::runner::Payload,
         identity: Initialization,
         path: &Path,
         tag: &str,
     ) -> Result<()> {
-        let action = match module {
-            #[cfg(test)]
-            spec::Module::Steel(_) => "evaluating Steel plugin",
-            spec::Module::Command(_) => "initializing plugin",
-        };
-        let context = || format!("{action} {}", path.display());
-        let mut outcome = module
-            .initialize(&mut self.worker, identity)
+        let context = || format!("initializing plugin {}", path.display());
+        let mut outcome = self
+            .worker
+            .initialize(identity, payload)
             .with_context(context)?;
         #[cfg(test)]
         self.capture(&outcome);
@@ -328,21 +323,6 @@ impl<'a> Callback<'a> {
         })
     }
 
-    #[cfg(test)]
-    fn invoke(&mut self, name: &str, args: Vec<Value>) -> Result<Value> {
-        if matches!(name, "yinz-pane-declared?" | "yinz-worker-names") {
-            self.probe.record(Report::Invoke(name.into()));
-        }
-        let outcome = self.worker.steel()?.invoke(name, args)?;
-        self.collect(outcome)
-    }
-
-    #[cfg(test)]
-    fn value(&mut self, name: &str) -> Result<Value> {
-        let outcome = self.worker.steel()?.value(name)?;
-        self.collect(outcome)
-    }
-
     fn load(&mut self, config: Value, initial: bool) -> Result<LifecycleResult> {
         let outcome = self.acting(Op::Load(v::Load {
             configuration: config,
@@ -351,8 +331,8 @@ impl<'a> Callback<'a> {
         self.collect(outcome)
     }
 
-    fn bind_worker(&mut self, name: String) -> Result<LifecycleResult> {
-        let outcome = self.worker.bind_worker(name)?;
+    fn bind_worker(&mut self) -> Result<LifecycleResult> {
+        let outcome = self.worker.bind_worker()?;
         #[cfg(test)]
         self.capture(&outcome);
         self.collect(outcome)
@@ -482,8 +462,7 @@ impl PluginProcess {
             .resolved_source_path
             .clone()
             .unwrap_or_else(|| path.clone());
-        #[cfg(test)]
-        let stamp = preparation_observation::stamp(&recipe);
+
         env.builtin_sdk = matches!((&recipe, &env.plugin_config.location),
             (Recipe::BuiltinSdk { tag, .. }, yinz_types::input::layout::RunPluginLocation::Yinz(location))
                 if location.as_str() == *tag && yinz_runtime::builtins::lookup(tag).is_some());
@@ -495,7 +474,7 @@ impl PluginProcess {
                 .capabilities
                 .arrow_fonts
         });
-        let (module, launch, role) = recipe.prepare(&path, &env, worker)?;
+        let (payload, launch, role) = recipe.prepare(&env, worker)?;
         env.generation = Some(generation);
         env.workers
             .get_or_insert_with(|| Arc::new(crate::background_worker::Workers::new(generation)));
@@ -508,9 +487,8 @@ impl PluginProcess {
         let probe = Probe::new(&source_path, env.client_id, generation, active.clone());
         #[cfg(test)]
         let marker = probe.clone();
-        let tag = match &module {
-            spec::Module::Command(payload) if worker.is_none() => env
-                .manifest_attempt
+        let tag = if worker.is_none() {
+            env.manifest_attempt
                 .tag
                 .get_or_init(|| {
                     log_tag(
@@ -520,10 +498,11 @@ impl PluginProcess {
                     )
                     .into()
                 })
-                .clone(),
-            _ => env.manifest_attempt.tag.get().cloned().unwrap_or_else(|| {
+                .clone()
+        } else {
+            env.manifest_attempt.tag.get().cloned().unwrap_or_else(|| {
                 log_tag(&env.log_identity(), &label, &env.plugin_config.path).into()
-            }),
+            })
         };
         let stderr = stderr_tag(&tag, generation, worker);
         let worker_started = Instant::now();
@@ -534,7 +513,7 @@ impl PluginProcess {
             }
             let mut host = commands
                 .lock()
-                .map_err(|_| anyhow!("Steel host lock poisoned"))?;
+                .map_err(|_| anyhow!("plugin host lock poisoned"))?;
             let env = host
                 .as_mut()
                 .context("host commands are unavailable during module initialization")?;
@@ -608,7 +587,6 @@ impl PluginProcess {
                 preparation_observation::ProcessId::new(&env, initialization.plugin.generation),
                 initialization.role.clone(),
                 path.clone(),
-                stamp,
             )
         });
         let interrupt = runtime.interruption_handle();
@@ -686,12 +664,12 @@ impl PluginProcess {
             .unwrap_or_else(|| log_tag(&log_identity, &label, &path).into());
         let evaluation_started = Instant::now();
         let initialized = plugin.with_runtime(false, |runtime| {
-            runtime.module(module, initialization, &path, &module_tag)?;
+            runtime.module(payload, initialization, &path, &module_tag)?;
             #[cfg(test)]
             source_observation::report(
                 &source_path,
                 generation,
-                source_observation::Phase::Evaluated(runtime.worker.test_runtime()),
+                source_observation::Phase::Initialized,
             );
             Ok(())
         });
@@ -709,13 +687,13 @@ impl PluginProcess {
     pub fn env(&self) -> &PluginEnv {
         self.env
             .as_ref()
-            .expect("Steel environment is absent only during a scoped call")
+            .expect("plugin environment is absent only during a scoped call")
     }
 
     pub fn env_mut(&mut self) -> &mut PluginEnv {
         self.env
             .as_mut()
-            .expect("Steel environment is absent only during a scoped call")
+            .expect("plugin environment is absent only during a scoped call")
     }
 
     pub fn generation(&self) -> u64 {
@@ -739,7 +717,7 @@ impl PluginProcess {
             return Ok(T::default());
         }
         if self.thread != thread::current().id() {
-            bail!("Steel plugin must run on its pinned executor thread");
+            bail!("plugin must run on its pinned executor thread");
         }
         let log_tag = self
             .env()
@@ -779,10 +757,10 @@ impl PluginProcess {
         let result = RUNTIMES.with(|runtimes| {
             let mut runtimes = runtimes
                 .try_borrow_mut()
-                .context("reentrant Steel execution")?;
+                .context("reentrant plugin execution")?;
             let runtime = runtimes
                 .get_mut(&self.generation)
-                .context("Steel runtime is no longer available")?;
+                .context("plugin runtime is no longer available")?;
             let mut callback = Callback::new(
                 runtime,
                 allow_host.then_some(&mut self.env),
@@ -855,7 +833,7 @@ impl PluginProcess {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Load");
         let configuration =
-            serde_json::to_value(configuration).context("encoding Steel configuration")?;
+            serde_json::to_value(configuration).context("encoding plugin configuration")?;
         let started = Instant::now();
         let loaded = self.with_lifecycle(|runtime| runtime.load(configuration, initial_render));
         log::info!(
@@ -878,7 +856,7 @@ impl PluginProcess {
                 self.env().client_id,
                 self.generation,
             ))
-            .context("scheduling initial Steel render")
+            .context("scheduling initial plugin render")
     }
 
     pub fn update(&mut self, event: &Event) -> Result<bool> {
@@ -1014,7 +992,7 @@ impl PluginProcess {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Pipe");
         self.env().require_capability("pipe")?;
-        let message = serde_json::to_value(message).context("encoding Steel pipe message")?;
+        let message = serde_json::to_value(message).context("encoding plugin pipe message")?;
         self.call_for_redraw(|runtime| runtime.pipe(message))
     }
 
@@ -1022,7 +1000,7 @@ impl PluginProcess {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Palette");
         self.env().require_capability("palette")?;
-        let message = serde_json::to_value(message).context("encoding Steel palette message")?;
+        let message = serde_json::to_value(message).context("encoding plugin palette message")?;
         self.call_for_redraw(|runtime| runtime.palette(message))
     }
 
@@ -1043,11 +1021,6 @@ impl PluginProcess {
             })?;
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn render(&mut self, rows: usize, columns: usize) -> Result<Vec<u8>> {
-        Ok(self.render_optional(rows, columns)?.unwrap_or_default())
     }
 
     pub fn render_optional(&mut self, rows: usize, columns: usize) -> Result<Option<Vec<u8>>> {
@@ -1096,7 +1069,7 @@ impl PluginProcess {
             let replies = self
                 .replies
                 .as_ref()
-                .expect("live Steel reply mailbox")
+                .expect("live plugin reply mailbox")
                 .begin_cleanup();
             let grace = Duration::from_secs(2);
             let deadline = Instant::now() + grace;
@@ -1130,7 +1103,7 @@ impl PluginProcess {
             let label = if tag.is_some() {
                 self.label.escape_debug().to_string()
             } else {
-                "Steel".into()
+                "plugin".into()
             };
             let cleanup = self.with_runtime(true, |runtime| {
                 runtime.unload()?;
@@ -1205,7 +1178,7 @@ impl PluginProcess {
                 self.env().plugin_id,
                 Some(self.generation),
             ))
-            .context("removing disposed Steel pane-output subscriptions")
+            .context("removing disposed plugin pane-output subscriptions")
             .non_fatal();
         self.env()
             .senders
@@ -1215,7 +1188,7 @@ impl PluginProcess {
                     generation: self.generation,
                 },
             ))
-            .context("removing disposed Steel palette providers")
+            .context("removing disposed plugin palette providers")
             .non_fatal();
         if self.thread == thread::current().id() {
             dispose_generation(self.generation);
@@ -1238,7 +1211,7 @@ impl PluginProcess {
                     self.env().plugin_id,
                     self.generation,
                 ))
-                .context("queuing Steel disposal on its pinned executor")
+                .context("queuing plugin disposal on its pinned executor")
                 .non_fatal();
         }
     }
@@ -1266,14 +1239,14 @@ pub(crate) fn dispatch(
     let client = match actor.generation {
         Some(generation) => {
             let id =
-                uuid::Uuid::parse_str(&generation).context("invalid Steel callback context")?;
+                uuid::Uuid::parse_str(&generation).context("invalid plugin callback context")?;
             let client = crate::ClientId::for_attachment(
                 actor.id,
                 yinz_types::render_negotiation::AttachmentGeneration(*id.as_bytes()),
             );
             anyhow::ensure!(
                 env.issued_actors.contains(&client),
-                "unknown Steel acting attachment"
+                "unknown plugin acting attachment"
             );
             client
         },
@@ -1282,7 +1255,7 @@ pub(crate) fn dispatch(
             anyhow::ensure!(
                 env.issued_actors.contains(&client)
                     || (env.client_id.generation().is_none() && env.issued_actors.is_empty()),
-                "missing Steel acting attachment"
+                "missing plugin acting attachment"
             );
             client
         },
@@ -1300,7 +1273,7 @@ fn warn_slow_host_command(env: &PluginEnv, command_type: CommandType, elapsed: D
             .tag
             .get()
             .cloned()
-            .unwrap_or_else(|| format!("{} Steel", env.log_identity()).into());
+            .unwrap_or_else(|| format!("{} plugin", env.log_identity()).into());
         log::warn!("{tag} host command {command_type} took {elapsed:?}");
     }
 }
@@ -1336,9 +1309,9 @@ fn dispatch_command(
         );
     }
     if let PluginCommand::RequestPluginPermissions(permissions) = command {
-        let workers = env.workers.clone().context("missing Steel coordinator")?;
+        let workers = env.workers.clone().context("missing plugin coordinator")?;
         let mut request = crate::permissions::Request::new(
-            env.generation.context("missing Steel generation")?,
+            env.generation.context("missing plugin generation")?,
             env.client_id,
             permissions,
             permission_id.unwrap_or_default(),
@@ -1372,7 +1345,7 @@ fn dispatch_command(
     }
     let started = Instant::now();
     #[cfg(test)]
-    let _steel = crate::reply_verifier::command(env, command_type);
+    let _command = crate::reply_verifier::command(env, command_type);
     let result = run_plugin_command(env, command);
     warn_slow_host_command(env, command_type, started.elapsed());
     match result.map_err(|error| {
@@ -1436,8 +1409,3 @@ mod tests;
 #[cfg(test)]
 #[path = "unit/peer.rs"]
 pub(crate) mod peer;
-
-#[cfg(test)]
-pub(crate) fn generations() -> std::collections::BTreeSet<u64> {
-    RUNTIMES.with_borrow(|m| m.keys().copied().collect())
-}

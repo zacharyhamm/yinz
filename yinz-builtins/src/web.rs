@@ -114,7 +114,7 @@ fn publish(configuration: &BTreeMap<String, String>, host: &mut Host<'_>) -> Res
     Ok(())
 }
 
-/// The standard markup, without the hooks that custom Steel apps can wrap.
+/// The standard markup for the builtin app.
 struct Standard;
 
 impl Fragments for Standard {

@@ -5,7 +5,7 @@ use yinz_plugin_protocol::{decode_command, decode_typed_reply, v1::*, TypedReply
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = std::env::args().nth(1).expect("script");
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if mode.starts_with("registry-") || mode == "--steel-runtime-worker" {
+    if mode.starts_with("registry-") {
         return registry::run(&mode);
     }
     if mode.starts_with("probe-")
@@ -274,7 +274,7 @@ fn host_script(
     assert_ne!(init.plugin.generation, 0);
     assert_eq!(
         init.plugin.location,
-        RunPluginLocation::File("test.scm".into())
+        RunPluginLocation::File("test-plugin.kdl".into())
     );
     assert_eq!(init.runner, json!([17,{"opaque":true}]));
     assert!(!init.server.binary.is_empty());
@@ -496,9 +496,8 @@ mod registry {
             io::stdin().read_exact(&mut [0])?;
             std::process::exit(23);
         }
-        let steel = mode == "--steel-runtime-worker";
         let cwd = env::current_dir()?.canonicalize()?;
-        if !steel {
+        {
             // Enumerate before opening observation files. The iterator owns one fd.
             let directory = if cfg!(target_os = "linux") {
                 "/proc/self/fd"
@@ -532,10 +531,6 @@ mod registry {
             "sentinel":env::var("YINZ_FIXTURE_SENTINEL").ok(),
             "bytes":env::var_os("YINZ_FIXTURE_BYTES").map(|x|x.as_bytes().to_vec())
         });
-        if steel {
-            assert_eq!(args.len(), 2);
-            fs::write("steel-entry.json", observation.to_string())?;
-        }
         let marker = || -> io::Result<()> {
             io::stderr().write_all(b"unique-prefix\n")?;
             io::stderr().flush()
@@ -558,7 +553,7 @@ mod registry {
         assert_eq!(hello.versions, [1]);
         assert!(hello.host.extensions.is_empty());
         assert_eq!(hello.exchange_id, 1);
-        let mut ready = Ready::steel(false);
+        let mut ready = Ready::fixture();
         ready.runner.name = "script".into();
         ready.runner.version = "2".into();
         match mode {
@@ -604,14 +599,14 @@ mod registry {
         assert_eq!(init.role, Role::Parent);
         assert_eq!(
             init.plugin.location,
-            RunPluginLocation::File("test.scm".into())
+            RunPluginLocation::File("test-plugin.kdl".into())
         );
         assert!(
             !init.server.binary.is_empty()
                 && init.server.session.is_some()
                 && init.server.incarnation.is_some()
         );
-        if !steel {
+        {
             assert_eq!(init.root, cwd);
             assert_eq!(init.runner, json!([17,{"opaque":true}]));
             assert_eq!(
