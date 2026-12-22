@@ -491,8 +491,9 @@ impl Grid {
         input_candidate
     }
 
-    /// How many rows down the next prompt is, capped at what `lines_below` can still scroll.
-    fn next_prompt_line_delta(&self) -> Option<usize> {
+    /// How many rows down the next prompt is, capped at what `lines_below` can still scroll, and
+    /// the viewport row it lands on.
+    fn next_prompt_line_delta(&self) -> Option<(usize, usize)> {
         if !self.osc133_markers_seen {
             return None;
         }
@@ -505,7 +506,8 @@ impl Grid {
                 match marker.kind {
                     Osc133MarkerKind::Prompt | Osc133MarkerKind::Input => {
                         let reachable_delta = (line as usize).min(self.lines_below.len());
-                        return (reachable_delta > 0).then_some(reachable_delta);
+                        return (reachable_delta > 0)
+                            .then_some((reachable_delta, line as usize - reachable_delta));
                     },
                     Osc133MarkerKind::Output | Osc133MarkerKind::End => {},
                 }
@@ -514,24 +516,18 @@ impl Grid {
         None
     }
 
-    pub fn scroll_to_previous_prompt(&mut self) -> bool {
-        match self.previous_prompt_line_delta() {
-            Some(delta) => {
-                self.move_viewport_up(delta);
-                true
-            },
-            None => false,
-        }
+    /// Returns the viewport row the prompt is on now, or `None` when there is none to scroll to.
+    pub fn scroll_to_previous_prompt(&mut self) -> Option<usize> {
+        let delta = self.previous_prompt_line_delta()?;
+        self.move_viewport_up(delta);
+        Some(0)
     }
 
-    pub fn scroll_to_next_prompt(&mut self) -> bool {
-        match self.next_prompt_line_delta() {
-            Some(delta) => {
-                self.move_viewport_down(delta);
-                true
-            },
-            None => false,
-        }
+    /// Returns the viewport row the prompt is on now, or `None` when there is none to scroll to.
+    pub fn scroll_to_next_prompt(&mut self) -> Option<usize> {
+        let (delta, row) = self.next_prompt_line_delta()?;
+        self.move_viewport_down(delta);
+        Some(row)
     }
 
     /// The command at the top of the viewport, or failing that the first command whose output

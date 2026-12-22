@@ -1982,6 +1982,31 @@ impl KittyGrid {
             None => vec![],
         }
     }
+    /// Whether a placement that has its own position reaches into the viewport. Placements derived
+    /// from placeholder cells are left out: until the next refresh they are where the cells were.
+    pub fn shows_direct_placement(
+        &self,
+        viewport_height: usize,
+        scrollback_size_in_lines: usize,
+        viewport_width_in_cells: usize,
+    ) -> bool {
+        let Some(cell) = *self.character_cell_size.borrow() else {
+            return false;
+        };
+        let viewport = PixelRect::new(
+            0,
+            scrollback_size_in_lines * cell.height,
+            viewport_height * cell.height,
+            viewport_width_in_cells * cell.width,
+        );
+        self.placements.iter().any(|placement| {
+            !placement.is_placeholder
+                && placement
+                    .display_rect
+                    .intersecting_rect(&viewport)
+                    .is_some()
+        })
+    }
     pub fn viewport_kitty_chunks(
         &self,
         viewport_height: usize,

@@ -21,6 +21,16 @@ pub(super) struct View {
     frame: (usize, usize),
     /// What the client's last complete paint showed. `None` for the whole grid.
     painted: Option<ClientView>,
+    /// The last jump the client left to follow the cursor.
+    left_jump: u64,
+}
+
+/// Where the last search or prompt jump landed in the grid. Like the cursor, it is a place on the
+/// screen and not in the text, so scrolling on from it does not move a view.
+pub(super) struct Jump {
+    serial: u64,
+    columns: Span<usize>,
+    rows: Span<usize>,
 }
 
 /// Move a window of `size` cells at `offset` the smallest distance that shows `cells`.
@@ -137,8 +147,77 @@ impl TerminalPane {
         Some((columns, y..y + 1))
     }
 
-    /// Settle a client's view on the grid as it is now: follow the cursor unless the client
-    /// panned, then keep the view inside the grid.
+    fn set_jump(&mut self, columns: Span<usize>, rows: Span<usize>) {
+        self.jumps += 1;
+        self.jump = Some(Jump {
+            serial: self.jumps,
+            columns,
+            rows,
+        });
+    }
+
+    /// Follow the active search match, or while the term is typed the one a backward search
+    /// starts from. A search that found nothing leaves the views where they are.
+    pub(super) fn jump_to_search_match(&mut self) {
+        let results = self.grid.search_results();
+        let Some(found) = results
+            .active
+            .or_else(|| results.selections.last().copied())
+        else {
+            return;
+        };
+        let line = |line: isize| usize::try_from(line).unwrap_or(0);
+        let (first, last) = (line(found.start.line()), line(found.end.line()));
+        let start = found.start.column();
+        // Only the start of a match that wraps has a column worth following.
+        let end = if first == last { found.end.column() } else { 0 };
+        self.set_jump(start..end.max(start + 1), first..last.max(first) + 1);
+    }
+
+    pub(super) fn jump_to_prompt(&mut self, row: usize) {
+        self.set_jump(0..1, row..row + 1);
+    }
+
+    /// Called after the grid moved for another reason than a jump. Back on the live screen, the
+    /// views follow the cursor.
+    pub(super) fn end_jump_unless_scrolled(&mut self) {
+        if !self.grid.is_scrolled() {
+            self.jump = None;
+        }
+    }
+
+    /// A resize moves the cursor by as many rows as the text around the jump.
+    pub(super) fn move_jump_with_cursor(&mut self, before: Option<(usize, usize)>) {
+        let after = self.grid.selection_cursor_coordinates();
+        if let (Some(jump), Some((_, before)), Some((_, after))) =
+            (self.jump.as_mut(), before, after)
+        {
+            let start = (jump.rows.start + after).saturating_sub(before);
+            jump.rows = start..start + jump.rows.len();
+        }
+    }
+
+    /// The cells a client's view follows: the moving end of a keyboard selection, else the last
+    /// jump unless the client left it, else the cursor.
+    fn followed_cells(&self, client: ClientId) -> Option<(Span<usize>, Span<usize>)> {
+        let left = self.views.get(&client).map_or(0, |view| view.left_jump);
+        let jump = self
+            .jump
+            .as_ref()
+            .filter(|jump| jump.serial > left && self.grid.text_selection_cursor().is_none());
+        let Some(jump) = jump else {
+            return self.cursor_cells();
+        };
+        let inside = |cells: &Span<usize>, size: usize| {
+            let start = cells.start.min(size.saturating_sub(1));
+            start..cells.end.min(size).max(start + 1)
+        };
+        let (cols, rows) = self.logical_size();
+        Some((inside(&jump.columns, cols), inside(&jump.rows, rows)))
+    }
+
+    /// Settle a client's view on the grid as it is now: follow the cursor or the last jump unless
+    /// the client panned, then keep the view inside the grid.
     pub(super) fn refresh_view(&mut self, client: ClientId) {
         // A view the client cannot see holds still, so it is where it was when the shell returns.
         if self.frame_only(client) {
@@ -154,7 +233,7 @@ impl TerminalPane {
         }
         // Synchronized output moves the cursor about before the frame it draws is complete.
         let cursor = (!self.grid.is_mid_frame())
-            .then(|| self.cursor_cells())
+            .then(|| self.followed_cells(client))
             .flatten();
         let view = self.views.entry(client).or_default();
         let size = view.own_grid.unwrap_or(frame_size);
@@ -220,7 +299,7 @@ impl TerminalPane {
         self.view_of(client) != Some(before)
     }
 
-    /// Return a client's view to the cursor. Returns whether it shows other cells now.
+    /// Return a client's view to the cursor, from a pan or a jump. Returns whether it shows other cells now.
     pub(super) fn resume_follow(&mut self, client: ClientId) -> bool {
         if self.frame_only(client) {
             return false;
@@ -228,6 +307,7 @@ impl TerminalPane {
         let before = self.view_of(client);
         if let Some(view) = self.views.get_mut(&client) {
             view.manual = false;
+            view.left_jump = self.jumps;
         }
         self.refresh_view(client);
         self.view_of(client) != before

@@ -810,3 +810,55 @@ fn a_guest_that_ends_gives_every_grid_back() {
     assert_eq!(rig.frame(WATCHER), rig.frame(KITTY));
     assert_eq!(rig.resized, []);
 }
+
+#[test]
+fn an_image_in_the_scrollback_leaves_the_compact_grid_alone() {
+    let mut rig = Rig::new();
+    let image = "\x1b_Ga=T,f=24,s=1,v=1,i=5,q=2,c=4,r=1;AAAA\x1b\\";
+    rig.output(image);
+    // The size is chosen while the image is only in the scrollback.
+    rig.output(&"\r\n".repeat(60));
+    rig.text_size(NATIVE, PaneTextSize::Compact);
+    rig.fill();
+    assert_eq!(rig.pane(SHELL).logical_size(), GRID);
+    rig.assert_sees(NATIVE, (0, 0), GRID);
+    rig.resized.clear();
+    // In view it needs the frame, and the grid returns once it has scrolled out.
+    rig.output(image);
+    assert_eq!(rig.own(NATIVE), None);
+    rig.output(&format!("\x1b[40;1H{}", "\r\n".repeat(60)));
+    rig.fill();
+    rig.assert_sees(NATIVE, (0, 0), GRID);
+    assert_eq!(rig.resized, []);
+}
+
+#[test]
+fn searches_and_prompt_jumps_show_their_target_to_every_following_client() {
+    let mut rig = Rig::compact();
+    rig.attach(KITTY);
+    let history = "\r\n".repeat(80);
+    rig.output(&format!("\x1b[2J\x1b[H\x1b]133;A\x07$ needle{history}"));
+    let first = |rows: Vec<String>| rows[0].trim_end().to_owned();
+    assert_eq!(rig.frame_cursor(KITTY), Some((0, FRAME.1 - 1)));
+    rig.resized.clear();
+
+    rig.run(ScreenInstruction::ScrollToPreviousPrompt(KITTY, None));
+    assert_eq!(first(rig.frame(KITTY)), "$ needle");
+    // Also in the frame under the own grid, which is what watchers see.
+    assert_eq!(first(rig.frame(NATIVE)), "$ needle");
+    assert_eq!(first(rig.own(NATIVE).unwrap()), "$ needle");
+    rig.run(ScreenInstruction::ClearScroll(None, KITTY));
+    assert_eq!(rig.frame_cursor(KITTY), Some((0, FRAME.1 - 1)));
+
+    rig.run(ScreenInstruction::UpdateSearch(
+        b"needle".to_vec(),
+        KITTY,
+        None,
+    ));
+    rig.run(ScreenInstruction::SearchUp(KITTY, None));
+    assert_eq!(first(rig.frame(KITTY)), "$ needle");
+    rig.follow(KITTY);
+    assert_eq!(rig.frame_cursor(KITTY), Some((0, FRAME.1 - 1)));
+    assert_eq!(first(rig.frame(NATIVE)), "$ needle");
+    assert_eq!(rig.resized, []);
+}

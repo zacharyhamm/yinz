@@ -1665,7 +1665,8 @@ its content rectangle otherwise:
   neighbour, a collapsed stack member or an inactive pane tab);
 - the pane shows its own content to that client, not the guest session modal or the
   message of a pane tab that is loading;
-- its content has no Kitty, placeholder or Sixel images;
+- its content has no Kitty, placeholder or Sixel images. In a shell only images in
+  view count, not those in the scrollback;
 - it is not under the display cutout of the window, whose hidden columns are
   measured in normal cells;
 - the window shows all of its content;
@@ -1739,6 +1740,11 @@ viewer shares that grid, and each sees its own part of it.
     `PanPane "Left"`, `"Right"`, `"Up"` or `"Down"` moves it by half a view and
     holds it there. `FollowPaneCursor` returns it to the cursor. A cursor outside
     the view is hidden.
+  - A search or a jump to a prompt moves the shared scrollback, so every view that is
+    not held moves to the match or prompt as well. It stays there while the shell is
+    scrolled, and on the live screen until the shell prints. Typing, or
+    `FollowPaneCursor` for that viewer alone, returns it to the cursor. A held view
+    stays where it is.
   - In Scroll and Search modes `,` and `.` pan left and right, `;` and `'` pan up
     and down, and `v` follows the cursor. The keys act on the focused shell and do
     nothing where the whole grid is in view.

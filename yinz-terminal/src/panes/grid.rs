@@ -2144,6 +2144,26 @@ impl Grid {
             || self.kitty.grid.placement_count() > 0
             || self.kitty.grid.has_virtual_placements()
     }
+    /// Whether the next render can show an image: a Sixel, a Kitty placement, or placeholder
+    /// cells, which become placements only when the grid renders. Images that are only in the
+    /// scrollback do not count.
+    pub fn shows_images(&self) -> bool {
+        // Synchronized output keeps the completed frame, and its images, on screen.
+        let completed = self.render_lock_deadline.is_some()
+            && !(self.completed_sixel.is_empty() && self.completed_kitty.is_empty());
+        completed
+            || !self
+                .sixel_grid
+                .image_cell_coordinates_in_viewport(self.height, self.lines_above.len())
+                .is_empty()
+            || self.kitty.grid.shows_direct_placement(
+                self.height,
+                self.lines_above.len(),
+                self.width,
+            )
+            || (self.kitty.grid.has_virtual_placements()
+                && !self.kitty_placeholder_runs().is_empty())
+    }
     pub fn render(
         &mut self,
         content_x: usize,

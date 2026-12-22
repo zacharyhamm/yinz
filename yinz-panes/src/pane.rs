@@ -641,7 +641,8 @@ pub trait Pane: TiledGridPane {
     fn clients_with_grid_size(&self) -> Vec<ClientId> {
         vec![]
     }
-    /// Whether this client's content holds images, which only the outer grid can place.
+    /// Whether this client's content shows images, which only the outer grid can place. Images in
+    /// a shell's scrollback do not count.
     fn client_grid_has_images(&self, _client: ClientId) -> bool {
         false
     }
@@ -665,7 +666,8 @@ pub trait Pane: TiledGridPane {
     fn pan_client_view(&mut self, _client: ClientId, _direction: Direction) -> bool {
         false
     }
-    /// Let `client`'s view follow the cursor again. Returns whether it moved.
+    /// Let `client`'s view follow the cursor again, after a pan or a search or prompt jump.
+    /// Returns whether it moved.
     fn follow_cursor_for_client(&mut self, _client: ClientId) -> bool {
         false
     }

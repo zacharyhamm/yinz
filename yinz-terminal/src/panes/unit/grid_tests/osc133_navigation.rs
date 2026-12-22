@@ -49,33 +49,33 @@ fn scrolling_to_the_previous_prompt_puts_it_at_the_top_of_the_viewport() {
         "pre-condition: at the bottom"
     );
 
-    assert!(grid.scroll_to_previous_prompt());
+    assert!(grid.scroll_to_previous_prompt().is_some());
     assert_eq!(top_viewport_line(&grid), "$ cmd09");
 
-    assert!(grid.scroll_to_previous_prompt());
+    assert!(grid.scroll_to_previous_prompt().is_some());
     assert_eq!(top_viewport_line(&grid), "$ cmd08");
 }
 
 #[test]
 fn scrolling_to_the_next_prompt_moves_back_down_one_prompt_at_a_time() {
     let mut grid = six_row_grid_with(&marked_commands(12));
-    assert!(grid.scroll_to_previous_prompt());
-    assert!(grid.scroll_to_previous_prompt());
+    assert!(grid.scroll_to_previous_prompt().is_some());
+    assert!(grid.scroll_to_previous_prompt().is_some());
     assert_eq!(top_viewport_line(&grid), "$ cmd08");
 
-    assert!(grid.scroll_to_next_prompt());
+    assert!(grid.scroll_to_next_prompt().is_some());
     assert_eq!(top_viewport_line(&grid), "$ cmd09");
 }
 
 #[test]
 fn the_next_prompt_jump_stops_at_the_bottom_of_the_buffer() {
     let mut grid = six_row_grid_with(&marked_commands(12));
-    assert!(grid.scroll_to_previous_prompt());
-    assert!(grid.scroll_to_next_prompt(), "back to the bottom");
+    assert!(grid.scroll_to_previous_prompt().is_some());
+    assert!(grid.scroll_to_next_prompt().is_some(), "back to the bottom");
     assert!(!is_scrolled(&grid));
 
     assert!(
-        !grid.scroll_to_next_prompt(),
+        grid.scroll_to_next_prompt().is_none(),
         "nothing below the bottom to jump to"
     );
     assert!(!is_scrolled(&grid));
@@ -88,9 +88,9 @@ fn prompt_jumps_do_nothing_in_a_pane_without_osc133_markers() {
         .collect();
     let mut grid = six_row_grid_with(&plain_commands);
 
-    assert!(!grid.scroll_to_previous_prompt());
+    assert!(grid.scroll_to_previous_prompt().is_none());
     assert!(!is_scrolled(&grid), "an unmarked pane is left where it was");
-    assert!(!grid.scroll_to_next_prompt());
+    assert!(grid.scroll_to_next_prompt().is_none());
 }
 
 #[test]
@@ -101,8 +101,8 @@ fn osc633_properties_and_osc133_aliases_do_not_create_navigation_targets() {
             .collect();
         let mut grid = six_row_grid_with(&content);
 
-        assert!(!grid.scroll_to_previous_prompt(), "{report}");
-        assert!(!grid.scroll_to_next_prompt(), "{report}");
+        assert!(grid.scroll_to_previous_prompt().is_none(), "{report}");
+        assert!(grid.scroll_to_next_prompt().is_none(), "{report}");
         assert!(!is_scrolled(&grid));
     }
 }
@@ -111,16 +111,16 @@ fn osc633_properties_and_osc133_aliases_do_not_create_navigation_targets() {
 fn an_input_marker_stands_in_for_a_prompt_the_shell_never_marked() {
     let mut grid = six_row_grid_with(&commands_marked_without_prompts(12));
 
-    assert!(grid.scroll_to_previous_prompt());
+    assert!(grid.scroll_to_previous_prompt().is_some());
     assert_eq!(top_viewport_line(&grid), "$ cmd09");
-    assert!(grid.scroll_to_previous_prompt());
+    assert!(grid.scroll_to_previous_prompt().is_some());
     assert_eq!(top_viewport_line(&grid), "$ cmd08");
 }
 
 #[test]
 fn selecting_the_command_at_the_scroll_position_selects_the_command_at_the_top() {
     let mut grid = six_row_grid_with(&marked_commands(12));
-    assert!(grid.scroll_to_previous_prompt());
+    assert!(grid.scroll_to_previous_prompt().is_some());
     assert_eq!(top_viewport_line(&grid), "$ cmd09");
 
     assert!(grid.select_command_at_scroll_position());
@@ -199,7 +199,7 @@ fn the_command_output_flash_is_dropped_by_a_resize() {
 fn selecting_the_command_at_the_scroll_position_ignores_the_triple_click_opt_out() {
     let mut grid = six_row_grid_with(&marked_commands(12));
     grid.set_selection_options(false, "");
-    assert!(grid.scroll_to_previous_prompt());
+    assert!(grid.scroll_to_previous_prompt().is_some());
     assert!(
         grid.select_command_at_scroll_position(),
         "`osc133_command_selection false` only opts out of triple-click selection"

@@ -712,6 +712,8 @@ impl Pane for PluginPane {
         self.grid_sizes.keys().copied().collect()
     }
     fn client_grid_has_images(&self, client: ClientId) -> bool {
+        // Not only the visible ones: losing its own grid makes the content smaller, which could
+        // move an image out of sight and give the grid back in the next pass.
         self.grids.get(&client).is_some_and(Grid::has_images)
     }
     fn client_grid_cursor(&self, client: ClientId) -> Option<(usize, usize)> {

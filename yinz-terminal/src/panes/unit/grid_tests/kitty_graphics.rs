@@ -2815,11 +2815,54 @@ fn compact_pane_image_check_sees_every_kind_of_placement() {
         let (mut grid, _store) = new_kitty_grid(20, 40);
         let mut parser = vte::Parser::new();
         let mut interceptor = KittyApcInterceptor::new();
-        assert!(!grid.has_images());
+        assert!(!grid.has_images() && !grid.shows_images());
         feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, &image);
         // Before anything is rendered.
-        assert!(grid.has_images());
+        assert!(grid.has_images() && grid.shows_images());
         feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, &delete);
-        assert!(!grid.has_images());
+        assert!(!grid.has_images() && !grid.shows_images());
     }
+}
+
+#[test]
+fn compact_pane_image_check_ignores_images_outside_the_viewport() {
+    let sixel = b"\x1bPq#0;2;0;0;0#0~~~~~~~~~~\x1b\\".to_vec();
+    let direct = kitty_apc("a=T,f=24,s=20,v=40,i=1,q=2", &rgb_raster(20, 40));
+    let mut placeholder = kitty_apc(
+        "a=T,U=1,f=24,s=20,v=40,i=1,q=2,c=2,r=1",
+        &rgb_raster(20, 40),
+    );
+    placeholder.extend("\x1b[38;5;1m\u{10eeee}\u{305}\u{305}\x1b[m".bytes());
+    for image in [sixel, direct, placeholder] {
+        let (mut grid, _store) = new_kitty_grid(20, 40);
+        let mut parser = vte::Parser::new();
+        let mut interceptor = KittyApcInterceptor::new();
+        feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, &image);
+        assert!(grid.shows_images());
+        grid.render(0, 0, &Style::default()).unwrap();
+        // The render's own placements are stale once the rows move.
+        let output = "\r\n".repeat(60);
+        feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, output.as_bytes());
+        assert!(!grid.shows_images());
+        // Scrolled back to it and away again.
+        grid.move_viewport_up(100);
+        assert!(grid.shows_images());
+        grid.reset_viewport();
+        assert!(!grid.shows_images());
+    }
+}
+
+#[test]
+fn compact_pane_image_check_counts_the_frame_synchronized_output_keeps() {
+    let (mut grid, _store) = new_kitty_grid(20, 40);
+    let mut parser = vte::Parser::new();
+    let mut interceptor = KittyApcInterceptor::new();
+    let image = kitty_apc("a=T,f=24,s=20,v=40,i=1,q=2", &rgb_raster(20, 40));
+    feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, &image);
+    grid.render(0, 0, &Style::default()).unwrap();
+    let output = format!("\x1b[?2026h{}", "\r\n".repeat(60));
+    feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, output.as_bytes());
+    assert!(grid.shows_images());
+    feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, b"\x1b[?2026l");
+    assert!(!grid.shows_images());
 }

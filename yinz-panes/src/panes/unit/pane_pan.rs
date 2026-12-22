@@ -449,3 +449,161 @@ fn the_guest_modal_holds_a_view_and_gives_the_shell_back_whole() {
     session.draw();
     session.assert_shows(A, (3, 0));
 }
+
+impl Session {
+    /// Fills the scrollback and the grid with numbered lines and leaves the cursor in the last
+    /// row. The third line is a prompt and holds the only `needle`, past the view's right edge.
+    fn with_history() -> Self {
+        Session::with_history_and_prompt(None)
+    }
+
+    /// The same with one more prompt.
+    fn with_history_and_prompt(prompt: Option<usize>) -> Self {
+        let mut session = Session::new();
+        let lines: Vec<String> = (0..30)
+            .map(|line| match line {
+                2 => "\x1b]133;A\x07$ 2   needle".into(),
+                line if prompt == Some(line) => "\x1b]133;A\x07$ last".into(),
+                line => format!("{line}"),
+            })
+            .collect();
+        session.feed(&format!("\x1b[2J\x1b[H{}", lines.join("\r\n")));
+        session.draw();
+        assert_eq!(session.frame(A), (0, 4));
+        session
+    }
+
+    fn search(&mut self, needle: &str) {
+        self.pane.terminal_mut().unwrap().update_search_term(needle);
+    }
+
+    fn term(&mut self) -> &mut dyn TerminalPaneOps {
+        self.pane.terminal_mut().unwrap()
+    }
+}
+
+#[test]
+fn a_view_follows_a_backward_search_to_its_match() {
+    let mut session = Session::with_history();
+    // Found while the term is typed, before any match is active.
+    session.search("needle");
+    session.draw();
+    assert_eq!(session.frame(A), (6, 0));
+    assert_eq!(session.shown(A)[0], "needle");
+    assert_eq!(session.shown(B)[0], "needle");
+    session.term().search_up();
+    session.draw();
+    assert_eq!(session.shown(A)[0], "needle");
+    // Scrolling on moves the text under a view that holds still.
+    session.term().scroll_up(1);
+    session.draw();
+    assert_eq!(session.frame(A), (6, 0));
+    assert_eq!(session.shown(A)[1], "needle");
+    // Leaving the search does not lose the place, and returning to the live screen does.
+    session.term().clear_search();
+    session.draw();
+    assert_eq!(session.frame(A), (6, 0));
+    session.term().clear_scroll();
+    session.draw();
+    // Only as far as the cursor needs, which is behind the last line's two digits.
+    assert_eq!(session.frame(A), (2, 4));
+}
+
+#[test]
+fn a_view_follows_matches_on_the_live_screen_until_the_shell_prints() {
+    let mut session = Session::with_history();
+    session.feed("\x1b[1;1Hword\x1b[8;1Hword\x1b[8;1H");
+    session.draw();
+    session.search("word");
+    session.draw();
+    assert_eq!(session.frame(A), (0, 4));
+    session.term().search_up();
+    session.term().search_up();
+    session.draw();
+    assert_eq!(session.frame(A), (0, 0));
+    session.term().search_down();
+    session.draw();
+    assert_eq!(session.frame(A), (0, 4));
+    session.term().search_up();
+    session.term().clear_scroll();
+    session.feed("x");
+    session.draw();
+    assert_eq!(session.frame(A), (0, 4));
+}
+
+#[test]
+fn a_view_follows_prompt_jumps_and_each_client_can_leave_them() {
+    let mut session = Session::with_history();
+    session.term().scroll_to_previous_prompt(A);
+    session.draw();
+    for client in [A, B] {
+        assert_eq!(session.frame(client), (0, 0));
+        assert_eq!(session.shown(client)[0], "$ 2   ");
+    }
+    // One client returns to the cursor, and the next jump moves it again.
+    assert!(session.pane.follow_cursor_for_client(A));
+    session.draw();
+    assert_eq!(session.frame(A), (0, 4));
+    assert_eq!(session.frame(B), (0, 0));
+    session.term().clear_scroll();
+    session.term().scroll_to_previous_prompt(B);
+    session.draw();
+    assert_eq!(session.frame(A), (0, 0));
+}
+
+#[test]
+fn a_jump_to_a_prompt_on_the_live_screen_shows_it() {
+    // The live screen starts at line 22, so this prompt is in its third row.
+    let mut session = Session::with_history_and_prompt(Some(24));
+    session.term().scroll_to_previous_prompt(A);
+    session.draw();
+    session.term().scroll_to_next_prompt(A);
+    assert!(!session.term().is_scrolled());
+    session.draw();
+    // The view was at the top and need not move, though the cursor is in the last row.
+    assert_eq!(session.frame(A), (0, 0));
+    assert_eq!(session.shown(A)[2], "$ last");
+    session.feed("x");
+    session.draw();
+    assert_eq!(session.frame(A), (0, 4));
+}
+
+#[test]
+fn a_held_view_ignores_jumps_until_follow_resumes() {
+    let mut session = Session::with_history();
+    session.pane.pan_client_view(A, Up);
+    session.pane.pan_client_view(A, Down);
+    session.term().scroll_to_previous_prompt(A);
+    session.draw();
+    assert_eq!(session.frame(A), (0, 4));
+    assert_eq!(session.frame(B), (0, 0));
+}
+
+#[test]
+fn a_keyboard_selection_is_followed_after_a_jump() {
+    let mut session = Session::with_history();
+    session.term().scroll_to_previous_prompt(A);
+    session.draw();
+    session.pane.start_text_selection(A);
+    session.draw();
+    assert_eq!(session.frame(A), (0, 4));
+}
+
+#[test]
+fn a_jump_moves_with_the_text_when_the_grid_gets_taller() {
+    let mut session = Session::with_history();
+    session.term().scroll_to_previous_prompt(A);
+    session.draw();
+    let taller = CellDensity {
+        normal: (8, 16),
+        compact: (4, 4),
+    };
+    session.pane.set_density(Some(taller));
+    assert_eq!(session.pane.logical_size(), (COLS * 2, ROWS * 4));
+    session.draw();
+    assert!(
+        session.shown(A).contains(&"$ 2   ".to_owned()),
+        "{:?}",
+        session.shown(A)
+    );
+}

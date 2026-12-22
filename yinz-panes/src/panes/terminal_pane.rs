@@ -250,6 +250,10 @@ pub struct TerminalPane {
     density: Option<CellDensity>,
     /// What each client sees of the grid. A client without an entry sees its first cells.
     views: HashMap<ClientId, view::View>,
+    /// The search match or prompt last jumped to, which views follow instead of the cursor.
+    jump: Option<view::Jump>,
+    /// How many jumps there were, to tell a new one from one a client left.
+    jumps: u64,
     /// The cell ordinary panes share, which the grid returns to without a density.
     shared_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     pane_tabs: Option<yinz_types::pane_tabs::PaneTabsInfo>,
@@ -1038,6 +1042,8 @@ impl TerminalPaneOps for TerminalPane {
             self.pending_pty_input.extend(bytes);
             return;
         }
+        // Output moves the text a jump on the live screen pointed at.
+        self.end_jump_unless_scrolled();
         let mut forwarded: Cow<'_, [u8]> = Cow::Borrowed(&[]);
         let mut pieces = self.kitty_interceptor.split(&bytes);
         while let Some(piece) = pieces.next() {
@@ -1347,9 +1353,13 @@ impl TerminalPaneOps for TerminalPane {
     }
     fn clear_screen(&mut self) {
         self.web_terminal = None;
+        self.jump = None;
         self.grid.clear_screen()
     }
     fn clear_scroll(&mut self) {
+        if self.jump.take().is_some() {
+            self.set_should_render(true);
+        }
         if self.grid.is_scrolled() {
             self.grid.reset_viewport();
             self.set_should_render(true);
@@ -1364,6 +1374,7 @@ impl TerminalPaneOps for TerminalPane {
     }
     fn scroll_down(&mut self, count: usize) {
         self.grid.move_viewport_down(count);
+        self.end_jump_unless_scrolled();
         self.set_should_render(true);
     }
     fn update_search_term(&mut self, needle: &str) {
@@ -1379,6 +1390,7 @@ impl TerminalPaneOps for TerminalPane {
             },
         }
         self.grid.set_search_string(&self.search_term);
+        self.jump_to_search_match();
         self.set_should_render(true);
     }
     fn search_down(&mut self) {
@@ -1386,6 +1398,7 @@ impl TerminalPaneOps for TerminalPane {
             return; // No-op
         }
         self.grid.search_down();
+        self.jump_to_search_match();
         self.set_should_render(true);
     }
     fn search_up(&mut self) {
@@ -1393,6 +1406,7 @@ impl TerminalPaneOps for TerminalPane {
             return; // No-op
         }
         self.grid.search_up();
+        self.jump_to_search_match();
         self.set_should_render(true);
     }
     fn toggle_search_case_sensitivity(&mut self) {
@@ -1409,6 +1423,7 @@ impl TerminalPaneOps for TerminalPane {
     fn clear_search(&mut self) {
         self.grid.clear_search();
         self.search_term.clear();
+        self.end_jump_unless_scrolled();
     }
     fn text_around_position(&self, position: &Position) -> Option<TextAroundPosition> {
         // The same two lookups double-click and triple-click already use, read rather than
@@ -1427,12 +1442,14 @@ impl TerminalPaneOps for TerminalPane {
         })
     }
     fn scroll_to_previous_prompt(&mut self, _client_id: ClientId) {
-        if self.grid.scroll_to_previous_prompt() {
+        if let Some(row) = self.grid.scroll_to_previous_prompt() {
+            self.jump_to_prompt(row);
             self.set_should_render(true);
         }
     }
     fn scroll_to_next_prompt(&mut self, _client_id: ClientId) {
-        if self.grid.scroll_to_next_prompt() {
+        if let Some(row) = self.grid.scroll_to_next_prompt() {
+            self.jump_to_prompt(row);
             self.set_should_render(true);
         }
     }
@@ -1732,7 +1749,7 @@ impl Pane for TerminalPane {
             .collect()
     }
     fn client_grid_has_images(&self, _client: ClientId) -> bool {
-        self.grid.has_images()
+        self.grid.shows_images()
     }
     fn client_grid_cursor(&self, client: ClientId) -> Option<(usize, usize)> {
         self.own_grid_cursor(client)
@@ -2719,6 +2736,8 @@ impl TerminalPane {
             render_width: None,
             density: None,
             views: HashMap::new(),
+            jump: None,
+            jumps: 0,
             shared_cell_size: environment.character_cell_size.clone(),
             metadata: Default::default(),
             pane_tabs: None,
@@ -2786,7 +2805,9 @@ impl TerminalPane {
     fn reflow_lines(&mut self) {
         let (cols, rows) = self.logical_size();
         self.web_terminal = None;
+        let before = self.grid.selection_cursor_coordinates();
         self.grid.force_change_size(rows, cols);
+        self.move_jump_with_cursor(before);
         if self.banner.is_some() {
             self.grid.reset_terminal_state();
             self.render_first_run_banner();
