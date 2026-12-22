@@ -40,13 +40,15 @@ const SESSION_READY_WAIT: Duration = Duration::from_secs(10);
 const SESSION_READY_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 fn wait_for_session_to_be_ready(session_data: &Arc<RwLock<Option<SessionMetaData>>>) -> bool {
-    wait_for_session_unless(session_data, || false)
+    wait_for_session_unless(session_data, |_| true, || false)
 }
 
-/// Waits until the session is published, `stopped` returns true or [`SESSION_READY_WAIT`] ends.
+/// Waits until the session is published and `ready`, `stopped` returns true or
+/// [`SESSION_READY_WAIT`] ends.
 /// Holds no lock between polls, so startup can publish and other routers can work meanwhile.
 fn wait_for_session_unless(
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+    ready: impl Fn(&ThreadSenders) -> bool,
     stopped: impl Fn() -> bool,
 ) -> bool {
     #[cfg(test)]
@@ -55,7 +57,11 @@ fn wait_for_session_unless(
     loop {
         let ready = session_data
             .read()
-            .map(|session_data| session_data.is_some())
+            .map(|session_data| {
+                session_data
+                    .as_ref()
+                    .is_some_and(|session| ready(&session.senders))
+            })
             .unwrap_or(false);
         if ready {
             return true;
@@ -684,20 +690,33 @@ pub(crate) fn route_thread_main(
                     }
 
                     // Workers run before the session is published, so a client can see the
-                    // session working and send one of these requests too early. Startup never
-                    // waits for a router, so waiting here cannot hold it up. Teardown also
-                    // unpublishes the session, and then there is nothing to wait for. Reports and
-                    // agent control are not included: hooks must not be delayed, and agent
-                    // control requests carry deadlines and report unavailability as an outcome.
-                    let senders = if senders.is_none()
-                        && matches!(
-                            &instruction,
-                            ClientToServerMsg::PluginRequest { .. }
-                                | ClientToServerMsg::DataRequest { .. }
-                        )
-                        && wait_for_session_unless(&session_data, || to_server.is_shutting_down())
+                    // session working and send one of these requests too early. The initial tabs
+                    // open after publication, and until then the plugin thread would answer as if
+                    // the layout had no plugins. Startup never waits for a router, so waiting here
+                    // cannot hold it up. Teardown also unpublishes the session, and then there is
+                    // nothing to wait for. Reports and agent control are not included: hooks must
+                    // not be delayed, and agent control requests carry deadlines and report
+                    // unavailability as an outcome.
+                    let senders = if let ClientToServerMsg::PluginRequest { .. }
+                    | ClientToServerMsg::DataRequest { .. } = &instruction
                     {
-                        published_senders()
+                        let needs_tabs =
+                            matches!(&instruction, ClientToServerMsg::PluginRequest { .. });
+                        let ready = |senders: &ThreadSenders| {
+                            !needs_tabs
+                                || !senders
+                                    .initial_tabs_pending
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                        };
+                        if senders.as_ref().is_some_and(ready) {
+                            senders
+                        } else if wait_for_session_unless(&session_data, ready, || {
+                            to_server.is_shutting_down()
+                        }) {
+                            published_senders()
+                        } else {
+                            None
+                        }
                     } else {
                         senders
                     };

@@ -66,6 +66,10 @@ pub struct ThreadSenders {
     pub session: yinz_runtime::envs::SessionState,
     /// Reject actions while a session update is capturing or replacing state.
     pub session_update_quiesced: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set while a published session has not opened its initial tabs. The screen clears it once
+    /// their `NewTab`s are on the plugin queue, so a request queued after that finds the plugins
+    /// of the initial layout registered.
+    pub initial_tabs_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set once a released source hands its agent reports to the replacement. The router
     /// holds this lock while it checks the flag and enqueues a report, so every report it
     /// accepted is on the screen queue before the seal is observed set.
@@ -512,6 +516,7 @@ impl<T> Bus<T> {
                 launches: Default::default(),
                 session: Default::default(),
                 session_update_quiesced: Default::default(),
+                initial_tabs_pending: Default::default(),
                 agent_reports_sealed: Default::default(),
                 to_screen: to_screen.cloned(),
                 to_pty: to_pty.cloned(),

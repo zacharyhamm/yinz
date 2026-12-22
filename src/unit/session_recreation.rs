@@ -377,6 +377,68 @@ fn kill_without_delete_resurrects_floating_plugin() {
     recreation(false, true);
 }
 
+/// The session opens its tabs after it starts to answer clients, so a second process can ask for
+/// the plugins before the layout has any. Its first answer must already contain them.
+#[test]
+fn plugin_requests_during_startup_see_the_plugins_of_the_initial_layout() {
+    use interprocess::local_socket::traits::Stream;
+    use yinz_types::cli::{PluginOperation, PluginRequest};
+    let timeout = yinz_test_support::default_timeout();
+    // How far startup has got when the request is answered varies, so ask several sessions.
+    for _ in 0..4 {
+        let session = Session::new();
+        let mut creator = session
+            .command()
+            .args([
+                "--layout-string",
+                "layout { pane size=1 borderless=true { plugin location=\"yinz:tab-bar\"; }; pane; }",
+                "attach",
+                "--create-background",
+                NAME,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Not through the CLI: starting another process takes longer than the startup under test.
+        let stream = yinz_client::os_input_output::connect_with_deadline(
+            &session.socket(),
+            timeout,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        stream.set_recv_timeout(Some(timeout)).unwrap();
+        let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(stream);
+        let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
+        sender
+            .send_client_msg(ClientToServerMsg::PluginRequest {
+                request_id: "early".into(),
+                request: PluginRequest {
+                    operation: PluginOperation::List,
+                    target: None,
+                    configuration: None,
+                    fallback: None,
+                    candidates: vec![],
+                    caller: None,
+                },
+            })
+            .unwrap();
+        let reply = receiver.recv_server_msg();
+        let IpcRecv::Msg(ServerToClientMsg::PluginResponse { result, .. }, _) = reply else {
+            panic!("expected the plugin list");
+        };
+        let plugins = result.unwrap().plugins;
+        assert!(
+            plugins
+                .iter()
+                .any(|plugin| plugin.location == "yinz:tab-bar"),
+            "{plugins:?}"
+        );
+        assert!(creator.wait().unwrap().success());
+        session.success(&["kill-session", NAME]);
+    }
+}
+
 /// `--create-background` exits once the server accepts the session, however far its plugins have
 /// got. One that leaves only after they are running must not take them with it.
 #[test]

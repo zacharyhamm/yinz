@@ -1347,6 +1347,8 @@ fn startup_rejects_inherited_metadata_before_opening_any_tabs() {
     screen.core.default_layout.template = Some((Default::default(), vec![floating; 48]));
     let (tx, rx) = channels::unbounded();
     screen.core.bus.senders.to_server = Some(SenderWithContext::new(tx));
+    let pending = screen.core.bus.senders.initial_tabs_pending.clone();
+    pending.store(true, std::sync::atomic::Ordering::Release);
     let tab = InitialTab {
         name: None,
         tiled: Some(Default::default()),
@@ -1371,6 +1373,65 @@ fn startup_rejects_inherited_metadata_before_opening_any_tabs() {
     .is_continue());
     assert!(screen.core.tabs.is_empty());
     assert!(rx.try_iter().any(|(op, _)| matches!(op, ServerInstruction::OpeningLayoutFailed { client_id, cause } if client_id == client && cause.contains("4 MiB"))));
+    // No plugin of this layout will load, so plugin requests must not be let through.
+    assert!(pending.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
+fn initial_tabs_stay_pending_until_the_plugin_queue_holds_all_of_them() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use std::sync::atomic::Ordering;
+    use yinz_bus::screen::{InitialTab, InitialTabOrigin};
+    for origin in [InitialTabOrigin::PluginImport, InitialTabOrigin::Startup] {
+        let mut screen = create_fixed_size_screen();
+        let pending = screen.core.bus.senders.initial_tabs_pending.clone();
+        pending.store(true, Ordering::Release);
+        // Without capacity, the screen cannot get past a tab before this thread takes it.
+        let (tx, rx) = channels::bounded(0);
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        let still_pending = pending.clone();
+        let plugins = std::thread::spawn(move || {
+            let mut tabs = 0;
+            loop {
+                let before = still_pending.load(Ordering::Acquire);
+                let Ok((instruction, _)) = rx.recv() else {
+                    return tabs;
+                };
+                if matches!(instruction, PluginInstruction::NewTab(..)) {
+                    tabs += 1;
+                    assert!(before, "tab {tabs} was still to be queued");
+                }
+            }
+        });
+        let tab = InitialTab {
+            name: None,
+            tiled: Some(Default::default()),
+            floating: vec![],
+            completion: None,
+        };
+        assert!(process_instruction(
+            &mut screen,
+            &mut EventLoopState::default(),
+            ScreenInstruction::OpenInitialTabs {
+                origin,
+                cwd: None,
+                default_shell: None,
+                tabs: vec![tab.clone(), tab],
+                swap_tiled: vec![],
+                swap_floating: vec![],
+                focused: TabPosition::new(0),
+                client_id: ClientId::new(1),
+            },
+        )
+        .unwrap()
+        .is_continue());
+        assert_eq!(
+            pending.load(Ordering::Acquire),
+            origin == InitialTabOrigin::PluginImport
+        );
+        drop(screen);
+        assert_eq!(plugins.join().unwrap(), 2);
+    }
 }
 
 #[test]

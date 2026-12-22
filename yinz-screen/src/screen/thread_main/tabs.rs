@@ -101,6 +101,15 @@ pub(super) fn open_initial_tabs(
             tab.completion,
         )?;
     }
+    if origin == InitialTabOrigin::Startup {
+        // The plugin queue now holds the tabs, so a plugin request sent from here on follows them.
+        screen
+            .core
+            .bus
+            .senders
+            .initial_tabs_pending
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
     Ok(())
 }
 

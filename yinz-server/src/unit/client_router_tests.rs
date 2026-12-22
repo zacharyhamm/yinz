@@ -266,6 +266,7 @@ fn paused_session() -> (SessionMetaData, PausedThreads) {
             session_checkpoint: Default::default(),
             session_ownership: None,
             session_update_quiesced: Default::default(),
+            initial_tabs_pending: Default::default(),
             agent_reports_sealed: Default::default(),
             context: Some(crate::test_context()),
         }
@@ -2081,4 +2082,151 @@ fn a_request_that_waited_for_startup_still_respects_a_session_update() {
         );
         assert!(threads.plugin_receiver.is_empty());
     }
+}
+
+/// A session as startup publishes it: its initial tabs are not open yet.
+fn session_opening_tabs() -> (
+    SessionMetaData,
+    PausedThreads,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (session, threads) = paused_session();
+    let pending = session.senders.initial_tabs_pending.clone();
+    pending.store(true, std::sync::atomic::Ordering::Release);
+    (session, threads, pending)
+}
+
+#[test]
+fn publishing_a_session_does_not_end_a_wait_for_its_initial_tabs() {
+    use std::sync::atomic::Ordering;
+    let (session, _threads, pending) = session_opening_tabs();
+    let session_data = Arc::new(RwLock::new(None));
+    let session = std::cell::RefCell::new(Some(session));
+    let polls = std::cell::Cell::new(0);
+    // Called after each poll that found the session not ready.
+    let startup = || {
+        polls.set(polls.get() + 1);
+        match polls.get() {
+            1 => *session_data.write().unwrap() = session.borrow_mut().take(),
+            2 => pending.store(false, Ordering::Release),
+            _ => panic!("the open tabs did not end the wait"),
+        }
+        false
+    };
+    assert!(wait_for_session_unless(
+        &session_data,
+        |senders| !senders.initial_tabs_pending.load(Ordering::Acquire),
+        startup,
+    ));
+    assert_eq!(polls.get(), 2);
+}
+
+#[test]
+fn a_plugin_request_runs_after_the_initial_tabs_of_a_published_session() {
+    use yinz_types::cli::PluginResponse;
+    let (session, threads, pending) = session_opening_tabs();
+    let to_plugin = session.senders.to_plugin.clone().unwrap();
+    let plugins = threads.plugin_receiver.clone();
+    let worker = thread::spawn(move || {
+        // Stands for the `NewTab` that registers the layout's plugins.
+        let first = plugins.recv().unwrap().0;
+        assert!(
+            matches!(first, PluginInstruction::UpdateReadiness),
+            "the request overtook the initial tabs: {first:?}"
+        );
+        let PluginInstruction::PluginRequest { reply, .. } = plugins.recv().unwrap().0 else {
+            panic!("expected the plugin request");
+        };
+        reply.send(Ok(PluginResponse { plugins: vec![] })).unwrap();
+    });
+    ON_SESSION_WAIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            to_plugin.send(PluginInstruction::UpdateReadiness).unwrap();
+            pending.store(false, std::sync::atomic::Ordering::Release);
+        }));
+    });
+    let os = CapturingOs::default();
+    route_messages(
+        &Arc::new(RwLock::new(Some(session))),
+        &Arc::new(RwLock::new(SessionState::new())),
+        &os,
+        &threads.to_server,
+        CLIENT_1,
+        vec![early_plugin_request()],
+    );
+    worker.join().unwrap();
+    assert_eq!(
+        sent_to(&os, CLIENT_1),
+        [
+            ServerToClientMsg::PluginResponse {
+                request_id: "plugin".into(),
+                result: Ok(PluginResponse { plugins: vec![] }),
+            },
+            ServerToClientMsg::UnblockInputThread
+        ]
+    );
+}
+
+#[test]
+fn a_plugin_request_is_refused_when_the_initial_tabs_never_open() {
+    let (session, threads, _pending) = session_opening_tabs();
+    let shutdown = yinz_runtime::channels::Shutdown::default();
+    let (to_server, _server_receiver) = channels::unbounded();
+    let to_server = shutdown.sender(to_server);
+    ON_SESSION_WAIT.with(|hook| *hook.borrow_mut() = Some(Box::new(move || shutdown.begin())));
+    let os = CapturingOs::default();
+    route_messages(
+        &Arc::new(RwLock::new(Some(session))),
+        &Arc::new(RwLock::new(SessionState::new())),
+        &os,
+        &to_server,
+        CLIENT_1,
+        vec![early_plugin_request()],
+    );
+    assert_eq!(
+        sent_to(&os, CLIENT_1),
+        [
+            ServerToClientMsg::PluginResponse {
+                request_id: "plugin".into(),
+                result: Err("Session is not ready for plugin requests".into()),
+            },
+            ServerToClientMsg::UnblockInputThread
+        ]
+    );
+    // The departing client may still be reported to the plugins.
+    assert!(!threads
+        .plugin_receiver
+        .try_iter()
+        .any(|(instruction, _)| matches!(instruction, PluginInstruction::PluginRequest { .. })));
+}
+
+#[test]
+fn a_data_request_does_not_wait_for_the_initial_tabs() {
+    let (session, threads, _pending) = session_opening_tabs();
+    let plugins = threads.plugin_receiver.clone();
+    let worker = thread::spawn(move || {
+        let PluginInstruction::DataRequest { reply, .. } = plugins.recv().unwrap().0 else {
+            panic!("expected the data request");
+        };
+        reply.send(Ok("answered".into())).unwrap();
+    });
+    ON_SESSION_WAIT
+        .with(|hook| *hook.borrow_mut() = Some(Box::new(|| panic!("the data request waited"))));
+    let os = CapturingOs::default();
+    route_messages(
+        &Arc::new(RwLock::new(Some(session))),
+        &Arc::new(RwLock::new(SessionState::new())),
+        &os,
+        &threads.to_server,
+        CLIENT_1,
+        vec![early_data_request()],
+    );
+    worker.join().unwrap();
+    assert_eq!(
+        sent_to(&os, CLIENT_1).first(),
+        Some(&ServerToClientMsg::DataResponse {
+            request_id: "data".into(),
+            result: Ok("answered".into()),
+        })
+    );
 }

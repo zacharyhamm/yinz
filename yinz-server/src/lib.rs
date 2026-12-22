@@ -2128,6 +2128,11 @@ fn run_server(
                     session
                         .current_input_modes
                         .insert(client_id, default_input_mode);
+                    // An update target opens no initial tabs: the update restores them.
+                    session
+                        .senders
+                        .initial_tabs_pending
+                        .store(cli_assets.update_target.is_none(), Ordering::Release);
                     publish_session(
                         &mut starting_session,
                         &session_state,
@@ -3952,6 +3957,7 @@ fn init_session(
         .as_ref()
         .map(|params| (params.site.clone(), params.application.clone()));
     let session_update_quiesced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let initial_tabs_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let agent_reports_sealed = Arc::new(std::sync::Mutex::new(false));
     let session = starting_session.insert(SessionMetaData {
         shutdown: shutdown.clone(),
@@ -3960,6 +3966,7 @@ fn init_session(
             launches: launches.clone(),
             session: session_identity.clone(),
             session_update_quiesced: session_update_quiesced.clone(),
+            initial_tabs_pending: initial_tabs_pending.clone(),
             agent_reports_sealed: agent_reports_sealed.clone(),
             to_screen: Some(to_screen.clone()),
             to_pty: Some(to_pty.clone()),
@@ -4048,6 +4055,7 @@ fn init_session(
         screen_bus.senders.launches = launches.clone();
         screen_bus.senders.session = session_identity.clone();
         screen_bus.senders.session_update_quiesced = session_update_quiesced.clone();
+        screen_bus.senders.initial_tabs_pending = initial_tabs_pending.clone();
         screen_bus.senders.agent_reports_sealed = agent_reports_sealed.clone();
         screen_bus.senders.session_checkpoint = session_checkpoint.clone();
         screen_bus.senders.context = Some(context.clone());
