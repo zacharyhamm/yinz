@@ -1550,3 +1550,6 @@ while True:
         assert!(local.listed(&name), "the remote session ended");
     }
 }
+
+#[path = "native_inventory_ssh.rs"]
+mod inventory_ssh;

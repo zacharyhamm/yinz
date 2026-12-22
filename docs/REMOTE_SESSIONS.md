@@ -69,7 +69,8 @@ It only lists their sessions until you select one.
   reconnects. Retries reuse the original host argument, and the environment settings and
   [`remote_transport`](native-terminal.md#remote-transport) read from this machine's Yinz
   configuration at launch. With `remote_transport "quic"`, each retry prepares a new
-  [tunnel](#quic-tunnel). Each new SSH process reads the current OpenSSH configuration, so changes to a host alias or
+  [tunnel](#quic-tunnel), and a tunnel that loses contact can go
+  [up to 10 minutes without a stale mark or overlay](#when-the-tunnel-goes-silent). Each new SSH process reads the current OpenSSH configuration, so changes to a host alias or
   its identity file setting can affect the next attempt.
 - **Stopping.** Ctrl+Shift+Q, once the overlay has been up for a second, or closing the
   window stops reconnecting and exits 130. A signal exits 128+N. Authentication, host-key,
@@ -196,7 +197,8 @@ a prompt promptly after a Ctrl-C; see
 
 With [`remote_transport "quic"`](native-terminal.md#remote-transport), a native remote window
 attaches through a QUIC tunnel instead of `ssh -L`. The tunnel resumes after an outage of up to 10
-minutes or a change of the client's address. After the window's machine has slept, the window
+minutes or a change of the client's address, but until then the window
+[gives no sign of the outage](#when-the-tunnel-goes-silent). After the window's machine has slept, the window
 reconnects, as over SSH. Only native windows use the tunnel: `yinz attach --remote` and remote
 panes stay on SSH.
 
@@ -249,6 +251,26 @@ arrived. The session keeps running.
 version matches can predate it. Such a host answers `unrecognized subcommand`. For this
 command that means only that the relay is missing. For the other remote commands the same answer
 means a host without bootstrap versioning, which is a compatibility mismatch.
+
+#### When the tunnel goes silent
+
+The window does not show that its tunnel has lost contact. If the network goes away, or the relay or
+its host stops without closing the connection, the window keeps its last screen and accepts input for
+up to 10 minutes, with no stale mark, overlay or retry. Ctrl+Shift+R and Ctrl+Shift+Q control
+recovery only once the overlay appears. After 3 seconds without contact, the client log has the
+warning `the tunnel to HOST lost contact`, and later `the tunnel to HOST has contact again` if the
+tunnel resumes. A network outage and a relay that is gone look the same.
+
+- If the tunnel resumes, the session receives the input typed meanwhile.
+- If it does not, that input is lost. The window starts reconnecting after about 10 minutes without
+  contact, or earlier if a write to the tunnel stalls for 3 seconds or the machine wakes from sleep.
+
+If a window stops responding, you do not have to wait. Close it, which leaves the session running but
+drops input that has not arrived. Once the host is reachable, open the session again with
+`yinz terminal --remote HOST SESSION`. If the host restarted, add `--create` to restore the session.
+
+To have a lost connection noticed sooner, set `remote_transport "ssh"` for windows you open later.
+SSH takes about 60 seconds to detect a silent connection.
 
 ## Configuration and session switching
 
