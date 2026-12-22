@@ -21,6 +21,7 @@ use yinz_runtime::{
     errors::prelude::*,
 };
 use yinz_session::sessions::validate_session_name;
+pub use yinz_tunnel::CONTACT_LOST_AFTER;
 use yinz_types::envs::EnvironmentVariables;
 use yinz_types::internal_ids::SessionName;
 pub struct StartupCancellation {

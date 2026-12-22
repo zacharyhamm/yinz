@@ -10967,7 +10967,7 @@ fn tick_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
 
 #[cfg(unix)]
 fn out_of_contact_since(app: &App) -> Option<Instant> {
-    app.recovery.as_ref().unwrap().out_of_contact_since
+    app.recovery.as_ref().unwrap().silence.since()
 }
 
 #[cfg(unix)]
@@ -11064,6 +11064,510 @@ fn quic_contact_reports_reach_the_window_and_lose_nothing() {
     });
     assert!(!window.app.recovering() && window.app.sender.is_some());
     assert_eq!(window.app.connection_id, connection);
+    window.finish();
+}
+
+/// Wait until the tunnel has the status `reported`, without the window reading it.
+#[cfg(unix)]
+fn await_report(app: &App, reported: yinz_client::remote_sessions::TunnelStatus) {
+    let limit = Instant::now() + yinz_test_support::default_timeout();
+    while app.prepared.as_ref().unwrap().tunnel_status() != Some(reported) {
+        assert!(Instant::now() < limit, "timed out waiting for {reported:?}");
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+}
+
+/// Both of a window's clocks, moved by hand.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct Clocks {
+    now: Instant,
+    wall: SystemTime,
+}
+
+#[cfg(unix)]
+impl Clocks {
+    fn start() -> Self {
+        Self {
+            now: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    fn awake(self, time: Duration) -> Self {
+        Self {
+            now: self.now + time,
+            wall: self.wall + time,
+        }
+    }
+
+    fn asleep(self, time: Duration) -> Self {
+        Self {
+            now: self.now,
+            wall: self.wall + time,
+        }
+    }
+
+    fn tick(self, window: &mut RemoteWindow) {
+        window.app.recovery_tick(self.now, self.wall);
+    }
+
+    /// Run the tick that reads the loss of contact, without one in between.
+    fn lose_contact(self, window: &mut RemoteWindow) {
+        window.fixture.tell("contact-lost");
+        await_report(
+            &window.app,
+            yinz_client::remote_sessions::TunnelStatus::ContactLost,
+        );
+        self.tick(window);
+    }
+
+    fn restore_contact(self, window: &mut RemoteWindow) {
+        window.fixture.tell("contact-restored");
+        await_report(
+            &window.app,
+            yinz_client::remote_sessions::TunnelStatus::InContact,
+        );
+        self.tick(window);
+    }
+
+    /// The seconds the contact notice shows now, if it shows.
+    fn shown(self, window: &RemoteWindow) -> Option<u64> {
+        let notice = window.app.contact_overlay(self.now)?;
+        assert_eq!(notice.host, "host");
+        Some(notice.seconds)
+    }
+}
+
+/// What a draw shows while contact is lost. It reads the real clock, so the number comes from
+/// what the draw recorded.
+#[cfg(unix)]
+fn assert_contact_notice_drawn(window: &mut RemoteWindow) {
+    let scene = window.overlay();
+    let drawn = window.app.drawn_contact.clone().expect("recorded notice");
+    let text = drawn.text(100, 12);
+    assert_eq!(
+        text,
+        format!(
+            "No contact with host for {} s\nTyping will be sent when the link returns.",
+            drawn.seconds
+        )
+    );
+    assert_eq!(scene, Some(window.notice(&text)));
+    assert_eq!(window.app.drawn_recovery, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_contact_notice_appears_and_counts() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::quic_contact_notice_appears_and_counts";
+    if stub_ssh() {
+        return;
+    }
+    let mut window = quic_window(TEST, &Replacements::default());
+    // Unfocused, the default hollow cursor does not blink, so no blink tick repaints.
+    window.app.focused = false;
+    window.app.settings.cursor_unfocused_hollow = None;
+    let lost = Clocks::start();
+    lost.tick(&mut window);
+    assert_eq!(lost.shown(&window), None);
+    assert_eq!(window.overlay(), None);
+    assert_eq!(window.app.drawn_contact, None);
+
+    lost.lose_contact(&mut window);
+    assert_eq!(lost.shown(&window), Some(3));
+    let second = Duration::from_secs(1);
+    let nanosecond = Duration::from_nanos(1);
+    assert_eq!(lost.awake(second - nanosecond).shown(&window), Some(3));
+    assert_eq!(lost.awake(second).shown(&window), Some(4));
+    window.app.blink_tick(lost.now);
+    window.app.schedule_due_redraws(lost.now);
+    assert_ne!(window.app.pacer.decide(lost.now), Decision::Idle);
+    assert_contact_notice_drawn(&mut window);
+
+    // The loop wakes for each poll, and exactly when the number changes. It draws only then.
+    let mut at = lost.now + Duration::from_millis(300);
+    window.app.drawn_contact = window.app.contact_overlay(at);
+    window.app.pacer.drawn(at);
+    for (wake_ms, seconds) in [(800, 3), (1000, 4), (1500, 4), (2000, 5), (2500, 5)] {
+        let wake = lost.now + Duration::from_millis(wake_ms);
+        assert_eq!(window.app.next_wake(at, Decision::Idle), Some(wake));
+        window.app.schedule_due_redraws(wake - nanosecond);
+        assert_eq!(window.app.pacer.decide(wake - nanosecond), Decision::Idle);
+        let before = window.app.drawn_contact.clone().unwrap().seconds;
+        window.app.blink_tick(wake);
+        assert_eq!(window.app.next_blink, None, "nothing blinks");
+        window.app.schedule_due_redraws(wake);
+        let redraw = window.app.pacer.decide(wake) != Decision::Idle;
+        assert_eq!(redraw, before != seconds, "at {wake_ms} ms");
+        window.app.drawn_contact = window.app.contact_overlay(wake);
+        assert_eq!(window.app.drawn_contact.as_ref().unwrap().seconds, seconds);
+        window.app.pacer.drawn(wake);
+        at = wake;
+    }
+    window.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_contact_notice_counts_sleep_during_the_outage() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::quic_contact_notice_counts_sleep_during_the_outage";
+    if stub_ssh() {
+        return;
+    }
+    let mut window = quic_window(TEST, &Replacements::default());
+    let lost = Clocks::start();
+    lost.tick(&mut window);
+    lost.lose_contact(&mut window);
+    window.app.drawn_contact = window.app.contact_overlay(lost.now);
+    window.app.pacer.drawn(lost.now);
+
+    let woken = lost
+        .asleep(Duration::from_secs(540))
+        .awake(Duration::from_millis(500));
+    woken.tick(&mut window);
+    assert!(!window.app.recovering() && window.app.sender.is_some());
+    assert_eq!(woken.shown(&window), Some(543));
+    window.app.schedule_due_redraws(woken.now);
+    assert_ne!(window.app.pacer.decide(woken.now), Decision::Idle);
+    // A throttled window wakes late, but its clocks advance alike.
+    let throttled = woken.awake(Duration::from_secs(30));
+    throttled.tick(&mut window);
+    assert_eq!(throttled.shown(&window), Some(573));
+
+    throttled.restore_contact(&mut window);
+    assert_eq!(throttled.shown(&window), None);
+    throttled.lose_contact(&mut window);
+    assert_eq!(throttled.shown(&window), Some(3));
+    window.finish();
+}
+
+/// The usual closed lid: the machine sleeps while in contact, and the helper needs 3 s awake to
+/// notice that nothing arrives any more.
+#[cfg(unix)]
+#[test]
+fn quic_contact_notice_counts_a_sleep_just_before_the_report() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::quic_contact_notice_counts_a_sleep_just_before_the_report";
+    if stub_ssh() {
+        return;
+    }
+    let poll = Duration::from_millis(500);
+    // Sleeps in seconds, how many polls after the last one still read contact, how late the tick
+    // that reads the loss is, and the notice's number then.
+    for (sleeps, polls_in_contact, late, seconds) in [
+        (&[540][..], 7, Duration::ZERO, 543),
+        (&[300, 200], 7, Duration::ZERO, 503),
+        // Contact outlasted the sleep.
+        (&[540], 8, Duration::ZERO, 3),
+        (&[540], 120, Duration::ZERO, 3),
+        // A throttled loop, whose next tick after the one that sampled the sleep reads the loss.
+        (&[540], 0, Duration::from_secs(10), 553),
+        (&[], 0, Duration::from_secs(10), 13),
+    ] {
+        let mut window = quic_window(TEST, &Replacements::default());
+        let mut clocks = Clocks::start();
+        clocks.tick(&mut window);
+        for slept in sleeps {
+            clocks = clocks.asleep(Duration::from_secs(*slept)).awake(poll);
+            clocks.tick(&mut window);
+        }
+        for _ in 0..polls_in_contact {
+            clocks = clocks.awake(poll);
+            clocks.tick(&mut window);
+        }
+        assert_eq!(clocks.shown(&window), None);
+        clocks = clocks.awake(late);
+        clocks.lose_contact(&mut window);
+        assert_eq!(
+            clocks.shown(&window),
+            Some(seconds),
+            "{sleeps:?}, {polls_in_contact} polls, {late:?} late"
+        );
+        window.finish();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_contact_notice_lets_input_through() {
+    use crate::prepared_tests::stub_ssh;
+    use yinz_types::data::BareKey;
+    const TEST: &str = "window::tests::quic_contact_notice_lets_input_through";
+    if stub_ssh() {
+        return;
+    }
+    let mut window = quic_window(TEST, &Replacements::default());
+    let clocks = Clocks::start();
+    clocks.tick(&mut window);
+    clocks.lose_contact(&mut window);
+    assert_contact_notice_drawn(&mut window);
+    window.press(Key::Character("a".into()), ModifiersState::empty(), false);
+    window.press(Key::Named(NamedKey::Escape), ModifiersState::empty(), false);
+    window.app.set_clipboard("pasted".into());
+    window.app.paste().unwrap();
+    let peer = window.peer.as_mut().unwrap();
+    for expected in [BareKey::Char('a'), BareKey::Esc] {
+        let message = peer.recv();
+        assert!(
+            matches!(&message, ClientToServerMsg::Key { key, .. } if key.bare_key == expected),
+            "{message:?}"
+        );
+    }
+    let message = peer.recv();
+    assert!(
+        matches!(&message, ClientToServerMsg::Paste(text) if text == "pasted"),
+        "{message:?}"
+    );
+    assert_contact_notice_drawn(&mut window);
+    window.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_contact_notice_clears_when_contact_returns() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::quic_contact_notice_clears_when_contact_returns";
+    if stub_ssh() {
+        return;
+    }
+    let mut window = quic_window(TEST, &Replacements::default());
+    let connection = window.app.connection_id;
+    let lost = Clocks::start();
+    lost.tick(&mut window);
+    lost.lose_contact(&mut window);
+    assert_contact_notice_drawn(&mut window);
+    window.app.pacer.drawn(lost.now);
+
+    let restored = lost.awake(Duration::from_secs(20));
+    restored.restore_contact(&mut window);
+    assert_eq!(restored.shown(&window), None);
+    window.app.schedule_due_redraws(restored.now);
+    assert_ne!(window.app.pacer.decide(restored.now), Decision::Idle);
+    assert_eq!(window.overlay(), None);
+    assert_eq!(window.app.drawn_contact, None);
+    assert_eq!(window.app.connection_id, connection);
+    assert!(window.app.sender.is_some() && !window.app.recovering());
+
+    restored.lose_contact(&mut window);
+    assert_eq!(restored.shown(&window), Some(3));
+    window.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_contact_notice_hands_over_to_recovery() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    const TEST: &str = "window::tests::quic_contact_notice_hands_over_to_recovery";
+    if stub_ssh() {
+        return;
+    }
+    for stalled in [false, true] {
+        let replacements = Replacements::default();
+        let mut window = quic_window(TEST, &replacements);
+        let clocks = Clocks::start();
+        clocks.tick(&mut window);
+        clocks.lose_contact(&mut window);
+        assert_contact_notice_drawn(&mut window);
+        // The tick that finds the loss also starts the first attempt.
+        let (replacement, prepared) = Fixture::start(TEST, Mode::Tunnel);
+        replacements.push(Ok(prepared));
+        if stalled {
+            stall_writes(&mut window);
+        } else {
+            window.fixture.tell("exit");
+            tick_until(&mut window.app, "the helper's exit", App::recovering);
+        }
+        assert_eq!(window.app.contact_overlay(Instant::now()), None);
+        let scene = window.overlay();
+        assert_eq!(window.app.drawn_contact, None);
+        let recovery = window.app.drawn_recovery.clone().expect("recovery overlay");
+        assert_eq!(scene, Some(window.notice(&recovery.text(100, 12))));
+
+        window.tick(Instant::now());
+        let mut peer = RemotePeer::new(replacement.accept_peer());
+        peer.opened(&window.app.paints);
+        peer.send(advertisement(Some(
+            yinz_types::render_negotiation::REVISION,
+        )));
+        window.pump("the replacement's offer", |app| {
+            app.pending_switch
+                .as_ref()
+                .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Offered(..)))
+        });
+        peer.select();
+        peer.send(destination_frame());
+        window.pump("replacement adoption", |app| !app.recovering());
+
+        // Contact lost again before the replacement was presented waits for that, because pane
+        // input does.
+        window.fixture = replacement;
+        let adopted = Clocks::start();
+        adopted.tick(&mut window);
+        assert_eq!(adopted.shown(&window), None);
+        assert_eq!(window.overlay(), None);
+        adopted.lose_contact(&mut window);
+        assert!(!window.app.pane_ready());
+        assert_eq!(adopted.shown(&window), None);
+        assert_eq!(window.overlay(), None);
+        window.app.recovery_frame_presented(adopted.now);
+        assert_eq!(adopted.shown(&window), Some(3));
+        adopted.restore_contact(&mut window);
+        assert_eq!(adopted.shown(&window), None);
+        window.finish();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_contact_notice_fits_a_small_window() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::quic_contact_notice_fits_a_small_window";
+    if stub_ssh() {
+        return;
+    }
+    let mut window = quic_window(TEST, &Replacements::default());
+    let clocks = Clocks::start();
+    clocks.tick(&mut window);
+    clocks.lose_contact(&mut window);
+    let metrics = window.app.cache.metrics();
+    let inset = metrics.stroke.max(2);
+    for (columns, rows) in [(4, 1), (10, 3), (17, 1), (20, 2), (24, 4), (60, 1), (60, 9)] {
+        let target = (
+            columns * metrics.width + 2 * inset,
+            rows * metrics.height + 2 * inset,
+        );
+        let scene = window.app.switch_overlay(target, (0, 0)).unwrap();
+        let drawn = window.app.drawn_contact.clone().unwrap();
+        let text = drawn.text(columns, rows);
+        assert!(text.contains(&drawn.seconds.to_string()), "{text:?}");
+        let expected = notice_scene(
+            Notice::Text(&text),
+            &mut window.app.cache,
+            target,
+            (0, 0),
+            crate::render::scene::Margins::default(),
+        );
+        assert_eq!(scene, expected, "{columns}x{rows}");
+        let panel = scene.rects[0];
+        assert!(panel.width <= target.0 && panel.height <= target.1);
+    }
+    for target in [
+        (0, 0),
+        (2 * inset, 2 * inset),
+        (metrics.width + 2 * inset, metrics.height + 2 * inset),
+        (768, metrics.height),
+    ] {
+        let scene = window.app.switch_overlay(target, (0, 0)).unwrap();
+        assert_eq!(scene, RowScene::default(), "{target:?}");
+    }
+    window.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_contact_notice_closing_the_window_during_an_outage() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::quic_contact_notice_closing_the_window_during_an_outage";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = quic_window(TEST, &replacements);
+    let clocks = Clocks::start();
+    clocks.tick(&mut window);
+    clocks.lose_contact(&mut window);
+    assert_contact_notice_drawn(&mut window);
+    let mut exited = false;
+    window
+        .app
+        .dispatch_window_event(WindowEvent::CloseRequested, || exited = true);
+    assert!(exited);
+    // What the loop does as it exits.
+    window.app.release_attachment();
+    let message = window.peer.as_mut().unwrap().recv();
+    assert!(
+        matches!(message, ClientToServerMsg::ClientExited),
+        "{message:?}"
+    );
+    window.app.teardowns.join();
+    assert!(window.fixture.reaped());
+    assert!(replacements.names.lock().unwrap().is_empty());
+    assert_eq!(window.app.cancelled, None);
+    assert!(window.app.error.is_none() && window.app.startup_error.is_none());
+    window.finish();
+}
+
+/// A draw with a notice does not count as the first live presentation, so a contact notice before
+/// it would block pane input for the whole outage.
+#[cfg(unix)]
+#[test]
+fn quic_contact_notice_waits_for_the_first_live_presentation() {
+    use crate::prepared_tests::{stub_ssh, Mode};
+    const TEST: &str = "window::tests::quic_contact_notice_waits_for_the_first_live_presentation";
+    if stub_ssh() {
+        return;
+    }
+    let (mut window, _) =
+        RemoteWindow::attach_over(Mode::Tunnel, TEST, true, &Replacements::default(), |app| {
+            app.splash = splash::Splash::configured(&Config::default(), &Options::default());
+            app.awaiting_live_presentation = true;
+        });
+    let clocks = Clocks::start();
+    clocks.tick(&mut window);
+    clocks.lose_contact(&mut window);
+    assert!(window.app.splash.is_some());
+    assert_eq!(clocks.shown(&window), None);
+    window.app.frame_presented(clocks.now, true, None).unwrap();
+    assert_eq!(clocks.shown(&window), None);
+
+    window.app.splash = None;
+    let notice = window.overlay();
+    assert_eq!(notice, None);
+    window
+        .app
+        .frame_presented(clocks.now, false, notice.as_ref())
+        .unwrap();
+    assert!(window.app.pane_ready());
+    assert_eq!(clocks.shown(&window), Some(3));
+    assert_contact_notice_drawn(&mut window);
+    window.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_contact_notice_outranks_a_switch_notice() {
+    use crate::prepared_tests::stub_ssh;
+    use yinz_types::data::BareKey;
+    const TEST: &str = "window::tests::quic_contact_notice_outranks_a_switch_notice";
+    if stub_ssh() {
+        return;
+    }
+    let mut window = quic_window(TEST, &Replacements::default());
+    window
+        .app
+        .show_switch_notice("destination", &anyhow!("not over a forward"));
+    let text = window.app.switch_notice.clone().unwrap();
+    let switch_notice = Some(window.notice(&text));
+    assert_eq!(window.overlay(), switch_notice);
+    let clocks = Clocks::start();
+    clocks.tick(&mut window);
+    clocks.lose_contact(&mut window);
+    assert_contact_notice_drawn(&mut window);
+    window.press(Key::Named(NamedKey::Escape), ModifiersState::empty(), false);
+    let message = window.peer.as_mut().unwrap().recv();
+    assert!(
+        matches!(&message, ClientToServerMsg::Key { key, .. } if key.bare_key == BareKey::Esc),
+        "{message:?}"
+    );
+
+    clocks.restore_contact(&mut window);
+    assert_eq!(window.overlay(), switch_notice);
+    window.press(Key::Named(NamedKey::Escape), ModifiersState::empty(), false);
+    assert_eq!(window.app.switch_notice, None);
+    assert_eq!(window.overlay(), None);
     window.finish();
 }
 

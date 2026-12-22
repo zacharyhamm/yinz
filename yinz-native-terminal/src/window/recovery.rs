@@ -6,6 +6,10 @@
 //! [`Reattach`], opens the attachment at the window's current grid, and is staged as a
 //! [`PendingSwitch`]: it is adopted only after a fresh native negotiation and a full first
 //! repaint. Input while recovering reaches no session and is never resent.
+//!
+//! A QUIC tunnel that loses contact is not lost yet, because it resumes. Meanwhile the window
+//! stays attached, takes input and shows how long the [`Silence`] has lasted. Recovery starts only
+//! once the tunnel's helper exits or a write stalls.
 use super::*;
 use crate::remote::Reattach;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +18,7 @@ use yinz_client::remote_failure::{
     BootstrapCategory, BootstrapError, ConnectionFailure, FailureKind,
 };
 use yinz_client::remote_recovery::{Backoff, ATTEMPT_TIMEOUT, WRITE_TIMEOUT};
-use yinz_client::remote_sessions::TunnelStatus;
+use yinz_client::remote_sessions::{TunnelStatus, CONTACT_LOST_AFTER};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,16 +60,62 @@ pub(super) struct SuspendDetector {
 }
 
 impl SuspendDetector {
-    /// Record a sample; true when the machine slept since the previous one. A backwards wall
-    /// clock step only starts a new interval.
-    pub(super) fn sample(&mut self, wall: SystemTime, now: Instant) -> bool {
-        let Some((last_wall, last_now)) = self.last.replace((wall, now)) else {
-            return false;
-        };
-        let Ok(wall_elapsed) = wall.duration_since(last_wall) else {
-            return false;
-        };
-        wall_elapsed.saturating_sub(now.saturating_duration_since(last_now)) >= SUSPEND_THRESHOLD
+    /// Record a sample; how long the machine slept since the previous one, if it did. A
+    /// backwards wall clock step only starts a new interval.
+    pub(super) fn sample(&mut self, wall: SystemTime, now: Instant) -> Option<Duration> {
+        let (last_wall, last_now) = self.last.replace((wall, now))?;
+        let wall_elapsed = wall.duration_since(last_wall).ok()?;
+        let slept = wall_elapsed.saturating_sub(now.saturating_duration_since(last_now));
+        (slept >= SUSPEND_THRESHOLD).then_some(slept)
+    }
+}
+
+/// How long the current attachment's tunnel has heard nothing from its relay, time asleep
+/// included. The helper reports only that contact is lost, after [`CONTACT_LOST_AFTER`] awake, so
+/// this counts from the last tick that still read contact.
+#[derive(Default)]
+pub(super) struct Silence {
+    last_contact: Option<Instant>,
+    /// Whether the tunnel has reported lost contact since.
+    lost: bool,
+    slept: Duration,
+    /// When the last sleep in `slept` was sampled.
+    slept_at: Option<Instant>,
+}
+
+impl Silence {
+    fn add_sleep(&mut self, slept: Duration, now: Instant) {
+        self.slept += slept;
+        self.slept_at = Some(now);
+    }
+
+    /// Take over what the tunnel reports at `now`.
+    fn read(&mut self, in_contact: bool, now: Instant) {
+        if !in_contact {
+            self.lost = true;
+            self.last_contact.get_or_insert(now);
+            return;
+        }
+        // After waking without a network the tunnel still reads as in contact until its helper has
+        // been awake long enough. A sleep older than that was followed by contact.
+        let may_be_silent = self.slept_at.is_some_and(|slept_at| {
+            now.saturating_duration_since(slept_at) <= CONTACT_LOST_AFTER + SUSPEND_POLL
+        });
+        if self.lost || !may_be_silent {
+            *self = Self::default();
+        }
+        self.last_contact = Some(now);
+    }
+
+    /// The last tick that read contact, or the first that did not; `None` while in contact.
+    pub(super) fn since(&self) -> Option<Instant> {
+        self.last_contact.filter(|_| self.lost)
+    }
+
+    /// `None` while in contact.
+    fn duration(&self, now: Instant) -> Option<Duration> {
+        let awake = now.saturating_duration_since(self.since()?);
+        Some(CONTACT_LOST_AFTER + awake + self.slept)
     }
 }
 
@@ -78,8 +128,7 @@ pub(super) struct Recovery {
     /// Since when the current attachment has been healthy.
     pub(super) healthy_since: Option<Instant>,
     suspend: SuspendDetector,
-    /// Since when the current attachment's tunnel has reported no contact.
-    pub(super) out_of_contact_since: Option<Instant>,
+    pub(super) silence: Silence,
     /// From loss until the replacement has been presented, including after adoption.
     pub(super) reconnecting: Option<Reconnecting>,
 }
@@ -108,7 +157,7 @@ impl Recovery {
             attempt_number: 0,
             healthy_since: None,
             suspend: SuspendDetector::default(),
-            out_of_contact_since: None,
+            silence: Silence::default(),
             reconnecting: None,
         }
     }
@@ -502,14 +551,14 @@ impl App {
             }
             self.tear_down(prepared);
         }
-        if let Some(since) = self
+        if let Some(silent) = self
             .recovery
             .as_mut()
-            .and_then(|recovery| recovery.out_of_contact_since.take())
+            .and_then(|recovery| std::mem::take(&mut recovery.silence).duration(now))
         {
-            let silent = now.saturating_duration_since(since).as_secs();
             diagnostic.push_str(&format!(
-                "\nThe tunnel had reported no contact for {silent}s"
+                "\nThe tunnel had reported no contact for {}s",
+                silent.as_secs()
             ));
         }
         // Late wakes from the lost reader now name a retired id, which matches nothing.
@@ -644,8 +693,11 @@ impl App {
             return;
         };
         // Over a tunnel too, or a later SSH forward would be blamed for a sleep before it.
-        let slept = recovery.suspend.sample(wall, now);
-        if slept && self.tunnel_status().is_none() && self.recoverable() {
+        let Some(slept) = recovery.suspend.sample(wall, now) else {
+            return;
+        };
+        recovery.silence.add_sleep(slept, now);
+        if self.tunnel_status().is_none() && self.recoverable() {
             self.lose_connection(
                 "the machine was suspended; its SSH forward may be stale".into(),
                 now,
@@ -654,7 +706,7 @@ impl App {
     }
 
     /// Act on what the tunnel's helper reported. Lost contact is not a loss, because the tunnel
-    /// resumes. A helper that exited is one, unless the session had ended the attachment first.
+    /// resumes; [`Self::contact_overlay`] shows it. A helper that exited is one, unless the session had ended the attachment first.
     fn read_tunnel_status(&mut self, now: Instant) {
         if !self.recoverable() {
             return;
@@ -665,8 +717,9 @@ impl App {
         match status {
             TunnelStatus::InContact | TunnelStatus::ContactLost => {
                 if let Some(recovery) = &mut self.recovery {
-                    recovery.out_of_contact_since = (status == TunnelStatus::ContactLost)
-                        .then(|| recovery.out_of_contact_since.unwrap_or(now));
+                    recovery
+                        .silence
+                        .read(status == TunnelStatus::InContact, now);
                 }
             },
             TunnelStatus::Ended => match self.server_end_in_stream() {
@@ -1102,11 +1155,32 @@ impl App {
         Some(wake)
     }
 
-    /// The next suspend-detector sample and tunnel report of a connected recoverable attachment.
-    /// Without it, an idle window would not wake to notice either until some event arrived; a
-    /// local attachment, which a suspend cannot make stale, never wakes for this.
+    /// The notice over an attached window whose tunnel has lost contact. A staged switch, such as
+    /// a restart's reconnect, has a notice of its own. Before the first live presentation this
+    /// would hold back pane input, which waits for a draw without any notice.
+    pub(super) fn contact_overlay(&self, now: Instant) -> Option<ContactNotice> {
+        if self.sender.is_none() || !self.pane_ready() || self.pending_switch.is_some() {
+            return None;
+        }
+        let recovery = self.recovery.as_ref()?;
+        Some(ContactNotice {
+            host: recovery.host.clone(),
+            seconds: recovery.silence.duration(now)?.as_secs(),
+        })
+    }
+
+    /// The next suspend-detector sample and tunnel report of a connected recoverable attachment,
+    /// or the next second of its contact notice if that is sooner. Without it, an idle window
+    /// would not wake to notice any of them until some event arrived; a local attachment, which a
+    /// suspend cannot make stale, never wakes for this.
     pub(super) fn suspend_wake(&self, now: Instant) -> Option<Instant> {
-        (self.recovery.is_some() && self.sender.is_some()).then(|| now + SUSPEND_POLL)
+        let recovery = self.recovery.as_ref()?;
+        self.sender.as_ref()?;
+        // Always later than `now`: the silence is less than a second past its last whole one.
+        let next_second = recovery.silence.duration(now).map(|silent| {
+            Duration::from_secs(1) - Duration::from_nanos(u64::from(silent.subsec_nanos()))
+        });
+        Some(now + next_second.map_or(SUSPEND_POLL, |next| next.min(SUSPEND_POLL)))
     }
 
     /// Adoption of a recovery attempt: the forward moves into the window, writes stay bounded,
@@ -1117,7 +1191,7 @@ impl App {
         self.endpoint = session::Endpoint::Forwarded(Some(attempt.host.clone()));
         if let Some(recovery) = &mut self.recovery {
             recovery.healthy_since = Some(now);
-            recovery.out_of_contact_since = None;
+            recovery.silence = Silence::default();
         }
         log::info!(
             "Remote attachment to {} / {} recovered on attempt {}",

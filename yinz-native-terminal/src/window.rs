@@ -21,8 +21,8 @@ use crate::render::pacing::{Decision, Pacer};
 use crate::render::renderer::{Band, Frame, Renderer};
 use crate::render::retained::{blink_active, blink_damage, RetainedScene};
 use crate::render::scene::{
-    notice_scene, BlinkPhase, CursorOptions, Margins, Notice, NoticeScroll, RecoveryNotice,
-    RowContext, RowScene, SceneInputs,
+    notice_scene, BlinkPhase, ContactNotice, CursorOptions, Margins, Notice, NoticeScroll,
+    RecoveryNotice, RowContext, RowScene, SceneInputs,
 };
 use crate::render::scroll_animation::{ScrollAnimations, ScrollLayer, ScrollSettings};
 use crate::resume;
@@ -231,6 +231,9 @@ struct App {
     /// The recovery overlay as of the last draw. Its countdown and hints change with time
     /// alone, so the loop redraws when the current text differs from this.
     drawn_recovery: Option<RecoveryNotice>,
+    /// The same for the notice of a tunnel without contact, whether or not another notice
+    /// covered it.
+    drawn_contact: Option<ContactNotice>,
     scale: f64,
     /// The built-in panel's notch as the device tree describes it, read once.
     detected_notch: notch::DetectedNotch,
@@ -2353,6 +2356,7 @@ impl App {
             blink: BlinkPhase::On,
             next_blink: None,
             drawn_recovery: None,
+            drawn_contact: None,
             scale: 1.0,
             detected_notch: notch::DetectedNotch::detect(),
             published_band: None,
@@ -4474,8 +4478,11 @@ impl App {
 
     fn switch_overlay(&mut self, size: (u32, u32), origin: (i32, i32)) -> Option<RowScene> {
         let margins = self.padding_layout().margins;
-        let recovery = self.recovery_overlay(Instant::now());
+        let now = Instant::now();
+        let recovery = self.recovery_overlay(now);
         self.drawn_recovery.clone_from(&recovery);
+        let contact = self.contact_overlay(now);
+        self.drawn_contact.clone_from(&contact);
         let notice = if let Some(text) = self.startup_error.as_deref() {
             match &mut self.error_screen {
                 ErrorScreen::RecoveryStopped { scroll, .. } => Notice::Stopped(text, scroll),
@@ -4488,6 +4495,9 @@ impl App {
             picker.notice()
         } else if let Some(connecting) = &self.connecting {
             Notice::Text(&connecting.notice)
+        } else if let Some(contact) = contact {
+            // Before a switch notice, which stays until Esc and could hide the whole outage.
+            Notice::Contact(contact)
         } else if let Some(text) = self.switch_notice.as_deref() {
             Notice::Text(text)
         } else if let Some(failed) = self
@@ -5061,7 +5071,8 @@ impl App {
                     return Ok(());
                 }
             }
-            if self.dismiss_switch_notice() {
+            // Under a contact notice nobody sees the switch notice, so Esc is for the pane.
+            if self.contact_overlay(now).is_none() && self.dismiss_switch_notice() {
                 return Ok(());
             }
         }
@@ -5411,12 +5422,14 @@ impl App {
     }
 
     /// Schedules the draws whose time has come without a frame or event behind them: the
-    /// splash's next step, a retry of a glyph atlas overflow and a recovery overlay whose
-    /// countdown or hints have changed since the last draw.
+    /// splash's next step, a retry of a glyph atlas overflow, and a recovery overlay or contact
+    /// notice whose text has changed since the last draw.
     fn schedule_due_redraws(&mut self, now: Instant) {
         let splash = self.splash.as_ref().and_then(splash::Splash::wake_at);
         let recovery_stale = self.recovery_overlay(now) != self.drawn_recovery;
+        let contact_stale = self.contact_overlay(now) != self.drawn_contact;
         if recovery_stale
+            || contact_stale
             || [splash, self.cache.retry_at(), self.compact_retry_at()]
                 .into_iter()
                 .flatten()

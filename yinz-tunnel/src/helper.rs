@@ -62,6 +62,10 @@ const CONTACT_TICK: Duration = Duration::from_millis(250);
 /// keep-alive or an ACK at least every 500 ms.
 const SILENT_TICKS: u32 = 12;
 
+/// How long nothing has arrived from the relay when [`HelperStatus::ContactLost`] is reported. Time
+/// that the machine slept meanwhile is not included.
+pub const CONTACT_LOST_AFTER: Duration = CONTACT_TICK.saturating_mul(SILENT_TICKS);
+
 /// How long to wait after a failed accept, for example when the process has no descriptors left.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 

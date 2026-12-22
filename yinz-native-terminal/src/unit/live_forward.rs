@@ -374,12 +374,9 @@ impl ForwardedWindow {
         self.app.recovering()
     }
 
-    /// Whether the window's tunnel reports that nothing arrives from its relay.
+    /// Whether the window shows that nothing arrives through its tunnel.
     pub fn out_of_contact(&self) -> bool {
-        self.app
-            .recovery
-            .as_ref()
-            .is_some_and(|recovery| recovery.out_of_contact_since.is_some())
+        self.app.contact_overlay(Instant::now()).is_some()
     }
 
     /// The local socket of the forward the window currently owns.

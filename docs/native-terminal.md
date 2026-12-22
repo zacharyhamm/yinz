@@ -116,9 +116,10 @@ and connection, handshake timeouts, and a session that exits or reports an
 error before its first repaint. After the first repaint, an unbounded
 `yinz terminal --remote` window that loses its SSH connection shows a reconnecting
 overlay, marks the retained screen stale, and retries the same session. With
-[`remote_transport "quic"`](#remote-transport), a silent loss can take
-[up to 10 minutes to show](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent), and the window
-[stays attached through a short sleep](REMOTE_SESSIONS.md#when-the-machine-sleeps). After the
+[`remote_transport "quic"`](#remote-transport), the window stays attached through
+[an outage of up to 10 minutes](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent), with the notice
+"No contact with HOST for N s", and through
+[a short sleep](REMOTE_SESSIONS.md#when-the-machine-sleeps). After the reconnecting
 overlay has been visible for a second, Ctrl+Shift+R skips a pending retry delay
 and Ctrl+Shift+Q cancels recovery. Closing the window cancels immediately when
 the event is handled. Staged IPC writes can delay control handling until their
@@ -1267,8 +1268,9 @@ writes. The terminal name (`TN`) is not answered; use `TERM` or XTVERSION.
 `"ssh"` (the default) or `"quic"`. With `"quic"`, SSH still authenticates and starts the session,
 and the window then attaches through a [QUIC tunnel](REMOTE_SESSIONS.md#quic-tunnel) over UDP. If
 the tunnel is unavailable, for example because a firewall blocks UDP, the window uses SSH
-forwarding, and the client log says why. If an attached tunnel loses contact, the window can look
-live for up to 10 minutes; see [what to do](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent). It also behaves differently
+forwarding, and the client log says why. If an attached tunnel loses contact, the window shows "No
+contact with HOST for N s" and waits up to 10 minutes for the tunnel to resume; see
+[what to do](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent). It also behaves differently
 [when the machine sleeps](REMOTE_SESSIONS.md#when-the-machine-sleeps). The value is
 one plain lowercase string; anything else fails with `terminal remote_transport must be "ssh" or "quic"`. Set it
 inside `terminal { }`. Yinz ignores unknown top-level settings, so a `remote_transport`

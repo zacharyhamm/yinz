@@ -5,24 +5,33 @@ fn suspend_detection_compares_clocks_and_ignores_throttling() {
     let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
     let now = Instant::now();
     let mut detector = SuspendDetector::default();
-    assert!(!detector.sample(wall, now));
+    assert_eq!(detector.sample(wall, now), None);
     // A throttled or occluded window wakes late, but both clocks advance alike.
     let late = Duration::from_secs(30);
-    assert!(!detector.sample(wall + late, now + late));
+    assert_eq!(detector.sample(wall + late, now + late), None);
     // Sleep advances only the wall clock.
     let slept = wall + late + Duration::from_secs(6);
     let awake = now + late + Duration::from_millis(500);
-    assert!(detector.sample(slept, awake));
-    assert!(!detector.sample(
-        slept + Duration::from_secs(1),
-        awake + Duration::from_secs(1)
-    ));
+    assert_eq!(
+        detector.sample(slept, awake),
+        Some(Duration::from_millis(5_500))
+    );
+    assert_eq!(
+        detector.sample(
+            slept + Duration::from_secs(1),
+            awake + Duration::from_secs(1)
+        ),
+        None
+    );
     // Under the threshold is not a sleep.
     let next = slept + Duration::from_secs(5);
-    assert!(!detector.sample(
-        next,
-        awake + Duration::from_secs(1) + Duration::from_millis(1)
-    ));
+    assert_eq!(
+        detector.sample(
+            next,
+            awake + Duration::from_secs(1) + Duration::from_millis(1)
+        ),
+        None
+    );
 }
 
 #[test]
@@ -32,11 +41,96 @@ fn suspend_detection_restarts_after_a_backwards_wall_clock_step() {
     let mut detector = SuspendDetector::default();
     detector.sample(wall, now);
     let earlier = wall - Duration::from_secs(60);
-    assert!(!detector.sample(earlier, now + Duration::from_secs(1)));
-    assert!(detector.sample(
-        earlier + Duration::from_secs(10),
-        now + Duration::from_secs(2)
-    ));
+    assert_eq!(detector.sample(earlier, now + Duration::from_secs(1)), None);
+    assert_eq!(
+        detector.sample(
+            earlier + Duration::from_secs(10),
+            now + Duration::from_secs(2)
+        ),
+        Some(Duration::from_secs(9))
+    );
+}
+
+fn contact_text(host: &str, seconds: u64, columns: u32, rows: u32) -> String {
+    let host = host.to_owned();
+    ContactNotice { host, seconds }.text(columns, rows)
+}
+
+#[test]
+fn contact_notice_shortens_the_hint_and_the_host_before_the_time() {
+    let text = |columns, rows| contact_text("box", 12, columns, rows);
+    let hint = "Typing will be sent when the link returns.";
+    assert_eq!(
+        text(100, 12),
+        format!("No contact with box for 12 s\n{hint}")
+    );
+    assert_eq!(
+        text(28, 4),
+        "No contact with box for 12 s\nTyping will be sent when the\nlink returns."
+    );
+    // The unit would otherwise be alone on the second row.
+    assert_eq!(
+        text(26, 4),
+        "No contact with box for\n12 s\nTyping will be sent when\nthe link returns."
+    );
+    assert_eq!(
+        text(28, 2),
+        "No contact with box for 12 s\nTyping is sent later"
+    );
+    assert_eq!(
+        text(20, 3),
+        "No contact with box\nfor 12 s\nTyping is sent later"
+    );
+    assert_eq!(text(20, 2), "No contact for 12 s\nTyping is sent later");
+    assert_eq!(text(28, 1), "No contact for 12 s");
+    assert_eq!(text(10, 3), "No contact\nfor 12 s");
+    assert_eq!(text(18, 1), "12s");
+    assert_eq!(text(3, 1), "12s");
+    assert_eq!(text(2, 1), "…");
+    assert_eq!(contact_text("box", 3, 2, 1), "3s");
+}
+
+#[test]
+fn contact_notice_keeps_the_time_beside_long_wide_and_unclean_hosts() {
+    let long = "build-east-1.a-long-domain.example.com";
+    assert_eq!(
+        contact_text(long, 7, 30, 4),
+        "No contact for 7 s\nTyping is sent later"
+    );
+    assert_eq!(
+        contact_text("長い名前", 7, 24, 3),
+        "No contact with 長い名前\nfor 7 s\nTyping is sent later"
+    );
+    assert_eq!(
+        contact_text("b\no\u{1b}x\u{2028}", 7, 100, 4),
+        contact_text("box", 7, 100, 4)
+    );
+}
+
+#[test]
+fn contact_notice_fits_every_size_without_splitting_the_time() {
+    use unicode_width::UnicodeWidthStr;
+    for host in ["box", "長い名前", "build-east-1.a-long-domain.example.com"] {
+        for seconds in [3, 12, 599] {
+            for (columns, rows) in (2..=60).flat_map(|columns| (1..=4).map(move |r| (columns, r))) {
+                let text = contact_text(host, seconds, columns, rows);
+                let context = format!("{host} {seconds} at {columns}x{rows}: {text:?}");
+                assert!(text.lines().count() <= rows as usize, "{context}");
+                assert!(
+                    text.lines().all(|line| line.width() <= columns as usize),
+                    "{context}"
+                );
+                let digits = seconds.to_string();
+                let whole = |line: &str| {
+                    line.ends_with(&format!("{digits} s")) || line == format!("{digits}s")
+                };
+                assert!(
+                    text.lines().any(whole) || columns as usize <= digits.len(),
+                    "{context}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

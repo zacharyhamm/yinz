@@ -106,6 +106,7 @@ pub(crate) struct NoticeScroll {
 pub(crate) enum Notice<'a> {
     Text(&'a str),
     Recovery(RecoveryNotice),
+    Contact(ContactNotice),
     /// A startup failure, which may use every row the window has.
     Startup(&'a str),
     Picker(&'a mut yinz_cli::session_picker::PickerState),
@@ -290,6 +291,52 @@ impl RecoveryNotice {
     }
 }
 
+/// Shown over the last screen while an attached tunnel hears nothing from its relay. Input still
+/// goes to the tunnel, so this has no key of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContactNotice {
+    pub(crate) host: String,
+    pub(crate) seconds: u64,
+}
+
+impl ContactNotice {
+    /// The most rows it covers, because the screen under it stays in use.
+    const ROWS: u32 = 4;
+
+    /// The first wording that fits. The hint is shortened before the host is left out, and the
+    /// time stays longest.
+    pub(crate) fn text(&self, columns: u32, rows: u32) -> String {
+        let rows = rows.min(Self::ROWS) as usize;
+        let seconds = self.seconds;
+        let host: String = self
+            .host
+            .chars()
+            .filter(|character| {
+                !character.is_control() && !matches!(character, '\u{2028}' | '\u{2029}')
+            })
+            .collect();
+        // `progress_lines` wraps at ASCII spaces only, so this keeps the number and its unit on
+        // one row.
+        let full = format!("No contact with {host} for {seconds}\u{a0}s");
+        let short = format!("No contact for {seconds}\u{a0}s");
+        let short_hint = "Typing is sent later";
+        [
+            (&full, "Typing will be sent when the link returns."),
+            (&full, short_hint),
+            (&short, short_hint),
+            (&short, ""),
+            (&format!("{seconds}s"), ""),
+        ]
+        .into_iter()
+        .find_map(|(status, hint)| {
+            let mut lines = progress_lines(status, columns, rows)?;
+            lines.extend(progress_lines(hint, columns, rows - lines.len())?);
+            Some(lines.join("\n").replace('\u{a0}', " "))
+        })
+        .unwrap_or_else(|| "…".into())
+    }
+}
+
 pub(crate) fn notice_scene(
     notice: Notice<'_>,
     cache: &mut GlyphCache,
@@ -341,6 +388,7 @@ pub(crate) fn notice_scene(
             Cow::Borrowed(text)
         },
         Notice::Recovery(recovery) => Cow::Owned(recovery.text(columns, rows)),
+        Notice::Contact(contact) => Cow::Owned(contact.text(columns, rows)),
         Notice::Pending {
             destination,
             input_source,

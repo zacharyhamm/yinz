@@ -50,8 +50,9 @@ It only lists their sessions until you select one.
   leaves the remote session running.
 - **Reconnecting.** After its first frame, a graphical window without a duration limit keeps the
   last screen visible and marks it stale if the forward closes, a socket write fails or stalls
-  for 3 seconds, or the machine wakes from sleep. Over a QUIC tunnel, a
-  [sleep is treated differently](#when-the-machine-sleeps). The overlay shows the host, session,
+  for 3 seconds, or the machine wakes from sleep. Over a QUIC tunnel, an
+  [outage](#when-the-tunnel-goes-silent) and a [sleep](#when-the-machine-sleeps) are treated
+  differently. The overlay shows the host, session,
   attempt number and time until the next retry or the current attempt's deadline. The first
   retry starts immediately. Further retries wait 1, 2, 4, 8, 16, then 30 seconds, with ±20% jitter and a maximum wait of
   30 seconds. Once the overlay has been visible for a second, press Ctrl+Shift+R to skip
@@ -70,8 +71,8 @@ It only lists their sessions until you select one.
   reconnects. Retries reuse the original host argument, and the environment settings and
   [`remote_transport`](native-terminal.md#remote-transport) read from this machine's Yinz
   configuration at launch. With `remote_transport "quic"`, each retry prepares a new
-  [tunnel](#quic-tunnel), and a tunnel that loses contact can go
-  [up to 10 minutes without a stale mark or overlay](#when-the-tunnel-goes-silent). Each new SSH process reads the current OpenSSH configuration, so changes to a host alias or
+  [tunnel](#quic-tunnel). A tunnel that loses contact is given up to 10 minutes to resume, and
+  until then the window [shows a notice](#when-the-tunnel-goes-silent) instead of this overlay. Each new SSH process reads the current OpenSSH configuration, so changes to a host alias or
   its identity file setting can affect the next attempt.
 - **Stopping.** Ctrl+Shift+Q, once the overlay has been up for a second, or closing the
   window stops reconnecting and exits 130. A signal exits 128+N. Authentication, host-key,
@@ -198,8 +199,8 @@ a prompt promptly after a Ctrl-C; see
 
 With [`remote_transport "quic"`](native-terminal.md#remote-transport), a native remote window
 attaches through a QUIC tunnel instead of `ssh -L`. The tunnel resumes after an outage of up to 10
-minutes or a change of the client's address, but until then the window
-[gives no sign of the outage](#when-the-tunnel-goes-silent). It also
+minutes or a change of the client's address, and until then the window
+[shows how long it has had no contact](#when-the-tunnel-goes-silent). It also
 [outlasts a short sleep](#when-the-machine-sleeps) of the window's machine. Only native windows use the tunnel: `yinz attach --remote` and remote
 panes stay on SSH.
 
@@ -255,19 +256,29 @@ means a host without bootstrap versioning, which is a compatibility mismatch.
 
 #### When the tunnel goes silent
 
-The window does not show that its tunnel has lost contact. If the network goes away, or the relay or
-its host stops without closing the connection, the window keeps its last screen and accepts input for
-up to 10 minutes, with no stale mark, overlay or retry. Ctrl+Shift+R and Ctrl+Shift+Q control
-recovery only once the overlay appears. After 3 seconds without contact, the client log has the
-warning `the tunnel to HOST lost contact`, and later `the tunnel to HOST has contact again` if the
-tunnel resumes. A network outage and a relay that is gone look the same.
+If the network goes away, or the relay or its host stops without closing the connection, the window
+keeps its last screen and stays attached for up to 10 minutes. After 3 seconds without contact, a
+small notice at the top left says:
+
+```text
+No contact with HOST for 3 s
+Typing will be sent when the link returns.
+```
+
+The number counts up from there and is accurate to about half a second. In a small window, the
+notice shortens its second line and then leaves out the host. It disappears when contact returns.
+The client log has the warning `the tunnel to HOST lost contact`, and later
+`the tunnel to HOST has contact again`. A network outage and a relay that is gone look the same.
+
+The window accepts input while the notice shows, and Esc goes to the session like any other key:
 
 - If the tunnel resumes, the session receives the input typed meanwhile.
-- If it does not, that input is lost. The window starts reconnecting after about 10 minutes without
-  contact, or earlier if a write to the tunnel stalls for 3 seconds. Time that the window's machine
-  spends [asleep](#when-the-machine-sleeps) counts.
+- If it does not, that input is lost. The reconnecting overlay replaces the notice after about 10
+  minutes without contact, or earlier if a write to the tunnel stalls for 3 seconds. Time that the
+  window's machine spends [asleep](#when-the-machine-sleeps) counts. Ctrl+Shift+R and Ctrl+Shift+Q
+  control recovery only in that overlay.
 
-If a window stops responding, you do not have to wait. Close it, which leaves the session running but
+You do not have to wait. Close the window, which leaves the session running but
 drops input that has not arrived. Once the host is reachable, open the session again with
 `yinz terminal --remote HOST SESSION`. If the host restarted, add `--create` to restore the session.
 
@@ -288,8 +299,12 @@ slept decides what happens next:
   awake for a few seconds without an answer, and the window then reconnects. Input typed between
   waking and that reconnect is lost.
 
-As in any outage, the window does not show that contact is lost. If its session ended, or
-dropped it, during the sleep, the window closes on waking, as it would while awake.
+If the tunnel has not resumed about 3 seconds after waking, the window shows the
+[notice](#when-the-tunnel-goes-silent) until it does. Its number includes the time asleep, unless
+the machine slept for less than 5 seconds. The number is also too high if the network was back for a
+moment after waking, or if the window was hidden or throttled and read the tunnel's status late.
+If the session ended, or dropped the window, during the sleep, the window closes on waking, as it
+would while awake.
 
 ## Configuration and session switching
 
@@ -514,7 +529,7 @@ builtins, readiness, commit, and installation claim cleanup are exercised.
 
 For sleep/wake verification on both Linux and macOS, attach to a session that prints a recognizable marker, sleep the client machine, and wake it after the SSH connection has expired. Verify the local status, a full replacement repaint, and continued input in the same remote process. Also change networks while attached and cancel an outage with Ctrl-C. These manual checks complement the SSH proxy tests.
 
-Repeat it in a native window with `remote_transport "quic"`, once with a sleep of under 10 minutes and once with a longer one. After the short sleep, the window must accept input without ever showing the reconnecting overlay. After the long one, it must reconnect within seconds of waking. See [When the machine sleeps](#when-the-machine-sleeps).
+Repeat it in a native window with `remote_transport "quic"`, once with a sleep of under 10 minutes and once with a longer one. After the short sleep, the window must accept input without ever showing the reconnecting overlay. It may briefly show `No contact with HOST for N s`, and N must include the time asleep. After the long one, it must reconnect within seconds of waking. See [When the machine sleeps](#when-the-machine-sleeps).
 
 ### Native inventory
 

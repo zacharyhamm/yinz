@@ -208,6 +208,6 @@ pub use bridge::bridge;
 pub use endpoint::{
     client, server, server_on, MAX_BIDIRECTIONAL_STREAMS, MAX_UNIDIRECTIONAL_STREAMS, SERVER_NAME,
 };
-pub use helper::{run_helper, HelperStatus};
+pub use helper::{run_helper, HelperStatus, CONTACT_LOST_AFTER};
 pub use identity::{Fingerprint, Identity};
 pub use relay::{bind, serve, Exit, SESSION_UNAVAILABLE};
