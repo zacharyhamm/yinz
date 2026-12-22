@@ -1958,6 +1958,10 @@ fn run_server(
                     let host_terminal_env = cli_assets.host_terminal_env.clone();
                     let timezone = cli_assets.timezone.clone();
                     let supports_session_requests = cli_assets.supports_session_requests;
+                    // A replacement server is opened with its source's saved startup assets,
+                    // which say how the source was created, not who is opening this server.
+                    let creates_detached =
+                        cli_assets.creates_detached && cli_assets.update_target.is_none();
                     let (config, layout, allow_bootstrap) =
                         match startup_stage("server.config_and_layout", || {
                             if let Some(selection) = &named {
@@ -2195,7 +2199,11 @@ fn run_server(
                     with_session(&session_data, |session| {
                         session
                             .senders
-                            .send_to_plugin(PluginInstruction::AddClient(client_id))
+                            .send_to_plugin(if creates_detached {
+                                PluginInstruction::StartDetached(client_id)
+                            } else {
+                                PluginInstruction::AddClient(client_id)
+                            })
                             .context("adding the first client to the plugins")
                             .non_fatal();
                         session

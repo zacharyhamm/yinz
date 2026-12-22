@@ -372,6 +372,80 @@ fn kill_without_delete_resurrects_floating_plugin() {
     recreation(false, true);
 }
 
+/// `--create-background` exits once the server accepts the session, however far its plugins have
+/// got. One that leaves only after they are running must not take them with it.
+#[test]
+fn a_detached_creator_leaving_late_keeps_its_plugins_running() {
+    let session = Session::new();
+    let plugin = floating_plugin(&session);
+    let layout = format!("layout {{\n pane\n floating_panes {{\n pane name=\"{MARKER}\" {{ plugin location=\"file:{}\"; }}\n }}\n}}\n", plugin.display());
+    let socket = session.socket();
+    session.success(&["--server", socket.to_str().unwrap()]);
+    let timeout = yinz_test_support::default_timeout();
+    let stream = yinz_client::os_input_output::connect_with_deadline(
+        &socket,
+        timeout,
+        Duration::from_millis(5),
+    )
+    .unwrap();
+    let mut creator = IpcSenderWithContext::<ClientToServerMsg>::new(stream);
+    creator
+        .send_client_msg(ClientToServerMsg::FirstClientConnected {
+            cli_assets: yinz_types::input::cli_assets::CliAssets {
+                layout: Some(yinz_types::data::LayoutInfo::Stringified(layout)),
+                config_file_path: Some(session.0.path().join("config.kdl")),
+                config_dir: Some(session.0.path().join("config")),
+                terminal_window_size: yinz_types::pane_size::Size { rows: 50, cols: 50 },
+                creates_detached: true,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    session.wait_for_panes(true);
+    let running = |session: &Session| {
+        let panes = session.list_panes().unwrap();
+        let panes = panes.as_array().unwrap();
+        let pane = panes
+            .iter()
+            .find(|pane| pane["is_plugin"] == true && pane.to_string().contains(MARKER))
+            .expect("the plugin's pane");
+        session.plugin_running(&pane["id"])
+    };
+    assert!(running(&session));
+
+    drop(creator);
+    let log = session.0.path().join(format!(
+        "tmp/yinz-{}/yinz-log/yinz.log",
+        nix::unistd::Uid::current()
+    ));
+    let departed = yinz_test_support::Watched::new(String::new());
+    std::thread::scope(|scope| {
+        let departed = &departed;
+        scope.spawn(move || {
+            // The log is the only record of the departure outside the server; poll it.
+            let deadline = std::time::Instant::now() + timeout;
+            while std::time::Instant::now() < deadline {
+                let text = fs::read_to_string(&log).unwrap();
+                let done = text.contains("client 1 closed its connection");
+                *departed.lock() = text;
+                if done {
+                    return;
+                }
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+        });
+        departed.wait_until("the creator's departure to be handled", timeout, |text| {
+            text.contains("client 1 closed its connection")
+                .then_some(())
+        });
+    });
+    // Each query passes through the server after the creator's removal.
+    for _ in 0..3 {
+        assert!(running(&session), "the plugin left with its creator");
+    }
+    session.success(&["kill-session", NAME]);
+}
+
 /// A serialized session names a floating plugin that has since dropped its pane declaration.
 /// Resurrection restores the rest of the session but not that pane: the plugin's slot is
 /// removed, the plugin is not left running, and the next save no longer records it.

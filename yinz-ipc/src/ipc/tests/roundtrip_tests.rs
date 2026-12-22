@@ -944,6 +944,7 @@ fn test_client_messages() {
         cli_assets: CliAssets {
             native_participant: None,
             native_remote: false,
+            creates_detached: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
@@ -979,6 +980,7 @@ fn test_client_messages() {
         cli_assets: CliAssets {
             native_participant: None,
             native_remote: false,
+            creates_detached: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
@@ -1014,6 +1016,7 @@ fn test_client_messages() {
         cli_assets: CliAssets {
             native_participant: None,
             native_remote: false,
+            creates_detached: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
@@ -7061,6 +7064,19 @@ fn native_remote_participant_roundtrip() {
         });
     }
     assert!(!CliAssets::default().native_remote);
+}
+
+#[test]
+fn detached_creation_roundtrip() {
+    for creates_detached in [true, false] {
+        test_client_roundtrip!(ClientToServerMsg::FirstClientConnected {
+            cli_assets: CliAssets {
+                creates_detached,
+                ..Default::default()
+            },
+        });
+    }
+    assert!(!CliAssets::default().creates_detached);
 }
 
 #[test]

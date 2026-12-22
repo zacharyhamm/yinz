@@ -992,6 +992,8 @@ message CliAssets {
   optional uint32 native_participant = 28;
   // The participant is attached through its own SSH forward. Sent only with 28.
   bool native_remote_participant = 29;
+  // The client creates the session and exits without attaching. Older clients omit it.
+  bool creates_detached = 30;
 }
 
 message LayoutInfo {

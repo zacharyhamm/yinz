@@ -245,10 +245,10 @@ fn interactive_startup_respects_splash_option_and_detached_startup_stays_quiet()
     assert_eq!(outcome.exit_status, 0);
     assert!(os.stdout_bytes().is_empty());
     assert!(!os.raw_mode());
-    assert!(os
-        .sent_messages()
-        .iter()
-        .any(|msg| matches!(msg, ClientToServerMsg::FirstClientConnected { .. })));
+    assert!(os.sent_messages().iter().any(|msg| matches!(
+        msg,
+        ClientToServerMsg::FirstClientConnected { cli_assets } if cli_assets.creates_detached
+    )));
 }
 
 #[test]

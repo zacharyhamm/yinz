@@ -782,19 +782,24 @@ pub fn plugin_thread_main(
             PluginInstruction::ReserveClient(client_id, keybinds, mode) => {
                 plugin_bridge.reserve_client_with_settings(client_id, keybinds, mode);
             },
-            PluginInstruction::AddClient(client_id) => {
-                let started_at = std::time::Instant::now();
-                log::info!("attach trace: plugin thread client_id={client_id} AddClient begin");
-                let result = plugin_bridge.add_client(client_id);
-                log::info!(
-                    "attach trace: plugin thread client_id={client_id} AddClient finished after {:?} ({})",
-                    started_at.elapsed(),
-                    if result.is_ok() { "ok" } else { "error" }
-                );
-                // Run first-client initialization even if plugin attachment reports an error.
-                result
-                    .with_context(|| format!("add client {client_id} to plugins"))
-                    .non_fatal();
+            start @ (PluginInstruction::AddClient(client_id)
+            | PluginInstruction::StartDetached(client_id)) => {
+                if matches!(start, PluginInstruction::StartDetached(_)) {
+                    plugin_bridge.start_detached(client_id);
+                } else {
+                    let started_at = std::time::Instant::now();
+                    log::info!("attach trace: plugin thread client_id={client_id} AddClient begin");
+                    let result = plugin_bridge.add_client(client_id);
+                    log::info!(
+                        "attach trace: plugin thread client_id={client_id} AddClient finished after {:?} ({})",
+                        started_at.elapsed(),
+                        if result.is_ok() { "ok" } else { "error" }
+                    );
+                    // Run first-client initialization even if plugin attachment reports an error.
+                    result
+                        .with_context(|| format!("add client {client_id} to plugins"))
+                        .non_fatal();
+                }
                 if !notification_policy_initialized {
                     notification_policy_initialized = true;
                     if hooks.get(HookPoint::Notification).is_some() {

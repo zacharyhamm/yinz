@@ -693,6 +693,56 @@ fn disconnect_during_initialization_keeps_only_the_connected_clients_instance() 
     );
 }
 
+/// Whichever way a detached creator's departure interleaves with a load that already shares its
+/// attachment token, the plugin keeps running until a client attaches and takes its place.
+#[test]
+fn a_detached_creator_leaves_its_plugins_running_whenever_it_goes() {
+    let id = PluginId::new(1);
+    let creator = ClientId::new(1);
+    let client = ClientId::new(2);
+    for departure in ["before the load", "during the load", "after the load"] {
+        let mut test = TestBridge::new();
+        test.bridge.reserve_client(creator);
+        let context = test.peer_context(1, 1, "ready");
+        test.bridge.start_detached(creator);
+        assert!(!test.bridge.client_is_connected(&creator));
+        if departure == "before the load" {
+            test.bridge.remove_client(creator);
+        }
+        let held = HeldLoad::start(&test, context);
+        if departure == "during the load" {
+            test.bridge.remove_client(creator);
+        }
+        let (loaded, runtimes) = held.finish();
+        loaded.unwrap();
+        assert_eq!(runtimes, 1, "{departure}");
+        if departure == "after the load" {
+            test.bridge.remove_client(creator);
+        }
+        test.settle(id);
+        assert!(
+            test.bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .has_available_instance(id),
+            "{departure}"
+        );
+        assert_eq!(test.bridge.all_plugin_ids(), [(id, creator)], "{departure}");
+
+        // Once a client has its own instance, the next cleanup retires the creator's.
+        let other = ClientId::new(3);
+        test.connect(&[client, other]);
+        let attachment = test.peer_context(1, 2, "ready");
+        test.load(attachment).unwrap();
+        test.bridge.remove_client(other);
+        test.settle(id);
+        assert_eq!(test.bridge.all_plugin_ids(), [(id, client)], "{departure}");
+        test.bridge.unload_plugin(id).unwrap();
+        test.settle(id);
+    }
+}
+
 #[test]
 fn peer_cloning_skips_clients_disconnected_after_its_snapshot() {
     let mut test = TestBridge::new();

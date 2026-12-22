@@ -1615,6 +1615,9 @@ pub struct CliAssets {
     /// The participant is attached through its own SSH forward. Sent only with 28.
     #[prost(bool, tag="29")]
     pub native_remote_participant: bool,
+    /// The client creates the session and exits without attaching. Older clients omit it.
+    #[prost(bool, tag="30")]
+    pub creates_detached: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

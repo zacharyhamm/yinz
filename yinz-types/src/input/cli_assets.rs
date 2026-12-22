@@ -59,6 +59,10 @@ pub struct CliAssets {
     /// This graphical client detaches itself after its destination has rendered.
     #[serde(default)]
     pub retains_source_on_switch: bool,
+    /// The client only creates the session and exits without attaching to it, so its plugins
+    /// must outlive its connection. Older clients leave it false.
+    #[serde(default)]
+    pub creates_detached: bool,
     /// Private replacement server bootstrap; ordinary clients must leave this absent.
     #[serde(default)]
     pub update_target: Option<String>,

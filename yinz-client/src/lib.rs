@@ -1300,9 +1300,12 @@ pub fn start_server_detached(
 
     let startup =
         crate::startup::StartupContext::detached(paths, &cli_args, &config_options, &config.env);
-    let (first_msg, ipc_pipe) = startup_stage("client.first_message", || {
+    let (mut first_msg, ipc_pipe) = startup_stage("client.first_message", || {
         startup.first_message(&mut os_input, info, Default::default())
     });
+    if let ClientToServerMsg::FirstClientConnected { cli_assets } = &mut first_msg {
+        cli_assets.creates_detached = true;
+    }
 
     if let Err(error) = await_detached_start(
         &*os_input,

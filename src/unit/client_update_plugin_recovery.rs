@@ -75,7 +75,20 @@ fn plugin_recovery_worker() {
     }
 }
 
-fn run_worker(fixture: &Fixture, operation: &str, release: &crate::update::Release, initial: bool) {
+/// How long both coordinator runs of the test may take together, matching the other real update
+/// fixtures' worker limit. It only reaps a stuck worker: the coordinator syncs its journal at
+/// every step and its own 60-second readiness deadlines report what did not finish. A healthy first
+/// run takes 11 seconds and took 55 beside a synthetic CPU and disk load. Nextest allows this
+/// test 300, which leaves the rest for starting the session and cleaning up.
+const WORKERS_LIMIT: Duration = Duration::from_secs(180);
+
+fn run_worker(
+    fixture: &Fixture,
+    operation: &str,
+    release: &crate::update::Release,
+    initial: bool,
+    deadline: Instant,
+) {
     let suffix = if initial { "failed" } else { "repaired" };
     let request_path = fixture
         .root
@@ -133,7 +146,6 @@ fn run_worker(fixture: &Fixture, operation: &str, release: &crate::update::Relea
     std::thread::scope(|scope| {
         let completed = &completed;
         scope.spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(40);
             while Instant::now() < deadline {
                 if let Some(status) = worker.try_wait().unwrap() {
                     *completed.lock() = Some(status);
@@ -146,7 +158,7 @@ fn run_worker(fixture: &Fixture, operation: &str, release: &crate::update::Relea
         });
         completed.wait_until(
             "plugin update recovery coordinator",
-            Duration::from_secs(45),
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(5),
             |status| status.map(|_| ()),
         );
     });
@@ -288,7 +300,8 @@ fn plugin_readiness_failure_reconnects_clients_for_interactive_repair_and_retry(
         repair_manifest("fail:UPDATE_PLUGIN_REPAIR_REQUIRED"),
     )
     .unwrap();
-    run_worker(&fixture, &operation, &release, true);
+    let deadline = Instant::now() + WORKERS_LIMIT;
+    run_worker(&fixture, &operation, &release, true, deadline);
     let mut destination = Peer::connect(&fixture.socket());
     let failed = destination.inventory(&operation);
     assert_ne!(failed.server_pid, before.server_pid);
@@ -327,7 +340,7 @@ fn plugin_readiness_failure_reconnects_clients_for_interactive_repair_and_retry(
         &location,
     ]);
     wait_for_plugin_log(&fixture, "PLUGIN_REPAIRED");
-    run_worker(&fixture, &operation, &release, false);
+    run_worker(&fixture, &operation, &release, false, deadline);
     let journal: crate::live_update::journal::Journal = serde_json::from_slice(
         &fs::read(
             fixture

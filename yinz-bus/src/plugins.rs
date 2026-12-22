@@ -223,6 +223,10 @@ pub enum PluginInstruction {
         yinz_types::data::InputMode,
     ),
     AddClient(ClientId),
+    /// Sent instead of the first `AddClient` when the session's creator exits without attaching.
+    /// Startup proceeds as it does for an attached client, but the creator's `RemoveClient`
+    /// leaves what was loaded for it running until a client attaches.
+    StartDetached(ClientId),
     RemoveClient(ClientId),
     NewTab(
         Option<PathBuf>,

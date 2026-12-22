@@ -1911,6 +1911,13 @@ impl PluginBridge {
             );
     }
 
+    /// The session's creator will exit without attaching. Forget its attachment token without
+    /// cancelling it: loads that already share the token, and any later ones, then belong to an
+    /// unattached owner, as a CLI connection's do, whenever its `RemoveClient` arrives.
+    pub(crate) fn start_detached(&mut self, client_id: ClientId) {
+        self.client_cancellations.lock().unwrap().remove(&client_id);
+    }
+
     pub fn remove_client(&mut self, client_id: ClientId) {
         let retiring: Vec<_> = self
             .tooltips
