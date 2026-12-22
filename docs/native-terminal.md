@@ -1294,9 +1294,11 @@ writes. The terminal name (`TN`) is not answered; use `TERM` or XTVERSION.
 `"ssh"` (the default) or `"quic"`. With `"quic"`, SSH still authenticates and starts the session,
 and the window then attaches through a [QUIC tunnel](REMOTE_SESSIONS.md#quic-tunnel) over UDP. If
 the tunnel is unavailable, for example because a firewall blocks UDP, the window uses SSH
-forwarding, and the client log says why. If an attached tunnel loses contact, the window shows "No
-contact with HOST for N s" and waits up to 10 minutes for the tunnel to resume; see
-[what to do](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent). It also behaves differently
+forwarding, and the client log says why. See how to tell [which transport is
+active](REMOTE_SESSIONS.md#which-transport-is-active), and what to set for
+[hosts behind ProxyJump](REMOTE_SESSIONS.md#hosts-behind-proxyjump). If an attached tunnel loses
+contact, the window shows "No contact with HOST for N s" and waits up to 10 minutes for the tunnel to
+resume; see [what to do](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent). It also behaves differently
 [when the machine sleeps](REMOTE_SESSIONS.md#when-the-machine-sleeps). The value is
 one plain lowercase string; anything else fails with `terminal remote_transport must be "ssh" or "quic"`. Set it
 inside `terminal { }`. Yinz ignores unknown top-level settings, so a `remote_transport`

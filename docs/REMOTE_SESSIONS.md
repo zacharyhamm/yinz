@@ -204,6 +204,14 @@ minutes or a change of the client's address, and until then the window
 [outlasts a short sleep](#when-the-machine-sleeps) of the window's machine. Only native windows use the tunnel: `yinz attach --remote` and remote
 panes stay on SSH.
 
+```kdl
+terminal {
+    remote_transport "quic"
+}
+```
+
+Set it in the Yinz configuration of the machine the window runs on. A window reads it when it opens.
+
 SSH is still required. It authenticates you, bootstraps the session as for any other window, and
 starts the tunnel's remote end with the hidden command `yinz remote-relay`. The window then starts
 the local end, the hidden command `yinz remote-tunnel`, which connects to the relay over UDP and
@@ -213,8 +221,11 @@ is left.
 
 - **Address.** The window connects to the address behind the `HostName` that `ssh -G HOST`
   reports, so aliases work. It has to reach that address directly: `ProxyJump` and
-  `ProxyCommand` do not carry UDP. The relay listens on the address where the SSH connection
-  arrived (`SSH_CONNECTION`), or on all addresses if that is unavailable.
+  `ProxyCommand` do not carry UDP. See [Hosts behind ProxyJump](#hosts-behind-proxyjump).
+- **Bind address.** The relay listens only on the address where the SSH connection arrived
+  (`SSH_CONNECTION`), so the port is not open on the host's other addresses. If that address is
+  not one of the host's own, the relay listens on all addresses of the same family. If SSH
+  reports no usable address, it listens on all addresses.
 - **Ports.** The relay uses the first free UDP port from 60000 to 61000. A firewall in
   front of the remote host must allow that range. Mosh uses the same range, and the two
   can run side by side because busy ports are skipped.
@@ -228,9 +239,8 @@ bootstrapping it again, in these cases only:
 - the host has no free port in the range;
 - UDP does not connect within 3 seconds.
 
-The client log (see [Diagnostics](native-terminal.md#diagnostics)) then has one warning, `Attaching to HOST
-through SSH forwarding instead of the QUIC tunnel`, with the reason. Each reconnect tries the
-tunnel again.
+The client log then has one warning with the reason; see
+[Which transport is active](#which-transport-is-active). Each reconnect tries the tunnel again.
 
 **Errors.** Everything else ends the attempt without a fallback, and is retried or shown like a
 failure of the SSH forward. In particular, a certificate that is not the expected one is
@@ -253,6 +263,50 @@ arrived. The session keeps running.
 version matches can predate it. Such a host answers `unrecognized subcommand`. For this
 command that means only that the relay is missing. For the other remote commands the same answer
 means a host without bootstrap versioning, which is a compatibility mismatch.
+
+#### Which transport is active
+
+The window does not show its transport. With `remote_transport "quic"`, each attach adds one of these
+lines to the client log, `$TMPDIR/yinz-<UID>/yinz-log/yinz.log` on the window's machine:
+
+```text
+Attached to HOST through a QUIC tunnel to ADDRESS:PORT
+Attaching to HOST through SSH forwarding instead of the QUIC tunnel: REASON
+```
+
+With `remote_transport "ssh"` there is neither line. While a window uses the tunnel, its machine has a
+process with the argument `remote-tunnel`, and the host has a detached one with `remote-relay`:
+
+```sh
+pgrep -af remote-tunnel                          # on the window's machine
+ssh HOST "pgrep -af 'remote-relay --detached'"   # on the host; also lists this command's own shell
+```
+
+#### Hosts behind ProxyJump
+
+SSH reaches such a host through the jump host, but the window looks up the host's `HostName` on its own
+machine and sends UDP straight to that address. What happens depends on the address:
+
+- **The name is unknown here.** The window uses SSH at once and starts no relay.
+- **The address does not answer.** The window uses SSH after the 3-second UDP limit. Every attach and
+  every reconnect waits for that again.
+- **The address belongs to another machine here**, as private addresses and `127.0.0.1` can. Usually
+  nothing answers, and the window uses SSH after 3 seconds. If another Yinz relay answers on that
+  port, its certificate is refused. That is an error, and the window does not use SSH.
+
+Use `remote_transport "ssh"` for these hosts, unless their address is also reachable directly. The
+setting applies to every native remote window and has no per-host form. To keep `"quic"` for other
+hosts, put `remote_transport "ssh"` in a separate file and name it when you open the window:
+
+```sh
+yinz --config FILE terminal --remote HOST
+```
+
+- FILE replaces `config.kdl`, so repeat any other settings that the window needs.
+- Drop-ins in `config.d` still apply on top of FILE. If one of them, including
+  `config.d/yinz-managed.kdl`, sets `remote_transport`, FILE's value has no effect. Move the setting from
+  the drop-in to `config.kdl`, or use a separate configuration directory with its own `config.kdl`:
+  `yinz --config-dir DIR terminal --remote HOST`.
 
 #### When the tunnel goes silent
 
@@ -305,6 +359,57 @@ the machine slept for less than 5 seconds. The number is also too high if the ne
 moment after waking, or if the window was hidden or throttled and read the tunnel's status late.
 If the session ended, or dropped the window, during the sleep, the window closes on waking, as it
 would while awake.
+
+### Tailscale
+
+A host's tailnet name works as HOST, for SSH and for the [QUIC tunnel](#quic-tunnel). `tailscale ping HOST`
+shows whether Tailscale reaches the host directly or through a DERP relay. The tunnel has been
+[checked over a direct connection](#tailnet-results). Its behavior over DERP has not been verified.
+
+**Access rule.** The tunnel needs UDP ports 60000 to 61000 on the host, in addition to SSH's TCP port 22.
+A tailnet policy that allows all ports needs no change. Otherwise, add a
+[grant](https://tailscale.com/kb/1538/grants), with your own source and destination:
+
+```json
+{
+  "src": ["group:dev"],
+  "dst": ["tag:yinz-host"],
+  "ip": ["tcp:22", "udp:60000-61000"]
+}
+```
+
+In the older [`acls` syntax](https://tailscale.com/kb/1337/policy-syntax), add this next to the rule
+for port 22:
+
+```json
+{
+  "action": "accept",
+  "proto": "udp",
+  "src": ["group:dev"],
+  "dst": ["tag:yinz-host:60000-61000"]
+}
+```
+
+These rules follow Tailscale's documentation and have not been tried on a live policy. If the policy
+drops the UDP packets, the window uses SSH after about 3 seconds, and the
+[client log](#which-transport-is-active) says so.
+
+**Tailscale SSH check mode.** An SSH rule with `"action": "check"` makes you
+[reauthenticate in a browser](https://tailscale.com/kb/1193/tailscale-ssh) from time to time. Yinz runs
+SSH without prompts and does not show the URL for that check. The window waits, then reports a
+timeout: after about 10 seconds if you named no session, or up to 85 seconds if you did. A reconnect
+that needs the check times out and retries in the same way.
+
+- Run `ssh HOST` in a terminal first and complete the check. Connections then pass until `checkPeriod`
+  ends, 12 hours by default.
+- `"checkPeriod": "always"` does not work with Yinz, because one attach opens several SSH connections.
+- If windows must reconnect unattended, use an `accept` rule, or the host's ordinary SSH server with keys.
+- A tunnel that is already attached needs no SSH connection and is not affected. Reconnecting is.
+
+**Tailscale SSH and the fallback.** The SSH fallback forwards a Unix socket. Before 1.104.4, that
+forwarding in Tailscale SSH could give peers access to sockets meant only for root
+([TS-2026-014](https://tailscale.com/security-bulletins#ts-2026-014)), so run 1.104.4 or newer on hosts
+that use Tailscale SSH. Yinz has not been tested with Tailscale SSH.
 
 ## Configuration and session switching
 
@@ -530,6 +635,89 @@ builtins, readiness, commit, and installation claim cleanup are exercised.
 For sleep/wake verification on both Linux and macOS, attach to a session that prints a recognizable marker, sleep the client machine, and wake it after the SSH connection has expired. Verify the local status, a full replacement repaint, and continued input in the same remote process. Also change networks while attached and cancel an outage with Ctrl-C. These manual checks complement the SSH proxy tests.
 
 Repeat it in a native window with `remote_transport "quic"`, once with a sleep of under 10 minutes and once with a longer one. After the short sleep, the window must accept input without ever showing the reconnecting overlay. It may briefly show `No contact with HOST for N s`, and N must include the time asleep. After the long one, it must reconnect within seconds of waking. See [When the machine sleeps](#when-the-machine-sleeps).
+
+### Tailnet check
+
+To repeat the check, use a host of your own with the same Yinz version. DIR is a configuration
+directory whose `config.kdl` sets `remote_transport`:
+
+```sh
+tailscale ping HOST
+yinz --config-dir DIR terminal --remote HOST yinz-check --create --headless --duration-secs 30 --record FILE
+# meanwhile, in another terminal:
+ssh HOST ss -lun
+ssh HOST yinz --session yinz-check action write-chars hello
+# afterwards:
+tailscale ping HOST
+ssh HOST yinz kill-session yinz-check
+```
+
+A headless window shows nothing and takes no input. Its recording is binary and stores each character
+in a cell of its own, so `grep` does not find text in it. Leave out `--headless` to see the window.
+
+The cases below that were not tested need a firewall rule on the client. **These commands have not been run.**
+They need root and `nft`, and interrupt other UDP traffic to the host. The first command removes the
+rule after 15 minutes if you do not. For DERP, use the host's physical addresses (not its tailnet
+address), and repeat `tailscale ping HOST` until it says `via DERP`:
+
+```sh
+sudo systemd-run --on-active=15min nft delete table inet yinz_check
+sudo nft -f - <<'EOF'
+table inet yinz_check {
+    chain output {
+        type filter hook output priority 0;
+        ip daddr HOST_PHYSICAL_ADDRESS meta l4proto udp drop
+    }
+    chain input {
+        type filter hook input priority 0;
+        ip saddr HOST_PHYSICAL_ADDRESS meta l4proto udp drop
+    }
+}
+EOF
+sudo nft delete table inet yinz_check    # when done
+```
+
+Add the same rules with `ip6` if the host also has a physical IPv6 address. For a path change during one
+attachment, use `--duration-secs 300`, and add and delete the table while the window is attached. To
+imitate a missing tailnet rule, use only the output chain, with this rule instead:
+
+```text
+ip daddr HOST_TAILNET_ADDRESS udp dport 60000-61000 drop
+```
+
+#### Tailnet results
+
+Checked on 2026-12-22 with Yinz 0.1.2-alpha.47 (commit `906edd461`, `dev` profile) and Tailscale 1.106.6
+on both ends. The client ran Pop!_OS 24.04 and the host CachyOS, with its ordinary OpenSSH server.
+`tailscale ping` reported a direct connection of 2 to 6 ms throughout. Every window was headless and
+created its own session. Each time is from a single run and says when the first frame was recorded.
+
+| Case | Path | Transport used | Outcome | First frame |
+|---|---|---|---|---|
+| A. `"quic"` | direct | QUIC tunnel | Attached. The relay listened only on the host's tailnet address, port 60000. No SSH process was left. | 1.5 s |
+| A. `"ssh"`, for comparison | direct | SSH | Attached. | 1.4 s |
+| B. `"quic"` through a relay | DERP | not tested | Tailscale never chose DERP by itself, and nothing was changed to force it. | |
+| C. Direct to DERP and back while attached | both | not tested | Needs a firewall rule, as B does. | |
+| D. UDP 60000-61000 blocked | direct | not tested | Not tested on the tailnet. The Docker test `quic_blocked_udp_uses_one_ssh_forward` covers blocked UDP. | |
+| E. ProxyJump, inner name unknown to the client | direct to the jump host | SSH | Fell back at once: `cannot be resolved here`. No relay was started. | 1.8 s |
+| E. ProxyJump, inner address `127.0.0.1` | direct to the jump host | SSH | Fell back: `did not answer within 3s`. The unused relay was gone afterwards. | 5.2 s |
+| E. `--config` with `"ssh"`, `config.d` with `"quic"` | direct | QUIC tunnel | The drop-in overrode the file. | 1.6 s |
+| E. `--config-dir` with `"ssh"`, same drop-in in the usual directory | direct | SSH | The drop-in was not read. No fallback warning. | 1.4 s |
+| E. `--config` with `"ssh"`, no drop-in | direct | SSH | No fallback warning. | 1.4 s |
+
+In the ProxyJump cases the host was its own jump host. In every tested case, text entered on the host with
+`yinz --session NAME action write-chars` appeared in the window's recording, and closing the window left the
+session running and no tunnel, relay or SSH process of that window. No tested case failed.
+
+Not tested over a tailnet:
+
+- DERP, a change of path while attached, and blocked UDP (cases B, C and D);
+- a graphical window, and input typed in a window: a headless window takes none;
+- macOS on either end;
+- a real tailnet policy that denies the UDP ports;
+- Tailscale SSH, including a live check. The description of [check mode](#tailscale) comes from the source,
+  Tailscale's documentation, and an `ssh` stand-in that printed a URL and waited, run with Yinz
+  0.1.2-alpha.45.
 
 ### Native inventory
 
