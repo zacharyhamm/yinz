@@ -146,6 +146,8 @@ fn claude_permission_latency_parent_and_background_worker_reach_all_consumers() 
     let binary = PathBuf::from(
         std::env::var_os("YINZ_TEST_WORKER_BINARY").expect("run via cargo x integration-test"),
     );
+    // --version alone leaves the hook and observer code cold under the one-second watchdog.
+    std::io::copy(&mut fs::File::open(&binary).unwrap(), &mut std::io::sink()).unwrap();
     assert!(Command::new(&binary)
         .arg("--version")
         .status()
@@ -222,7 +224,7 @@ permissions "ReadApplicationState""#,
     yinz_test_support::write_warm_script(
         &provider,
         r#"
-"$@" < "$YINZ_PERMISSION_FIXTURE/start.json"
+"$@" < "$YINZ_PERMISSION_FIXTURE/start.json" || exit 90
 printf 'ready\n'
 while read -r hook; do
   "$@" < "$YINZ_PERMISSION_FIXTURE/$hook.json" || exit 91

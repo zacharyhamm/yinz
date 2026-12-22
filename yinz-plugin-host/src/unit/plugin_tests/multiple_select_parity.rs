@@ -73,6 +73,15 @@ impl Replay {
         // The SDK supplies these values at initialization.
         commands.retain(|command| command != "GetPluginIds");
         for command in &commands {
+            // The native overlay releases input before the recorded close.
+            if command == "CloseSelf" {
+                self.plugin
+                    .expect(
+                        PluginCommand::ClearKeyPressesIntercepts,
+                        TypedReply::Unit(()),
+                    )
+                    .unwrap();
+            }
             if command.get("Subscribe").is_some() {
                 let subscribe: PluginCommand = serde_json::from_value(command.clone()).unwrap();
                 self.plugin.expect(subscribe, TypedReply::Unit(())).unwrap();

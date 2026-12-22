@@ -149,6 +149,14 @@ impl Overlay {
 
     fn expect(&mut self, commands: impl IntoIterator<Item = PluginCommand>) {
         for command in commands {
+            if matches!(command, PluginCommand::CloseSelf) {
+                self.test
+                    .expect(
+                        PluginCommand::ClearKeyPressesIntercepts,
+                        TypedReply::Unit(()),
+                    )
+                    .unwrap();
+            }
             let reply = match command {
                 PluginCommand::BreakPanesToNewTab(..)
                 | PluginCommand::BreakPanesToTabWithIndex(..) => TypedReply::NullableTabId(None),

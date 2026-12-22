@@ -89,6 +89,8 @@ impl MultipleSelect {
     fn close(&mut self, host: &mut Host<'_>) {
         // Events may already be queued while the host closes the pane.
         self.closing = true;
+        // The pane can disappear before unload releases the keyboard.
+        send(host, PluginCommand::ClearKeyPressesIntercepts);
         send(host, PluginCommand::CloseSelf);
     }
 
