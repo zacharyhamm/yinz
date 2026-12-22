@@ -1984,3 +1984,36 @@ fn cutout_widened_tabs_react_across_their_whole_width() {
         bar.click_does_nothing((0, column));
     }
 }
+
+#[test]
+fn cutout_keeps_an_overflow_marker_on_the_other_side_of_the_active_tab() {
+    let mut bar = Bar::on("a-long-hostname");
+    let mut info = cutout(12, 26);
+    info.capabilities.arrow_fonts = false;
+    bar.mode(&info);
+    // Neither side has room for both a tab and a marker.
+    for active in [0, 5, 11] {
+        let tabs: Vec<_> = (0..12)
+            .map(|index| tab(index, "a-long-tab-name", index == active))
+            .collect();
+        bar.tabs(&tabs);
+        let row = &bar.render(1, 40)[0];
+        assert!(bar.drawn(Target::Tab(active)), "{row}");
+        assert!(row.contains(['←', '→']), "{row}");
+    }
+}
+
+#[test]
+fn cutout_drops_a_session_name_that_leaves_no_room_for_the_button() {
+    let mut bar = Bar::new();
+    let mut info = cutout(55, 72);
+    bar.tabs(&[tab(0, "A", true)]);
+    for (length, shown) in [(40, true), (47, false)] {
+        let name = "s".repeat(length);
+        info.session_name = Some(SessionName::from(name.as_str()));
+        bar.mode(&info);
+        let row = &bar.render(1, 127)[0];
+        assert_eq!(row.contains(&name), shown, "{row}");
+        assert_eq!(bar.at(Target::NewTab).1.end, 126, "{row}");
+    }
+}
