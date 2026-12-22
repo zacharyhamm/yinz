@@ -79,7 +79,9 @@ class SwampConfigTest(unittest.TestCase):
                     self.assertFalse((seed / "new").exists())
 
 
-class InstalledSwampSmokeTest(unittest.TestCase):
+class SwampFixture(unittest.TestCase):
+    issue_note = "Acceptance: marker.txt exists on local main. No production issue is involved."
+
     def setUp(self):
         missing = [tool for tool in ("git", "swamp", "agenda", "python3.12") if not shutil.which(tool)]
         if missing:
@@ -95,7 +97,9 @@ class InstalledSwampSmokeTest(unittest.TestCase):
         self.repo.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        (self.bin / "python3").symlink_to(Path(shutil.which("python3.12")).resolve())
+        # A version-manager shim cannot resolve its installation in a disposable HOME.
+        python = sys.executable if sys.version_info[:2] == (3, 12) else shutil.which("python3.12")
+        (self.bin / "python3").symlink_to(Path(python).resolve())
         if self._testMethodName == "test_direct_fixture_timeout_reaps_nested_session":
             self.env = fixture_environment(self.root, self.bin)
             return
@@ -152,6 +156,10 @@ class InstalledSwampSmokeTest(unittest.TestCase):
             embedded = self.root / "home/.swamp/deno/deno"
             embedded.parent.mkdir(parents=True)
             shutil.copy2(seed_deno, embedded)
+        self.install_workers()
+        self.seed_issue()
+
+    def install_workers(self):
         self.stub("cargo", '''import json, os, pathlib, subprocess, sys
 assert sys.argv[1:] == ["x", "ci", "check"], sys.argv
 head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -316,6 +324,8 @@ else:
         raise AssertionError("Unexpected Yinz operation: " + operation)
 print(json.dumps(response))
 ''')
+
+    def seed_issue(self):
         # The Cargo stub accepts only the merge gate, so no default baseline check
         # may run; the rebase probe stays on because it is real Git. Committed
         # with the fixture: integrate requires a clean main.
@@ -335,7 +345,7 @@ print(json.dumps(response))
         self.git(self.repo, "commit", "-m", "configure fixture vault")
         category = self.agenda("category", "add", "yinz", "--matching", "false")
         self.category_id = category["category"]["id"]
-        captured = self.agenda("item", "add", "Add lifecycle smoke marker", "--note", "Acceptance: marker.txt exists on local main. No production issue is involved.")
+        captured = self.agenda("item", "add", "Add lifecycle smoke marker", "--note", self.issue_note)
         self.item_id = captured["item"]["id"]
         self.agenda("category", "assign", str(self.category_id), str(self.item_id))
 
@@ -392,6 +402,8 @@ print(json.dumps(response))
             cache[handoff["stateDigest"]] = state
         return cache[handoff["stateDigest"]]
 
+
+class InstalledSwampSmokeTest(SwampFixture):
     def test_installed_provider_selection_blocker_belongs_to_invoking_pane(self):
         issue = json.loads(self.lifecycle("start"))["issueName"]
         handoff = json.loads(self.lifecycle("drive"))

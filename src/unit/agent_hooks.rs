@@ -573,8 +573,15 @@ fn an_agy_project_install_lands_in_agents_hooks_json() {
     );
     assert!(files.script.exists());
     assert!(!files.user_settings.exists());
+    assert!(agy_wired(&files).unwrap());
+
+    let mut settings = read_settings(&local).unwrap();
+    settings["hooks"]["Stop"][0]["command"] = json!("'/another/yinz-hook.sh' Stop");
+    write_settings(&local, &settings).unwrap();
+    assert!(!agy_wired(&files).unwrap());
 
     uninstall(&files).unwrap();
+    assert!(!agy_wired(&files).unwrap());
     assert!(files
         .installed_events(&read_settings(&local).unwrap())
         .is_empty());

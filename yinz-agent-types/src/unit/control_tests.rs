@@ -245,6 +245,19 @@ fn an_unpinned_muse_prompt_rejects_conflicts_before_it_binds() {
 }
 
 #[test]
+fn an_unpinned_agy_prompt_requires_the_matching_prompt_and_provider_id() {
+    for (text, outcome) in [
+        ("unrelated", AgentOutcome::Interrupted),
+        ("review", AgentOutcome::StatusUnavailable),
+    ] {
+        let mut observation = PromptObservation::new("agy", "", "review");
+        let submit = event("agy", "UserPromptSubmit", Some("1"), Some(text));
+        assert_eq!(observe(&mut observation, &submit), Some(outcome));
+        assert!(!observation.acknowledged());
+    }
+}
+
+#[test]
 fn fingerprints_survive_pruning_and_preserve_failure_and_interrupt_outcomes() {
     let prompt = "a".repeat(super::super::HOOK_BROADCAST_MAX_BYTES);
     for (name, outcome) in [

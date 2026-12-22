@@ -745,7 +745,7 @@ function helperSubmissionInstructions(
   files: AssignmentFiles,
 ) {
   const manifest = assignmentManifestReference(files);
-  const helper =
+  const helper = files.files.helper?.path ??
     `${target.controlDir}/scripts/issue_lifecycle/submit_evidence.py`;
   return [
     "Submit evidence with this task's helper before ending this task. Final chat text is presentation and is never imported as lifecycle evidence.",

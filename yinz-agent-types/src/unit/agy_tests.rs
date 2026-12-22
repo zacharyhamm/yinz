@@ -31,6 +31,38 @@ fn translates_pre_invocation_turn_start() {
 }
 
 #[test]
+fn agy_child_conversations_and_unsuccessful_stops_cannot_finish_the_parent() {
+    let child = super::to_hook_event(&json!({
+        "hook_event_name": "PreInvocation", "rootConversationId": "parent",
+        "conversationId": "child", "invocationNum": 0, "initialNumSteps": 1,
+    }));
+    assert!(child.is_worker());
+    assert_eq!(child.session_id(), "parent");
+    assert_eq!(child.agent_id(), Some("child"));
+    for reason in [
+        "ERROR",
+        "MAX_INVOCATIONS",
+        "MAX_FORCED_INVOCATIONS",
+        "MAX_TOKEN_BUDGET_EXCEEDED",
+        "USER_CANCELED",
+    ] {
+        let event = super::to_hook_event(&json!({
+            "hook_event_name": "Stop", "rootConversationId": "parent",
+            "conversationId": "parent", "terminationReason": reason,
+        }));
+        assert!(!event.is_worker());
+        assert_eq!(
+            event.hook_event_name(),
+            if reason == "USER_CANCELED" {
+                "Interrupt"
+            } else {
+                "StopFailure"
+            }
+        );
+    }
+}
+
+#[test]
 fn translates_pre_invocation_continuation() {
     let payload = json!({
         "hook_event_name": "PreInvocation",

@@ -6101,6 +6101,51 @@ fn muse_bootstrap(ready: bool) -> AgentHook {
     )
 }
 
+#[test]
+fn agy_bootstrap_requires_wired_hooks_and_composer_then_binds_the_first_submit() {
+    let (mut screen, messages, writes) = setup("agy");
+    let bootstrap = |ready| {
+        with_fields(
+            &hook("SessionStart"),
+            json!({
+                "session_id": "",
+                "_yinz_agy_hooks_ready": ready,
+            }),
+        )
+    };
+    let composer = muse_composer_frame("").replace("❯ ", "> Auto mode: edits & ...");
+    muse_output(&mut screen, &composer);
+    report_kind(&mut screen, "agy", bootstrap(false));
+    assert!(!screen.agent_status_for_test().status_available);
+    muse_output(
+        &mut screen,
+        &muse_composer_frame("").replace("❯ ", "> saved draft"),
+    );
+    report_kind(&mut screen, "agy", bootstrap(true));
+    assert!(!screen.agent_status_for_test().ready);
+    // A prompt can replace a visible draft, but must wait through a setup dialog.
+    muse_output(&mut screen, "\x1b[2J\x1b[HTrust this workspace?");
+    screen.agent_control(wait(AgentState::Idle), CLIENT);
+    assert!(replies(&messages, CLIENT).is_empty());
+    muse_output(&mut screen, &composer);
+    let ready = replies(&messages, CLIENT).pop().unwrap();
+    assert!(ready.agents[0].ready);
+    assert!(ready.agents[0].agent.session_id.is_none());
+    screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
+    finish_paste(&writes);
+    report_kind(&mut screen, "agy", hook("UserPromptSubmit"));
+    report_kind(&mut screen, "agy", bootstrap(true));
+    assert!(replies(&messages, CLIENT).is_empty());
+    report_kind(&mut screen, "agy", hook("Stop"));
+    let completed = replies(&messages, CLIENT).pop().unwrap();
+    assert_eq!(completed.outcome, AgentOutcome::Completed);
+    assert!(completed.acknowledged);
+    assert_eq!(
+        completed.agents[0].agent.session_id.as_deref(),
+        Some("conversation")
+    );
+}
+
 /// Muse speaks no session id until its first turn begins, so the launcher's verified
 /// startup announcement plus the empty composer readies the pane unpinned; the first submit binds it. The
 /// provider's deferred SessionStart is that same turn arriving, not a replacement.

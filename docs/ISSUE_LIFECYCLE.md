@@ -531,10 +531,21 @@ Agent inputs are `role`, `session`, `kind`, optional `model`, `effort`,
 task observation defaults to 600 seconds. Omitted optional values preserve
 provider defaults; no automatic permission bypass is selected.
 
-Codex, Muse and AGY preflight checks require current fully wired hooks via
-`yinz hooks status --agent KIND`. Hooks are not auto-installed. Guarded-prompt
-readiness precedes prompting and the provider conversation is pinned; fresh Muse
-binds on its first prompt. Dialog interaction is deliberate.
+Codex, Muse and AGY require current, fully wired hooks. Check them on the
+worker host with `yinz hooks status --agent KIND`. AGY preflight includes
+`--project-dir WORKTREE` so it checks the worker's project hooks. Install missing
+hooks explicitly. Fresh Muse and AGY workers need a visible composer and bind
+their conversation on the first acknowledged prompt. Resolve workspace trust
+and permission dialogs deliberately.
+
+For AGY, the controller runs the submission helper while it waits for the
+worker. The worker invokes the usual helper command. A Unix socket in the
+private assignment directory accepts evidence and receipt queries for that
+assignment only. The controller runs Swamp with its own sign-in. The worker
+needs Python 3 and access to the temporary assignment directory. Without a
+listener the helper runs Swamp directly. Check Git access separately for
+implementation tasks. A linked worktree can have its Git metadata outside
+[AGY's terminal sandbox](https://antigravity.google/docs/sandbox/?tab=cli).
 
 The controller saves the task before dispatch; the reusable behavior saves launch
 intent before spawn and unique submission ID before prompt. Unresolved tasks
@@ -1126,10 +1137,11 @@ into the assignment digest. Submission and receipt replay use the same policy.
 Older assignments keep their original review evidence and revision response
 requirements, including while a worker is still running.
 
-Before the prompt is sent, the controller
-publishes the assignment's files in a private directory outside every worktree,
-`<git-common-dir>/yinz-lifecycle/assignments/<task UUID>/` (mode `0700`, files
-`0400`), and binds its manifest into the prompt:
+Before sending a prompt, the controller publishes the assignment in a private
+directory (mode `0700`, files `0400`) and binds its manifest into the prompt.
+The usual location is `<git-common-dir>/yinz-lifecycle/assignments/<task UUID>/`.
+New AGY assignments use `<system temporary directory>/<task UUID>/` so the
+sandbox can read them without access to the Git directory or another checkout.
 
 | File | Contents |
 | --- | --- |
@@ -1140,10 +1152,14 @@ publishes the assignment's files in a private directory outside every worktree,
 | `evidence-schema.json` | The role's JSON Schema. |
 | `baseline.json`, `feature.diff`, `delta.diff` | Captured continuity endpoints and the decoded diffs, when present. Referenced diffs are read from the issue's `review-diff-<sha256>` files and must match the recorded digest and length. |
 | `manifest.json` | Path, size and SHA-256 of every file. |
+| `submit_evidence.py` | AGY only. A read-only copy of the control checkout's helper, verified against the manifest. |
 
 Publication is idempotent and refuses files that differ from the manifest; a
 missing file is regenerated only when it reproduces byte for byte. The directories
-are retained. The worker fills the template and runs the helper:
+are retained until removed, including by system temporary file cleanup.
+The worker fills the template and runs the exact helper path in the prompt.
+For AGY, use `$ASSIGNMENT_DIR/submit_evidence.py`. Other workers use the usual
+control checkout path.
 
 ```sh
 python3 -I "$CONTROL_REPO/scripts/issue_lifecycle/submit_evidence.py" \
@@ -1349,14 +1365,32 @@ repair going straight to the repair worker with its own focused check, delta
 re-reviews stamped with the reviewed base commit and the repair's changed paths,
 and a full re-review after rollback.
 
-Fake Cargo checks establish ordering/recovery without running full Rust suites.
-They establish neither live provider launch nor a passed full feature gate. A
-separate live smoke check exercised installed Swamp through a visible Claude pane
-using the earlier final-message transport; it does not establish live-provider
-coverage of the typed submission protocol. The
-real full gate runs at authorized local merge. `test_skill_links.py` checks links,
-anchors and a few wording guards in the skill text; no test checks that the
-instructions are semantically complete.
+### Live AGY lifecycle checks
+
+Run these opt-in tests from a checkout already trusted by AGY. They use real
+Gemini Helium Low turns (`gemini-helium-low`, effort `low`) and require installed,
+signed-in AGY and Swamp, Agenda and Python 3.12.
+
+```sh
+cargo x build
+python3.12 scripts/issue_lifecycle/unit/live_agy.py -v
+```
+
+The shorter check (`-k triage`) runs one worker through classification.
+The other (`-k drive`) runs planning and plan review through the first human
+approval or revision handoff. Neither approves a plan or starts implementation.
+
+Each check starts a private headless Yinz session with the worktree binary
+and seeds a disposable issue with this checkout as the worker directory,
+skipping the Git claim. The checks cover the controller pane reference, provider
+model and conversation, file and command tools, typed evidence receipt,
+turn acknowledgement and guarded worker closure. They install hooks in a
+temporary home and reuse the AGY profile, so the conversations can appear in
+AGY history. They leave live issues and installed Yinz hooks alone.
+
+The fixture does not run the merge gate. The real full gate runs at authorized
+local merge. `test_skill_links.py` checks links, anchors and a few wording guards
+in the skill text.
 
 ## Persisted record size
 

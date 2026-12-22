@@ -71,6 +71,15 @@ pub fn to_hook_event(event: &Value) -> AgentHook {
 
     let mut hook = AgentHook::new("");
     hook.envelope.session_id = Some(session_id.clone());
+    if let Some(root) = event["rootConversationId"].as_str()
+        && !root.is_empty()
+        && !session_id.is_empty()
+        && root != session_id
+    {
+        // A child runs under the same AGY PID. It cannot replace the pane's parent turn.
+        hook.envelope.agent_id = HookField::Set(session_id.clone());
+        hook.envelope.session_id = Some(root.to_owned());
+    }
     hook.envelope.cwd = cwd.into();
     hook.envelope.transcript_path = transcript_path.into();
     hook.envelope.turn_id = step_idx.map(|idx| idx.to_string()).into();
@@ -111,9 +120,21 @@ pub fn to_hook_event(event: &Value) -> AgentHook {
         },
         "Stop" => {
             let termination_reason = event.get("terminationReason").and_then(Value::as_str);
-            let has_error = error.is_some()
-                || matches!(termination_reason, Some("error" | "max_steps_exceeded"));
-            if has_error {
+            if termination_reason == Some("USER_CANCELED") {
+                hook.envelope.hook_event_name = "Interrupt".to_owned();
+            } else if error.is_some()
+                || matches!(
+                    termination_reason,
+                    Some(
+                        "error"
+                            | "max_steps_exceeded"
+                            | "ERROR"
+                            | "MAX_INVOCATIONS"
+                            | "MAX_FORCED_INVOCATIONS"
+                            | "MAX_TOKEN_BUDGET_EXCEEDED"
+                    )
+                )
+            {
                 hook.envelope.hook_event_name = "StopFailure".to_owned();
             } else {
                 // The raw Stop hook invocation is a pre-decision notification: later Stop

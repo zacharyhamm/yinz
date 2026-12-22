@@ -323,9 +323,7 @@ pub fn apply_queued_agent_report(
                     agent.source == AgentSource::Reported
                         && (agent.session_id.as_deref().is_some_and(|conversation| {
                             agents.has_agent_lifecycle(pane_id, &agent.kind, conversation)
-                        }) || (agent.kind == "muse"
-                            && agent.session_id.is_none()
-                            && agents.has_provisional_muse_lifecycle(pane_id)))
+                        }) || agents.provisional(pane_id, &agent))
                 });
             trace.record(
                 "lifecycle",

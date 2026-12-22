@@ -140,6 +140,11 @@ async function tempRepo(): Promise<string> {
     );
     const helper = join(repo, "scripts", "issue_lifecycle");
     await Deno.mkdir(helper, { recursive: true });
+    // The Git helper runs from the disposable checkout. Keep its Python version.
+    await Deno.copyFile(
+      new URL("../../../.tool-versions", import.meta.url),
+      join(repo, ".tool-versions"),
+    );
     await Deno.copyFile(
       new URL("../../../scripts/issue_lifecycle/git_ops.py", import.meta.url),
       join(helper, "git_backend.py"),

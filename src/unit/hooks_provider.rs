@@ -54,6 +54,44 @@ fn provider(path: &Path, hook_path: &str, content: &str) {
 }
 
 #[test]
+fn agy_hooks_status_checks_the_worker_project_from_another_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let worker = root.join("worker");
+    let run = |action| {
+        success(hooks(
+            root,
+            &[
+                action,
+                "--agent",
+                "agy",
+                "--project-dir",
+                worker.to_str().unwrap(),
+            ],
+        ))
+    };
+    run("install");
+    let status = run("status");
+    let events = yinz_types::agent::AGY_HOOK_EVENTS.len();
+    assert!(
+        status.contains(&format!(
+            "{} - {events} of {events} events wired",
+            worker.join(".agents/hooks.json").display()
+        )),
+        "{status}"
+    );
+    assert!(!status.contains("missing:"), "{status}");
+    let settings = worker.join(".agents/hooks.json");
+    let contents = std::fs::read_to_string(&settings).unwrap();
+    std::fs::write(
+        &settings,
+        contents.replace("yinz-hook.sh", "stale-yinz-hook.sh"),
+    )
+    .unwrap();
+    assert!(run("status").contains("missing: current executable AGY hook commands"));
+}
+
+#[test]
 fn hooks_provider_custom_source_installs_checks_and_removes_owned_hooks() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

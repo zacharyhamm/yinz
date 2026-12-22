@@ -457,6 +457,7 @@ fn clean_restart_args(
             &[
                 "--model",
                 "--mode",
+                "--settings",
                 "--effort",
                 "--agent",
                 "--project",
@@ -470,6 +471,7 @@ fn clean_restart_args(
             &[
                 "--dangerously-skip-permissions",
                 "--disable-slash-commands",
+                "--no-server",
                 "--new-project",
                 "--remote-control",
                 "--sandbox",

@@ -252,9 +252,14 @@ impl super::AgentController {
                     if status
                         .as_ref()
                         .is_none_or(|status| status.agent.state != AgentState::Idle && !mid_turn)
-                        || (pending.kind == "muse"
+                        || (matches!(pending.kind.as_str(), "muse" | "agy")
                             && pending.conversation.is_none()
-                            && !providers::muse_composer(host, pending.pane, false))
+                            && !providers::startup_composer(
+                                host,
+                                pending.pane,
+                                &pending.kind,
+                                false,
+                            ))
                     {
                         outcome = Some(AgentOutcome::Interrupted);
                     } else {

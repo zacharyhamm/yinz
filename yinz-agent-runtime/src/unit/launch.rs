@@ -819,6 +819,7 @@ fn a_sandboxed_run_resumes_in_its_bubblewrap_environment() {
 
 #[test]
 fn agy_launch_spec_translation() {
+    let status = r#"{"statusLine":{"command":"yinz --agy-status","stack_with_default":true}}"#;
     assert_eq!(normalize_kind("agy"), "agy");
     assert_eq!(normalize_kind("antigravity"), "agy");
     assert_eq!(binary_for("agy"), "agy");
@@ -839,6 +840,9 @@ fn agy_launch_spec_translation() {
             vec![
                 "--effort",
                 "high",
+                "--no-server",
+                "--settings",
+                status,
                 "--dangerously-skip-permissions",
                 "--prompt-interactive",
                 "investigate bug"
@@ -855,7 +859,14 @@ fn agy_launch_spec_translation() {
         .unwrap();
         assert_eq!(
             command.args,
-            vec!["--mode", "accept-edits", "--continue"],
+            vec![
+                "--no-server",
+                "--settings",
+                status,
+                "--mode",
+                "accept-edits",
+                "--continue"
+            ],
             "{alias}"
         );
 
@@ -868,12 +879,46 @@ fn agy_launch_spec_translation() {
         .unwrap();
         assert_eq!(
             command.args,
-            vec!["--mode", "plan", "--conversation", "conv-abc"],
+            vec![
+                "--no-server",
+                "--settings",
+                status,
+                "--mode",
+                "plan",
+                "--conversation",
+                "conv-abc"
+            ],
             "{alias}"
         );
     }
 
     let command = resume_command("antigravity", "conv-xyz", Some("/w"), None, None).unwrap();
     assert_eq!(command.path, PathBuf::from("agy"));
-    assert_eq!(command.args, vec!["--conversation", "conv-xyz"]);
+    assert_eq!(
+        command.args,
+        vec![
+            "--no-server",
+            "--settings",
+            status,
+            "--conversation",
+            "conv-xyz"
+        ]
+    );
+    assert_eq!(
+        display_args(&command.args),
+        ["--no-server", "--conversation", "conv-xyz"]
+    );
+    assert_eq!(
+        display_command(&format!("agy {}", command.args.join(" "))),
+        "agy --no-server --conversation conv-xyz"
+    );
+
+    for arg in ["--settings=custom.json", "--server"] {
+        let (command, _) = plan(&Spec {
+            args: vec![arg.into()],
+            ..spec("agy")
+        })
+        .unwrap();
+        assert_eq!(command.args, [arg]);
+    }
 }

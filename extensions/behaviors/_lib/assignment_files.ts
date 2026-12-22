@@ -1,7 +1,7 @@
 /**
  * Contract-3 assignment files: a private, read-only copy of everything a worker
- * reads for its task, derived only from the saved task. They live outside every
- * worktree under the Git common directory, and the prompt binds their manifest.
+ * reads for its task. The prompt binds their manifest, including any helper
+ * delivered to a sandboxed worker.
  */
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
@@ -41,6 +41,7 @@ export const AssignmentFilesSchema = z.object({
     packet: File,
     template: File,
     schema: File,
+    helper: File.optional(),
     baseline: File.optional(),
     featureDiff: File.optional(),
     delta: File.optional(),
@@ -54,11 +55,16 @@ export const FILE_NAMES = {
   packet: "packet.json",
   template: "evidence-template.json",
   schema: "evidence-schema.json",
+  helper: "submit_evidence.py",
   baseline: "baseline.json",
   featureDiff: "feature.diff",
   delta: "delta.diff",
 } as const satisfies Record<AssignmentFileKey, string>;
 const MANIFEST = "manifest.json";
+
+export function evidenceHelper(controlDir: string) {
+  return join(controlDir, "scripts/issue_lifecycle", FILE_NAMES.helper);
+}
 
 type Role = z.infer<typeof RoleSchema>;
 export type AssignmentSource =
@@ -473,6 +479,9 @@ export async function publishAssignmentFiles(
       );
     }
     await publishFile(directory, info.uid, name, file, async () => {
+      if (key === "helper") {
+        return await Deno.readFile(evidenceHelper(task.submission.controlDir));
+      }
       const baseline = task.continuity?.baseline;
       contents ??= assignmentFileContents(
         task,

@@ -129,14 +129,23 @@ Claude Code launches receive the hooks through the existing launch planner.
 Refresh older installed Claude hooks with `yinz hooks install --agent claude`
 to prevent duplicate reports alongside the inline hooks, and ensure the current
 Yinz binary is on the provider's `PATH`.
-Antigravity hooks can also be installed at the project level with `yinz hooks install --agent agy --project`.
+Antigravity also supports project hooks with `yinz hooks install --agent agy --project`.
+From another directory, check both user and project wiring with
+`yinz hooks status --agent agy --project-dir /path/to/worktree`.
 
-AGY completion requires its host-local `GetCascadeTrajectory` API to report Idle
-for the submitted prompt. Hooks must inherit `ANTIGRAVITY_LS_ADDRESS` (a loopback
-IP address and port) and `ANTIGRAVITY_CSRF_TOKEN`. Model responses and Stop hooks
-alone do not confirm completion. Missing API access or unsupported responses
-produce unavailable status. AGY CLI 1.2.14 does not supply these variables to
-hooks by default, so hook installation alone cannot enable confirmed completion.
+Managed AGY launches use `--no-server` and session-only `--settings` for a
+[status line command](https://antigravity.google/docs/cli/statusline/).
+Keep the current `yinz` on AGY's `PATH`. With AGY CLI 1.6.1, Yinz checks the
+submitted prompt in the transcript and waits for a final answer and an idle
+status after the last [Stop hook](https://antigravity.google/docs/hooks/?tab=cli).
+A Stop handler can continue a turn. Queued input, pending tools, active tasks
+and unfinished subagents also prevent completion.
+
+Explicit `--server` or `--settings` arguments and launches with hooks disabled
+omit this wiring. Without the status command, completion requires the host-local
+`GetCascadeTrajectory` API. Its hooks need `ANTIGRAVITY_LS_ADDRESS` (loopback IP
+and port) and `ANTIGRAVITY_CSRF_TOKEN`. If neither source is available, Yinz
+cannot confirm completion.
 
 Codex launches reject Claude model aliases such as `haiku`, `sonnet`, and `opus`.
 Use `--kind claude` for these aliases. Other model IDs are validated by the configured provider.
@@ -469,7 +478,7 @@ yinz agent spawn --kind codex --permission-mode on-request --allow-yinz \
    ```
 
    Replace the placeholders with the reported conversation and a unique submission
-   ID for this prompt. Fresh Muse panes have no conversation until the first turn;
+   ID for this prompt. Fresh Muse and AGY panes bind on the first turn, so
    omit that guard for the first prompt only. Use `message` from a completed
    response as the answer. `agent read` is for terminal diagnostics or missing
    output, rather than a required step after every successful prompt.
@@ -534,7 +543,7 @@ checks as `readiness_failures`, even when one failure masks another:
 | `kind_supported` | The provider supports guarded prompt input |
 | `reported`, `lifecycle_matches` | A reported agent has a lifecycle for its current kind and conversation |
 | `lifecycle_kind`, `lifecycle_session_id` | Null means no lifecycle. Different values identify a stale lifecycle |
-| `provisional_lifecycle` | Muse has verified startup hooks but no conversation yet |
+| `provisional_lifecycle` | Muse or AGY has verified startup hooks but no conversation yet |
 | `held`, `exited`, `agent_exited`, `suspended` | Each must be false for prompt input |
 | `sync_active`, `excluded_from_sync` | Input is disabled only when both are true |
 | `command_present`, `command_kind`, `process_matches` | The stored command must identify the reported provider. Foreground detection alone is insufficient |
@@ -602,19 +611,15 @@ silence alone does not mean a person is needed or that the agent has finished.
 A launch marker or a manual registration cannot establish lifecycle readiness. Missing
 reports produce `status_unavailable`, rather than an inferred idle state.
 
-Codex and Muse speak no session lifecycle until the first turn begins, so
-their launchers announce a verified startup instead: Codex from the selected
-conversation's idle status and hook capability check, Muse from the hook
-wiring on disk. Muse hook verification establishes reporting capability only.
-Before the first prompt, Yinz must also detect an empty Muse composer
-with its cursor immediately after `❯ `. Dialogs, drafts, hidden cursors,
-scrolled views, and unknown layouts remain unready. An explicit prompt can replace a draft in that composer.
-Before Muse binds its first conversation, its composer must be visible to distinguish input from setup dialogs.
-Yinz never changes workspace trust automatically.
+Before the first turn, Codex startup checks the selected conversation's idle
+state and hook capability. Fresh Muse and AGY panes can verify hook wiring
+before a conversation exists. Yinz also checks for a visible composer with
+the cursor after `❯ ` (Muse) or `> ` (AGY 1.6.1). Setup dialogs, hidden
+cursors, scrolled views and unknown layouts remain unready. Yinz never
+changes workspace trust automatically.
 
-The Muse announcement carries no session id. The first submit binds the
-conversation, so use `--conversation` only after that first acknowledgement.
-An unwired Muse pane stays `status_unavailable`.
+If the startup report has no session ID, the first matching submit binds the
+conversation. Use `--conversation` after that first acknowledgement.
 
 Prompt submission supports Claude Code, Codex, Muse, Pi, and Antigravity (agy) integrations with
 lifecycle hooks. The terminal must support bracketed paste. Prompt submission
@@ -665,7 +670,7 @@ a later submission. Conversation resets such as `/clear`, recovery, and explicit
 draft discard retain their inactivity guards.
 Yinz waits for paste delivery, then waits 500 ms for Claude or 100 ms for other
 built-in providers before sending Enter. It checks
-input ownership and the target again before Enter. For the first Muse prompt,
+input ownership and the target again before Enter. For the first Muse or AGY prompt,
 it also checks that the cursor remains inside the composer. This delay does not prove
 acceptance. Only a matching hook acknowledges the prompt.
 Claude can collapse a long or multi-line paste into `<pasted_content>`.
@@ -691,7 +696,7 @@ scrollback is retained. Input typed after respawn still prevents startup reports
 from establishing readiness.
 
 A matching prompt report acknowledges acceptance. Codex and Muse correlation also
-requires a provider turn ID. Pi requires the turn ID generated by its reporting extension. Claude Code can use conversation identity and the
+requires a provider turn ID. AGY needs both turn and prompt IDs. Pi requires the turn ID generated by its reporting extension. Claude Code can use conversation identity and the
 prompt fingerprint when its hooks omit turn IDs. Fingerprints normalize CRLF to
 LF and trim outer whitespace before hashing. Internal whitespace remains
 significant. This canonicalization does not change the text sent to the terminal.
@@ -706,7 +711,7 @@ requires reported idle state and prompt readiness. An agent can report idle befo
 takes up text sent during its turn, so unacknowledged text holds the wait until the
 agent has been quiet for three seconds. `unconsumed_input` alone does
 not hold the wait, because the prompt that follows replaces that input; the reply
-still reports the reason. An unpinned Muse pane without its visible composer
+still reports the reason. An unpinned Muse or AGY pane without its visible composer
 remains pending. For other agents, matching lifecycle reports of idle state
 can satisfy the wait even though `ready` and `prompt_supported` remain false. Other state waits observe the
 requested state. A state wait does not prove that a particular task completed
@@ -971,7 +976,7 @@ records the current input revision as consumed. It sends no terminal input and
 does not acknowledge the old prompt. Any unresolved submissions become `interrupted`,
 with task completion explicitly unverified. Inspect their work before submitting a new task.
 Pass an empty `--conversation` when the pane reports no session, as a fresh
-Muse pane does before its first turn binds one; startup dialog keys sent with
+Muse or AGY pane does before its first turn binds one. Startup dialog keys sent with
 `agent send-keys` need no recovery when later output shows the empty composer.
 Newer manual input still requires recovery.
 

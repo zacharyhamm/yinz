@@ -14,12 +14,17 @@ sending anything; 3 (``--status`` only) still open.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
+import socket
+import stat
 import subprocess
 import sys
 
@@ -34,6 +39,7 @@ FILE_NAMES = {
     "packet": "packet.json",
     "template": "evidence-template.json",
     "schema": "evidence-schema.json",
+    "helper": "submit_evidence.py",
     "baseline": "baseline.json",
     "featureDiff": "feature.diff",
     "delta": "delta.diff",
@@ -44,6 +50,9 @@ DIGEST = re.compile(r"^[0-9a-f]{64}$")
 # A shell configured for a remote Swamp server must not redirect this task.
 SWAMP_ENVIRONMENT = ("SWAMP_SERVE_URL", "SWAMP_SERVER_URL", "SWAMP_REPO_DIR", "SWAMP_WORKFLOWS_DIR")
 OUTPUT_LIMIT = 4000
+SOCKET = ".submit.sock"
+MAX_REQUEST = 16 * 1024 * 1024
+IDENTITY = ("taskId", "assignmentDigest", "role")
 
 
 class Refused(Exception):
@@ -54,15 +63,8 @@ def emit(value: dict) -> None:
     print(json.dumps(value, sort_keys=True), flush=True)
 
 
-def read_json(path: Path, label: str):
-    try:
-        return json.loads(path.read_bytes())
-    except (OSError, ValueError) as error:
-        raise Refused(f"Cannot read {label} {path}: {error}") from error
-
-
-def load_target(task_dir: Path, digest: str) -> dict:
-    target = read_json(task_dir / FILE_NAMES["target"], "assignment target")
+def load_target(task_dir: Path, digest: str, manifest_hash: str | None) -> dict:
+    target = verify_manifest(task_dir, manifest_hash)
     if not isinstance(target, dict) or set(target) != TARGET_KEYS:
         raise Refused("target.json must contain exactly " + ", ".join(sorted(TARGET_KEYS)))
     task_id = target["taskId"]
@@ -85,15 +87,22 @@ def load_target(task_dir: Path, digest: str) -> dict:
     return target
 
 
-def verify_manifest(task_dir: Path) -> None:
-    manifest = read_json(task_dir / "manifest.json", "assignment manifest")
+def verify_manifest(task_dir: Path, expected_hash: str | None) -> dict:
+    try:
+        data = (task_dir / "manifest.json").read_bytes()
+        if expected_hash is not None and hashlib.sha256(data).hexdigest() != expected_hash:
+            raise Refused("manifest.json differs from the controller's assignment")
+        manifest = json.loads(data)
+    except (OSError, ValueError) as error:
+        raise Refused(f"Cannot read assignment manifest: {error}") from error
     if not isinstance(manifest, dict) or set(manifest) != {"version", "directory", "files"} or manifest["version"] != 1:
         raise Refused("manifest.json is not a version 1 assignment manifest")
     if manifest["directory"] != str(task_dir):
-        raise Refused("manifest.json describes a different assignment directory")
+        raise Refused("manifest.json does not belong to this assignment directory")
     files = manifest["files"]
     if not isinstance(files, dict) or not REQUIRED_FILES <= set(files) or not set(files) <= set(FILE_NAMES):
         raise Refused("manifest.json lists unexpected assignment files")
+    target = None
     for key, entry in sorted(files.items()):
         name = FILE_NAMES[key]
         if not isinstance(entry, dict) or set(entry) != {"path", "sha256", "bytes"} or entry["path"] != str(task_dir / name):
@@ -104,6 +113,12 @@ def verify_manifest(task_dir: Path) -> None:
             raise Refused(f"Assignment file {name} is unreadable: {error}") from error
         if len(data) != entry["bytes"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
             raise Refused(f"Assignment file {name} differs from its manifest; nothing was sent")
+        if key == "target":
+            try:
+                target = json.loads(data)
+            except ValueError as error:
+                raise Refused(f"Cannot read assignment target: {error}") from error
+    return target
 
 
 def load_evidence(source: str, target: dict) -> dict:
@@ -112,6 +127,10 @@ def load_evidence(source: str, target: dict) -> dict:
         value = json.loads(text)
     except (OSError, ValueError) as error:
         raise Refused(f"Cannot read evidence JSON: {error}") from error
+    return envelope_for(value, target)
+
+
+def envelope_for(value, target: dict) -> dict:
     if not isinstance(value, dict):
         raise Refused("Evidence must be a JSON object {role, evidence}")
     unknown = set(value) - {"role", "evidence", "taskId", "assignmentDigest"}
@@ -204,20 +223,17 @@ def accepted_line(target: dict, submission: dict):
     }
 
 
-def status(target: dict) -> int:
+def status(target: dict) -> tuple[int, dict]:
     state, submission, error = query_submission(target)
     line = accepted_line(target, submission) if submission else None
     if line:
-        emit(line)
-        return 0
+        return 0, line
     if state == "open":
-        emit({"status": "open", "taskId": target["taskId"], "role": target["role"]})
-        return 3
-    emit({"status": state if state == "superseded" else "error", "error": error or f"Submission is {state} without this task's receipt", "submission": state})
-    return 1
+        return 3, {"status": "open", "taskId": target["taskId"], "role": target["role"]}
+    return 1, {"status": state if state == "superseded" else "error", "error": error or f"Submission is {state} without this task's receipt", "submission": state}
 
 
-def submit(target: dict, envelope: dict) -> int:
+def submit(target: dict, envelope: dict) -> tuple[int, dict]:
     result = run(commands(target)[0], json.dumps(envelope))
     if result.returncode != 0 and (result.stdout or result.stderr):
         sys.stderr.write(result.stdout + result.stderr)
@@ -226,16 +242,95 @@ def submit(target: dict, envelope: dict) -> int:
     # Success needs both: an accepted receipt seen after a failed submit is a
     # conflict with earlier evidence (or a lost acknowledgement), never this one.
     if result.returncode == 0 and line:
-        emit(line)
-        return 0
+        return 0, line
     if result.returncode != 0:
         error = error_message(result)
     elif query_error:
         error = "Submitted, but acceptance could not be confirmed: " + query_error + ". Rerun with --status."
     else:
         error = f"Submit returned without this task's accepted receipt (submission is {state})"
-    emit({"status": "rejected", "error": error, "submission": state})
-    return 1
+    return 1, {"status": "rejected", "error": error, "submission": state}
+
+
+def serve(task_dir: Path, target: dict, manifest_hash: str) -> int:
+    """Let a sandboxed worker submit to exactly this slot while its controller waits."""
+    directory = os.open(task_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise Refused("The submission directory must be private and owned locally")
+        # Only one controller may replace a socket left behind after a crash.
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with socket.socket(socket.AF_UNIX) as listener:
+            # A relative name fits the socket path limit. Run Swamp from the controller checkout.
+            with contextlib.chdir(directory):
+                if Path(SOCKET).is_socket():
+                    os.unlink(SOCKET)
+                listener.bind(SOCKET)
+            try:
+                listener.listen()
+                sys.stdout.buffer.write(b"\x01")
+                sys.stdout.flush()
+                while sys.stdin not in select.select([sys.stdin, listener], [], [])[0]:
+                    connection, _ = listener.accept()
+                    with connection:
+                        answer(connection, task_dir, target, manifest_hash)
+            finally:
+                os.unlink(SOCKET, dir_fd=directory)
+    finally:
+        os.close(directory)
+    return 0
+
+
+def answer(connection: socket.socket, task_dir: Path, target: dict, manifest_hash: str) -> None:
+    # No commands, paths, environment or behavior names come from the worker.
+    connection.settimeout(10)
+    try:
+        with connection.makefile("rb") as stream:
+            request = stream.readline(MAX_REQUEST + 1)
+        if not request.endswith(b"\n") or len(request) > MAX_REQUEST:
+            raise Refused("Incomplete or oversized evidence request")
+        value = json.loads(request)
+        if not isinstance(value, dict) or any(value.get(key) != target[key] for key in IDENTITY):
+            raise Refused("Evidence request belongs to another assignment")
+        verify_manifest(task_dir, manifest_hash)
+        result = status(target) if set(value) == set(IDENTITY) else submit(target, envelope_for(value, target))
+    except (Refused, OSError, ValueError, RecursionError) as error:
+        result = 2, {"status": "refused", "error": str(error)}
+    # Losing the caller cannot undo an accepted submission or stop the next query.
+    with contextlib.suppress(OSError):
+        connection.sendall(json.dumps(result).encode())
+
+
+def controller_result(task_dir: Path, target: dict, envelope: dict | None) -> tuple[int, dict] | None:
+    try:
+        info = (task_dir / SOCKET).lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError("Unexpected submission socket")
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(10)
+        try:
+            with contextlib.chdir(task_dir):
+                connection.connect(SOCKET)
+        except (FileNotFoundError, ConnectionRefusedError):
+            return None  # No live controller. Direct submission still works.
+        connection.settimeout(1210)  # One submit and one query, each bounded at 600 seconds.
+        request = envelope or {key: target[key] for key in IDENTITY}
+        connection.sendall(json.dumps(request).encode() + b"\n")
+        with connection.makefile("rb") as stream:
+            result = json.loads(stream.read(MAX_REQUEST))
+        if not isinstance(result, list) or len(result) != 2 or not isinstance(result[1], dict):
+            raise ValueError("Invalid controller response")
+        code, reply = result
+        if type(code) is not int or code not in (0, 1, 2, 3):
+            raise ValueError("Invalid controller result code")
+        if code == 0 and (reply.get("status") != "accepted" or any(
+            reply.get(key) != target[key] for key in IDENTITY
+        )):
+            raise ValueError("Controller receipt does not match this task")
+        return code, reply
 
 
 def print_commands(target: dict, task_dir: Path) -> int:
@@ -259,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("evidence", nargs="?", help="evidence JSON {role, evidence}, or - for stdin")
     mode.add_argument("--status", action="store_true", help="report acceptance without submitting")
     mode.add_argument("--print-commands", action="store_true", help="print the equivalent swamp commands; send nothing")
+    mode.add_argument("--serve", metavar="MANIFEST_SHA256", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
         if not DIGEST.match(args.assignment_digest):
@@ -269,18 +365,24 @@ def main(argv: list[str] | None = None) -> int:
             raise Refused(f"Task directory does not exist: {error}") from error
         if not task_dir.is_dir():
             raise Refused("Task directory is not a directory")
-        target = load_target(task_dir, args.assignment_digest)
-        verify_manifest(task_dir)
+        target = load_target(task_dir, args.assignment_digest, args.serve)
+        if args.serve is not None:
+            return serve(task_dir, target, args.serve)
         if args.print_commands:
             return print_commands(target, task_dir)
-        if args.status:
-            return status(target)
-        envelope = load_evidence(args.evidence, target)
-    except Refused as error:
+        envelope = None if args.status else load_evidence(args.evidence, target)
+    except (Refused, OSError) as error:
         sys.stderr.write(f"{error}\n")
         emit({"status": "refused", "error": str(error)})
         return 2
-    return submit(target, envelope)
+    try:
+        result = controller_result(task_dir, target, envelope)
+    except (OSError, ValueError, RecursionError) as error:
+        emit({"status": "error", "error": f"Controller response unavailable: {error}. Check --status."})
+        return 1
+    code, reply = result or (status(target) if envelope is None else submit(target, envelope))
+    emit(reply)
+    return code
 
 
 if __name__ == "__main__":

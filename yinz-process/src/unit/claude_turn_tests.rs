@@ -1234,13 +1234,14 @@ fn an_agy_model_response_never_confirms_completion() {
         "tool_calls": [{"name": "run_command", "args": {"CommandLine": "cargo check"}}]
     });
     assert!(!turn.record(&tool_step).unwrap());
+    assert!(!turn.answer_boundary);
 
-    // 3. Tool execution output is not completion
+    // A failed file read is recoverable. Only the later model answer can finish.
     let generic_step = json!({
         "step_index": 2,
         "type": "GENERIC",
-        "status": "DONE",
-        "content": "Finished dev target"
+        "status": "ERROR",
+        "content": "file does not exist"
     });
     assert!(!turn.record(&generic_step).unwrap());
 
@@ -1252,6 +1253,7 @@ fn an_agy_model_response_never_confirms_completion() {
         "content": "I fixed the authentication bug."
     });
     assert!(!turn.record(&final_step).unwrap());
+    assert!(turn.answer_boundary);
     assert_eq!(
         turn.last_text.as_deref(),
         Some("I fixed the authentication bug.")

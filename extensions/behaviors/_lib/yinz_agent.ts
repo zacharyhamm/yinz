@@ -4,6 +4,7 @@ import { AgentKindSchema } from "./worker_selection.ts";
 
 const Text = z.string().trim().min(1);
 const Pane = z.string().regex(/^terminal_[0-9]+$/);
+const bindsOnFirstPrompt = (kind: string) => kind === "muse" || kind === "agy";
 export const ControlIdentitySchema = z.object({
   session: Text,
   paneId: Pane,
@@ -874,15 +875,25 @@ async function response(
   if (parsed.message != null) state.message = parsed.message;
   // Preserve acknowledged turn identity only after matching the original live target.
   if (
-    parsed.submission_id === state.submissionId && parsed.turn_id &&
+    state.submissionId && parsed.submission_id === state.submissionId &&
+    parsed.turn_id &&
     state.turnId === undefined && parsed.acknowledged &&
     parsed.outcome !== "completed" && parsed.agents.length === 1 &&
     parsed.agents[0].pane_id === state.paneId &&
     parsed.agents[0].session === state.config.session &&
-    parsed.agents[0].agent.kind === state.config.kind &&
-    parsed.agents[0].agent.session_id === state.conversationId
+    parsed.agents[0].agent.kind === state.config.kind
   ) {
-    state.turnId = parsed.turn_id;
+    const conversation = parsed.agents[0].agent.session_id;
+    if (
+      !state.conversationId && conversation &&
+      bindsOnFirstPrompt(state.config.kind) &&
+      ["needs_input", "timed_out", "failed", "submitted"].includes(
+        parsed.outcome,
+      )
+    ) {
+      state.conversationId = conversation;
+    }
+    if (conversation === state.conversationId) state.turnId = parsed.turn_id;
   }
   state.backgroundTasks = parsed.background_tasks;
   if (
@@ -1123,7 +1134,7 @@ async function submit(
       "Agent lacks reporting or guarded-prompt readiness; inspect its visible pane",
     );
   }
-  if (!conversation && state.config.kind !== "muse") {
+  if (!conversation && !bindsOnFirstPrompt(state.config.kind)) {
     throw new Error("Agent has no provider conversation to guard");
   }
   if (

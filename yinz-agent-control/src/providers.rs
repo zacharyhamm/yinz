@@ -322,7 +322,7 @@ pub fn busy_clear(kind: &str) -> BusyClear {
 /// Whether the prompt editor is on screen and provably holds no text.
 pub fn empty_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> bool {
     match Provider::for_kind(kind) {
-        Provider::Muse => muse_composer(host, pane, true),
+        Provider::Muse => startup_composer(host, pane, kind, true),
         _ => draft_composer(host, pane, kind).is_some_and(|composer| composer.empty),
     }
 }
@@ -330,12 +330,17 @@ pub fn empty_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> bool {
 /// Whether the prompt editor is on screen, with or without text.
 pub fn visible_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> bool {
     match Provider::for_kind(kind) {
-        Provider::Muse => muse_composer(host, pane, false),
+        Provider::Muse => startup_composer(host, pane, kind, false),
         _ => draft_composer(host, pane, kind).is_some(),
     }
 }
 
-pub fn muse_composer(host: &impl AgentHost, pane_id: PaneId, require_empty: bool) -> bool {
+pub fn startup_composer(
+    host: &impl AgentHost,
+    pane_id: PaneId,
+    kind: &str,
+    require_empty: bool,
+) -> bool {
     let Some((columns, contents)) = host.viewport(pane_id, false) else {
         return false;
     };
@@ -361,15 +366,20 @@ pub fn muse_composer(host: &impl AgentHost, pane_id: PaneId, require_empty: bool
         return false;
     };
     let input = &contents.viewport[top + 1..bottom];
-    let Some(text) = input[0].strip_prefix('❯') else {
+    let Some(text) = input[0].strip_prefix(if kind == "agy" { '>' } else { '❯' }) else {
         return false;
     };
     if (!text.is_empty() && !text.starts_with(' ')) || (y == top + 1 && x < 2) {
         return false;
     }
+    // On an empty line AGY sometimes paints the current mode after the cursor.
+    let hint = kind == "agy"
+        && ["Auto mode:", "Plan mode:", "Accept-edits mode:"]
+            .iter()
+            .any(|prefix| text.trim_start().starts_with(prefix));
     !require_empty
         || (y == top + 1
             && x == 2
-            && text.trim().is_empty()
+            && (text.trim().is_empty() || hint)
             && input[1..].iter().all(|line| line.trim().is_empty()))
 }

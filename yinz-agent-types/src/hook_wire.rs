@@ -109,6 +109,13 @@ pub(crate) struct HookEvent {
         skip_serializing_if = "Option::is_none"
     )]
     pub agy_turn_complete: Option<bool>,
+    /// The CLI's status command verified the installed Antigravity hooks.
+    #[serde(
+        default,
+        rename = "_yinz_agy_hooks_ready",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agy_hooks_ready: Option<bool>,
     /// [`crate::control::prompt_sha256`] of the prompt, taken before pruning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_sha256: Option<String>,
@@ -355,6 +362,7 @@ impl From<&HookEvent> for AgentHook {
             claude_notifications,
             claude_permission,
             agy_turn_complete,
+            agy_hooks_ready,
             prompt_sha256,
             codex_hooks_ready,
             muse_hooks_ready,
@@ -446,6 +454,7 @@ impl From<&HookEvent> for AgentHook {
                     permission: skipped_checked(claude_permission),
                 }),
                 agy: present(AgyEvidence {
+                    hooks_ready: skipped(agy_hooks_ready),
                     turn_complete: skipped(agy_turn_complete),
                 }),
                 codex: present(CodexEvidence {
@@ -492,6 +501,7 @@ impl From<&AgentHook> for HookEvent {
             claude_notifications: parsed(&claude.notifications),
             claude_permission: parsed(&claude.permission),
             agy_turn_complete: agy.turn_complete.value(),
+            agy_hooks_ready: agy.hooks_ready.value(),
             prompt_sha256: prompt.prompt_sha256.get().cloned(),
             codex_hooks_ready: codex.hooks_ready.value(),
             muse_hooks_ready: muse.hooks_ready.value(),

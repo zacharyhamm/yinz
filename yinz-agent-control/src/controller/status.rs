@@ -13,11 +13,6 @@ impl super::AgentController {
         let info = host.pane_info(pane_id)?;
         let mut agent = info.process.agent?;
         self.aggregate_claude_state(pane_id, &mut agent);
-        // The Muse bootstrap proves hook capability before the provider speaks.
-        // Only its visible composer can establish readiness before the first turn.
-        let provisional_muse = agent.kind == "muse"
-            && agent.session_id.is_none()
-            && self.has_provisional_muse_lifecycle(pane_id);
         let readiness = self.agent_readiness(
             host,
             pane_id,
@@ -51,13 +46,14 @@ impl super::AgentController {
         } else if self.claude_steering(pane_id, &agent) {
             (!self.claude_steering_composer(host, pane_id))
                 .then_some(NotReadyReason::UnconsumedInput)
-        } else if (provisional_muse && !providers::muse_composer(host, pane_id, true))
+        } else if (readiness.provisional_lifecycle
+            && !providers::startup_composer(host, pane_id, &agent.kind, true))
             || !(self.agent_lifecycle.get(&pane_id).is_some_and(|lifecycle| {
                 lifecycle.input_revision == Some(host.agent_input_revision(pane_id))
-            }) || (provisional_muse
+            }) || (readiness.provisional_lifecycle
                 && self.agent_dialog_inputs.get(&pane_id).is_some_and(|input| {
                     input.startup
-                        && input.kind == "muse"
+                        && input.kind == agent.kind
                         && input.conversation.is_none()
                         && input.input_revision == host.agent_input_revision(pane_id)
                         && host.agent_input_at(pane_id).is_some_and(|at| {
@@ -134,9 +130,7 @@ impl super::AgentController {
             lifecycle_matches: agent.session_id.as_ref().is_some_and(|conversation| {
                 self.has_agent_lifecycle(pane_id, &agent.kind, conversation)
             }),
-            provisional_lifecycle: agent.kind == "muse"
-                && agent.session_id.is_none()
-                && self.has_provisional_muse_lifecycle(pane_id),
+            provisional_lifecycle: self.provisional(pane_id, agent),
             last_report_age_ms: lifecycle.map(|lifecycle| {
                 u64::try_from(lifecycle.last_report.elapsed().as_millis()).unwrap_or(u64::MAX)
             }),

@@ -287,9 +287,10 @@ impl ClaudeEvidence {
     }
 }
 
-/// Antigravity's host-side turn confirmation, `_yinz_agy_turn_complete`.
+/// Antigravity's host-side startup and turn confirmation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgyEvidence {
+    pub hooks_ready: HookField<bool>,
     pub turn_complete: HookField<bool>,
 }
 
@@ -402,6 +403,7 @@ impl AgentHook {
                 permission: fields.nullable_checked("_yinz_claude_permission")?,
             }),
             agy: present(AgyEvidence {
+                hooks_ready: fields.nullable("_yinz_agy_hooks_ready")?,
                 turn_complete: fields.nullable("_yinz_agy_turn_complete")?,
             }),
             codex: present(CodexEvidence {
@@ -767,6 +769,7 @@ impl ClaudeEvidence {
 
 impl AgyEvidence {
     fn write(&self, flat: &mut Map<String, Value>) {
+        put(flat, "_yinz_agy_hooks_ready", &self.hooks_ready);
         put(flat, "_yinz_agy_turn_complete", &self.turn_complete);
     }
 }

@@ -15,7 +15,7 @@ Registration requires `agent-service`. Archive queries require `project-store`.
 Guarded prompts support Claude Code, Codex, Muse, Pi, and Antigravity (`agy`). Other kinds support launch and inspection.
 Before a first Codex, Muse, or AGY launch, check `yinz hooks status --agent KIND` and install missing hooks with `yinz hooks install --agent KIND` on the target host.
 Claude receives inline hooks; refresh older installed Claude hooks with the install command to prevent duplicate reports. Local Pi launches inject their reporting extension automatically; SSH Pi needs the extension installed remotely.
-AGY completion additionally requires its hooks to inherit `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` for the local completion API. AGY CLI 1.2.14 does not supply these automatically; without them completion cannot be confirmed.
+For AGY, check `yinz hooks status --agent agy --project-dir WORKTREE` and keep the current `yinz` on its PATH. Managed AGY 1.6.1 launches report idle through a session-only status command. Explicit `--settings` or `--server` disables this setup and requires the local completion API instead.
 Do not replace unavailable guarded prompting with raw input. Use general pane input only for deliberate interaction with unsupported kinds.
 
 A pane ID identifies the current terminal target, such as `terminal_3` (`3` also works).
@@ -46,7 +46,7 @@ The idle wait returns status in `agents`. Use its `agent.session_id` as the conv
 For Claude, Codex, Pi, Muse and agy, `busy` and `ready` can both be true: send an ordinary prompt to steer active work without interrupting it, and check `agent.state` first if you want an idle agent instead. Retain each submission ID for its own result. The agent takes the text up at its next opportunity, so a steering prompt can report `timed_out` although it was delivered; Muse never acknowledges one, and agy merges several into one turn. Do not resend it: use `read` or the submission wait. Resolve an open dialog before steering, and do not steer over a person's draft, which the prompt replaces.
 If the agent is idle and `ready` is false only because of `unconsumed_input`, send the requested prompt directly. Do not wait for draft removal or request recovery.
 `unconsumed_input` alone never requires recovery or terminal verification: `prompt` replaces the draft, and `close-completed` closes a completed worker and discards it.
-Other readiness failures still require attention. Muse’s first prompt also requires its visible composer after setup.
+Other readiness failures still require attention. The first Muse or AGY prompt also requires its visible composer after setup.
 Completed prompt responses include the answer in `message` when the provider reports it. Use `status` for a fresh observation and `read` to diagnose missing readiness, dialogs, or missing output; neither is an automatic extra step.
 If startup remains `Spawned` or reports `status_unavailable`, read the pane and check hooks. Answer a visible startup dialog deliberately with `send-keys`, within the user's authorization, then wait again. A Codex worktree trust prompt accepts `y Enter`; do not approve trust without authorization.
 For a multi-line prompt, write it to a file or pass a heredoc with `--file -`:
@@ -57,9 +57,9 @@ Fix the failing test in calc.py, then run the tests.
 EOF
 ```
 
-Muse hook verification alone does not establish readiness. Before the first prompt, Yinz requires a visible Muse composer to distinguish input from setup dialogs. An explicit prompt replaces its draft. Yinz never changes workspace trust automatically.
+Muse or AGY hook verification alone does not establish readiness. Before the first prompt, Yinz requires a visible Muse or AGY 1.6.1 composer to distinguish input from setup dialogs. An explicit prompt replaces its draft. Yinz never changes workspace trust automatically.
 
-A fresh Muse pane reports no conversation until its first turn binds one: submit that first prompt unpinned, then pin `--conversation` afterwards.
+If a fresh Muse or AGY pane reports no conversation, submit its first prompt unpinned. Pin `--conversation` after the first acknowledgement.
 An idle state alone does not establish readiness or prove task success.
 A completed turn does not verify the resulting work. Run the checks that the task requires.
 
@@ -76,7 +76,7 @@ yinz agent wait terminal_3 --submission SUBMISSION_ID --conversation CONVERSATIO
 This returns the original turn's outcome, including failure; `acknowledged` and `turn_id` describe that submission. It can return `needs_input` again while a dialog remains.
 Any pane input during an accepted turn, including a stray key, ends the prompt's own `--wait` observation as `interrupted`. The turn may still be running. Retrieve it with the submission wait above, which pane input does not end; its result distinguishes a real interruption. Do not recover while that wait can still resolve the turn.
 For parallel workers, submit without `--wait`, save each pane/conversation/submission triple, and wait on those submissions later.
-Do not combine `--submission` with `--until`. A plain `wait --until idle` observes inactivity and readiness (`unconsumed_input` does not hold it, except Muse before its visible composer) and returns the last completed turn's text, which does not establish the outcome of your task.
+Do not combine `--submission` with `--until`. A plain `wait --until idle` observes inactivity and readiness (`unconsumed_input` does not hold it, except Muse or AGY before the composer appears) and returns the last completed turn's text, which does not establish the outcome of your task.
 A recent window of 32 submissions per pane/conversation is retained in memory, along with all unresolved submissions; target replacement, exit, closure, and server restart discard them. Unknown or expired IDs return `rejected`. A retained ID cannot be submitted again. An unavailable result does not prove the work never ran: inspect before any retry rather than treating the ID as durable deduplication.
 When Claude leaves a command or subagent running in the background, `completed` carries only its interim text and sets `background: true`.
 Claude remains busy while its parent turn or notification processing is active, or while Claude reports background work still running. Use `ready` to decide whether to send steering, or a separate `wait --until idle --conversation ID` for that background work's final text. A long-running background server keeps the state wait pending until its timeout.
@@ -97,7 +97,7 @@ For `send-keys`, pass one key per argument: `Esc`, `Enter`, or `Down Enter`. Quo
 `Ctrl+u`, `ctrl-u`, `C-u`, `Escape`, and `Return` are unsupported aliases.
 Recovery requires a live agent and no active submission or paste write. It normally requires idle; `--interrupted` permits the stopped busy/waiting case described below.
 Recovery ends unresolved submissions as `interrupted`; it does not prove whether their work ran. Inspect that work before deciding whether to submit a new task.
-Pass `--conversation ""` when the pane reports no session (fresh Muse pane before its first turn); `send-keys` dialog answers need no recovery once later output shows the empty composer, provided no newer manual input arrived.
+Pass `--conversation ""` when the pane reports no session, as a fresh Muse or AGY pane can before its first turn. After answering a dialog with `send-keys`, skip recovery if the empty composer appears and no newer manual input arrived.
 Claude reports nothing when Esc interrupts a turn, so it stays `Busy`. After verifying in the
 terminal UI that the agent stopped, clear any draft (Esc can restore the interrupted prompt), then add
 `--interrupted` to reset it to idle. This also applies to a `Waiting` agent whose dialog you

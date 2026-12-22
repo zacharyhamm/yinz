@@ -3,10 +3,10 @@ pub(super) use crate::providers::agy::AgyLifecycle;
 pub(in crate::controller) mod claude;
 pub(in crate::controller) use crate::providers::codex;
 pub(super) use claude::{ClaudeLifecycle, ClaudeState};
-pub(super) mod muse;
 mod pi;
+pub(super) mod provisional;
 pub(super) use crate::providers::{
-    draft_composer, encode_prompt, is_command, muse_composer, Provider,
+    draft_composer, encode_prompt, is_command, startup_composer, Provider,
 };
 
 use super::{reports::ReportDecision, AgentController, AgentHook, AgentHost, AgentState, Result};
@@ -66,11 +66,9 @@ impl AgentController {
             );
             return Ok(ReportDecision::Ignore);
         }
-        // The Muse bootstrap is unpinned - it carries no session - so a pane whose
-        // provider has already spoken keeps its record whatever the launcher says.
-        if report.kind == "muse" && muse::late_bootstrap(host, pane_id, hook) {
+        if hook.is_some_and(|hook| provisional::late_bootstrap(host, pane_id, &report.kind, hook)) {
             log::debug!(
-                "agent report ignored report={:?} reason=late_muse_bootstrap",
+                "agent report ignored report={:?} reason=late_bootstrap",
                 report.report_id
             );
             return Ok(ReportDecision::Ignore);

@@ -16,7 +16,7 @@
 //! pipe's name and its argument, which are `agent_proto::wire`'s, and the shape of the
 //! settings block, which the JSON agents share.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::ValueEnum;
 use serde_json::{json, Map, Value};
 use std::ffi::OsString;
@@ -67,23 +67,6 @@ const MARKER: &str = "yinz-hook.sh";
 /// Inspect manifest JSON or Scheme in a worker with no host authority.
 /// The CLI, after explicit install/uninstall, performs only the declared file operations.
 fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<()> {
-    if matches!(
-        command,
-        Hooks::Install { project: true, .. }
-            | Hooks::Uninstall { project: true, .. }
-            | Hooks::Install {
-                project_dir: Some(_),
-                ..
-            }
-            | Hooks::Uninstall {
-                project_dir: Some(_),
-                ..
-            }
-    ) {
-        return Err(anyhow!(
-            "Provider hook files are installed at their declared home or config paths"
-        ));
-    }
     let provider = yinz_server::inspect_agent_provider(location, data_dir)?;
     if provider.hooks.is_empty() {
         return Err(anyhow!("{} declares no hook files", provider.kind));
@@ -163,11 +146,14 @@ pub(crate) fn run(paths: &yinz_runtime::RuntimePaths, hooks: Hooks, data_dir: &P
             project,
             project_dir,
         } => (agent.as_deref(), *project || project_dir.is_some()),
-        Hooks::Status { agent } => (agent.as_deref(), false),
+        Hooks::Status { agent, project_dir } => (agent.as_deref(), project_dir.is_some()),
     };
     let selected = match name {
         Some(name) => match HookAgent::from_str(name, true) {
             Ok(agent) => Some(agent),
+            Err(_) if project => {
+                bail!("Provider hook files are installed at their declared home or config paths")
+            },
             Err(_) => return provider_command(&hooks, name, data_dir),
         },
         None => None,
@@ -197,8 +183,10 @@ pub(crate) fn run(paths: &yinz_runtime::RuntimePaths, hooks: Hooks, data_dir: &P
                 project_dir,
                 ..
             } => uninstall(&Files::resolve(agent, *project, project_dir.clone())?),
-            Hooks::Status { .. } => {
-                let files = if matches!(agent, HookAgent::Claude | HookAgent::Agy) {
+            Hooks::Status { project_dir, .. } => {
+                let files = if project_dir.is_some() {
+                    Files::resolve(agent, true, project_dir.clone())?
+                } else if matches!(agent, HookAgent::Claude | HookAgent::Agy) {
                     Files::resolve(agent, true, None)
                         .or_else(|_| Files::resolve(agent, false, None))?
                 } else {
@@ -703,6 +691,49 @@ pub(crate) fn installed_agy_events(settings: &Value) -> Vec<String> {
         })
         .map(|(event, _)| event.clone())
         .collect()
+}
+
+/// A status line can run even when no lifecycle hooks are wired.
+pub(crate) fn agy_hooks_ready() -> Result<bool> {
+    agy_wired(&Files::resolve(HookAgent::Agy, true, None)?)
+}
+
+fn agy_wired(files: &Files) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    if !read_generated(&files.script)?
+        .is_some_and(|text| text.contains(&format!("yinz-hook v{SCRIPT_VERSION} ")))
+        || files
+            .script
+            .metadata()
+            .context("inspect AGY hook permissions")?
+            .permissions()
+            .mode()
+            & 0o111
+            == 0
+    {
+        return Ok(false);
+    }
+    let expected = install_agy_events_into(
+        json!({}),
+        &shell_quote(&files.script),
+        AGY_EVENTS,
+        files.timeout(),
+    )?;
+    for path in [&files.user_settings, &files.settings()] {
+        let settings = read_settings(path)?;
+        if settings["hooks"]["enabled"] != false
+            && settings["disableAllHooks"] != true
+            && settings["allowManagedHooksOnly"] != true
+            && AGY_EVENTS.iter().all(|&event| {
+                settings["hooks"][event]
+                    .as_array()
+                    .is_some_and(|entries| entries.contains(&expected["hooks"][event][0]))
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A variable that is set to nothing is one that is not set.
@@ -1343,6 +1374,11 @@ fn status(files: &Files) -> Result<()> {
     if files.agent == HookAgent::Muse && wired_anywhere > 0 {
         status_line(format_args!(
             "launch:  `yinz agent muse -- [muse arguments]` (automatic for Yinz agent launches)"
+        ))?;
+    }
+    if files.agent == HookAgent::Agy && wired_anywhere > 0 && !agy_wired(files)? {
+        status_line(format_args!(
+            "missing: current executable AGY hook commands. Check settings and reinstall the hooks."
         ))?;
     }
     Ok(())

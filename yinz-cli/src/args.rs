@@ -445,8 +445,11 @@ pub enum Hooks {
     },
     /// Say what is wired up, and what would stop it working.
     Status {
-        #[clap(long, value_name = "AGENT_OR_PLUGIN", help = HOOK_AGENT_HELP)]
+        #[clap(long, value_name = "AGENT_OR_PLUGIN", help = format!("{HOOK_AGENT_HELP} Project operations default to Claude."))]
         agent: Option<String>,
+        /// Inspect Claude or Antigravity project hooks in this folder alongside user hooks.
+        #[clap(long, value_name = "DIR")]
+        project_dir: Option<PathBuf>,
     },
 }
 
@@ -1191,7 +1194,7 @@ pub enum Agent {
         #[clap(value_parser = parse_agent_target)]
         target: yinz_types::pane_id::PaneId,
         /// Pin the expected conversation; pass an empty value when the pane reports
-        /// no session, as a fresh Muse pane does before its first turn binds one.
+        /// no session, as a fresh Muse or AGY pane does before its first turn binds one.
         #[clap(long)]
         conversation: String,
         /// Confirm deliberately that the composer is empty. Do not infer this from `agent read`

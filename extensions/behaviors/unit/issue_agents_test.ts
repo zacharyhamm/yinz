@@ -736,6 +736,10 @@ function harness(
       return Promise.resolve(1000 + controls.filedFollowUps.length);
     },
     realPath: (path) => Promise.resolve(path),
+    readFile: (path) => {
+      equal(path, "/repo/control/scripts/issue_lifecycle/submit_evidence.py");
+      return Promise.resolve(new TextEncoder().encode("# fixture helper"));
+    },
     id: () => `a6da10b0-c980-4b82-b920-${String(++serial).padStart(12, "0")}`,
     now: () => timestamp,
     submissionPreflight: () => Promise.resolve(),
@@ -7064,6 +7068,14 @@ Deno.test("every provider completes lifecycle work through the same typed Swamp 
     );
     const task = AgentTaskSchema.parse(h.resources.get("agent-task"));
     equal(task.config.kind, kind);
+    const files = task.assignmentFiles!;
+    if (kind === "agy") {
+      assert(!files.directory.startsWith("/repo/.git/"));
+      equal(files.files.helper?.path, `${files.directory}/submit_evidence.py`);
+      assert(task.prompt.includes(`python3 -I '${files.files.helper!.path}'`));
+    } else {
+      equal(files.files.helper, undefined);
+    }
     equal(task.evidence?.payload.role, "triage");
     equal(task.status, "completed");
     await h.methods.resume_agent.execute({}, h.context);

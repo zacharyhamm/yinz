@@ -1131,12 +1131,8 @@ impl PromptObservation {
         if hook.session_id().is_empty() || event.session_id.as_deref().is_none_or(str::is_empty) {
             return Some(AgentOutcome::StatusUnavailable);
         }
-        // A Muse pane verified at startup has no conversation until its first turn
-        // begins: the bootstrap that proved it idle carries no session id, because
-        // the provider only speaks one once someone prompts it. The first submit
-        // binds the observation the way the screen binds the lifecycle; a start
-        // heard before it is that same turn arriving, not a replacement.
-        if self.kind == "muse"
+        // Fresh Muse and AGY panes bind on the first matching submit.
+        if matches!(self.kind.as_str(), "muse" | "agy")
             && self.conversation_id.is_empty()
             && !self.acknowledged
             && event.kind == self.kind
@@ -1155,7 +1151,9 @@ impl PromptObservation {
                 ) {
                     return Some(AgentOutcome::Interrupted);
                 }
-                if hook.turn_id().filter(|id| !id.is_empty()).is_none() {
+                if hook.turn_id().filter(|id| !id.is_empty()).is_none()
+                    || (self.kind == "agy" && hook.prompt_id().is_none_or(str::is_empty))
+                {
                     return Some(AgentOutcome::StatusUnavailable);
                 }
                 self.conversation_id = hook.session_id().to_owned();
@@ -1297,7 +1295,7 @@ impl PromptObservation {
 
 /// Whether a submit hook carries the prompt under observation: its fingerprint, or the
 /// prompt itself hashed the same way, matches what was sent. One reading for the pinned
-/// acknowledgement and the provisional Muse bind, so the two cannot disagree.
+/// acknowledgement and the first provisional submission, so the two cannot disagree.
 fn submit_matches(
     hook: &AgentHook,
     kind: &str,

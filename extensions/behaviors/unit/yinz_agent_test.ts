@@ -896,22 +896,48 @@ Deno.test("empty optional workflow settings do not override provider defaults or
   assert(!launch.includes("--permission-mode"));
 });
 
-Deno.test("Muse first submission can bind its conversation, while other providers require one", async () => {
-  const h = harness([
-    hooks,
-    spawned,
-    ready("", "muse"),
-    completed({ agents: [agent("muse-1", "muse")] }),
-  ], { kind: "muse" });
-  await runAgent({ prompt: "Fix it" }, h.context, h.dependencies);
-  assert(!h.calls[3].args.includes("--conversation"));
-  equal(h.records.get("result")?.conversationId, "muse-1");
+Deno.test("Muse and AGY first submissions bind their conversations, while other providers require one", async () => {
+  for (const kind of ["muse", "agy"]) {
+    const h = harness([
+      hooks,
+      spawned,
+      ready("", kind),
+      completed({ agents: [agent(`${kind}-1`, kind)] }),
+    ], { kind });
+    await runAgent({ prompt: "Fix it" }, h.context, h.dependencies);
+    assert(!h.calls[3].args.includes("--conversation"));
+    equal(h.records.get("result")?.conversationId, `${kind}-1`);
+  }
   const missing = harness([spawned, ready("")]);
   await rejects(
     () => runAgent({ prompt: "Fix it" }, missing.context, missing.dependencies),
     "conversation to guard",
   );
   equal(missing.calls.length, 2);
+});
+
+Deno.test("an acknowledged AGY permission wait pins the first conversation for resume", async () => {
+  const reply = completed({
+    acknowledged: true,
+    turn_id: "1",
+    agents: [agent("agy-1", "agy")],
+  });
+  const h = harness([
+    hooks,
+    spawned,
+    ready("", "agy"),
+    { ...reply, outcome: "needs_input" },
+    reply,
+  ], { kind: "agy" });
+  await rejects(
+    () => runAgent({ prompt: "Fix it" }, h.context, h.dependencies),
+    "needs_input",
+  );
+  equal(h.records.get("state")?.conversationId, "agy-1");
+  equal(h.records.get("state")?.turnId, "1");
+  await resumeAgent(h.context, h.dependencies);
+  equal(h.calls[4].args.slice(-3), ["--conversation", "agy-1", "--json"]);
+  equal(h.calls.filter((call) => call.args.includes("prompt")).length, 1);
 });
 
 Deno.test("AGY preflight checks project hooks while user-only providers omit the project", async () => {

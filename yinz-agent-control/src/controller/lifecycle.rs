@@ -127,7 +127,7 @@ impl super::AgentController {
         );
             if hook.is_some_and(|hook| {
                 hook.codex().and_then(|codex| codex.hooks_ready.value()) == Some(false)
-                    || hook.muse().and_then(|muse| muse.hooks_ready.value()) == Some(false)
+                    || providers::provisional::hooks_ready(&event.kind, hook) == Some(false)
             }) {
                 self.remove_agent_lifecycle(host, pane, "hooks_unverified");
                 self.agent_dialog_inputs.remove(&pane);
@@ -135,26 +135,27 @@ impl super::AgentController {
                 self.remove_agent_lifecycle(host, pane, "session_end");
                 self.agent_dialog_inputs.remove(&pane);
                 self.agent_worker_waits.remove(&pane);
-            } else if providers::muse::provisional_start(event, hook) {
-                self.bind_provisional_muse(host, pane, clear_revision.or(dialog_revision));
-            } else if let Some(conversation) = event.session_id.as_ref().filter(|id| {
-                !id.is_empty()
-                    && hook
-                        .as_ref()
-                        .and_then(|hook| yinz_types::agent::hook_state_for(&event.kind, hook))
-                        .is_some()
+            } else if hook.is_some_and(|hook| {
+                hook.state_for(&event.kind).is_some()
+                    && (event.session_id.as_ref().is_some_and(|id| !id.is_empty())
+                        || (event.session_id.is_none()
+                            && hook.hook_event_name() == "SessionStart"
+                            && hook.session_id().is_empty()
+                            && providers::provisional::hooks_ready(&event.kind, hook)
+                                == Some(true)))
             }) {
+                let conversation = event.session_id.as_deref().unwrap_or_default();
                 // Some(None) means a transferred draft: even a startup report cannot
                 // treat the destination's zero input revision as an empty source composer.
                 let transferred = self.warped_agent_inputs.remove(&pane).map(|input| {
                     (input.kind == event.kind
-                        && (input.conversation.is_empty() || input.conversation == *conversation)
+                        && (input.conversation.is_empty() || input.conversation == conversation)
                         && input.consumed == Some(true)
                         && input.input_revision == host.agent_input_revision(pane))
                     .then_some(input.input_revision)
                 });
                 let previous = self.agent_lifecycle.get(&pane).filter(|previous| {
-                    previous.kind == event.kind && previous.conversation == *conversation
+                    previous.kind == event.kind && previous.conversation == conversation
                 });
                 if previous.is_none() {
                     log::debug!(
@@ -223,7 +224,7 @@ impl super::AgentController {
                     pane,
                     Lifecycle {
                         kind: event.kind.clone(),
-                        conversation: conversation.clone(),
+                        conversation: conversation.to_owned(),
                         input_revision,
                         last_report: Instant::now(),
                         ended_turn,

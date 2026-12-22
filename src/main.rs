@@ -218,6 +218,17 @@ fn main() {
         }
         std::process::exit(1);
     }
+    if std::env::args().nth(1).as_deref() == Some("--agy-status") {
+        if let Ok(reference) = std::env::var("YINZ_PANE_REF") {
+            yinz_process::claude_turn::agy::report_status(
+                &process_paths(),
+                reference,
+                agent_hooks::agy_hooks_ready,
+            )
+            .non_fatal();
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--claude-question") {
         if let Ok(reference) = std::env::var("YINZ_PANE_REF") {
             yinz_process::claude_turn::answer_question(&process_paths(), &reference).non_fatal();

@@ -16,8 +16,8 @@ impl super::AgentController {
             && tracking.lifecycle.as_ref().is_none_or(|l| {
                 l.kind == tracking.agent.kind
                     && if l.conversation.is_empty() {
-                        // Only Muse's verified bootstrap establishes a provisional lifecycle.
-                        l.kind == "muse" && tracking.agent.session_id.is_none()
+                        matches!(l.kind.as_str(), "muse" | "agy")
+                            && tracking.agent.session_id.is_none()
                     } else {
                         tracking.agent.session_id.as_ref() == Some(&l.conversation)
                     }

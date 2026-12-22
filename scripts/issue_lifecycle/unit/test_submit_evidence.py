@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -170,6 +173,46 @@ class SubmitEvidenceTests(unittest.TestCase):
         result, _ = self.helper(str(self.evidence_file), digest="not-a-digest")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.calls(), [])
+
+    def test_agy_controller_serves_only_the_bound_slot_until_its_wait_ends(self):
+        manifest_hash = hashlib.sha256((self.task_dir / "manifest.json").read_bytes()).hexdigest()
+        rejected, _ = self.helper("--serve", "a" * 64)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertFalse((self.task_dir / ".submit.sock").exists())
+        command = [sys.executable, "-I", str(HELPER), "--task-dir", str(self.task_dir),
+                   "--assignment-digest", DIGEST, "--serve", manifest_hash]
+        env = {**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+               "FAKE_SWAMP_ROOT": str(self.root), "SWAMP_LOCK_TIMEOUT_MS": "5000"}
+        with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+            try:
+                self.assertTrue(select.select([server.stdout], [], [], 10)[0])
+                self.assertEqual(server.stdout.read(1), b"\x01")
+                envelope = {**self.evidence, "taskId": TASK, "assignmentDigest": DIGEST}
+                for invalid in ({"taskId": "other"}, {"assignmentDigest": "b" * 64},
+                                {"controlDir": "/other"}, {"role": "implement"}):
+                    with contextlib.chdir(self.task_dir), socket.socket(socket.AF_UNIX) as peer:
+                        peer.settimeout(10)
+                        peer.connect(".submit.sock")
+                        peer.sendall(json.dumps({**envelope, **invalid}).encode() + b"\n")
+                        with peer.makefile("rb") as response:
+                            self.assertEqual(json.load(response)[0], 2)
+                self.write_assignment({**self.target, "controlDir": "/other"})
+                self.assertEqual(self.helper("--status")[0].returncode, 2)
+                self.assertEqual(self.calls(), [])
+                self.write_assignment()
+                self.assertEqual(self.helper("--status")[0].returncode, 3)
+                result, receipt = self.helper("-", stdin=json.dumps(self.evidence))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(receipt["status"], "accepted")
+                self.assertEqual(self.helper("--status")[1], receipt)
+                self.assertEqual(len(self.calls()), 4)
+                # Only the controller's environment reaches Swamp.
+                self.assertTrue(all(call["env"]["SWAMP_LOCK_TIMEOUT_MS"] == "5000" for call in self.calls()))
+            finally:
+                server.stdin.close()
+                server.wait(timeout=15)
+        self.assertEqual(server.returncode, 0)
+        self.assertFalse((self.task_dir / ".submit.sock").exists())
 
     def test_role_or_foreign_task_fields_rejected(self):
         cases = [

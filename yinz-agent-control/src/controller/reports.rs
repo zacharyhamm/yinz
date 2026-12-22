@@ -85,10 +85,8 @@ impl super::AgentController {
             // A title flash survives a state transition; the palette's busy-only flash does not.
             flash.palette_flash = false;
         }
-        // A Muse pane verified at startup binds its conversation with its first turn:
-        // the record moves from the bootstrap's empty session to the provider's, and
-        // that expected edge must not end the submission that caused it.
-        if !providers::muse::binds_session(previous.as_ref(), agent.as_ref())
+        // Binding a fresh conversation must not end the submission that caused it.
+        if !providers::provisional::binds_session(previous.as_ref(), agent.as_ref())
             && (previous.is_some() || agent.is_some())
             && (previous
                 .as_ref()

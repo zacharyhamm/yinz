@@ -259,9 +259,9 @@ impl super::AgentController {
         pane: PaneId,
         status: &AgentStatus,
     ) -> bool {
-        !(status.agent.kind == "muse"
+        !(matches!(status.agent.kind.as_str(), "muse" | "agy")
             && status.agent.session_id.is_none()
-            && !providers::muse_composer(host, pane, false))
+            && !providers::startup_composer(host, pane, &status.agent.kind, false))
     }
 }
 
@@ -272,12 +272,7 @@ impl super::AgentController {
         pane: PaneId,
         status: &AgentStatus,
     ) -> Result<(bool, bool), (AgentOutcome, &'static str)> {
-        // An unpinned Muse pane may still show a startup dialog, but its
-        // bootstrap cannot prove that subsequent keys were consumed.
-        let provisional = supports_prompt(&status.agent.kind)
-            && status.agent.kind == "muse"
-            && status.agent.session_id.is_none()
-            && self.has_provisional_muse_lifecycle(pane);
+        let provisional = self.provisional(pane, &status.agent);
         let startup = provisional
             || (supports_prompt(&status.agent.kind) && status.agent.source == AgentSource::Spawned);
         if !(status.status_available || startup)
@@ -315,7 +310,9 @@ impl super::AgentController {
         let steered = self.agent_controls.iter().any(|pending| {
             pending.pane == pane && pending.awaits_take_up() && pending.input_revision == revision
         });
-        let dialog = ((startup && !(provisional && providers::muse_composer(host, pane, false)))
+        let dialog = ((startup
+            && !(provisional
+                && providers::startup_composer(host, pane, &status.agent.kind, false)))
             || status.agent.state == AgentState::Waiting)
             && (self
                 .agent_lifecycle
@@ -533,14 +530,14 @@ impl super::AgentController {
             },
             admission => admission,
         };
-        // Muse's bootstrap precedes workspace trust; only its composer proves startup finished.
+        // A bootstrap can precede workspace trust. Require the live composer.
         if !self.prompt_replaces_input(host, pane, &status) {
             self.refuse_prompt(
                 host,
                 &origin,
                 pane,
                 AgentOutcome::Rejected,
-                "Muse startup is incomplete; finish its setup dialogs before submitting",
+                "Agent startup is incomplete; finish its setup dialogs before submitting",
                 None,
             );
             return;

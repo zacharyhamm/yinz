@@ -173,6 +173,7 @@ fn every_hookevent_key_has_exactly_one_owner() {
             status: Status::Active,
         }),
         agy_turn_complete: Some(true),
+        agy_hooks_ready: Some(true),
         prompt_sha256: Some("sha".into()),
         codex_hooks_ready: Some(true),
         muse_hooks_ready: Some(true),
@@ -234,7 +235,7 @@ fn every_hookevent_key_has_exactly_one_owner() {
         panic!("a hook serializes as an object")
     };
     // Every field is set to a value its skip_serializing_if keeps.
-    assert_eq!(flat.len(), 45);
+    assert_eq!(flat.len(), 46);
     let hook = AgentHook::from_flat(flat.clone()).unwrap();
     assert!(hook.unrecognised.is_empty(), "{:?}", hook.unrecognised);
 
@@ -383,6 +384,7 @@ fn each_providers_evidence_round_trips_under_its_yinz_name() {
         "_yinz_claude_notifications": notifications,
         "_yinz_claude_permission": permission,
         "_yinz_agy_turn_complete": true,
+        "_yinz_agy_hooks_ready": true,
         "_yinz_codex_hooks_ready": false,
         "_yinz_muse_hooks_ready": true,
     });
@@ -409,6 +411,7 @@ fn each_providers_evidence_round_trips_under_its_yinz_name() {
     );
     let agy = hook.evidence.agy.as_ref().unwrap();
     assert_eq!(agy.turn_complete, HookField::Set(true));
+    assert_eq!(agy.hooks_ready, HookField::Set(true));
     let codex = hook.evidence.codex.as_ref().unwrap();
     assert_eq!(codex.hooks_ready, HookField::Set(false));
     let muse = hook.evidence.muse.as_ref().unwrap();
@@ -418,6 +421,7 @@ fn each_providers_evidence_round_trips_under_its_yinz_name() {
     // One provider's evidence opens its section alone.
     for key in [
         "_yinz_agy_turn_complete",
+        "_yinz_agy_hooks_ready",
         "_yinz_codex_hooks_ready",
         "_yinz_muse_hooks_ready",
     ] {

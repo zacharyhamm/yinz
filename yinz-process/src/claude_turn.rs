@@ -15,6 +15,7 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::hook_model::{AgentHook, HookField};
 
+pub mod agy;
 mod notifications;
 mod permissions;
 mod prompts;
@@ -384,6 +385,31 @@ fn working(status: &str) -> Option<bool> {
 /// Start the observers a hook needs, with the reporting installation's directories.
 pub fn start(kind: &str, hook: &AgentHook, route: Route, paths: &ObserverPaths) -> Result<()> {
     let tmp_dir = paths.tmp_dir.as_path();
+    // A delayed bootstrap cannot replace the marker for a prompt already submitted.
+    if kind == "agy"
+        && hook
+            .agy()
+            .is_some_and(|agy| agy.hooks_ready.value().is_some())
+    {
+        return Ok(());
+    }
+    if kind == "agy"
+        && !hook.is_worker()
+        && matches!(
+            hook.hook_event_name(),
+            "Stop" | "StopFailure" | "Interrupt" | "PreInvocation"
+        )
+    {
+        if hook
+            .agy()
+            .and_then(|agy| agy.turn_complete.value())
+            .is_none()
+            && let Some(id) = agent_ancestor(kind)
+        {
+            agy::observe_hook(&marker_path(tmp_dir, kind, id), hook)?;
+        }
+        return Ok(());
+    }
     if kind == "claude" {
         permissions::start(hook, &route, paths)
             .context("start Claude permission observation")
@@ -408,8 +434,7 @@ pub fn start(kind: &str, hook: &AgentHook, route: Route, paths: &ObserverPaths) 
             .or_else(|| agent_ancestor(kind));
         // A clear/resume can leave the old transcript intact. Host-side lifecycle hooks
         // replace this process's conversation marker so its detached observers stop too.
-        let conversation_file = process
-            .map(|(pid, started)| tmp_dir.join(format!("{kind}-conversation-{pid}-{started}")));
+        let conversation_file = process.map(|id| marker_path(tmp_dir, kind, id));
         if let Some(path) = &conversation_file {
             update_conversation_marker(path, kind, hook)?;
         }
@@ -730,6 +755,10 @@ fn read_observation(
     serde_json::from_value(observation).context("decode turn observation")
 }
 
+fn marker_path(tmp_dir: &Path, kind: &str, (pid, started): (u32, u64)) -> PathBuf {
+    tmp_dir.join(format!("{kind}-conversation-{pid}-{started}"))
+}
+
 fn conversation_marker(kind: &str, hook: &AgentHook) -> String {
     if kind == "agy" {
         serde_json::json!([hook.session_id(), hook.prompt_id()]).to_string()
@@ -771,28 +800,32 @@ fn update_conversation_marker(path: &Path, kind: &str, hook: &AgentHook) -> Resu
                 .with_context(|| format!("end {kind} conversation observation"))?;
         }
     } else {
-        let temporary = path.with_extension(uuid::Uuid::new_v4().to_string());
-        let result = (|| {
-            let mut marker = std::fs::File::create_new(&temporary)
-                .with_context(|| format!("create {kind} conversation marker"))?;
-            marker
-                .write_all(conversation_marker(kind, hook).as_bytes())
-                .with_context(|| format!("write {kind} conversation marker"))?;
-            std::fs::rename(&temporary, path)
-                .with_context(|| format!("replace {kind} conversation marker"))
-        })();
-        if result.is_err() {
-            std::fs::remove_file(&temporary)
-                .with_context(|| format!("clean up {kind} conversation marker"))
-                .non_fatal();
-        }
-        result?;
+        write_marker(path, kind, &conversation_marker(kind, hook))?;
     }
     Ok(())
 }
 
+fn write_marker(path: &Path, kind: &str, value: &str) -> Result<()> {
+    let temporary = path.with_extension(uuid::Uuid::new_v4().to_string());
+    let result = (|| {
+        let mut marker = std::fs::File::create_new(&temporary)
+            .with_context(|| format!("create {kind} conversation marker"))?;
+        marker
+            .write_all(value.as_bytes())
+            .with_context(|| format!("write {kind} conversation marker"))?;
+        std::fs::rename(&temporary, path)
+            .with_context(|| format!("replace {kind} conversation marker"))
+    })();
+    if result.is_err() {
+        std::fs::remove_file(&temporary)
+            .with_context(|| format!("clean up {kind} conversation marker"))
+            .non_fatal();
+    }
+    result
+}
+
 fn follow(observation: &Observation) -> Result<Turn> {
-    let api = if observation.kind == "agy" {
+    let api = if observation.kind == "agy" && !agy::uses_status_line(observation) {
         Some(AgyApi::new(
             &std::env::var("ANTIGRAVITY_LS_ADDRESS").context("AGY API address missing")?,
             std::env::var("ANTIGRAVITY_CSRF_TOKEN").context("AGY API authentication missing")?,
@@ -995,17 +1028,20 @@ fn follow_with_limits(
         if completed {
             return Ok(turn);
         }
-        if let Some(api) = &api
+        if kind == "agy"
             && turn.found
             && line.is_empty()
-            && api.idle(&turn)?
+            && match &api {
+                Some(api) => api.idle(&turn)?,
+                None => agy::idle(observation, &turn)?,
+            }
         {
             // A process exit or a newer submission during the request invalidates Idle.
             alive(&mut system)?;
-            if std::fs::metadata(path)
-                .context("inspect AGY transcript after Idle")?
-                .len()
-                == offset
+            let current = std::fs::metadata(path).context("inspect AGY transcript after Idle")?;
+            if current.ino() == metadata.ino()
+                && current.dev() == metadata.dev()
+                && current.len() == offset
             {
                 return Ok(turn);
             }
@@ -1327,10 +1363,17 @@ impl Turn {
             if !self.found || step < expected {
                 return Ok(false);
             }
-            if record["status"] == "ERROR" || record["type"] == "ERROR" {
+            // AGY reports a failed tool (even a missing file) as GENERIC/ERROR
+            // and lets the model recover in the next invocation.
+            if record["type"] == "ERROR"
+                || (record["status"] == "ERROR" && record["type"] != "GENERIC")
+            {
                 return Err(anyhow!("AGY turn failed"));
             }
 
+            self.answer_boundary = record["type"] == "PLANNER_RESPONSE"
+                && record["status"] == "DONE"
+                && record["tool_calls"].as_array().is_none_or(Vec::is_empty);
             if record.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
                 && let Some(content) = record.get("content").and_then(Value::as_str)
             {

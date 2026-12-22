@@ -68,7 +68,10 @@ fn cli_agent_hooks_parses_its_three_subcommands() {
     let status = try_parse_cli(["yinz", "hooks", "status"]).expect("parsed");
     assert!(matches!(
         status.command,
-        Some(Command::Hooks(Hooks::Status { agent: None }))
+        Some(Command::Hooks(Hooks::Status {
+            agent: None,
+            project_dir: None
+        }))
     ));
 
     let codex = try_parse_cli(["yinz", "hooks", "install", "--agent", "codex"]).expect("parsed");

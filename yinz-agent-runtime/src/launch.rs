@@ -338,6 +338,18 @@ fn builtin_shape_args(
             }
         },
         Some("agy") => {
+            // Keep the UI and hooks in one process tree and report the CLI's post-Stop state.
+            if hooks
+                && !spec
+                    .args
+                    .iter()
+                    .any(|arg| matches!(arg.split('=').next(), Some("--settings" | "--server")))
+            {
+                if !spec.args.iter().any(|arg| arg == "--no-server") {
+                    flags.push("--no-server".to_owned());
+                }
+                flags.extend(["--settings".to_owned(), agy_status_settings().to_string()]);
+            }
             match mode {
                 None => {},
                 Some("skip") => flags.push("--dangerously-skip-permissions".to_owned()),
@@ -477,14 +489,19 @@ fn claude_question_only_settings() -> serde_json::Value {
     settings
 }
 
-fn is_claude_hook_settings(settings: serde_json::Value) -> bool {
-    settings == super::claude_hook_settings(super::CLAUDE_HOOK_REPORT_COMMAND)
+fn agy_status_settings() -> serde_json::Value {
+    serde_json::json!({"statusLine":{"command":"yinz --agy-status","stack_with_default":true}})
+}
+
+fn is_hook_settings(settings: serde_json::Value) -> bool {
+    settings == agy_status_settings()
+        || settings == super::claude_hook_settings(super::CLAUDE_HOOK_REPORT_COMMAND)
         || settings == legacy_claude_hook_settings()
         || settings == claude_question_only_settings()
 }
 
 /// The planned arguments without the `--settings <hook json>` pair this planner adds for
-/// claude, and the `--extension <path>` pair it adds for pi: a few kilobytes of hook
+/// Claude or AGY, and the `--extension <path>` pair it adds for Pi: a few kilobytes of hook
 /// wiring and a data-dir path that say nothing about the launch. Only the planner's own
 /// pairs are dropped; any other `--settings` or `--extension` is kept.
 pub fn display_args(args: &[String]) -> Vec<String> {
@@ -494,7 +511,7 @@ pub fn display_args(args: &[String]) -> Vec<String> {
         if args[index] == "--settings"
             && args
                 .get(index + 1)
-                .is_some_and(|arg| serde_json::from_str(arg).is_ok_and(is_claude_hook_settings))
+                .is_some_and(|arg| serde_json::from_str(arg).is_ok_and(is_hook_settings))
             || args[index] == "--extension"
                 && args
                     .get(index + 1)
@@ -526,7 +543,7 @@ pub fn display_command(command: &str) -> String {
             serde_json::Deserializer::from_str(&command[json..]).into_iter::<serde_json::Value>();
         if values
             .next()
-            .is_some_and(|value| value.is_ok_and(is_claude_hook_settings))
+            .is_some_and(|value| value.is_ok_and(is_hook_settings))
         {
             let end = json + values.byte_offset();
             let rest = &command[end..];

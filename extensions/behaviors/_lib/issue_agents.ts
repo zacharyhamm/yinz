@@ -3,6 +3,7 @@ import {
   completionDependencies,
 } from "./issue_completion.ts";
 /** Assign pane work and consume acknowledged Swamp evidence independently of chat. */
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "npm:zod@4.6.7";
 import { CHECK_POLICY_SUMMARY } from "./check_policy.ts";
@@ -12,6 +13,7 @@ import {
   AssignmentFilesSchema,
   assignmentManifest,
   baselineView,
+  evidenceHelper,
   publishAssignmentFiles,
 } from "./assignment_files.ts";
 import { AgentKindSchema } from "./worker_selection.ts";
@@ -40,6 +42,7 @@ import {
 } from "./lifecycle.ts";
 import {
   assignmentCore,
+  assignmentManifestReference,
   assignmentPacket,
   AssignmentSchema,
   canonical,
@@ -351,13 +354,18 @@ export interface IssueAgentDependencies extends CompletionDependencies {
   reopenAgenda: typeof reopenAgenda;
   reportAgendaStatus: typeof reportAgendaStatus;
   realPath: (path: string) => Promise<string>;
+  readFile: (path: string) => Promise<Uint8Array>;
   id: () => string;
   now: () => string;
   submissionPreflight: typeof submissionPreflight;
   /** The control checkout's baseline checks and rebase-probe switch. */
   verificationSettings: (context: Context) => Promise<VerificationSettings>;
-  /** Publishes a contract-3 task's assignment files before any prompt is sent. */
-  publishAssignment: (task: HydratedTask, diffs: DiffStore) => Promise<void>;
+  /** Publish a contract-3 assignment and return any cleanup for the worker wait. */
+  publishAssignment: (
+    task: HydratedTask,
+    diffs: DiffStore,
+    context: Context,
+  ) => Promise<void | (() => Promise<void>)>;
   /** Content-addressed review diff bodies; defaults to the issue's Swamp files. */
   diffStore?: (context: IssueAgentContext) => DiffStore;
   /** Abortable delay between bounded automatic recovery attempts. */
@@ -388,27 +396,79 @@ export const defaultDependencies: IssueAgentDependencies = {
   ...completionDependencies,
   reopenAgenda,
   realPath: (path) => Deno.realPath(path),
+  readFile: (path) => Deno.readFile(path),
   id: () => crypto.randomUUID(),
   now: () => new Date().toISOString(),
   submissionPreflight,
   verificationSettings: (context) =>
     loadVerificationSettings(context, gitOperation),
-  publishAssignment: (task, diffs) => {
+  publishAssignment: async (task, diffs, context) => {
     if (!task.assignmentFiles || !task.submission) {
-      return Promise.reject(
-        new Error("Task has no assignment files or submission target"),
-      );
+      throw new Error("Task has no assignment files or submission target");
     }
-    return publishAssignmentFiles({
+    await publishAssignmentFiles({
       ...task,
       assignmentFiles: task.assignmentFiles,
       submission: task.submission,
     }, diffs);
+    if (task.config.kind === "agy") {
+      return serveEvidence(
+        context,
+        task.assignmentFiles,
+        task.submission.assignmentDigest,
+      );
+    }
   },
   diffStore: swampDiffStore,
   sleep: abortableSleep,
   monotonicNow: () => performance.now(),
 };
+
+// AGY's terminal sandbox cannot read the controller's Swamp credentials.
+// The helper exposes only this assignment's submit and receipt lookup.
+async function serveEvidence(
+  context: Context,
+  files: AssignmentFiles,
+  digest: string,
+) {
+  context.signal.throwIfAborted();
+  const child = new Deno.Command("python3", {
+    args: [
+      "-I",
+      evidenceHelper(context.repoDir),
+      "--task-dir",
+      files.directory,
+      "--assignment-digest",
+      digest,
+      "--serve",
+      assignmentManifestReference(files).sha256,
+    ],
+    cwd: context.repoDir,
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "inherit",
+  }).spawn();
+  const reader = child.stdout.getReader();
+  const stop = () => child.stdin.close().catch(() => {});
+  context.signal.addEventListener("abort", stop, { once: true });
+  const close = async () => {
+    context.signal.removeEventListener("abort", stop);
+    await stop();
+    await child.status;
+    await reader.cancel();
+  };
+  try {
+    const { value } = await reader.read();
+    if (value?.[0] !== 1) {
+      throw new Error("Cannot start AGY evidence submission for this task");
+    }
+    context.signal.throwIfAborted();
+    return close;
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
 
 async function savedRevisions(context: Context) {
   const reservation = z.object({
@@ -1374,14 +1434,29 @@ export async function prepareTask(
       assignmentCore(context, identity, controlDir),
     ),
   });
-  // Private, outside every worktree; the prompt binds the manifest's sha256.
-  const commonDir = await dependencies.realPath(
-    (await dependencies.inspect(context)).commonDir,
+  // AGY's terminal sandbox can see temporary files but neither the controller
+  // checkout nor the common Git directory of a linked worktree.
+  const contents = assignmentFileContents(
+    { ...identity, submission },
+    assignmentDiffs,
   );
-  const assignmentFiles = assignmentManifest(
-    join(commonDir, "yinz-lifecycle", "assignments", identity.id),
-    assignmentFileContents({ ...identity, submission }, assignmentDiffs),
-  );
+  const directory = config.kind === "agy"
+    ? join(await dependencies.realPath(tmpdir()), identity.id)
+    : join(
+      await dependencies.realPath(
+        (await dependencies.inspect(context)).commonDir,
+      ),
+      "yinz-lifecycle",
+      "assignments",
+      identity.id,
+    );
+  if (config.kind === "agy") {
+    contents.set(
+      "helper",
+      await dependencies.readFile(evidenceHelper(controlDir)),
+    );
+  }
+  const assignmentFiles = assignmentManifest(directory, contents);
   const prompt = taskPrompt(
     args.role,
     promptState,
@@ -1597,6 +1672,25 @@ async function recordRoundOutcomes(context: Context, task: Task) {
   if (changed) await context.writeResource("rounds", "rounds", journal);
 }
 
+async function promptWorker(
+  context: IssueAgentContext,
+  task: Task,
+  dependencies: IssueAgentDependencies,
+  request: Parameters<IssueAgentContext["runModel"]>[0],
+) {
+  const close = task.assignmentFiles && await dependencies.publishAssignment(
+    await withBefore(context, task),
+    diffs(context, dependencies),
+    context,
+  );
+  try {
+    const outcome = await context.runModel(request);
+    if (!outcome.ok) throw new Error(outcome.error.message);
+  } finally {
+    if (close) await close();
+  }
+}
+
 export async function runTask(
   context: IssueAgentContext,
   task: Task,
@@ -1657,14 +1751,8 @@ export async function runTask(
         "Contract-3 task has no assignment files; inspect, then explicitly restart the worker",
       );
     }
-    if (task.assignmentFiles) {
-      await dependencies.publishAssignment(
-        await withBefore(context, task),
-        diffs(context, dependencies),
-      );
-    }
     const continuing = recover && task.continuation;
-    const outcome = await context.runModel({
+    await promptWorker(context, task, dependencies, {
       modelType: "@yinz/agent",
       name: task.behaviorName,
       method: continuing ? "continue" : recover ? "recover" : "run",
@@ -1672,7 +1760,6 @@ export async function runTask(
         ? { id: continuing.id, prompt: continuing.prompt }
         : { ...task.config, prompt: task.prompt },
     });
-    if (!outcome.ok) throw new Error(outcome.error.message);
     return await applyResult(context, task, dependencies);
   } catch (error) {
     const saved = AgentTaskSchema.parse(
@@ -2127,18 +2214,11 @@ export function createAgentMethods(
           await saveTask(context, task);
           return directWorker(context, dependencies, async () => {
             await dependencies.reportAgendaStatus(context, "in-progress");
-            if (task.assignmentFiles) {
-              await dependencies.publishAssignment(
-                await withBefore(context, task),
-                diffs(context, dependencies),
-              );
-            }
-            const outcome = await context.runModel({
+            await promptWorker(context, task, dependencies, {
               definition: task.behaviorName,
               method: "continue",
               arguments: { id: continuation.id, prompt: continuation.prompt },
             });
-            if (!outcome.ok) throw new Error(outcome.error.message);
             return applyResult(context, task, dependencies);
           });
         }),
