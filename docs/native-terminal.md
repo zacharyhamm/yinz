@@ -1745,6 +1745,8 @@ viewer shares that grid, and each sees its own part of it.
     scrolled, and on the live screen until the shell prints. Typing, or
     `FollowPaneCursor` for that viewer alone, returns it to the cursor. A held view
     stays where it is.
+  - `m` in Scroll and Search modes selects the command at the top of the view of
+    the client that pressed it, not at the top of the shared grid.
   - In Scroll and Search modes `,` and `.` pan left and right, `;` and `'` pan up
     and down, and `v` follows the cursor. The keys act on the focused shell and do
     nothing where the whole grid is in view.

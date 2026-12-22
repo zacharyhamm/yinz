@@ -1453,8 +1453,11 @@ impl TerminalPaneOps for TerminalPane {
             self.set_should_render(true);
         }
     }
-    fn select_command_at_scroll_position(&mut self, _client_id: ClientId) {
-        if self.grid.select_command_at_scroll_position() {
+    fn select_command_at_scroll_position(&mut self, client_id: ClientId) {
+        // The view may still have to move to a jump or to the cursor before the next render.
+        self.refresh_view(client_id);
+        let rows = self.visible_rows(client_id);
+        if self.grid.select_command_in_rows(rows) {
             self.set_should_render(true);
         }
     }

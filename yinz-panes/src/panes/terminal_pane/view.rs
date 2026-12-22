@@ -123,6 +123,17 @@ impl TerminalPane {
         })
     }
 
+    /// The rows of the shared grid a client sees: in its own grid if it has one, else in the frame.
+    pub(super) fn visible_rows(&self, client: ClientId) -> Span<usize> {
+        let Some(view) = self.view_of(client) else {
+            return 0..self.grid.height();
+        };
+        let (offset, size) = view
+            .own
+            .map_or((view.frame, view.frame_size), |own| (own.offset, own.size));
+        offset.1..(offset.1 + size.1).min(view.logical.1)
+    }
+
     /// The cells the cursor covers, both columns of a wide glyph included. The position counts
     /// even while the application hides the cursor, and a cursor waiting to wrap is on the last
     /// column.

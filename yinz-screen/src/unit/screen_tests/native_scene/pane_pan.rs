@@ -862,3 +862,36 @@ fn searches_and_prompt_jumps_show_their_target_to_every_following_client() {
     assert_eq!(first(rig.frame(NATIVE)), "$ needle");
     assert_eq!(rig.resized, []);
 }
+
+#[test]
+fn a_command_is_selected_from_the_view_of_the_client_that_asks() {
+    let mut rig = Rig::compact();
+    rig.attach(KITTY);
+    let commands: String = (10..60)
+        .map(|n| {
+            format!("\x1b]133;A\x07$ \x1b]133;B\x07c{n}\x1b]133;C\x07\r\no{n}\x1b]133;D;0\x07\r\n")
+        })
+        .collect();
+    rig.output(&format!("\x1b[2J\x1b[H{commands}\x1b]133;A\x07$ "));
+    rig.run(ScreenInstruction::Scroll {
+        target: PaneTarget::Focused(KITTY),
+        motion: ScrollMotion::Up,
+        completion: None,
+    });
+    let first = |rows: Vec<String>| rows[0].trim_end().to_owned();
+    for client in [KITTY, NATIVE] {
+        let shown = match client {
+            NATIVE => rig.own(NATIVE).unwrap(),
+            _ => rig.frame(client),
+        };
+        let top = first(shown);
+        let number = &top[top.len() - 2..];
+        rig.run(ScreenInstruction::SelectCommandAtScrollPosition(
+            client, None,
+        ));
+        let selected = rig.pane(SHELL).get_selected_text(client);
+        assert_eq!(selected, Some(format!("c{number}\no{number}")), "{top:?}");
+    }
+    assert_ne!(first(rig.frame(KITTY)), first(rig.own(NATIVE).unwrap()));
+    assert_eq!(rig.resized, []);
+}

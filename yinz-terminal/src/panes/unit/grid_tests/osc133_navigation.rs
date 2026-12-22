@@ -123,14 +123,38 @@ fn selecting_the_command_at_the_scroll_position_selects_the_command_at_the_top()
     assert!(grid.scroll_to_previous_prompt().is_some());
     assert_eq!(top_viewport_line(&grid), "$ cmd09");
 
-    assert!(grid.select_command_at_scroll_position());
+    assert!(grid.select_command_in_rows(0..6));
     assert_eq!(grid.get_selected_text().as_deref(), Some("cmd09\nout09"));
+}
+
+#[test]
+fn a_command_is_selected_from_the_rows_a_shorter_view_shows() {
+    // The viewport holds out09, then two rows each for cmd10 and cmd11, then an empty row.
+    let mut grid = six_row_grid_with(&marked_commands(12));
+    for (rows, selected) in [
+        (0..6, "cmd09\nout09"),
+        // The first row is a prompt, whose command starts in view.
+        (1..3, "cmd10\nout10"),
+        // The first row is output, whose command starts above the view.
+        (2..4, "cmd10\nout10"),
+        (4..6, "cmd11\nout11"),
+    ] {
+        assert!(grid.select_command_in_rows(rows.clone()), "{rows:?}");
+        assert_eq!(
+            grid.get_selected_text().as_deref(),
+            Some(selected),
+            "{rows:?}"
+        );
+    }
+    // No command in view: the selection stays, although there are commands above.
+    assert!(!grid.select_command_in_rows(5..6));
+    assert_eq!(grid.get_selected_text().as_deref(), Some("cmd11\nout11"));
 }
 
 #[test]
 fn selecting_the_command_at_the_scroll_position_needs_a_marked_command_in_view() {
     let mut grid = six_row_grid_with("$ hello\r\n$ world\r\n");
-    assert!(!grid.select_command_at_scroll_position());
+    assert!(!grid.select_command_in_rows(0..6));
     assert_eq!(grid.get_selected_text(), None);
 }
 
@@ -201,7 +225,7 @@ fn selecting_the_command_at_the_scroll_position_ignores_the_triple_click_opt_out
     grid.set_selection_options(false, "");
     assert!(grid.scroll_to_previous_prompt().is_some());
     assert!(
-        grid.select_command_at_scroll_position(),
+        grid.select_command_in_rows(0..6),
         "`osc133_command_selection false` only opts out of triple-click selection"
     );
 }

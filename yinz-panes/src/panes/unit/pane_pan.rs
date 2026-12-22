@@ -607,3 +607,82 @@ fn a_jump_moves_with_the_text_when_the_grid_gets_taller() {
         session.shown(A)
     );
 }
+
+impl Session {
+    /// Commands of three rows each, `$ cN`, `oN` and `pN`, and a last prompt with the cursor in
+    /// the last row. The grid starts at `p7`.
+    fn with_commands() -> Self {
+        let mut session = Session::new();
+        let commands: String = (0..10)
+            .map(|n| {
+                format!(
+                    "\x1b]133;A\x07$ \x1b]133;B\x07c{n}\x1b]133;C\x07\r\no{n}\r\np{n}\x1b]133;D;0\x07\r\n"
+                )
+            })
+            .collect();
+        session.feed(&format!("\x1b[2J\x1b[H{commands}\x1b]133;A\x07$ "));
+        session.draw();
+        session
+    }
+
+    /// What `client` has selected after asking for the command at its scroll position.
+    fn select_command(&mut self, client: ClientId) -> Option<String> {
+        self.pane.reset_selection(Some(client));
+        self.term().select_command_at_scroll_position(client);
+        self.pane.get_selected_text(client)
+    }
+}
+
+#[test]
+fn a_command_is_selected_at_the_top_of_the_clients_own_view() {
+    let mut session = Session::with_commands();
+    for (scrolled, top, command) in [
+        (0, "$ c9  ", 9),
+        (1, "p8    ", 8),
+        (2, "o8    ", 8),
+        (3, "$ c8  ", 8),
+        (4, "p7    ", 7),
+    ] {
+        session.term().clear_scroll();
+        session.term().scroll_up(scrolled);
+        session.draw();
+        assert_eq!(session.frame(A), (0, 4));
+        assert_eq!(session.shown(A)[0], top);
+        assert_eq!(
+            session.select_command(A),
+            Some(format!("c{command}\no{command}\np{command}")),
+            "scrolled up {scrolled}"
+        );
+        // The view stays where the client chose the command.
+        session.draw();
+        assert_eq!(session.frame(A), (0, 4));
+    }
+}
+
+#[test]
+fn each_client_selects_the_command_in_its_own_view() {
+    let mut session = Session::with_commands();
+    // Held at the grid's top, where the ends of an earlier command are.
+    session.pane.pan_client_view(A, Up);
+    session.pane.pan_client_view(A, Up);
+    session.draw();
+    assert_eq!(session.shown(A)[0], "p7    ");
+    assert_eq!(session.shown(B)[0], "$ c9  ");
+    assert_eq!(session.select_command(A).as_deref(), Some("c7\no7\np7"));
+    assert_eq!(session.select_command(B).as_deref(), Some("c9\no9\np9"));
+    // An own grid that shows more rows than the frame decides instead of the frame.
+    session.pane.set_client_grid_size(B, Some((12, 8)));
+    session.draw();
+    assert_eq!(session.frame(B), (0, 4));
+    assert_eq!(session.select_command(B).as_deref(), Some("c7\no7\np7"));
+}
+
+#[test]
+fn a_command_is_selected_where_a_jump_lands_before_it_is_drawn() {
+    let mut session = Session::with_commands();
+    assert_eq!(session.frame(A), (0, 4));
+    session.term().scroll_to_previous_prompt(A);
+    assert_eq!(session.select_command(A).as_deref(), Some("c7\no7\np7"));
+    session.draw();
+    assert_eq!(session.shown(A)[0], "$ c7  ");
+}

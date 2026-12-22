@@ -4,6 +4,7 @@ use super::{calculate_row_display_height, Grid, Osc133MarkerKind, Row};
 use crate::panes::terminal_character::EMPTY_TERMINAL_CHARACTER;
 use crate::panes::Selection;
 use std::collections::VecDeque;
+use std::ops::Range;
 use yinz_types::geometry::Direction;
 use yinz_types::position::Position;
 
@@ -530,13 +531,14 @@ impl Grid {
         Some(row)
     }
 
-    /// The command at the top of the viewport, or failing that the first command whose output
-    /// starts somewhere in the viewport.
-    fn osc133_command_at_scroll_position(&self) -> Option<(Position, Position)> {
-        if let Some(command) = self.osc133_command_around_position(&Position::new(0, 0)) {
+    /// The command at the first of `rows`, or failing that the first command whose output starts
+    /// in them. They are the viewport rows a client sees.
+    fn osc133_command_in_rows(&self, rows: Range<usize>) -> Option<(Position, Position)> {
+        let top = Self::osc133_marker_position(rows.start as isize, 0);
+        if let Some(command) = self.osc133_command_around_position(&top) {
             return Some(command);
         }
-        for line in 0..self.viewport.len() as isize {
+        for line in rows.start as isize..rows.end.min(self.viewport.len()) as isize {
             let Some(row) = self.row_at(line) else {
                 continue;
             };
@@ -553,8 +555,10 @@ impl Grid {
         None
     }
 
-    pub fn select_command_at_scroll_position(&mut self) -> bool {
-        let Some((start_position, end_position)) = self.osc133_command_at_scroll_position() else {
+    /// Selects the command at the top of `rows`, the viewport rows the client sees. Returns
+    /// whether there is one.
+    pub fn select_command_in_rows(&mut self, rows: Range<usize>) -> bool {
+        let Some((start_position, end_position)) = self.osc133_command_in_rows(rows) else {
             return false;
         };
         let old_selection = self.selection;
