@@ -231,6 +231,12 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'binary(yinz) & test(/^tests::native_pacing_ssh::sequential_ssh::ctrl_c_/)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# One tunnel test cuts its path for 300 seconds of real time, and the other measures 600 cuts on a
+# paused clock. Both are #[ignore]d, so this applies only when they are selected.
+[[profile.unit.overrides]]
+filter = 'package(=yinz-tunnel) & (test(=recovery::tests::real_five_minute_cut_resumes_within_two_seconds) | test(=recovery::tests::lossy_profile_recovery_times))'
+slow-timeout = { period = "60s", terminate-after = 8 }
+
 # Ordering for wall-clock time only, as in the default profile: start the known long unit
 # tests right after the run-alone ones. Add a test here when it newly crosses 15 seconds.
 [[profile.unit.overrides]]

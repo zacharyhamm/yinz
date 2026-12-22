@@ -43,6 +43,7 @@ does not run them:
 | `cargo x test -- -p yinz --test native_terminal --run-ignored only -j 4 -E 'test(/native_clipboard_publisher_/)' --no-tests fail` | Linux with `sway`, `Xwayland` and `wl-clipboard`; starts private headless desktops |
 | `cargo x test -- -p yinz --run-ignored only -j 2 -E 'binary(yinz) & test(/^live_update::tests::client_update_real::restart_desktop::/)' --no-tests fail` | Linux with `sway`, `Xwayland` and `wl-clipboard`; real-process native restarts with the clipboard publisher lease on private headless desktops |
 | `env PLAYWRIGHT_BROWSERS_PATH=$PWD/target/web-browser cargo x integration-test --run-ignored only -E 'test(web_builtin_browser_phone_flows)' -j 16` | Node 20 or newer, the test-only Playwright package and its Firefox in this worktree; see [PLUGIN_TESTING.md](docs/PLUGIN_TESTING.md#builtin-web-app) |
+| `cargo x test -- -p yinz-tunnel --run-ignored only -E 'test(real_five_minute_cut_resumes_within_two_seconds) + test(lossy_profile_recovery_times)' --no-tests fail --no-capture` | None. Takes about six minutes: a real five-minute outage, then the recovery times on lossy links |
 
 For the remote suite, run `--build` before `--test`.
 
@@ -158,7 +159,7 @@ first attempt.
 | Path | Purpose |
 |---|---|
 | `yinz-web/` | Native HTTP/1 listener, request policy, frozen sites and private password storage |
-| `yinz-tunnel/` | QUIC server and client endpoints that pin each other's one-time certificate; no workspace dependencies and not linked by the product yet |
+| `yinz-tunnel/` | QUIC server and client endpoints that pin each other's one-time certificate and resume within seconds after an outage or address change; no workspace dependencies and not linked by the product yet |
 | `yinz-server/` | Session bootstrap, client routing, server thread |
 | `yinz-screen/` | Screen thread: tabs, focus, overlays, rendering to clients |
 | `yinz-pty/` | Pty thread: spawning and supervising pane processes |

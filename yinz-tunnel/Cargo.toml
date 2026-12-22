@@ -13,9 +13,11 @@ workspace = true
 [dependencies]
 anyhow = { workspace = true }
 quinn = { workspace = true }
+quinn-proto = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
+# `test-util` pauses the clock, so that a test can cross a 300-second outage at once.
+tokio = { workspace = true, features = ["sync", "test-util"] }

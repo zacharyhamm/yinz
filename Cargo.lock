@@ -8083,6 +8083,7 @@ version = "0.1.2-alpha.45"
 dependencies = [
  "anyhow",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustls",
  "sha2 0.11.0",

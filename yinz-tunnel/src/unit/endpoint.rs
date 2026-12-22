@@ -243,6 +243,52 @@ async fn concurrent_streams_are_limited() {
     assert_eq!(echo(send, recv, b"extra").await, b"extra");
 }
 
+/// Follows the advice on `client` and `server`: the caller limits the handshake, because the crate
+/// only ends it after 10 minutes. The client's address accepts datagrams and never answers. The
+/// server hears only the first datagrams of an attempt.
+#[tokio::test(start_paused = true)]
+async fn a_callers_time_limit_ends_an_unanswered_handshake() {
+    const CALLER_LIMIT: Duration = Duration::from_secs(10);
+    let (server_id, client_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let (server_pin, client_pin) = (server_id.fingerprint(), client_id.fingerprint());
+    let server = server(LOOPBACK, server_id, client_pin).unwrap();
+    let client = client(LOOPBACK, client_id, server_pin).unwrap();
+    let silent = tokio::net::UdpSocket::bind(LOOPBACK).await.unwrap();
+    let start = tokio::time::Instant::now();
+
+    let connecting = client
+        .connect(silent.local_addr().unwrap(), SERVER_NAME)
+        .unwrap();
+    let attempt = tokio::time::timeout(CALLER_LIMIT, connecting);
+    let accept = async {
+        // Pass on what the client sends until the server sees an attempt, and nothing afterwards.
+        let incoming = async {
+            let mut datagram = [0; 2048];
+            let mut accept = pin!(server.accept());
+            loop {
+                tokio::select! {
+                    incoming = &mut accept => break incoming.unwrap(),
+                    received = silent.recv(&mut datagram) => {
+                        let datagram = &datagram[..received.unwrap()];
+                        silent.send_to(datagram, server.local_addr().unwrap()).await.unwrap();
+                    },
+                }
+            }
+        };
+        let incoming = within("the first packet", incoming).await;
+        tokio::time::timeout(CALLER_LIMIT, incoming).await
+    };
+    let (connected, accepted) = tokio::join!(attempt, accept);
+    assert!(connected.is_err(), "the connect attempt ended by itself");
+    assert!(accepted.is_err(), "the accepted attempt ended by itself");
+
+    for endpoint in [&client, &server] {
+        within("the endpoint to become idle", endpoint.wait_idle()).await;
+        assert_eq!(endpoint.open_connections(), 0);
+    }
+    assert!(start.elapsed() < IDLE_TIMEOUT / 4, "{:?}", start.elapsed());
+}
+
 /// Each side refuses 0-RTT by itself, even when the peer would allow it. The case where both
 /// sides allow it shows that the other cases could have failed.
 #[tokio::test]

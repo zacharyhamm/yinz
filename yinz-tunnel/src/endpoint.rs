@@ -1,6 +1,6 @@
 //! Constructors for the two pinned endpoints and the settings they share.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use quinn::{
@@ -14,7 +14,10 @@ use rustls::{
     version::TLS13,
 };
 
-use crate::identity::{Fingerprint, Identity, PinnedPeer};
+use crate::{
+    identity::{Fingerprint, Identity, PinnedPeer},
+    recovery::{ProbingCubicConfig, KEEP_ALIVE_INTERVAL},
+};
 
 /// The server name to pass to [`Endpoint::connect`]. TLS needs one, but neither side checks it:
 /// the pinned fingerprint alone identifies the server.
@@ -30,6 +33,9 @@ pub const MAX_BIDIRECTIONAL_STREAMS: u32 = 32;
 /// How many unidirectional streams the peer may have open at once. The tunnel uses none.
 pub const MAX_UNIDIRECTIONAL_STREAMS: u32 = 0;
 
+/// How long a connection survives without hearing from its peer.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Binds an endpoint that accepts only the client whose certificate has `client_fingerprint`.
 /// Must be called within a Tokio runtime.
 ///
@@ -37,6 +43,9 @@ pub const MAX_UNIDIRECTIONAL_STREAMS: u32 = 0;
 /// missing certificate makes that await fail. Never call [`quinn::Connecting::into_0rtt`] here.
 /// Quinn always allows it on the server side, and it yields a connection that can send before the
 /// client has been authenticated.
+///
+/// Put a time limit on that await too. Only the idle timeout ends a handshake whose client has gone
+/// silent, so without a limit it can last 10 minutes. Dropping the timed-out future ends it.
 pub fn server(
     bind: SocketAddr,
     identity: Identity,
@@ -51,6 +60,12 @@ pub fn server(
 /// A successful connect proves who the server is, but not that the server accepted this client's
 /// certificate: TLS 1.3 lets the client finish first. A rejection arrives afterwards as a
 /// connection close, through [`quinn::Connection::closed`] or a failed stream operation.
+///
+/// Put a time limit on the connect await. Only the idle timeout ends an attempt that nobody
+/// answers, so without a limit it can last 10 minutes. Dropping the timed-out future ends it.
+///
+/// Bind to a wildcard address. A socket bound to one interface's address cannot follow the host to
+/// another network.
 pub fn client(
     bind: SocketAddr,
     identity: Identity,
@@ -64,7 +79,7 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(aws_lc_rs::default_provider())
 }
 
-fn server_tls(
+pub(crate) fn server_tls(
     identity: Identity,
     client_fingerprint: Fingerprint,
 ) -> anyhow::Result<rustls::ServerConfig> {
@@ -83,7 +98,7 @@ fn server_tls(
     Ok(tls)
 }
 
-fn client_tls(
+pub(crate) fn client_tls(
     identity: Identity,
     server_fingerprint: Fingerprint,
 ) -> anyhow::Result<rustls::ClientConfig> {
@@ -104,31 +119,62 @@ fn client_tls(
 }
 
 fn server_endpoint(bind: SocketAddr, tls: rustls::ServerConfig) -> anyhow::Result<Endpoint> {
-    let crypto = QuicServerConfig::try_from(tls)
-        .context("The tunnel server's TLS settings do not support QUIC")?;
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    config.transport_config(transport());
-    Endpoint::server(config, bind)
+    Endpoint::server(server_config(tls, transport()?)?, bind)
         .with_context(|| format!("Failed to bind the tunnel server to {bind}"))
 }
 
 fn client_endpoint(bind: SocketAddr, tls: rustls::ClientConfig) -> anyhow::Result<Endpoint> {
-    let crypto = QuicClientConfig::try_from(tls)
-        .context("The tunnel client's TLS settings do not support QUIC")?;
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    config.transport_config(transport());
+    let config = client_config(tls, transport()?)?;
     let mut endpoint = Endpoint::client(bind)
         .with_context(|| format!("Failed to bind the tunnel client to {bind}"))?;
     endpoint.set_default_client_config(config);
     Ok(endpoint)
 }
 
-fn transport() -> Arc<TransportConfig> {
+pub(crate) fn server_config(
+    tls: rustls::ServerConfig,
+    transport: TransportConfig,
+) -> anyhow::Result<quinn::ServerConfig> {
+    let crypto = QuicServerConfig::try_from(tls)
+        .context("The tunnel server's TLS settings do not support QUIC")?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+pub(crate) fn client_config(
+    tls: rustls::ClientConfig,
+    transport: TransportConfig,
+) -> anyhow::Result<quinn::ClientConfig> {
+    let crypto = QuicClientConfig::try_from(tls)
+        .context("The tunnel client's TLS settings do not support QUIC")?;
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+/// Both endpoints use the same settings, because an outage stalls both senders. The crate docs
+/// explain how they work together and what they cost.
+pub(crate) fn transport() -> anyhow::Result<TransportConfig> {
+    let idle_timeout = IDLE_TIMEOUT
+        .try_into()
+        .context("The tunnel's idle timeout does not fit QUIC's encoding")?;
     let mut transport = TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(MAX_BIDIRECTIONAL_STREAMS.into())
-        .max_concurrent_uni_streams(MAX_UNIDIRECTIONAL_STREAMS.into());
-    Arc::new(transport)
+        .max_concurrent_uni_streams(MAX_UNIDIRECTIONAL_STREAMS.into())
+        // Long enough to outlast an outage of several minutes.
+        .max_idle_timeout(Some(idle_timeout))
+        // Finds out that the path is back, and shows the server the client's new address.
+        .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
+        // Lets the keep-alive out while the congestion window is full of lost packets.
+        .congestion_controller_factory(Arc::new(ProbingCubicConfig::default()))
+        // Keeps datagrams at 1200 bytes. Larger ones would be lost if the path that returns has a
+        // smaller MTU than the one that failed.
+        .mtu_discovery_config(None)
+        // An open window then releases one datagram, not a batch of up to ten.
+        .enable_segmentation_offload(false);
+    Ok(transport)
 }
 
 #[cfg(test)]
