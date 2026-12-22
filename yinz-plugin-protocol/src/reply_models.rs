@@ -459,6 +459,7 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         | ChangeHostFolder
         | SetFloatingPanePinned
         | StackPanes
+        | ArrangePanes
         | ChangeFloatingPanesCoordinates
         | ChangeOverlayCoordinates
         | TogglePaneBorderless

@@ -2177,6 +2177,9 @@ pub(super) fn dispatch(
         ScreenInstruction::StackPanes(pane_ids_to_stack, client_id, _completion_tx) => {
             panes::stack_panes(screen, pane_ids_to_stack, client_id)?
         },
+        ScreenInstruction::ArrangePanes(tree, completion_tx) => {
+            screen.arrange_panes(&tree, completion_tx).non_fatal()
+        },
         ScreenInstruction::ChangeFloatingPanesCoordinates(
             pane_ids_and_coordinates,
             _completion_tx,

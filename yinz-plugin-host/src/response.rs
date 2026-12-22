@@ -106,6 +106,7 @@ pub(crate) fn denied(
         | SpawnAgent
         | ReadPluginLog => Err(anyhow!("yinz answered with nothing")),
         PaneTabs
+        | ArrangePanes
         | CreateMultipane
         | UpdateMultipane
         | SetPaneMetadata

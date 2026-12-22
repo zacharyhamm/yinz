@@ -8,8 +8,8 @@ use yinz_types::internal_ids::PluginId;
 
 const COLS: usize = 240;
 const ROWS: usize = 50;
-const TAB_BAR: PaneId = PaneId::Plugin(PluginId::new(1));
-const STATUS_BAR: PaneId = PaneId::Plugin(PluginId::new(2));
+pub(super) const TAB_BAR: PaneId = PaneId::Plugin(PluginId::new(1));
+pub(super) const STATUS_BAR: PaneId = PaneId::Plugin(PluginId::new(2));
 const AGENT: PaneId = PaneId::Terminal(TerminalId::new(7));
 
 fn size(rows: usize) -> Size {
@@ -18,7 +18,7 @@ fn size(rows: usize) -> Size {
 
 /// The shipped default layout and swap layouts, with the plugin aliases resolved as the default
 /// config resolves them: the tab bar is the builtin one, whose height follows the tab groups.
-fn shipped_default_layout() -> Layout {
+pub(super) fn shipped_default_layout() -> Layout {
     let resolve = |kdl: &[u8]| {
         String::from_utf8(kdl.to_vec())
             .unwrap()
@@ -41,7 +41,7 @@ fn shipped_default_layout() -> Layout {
     layout
 }
 
-fn plugin_ids() -> HashMap<RunPluginOrAlias, Vec<crate::PluginId>> {
+pub(super) fn plugin_ids() -> HashMap<RunPluginOrAlias, Vec<crate::PluginId>> {
     [("yinz:tab-bar", TAB_BAR), ("yinz:status-bar", STATUS_BAR)]
         .into_iter()
         .map(|(url, id)| {
@@ -116,7 +116,7 @@ fn agent_tab(ignored: &Option<Run>) -> Tab {
     tab
 }
 
-fn load_plugins(tab: &mut Tab) {
+pub(super) fn load_plugins(tab: &mut Tab) {
     tab.set_pane_selectable(TAB_BAR, false);
     tab.set_pane_selectable(STATUS_BAR, false);
 }

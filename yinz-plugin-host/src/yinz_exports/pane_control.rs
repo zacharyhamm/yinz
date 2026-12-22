@@ -18,7 +18,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::AgentInfo;
 use yinz_types::data::{
     BreakPanesToNewTabResponse, BreakPanesToTabWithIdResponse, BreakPanesToTabWithIndexResponse,
-    FocusOrCreateTabResponse, InputMode, NotifyClick, PaneFrameStyle, RegexHighlight,
+    FocusOrCreateTabResponse, InputMode, NotifyClick, PaneFrameStyle, PaneTree, RegexHighlight,
 };
 use yinz_types::geometry::{Direction, FloatingPaneCoordinates, Resize, ResizeStrategy};
 use yinz_types::input::actions::Action;
@@ -648,6 +648,27 @@ pub(super) fn stack_panes(env: &PluginEnv, pane_ids: Vec<PaneId>) {
     let _ =
         env.senders
             .send_to_screen(ScreenInstruction::StackPanes(pane_ids, env.client_id, None));
+}
+
+/// Arrange a tab's tiled panes and wait for the screen to say whether it did.
+pub(super) fn arrange_panes(env: &PluginEnv, tree: PaneTree) -> Result<()> {
+    const UNCONFIRMED: &str =
+        "yinz did not confirm the pane arrangement; it may still have been applied";
+    let (completion_tx, completion_rx) = oneshot::channel();
+    let mut completion = NotificationEnd::new(completion_tx);
+    // Without this, an instruction dropped before the screen handles it reads as success.
+    completion.require_confirmation(UNCONFIRMED.into());
+    env.senders
+        .send_to_screen(ScreenInstruction::ArrangePanes(tree, Some(completion)))
+        .context("failed to ask the screen to arrange panes")?;
+    let result = wait_for_action_completion(completion_rx, "arrange_panes", false);
+    if let Some(error) = result.error_message {
+        bail!(error);
+    }
+    if !result.confirmed {
+        bail!(UNCONFIRMED);
+    }
+    Ok(())
 }
 
 /// Move or resize overlays, within the overlay collection.

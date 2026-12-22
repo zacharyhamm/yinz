@@ -361,3 +361,63 @@ fn reply_to_call_accepts_exactly_one_text_or_reason() {
         command(&json!({ "ReplyToCall": fields }), false);
     }
 }
+
+#[test]
+fn arrange_panes_wire_shape() {
+    use yinz_types::data::{PaneId, PaneTree};
+    use yinz_types::internal_ids::{PluginId, TerminalId};
+
+    let terminal = |id| PaneTree::Pane(PaneId::Terminal(TerminalId::new(id)));
+    let row = PaneTree::Row(vec![(2, terminal(1)), (1, terminal(2))]);
+    let nested = PaneTree::Column(vec![
+        (1, row.clone()),
+        (
+            u32::MAX,
+            PaneTree::Row(vec![
+                (1, PaneTree::Pane(PaneId::Plugin(PluginId::new(3)))),
+                (
+                    3,
+                    PaneTree::Column(vec![(1, terminal(4)), (1, terminal(5))]),
+                ),
+            ]),
+        ),
+    ]);
+    for (tree, wire) in [
+        (
+            row,
+            json!({"ArrangePanes":{"Row":[[2,{"Pane":{"Terminal":1}}],[1,{"Pane":{"Terminal":2}}]]}}),
+        ),
+        (terminal(1), json!({"ArrangePanes":{"Pane":{"Terminal":1}}})),
+        (
+            nested,
+            json!({"ArrangePanes":{"Column":[
+                [1,{"Row":[[2,{"Pane":{"Terminal":1}}],[1,{"Pane":{"Terminal":2}}]]}],
+                [4294967295_u32,{"Row":[
+                    [1,{"Pane":{"Plugin":3}}],
+                    [3,{"Column":[[1,{"Pane":{"Terminal":4}}],[1,{"Pane":{"Terminal":5}}]]}]
+                ]}]
+            ]}}),
+        ),
+    ] {
+        let native = PluginCommand::ArrangePanes(tree);
+        assert_eq!(encode(native.clone()), wire);
+        assert_eq!(decode_command(wire).unwrap(), native);
+    }
+    for tree in [
+        json!(null),
+        json!([]),
+        json!("Row"),
+        json!({"Stack":[[1,{"Pane":{"Terminal":1}}]]}),
+        json!({"Pane":1}),
+        json!({"Row":{"Pane":{"Terminal":1}}}),
+        json!({"Row":[{"Pane":{"Terminal":1}}]}),
+        json!({"Row":[[1]]}),
+        json!({"Row":[[-1,{"Pane":{"Terminal":1}}]]}),
+        json!({"Row":[[1.5,{"Pane":{"Terminal":1}}]]}),
+        json!({"Column":[[1,{"Row":[[1,{"Pane":"Terminal"}]]}]]}),
+    ] {
+        let wire = json!({"ArrangePanes":tree});
+        command(&wire, false);
+        assert!(decode_command(wire.clone()).is_err(), "{wire}");
+    }
+}

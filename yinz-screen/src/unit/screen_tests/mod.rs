@@ -2274,6 +2274,7 @@ mod agent_placement;
 mod agent_resume;
 mod animation_clock;
 mod application_baseline;
+mod arrange_panes;
 mod background_permissions;
 mod break_and_move_panes;
 mod break_panes_to_tab;

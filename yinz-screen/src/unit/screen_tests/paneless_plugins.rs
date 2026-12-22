@@ -2396,6 +2396,7 @@ fn unsent_tab_target_combinations_are_refused_naming_the_operation_and_kind() {
 /// as if the pane had been acted on, and none waits for a pane that never comes.
 #[test]
 fn requests_for_a_headless_plugins_pane_say_it_runs_headless() {
+    use yinz_types::data::PaneTree;
     use yinz_types::geometry::{Direction, FloatingPaneCoordinates, ResizeStrategy};
     let mut mock = MockScreen::new(SIZE);
     let screen_thread = mock.run(None, vec![]);
@@ -2462,6 +2463,13 @@ fn requests_for_a_headless_plugins_pane_say_it_runs_headless() {
         ScreenInstruction::TogglePaneBorderless(headless, c("borderless")),
         ScreenInstruction::SetPaneAgent(headless, None, c("agent")),
         ScreenInstruction::StackPanes(vec![terminal, headless], CLIENT, c("stack")),
+        ScreenInstruction::ArrangePanes(
+            PaneTree::Row(vec![
+                (1, PaneTree::Pane(terminal)),
+                (1, PaneTree::Column(vec![(1, PaneTree::Pane(headless))])),
+            ]),
+            c("arrange"),
+        ),
         ScreenInstruction::BreakPanesToNewTab {
             pane_ids: vec![headless],
             default_shell: None,

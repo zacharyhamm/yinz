@@ -555,6 +555,27 @@ impl<'a> LayoutApplier<'a> {
             .has_room_after_fullscreen(panes, self.terminal_io.clone())
     }
 
+    /// The tiled geometry the solver settles on once `placements` are in place, computed on
+    /// detached panes. The tab's own panes stay as they are.
+    pub fn solve_placements(
+        &self,
+        placements: &HashMap<PaneId, PaneGeom>,
+    ) -> Result<BTreeMap<PaneId, PaneGeom>> {
+        let panes = self
+            .tiled_panes
+            .get_panes()
+            .map(|(id, pane)| {
+                let mut pane = LayoutPane::existing(pane.as_ref());
+                if let Some(geom) = placements.get(id) {
+                    pane.geom = *geom;
+                }
+                (*id, self.geometry_pane(&pane))
+            })
+            .collect();
+        self.tiled_panes
+            .solve_detached(panes, self.terminal_io.clone())
+    }
+
     fn geometry_pane(&self, pane: &LayoutPane) -> Box<dyn Pane> {
         // A geometry dry run builds throwaway panes: they get their own image stores and never
         // debug-dump, so nothing they do reaches the tab's real panes.

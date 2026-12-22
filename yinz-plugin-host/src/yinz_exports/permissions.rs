@@ -422,6 +422,7 @@ pub(super) fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::ReloadPlugin
         | CommandType::SetFloatingPanePinned
         | CommandType::StackPanes
+        | CommandType::ArrangePanes
         | CommandType::ChangeFloatingPanesCoordinates
         | CommandType::PaneTabs
         | CommandType::CreateMultipane

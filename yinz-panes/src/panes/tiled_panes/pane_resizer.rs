@@ -138,6 +138,15 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
             finalised.extend(spans.iter().map(|s| s.pid));
         }
 
+        // Rounding band by band can move an edge in one band and not in the next, or leave a band
+        // short because all its panes were settled earlier.
+        if !tiles_every_band(&grid, &rounded_sizes, space) {
+            let by_edge = self.sizes_between_rounded_edges(&grid);
+            if by_edge.values().all(|size| *size >= 1) && tiles_every_band(&grid, &by_edge, space) {
+                rounded_sizes = by_edge;
+            }
+        }
+
         // Update span positions based on their rounded sizes
         for spans in &mut grid {
             let mut offset = 0;
@@ -153,6 +162,24 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
         }
 
         Ok(grid.into_iter().flatten().collect())
+    }
+
+    /// Sizes as differences of rounded edges, so that an edge several bands share lands on the same
+    /// cell in each of them.
+    fn sizes_between_rounded_edges(&self, grid: &Grid) -> HashMap<Variable, isize> {
+        let mut sizes = HashMap::new();
+        for spans in grid {
+            let mut edge = 0.0;
+            for span in spans {
+                let next_edge = edge + self.solver.get_value(span.size_var);
+                sizes.insert(
+                    span.size_var,
+                    stable_round(next_edge) as isize - stable_round(edge) as isize,
+                );
+                edge = next_edge;
+            }
+        }
+        sizes
     }
 
     // HACK: This whole function is a bit of a hack — it's here to stop us from breaking the layout if we've been given
@@ -378,6 +405,26 @@ fn constrain_spans(space: usize, spans: &[Span]) -> Result<HashSet<kasuari::Cons
     }
 
     Ok(constraints)
+}
+
+/// Whether every band fills `space` exactly, with each pane at one position in all its bands and
+/// each fixed pane at its size.
+fn tiles_every_band(grid: &Grid, sizes: &HashMap<Variable, isize>, space: usize) -> bool {
+    let mut positions = HashMap::new();
+    grid.iter().all(|spans| {
+        let mut offset = 0;
+        let aligned = spans.iter().all(|span| {
+            let position = offset;
+            let size = sizes[&span.size_var];
+            offset += size;
+            let keeps_size = match span.size.constraint {
+                Constraint::Fixed(fixed) => size == fixed as isize,
+                Constraint::Percent(_) => true,
+            };
+            keeps_size && *positions.entry(span.pid).or_insert(position) == position
+        });
+        aligned && offset == space as isize
+    })
 }
 
 fn stable_round(x: f64) -> f64 {

@@ -289,6 +289,7 @@ interface CommandArgs {
   AdoptOrphanedPane: { host_id: string; placement: Wire<"WarpPlacement"> };
   AgentControl: { id: string; request: string };
   AgentView: { id: string; request: string };
+  ArrangePanes: Wire<"PaneTree">;
   BlockCliPipeInput: string;
   BreakPanesToNewTab: [Wire<"PaneId">[], string | null, boolean];
   BreakPanesToTabWithId: [Wire<"PaneId">[], Integer, boolean];
@@ -586,6 +587,7 @@ interface CommandReplies {
   AdoptOrphanedPane: string;
   AgentControl: null;
   AgentView: null;
+  ArrangePanes: null;
   BlockCliPipeInput: null;
   BreakPanesToNewTab: Integer | null;
   BreakPanesToTabWithId: Integer | null;
@@ -1789,6 +1791,57 @@ returns the Plugin identity and leaves the target in place.
 every close that would take that pane with it. The close commands still reply
 `null` when refused. See [guarding a pane](PLUGIN_SDK.md#guard-a-pane-against-closing)
 for what a guard covers and how long it lasts.
+
+## Arranging a tab's panes
+
+`ArrangePanes` lays out all tiled panes of one tab as a tree. It requires
+`ChangeApplicationState`, as `StackPanes` does.
+
+```ts
+type PaneTree =
+  | {Pane: PaneId}
+  | {Row: [number, PaneTree][]}     // side by side, left to right
+  | {Column: [number, PaneTree][]}; // top to bottom
+```
+
+Each child is `[weight, tree]` and takes its weight's share of the sum of the
+weights in its container. Weights are integers from 1 to 4294967295. This puts
+terminal 1 on the left two thirds of the tab and terminal 2 on the right third:
+
+```json
+{"ArrangePanes":{"Row":[[2,{"Pane":{"Terminal":1}}],[1,{"Pane":{"Terminal":2}}]]}}
+```
+
+The panes fill the area inside the tab's bars. Rounding can move an edge by a
+cell from its exact share. The bars, the panes' contents and every client's
+focus stay as they are. The panes keep their shares when the terminal is
+resized, and the next swap layout command places them in tree order, except
+where the swap layout asks for a specific command or plugin.
+
+The reply is `null` once the panes have moved. A refusal is a host error that
+says why, and changes nothing. The command is refused when:
+
+- A `Row` or `Column` is empty, or a weight is 0.
+- A pane is named twice, is unknown, is not tiled, or is in another tab.
+- A tiled pane of the tab is not named. The error lists the missing and the
+  unexpected IDs.
+- A UI bar is named. The error lists bars separately. Every unselectable tiled
+  pane is a bar. So is every borderless plugin pane, even a selectable one.
+  `PaneInfo` does not show whether a pane is borderless, so a plugin cannot
+  always tell from it that a pane is a bar.
+- A pane of the tab is fullscreen, or the tab's layout is still pending.
+- A pane would be smaller than 5 columns by 5 rows, frame included.
+- A bar lies inside the area of the panes, or a bar at an edge takes a
+  percentage of the tab instead of a fixed size.
+- The tab contains stacked panes or a stack list.
+
+If yinz cannot confirm the outcome in time, the command fails with an error that
+says so. The arrangement may still have been applied, or may be applied later.
+Check the geometry in the next `PaneUpdate` before retrying.
+
+`PaneUpdate` follows every accepted call, including one that moves nothing. A
+plugin that arranges panes in response to `PaneUpdate` must skip the command when
+the tree equals the last accepted one, or it loops. A refusal sends no update.
 
 ## Data watch delivery
 

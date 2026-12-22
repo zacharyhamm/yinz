@@ -41,9 +41,9 @@ use {
     yinz_types::data::ModeInfo, yinz_types::data::NewPanePlacement,
     yinz_types::data::NotificationInfo, yinz_types::data::OverlayPlacement,
     yinz_types::data::PaneInfo, yinz_types::data::PaneScrollbackResponse,
-    yinz_types::data::PluginPermission, yinz_types::data::RegexHighlight,
-    yinz_types::data::SessionInfo, yinz_types::data::TabInfo, yinz_types::data::WarpPlacement,
-    yinz_types::data::WarpedPane, yinz_types::data::WarpedTab,
+    yinz_types::data::PaneTree, yinz_types::data::PluginPermission,
+    yinz_types::data::RegexHighlight, yinz_types::data::SessionInfo, yinz_types::data::TabInfo,
+    yinz_types::data::WarpPlacement, yinz_types::data::WarpedPane, yinz_types::data::WarpedTab,
 };
 use {yinz_types::input::command::RunCommand, yinz_types::input::command::TerminalAction};
 use {
@@ -921,6 +921,7 @@ pub enum ScreenInstruction {
     ListClientsToPlugin(PluginId, ClientId, Option<u64>),
     SetFloatingPanePinned(PaneId, bool),
     StackPanes(Vec<PaneId>, ClientId, Option<NotificationEnd>),
+    ArrangePanes(PaneTree, Option<NotificationEnd>),
     PaneTabsAction(i8, ClientId, Option<NotificationEnd>),
     PaneTabs {
         command: yinz_types::pane_tabs::PaneTabsCommand,

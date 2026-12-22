@@ -3126,6 +3126,60 @@ pub struct NotifyClick {
     pub payload: String,
 }
 
+/// An arrangement of tiled panes. Each child of a container takes the share of its length that its
+/// weight has in the sum of the weights.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PaneTree {
+    Pane(PaneId),
+    /// Side by side, left to right.
+    Row(Vec<(u32, PaneTree)>),
+    /// Top to bottom.
+    Column(Vec<(u32, PaneTree)>),
+}
+
+impl PaneTree {
+    /// Every pane the tree names, depth first, repeats included.
+    pub fn pane_ids(&self) -> Vec<PaneId> {
+        fn collect(tree: &PaneTree, ids: &mut Vec<PaneId>) {
+            match tree {
+                PaneTree::Pane(id) => ids.push(*id),
+                PaneTree::Row(children) | PaneTree::Column(children) => {
+                    for (_, child) in children {
+                        collect(child, ids);
+                    }
+                },
+            }
+        }
+        let mut ids = Vec::new();
+        collect(self, &mut ids);
+        ids
+    }
+
+    /// Why the tree describes no arrangement in any tab: an empty container, a weight of 0, or a
+    /// pane named twice.
+    pub fn check_shape(&self) -> Result<(), String> {
+        fn check(tree: &PaneTree, seen: &mut HashSet<PaneId>) -> Result<(), String> {
+            let (name, children) = match tree {
+                PaneTree::Pane(id) if seen.insert(*id) => return Ok(()),
+                PaneTree::Pane(id) => return Err(format!("the tree names pane {id} twice")),
+                PaneTree::Row(children) => ("Row", children),
+                PaneTree::Column(children) => ("Column", children),
+            };
+            if children.is_empty() {
+                return Err(format!("the tree has an empty {name}"));
+            }
+            children.iter().try_for_each(|(weight, child)| {
+                if *weight == 0 {
+                    return Err(format!("the tree has a {name} child with weight 0"));
+                }
+                check(child, seen)
+            })
+        }
+        check(self, &mut HashSet::new())
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, EnumDiscriminants, Display, Serialize, Deserialize)]
 #[strum_discriminants(derive(EnumString, EnumIter, Display, Hash, Serialize, Deserialize))]
@@ -3516,6 +3570,9 @@ pub enum PluginCommand {
     ChangeHostFolder(PathBuf),
     SetFloatingPanePinned(PaneId, bool), // bool -> should be pinned
     StackPanes(Vec<PaneId>),
+    /// Rearrange all tiled panes of one tab into the given tree. Refused, with nothing changed,
+    /// unless the tree names every tiled pane of the tab except its UI bars exactly once.
+    ArrangePanes(PaneTree),
     ChangeFloatingPanesCoordinates(Vec<(PaneId, FloatingPaneCoordinates)>),
     /// Move or resize an overlay on the session surface. The overlay's kind was decided when it
     /// was born and is not touched here.

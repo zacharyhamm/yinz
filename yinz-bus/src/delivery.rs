@@ -281,6 +281,7 @@ impl ScreenInstruction {
             | Self::ListClientsToPlugin(..)
             | Self::SetFloatingPanePinned(..)
             | Self::StackPanes(..)
+            | Self::ArrangePanes(..)
             | Self::PaneTabsAction(..)
             | Self::PaneTabs { .. }
             | Self::OverlayTabCwd { .. }

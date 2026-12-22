@@ -5550,6 +5550,9 @@
         "AgentView": {
           "$ref": "#/definitions/ReplyUnit"
         },
+        "ArrangePanes": {
+          "$ref": "#/definitions/ReplyUnit"
+        },
         "BlockCliPipeInput": {
           "$ref": "#/definitions/ReplyUnit"
         },
@@ -14557,6 +14560,78 @@
         }
       ]
     },
+    "PaneTree": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Pane": {
+              "$ref": "#/definitions/PaneId"
+            }
+          },
+          "required": [
+            "Pane"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Row": {
+              "items": {
+                "items": [
+                  {
+                    "format": "uint32",
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "$ref": "#/definitions/PaneTree"
+                  }
+                ],
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "Row"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Column": {
+              "items": {
+                "items": [
+                  {
+                    "format": "uint32",
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "$ref": "#/definitions/PaneTree"
+                  }
+                ],
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "Column"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "Patch": {
       "additionalProperties": false,
       "properties": {
@@ -17929,6 +18004,18 @@
           },
           "required": [
             "StackPanes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ArrangePanes": {
+              "$ref": "#/definitions/PaneTree"
+            }
+          },
+          "required": [
+            "ArrangePanes"
           ],
           "type": "object"
         },

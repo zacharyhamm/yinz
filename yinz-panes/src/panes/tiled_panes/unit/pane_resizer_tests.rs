@@ -1233,3 +1233,204 @@ fn agent_widths_infeasible_rows_return_no_overrides() {
         .unwrap()
         .is_empty());
 }
+
+/// A nested split of a region, as a plugin's pane tree describes one.
+enum Tree {
+    Pane,
+    Row(Vec<(u32, Tree)>),
+    Column(Vec<(u32, Tree)>),
+}
+
+impl Tree {
+    /// Divide `area` (its cells, its percentages) and append a spec for every pane.
+    fn divide(&self, area: PaneSpec, specs: &mut Vec<PaneSpec>) {
+        let (children, side_by_side) = match self {
+            Tree::Pane => {
+                let id = tid(specs.len() as u32 + 1);
+                specs.push(PaneSpec { id, ..area });
+                return;
+            },
+            Tree::Row(children) => (children, true),
+            Tree::Column(children) => (children, false),
+        };
+        let total: u32 = children.iter().map(|(weight, _)| weight).sum();
+        let whole = if side_by_side { area.cols } else { area.rows };
+        let edge = |weight: u32| {
+            (whole.as_usize() as f64 * f64::from(weight) / f64::from(total)).round() as usize
+        };
+        let mut before = 0;
+        for (weight, child) in children {
+            let share = dim_pct(
+                whole.as_percent().unwrap() * f64::from(*weight) / f64::from(total),
+                edge(before + weight) - edge(before),
+            );
+            let mut part = area;
+            if side_by_side {
+                part.x += edge(before);
+                part.cols = share;
+            } else {
+                part.y += edge(before);
+                part.rows = share;
+            }
+            child.divide(part, specs);
+            before += weight;
+        }
+    }
+}
+
+const BAR_ROWS: usize = 2;
+const SIDE_COLS: usize = 7;
+
+/// Solve `tree` on both axes, beside a fixed bar on top and one on the left, and assert that the
+/// bars keep their size and the panes tile the rest exactly.
+fn assert_tree_tiles(tree: &Tree, cols: usize, rows: usize) {
+    let (top, side) = (tid(1000), tid(1001));
+    let mut specs = vec![];
+    let region = spec(
+        0,
+        SIDE_COLS,
+        BAR_ROWS,
+        dim_pct(100.0, cols),
+        dim_pct(100.0, rows),
+    );
+    tree.divide(region, &mut specs);
+    let input = specs.clone();
+    let mut top_bar = spec(
+        0,
+        0,
+        0,
+        dim_pct(100.0, SIDE_COLS + cols),
+        dim_fixed(BAR_ROWS),
+    );
+    top_bar.id = top;
+    let mut side_bar = spec(0, 0, BAR_ROWS, dim_fixed(SIDE_COLS), dim_pct(100.0, rows));
+    side_bar.id = side;
+    specs.extend([top_bar, side_bar]);
+
+    for (direction, space) in [
+        (SplitDirection::Horizontal, SIDE_COLS + cols),
+        (SplitDirection::Vertical, BAR_ROWS + rows),
+    ] {
+        let run = run_layout(&specs, direction, space);
+        assert!(
+            matches!(run.outcome, Outcome::Ok | Outcome::PaneSizeUnchanged),
+            "{:?} for {input:?}",
+            run.outcome
+        );
+        for spec in &mut specs {
+            let solved = run.panes.iter().find(|pane| pane.id == spec.id).unwrap();
+            (spec.x, spec.y) = (solved.geom.x, solved.geom.y);
+            (spec.cols, spec.rows) = (solved.geom.cols, solved.geom.rows);
+        }
+    }
+
+    let mut owners = vec![None; (SIDE_COLS + cols) * (BAR_ROWS + rows)];
+    for spec in &specs {
+        for y in spec.y..spec.y + spec.rows.as_usize() {
+            for x in spec.x..spec.x + spec.cols.as_usize() {
+                assert!(
+                    x < SIDE_COLS + cols && y < BAR_ROWS + rows,
+                    "{spec:?} reaches outside, from {input:?}"
+                );
+                let owner = owners[y * (SIDE_COLS + cols) + x].replace(spec.id);
+                assert_eq!(owner, None, "{spec:?} overlaps, from {input:?}");
+            }
+        }
+    }
+    assert!(owners.iter().all(Option::is_some), "a gap, from {input:?}");
+    let bar = |id| specs.iter().find(|spec| spec.id == id).unwrap();
+    assert_eq!(bar(top).rows.as_usize(), BAR_ROWS);
+    assert_eq!(bar(side).cols.as_usize(), SIDE_COLS);
+}
+
+/// Panes on both sides of one that spans two bands round at the same edge. Rounded band by band,
+/// A ended at row 7 and C started at row 6.
+#[test]
+fn a_pane_spanning_two_bands_keeps_one_position() {
+    use Tree::{Column, Pane, Row};
+    let tree = Column(vec![
+        (1, Row(vec![(3, Pane), (1, Pane)])),
+        (3, Pane),
+        (
+            2,
+            Row(vec![(3, Column(vec![(3, Pane), (3, Pane)])), (1, Pane)]),
+        ),
+    ]);
+    assert_tree_tiles(&tree, 116, 44);
+}
+
+/// Too few of the panes in a band are still unsettled to take up its whole rounding error, so
+/// that rounding band by band leaves the band's sizes short of the total, or beyond it.
+#[test]
+fn a_band_of_settled_panes_still_fills_the_space() {
+    use Tree::{Column, Pane, Row};
+    let tree = Row(vec![
+        (
+            1,
+            Row(vec![
+                (1, Column(vec![(1, Pane), (1, Pane)])),
+                (1, Pane),
+                (1, Pane),
+            ]),
+        ),
+        (
+            1,
+            Column(vec![
+                (
+                    2,
+                    Row(vec![
+                        (1, Row(vec![(2, Pane), (2, Pane)])),
+                        (1, Row(vec![(1, Pane), (1, Pane)])),
+                    ]),
+                ),
+                (1, Pane),
+            ]),
+        ),
+    ]);
+    assert_tree_tiles(&tree, 100, 62);
+}
+
+#[test]
+fn random_trees_tile_their_region_exactly() {
+    /// xorshift64: the same trees on every run.
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % bound
+        }
+        fn tree(&mut self, depth: usize) -> Tree {
+            if depth == 0 || self.below(3) == 0 {
+                return Tree::Pane;
+            }
+            let children = (0..2 + self.below(2))
+                .map(|_| (1 + self.below(3) as u32, self.tree(depth - 1)))
+                .collect();
+            if self.below(2) == 0 {
+                Tree::Row(children)
+            } else {
+                Tree::Column(children)
+            }
+        }
+    }
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let mut checked = 0;
+    while checked < 1500 {
+        let tree = random.tree(4);
+        let cols = 80 + random.below(160) as usize;
+        let rows = 24 + random.below(60) as usize;
+        let mut panes = vec![];
+        let region = spec(0, 0, 0, dim_pct(100.0, cols), dim_pct(100.0, rows));
+        tree.divide(region, &mut panes);
+        // The smallest size a tiled pane may have.
+        if panes
+            .iter()
+            .all(|pane| pane.cols.as_usize() >= 5 && pane.rows.as_usize() >= 5)
+        {
+            assert_tree_tiles(&tree, cols, rows);
+            checked += 1;
+        }
+    }
+}

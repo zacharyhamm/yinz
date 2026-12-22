@@ -76,8 +76,8 @@ use {
     yinz_types::data::ContextMenuContext, yinz_types::data::ContextMenuItem,
     yinz_types::data::EventType, yinz_types::data::LayoutInfo, yinz_types::data::LayoutWithError,
     yinz_types::data::NotificationInfo, yinz_types::data::OverlayPlacement,
-    yinz_types::data::PaneInfo, yinz_types::data::PluginTag, yinz_types::data::RemotePaneHandoff,
-    yinz_types::data::SessionInfo, yinz_types::data::TabInfo,
+    yinz_types::data::PaneInfo, yinz_types::data::PaneTree, yinz_types::data::PluginTag,
+    yinz_types::data::RemotePaneHandoff, yinz_types::data::SessionInfo, yinz_types::data::TabInfo,
 };
 use {yinz_types::input::command::RunCommand, yinz_types::input::command::TerminalAction};
 use {
@@ -3959,6 +3959,75 @@ impl Screen {
             .with_context(|| format!("failed to close unplaced pane {pane_id:?}"))
             .non_fatal();
     }
+    /// Arrange the tiled panes of the tab that `tree` names, and say on `completion_tx` why not.
+    ///
+    /// A refusal is neither reported nor rendered: a plugin that retries on every pane update
+    /// would otherwise loop on its own refusals.
+    pub fn arrange_panes(
+        &mut self,
+        tree: &PaneTree,
+        mut completion_tx: Option<NotificationEnd>, // ends here
+    ) -> Result<()> {
+        let arranged = self.arrange_panes_of_one_tab(tree);
+        if let Err(error) = &arranged {
+            if let Some(completion) = completion_tx.as_mut() {
+                completion.set_exit_status(1);
+                completion.set_error_message(format!("{error:#}"));
+            }
+            return arranged;
+        }
+        // The panes have moved, whatever becomes of the report and the render.
+        if let Some(completion) = completion_tx.as_mut() {
+            completion.confirm();
+        }
+        self.log_and_report_session_state()
+            .context("failed to report the arranged panes")
+            .non_fatal();
+        self.render().context("failed to render the arranged panes")
+    }
+
+    fn arrange_panes_of_one_tab(&mut self, tree: &PaneTree) -> Result<()> {
+        tree.check_shape().map_err(|error| anyhow!(error))?;
+        let named = tree.pane_ids();
+        let tabs: Vec<_> = named
+            .iter()
+            .map(|id| (*id, self.tab_id_containing_pane(*id)))
+            .collect();
+        let list = |ids: Vec<PaneId>| {
+            let ids: Vec<_> = ids.iter().map(ToString::to_string).collect();
+            ids.join(", ")
+        };
+        let unknown: Vec<_> = tabs
+            .iter()
+            .filter(|(_, tab)| tab.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        if !unknown.is_empty() {
+            bail!("the tree names unknown panes: {}", list(unknown));
+        }
+        let tab_id = tabs
+            .iter()
+            .find_map(|(_, tab)| *tab)
+            .context("the tree names no pane")?;
+        let elsewhere: Vec<_> = tabs
+            .iter()
+            .filter(|(_, tab)| *tab != Some(tab_id))
+            .map(|(id, _)| *id)
+            .collect();
+        if !elsewhere.is_empty() {
+            bail!(
+                "the tree names panes of more than one tab; not in the tab of pane {}: {}",
+                named[0],
+                list(elsewhere)
+            );
+        }
+        self.core
+            .tabs
+            .get_mut(&tab_id)
+            .context("the tab of the panes disappeared")?
+            .arrange_panes(tree)
+    }
+
     /// Move an existing pane into `pane_id_to_replace`'s slot, suppressing or closing the pane
     /// that was there.
     ///

@@ -1773,6 +1773,14 @@ fn sdk_configuration_snapshots_keep_typed_nodes_and_open_json() {
 }
 
 #[test]
+fn arrange_panes_replies_null() {
+    typed(CommandType::ArrangePanes, json!(null), TypedReply::Unit(()));
+    for wire in [json!(true), json!({}), json!("refused")] {
+        invalid(&CommandType::ArrangePanes, wire);
+    }
+}
+
+#[test]
 fn guarded_rebind_outcomes() {
     use yinz_types::data::RebindOutcome::*;
     let command = CommandType::RebindKeysGuarded;

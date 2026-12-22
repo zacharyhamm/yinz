@@ -423,6 +423,9 @@ impl ScreenInstruction {
             I::ReplacePaneWithExistingPane(replaced, replacement, _, completion) => {
                 Profile::new(HELD).naming(any([*replaced, *replacement], completion))
             },
+            I::ArrangePanes(tree, completion) => {
+                Profile::new(HELD).naming(any(tree.pane_ids(), completion))
+            },
             I::StackPanes(pane_ids, _, completion)
             | I::BreakPanesToNewTab {
                 pane_ids,

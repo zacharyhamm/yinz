@@ -2,7 +2,7 @@
 
 use super::swap_layouts::{SwapLayouts, TiledLayoutSelection};
 use super::{StackList, StackListId, Tab};
-use crate::panes::{PaneId, PaneUpdate};
+use crate::panes::{is_ui_pane, PaneId, PaneUpdate};
 use crate::plugins::PluginId;
 use crate::pty_writer::PtyWriteInstruction;
 use crate::route::NotificationEnd;
@@ -11,14 +11,17 @@ use std::collections::{HashMap, HashSet};
 use yinz_panes::layout_applier::{
     LayoutApplier, LayoutPane, PreparedTiledLayout, WorkerLayoutSlot,
 };
-use yinz_panes::pane::HoldForCommand;
+use yinz_panes::pane::{HoldForCommand, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
+
 use yinz_runtime::errors::prelude::*;
+use yinz_types::data::PaneTree;
 use yinz_types::input::layout::FloatingPaneLayout;
 use yinz_types::input::layout::RunPluginOrAlias;
 use yinz_types::input::layout::SwapFloatingLayout;
 use yinz_types::input::layout::SwapTiledLayout;
 use yinz_types::input::layout::TiledPaneLayout;
 use yinz_types::internal_ids::TerminalId;
+use yinz_types::pane_size::{Dimension, PaneGeom, Viewport};
 
 pub(super) struct PreparedTiledSwap {
     selection: TiledLayoutSelection,
@@ -26,7 +29,251 @@ pub(super) struct PreparedTiledSwap {
     ordinary_lists: Vec<StackListId>,
 }
 
+/// One axis of a region being divided, in cells from the viewport's edge. The edges stay exact
+/// until they become cells, so regions that meet at an edge agree on its cell.
+#[derive(Clone, Copy)]
+struct Extent {
+    start: f64,
+    len: f64,
+    /// Share of the viewport's whole axis, which is what the layout solver works with.
+    percent: f64,
+}
+
+impl Extent {
+    fn whole(cells: usize) -> Self {
+        Self {
+            start: 0.0,
+            len: cells as f64,
+            percent: 100.0,
+        }
+    }
+
+    /// The part between the cumulative weights `before` and `before + weight` of `total`.
+    fn part(self, before: u64, weight: u32, total: u64) -> Self {
+        let share = |weight: f64| weight / total as f64;
+        Self {
+            start: self.start + self.len * share(before as f64),
+            len: self.len * share(f64::from(weight)),
+            percent: self.percent * share(f64::from(weight)),
+        }
+    }
+
+    fn cells(self) -> (usize, Dimension) {
+        // Hundredths first, so that the same edge reached by two divisions rounds the same way.
+        let cell = |edge: f64| ((edge * 100.0).round() / 100.0).round() as usize;
+        let start = cell(self.start);
+        let mut dimension = Dimension::percent(self.percent);
+        dimension.set_inner(cell(self.start + self.len).saturating_sub(start));
+        (start, dimension)
+    }
+}
+
+/// The geometry of every pane in `tree`, in tree order, dividing a `cols` by `rows` region.
+fn divide(tree: &PaneTree, cols: Extent, rows: Extent, geoms: &mut Vec<(PaneId, PaneGeom)>) {
+    let (children, side_by_side) = match tree {
+        PaneTree::Pane(id) => {
+            let (x, cols) = cols.cells();
+            let (y, rows) = rows.cells();
+            let geom = PaneGeom {
+                x,
+                y,
+                rows,
+                cols,
+                ..Default::default()
+            };
+            geoms.push((*id, geom));
+            return;
+        },
+        PaneTree::Row(children) => (children, true),
+        PaneTree::Column(children) => (children, false),
+    };
+    let total = children.iter().map(|(weight, _)| u64::from(*weight)).sum();
+    let mut before = 0;
+    for (weight, child) in children {
+        if side_by_side {
+            divide(child, cols.part(before, *weight, total), rows, geoms);
+        } else {
+            divide(child, cols, rows.part(before, *weight, total), geoms);
+        }
+        before += u64::from(*weight);
+    }
+}
+
+fn check_minimum_size(id: PaneId, geom: &PaneGeom) -> Result<()> {
+    let (cols, rows) = (geom.cols.as_usize(), geom.rows.as_usize());
+    if cols < MIN_TERMINAL_WIDTH || rows < MIN_TERMINAL_HEIGHT {
+        bail!(
+            "pane {id} would be {cols} columns by {rows} rows; the minimum is \
+             {MIN_TERMINAL_WIDTH} by {MIN_TERMINAL_HEIGHT}"
+        );
+    }
+    Ok(())
+}
+
+fn ranges_overlap((a, a_len): (usize, usize), (b, b_len): (usize, usize)) -> bool {
+    a < b + b_len && b < a + a_len
+}
+
+fn overlaps(a: &Viewport, b: &Viewport) -> (bool, bool) {
+    (
+        ranges_overlap((a.x, a.cols), (b.x, b.cols)),
+        ranges_overlap((a.y, a.rows), (b.y, b.rows)),
+    )
+}
+
+/// Whether `areas` cover `viewport` completely, without overlap and without reaching outside it.
+fn covers_exactly(viewport: &Viewport, areas: &[Viewport]) -> bool {
+    let inside = areas.iter().all(|area| {
+        area.x >= viewport.x
+            && area.y >= viewport.y
+            && area.x + area.cols <= viewport.x + viewport.cols
+            && area.y + area.rows <= viewport.y + viewport.rows
+    });
+    let disjoint = areas.iter().enumerate().all(|(index, area)| {
+        areas[index + 1..]
+            .iter()
+            .all(|other| overlaps(area, other) != (true, true))
+    });
+    let covered: usize = areas.iter().map(|area| area.cols * area.rows).sum();
+    inside && disjoint && covered == viewport.cols * viewport.rows
+}
+
 impl Tab {
+    /// Rearrange the tiled panes into `tree`, leaving the UI bars and every client's focus alone.
+    ///
+    /// The whole arrangement is checked and solved on detached panes first, so an error leaves
+    /// the tab as it was.
+    pub fn arrange_panes(&mut self, tree: &PaneTree) -> Result<()> {
+        tree.check_shape().map_err(|error| anyhow!(error))?;
+        self.check_can_arrange(&tree.pane_ids())?;
+        let geoms = self.arranged_geoms(tree)?;
+
+        self.agent_tab.cleanup_allowed = false;
+        self.agent_tab.reserved_layout_slot = false;
+        self.tiled_panes.clear_tombstones();
+        for (id, geom) in geoms {
+            self.tiled_panes.set_geom_for_pane_with_id(&id, geom);
+        }
+        self.swap_layouts.set_is_tiled_damaged();
+        self.finish_tiled_relayout()
+    }
+
+    /// Refuse a tab whose tiled region cannot be divided freely, and a set of panes other than
+    /// the tab's tiled panes without its UI bars.
+    fn check_can_arrange(&self, named: &[PaneId]) -> Result<()> {
+        if self.is_pending {
+            bail!("the tab's layout is still pending");
+        }
+        if self.is_fullscreen_active() {
+            bail!("the tab has a fullscreen pane");
+        }
+        // #1043 adds stacks to the tree.
+        if self.has_stack_lists()
+            || self
+                .tiled_panes
+                .get_panes()
+                .any(|(_, pane)| pane.position_and_size().is_stacked())
+        {
+            bail!("the tab contains stacked panes, which cannot be arranged");
+        }
+
+        let (bars, content): (Vec<_>, Vec<_>) = self
+            .tiled_panes
+            .get_panes()
+            .partition(|(_, pane)| is_ui_pane(pane.as_ref()));
+        let bar_ids: HashSet<PaneId> = bars.iter().map(|(id, _)| **id).collect();
+        let content_ids: HashSet<PaneId> = content.iter().map(|(id, _)| **id).collect();
+        let named_ids: HashSet<PaneId> = named.iter().copied().collect();
+        let list = |mut ids: Vec<PaneId>| {
+            ids.sort_unstable();
+            let ids: Vec<_> = ids.iter().map(ToString::to_string).collect();
+            ids.join(", ")
+        };
+        let named_bars: Vec<_> = named_ids.intersection(&bar_ids).copied().collect();
+        let missing: Vec<_> = content_ids.difference(&named_ids).copied().collect();
+        let unexpected: Vec<_> = named_ids
+            .difference(&content_ids)
+            .filter(|id| !bar_ids.contains(id))
+            .copied()
+            .collect();
+        let problems: Vec<_> = [
+            ("missing", missing),
+            ("unexpected, not tiled", unexpected),
+            ("UI bars, which keep their place", named_bars),
+        ]
+        .into_iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(problem, ids)| format!("{problem}: {}", list(ids)))
+        .collect();
+        if !problems.is_empty() {
+            bail!(
+                "the tree must name every tiled pane of the tab and no other; {}",
+                problems.join("; ")
+            );
+        }
+
+        let viewport = self.viewport.get();
+        for (id, pane) in bars {
+            let geom = pane.position_and_size();
+            let fixed_on_its_axis = match overlaps(&geom.into(), &viewport) {
+                (true, true) => bail!("UI pane {id} lies inside the area of the tiled panes"),
+                (true, false) => geom.rows.is_fixed(),
+                (false, true) => geom.cols.is_fixed(),
+                // It shares neither rows nor columns with the panes.
+                (false, false) => true,
+            };
+            if !fixed_on_its_axis {
+                bail!("UI bar {id} takes a percentage of the tab instead of a fixed size");
+            }
+        }
+        Ok(())
+    }
+
+    /// The geometry to give each pane of `tree`, checked against what the layout solver makes of
+    /// it.
+    fn arranged_geoms(&mut self, tree: &PaneTree) -> Result<Vec<(PaneId, PaneGeom)>> {
+        let viewport = self.viewport.get();
+        let mut geoms = Vec::new();
+        divide(
+            tree,
+            Extent::whole(viewport.cols),
+            Extent::whole(viewport.rows),
+            &mut geoms,
+        );
+        // A layout numbers all its slots, bars included. Skipping the bars' numbers gives the
+        // panes those of the content slots, which keeps them in tree order in the next swap.
+        let bar_positions: HashSet<usize> = self
+            .tiled_panes
+            .get_panes()
+            .filter(|(_, pane)| is_ui_pane(pane.as_ref()))
+            .filter_map(|(_, pane)| pane.position_and_size().logical_position)
+            .collect();
+        let slots = (0..).filter(|slot| !bar_positions.contains(slot));
+        for ((id, geom), slot) in geoms.iter_mut().zip(slots) {
+            geom.x += viewport.x;
+            geom.y += viewport.y;
+            geom.logical_position = Some(slot);
+            check_minimum_size(*id, geom)?;
+        }
+
+        let solved = self
+            .layout_applier(None)
+            .solve_placements(&geoms.iter().copied().collect())
+            .context("the arrangement does not fit the tab")?;
+        let mut areas = Vec::with_capacity(geoms.len());
+        for (id, _) in &geoms {
+            let geom = solved
+                .get(id)
+                .with_context(|| format!("the solver lost pane {id}"))?;
+            check_minimum_size(*id, geom)?;
+            areas.push(Viewport::from(*geom));
+        }
+        if !covers_exactly(&viewport, &areas) {
+            bail!("the arrangement does not fill the tab without gaps or overlap");
+        }
+        Ok(geoms)
+    }
+
     pub(super) fn layout_applier(
         &mut self,
         blocking_terminal: Option<(TerminalId, NotificationEnd)>,

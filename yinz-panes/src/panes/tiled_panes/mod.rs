@@ -1946,6 +1946,52 @@ impl TiledPanes {
         result.context("resize tab bar to the rows it needs")
     }
 
+    /// Fit the panes to `size` on both axes. An error means that at least one axis stays as it was.
+    fn solve_axes(&mut self, size: Size) -> Result<()> {
+        let mut pane_grid = TiledPaneGrid::new(
+            &mut self.panes,
+            &self.panes_to_hide,
+            display_area_viewport(&self.context.display_area),
+            self.context.viewport.get(),
+        );
+        // `PaneSizeUnchanged` is a valid layout that rounded to the same geometry, so it
+        // counts as laid out. Anything else - `PaneLayoutRejected` when a stack cannot fit,
+        // or the solver running out of room - left every pane where it was, and the other
+        // axis is tried first in case that frees the space.
+        let mut lay_out = |direction, space| match pane_grid.layout(direction, space) {
+            Err(e)
+                if !matches!(
+                    e.downcast_ref::<YinzError>(),
+                    Some(YinzError::PaneSizeUnchanged)
+                ) =>
+            {
+                Err(e)
+            },
+            _ => Ok(()),
+        };
+        if lay_out(SplitDirection::Horizontal, size.cols).is_ok() {
+            return lay_out(SplitDirection::Vertical, size.rows).context("failed to fit the rows");
+        }
+        log::warn!("Failed to resize horizontally, attempting to first resize vertically");
+        lay_out(SplitDirection::Vertical, size.rows).context("failed to fit rows and columns")?;
+        lay_out(SplitDirection::Horizontal, size.cols).context("failed to fit the columns")
+    }
+
+    /// The geometry the solver gives `panes` at the current display size. This grid stays as it is.
+    pub(crate) fn solve_detached(
+        &self,
+        panes: BTreeMap<PaneId, Box<dyn Pane>>,
+        terminal_io: Arc<dyn TerminalIo>,
+    ) -> Result<BTreeMap<PaneId, PaneGeom>> {
+        let mut scratch = self.scratch_grid(panes, terminal_io);
+        scratch.solve_axes(self.context.display_area.get())?;
+        Ok(scratch
+            .panes
+            .into_iter()
+            .map(|(id, pane)| (id, pane.position_and_size()))
+            .collect())
+    }
+
     pub fn resize(&mut self, new_screen_size: Size) -> Result<()> {
         {
             if self.display_area_changed(new_screen_size) {
@@ -1956,47 +2002,8 @@ impl TiledPanes {
             let mut display_area = self.context.display_area.get();
             let mut viewport = self.context.viewport.get();
             let Size { rows, cols } = new_screen_size;
-            let mut pane_grid = TiledPaneGrid::new(
-                &mut self.panes,
-                &self.panes_to_hide,
-                Viewport {
-                    x: 0,
-                    y: 0,
-                    cols: display_area.cols,
-                    rows: display_area.rows,
-                },
-                viewport,
-            );
-
-            // `PaneSizeUnchanged` is a valid layout that rounded to the same geometry, so it
-            // counts as laid out. Anything else - `PaneLayoutRejected` when a stack cannot fit,
-            // or the solver running out of room - left every pane where it was, and the other
-            // axis is tried first in case that frees the space.
-            let laid_out = |result: Result<()>| -> bool {
-                match result {
-                    Ok(_) => true,
-                    Err(e) => matches!(
-                        e.downcast_ref::<YinzError>(),
-                        Some(YinzError::PaneSizeUnchanged)
-                    ),
-                }
-            };
-            let resize_horizontally = |pane_grid: &mut TiledPaneGrid<dyn Pane>| -> bool {
-                laid_out(pane_grid.layout(SplitDirection::Horizontal, cols))
-            };
-            let resize_vertically = |pane_grid: &mut TiledPaneGrid<dyn Pane>| -> bool {
-                laid_out(pane_grid.layout(SplitDirection::Vertical, rows))
-            };
-
-            if resize_horizontally(&mut pane_grid) {
-                resize_vertically(&mut pane_grid);
-            } else {
-                log::warn!("Failed to resize horizontally, attempting to first resize vertically");
-                if resize_vertically(&mut pane_grid) {
-                    resize_horizontally(&mut pane_grid);
-                } else {
-                    log::error!("Failed to resize vertically, will not attempt again.");
-                }
+            if let Err(error) = self.solve_axes(new_screen_size) {
+                log::error!("Panes keep their geometry in an axis: {error:#}");
             }
 
             // The screen is the new size whether or not the panes could follow it: the viewport
@@ -2218,7 +2225,8 @@ impl TiledPanes {
             },
         }
     }
-    fn clear_tombstones(&mut self) {
+    /// Forget the geometries that stacked resize would restore.
+    pub fn clear_tombstones(&mut self) {
         self.tombstones_before_increase = None;
         self.tombstones_before_decrease = None;
     }

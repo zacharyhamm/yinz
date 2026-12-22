@@ -310,3 +310,117 @@ fn existing_pane_layout_preflight_refusal_preserves_panes_and_geometry() {
     assert!(collect_close_pane_messages(&pty_receiver).is_empty());
     assert!(collect_unload_plugin_messages(&plugin_receiver).is_empty());
 }
+
+/// The scratch solve must say that the solver refused, where `TiledPanes::resize` only logs it,
+/// and must not touch the panes it was asked about.
+#[test]
+fn placements_the_solver_rejects_are_an_error_and_leave_the_panes_alone() {
+    use yinz_types::pane_size::{Dimension, PaneGeom};
+
+    let (
+        viewport,
+        senders,
+        sixel_image_store,
+        link_handler,
+        terminal_emulator_colors,
+        terminal_emulator_color_codes,
+        character_cell_size,
+        connected_clients,
+        style,
+        display_area,
+        mut tiled_panes,
+        mut floating_panes,
+        pane_frame_style,
+        mut focus_pane_id,
+        terminal_io,
+        debug,
+        arrow_fonts,
+        styled_underlines,
+        osc8_hyperlinks,
+        explicitly_disable_kitty_keyboard_protocol,
+        _pty_receiver,
+        _plugin_receiver,
+    ) = create_layout_applier_fixtures_with_receivers(Size {
+        cols: 100,
+        rows: 50,
+    });
+    let environment = PaneEnvironment {
+        sixel_image_store,
+        kitty_image_store: Rc::new(RefCell::new(KittyImageStore::default())),
+        link_handler,
+        terminal_emulator_colors,
+        terminal_emulator_color_codes,
+        character_cell_size,
+        debug,
+        arrow_fonts,
+        styled_underlines,
+        osc8_hyperlinks,
+        explicitly_disable_kitty_keyboard_protocol,
+    };
+    let mut applier = LayoutApplier::new(
+        &viewport,
+        &senders,
+        &connected_clients,
+        &style,
+        &display_area,
+        &mut tiled_panes,
+        &mut floating_panes,
+        pane_frame_style,
+        &mut focus_pane_id,
+        terminal_io,
+        &environment,
+        None,
+    );
+    let (layout, floating) = parse_kdl_layout(r#"layout { pane; pane; }"#);
+    applier
+        .apply_layout(
+            layout,
+            floating,
+            vec![(TerminalId::new(1), None), (TerminalId::new(2), None)],
+            vec![],
+            HashMap::new(),
+            ClientId::new(1),
+        )
+        .unwrap();
+    let ids = [1, 2].map(|id| PaneId::Terminal(TerminalId::new(id)));
+    let halves = |cols: Dimension| {
+        let mut geom = PaneGeom {
+            cols,
+            rows: Dimension::percent(100.0),
+            ..Default::default()
+        };
+        geom.rows.set_inner(50);
+        let left = geom;
+        geom.x = cols.as_usize();
+        HashMap::from([(ids[0], left), (ids[1], geom)])
+    };
+    let mut half = Dimension::percent(50.0);
+    half.set_inner(50);
+
+    let solved = applier.solve_placements(&halves(half)).unwrap();
+    assert_eq!(solved[&ids[1]].x, 50);
+    let error = applier
+        .solve_placements(&halves(Dimension::fixed(80)))
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("failed to fit the columns"),
+        "{error:#}"
+    );
+
+    // Still one above the other, as the layout placed them.
+    let geoms: Vec<_> = tiled_panes
+        .get_panes()
+        .map(|(id, pane)| {
+            let geom = pane.position_and_size();
+            (
+                *id,
+                (geom.x, geom.y),
+                (geom.cols.as_usize(), geom.rows.as_usize()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        geoms,
+        [(ids[0], (0, 0), (100, 25)), (ids[1], (0, 25), (100, 25))]
+    );
+}

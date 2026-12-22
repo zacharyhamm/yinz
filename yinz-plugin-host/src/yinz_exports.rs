@@ -49,6 +49,9 @@ thread_local! {
     pub(crate) static WATCH_REGISTERED: std::cell::Cell<Option<WatchObserver>> = const {std::cell::Cell::new(None)};
 }
 #[cfg(test)]
+#[path = "unit/arrange_panes.rs"]
+mod arrange_panes_tests;
+#[cfg(test)]
 #[path = "unit/close_panes.rs"]
 mod close_panes_tests;
 mod execution;
@@ -114,32 +117,33 @@ use layouts::{
     parse_layout, rename_layout, save_layout,
 };
 use pane_control::{
-    break_panes_to_new_tab, break_panes_to_tab_with_id, break_panes_to_tab_with_index,
-    change_floating_panes_coordinates, change_host_folder, change_overlay_coordinates,
-    clear_pane_highlights, clear_screen, clear_screen_for_pane_id, close_focus, close_focused_tab,
-    close_multiple_panes, close_plugin_pane, close_self, close_tab_with_id, close_tab_with_index,
-    close_terminal_pane, copy_to_clipboard, edit_scrollback, edit_scrollback_for_pane_with_id,
-    embed_multiple_panes, float_multiple_panes, focus_host_session, focus_last_pane,
-    focus_next_pane, focus_or_create_tab, focus_plugin_pane, focus_previous_pane,
-    focus_terminal_pane, go_to_next_tab, go_to_previous_tab, go_to_tab, go_to_tab_name,
-    go_to_tab_with_id, group_and_ungroup_panes, hide_floating_panes, hide_pane_with_id, hide_self,
-    highlight_and_unhighlight_panes, move_focus, move_focus_or_tab, move_pane,
-    move_pane_with_direction, move_pane_with_pane_id, move_pane_with_pane_id_in_direction,
-    new_pane, next_swap_layout, notify, page_scroll_down, page_scroll_down_in_pane_id,
-    page_scroll_up, page_scroll_up_in_pane_id, previous_swap_layout, rename_plugin_pane,
-    rename_tab, rename_tab_with_id, rename_terminal_pane, replace_pane_with_existing_pane, resize,
-    resize_pane_with_id, resize_with_direction, reveal_pane_with_id, scroll_down,
-    scroll_down_in_pane_id, scroll_to_bottom, scroll_to_bottom_in_pane_id, scroll_to_top,
-    scroll_to_top_in_pane_id, scroll_up, scroll_up_in_pane_id, send_sigint_to_pane_id,
-    send_sigkill_to_pane_id, set_floating_pane_pinned, set_pane_agent, set_pane_agent_run,
-    set_pane_borderless, set_pane_color, set_pane_frame_style, set_pane_regex_highlights,
-    set_pane_subtitle, set_pane_title_prefix, set_self_mouse_selection_support, set_tab_projects,
-    show_floating_panes, show_pane_with_id, show_self, stack_panes, switch_tab_to,
-    switch_tab_to_id, switch_to_mode, toggle_active_tab_sync, toggle_floating_panes,
-    toggle_focus_fullscreen, toggle_focus_no_ui_fullscreen, toggle_pane_borderless,
-    toggle_pane_embed_or_eject, toggle_pane_embed_or_eject_for_pane_id, toggle_pane_frames,
-    toggle_pane_id_fullscreen, toggle_tab, undo_rename_pane, undo_rename_tab, write, write_chars,
-    write_chars_to_pane_id, write_to_pane_id,
+    arrange_panes, break_panes_to_new_tab, break_panes_to_tab_with_id,
+    break_panes_to_tab_with_index, change_floating_panes_coordinates, change_host_folder,
+    change_overlay_coordinates, clear_pane_highlights, clear_screen, clear_screen_for_pane_id,
+    close_focus, close_focused_tab, close_multiple_panes, close_plugin_pane, close_self,
+    close_tab_with_id, close_tab_with_index, close_terminal_pane, copy_to_clipboard,
+    edit_scrollback, edit_scrollback_for_pane_with_id, embed_multiple_panes, float_multiple_panes,
+    focus_host_session, focus_last_pane, focus_next_pane, focus_or_create_tab, focus_plugin_pane,
+    focus_previous_pane, focus_terminal_pane, go_to_next_tab, go_to_previous_tab, go_to_tab,
+    go_to_tab_name, go_to_tab_with_id, group_and_ungroup_panes, hide_floating_panes,
+    hide_pane_with_id, hide_self, highlight_and_unhighlight_panes, move_focus, move_focus_or_tab,
+    move_pane, move_pane_with_direction, move_pane_with_pane_id,
+    move_pane_with_pane_id_in_direction, new_pane, next_swap_layout, notify, page_scroll_down,
+    page_scroll_down_in_pane_id, page_scroll_up, page_scroll_up_in_pane_id, previous_swap_layout,
+    rename_plugin_pane, rename_tab, rename_tab_with_id, rename_terminal_pane,
+    replace_pane_with_existing_pane, resize, resize_pane_with_id, resize_with_direction,
+    reveal_pane_with_id, scroll_down, scroll_down_in_pane_id, scroll_to_bottom,
+    scroll_to_bottom_in_pane_id, scroll_to_top, scroll_to_top_in_pane_id, scroll_up,
+    scroll_up_in_pane_id, send_sigint_to_pane_id, send_sigkill_to_pane_id,
+    set_floating_pane_pinned, set_pane_agent, set_pane_agent_run, set_pane_borderless,
+    set_pane_color, set_pane_frame_style, set_pane_regex_highlights, set_pane_subtitle,
+    set_pane_title_prefix, set_self_mouse_selection_support, set_tab_projects, show_floating_panes,
+    show_pane_with_id, show_self, stack_panes, switch_tab_to, switch_tab_to_id, switch_to_mode,
+    toggle_active_tab_sync, toggle_floating_panes, toggle_focus_fullscreen,
+    toggle_focus_no_ui_fullscreen, toggle_pane_borderless, toggle_pane_embed_or_eject,
+    toggle_pane_embed_or_eject_for_pane_id, toggle_pane_frames, toggle_pane_id_fullscreen,
+    toggle_tab, undo_rename_pane, undo_rename_tab, write, write_chars, write_chars_to_pane_id,
+    write_to_pane_id,
 };
 use pane_creation::{
     open_command_pane, open_command_pane_background, open_command_pane_floating,
@@ -1507,6 +1511,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 set_floating_pane_pinned(env, pane_id, should_be_pinned)
             },
             PluginCommand::StackPanes(pane_ids) => stack_panes(env, pane_ids.into_iter().collect()),
+            PluginCommand::ArrangePanes(tree) => arrange_panes(env, tree)?,
             PluginCommand::ChangeFloatingPanesCoordinates(pane_ids_and_coordinates) => {
                 change_floating_panes_coordinates(
                     env,
