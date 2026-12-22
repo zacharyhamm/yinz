@@ -112,14 +112,24 @@ fn line_height_grows_the_cell_and_moves_the_baseline_down_by_half_the_growth() {
 
 #[test]
 fn the_text_span_holds_the_drawn_letters_and_follows_the_baseline() {
-    for size in [8.0, DEFAULT_FONT_SIZE, 27.5, 64.0] {
+    // At 30.8 the bold face reaches a pixel row higher than the regular one.
+    for size in [8.0, DEFAULT_FONT_SIZE, 27.5, 30.8, 64.0] {
         let mut stack = FontStack::embedded(size).unwrap();
         let (metrics, span) = (stack.metrics(), stack.text_span());
         assert!(span.top + span.height <= metrics.height, "{size}");
         assert!(span.height < metrics.height, "blank rows are left out");
         let (mut top, mut bottom) = (i32::MAX, i32::MIN);
-        for letter in ['A', 'Q', 'b', 'd', 'f', 'g', 'j', 'l', 'p', 'y', '0', '8'] {
-            let glyph = stack.lookup(FaceStyle::Regular, letter).unwrap();
+        // Tab titles are bold, and dots and stems of a bold face can reach higher.
+        for (style, letter) in [
+            FaceStyle::Regular,
+            FaceStyle::Bold,
+            FaceStyle::Italic,
+            FaceStyle::BoldItalic,
+        ]
+        .into_iter()
+        .flat_map(|style| "AQbdfgijlpy08".chars().map(move |letter| (style, letter)))
+        {
+            let glyph = stack.lookup(style, letter).unwrap();
             let bitmap = stack
                 .render(
                     stack.faces[glyph.font.0],

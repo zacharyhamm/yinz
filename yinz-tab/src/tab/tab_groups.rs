@@ -24,23 +24,26 @@ impl Tab {
     /// Records how many top rows the viewers' display cutouts cross and grows or shrinks the tab
     /// bar to match. A viewer whose terminal this tab does not start at the top of needs none.
     /// Like its size, a tab without viewers keeps what it has, so that switching between tabs
-    /// does not resize their panes.
+    /// does not resize their panes. A tab that was never drawn is taken to start at the top.
     pub(super) fn sync_cutout_rows(&mut self) -> Result<()> {
-        let viewers = self
-            .client_offsets
-            .iter()
-            .filter(|(client, _)| self.connected_clients.contains(client));
-        let rows = viewers.map(|(client, (_, dy))| {
-            self.mode_info
-                .get(client)
-                .and_then(|mode_info| mode_info.top_cutout)
-                .filter(|_| *dy == 0)
-                .map_or(0, |cutout| cutout.rows)
-        });
-        let Some(rows) = rows.max() else {
-            return Ok(());
-        };
-        self.cutout_rows = rows;
+        let undrawn = self.client_offsets.is_empty().then_some((0, 0));
+        let rows = self
+            .connected_clients
+            .to_vec()
+            .into_iter()
+            .filter_map(|client| {
+                let (_, dy) = self.client_offsets.get(&client).copied().or(undrawn)?;
+                let cutout = self
+                    .mode_info
+                    .get(&client)
+                    .and_then(|mode_info| mode_info.top_cutout)
+                    .filter(|_| dy == 0);
+                Some(cutout.map_or(0, |cutout| cutout.rows))
+            })
+            .max();
+        if let Some(rows) = rows {
+            self.cutout_rows = rows;
+        }
         self.sync_tab_bar_height()
     }
 
