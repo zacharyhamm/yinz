@@ -1618,29 +1618,40 @@ fn cutout_hover_clears_when_a_title_moves_a_tab_or_a_group_moves_past_the_gap() 
     let mut m = mode(false);
     m.top_cutout = Some(CutoutColumns { start: 30, end: 50 });
     bar.mode(&m);
+    // A label's column and cell. The labels are centered in tabs of any width.
+    let label = |bar: &mut Bar, rows, name| {
+        let row = bar.cells(rows, 100).remove(0);
+        let column = row.iter().position(|cell| cell.0 == name).unwrap();
+        (column, row[column].clone())
+    };
     let mut tabs = [tab(0, "A", true), tab(1, "B", false), tab(2, "C", false)];
     bar.tabs(&tabs);
-    let plain = bar.cells(1, 100)[0][18].clone();
-    assert!(bar.hover((0, 18)));
-    assert_ne!(bar.cells(1, 100)[0][18], plain);
+    let (column, plain) = label(&mut bar, 1, 'B');
+    assert!(bar.hover((0, column)));
+    assert_ne!(label(&mut bar, 1, 'B').1, plain);
     tabs[0].name = "Alpha".into();
     bar.tabs(&tabs);
-    assert_eq!(bar.cells(1, 100)[0][22], plain);
-    bar.click((0, 18), switch(2));
+    let (moved, cell) = label(&mut bar, 1, 'B');
+    assert_ne!(moved, column);
+    assert_eq!(cell, plain);
+    bar.click((0, moved), switch(2));
 
     bar.tabs(&[
         grouped(tab(0, "A", true), 0, "G"),
         grouped(tab(1, "B", false), 1, "H"),
     ]);
-    let plain = bar.cells(2, 100)[0][13].clone();
-    assert!(bar.hover((0, 13)));
-    assert_ne!(bar.cells(2, 100)[0][13], plain);
+    let (column, plain) = label(&mut bar, 2, 'H');
+    assert!(column < 30);
+    assert!(bar.hover((0, column)));
+    assert_ne!(label(&mut bar, 2, 'H').1, plain);
     m.top_cutout = Some(CutoutColumns { start: 12, end: 30 });
     bar.mode(&m);
-    assert_eq!(bar.cells(2, 100)[0][32], plain);
-    bar.click_does_nothing((0, 13));
-    bar.click((0, 32), run(Action::SwitchTabGroup { id: 1 }));
-    bar.hover((0, 32));
+    let (moved, cell) = label(&mut bar, 2, 'H');
+    assert!(moved >= 30);
+    assert_eq!(cell, plain);
+    bar.click_does_nothing((0, column));
+    bar.click((0, moved), run(Action::SwitchTabGroup { id: 1 }));
+    bar.hover((0, moved));
     m.capabilities.arrow_fonts = true;
     bar.mode(&m);
     bar.raw(2, 100);
@@ -1767,4 +1778,209 @@ fn tab_bar_forgets_a_retired_viewer_and_its_hover() {
     bar.0.update(OTHER, hover).unwrap();
     bar.retire(OTHER);
     assert_eq!(bar.0.plugin().hovered, None);
+}
+
+/// The tiles in the first row on each side of a cutout, in order, without the controls.
+fn sides_of(bar: &Bar, gap: &Range<usize>) -> [Vec<Region>; 2] {
+    let tiles = bar.regions().iter().filter(|region| {
+        region.row == 0 && matches!(region.target, Target::Tab(_) | Target::Group(_))
+    });
+    let (left, right) = tiles
+        .cloned()
+        .partition(|region| region.columns.end <= gap.start);
+    [left, right]
+}
+
+#[test]
+fn cutout_tabs_fill_both_sides_and_controls_stay_right() {
+    let mut bar = Bar::new();
+    for (arrow_fonts, grouped_tabs, scroll) in (0..8).map(|i| (i & 1 == 1, i & 2 == 2, i & 4 == 4))
+    {
+        bar.event(Event::ActivePaneScroll(scroll.then_some((2, 20))));
+        for (columns, gap) in [(127, 55..72), (100, 40..60), (160, 71..88)] {
+            let mut info = mode(arrow_fonts);
+            info.session_name = Some(SessionName::from("session"));
+            let colors = &mut info.style.colors;
+            colors.text_unselected.background = PaletteColor::EightBit(1);
+            colors.ribbon_unselected.background = PaletteColor::EightBit(2);
+            colors.ribbon_unselected.emphasis_1 = PaletteColor::EightBit(4);
+            colors.ribbon_selected.background = PaletteColor::EightBit(3);
+            info.top_cutout = Some(CutoutColumns {
+                start: gap.start,
+                end: gap.end,
+            });
+            bar.mode(&info);
+            for (count, length) in [1, 2, 3, 5, 9, 30]
+                .into_iter()
+                .flat_map(|count| (1..50).step_by(6).map(move |length| (count, length)))
+            {
+                for active in [0, count / 2, count - 1] {
+                    let tabs: Vec<_> = (0..count)
+                        .map(|index| {
+                            let tab = tab(index, &"n".repeat(length), index == active);
+                            let name = tab.name.clone();
+                            let id = if grouped_tabs { index as u32 } else { 0 };
+                            grouped(tab, id, &name)
+                        })
+                        .collect();
+                    bar.tabs(&tabs);
+                    let rows = if grouped_tabs { 2 } else { 1 };
+                    let cells = &bar.cells(rows, columns)[0];
+                    let row = text(cells);
+                    let case = format!(
+                        "{count} tabs of {length}, {active} active, {columns} columns: {row:?}"
+                    );
+                    assert!(row.chars().take(gap.end).skip(gap.start).all(|c| c == ' '));
+
+                    let groups = grouped_tabs && count > 1;
+                    let plus = if groups {
+                        Target::NewGroup
+                    } else {
+                        Target::NewTab
+                    };
+                    let regions = bar.regions();
+                    let plus = regions
+                        .iter()
+                        .find(|region| region.row == 0 && region.target == plus)
+                        .unwrap_or_else(|| panic!("no button: {case}"));
+                    let status = "[ SCROLL 2/20 ]";
+                    let end = columns - 1 - if scroll { status.len() } else { 0 };
+                    assert_eq!(plus.columns.end, end, "{case}");
+                    assert!(!scroll || row.ends_with(status), "{case}");
+
+                    let [left, right] = sides_of(&bar, &gap);
+                    assert!(!left.is_empty() || !right.is_empty(), "{case}");
+                    // No side stays empty while a tab is hidden, unless it is too short for a marker
+                    // and a tab with a shortened name.
+                    let hidden = row.contains(['←', '→']);
+                    let roomy = plus.columns.start - gap.end >= 24;
+                    assert!(
+                        !hidden || !roomy || (!left.is_empty() && !right.is_empty()),
+                        "{case}"
+                    );
+                    assert!(
+                        right.is_empty() || right[0].columns.start == gap.end,
+                        "{case}"
+                    );
+                    for (tiles, end) in [(left, gap.start), (right, plus.columns.start)] {
+                        assert!(
+                            tiles
+                                .windows(2)
+                                .all(|pair| pair[0].columns.end == pair[1].columns.start),
+                            "{case}"
+                        );
+                        // A marker on its own keeps its width.
+                        let marker = |region: &Region| {
+                            text(&cells[region.columns.clone()]).contains(['←', '→'])
+                        };
+                        if tiles.iter().all(marker) {
+                            continue;
+                        }
+                        let Some((last, others)) = tiles.split_last() else {
+                            continue;
+                        };
+                        assert_eq!(last.columns.end, end, "{case}");
+                        if arrow_fonts {
+                            continue;
+                        }
+                        // An arrow in its own background color is not visible.
+                        let arrow = |region: &Region| cells[region.columns.end - 1].clone();
+                        let flat = |cell: &Cell| {
+                            let colors = cell.1.trim_end_matches('m');
+                            let (text, background) = colors.split_once(";48;").unwrap();
+                            text.strip_prefix("38;") == Some(background)
+                        };
+                        assert_eq!(arrow(last).0, ARROW, "{case}");
+                        assert!(flat(&arrow(last)), "{case}");
+                        assert!(others.iter().all(|tile| !flat(&arrow(tile))), "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cutout_hints_wider_than_the_right_side_give_way() {
+    let mut bar = Bar::new();
+    bar.tabs(&[tab(0, "A", true), tab(1, "B", false)]);
+    bar.mode(&cutout(55, 72));
+    bar.event(Event::ActivePaneScroll(Some((2, 20))));
+    let hint = |text: &str| StyledText {
+        text: text.into(),
+        indices: vec![],
+    };
+    let (long, short) = ("L".repeat(60), "S".repeat(40));
+    for (versions, shown) in [
+        (vec![&long, &short], short.as_str()),
+        (vec![&long], "[ SCROLL 2/20 ]"),
+    ] {
+        bar.0
+            .expect(
+                PluginCommand::SetTimeout(FractionalSeconds::new(5.0)),
+                TypedReply::Unit(()),
+            )
+            .unwrap();
+        bar.event(Event::HintText(
+            versions
+                .iter()
+                .map(|text| (text.len(), hint(text)))
+                .collect(),
+        ));
+        let row = &bar.render(1, 127)[0];
+        assert_eq!(row.find(shown), Some(126 - shown.len()), "{row}");
+        assert_eq!(bar.at(Target::NewTab).1.end, 126 - shown.len());
+        assert!(!row.contains("LLL"), "{row}");
+    }
+}
+
+#[test]
+fn cutout_shortens_a_long_first_tab_to_use_the_left_side() {
+    let mut bar = Bar::new();
+    let long = "a-long-name-that-does-not-fit-on-the-left";
+    bar.mode(&cutout(30, 47));
+    bar.tabs(&[tab(0, long, false), tab(1, "second", true)]);
+    let row = &bar.render(1, 127)[0];
+    let left: String = row.chars().take(30).collect();
+    assert!(
+        left.contains(" a-long-name-that") && left.contains('…'),
+        "{row}"
+    );
+    assert_eq!(bar.at(Target::Tab(0)), (0, 10..30));
+    assert_eq!(bar.start(Target::Tab(1)), (0, 47));
+    // On its own it keeps its whole name on the wider side.
+    bar.tabs(&[tab(0, long, true)]);
+    assert!(bar.render(1, 127)[0][47..].contains(long));
+}
+
+#[test]
+fn cutout_widened_tabs_react_across_their_whole_width() {
+    let mut bar = Bar::new();
+    let mut info = cutout(55, 72);
+    info.capabilities.arrow_fonts = false;
+    bar.mode(&info);
+    let long = "n".repeat(20);
+    bar.tabs(&[
+        tab(0, &long, true),
+        tab(1, "B", false),
+        tab(2, &long, false),
+        tab(3, "D", false),
+    ]);
+    bar.raw(1, 127);
+    for (index, end) in [(1, 55), (3, bar.start(Target::NewTab).1)] {
+        let (_, columns) = bar.at(Target::Tab(index));
+        assert_eq!(columns.end, end);
+        assert!(columns.len() > 6);
+        for column in [columns.start, columns.end - 1] {
+            bar.click((0, column), switch(index as u32 + 1));
+            assert!(bar.hover((0, column)));
+            bar.raw(1, 127);
+            assert_eq!(bar.0.plugin().hovered, Some(Target::Tab(index)));
+            assert!(bar.hover((0, 60)));
+            bar.raw(1, 127);
+        }
+    }
+    for column in 55..72 {
+        bar.click_does_nothing((0, column));
+    }
 }
