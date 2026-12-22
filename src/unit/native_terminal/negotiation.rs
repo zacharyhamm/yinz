@@ -2680,10 +2680,14 @@ fn native_media_portable_withheld_acks_defer_replacement_within_budget() {
 /// The only viewer of a session reads every frame but withholds its ACKs. The session stops
 /// sending once the window is full, however long the pane keeps printing, and the ACK brings
 /// the final content.
+///
+/// How many bytes fill the window depends on how fast the earlier ACKs were, so this fills it
+/// by frame count.
 #[test]
 fn native_window_holds_back_a_sole_viewer_until_it_acknowledges() {
     const WINDOW_FRAMES: usize = 4;
-    const WINDOW_BYTES: usize = 32 * 1024;
+    /// No window holds fewer bytes than this.
+    const MIN_WINDOW_BYTES: usize = 32 * 1024;
     let fixture = start_images("ticks");
     let (mut viewer, _) = PortableViewer::attach(&fixture);
     viewer.send(Client::TerminalPixelDimensions {
@@ -2727,15 +2731,17 @@ fn native_window_holds_back_a_sole_viewer_until_it_acknowledges() {
     viewer.ack(viewer.last);
     let mut unacked: Vec<Carried> = Vec::new();
     let bytes = |frames: &[Carried]| frames.iter().map(|frame| frame.len).sum::<usize>();
-    while unacked.len() < WINDOW_FRAMES && bytes(&unacked) < WINDOW_BYTES {
+    while unacked.len() < WINDOW_FRAMES {
+        if bytes(&unacked) >= MIN_WINDOW_BYTES {
+            // The window may be full already. Start again with nothing outstanding.
+            viewer.ack(viewer.last);
+            unacked.clear();
+        }
         tick();
         unacked.extend(viewer.roundtrip());
     }
-    let (last, earlier) = unacked.split_last().unwrap();
-    assert!(
-        earlier.len() < WINDOW_FRAMES && bytes(earlier) < WINDOW_BYTES,
-        "{unacked:?}"
-    );
+    assert_eq!(unacked.len(), WINDOW_FRAMES, "{unacked:?}");
+    let last = unacked.last().unwrap();
     let mut marker = String::new();
     for _ in 0..3 {
         marker = tick();

@@ -149,7 +149,8 @@ impl Screen {
             .is_some_and(|backlog| backlog.queued_renders >= MAX_QUEUED_RENDERS)
     }
 
-    /// Whether a native client has as many unacknowledged frames as it may. ANSI clients,
+    /// Whether a native client has as many unacknowledged frames, or bytes of them, as it may.
+    /// The byte limit follows its ACK round trips, so an ACK can also raise it. ANSI clients,
     /// watchers and pane subscribers send no ACKs and have no window.
     pub(super) fn native_window_is_full(&self, client: ClientId) -> bool {
         self.core

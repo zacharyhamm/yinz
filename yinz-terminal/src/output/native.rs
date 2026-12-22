@@ -2,6 +2,7 @@
 use super::*;
 use crate::panes::terminal_character::{AnsiStyledUnderline, NamedColor};
 use std::collections::{BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 use yinz_runtime::native_media::{
     MediaBudget, MediaFile, MediaLease, MediaRoot, MediaUsage, Refusal, PORTABLE_FRAME_MEDIA_BYTES,
     SHARED_MEDIA_MIN_BYTES,
@@ -17,9 +18,50 @@ mod pane_grid;
 /// A client with this many frames it has not acknowledged gets no more until it does.
 pub(super) const MAX_UNACKED_FRAMES: usize = 4;
 
-/// A client with this many encoded frame bytes it has not acknowledged gets no more until it
-/// does. Checked before a frame is built, so the frame that crosses it is still sent.
-pub(super) const MAX_UNACKED_FRAME_BYTES: usize = 32 * 1024;
+/// A client may have at least this many encoded frame bytes unacknowledged, however slow its
+/// ACKs are. Its limit starts here.
+pub(super) const MIN_WINDOW_BYTES: usize = 32 * 1024;
+
+/// And at most this many, however fast they are. A Kitty upload of this size becomes a chunked
+/// transfer, so a frame that carries a whole transfer fills the window by itself.
+pub(super) const MAX_WINDOW_BYTES: usize = 256 * 1024;
+const _: () = assert!(MAX_WINDOW_BYTES == SHARED_MEDIA_MIN_BYTES);
+
+/// How long the unacknowledged bytes should take to reach the client and be acknowledged. New
+/// content, such as the prompt after a Ctrl-C, waits behind them.
+const WINDOW_TARGET: Duration = Duration::from_millis(200);
+
+/// A frame the client has not acknowledged.
+struct UnackedFrame {
+    seq: u64,
+    len: usize,
+    /// Encoded bytes unacknowledged once this frame was sent, its own included.
+    outstanding: usize,
+    sent: Instant,
+}
+
+/// How many encoded frame bytes a client may have unacknowledged.
+pub(super) struct WindowBytes(pub(super) usize);
+
+impl Default for WindowBytes {
+    fn default() -> Self {
+        Self(MIN_WINDOW_BYTES)
+    }
+}
+
+impl WindowBytes {
+    /// The bytes acknowledged in `WINDOW_TARGET` at the rate just seen. Whatever was
+    /// `outstanding` when a frame was sent is acknowledged by the time that frame is, `elapsed`
+    /// later.
+    fn acknowledged(outstanding: usize, elapsed: Duration) -> Self {
+        let scaled = (outstanding as u128)
+            .saturating_mul(WINDOW_TARGET.as_nanos())
+            .checked_div(elapsed.as_nanos())
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .unwrap_or(usize::MAX);
+        Self(scaled.clamp(MIN_WINDOW_BYTES, MAX_WINDOW_BYTES))
+    }
+}
 
 #[derive(Default)]
 pub struct NativeRenderState {
@@ -30,10 +72,17 @@ pub struct NativeRenderState {
     budget: Option<MediaBudget>,
     pub seq: u64,
     pub acknowledged: u64,
-    /// Sequence and encoded length of the newest frames the client has not acknowledged, in
-    /// frame order. At most `MAX_UNACKED_FRAMES`: that many fill the window whatever their
-    /// size, and with fewer outstanding every one of them is here.
-    unacked_frames: VecDeque<(u64, usize)>,
+    /// The newest frames the client has not acknowledged, in frame order. At most
+    /// `MAX_UNACKED_FRAMES`: that many fill the window whatever their size, and with fewer
+    /// outstanding every one of them is here.
+    unacked_frames: VecDeque<UnackedFrame>,
+    /// A client with this many encoded frame bytes it has not acknowledged gets no more until
+    /// it does. Checked before a frame is built, so the frame that crosses it is still sent.
+    /// Set by each ACK that covers a recorded frame, from the newest one it covers.
+    pub(super) window_bytes: WindowBytes,
+    /// The time frames are sent and acknowledged at, instead of the clock.
+    #[cfg(any(test, feature = "native-update-test-support"))]
+    test_now: Option<Instant>,
     /// Media the client may still be using, each released by the ACK of its frame.
     media: Vec<(u64, Retained)>,
     /// Panes whose image this viewer's budget refused, retried after a releasing ACK.
@@ -941,19 +990,40 @@ impl NativeRenderState {
     /// nothing outstanding, so one frame of any size can always go.
     pub fn window_is_full(&self) -> bool {
         self.unacked_frames.len() >= MAX_UNACKED_FRAMES
-            || self
-                .unacked_frames
-                .iter()
-                .map(|(_, len)| len)
-                .sum::<usize>()
-                >= MAX_UNACKED_FRAME_BYTES
+            || self.unacked_frame_bytes() >= self.window_bytes.0
+    }
+
+    fn unacked_frame_bytes(&self) -> usize {
+        self.unacked_frames.iter().map(|frame| frame.len).sum()
+    }
+
+    /// The time a frame is sent or acknowledged at.
+    fn now(&self) -> Instant {
+        #[cfg(any(test, feature = "native-update-test-support"))]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        Instant::now()
+    }
+
+    /// Send and acknowledge frames at `now` until the next call, so a test decides how long an
+    /// ACK took. Set it before the first frame and only move it forward.
+    #[cfg(any(test, feature = "native-update-test-support"))]
+    #[doc(hidden)]
+    pub fn set_test_now(&mut self, now: Instant) {
+        self.test_now = Some(now);
     }
 
     fn record_frame(&mut self, len: usize) {
         if self.unacked_frames.len() == MAX_UNACKED_FRAMES {
             self.unacked_frames.pop_front();
         }
-        self.unacked_frames.push_back((self.seq, len));
+        self.unacked_frames.push_back(UnackedFrame {
+            seq: self.seq,
+            len,
+            outstanding: self.unacked_frame_bytes() + len,
+            sent: self.now(),
+        });
     }
 
     fn chunked(&self) -> bool {
@@ -981,7 +1051,7 @@ impl NativeRenderState {
             }
         }
         self.unacked_chunks.retain(|(seq, _)| *seq <= high);
-        self.unacked_frames.retain(|(seq, _)| *seq <= high);
+        self.unacked_frames.retain(|frame| frame.seq <= high);
         self.chunk_frame = None;
         self.deferred_panes.clear();
         self.released_unretained = false;
@@ -1277,8 +1347,14 @@ impl NativeRenderState {
                 .is_some_and(|frame| previous < frame && frame <= self.acknowledged);
         self.unacked_chunks
             .retain(|(frame, _)| *frame > self.acknowledged);
-        self.unacked_frames
-            .retain(|(frame, _)| *frame > self.acknowledged);
+        let covered = self
+            .unacked_frames
+            .partition_point(|frame| frame.seq <= self.acknowledged);
+        let newest = self.unacked_frames.drain(..covered).next_back();
+        if let Some(newest) = newest {
+            let elapsed = self.now().saturating_duration_since(newest.sent);
+            self.window_bytes = WindowBytes::acknowledged(newest.outstanding, elapsed);
+        }
         let retained = self.media.len();
         self.media.retain(|(frame, _)| *frame > self.acknowledged);
         let released = self.media.len() < retained;

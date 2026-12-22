@@ -2230,20 +2230,56 @@ fn native_resume_pane_association_tracks_clipped_geometry_and_negotiation() {
 }
 
 mod frame_window {
-    use super::super::super::native::{MAX_UNACKED_FRAMES, MAX_UNACKED_FRAME_BYTES};
+    use super::super::super::native::{MAX_UNACKED_FRAMES, MAX_WINDOW_BYTES, MIN_WINDOW_BYTES};
     use super::*;
+    use std::time::{Duration, Instant};
 
     const CLIENT: ClientId = ClientId::new(1);
 
-    struct Sender(HashMap<ClientId, NativeRenderState>);
+    /// A round trip that leaves the byte limit at its floor for anything these tests send.
+    const SLOW: Duration = Duration::from_secs(10);
+    const MS: Duration = Duration::from_millis(1);
+
+    /// Sends and acknowledges at instants the test sets, so scheduling cannot change how long
+    /// an ACK took.
+    struct Sender {
+        states: HashMap<ClientId, NativeRenderState>,
+        now: Instant,
+    }
 
     impl Sender {
         fn new() -> Self {
-            Sender(HashMap::from([(CLIENT, NativeRenderState::default())]))
+            let mut sender = Sender {
+                states: HashMap::from([(CLIENT, NativeRenderState::default())]),
+                now: Instant::now(),
+            };
+            sender.wait(Duration::ZERO);
+            sender
         }
 
         fn state(&mut self) -> &mut NativeRenderState {
-            self.0.get_mut(&CLIENT).unwrap()
+            self.states.get_mut(&CLIENT).unwrap()
+        }
+
+        /// Lets `time` pass.
+        fn wait(&mut self, time: Duration) {
+            self.now += time;
+            let now = self.now;
+            self.state().set_test_now(now);
+        }
+
+        /// Acknowledges `seq` once `time` more has passed.
+        fn ack_after(&mut self, time: Duration, seq: u64) {
+            self.wait(time);
+            self.state().acknowledge(seq);
+        }
+
+        fn ack(&mut self, seq: u64) {
+            self.ack_after(SLOW, seq);
+        }
+
+        fn limit(&self) -> usize {
+            self.states[&CLIENT].window_bytes.0
         }
 
         /// Sends a frame with `rows` rows of 100 cells and returns its encoded length.
@@ -2253,11 +2289,12 @@ mod frame_window {
                 .map(|y| CharacterChunk::new(vec![TerminalCharacter::new('x'); 100], 0, y))
                 .collect();
             output.client_character_chunks.insert(CLIENT, chunks);
-            output.serialize_native(&mut self.0, &HashMap::new(), &HashMap::new())[&CLIENT].len()
+            output.serialize_native(&mut self.states, &HashMap::new(), &HashMap::new())[&CLIENT]
+                .len()
         }
 
         fn is_full(&self) -> bool {
-            self.0[&CLIENT].window_is_full()
+            self.states[&CLIENT].window_is_full()
         }
     }
 
@@ -2270,13 +2307,13 @@ mod frame_window {
             bytes += sender.send(1);
             assert_eq!(sender.is_full(), sent == MAX_UNACKED_FRAMES, "{sent} sent");
         }
-        assert!(bytes < MAX_UNACKED_FRAME_BYTES, "only the count filled it");
+        assert!(bytes < MIN_WINDOW_BYTES, "only the count filled it");
         // One acknowledged frame makes room for one more.
-        sender.state().acknowledge(1);
+        sender.ack(1);
         assert!(!sender.is_full());
         sender.send(1);
         assert!(sender.is_full());
-        sender.state().acknowledge(5);
+        sender.ack(5);
         assert!(!sender.is_full());
     }
 
@@ -2284,29 +2321,29 @@ mod frame_window {
     fn native_frame_window_fills_at_the_byte_limit() {
         let mut sender = Sender::new();
         let mut lengths = vec![];
-        while lengths.iter().sum::<usize>() < MAX_UNACKED_FRAME_BYTES {
+        while lengths.iter().sum::<usize>() < MIN_WINDOW_BYTES {
             assert!(!sender.is_full(), "{lengths:?}");
             lengths.push(sender.send(6));
         }
         assert!(sender.is_full());
         assert!((2..MAX_UNACKED_FRAMES).contains(&lengths.len()));
-        sender.state().acknowledge(1);
+        sender.ack(1);
         assert!(!sender.is_full(), "{lengths:?}");
     }
 
     #[test]
     fn native_frame_window_admits_one_frame_of_any_size() {
         let mut sender = Sender::new();
-        assert!(sender.send(40) > MAX_UNACKED_FRAME_BYTES);
+        assert!(sender.send(40) > MIN_WINDOW_BYTES);
         assert!(sender.is_full());
-        sender.state().acknowledge(1);
+        sender.ack(1);
         assert!(!sender.is_full());
         // A partial ACK that leaves an oversized frame outstanding does not reopen it.
         sender.send(1);
         sender.send(40);
-        sender.state().acknowledge(2);
+        sender.ack(2);
         assert!(sender.is_full());
-        sender.state().acknowledge(3);
+        sender.ack(3);
         assert!(!sender.is_full());
     }
 
@@ -2314,15 +2351,15 @@ mod frame_window {
     fn native_frame_window_ignores_stale_duplicate_and_future_acks() {
         let mut sender = Sender::new();
         sender.send(1);
-        sender.state().acknowledge(1);
+        sender.ack(1);
         for _ in 0..MAX_UNACKED_FRAMES {
             sender.send(1);
         }
         for seq in [0, 1, 6, u64::MAX] {
-            sender.state().acknowledge(seq);
+            sender.ack(seq);
             assert!(sender.is_full(), "ACK {seq}");
         }
-        sender.state().acknowledge(2);
+        sender.ack(2);
         assert!(!sender.is_full());
     }
 
@@ -2336,16 +2373,16 @@ mod frame_window {
             sender.send(1);
         }
         for (seq, full) in [(1, true), (6, true), (7, false), (10, false)] {
-            sender.state().acknowledge(seq);
+            sender.ack(seq);
             assert_eq!(sender.is_full(), full, "ACK {seq}");
         }
         // An oversized frame among the newest still counts after the older ones are gone.
         for rows in [1, 1, 1, 1, 40, 1] {
             sender.send(rows);
         }
-        sender.state().acknowledge(14);
+        sender.ack(14);
         assert!(sender.is_full());
-        sender.state().acknowledge(15);
+        sender.ack(15);
         assert!(!sender.is_full());
     }
 
@@ -2357,7 +2394,7 @@ mod frame_window {
         }
         sender.state().retain_prefix(2);
         assert!(!sender.is_full());
-        sender.state().acknowledge(2);
+        sender.ack(2);
         assert!(!sender.is_full());
         // The window counts what is recorded, not `seq - acknowledged`: a resumed legacy
         // client restores its sequence with nothing acknowledged.
@@ -2369,6 +2406,97 @@ mod frame_window {
             resumed.send(1);
         }
         assert!(resumed.is_full());
+    }
+
+    #[test]
+    fn native_frame_window_bytes_follow_the_ack_round_trip() {
+        let mut sender = Sender::new();
+        assert_eq!(sender.limit(), MIN_WINDOW_BYTES);
+        // 10 rows are 20 KB: twice what arrived in 100 ms fits in 200 ms.
+        let len = sender.send(10);
+        sender.ack_after(100 * MS, 1);
+        assert_eq!(sender.limit(), 2 * len);
+        assert!(2 * len > MIN_WINDOW_BYTES);
+        // The window admits frames up to the new limit.
+        assert!(sender.send(10) + sender.send(8) > MIN_WINDOW_BYTES);
+        assert!(!sender.is_full());
+        sender.send(3);
+        assert!(sender.is_full());
+        // A slow ACK returns it to the floor.
+        sender.ack(4);
+        assert_eq!(sender.limit(), MIN_WINDOW_BYTES);
+        assert!(!sender.is_full());
+        // At exactly the target round trip, what was outstanding is the limit.
+        let len = sender.send(40);
+        sender.ack_after(200 * MS, 5);
+        assert_eq!(sender.limit(), len);
+    }
+
+    #[test]
+    fn native_frame_window_bytes_stay_within_their_floor_and_ceiling() {
+        let mut sender = Sender::new();
+        let len = sender.send(40);
+        sender.ack_after(SLOW, 1);
+        assert_eq!(sender.limit(), MIN_WINDOW_BYTES);
+        sender.send(40);
+        sender.ack_after(50 * MS, 2);
+        assert!(4 * len > MAX_WINDOW_BYTES);
+        assert_eq!(sender.limit(), MAX_WINDOW_BYTES);
+        // An ACK in no measurable time.
+        sender.send(1);
+        sender.ack_after(SLOW, 3);
+        assert_eq!(sender.limit(), MIN_WINDOW_BYTES);
+        sender.send(1);
+        sender.ack_after(Duration::ZERO, 4);
+        assert_eq!(sender.limit(), MAX_WINDOW_BYTES);
+        // Small frames show no more than the rate they were sent at.
+        sender.send(1);
+        sender.ack_after(50 * MS, 5);
+        assert_eq!(sender.limit(), MIN_WINDOW_BYTES);
+    }
+
+    #[test]
+    fn native_frame_window_bytes_come_from_the_newest_frame_an_ack_covers() {
+        let mut sender = Sender::new();
+        let older = sender.send(20);
+        sender.wait(60 * MS);
+        let newer = sender.send(10);
+        sender.wait(20 * MS);
+        let third = sender.send(1);
+        // Frame 2 left 100 ms before this ACK, with both frames outstanding.
+        sender.ack_after(80 * MS, 2);
+        assert_eq!(sender.limit(), 2 * (older + newer));
+        // Frame 1 no longer counts towards what frame 4 found outstanding.
+        let last = sender.send(20);
+        sender.ack_after(100 * MS, 4);
+        assert_eq!(sender.limit(), 2 * (third + last));
+    }
+
+    #[test]
+    fn native_frame_window_bytes_ignore_acks_that_cover_no_recorded_frame() {
+        let mut sender = Sender::new();
+        let len = sender.send(20);
+        sender.ack_after(150 * MS, 1);
+        let limit = len * 200 / 150;
+        assert_eq!(sender.limit(), limit);
+        assert!((MIN_WINDOW_BYTES + 1..MAX_WINDOW_BYTES).contains(&limit));
+        for seq in [0, 1, 2, u64::MAX] {
+            sender.ack_after(MS, seq);
+            assert_eq!(sender.limit(), limit, "ACK {seq} with nothing outstanding");
+        }
+        sender.send(1);
+        for seq in [0, 1, 3, u64::MAX] {
+            sender.ack_after(MS, seq);
+            assert_eq!(sender.limit(), limit, "ACK {seq} with frame 2 outstanding");
+        }
+        // Frames above a retained prefix never reached the client.
+        let mut sealed = Sender::new();
+        let kept = sealed.send(20);
+        sealed.wait(90 * MS);
+        sealed.send(40);
+        sealed.state().retain_prefix(1);
+        sealed.ack_after(10 * MS, 1);
+        assert_eq!(sealed.limit(), 2 * kept);
     }
 }
 

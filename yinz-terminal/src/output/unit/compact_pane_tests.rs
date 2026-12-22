@@ -2,6 +2,7 @@
 //! to the frame's cells.
 use super::super::native::ChosenTextSize;
 use super::super::*;
+use std::time::{Duration, Instant};
 use yinz_types::data::PaletteColor;
 use yinz_types::internal_ids::PluginId;
 use yinz_types::render_negotiation as caps;
@@ -27,13 +28,17 @@ struct Scene {
     popup: Option<PaneRect>,
     cursor: Option<(PaneId, (usize, usize))>,
     links: Rc<RefCell<LinkHandler>>,
+    /// When frames are sent and acknowledged.
+    now: Instant,
     /// The link table a window has after the last frame.
     shown_links: HashMap<u8, String>,
 }
 
 impl Scene {
     fn new(size: Size, panes: Vec<(PaneId, PaneRect, u8)>) -> Self {
+        let now = Instant::now();
         let mut state = NativeRenderState::default();
+        state.set_test_now(now);
         state.agreement.features |= caps::PANE_GRIDS | caps::LINKS | caps::GEOMETRY;
         let mut scene = Self {
             states: HashMap::from([(CLIENT, state)]),
@@ -44,6 +49,7 @@ impl Scene {
             popup: None,
             cursor: None,
             links: Rc::new(RefCell::new(LinkHandler::new())),
+            now,
             shown_links: HashMap::new(),
         };
         let first = scene.frame(&[]);
@@ -61,6 +67,16 @@ impl Scene {
 
     fn state(&mut self) -> &mut NativeRenderState {
         self.states.get_mut(&CLIENT).unwrap()
+    }
+
+    /// Acknowledges every frame after ten seconds, which leaves the frame window's byte limit
+    /// at its floor.
+    fn ack_slowly(&mut self) {
+        self.now += Duration::from_secs(10);
+        let now = self.now;
+        let state = self.state();
+        state.set_test_now(now);
+        state.acknowledge(state.seq);
     }
 
     /// One pass that submits these chunks, given in each pane's own cells.
@@ -485,14 +501,12 @@ fn compact_pane_replacement_alone_can_fill_the_frame_window() {
         Size { cols: 80, rows: 24 },
         vec![(pane(1), bare(0, 0, 80, 24), 0)],
     );
-    let seq = scene.state().seq;
-    scene.state().acknowledge(seq);
+    scene.ack_slowly();
     assert!(!scene.state().window_is_full());
     let grids = scene.frame(&full(pane(1), (160, 48), 'a'));
     assert_eq!(grids.panes[0].cells.len(), 160 * 48);
     assert!(scene.state().window_is_full());
-    let seq = scene.state().seq;
-    scene.state().acknowledge(seq);
+    scene.ack_slowly();
     assert!(!scene.state().window_is_full());
 }
 

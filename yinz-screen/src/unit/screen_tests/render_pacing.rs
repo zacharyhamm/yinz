@@ -2011,6 +2011,7 @@ mod native_window {
     use super::super::capabilities::native_shifts::Rebuilt;
     use super::*;
     use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use std::time::{Duration, Instant};
     use yinz_types::render_negotiation::{Offer, Request};
 
     const WINDOW_FRAMES: u64 = 4;
@@ -2028,16 +2029,27 @@ mod native_window {
         paced: PacedScreen,
         state: EventLoopState,
         viewers: HashMap<ClientId, Rebuilt>,
+        /// When frames are sent and acknowledged. Only an ACK moves it, by `round_trip`, so
+        /// scheduling cannot change how long an ACK took.
+        now: Instant,
+        round_trip: Duration,
     }
 
     impl Session {
-        /// One native client that has acknowledged its first full repaint.
-        fn new(negotiated: bool) -> Self {
-            let mut session = Session {
+        fn unattached() -> Self {
+            Session {
                 paced: screen_with_backlog(),
                 state: EventLoopState::default(),
                 viewers: HashMap::new(),
-            };
+                now: Instant::now(),
+                // Slow enough to leave the byte limit at its floor for anything sent here.
+                round_trip: Duration::from_secs(10),
+            }
+        }
+
+        /// One native client that has acknowledged its first full repaint.
+        fn new(negotiated: bool) -> Self {
+            let mut session = Session::unattached();
             if negotiated {
                 session.negotiate(CLIENT);
             } else {
@@ -2073,9 +2085,19 @@ mod native_window {
                     .unwrap()
                     .is_continue()
             );
+            // The instruction may have created a stream, which has yet to send a frame.
+            self.set_clocks();
+        }
+
+        fn set_clocks(&mut self) {
+            for state in self.paced.screen.core.native_render_clients.values_mut() {
+                state.set_test_now(self.now);
+            }
         }
 
         fn ack(&mut self, client_id: ClientId, seq: u64) {
+            self.now += self.round_trip;
+            self.set_clocks();
             self.instruct(ScreenInstruction::RenderFrameAck { client_id, seq });
         }
 
@@ -2275,6 +2297,33 @@ mod native_window {
         assert_eq!(session.renders_requested(), 1);
         session.render().only(CLIENT);
         assert!(session.text(CLIENT).contains("over the byte limit"));
+    }
+
+    /// The repaint left outstanding fills the window at its lowest byte limit. A fast ACK raises
+    /// the limit past it, which must resume the deferred render without another wake-up.
+    #[test]
+    fn a_fast_ack_raises_the_byte_limit_and_resumes_a_deferred_render_once() {
+        for (round_trip, resumed) in [(Duration::from_millis(50), 1), (Duration::from_secs(10), 0)]
+        {
+            let mut session = Session::new(true);
+            session.print_rows(9, 'a');
+            let first = session.render().only(CLIENT);
+            session.paced.screen.force_client_repaint(CLIENT);
+            let repaint = session.render().only(CLIENT);
+            assert!((WINDOW_BYTES..4 * first.len).contains(&repaint.len));
+            session.renders_requested();
+            session.print_deferred("behind the repaint");
+            session.round_trip = round_trip;
+            session.ack(CLIENT, first.seq);
+            assert_eq!(session.renders_requested(), resumed, "{round_trip:?}");
+            let rendered = session.render();
+            assert_eq!(rendered.native(CLIENT).len(), resumed, "{round_trip:?}");
+            let text = session.text(CLIENT);
+            assert_eq!(text.contains("behind the repaint"), resumed == 1, "{text}");
+            // The same ACK again resumes nothing.
+            session.ack(CLIENT, first.seq);
+            assert_eq!(session.renders_requested(), 0, "{round_trip:?}");
+        }
     }
 
     #[test]
@@ -2503,11 +2552,7 @@ mod native_window {
     #[test]
     fn a_permission_modal_over_a_behind_ansi_client_is_unchanged() {
         for closed in [false, true] {
-            let mut session = Session {
-                paced: screen_with_backlog(),
-                state: EventLoopState::default(),
-                viewers: HashMap::new(),
-            };
+            let mut session = Session::unattached();
             session.render();
             session.set_writer(CLIENT, 1);
             open_modal(&mut session);
