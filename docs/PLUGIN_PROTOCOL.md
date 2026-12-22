@@ -1032,9 +1032,9 @@ interface ModeInfo {
   session_name: string | null; editor: string | null; shell: string | null; currently_marking_pane_group: boolean | null;
   pane_frame_style: PaneFrameStyle | null; session_dimmed: boolean | null; session_ancestry: string[]; host_fullscreen: boolean | null;
   nested_ascend_keys: KeyWithModifier[]; session_ascended: boolean | null; nested_descend_keys: KeyWithModifier[];
-  // Columns of this pane's first row behind the rendering client's display cutout (a camera
+  // Columns of this pane's top `rows` rows behind the rendering client's display cutout (a camera
   // notch), in the pane's own columns. Present only for a pane in the screen's top row.
-  top_cutout?: {start: Integer; end: Integer};
+  top_cutout?: {start: Integer; end: Integer; rows: Integer};
 }
 
 interface SessionInfo {

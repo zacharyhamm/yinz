@@ -485,6 +485,8 @@ pub struct Tab {
     pane_frame_style: PaneFrameStyle,
     auto_layout: bool,
     tab_group_count: usize,
+    /// How many top rows the viewers' display cutouts cross, as of the last frame.
+    cutout_rows: usize,
     pending_vte_events: HashMap<TerminalId, Vec<VteBytes>>,
     /// The pane each client's left-button gesture started in, until that client releases. Keyed
     /// by client so one client's drag can neither move nor end another's. Tests read it through
@@ -760,6 +762,7 @@ impl Tab {
             pane_frame_style,
             auto_layout,
             tab_group_count: 1,
+            cutout_rows: 0,
             pending_vte_events: HashMap::new(),
             connected_clients,
             selecting_with_mouse_in_pane: HashMap::new(),
@@ -1436,7 +1439,7 @@ impl Tab {
     }
 
     /// The part of `client_id`'s top-row cutout that falls in plugin `plugin_id`'s
-    /// first row, in the pane's own columns. A client's `ModeInfo` here holds its
+    /// top rows, in the pane's own columns. A client's `ModeInfo` here holds its
     /// cutout in its terminal's columns, where this tab may be centred; only a pane
     /// whose content starts on the terminal's top row overlaps it. Every
     /// `ModeUpdate` a plugin pane receives carries this value instead of the
@@ -1456,7 +1459,11 @@ impl Tab {
         if dy + pane.get_content_y() != 0 {
             return None;
         }
-        cutout.within(dx + pane.get_content_x(), pane.get_content_columns())
+        let cutout = cutout.within(dx + pane.get_content_x(), pane.get_content_columns())?;
+        Some(yinz_types::data::CutoutColumns {
+            rows: cutout.rows.min(pane.get_content_rows().max(1)),
+            ..cutout
+        })
     }
 
     /// Records where this tab starts in `client_id`'s terminal and, when that or a layout
@@ -1469,6 +1476,7 @@ impl Tab {
             return Ok(());
         }
         self.client_offsets.insert(client_id, offset);
+        self.sync_cutout_rows()?;
         let has_cutout = self
             .mode_info
             .get(&client_id)
@@ -3125,8 +3133,8 @@ impl Tab {
             let _ = self.relayout_tiled_panes(false);
         }
         // The screen's ResizeCache flushes once chrome and pane geometry have both settled.
-        let group_count = self.visible_tab_group_count();
-        self.tiled_panes.resize_tab_bar(group_count).non_fatal();
+        let rows = self.tab_bar_rows();
+        self.tiled_panes.resize_tab_bar(rows).non_fatal();
         self.set_should_clear_display_before_rendering();
         let caching_resizes = self
             .senders

@@ -861,7 +861,11 @@ fn test_client_messages() {
     });
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout { columns: None });
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout {
-        columns: Some(yinz_types::data::CutoutColumns { start: 55, end: 72 }),
+        columns: Some(yinz_types::data::CutoutColumns {
+            start: 55,
+            end: 72,
+            rows: 2
+        }),
     });
     test_client_roundtrip!(ClientToServerMsg::TerminalPixelDimensions {
         pixel_dimensions: PixelDimensions {
@@ -7114,20 +7118,37 @@ fn notify_if_yielded_agent_control_roundtrip() {
 }
 
 #[test]
-fn an_empty_top_row_cutout_is_rejected() {
+fn a_top_row_cutout_covers_a_row_by_default_and_must_not_be_empty() {
     use crate::client_server_contract::client_server_contract::{
         client_to_server_msg, ClientToServerMsg as ProtoClientToServerMsg, CutoutColumnsMsg,
         TopRowCutoutMsg,
     };
-    let message = ProtoClientToServerMsg {
-        message: Some(client_to_server_msg::Message::TopRowCutout(
-            TopRowCutoutMsg {
-                columns: Some(CutoutColumnsMsg { start: 9, end: 9 }),
-            },
-        )),
-        ..Default::default()
+    let decode = |start, end| {
+        ClientToServerMsg::try_from(ProtoClientToServerMsg {
+            message: Some(client_to_server_msg::Message::TopRowCutout(
+                TopRowCutoutMsg {
+                    // Windows from before `rows` leave it out, which decodes as 0.
+                    columns: Some(CutoutColumnsMsg {
+                        start,
+                        end,
+                        rows: 0,
+                    }),
+                },
+            )),
+            ..Default::default()
+        })
     };
-    assert!(ClientToServerMsg::try_from(message).is_err());
+    assert!(decode(9, 9).is_err());
+    assert_eq!(
+        decode(9, 12).unwrap(),
+        ClientToServerMsg::TopRowCutout {
+            columns: Some(yinz_types::data::CutoutColumns {
+                start: 9,
+                end: 12,
+                rows: 1,
+            }),
+        }
+    );
 }
 
 #[test]

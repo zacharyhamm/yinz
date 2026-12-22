@@ -887,7 +887,7 @@ pub struct ModeInfo {
     pub nested_ascend_keys: Vec<KeyWithModifier>,
     pub session_ascended: Option<bool>,
     pub nested_descend_keys: Vec<KeyWithModifier>,
-    /// Columns of this pane's first row hidden behind a display cutout, such as a
+    /// Columns of this pane's top rows hidden behind a display cutout, such as a
     /// laptop camera notch, for the client being rendered. Set only for a pane in
     /// the screen's top row; a bar can lay its parts out around the gap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -895,12 +895,21 @@ pub struct ModeInfo {
     pub top_cutout: Option<CutoutColumns>,
 }
 
-/// A half-open range of columns, `start..end`, hidden behind a display cutout.
+/// A half-open range of columns, `start..end`, hidden behind a display cutout in the
+/// top `rows` rows.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CutoutColumns {
     pub start: usize,
     pub end: usize,
+    /// How many rows, from the top, the cutout crosses. At least one.
+    #[serde(default = "one_row")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub rows: usize,
+}
+
+fn one_row() -> usize {
+    1
 }
 
 impl CutoutColumns {
@@ -912,6 +921,7 @@ impl CutoutColumns {
         (start < end).then(|| Self {
             start: start - x,
             end: end - x,
+            rows: self.rows,
         })
     }
 }

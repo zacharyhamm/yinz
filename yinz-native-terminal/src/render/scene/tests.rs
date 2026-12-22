@@ -1227,6 +1227,8 @@ fn notch_band_continues_the_first_row_across_the_band() {
         &Paints::default(),
         metrics,
         Transparency::OPAQUE,
+        1,
+        -1,
         margins(),
     );
     let (w, h) = (metrics.width as i32, metrics.height as i32);
@@ -1249,6 +1251,27 @@ fn notch_band_continues_the_first_row_across_the_band() {
     );
     assert_eq!(painted(&rects, w, 0), None, "a default cell needs no fill");
     assert_eq!(painted(&rects, 3 * w, 0), None, "right of a default cell");
+
+    // Of two rows, the first continues up and the second down, each to its own side edges.
+    let first_row = -2;
+    let rects = band_rects(
+        &state,
+        &Paints::default(),
+        metrics,
+        Transparency::OPAQUE,
+        2,
+        first_row,
+        margins(),
+    );
+    let blue = color::test_helpers::indexed(4);
+    let boundary = first_row + h;
+    assert_eq!(painted(&rects, -5, -3), Some(red));
+    assert_eq!(painted(&rects, 0, boundary - 1), Some(red));
+    assert_eq!(painted(&rects, 0, boundary), None, "the second row's cell");
+    assert_eq!(painted(&rects, 2 * w, boundary - 1), None);
+    assert_eq!(painted(&rects, 2 * w, boundary), Some(blue));
+    assert_eq!(painted(&rects, 3 * w + 6, 2 * h - 1), Some(blue));
+    assert_eq!(painted(&rects, 2 * w, 2 * h), None, "below the band");
 }
 
 #[test]

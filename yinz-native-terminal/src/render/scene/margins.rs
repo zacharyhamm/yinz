@@ -35,34 +35,49 @@ fn edge_fill(
     fills.then_some(paint.background)
 }
 
-/// Fills notch mode's band with the first row's colours, column by column,
-/// whatever the padding colour mode. The band spans from the window top,
-/// `margins.top` above the grid origin, down to the bottom of the first row's
-/// slot at the origin; `left` and `right` extend it to the window edges. The
-/// renderer draws the first row itself centred in the band, over this fill.
+/// Fills notch mode's band with its rows' colours, column by column, whatever
+/// the padding colour mode. The band spans from the window top, `margins.top`
+/// above the grid origin, down to the bottom of the slots its `rows` rows have
+/// at the origin; `left` and `right` extend it to the window edges. The renderer
+/// draws the rows themselves over this fill, from `first_row` relative to the
+/// origin. The first one's colours continue up to the top of the band and the
+/// last one's down to its bottom.
 pub fn band_rects(
     state: &TerminalState,
     paints: &Paints,
     metrics: CellMetrics,
     transparency: Transparency,
+    rows: usize,
+    first_row: i32,
     margins: Margins,
 ) -> Vec<Rect> {
     let size = state.size();
-    if size.rows == 0 || size.cols == 0 {
+    let rows = rows.min(size.rows);
+    if rows == 0 || size.cols == 0 {
         return Vec::new();
     }
-    let (width, top) = (metrics.width as i32, margins.top as i32);
-    let height = margins.top + metrics.height;
+    let (width, cell) = (metrics.width as i32, metrics.height as i32);
     let mut rects: Vec<Rect> = Vec::new();
-    let mut push = |row_col: (usize, usize), x: i32, w: u32| {
-        let Some(color) = edge_fill(state, paints, transparency, row_col.0, row_col.1) else {
+    let mut push = |(row, col): (usize, usize), x: i32, w: u32| {
+        let Some(color) = edge_fill(state, paints, transparency, row, col) else {
             return;
         };
+        let y = match row {
+            0 => -(margins.top as i32),
+            row => first_row + row as i32 * cell,
+        };
+        let bottom = if row + 1 == rows {
+            rows as i32 * cell
+        } else {
+            first_row + (row as i32 + 1) * cell
+        };
+        let height = (bottom - y).max(0) as u32;
         if w == 0 || height == 0 {
             return;
         }
         if let Some(previous) = rects.last_mut()
             && previous.color == color
+            && previous.y == y
             && previous.x + previous.width as i32 == x
         {
             previous.width += w;
@@ -70,18 +85,20 @@ pub fn band_rects(
         }
         rects.push(Rect {
             x,
-            y: -top,
+            y,
             width: w,
             height,
             color,
         });
     };
     let last_col = size.cols - 1;
-    push((0, 0), -(margins.left as i32), margins.left);
-    for col in 0..size.cols {
-        push((0, col), col as i32 * width, metrics.width);
+    for row in 0..rows {
+        push((row, 0), -(margins.left as i32), margins.left);
+        for col in 0..size.cols {
+            push((row, col), col as i32 * width, metrics.width);
+        }
+        push((row, last_col), width * size.cols as i32, margins.right);
     }
-    push((0, last_col), width * size.cols as i32, margins.right);
     rects
 }
 

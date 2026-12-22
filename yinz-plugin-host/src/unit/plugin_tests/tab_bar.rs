@@ -704,12 +704,19 @@ fn tab_bar_rust_plugin_matches_recorded_startup_duplicates_and_cached_keybinds()
 }
 
 #[test]
-fn cutout_keeps_unicode_tiles_out_of_the_gap_without_wrapping() {
+fn cutout_keeps_unicode_tiles_out_of_the_gap_in_every_row() {
     let mut bar = start("界");
     for simple in [true, false] {
-        for rows in [1, 2] {
+        for (groups, rows, height) in [
+            (false, 1, 1),
+            (true, 2, 1),
+            (false, 2, 2),
+            (true, 2, 2),
+            (false, 3, 3),
+            (true, 3, 3),
+        ] {
             let mut tabs = tabs(&["界", JOINED_EMOJI, "last"], 1);
-            if rows == 2 {
+            if groups {
                 for (i, tab) in tabs.iter_mut().enumerate() {
                     tab.group = Some(TabGroupInfo {
                         id: i as u32,
@@ -723,7 +730,11 @@ fn cutout_keeps_unicode_tiles_out_of_the_gap_without_wrapping() {
                 mode.capabilities.arrow_fonts = simple;
                 let start = cols / 3;
                 let end = start + 13;
-                mode.top_cutout = Some(yinz_types::data::CutoutColumns { start, end });
+                mode.top_cutout = Some(yinz_types::data::CutoutColumns {
+                    start,
+                    end,
+                    rows: height,
+                });
                 bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
                 let done = bar.render(CLIENT, rows, cols).unwrap();
                 let Ok(v1::Value::Frame(frame)) = done.value else {
@@ -732,12 +743,13 @@ fn cutout_keeps_unicode_tiles_out_of_the_gap_without_wrapping() {
                 assert!(fits(&frame, rows, cols, &mode), "{rows}x{cols}: {frame:?}");
                 let drawn = cells(&frame, rows, cols, &mode);
                 assert!(
-                    drawn[0]
-                        .iter()
-                        .flat_map(|cell| std::iter::repeat_n(cell.character, cell.width()))
-                        .take(end)
-                        .skip(start)
-                        .all(|ch| ch == ' '),
+                    drawn.iter().take(height).all(|row| {
+                        row.iter()
+                            .flat_map(|cell| std::iter::repeat_n(cell.character, cell.width()))
+                            .take(end)
+                            .skip(start)
+                            .all(|ch| ch == ' ')
+                    }),
                     "{rows}x{cols}: {frame:?}"
                 );
             }
@@ -756,8 +768,11 @@ fn cutout_and_plain_swap_ribbons_fit_when_client_and_grid_arrows_differ() {
         for end in [90, 99] {
             let mut mode = ModeInfo::default();
             mode.update_arrow_fonts(arrows);
-            mode.top_cutout =
-                (end == 90).then_some(yinz_types::data::CutoutColumns { start: 90, end: 99 });
+            mode.top_cutout = (end == 90).then_some(yinz_types::data::CutoutColumns {
+                start: 90,
+                end: 99,
+                rows: 1,
+            });
             bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
             let done = bar.render(CLIENT, 1, 100).unwrap();
             let Ok(v1::Value::Frame(frame)) = done.value else {

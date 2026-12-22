@@ -111,6 +111,9 @@ pub(crate) struct NotchBand {
     pub notch: NotchGeometry,
     /// The window width the notch is centred in.
     pub window_width: u32,
+    /// Whether the session lays its tab bar out over several rows, so that as many as fit
+    /// go beside the notch.
+    pub multirow: bool,
 }
 
 impl NotchBand {
@@ -119,9 +122,23 @@ impl NotchBand {
         self.notch.height.max(cell_height.max(1))
     }
 
-    /// The y of the first row inside the band, centring it on the band.
+    /// How many grid rows the band holds: as many as fit in it, and at least one.
+    pub(crate) fn rows(self, cell_height: u32) -> u32 {
+        if self.multirow {
+            (self.notch.height / cell_height.max(1)).max(1)
+        } else {
+            1
+        }
+    }
+
+    /// The height of the band's rows together.
+    pub(crate) fn rows_height(self, cell_height: u32) -> u32 {
+        self.rows(cell_height) * cell_height.max(1)
+    }
+
+    /// The y of the first row inside the band, centring the band's rows on it.
     pub(crate) fn first_row_y(self, cell_height: u32) -> u32 {
-        (self.height(cell_height) - cell_height.max(1)) / 2
+        (self.height(cell_height) - self.rows_height(cell_height)) / 2
     }
 
     /// The notch's horizontal pixel span `[left, right)` in the window.
@@ -131,7 +148,7 @@ impl NotchBand {
         (left, left + width)
     }
 
-    /// The grid columns of the first row that the notch covers, even partly,
+    /// The grid columns of the band's rows that the notch covers, even partly,
     /// for a grid whose left edge is at `grid_left` with `cols` columns of
     /// `cell_width` pixels. `None` when the notch misses the grid.
     pub(crate) fn cutout(

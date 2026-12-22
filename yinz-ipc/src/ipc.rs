@@ -201,9 +201,10 @@ pub enum ClientToServerMsg {
     PaneMouse(yinz_types::structured_render::PaneMouse),
     /// The text size this window wants for the pane it has focused.
     PaneTextSize(yinz_types::structured_render::PaneTextSize),
-    /// The first-row columns a native window's display cutout hides, or `None`
+    /// The top-row columns a native window's display cutout hides, or `None`
     /// once it no longer covers any. Sent only to servers that select
-    /// `render_negotiation::DISPLAY_CUTOUT`.
+    /// `render_negotiation::DISPLAY_CUTOUT`, and with more than one row only to
+    /// those that also select `DISPLAY_CUTOUT_ROWS`.
     TopRowCutout {
         columns: Option<yinz_types::data::CutoutColumns>,
     },

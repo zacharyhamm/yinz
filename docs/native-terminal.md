@@ -261,24 +261,38 @@ leftover (rounded down) goes before the grid, and an odd pixel goes after it.
 
 `notch_mode true` lays a fullscreen window out around a laptop camera notch. It
 applies only while the window is fullscreen and covers a whole panel with a known
-notch. The tab bar's row is then drawn vertically centred in a band as tall as
+notch. The top of the grid is then drawn vertically centred in a band as tall as
 the notch (or one cell, if cells are taller), so it sits beside the notch rather
-than under it. The rest of the grid starts below the band. The window tells the
-session which columns of that first row the notch hides, and the builtin tab bar
-treats the two sides as separate spaces. Tabs fill the left side in order and
-continue on the right. On each side that has tabs they widen to fill it, and the
-last tile there has a flat right edge instead of an arrow. A tab's name can be
-shortened so that it fits beside the notch. The new-tab button and the
+than under it. The band holds as many rows as fit in it, so a smaller font can
+put two or more there. The rest of the grid starts below the band. The window
+tells the session which columns of those rows the notch hides, and the builtin
+tab bar grows to cover them all, whatever height its layout gives it.
+
+The tab bar treats the two sides of the notch as separate spaces. Tabs fill the
+left side in order and continue on the right. With several rows, every tab
+button takes all of them. Titles stay on one line while they all fit. Otherwise
+the longest ones wrap, between words where possible, and a title is shortened
+only when it does not fit on all the rows. Free columns go to wrapped titles
+first. On each side that has tabs they then widen to fill it, and the last tile
+there has a flat right edge instead of an arrow. With one row, a tab's name can
+be shortened so that it fits beside the notch. The new-tab button and the
 swap-layout, scroll and hint indicators stay at the right edge, and a hint too
 wide for the right side gives way to a shorter version or the indicator. Clicks
-over the notch do nothing. With several tab groups, this applies to the group
-row, and the tab row below it is unchanged. Other content in the first
-row, such as a terminal pane in a layout without a top bar, is simply hidden
-behind the notch. The band shows the first row's colours whatever
-`padding_color` says. Vertical `padding_balance` does not apply below the band,
-and `padding_top` gives way to it. Leaving fullscreen restores the normal layout.
+over the notch do nothing.
+
+With several tab groups, the group row takes the band's first row. The tabs take
+the others, so their titles wrap only if the band holds three rows or more. In a
+band of one row the tab row is below it and is laid out as usual.
+
+Other content in the band's rows is simply hidden behind the notch, such as a
+terminal pane that covers the tab bar or a layout without the builtin tab bar on
+top. Other clients that view the same tab see the taller tab bar too. The band
+shows its rows' colours whatever `padding_color` says. Vertical
+`padding_balance` does not apply below the band, and `padding_top` gives way to
+it. Leaving fullscreen restores the normal layout.
 `notch_mode` takes one plain boolean and defaults to `false`. Sessions from before
-notch mode never receive the cutout; their tab bar draws under the notch.
+notch mode never receive the cutout; their tab bar draws under the notch. Those
+from before several rows keep one row in the band.
 
 On Asahi Linux, boot with `appledrm.show_notch=1` so the panel includes the notch
 area. Without it the display stops below the notch, and notch mode does nothing
