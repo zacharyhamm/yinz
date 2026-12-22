@@ -88,13 +88,10 @@ fn claude_observer_permission_starts_without_transcript_and_retries_failed_relea
                 drop(receiver);
                 continue;
             }
-            receiver
-                .get_sender::<ServerToClientMsg>()
-                .unwrap()
-                .send_server_msg(ServerToClientMsg::AgentReportAccepted {
-                    report_id: report.report_id,
-                })
-                .unwrap();
+            if !accept_report(&receiver, report.report_id) {
+                // Not observed: the waits below need the observer to send it again.
+                continue;
+            }
             active |= status == Some(Status::Active);
             observed.lock().push(hook);
         }
