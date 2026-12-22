@@ -34,6 +34,45 @@ pub(super) fn inventory(fixture: &NativeFixture) -> Vec<String> {
         .collect()
 }
 
+/// Repeat an indexed command until its own discovery sweep heard from every server.
+///
+/// A server that misses the 500 ms liveness deadline has no index and is listed after the
+/// sessions that answered. A stalled host can therefore change what any single command lists or
+/// selects, and waiting beforehand cannot rule that out. `sweep` returns `Err` only with evidence
+/// that this command missed a server. Assert the order or selection on the value returned here,
+/// so that a wrong answer from a complete sweep still fails at once.
+fn with_every_server_responding<T>(mut sweep: impl FnMut() -> Result<T, String>) -> T {
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    loop {
+        match sweep() {
+            Ok(value) => return value,
+            Err(missed) => assert!(
+                Instant::now() < deadline,
+                "timed out waiting for every server to respond: {missed}"
+            ),
+        }
+    }
+}
+
+/// The default list's order, with every listed server responding.
+fn index_order(fixture: &NativeFixture) -> Vec<String> {
+    with_every_server_responding(|| {
+        let output = fixture
+            .command()
+            .args(["list-sessions", "--no-formatting"])
+            .output()
+            .unwrap();
+        let listing = String::from_utf8(output.stdout).unwrap();
+        if listing.contains("(UNRESPONSIVE") {
+            return Err(listing);
+        }
+        Ok(listing
+            .lines()
+            .map(|line| line.split(" [Created ").next().unwrap().to_owned())
+            .collect())
+    })
+}
+
 fn wait_for_clock(time: SystemTime) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while SystemTime::now() <= time {
@@ -110,15 +149,23 @@ fn native_headless_index_uses_the_default_list_and_ansi_attachment_order() {
         assert_eq!(fs::metadata(&beta).unwrap().created().unwrap(), beta_birth);
     }
 
-    assert_eq!(inventory(&fixture), ["beta", "alpha"]);
-    let output = fixture
-        .command()
-        .args(["attach", "--index", "2"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(index_order(&fixture), ["beta", "alpha"]);
+    let listing = with_every_server_responding(|| {
+        let output = fixture
+            .command()
+            .args(["attach", "--index", "2"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let listing = String::from_utf8(output.stdout.clone()).unwrap();
+        // One heading, then one row for each server that responded.
+        if listing.lines().count() < 3 {
+            return Err(format!("{output:?}"));
+        }
+        Ok(listing)
+    });
     assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
+        listing,
         "No session indexed by 2 found. The following sessions are active:\n0: beta\n1: alpha\n"
     );
     let capture = fixture.fixture.path().join("indexed.frames");
@@ -136,23 +183,56 @@ fn native_headless_index_uses_the_default_list_and_ansi_attachment_order() {
         .arg(&capture)
         .arg("--working-directory")
         .arg(fixture.fixture.path().join("removed-project"));
-    let recording = fixture.capture_until(
-        "alpha",
-        &mut command,
-        &capture,
-        "indexed alpha repaint",
-        |recording| recording.grid_and_marker("chosen-alpha").is_some(),
-    );
+    let stderr = fixture.fixture.path().join("indexed.stderr");
+    // Both attachments below select the last index, so a missed server leaves nothing at that
+    // index. At an earlier one, the command would attach to the wrong session instead.
+    let recording = with_every_server_responding(|| {
+        fixture
+            .try_capture_until(
+                "alpha",
+                command.stderr(fs::File::create(&stderr).unwrap()),
+                &capture,
+                "indexed alpha repaint",
+                |recording| recording.grid_and_marker("chosen-alpha").is_some(),
+            )
+            .map_err(|status| {
+                let stderr = fs::read_to_string(&stderr).unwrap();
+                assert!(
+                    stderr.contains("No local session at index 1."),
+                    "native client exited with {status}: {stderr}"
+                );
+                stderr
+            })
+    });
     assert!(recording.grid_and_marker("chosen-alpha").is_some());
     assert!(recording.grid_and_marker("other-beta").is_none());
-    assert_eq!(inventory(&fixture), ["beta", "alpha"]);
+    assert_eq!(index_order(&fixture), ["beta", "alpha"]);
 
-    let mut command = fixture.command();
-    let (mut child, mut master) = ansi_client(command.args(["attach", "--index", "0"]));
-    wait_for_ansi_marker(&mut child, &mut master, "other-beta");
+    let beta_time = alpha_time + Duration::from_nanos(1);
+    set_socket_mtime(&beta, beta_time);
+    assert_eq!(index_order(&fixture), ["alpha", "beta"]);
+    let (child, _master) = with_every_server_responding(|| {
+        let mut command = fixture.command();
+        let (mut child, mut master) = ansi_client(command.args(["attach", "--index", "1"]));
+        match try_wait_for_ansi_marker(&mut child, &mut master, "other-beta") {
+            Ok(()) => Ok((child, master)),
+            Err((status, screen)) => {
+                assert!(
+                    screen.contains("No session indexed by 1 found.")
+                        || screen.contains("No active yinz sessions found."),
+                    "ANSI client exited with {status}: {screen}"
+                );
+                Err(screen)
+            },
+        }
+    });
     fixture.action("beta", &["detach"]);
     assert_success(child.wait_with_output().unwrap());
-    assert_eq!(inventory(&fixture), ["beta", "alpha"]);
+    assert_eq!(index_order(&fixture), ["alpha", "beta"]);
+    // Attaching and detaching leave both sort keys alone.
+    for (socket, time) in [(&alpha, alpha_time), (&beta, beta_time)] {
+        assert_eq!(fs::metadata(socket).unwrap().modified().unwrap(), time);
+    }
 }
 
 #[test]
@@ -165,7 +245,13 @@ fn native_headless_index_reports_count_or_discovery_error_and_refuses_top_level_
     );
     assert!(inventory(&fixture).is_empty());
     start_named(&fixture, "alpha", CONTENT);
-    let invalid = fixture.failure_without_tty(&["--index", "1"], "invalid");
+    let invalid = with_every_server_responding(|| {
+        let stderr = fixture.failure_without_tty(&["--index", "1"], "invalid");
+        if stderr.contains("Responding sessions: 0") {
+            return Err(stderr);
+        }
+        Ok(stderr)
+    });
     assert!(
         invalid.contains("index 1") && invalid.contains("Responding sessions: 1"),
         "{invalid}"
@@ -379,30 +465,56 @@ pub(super) fn ansi_client(command: &mut Command) -> (GuardedChild, fs::File) {
 }
 
 fn wait_for_ansi_marker(child: &mut GuardedChild, master: &mut fs::File, marker: &str) {
+    try_wait_for_ansi_marker(child, master, marker).unwrap_or_else(|(status, screen)| {
+        panic!("ANSI client exited with {status} before {marker}: {screen}")
+    });
+}
+
+/// [`wait_for_ansi_marker`], returning the status and output of a client that exits first.
+fn try_wait_for_ansi_marker(
+    child: &mut GuardedChild,
+    master: &mut fs::File,
+    marker: &str,
+) -> Result<(), (ExitStatus, String)> {
     let mut screen = Vec::new();
-    while_running(
+    let mut read = |screen: &mut Vec<u8>| {
+        let mut bytes = [0; 4096];
+        match master.read(&mut bytes) {
+            Ok(count) => {
+                screen.extend_from_slice(&bytes[..count]);
+                count > 0
+            },
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                false
+            },
+            // Linux reports the closed side of an exited client's terminal this way.
+            Err(error) if error.raw_os_error() == Some(nix::libc::EIO) => false,
+            Err(error) => panic!(
+                "read fixture client's terminal: {error}, {}",
+                String::from_utf8_lossy(screen)
+            ),
+        }
+    };
+    try_while_running(
         child.child(),
         marker,
         yinz_test_support::default_timeout(),
         || {
-            let mut bytes = [0; 4096];
-            match master.read(&mut bytes) {
-                Ok(count) => screen.extend_from_slice(&bytes[..count]),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) => {},
-                Err(error) => panic!(
-                    "read fixture client's terminal: {error}, {}",
-                    String::from_utf8_lossy(&screen)
-                ),
-            };
+            read(&mut screen);
             String::from_utf8_lossy(&screen)
                 .contains(marker)
                 .then_some(())
         },
-    );
+    )
+    .map_err(|status| {
+        while read(&mut screen) {}
+        (status, String::from_utf8_lossy(&screen).into_owned())
+    })
 }
 
 #[test]

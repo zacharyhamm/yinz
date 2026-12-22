@@ -4,7 +4,7 @@ use std::os::unix::process::CommandExt;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     time::{Duration, Instant},
 };
 use yinz_native_terminal::emulation::terminal::TerminalState;
@@ -134,14 +134,28 @@ impl NativeFixture {
         what: &str,
         ready: impl Fn(&Recording) -> bool,
     ) -> Recording {
+        self.try_capture_until(session, command.stderr(Stdio::inherit()), path, what, ready)
+            .unwrap_or_else(|status| panic!("native client exited with {status} before {what}"))
+    }
+
+    /// [`Self::capture_until`], returning the status of a client that exits before `ready`.
+    /// The caller chooses where the client's stderr goes.
+    fn try_capture_until(
+        &self,
+        session: &str,
+        command: &mut Command,
+        path: &Path,
+        what: &str,
+        ready: impl Fn(&Recording) -> bool,
+    ) -> Result<Recording, ExitStatus> {
         assert!(
             !path.try_exists().unwrap(),
             "expected a fresh capture at {}",
             path.display()
         );
-        let mut child = GuardedChild::spawn(command.stderr(Stdio::inherit()));
+        let mut child = GuardedChild::spawn(command);
         let mut recording = Recording::default();
-        while_running(
+        try_while_running(
             child.child(),
             what,
             yinz_test_support::default_timeout(),
@@ -149,7 +163,7 @@ impl NativeFixture {
                 recording.read(path);
                 ready(&recording).then_some(())
             },
-        );
+        )?;
         let mut detach = self.command();
         detach.args(["--session", session, "action", "detach"]);
         assert_success(
@@ -163,7 +177,7 @@ impl NativeFixture {
                 .expect("reap detached native client"),
         );
         recording.read(path);
-        recording
+        Ok(recording)
     }
 
     fn action(&self, session: &str, args: &[&str]) {
@@ -197,15 +211,26 @@ fn while_running<T>(
     child: &mut Child,
     what: &str,
     timeout: Duration,
-    mut observe: impl FnMut() -> Option<T>,
+    observe: impl FnMut() -> Option<T>,
 ) -> T {
+    try_while_running(child, what, timeout, observe)
+        .unwrap_or_else(|status| panic!("native client exited with {status} before {what}"))
+}
+
+/// [`while_running`], returning the status of a child that exits first.
+fn try_while_running<T>(
+    child: &mut Child,
+    what: &str,
+    timeout: Duration,
+    mut observe: impl FnMut() -> Option<T>,
+) -> Result<T, ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(value) = observe() {
-            return value;
+            return Ok(value);
         }
         if let Some(status) = child.try_wait().unwrap() {
-            panic!("native client exited with {status} before {what}");
+            return Err(status);
         }
         if Instant::now() >= deadline {
             child.kill().unwrap();
