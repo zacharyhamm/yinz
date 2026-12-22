@@ -1045,7 +1045,9 @@ async fn five_minute_cut_recovers_when_the_writers_have_no_credit_left() {
 }
 
 /// Shows that the cuts above prove something, with either backlog. Quinn's own controller sometimes
-/// probes just as the path returns, so one of two cuts, 10 s apart, may recover by luck.
+/// probes just as the path returns, so a cut may recover by luck. Up to one in 20 did, depending on
+/// the configuration and the length of the cut. One miss is enough, so each configuration gets up to
+/// eight cuts, with different lengths and separate connections, and stops at the first miss.
 #[tokio::test(start_paused = true)]
 async fn five_minute_cut_stalls_quinns_own_controller() {
     for rtt in RTTS_MS {
@@ -1053,18 +1055,21 @@ async fn five_minute_cut_stalls_quinns_own_controller() {
             for backlog in [BACKLOG, 2 * STREAM_WINDOW] {
                 let setup = Setup::shipped(Shape::lossless(rtt)).stock_controller();
                 let mut missed = false;
-                for extra in [0, 10] {
+                for extra in (0..80).step_by(10) {
                     let cut = CUT + Duration::from_secs(extra);
-                    missed |= Outage {
+                    missed = Outage {
                         backlog,
                         ..Outage::new(setup, address, cut)
                     }
                     .misses(LIMIT)
                     .await;
+                    if missed {
+                        break;
+                    }
                 }
                 assert!(
                     missed,
-                    "recovered twice: {rtt} ms, {address:?}, backlog {backlog}"
+                    "every cut recovered: {rtt} ms, {address:?}, backlog {backlog}"
                 );
             }
         }
