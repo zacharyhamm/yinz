@@ -281,6 +281,7 @@ pub const CONNECT_TO_SERVER_RETRY_INTERVAL: std::time::Duration =
 pub struct ConnectToServerError {
     path: PathBuf,
     waited: std::time::Duration,
+    attempts: usize,
     last_error: io::Error,
 }
 
@@ -293,6 +294,11 @@ impl ConnectToServerError {
     /// How long the client kept retrying before giving up.
     pub fn waited(&self) -> std::time::Duration {
         self.waited
+    }
+
+    /// How many connection attempts failed before the client gave up.
+    pub fn attempts(&self) -> usize {
+        self.attempts
     }
 }
 
@@ -351,6 +357,7 @@ pub fn connect_with_deadline(
                     return Err(ConnectToServerError {
                         path: path.to_path_buf(),
                         waited: timeout,
+                        attempts,
                         last_error,
                     });
                 }
@@ -855,6 +862,7 @@ impl ServerConnection for ClientOsInputOutput {
             setup_ipc(socket, path).map_err(|last_error| ConnectToServerError {
                 path: path.to_owned(),
                 waited: std::time::Duration::ZERO,
+                attempts: 1,
                 last_error,
             })?;
         *self.send_instructions_to_server.lock().unwrap() = Some(sender);

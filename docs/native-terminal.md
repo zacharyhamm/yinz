@@ -1153,9 +1153,10 @@ want the default, leave the line out. The value is refused in:
 Before you roll back to such a build or pin it, remove the line on the window's machine and
 on the session's host, including from `config.d/yinz-managed.kdl`, and reopen the windows
 and `yinz attach` clients. A value set by an unsaved `action reconfigure` is in no file, and
-reconfiguring to `"ssh"` keeps it explicit. End the session to drop it, or save a change to
-another setting in the session host's configuration file: the reload replaces every unsaved
-session setting.
+reconfiguring to `"ssh"` keeps it explicit. End the session to drop it. You can instead edit
+the session host's configuration file by hand and change another setting: the reload
+replaces every unsaved session setting. An edit that changes only `initial_columns`,
+`initial_rows` or `plugin_runners` does not, so change some other setting, such as `theme`.
 
 ### Clipboard publisher
 

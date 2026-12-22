@@ -644,10 +644,10 @@ fn connect_with_deadline_gives_up_at_the_deadline_with_a_named_socket() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("never-bound.sock");
     let timeout = std::time::Duration::from_millis(50);
+    let retry_interval = std::time::Duration::from_millis(5);
 
     let started_at = std::time::Instant::now();
-    let Err(err) = connect_with_deadline(&path, timeout, std::time::Duration::from_millis(5))
-    else {
+    let Err(err) = connect_with_deadline(&path, timeout, retry_interval) else {
         panic!("a socket that does not exist must not connect");
     };
     let waited = started_at.elapsed();
@@ -656,9 +656,14 @@ fn connect_with_deadline_gives_up_at_the_deadline_with_a_named_socket() {
         waited >= timeout,
         "gave up after {waited:?}, before the {timeout:?} deadline"
     );
+    // Count attempts, not elapsed time: a busy machine can suspend the test for a second.
+    // Every retry sleeps for at least the interval, so only this many attempts can start
+    // before the deadline, plus the one that finds it has passed. Load only lowers the count.
+    let most = timeout.as_millis().div_ceil(retry_interval.as_millis()) as usize + 1;
     assert!(
-        waited < std::time::Duration::from_secs(1),
-        "kept retrying for {waited:?} past a {timeout:?} deadline"
+        (1..=most).contains(&err.attempts()),
+        "made {} attempts, but a {timeout:?} deadline allows at most {most}",
+        err.attempts()
     );
     assert_eq!(err.last_error().kind(), io::ErrorKind::NotFound);
     let message = err.to_string();
@@ -1092,6 +1097,9 @@ fn remote_writes_to_a_nonreading_peer_are_bounded_and_old_input_cannot_reach_a_r
     );
 }
 
+/// How often the trickling peers below send one byte: well inside each read's idle timeout.
+const TRICKLE_INTERVAL: time::Duration = time::Duration::from_millis(10);
+
 #[test]
 fn remote_reads_yield_during_a_trickling_frame_and_preserve_the_partial_message() {
     use std::sync::mpsc;
@@ -1120,17 +1128,16 @@ fn remote_reads_yield_during_a_trickling_frame_and_preserve_the_partial_message(
         );
         os.set_remote_recovery(Some(control.clone())).unwrap();
         peer.write_all(&frame[..split]).unwrap();
+        // A read that waited for the whole frame would take at least this long.
+        let whole_frame = TRICKLE_INTERVAL * (frame.len() - split) as u32;
         let frame = frame.clone();
         let (finish, finished) = mpsc::channel();
         let writer = thread::spawn(move || {
             let mut sent = split;
             // Timing is the behavior under test: each chunk arrives inside READ_POLL,
             // but the whole frame takes much longer than the absolute read deadline.
-            for _ in 0..100 {
-                if finished
-                    .recv_timeout(time::Duration::from_millis(10))
-                    .is_ok()
-                {
+            while sent < frame.len() {
+                if finished.recv_timeout(TRICKLE_INTERVAL).is_ok() {
                     break;
                 }
                 peer.write_all(&frame[sent..sent + 1]).unwrap();
@@ -1146,12 +1153,13 @@ fn remote_reads_yield_during_a_trickling_frame_and_preserve_the_partial_message(
         finish.send(()).unwrap();
         assert!(matches!(result, IpcRecv::Idle));
         assert!(
-            elapsed < time::Duration::from_millis(750),
-            "read took {elapsed:?}"
+            elapsed < whole_frame / 2,
+            "read took {elapsed:?} of a frame that takes {whole_frame:?}"
         );
+        let deadline = time::Instant::now() + yinz_test_support::default_timeout();
         loop {
             match os.recv_from_server_generation(0) {
-                IpcRecv::Idle if started.elapsed() < time::Duration::from_secs(5) => {},
+                IpcRecv::Idle if time::Instant::now() < deadline => {},
                 IpcRecv::Msg(ServerToClientMsg::Render { content: received }, _) => {
                     assert_eq!(received, content);
                     break;
@@ -1289,17 +1297,16 @@ fn remote_disconnect_does_not_wait_for_a_trickling_partial_frame() {
         crate::command_is_executing::CommandIsExecuting::new(),
     );
     os.set_remote_recovery(Some(control.clone())).unwrap();
-    peer.write_all(&1024u32.to_le_bytes()).unwrap();
+    const PAYLOAD: u32 = 1024;
+    // A disconnect that waited for the payload would take at least this long.
+    let whole_payload = TRICKLE_INTERVAL * (PAYLOAD - 1);
+    peer.write_all(&PAYLOAD.to_le_bytes()).unwrap();
     let (finish, finished) = mpsc::channel();
     let writer = thread::spawn(move || {
         // Keep the payload incomplete, but satisfy every individual read timeout.
         // This timed producer is necessary to test the absolute deadline.
-        for _ in 0..100 {
-            if finished
-                .recv_timeout(time::Duration::from_millis(10))
-                .is_ok()
-                || peer.write_all(&[0]).is_err()
-            {
+        for _ in 1..PAYLOAD {
+            if finished.recv_timeout(TRICKLE_INTERVAL).is_ok() || peer.write_all(&[0]).is_err() {
                 return;
             }
         }
@@ -1331,8 +1338,8 @@ fn remote_disconnect_does_not_wait_for_a_trickling_partial_frame() {
         IpcRecv::Idle | IpcRecv::Eof
     ));
     assert!(
-        elapsed < time::Duration::from_millis(750),
-        "disconnect took {elapsed:?}"
+        elapsed < whole_payload / 2,
+        "disconnect took {elapsed:?} with {whole_payload:?} of payload to come"
     );
     assert!(matches!(os.recv_from_server_generation(0), IpcRecv::Eof));
 }

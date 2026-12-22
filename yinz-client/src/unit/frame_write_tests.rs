@@ -371,12 +371,20 @@ fn pixel_size_queries_never_wait_for_the_terminal_and_coalesce() {
 
     queries.request();
     writing.recv_timeout(Duration::from_secs(10)).unwrap();
-    // The terminal is stuck on the first query; more resizes must not wait for it.
-    let started = Instant::now();
-    for _ in 0..10 {
-        queries.request();
-    }
-    assert!(started.elapsed() < Duration::from_secs(1));
+    // The terminal is stuck on the first query; more resizes must not wait for it. The gate
+    // opens only after these return, so requests that waited for the terminal never would.
+    let (requested, requests) = mpsc::channel();
+    let requester = std::thread::spawn(move || {
+        for _ in 0..10 {
+            queries.request();
+        }
+        requested.send(()).unwrap();
+        queries
+    });
+    requests
+        .recv_timeout(default_timeout())
+        .expect("a request waited for the stuck terminal");
+    let queries = requester.join().unwrap();
 
     for _ in 0..2 {
         open_gate.send(()).unwrap();
