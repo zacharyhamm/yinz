@@ -2,6 +2,8 @@
 //!
 //! The plugin is installed only in the user plugin directory and the default names it by an
 //! alias, so both the directories and the identity come from the running plugin host.
+//!
+//! `mixed_clients` uses the same session with a shell beside the plugin.
 use super::*;
 use crate::native_update_tests::{Endpoints, Peer};
 use std::{cell::RefCell, fs, rc::Rc, time::Instant};
@@ -22,6 +24,9 @@ use yinz_types::{
     },
 };
 
+#[path = "mixed_clients.rs"]
+mod mixed_clients;
+
 const WAIT: Duration = Duration::from_secs(45);
 const SIZE: Size = Size { cols: 80, rows: 24 };
 const NORMAL: (u16, u16) = (8, 20);
@@ -38,9 +43,17 @@ fn drawn((cols, rows): (u16, u16), client: ClientId, hit: &str) -> Vec<String> {
         .collect()
 }
 
+/// An empty directory for a session and the files its layout names.
+fn session_dir() -> tempfile::TempDir {
+    tempfile::Builder::new().prefix("y925-").tempdir().unwrap()
+}
+
 struct Session {
     server: thread::JoinHandle<()>,
     cleanup: Endpoints,
+    owners: envs::SessionState,
+    /// Counts the resize calls made on any pane's pty.
+    resizes: Watched<usize>,
     senders: ThreadSenders,
     /// Clients whose departure has been sent to Screen.
     departed: Watched<Vec<ClientId>>,
@@ -50,9 +63,20 @@ struct Session {
 }
 
 impl Session {
-    /// A session with the plugin in its only pane, and the native window that started it.
-    fn start(shared: bool) -> (Self, Native) {
-        let dir = tempfile::Builder::new().prefix("y925-").tempdir().unwrap();
+    /// A session with the plugin in its only pane, compact by default, and the native window
+    /// that started it.
+    fn with_plugin_pane(shared: bool) -> (Self, Native) {
+        Self::start(
+            session_dir(),
+            "layout { pane { plugin location=\"panel\"; }; }",
+            shared,
+            "plugin_text_sizes { panel \"compact\"; }",
+        )
+    }
+
+    /// A session in `dir` whose layout can name the plugin as `panel`, and the native window
+    /// that started it.
+    fn start(dir: tempfile::TempDir, layout: &str, shared: bool, settings: &str) -> (Self, Native) {
         let root = dir.path().canonicalize().unwrap();
         let paths =
             Arc::new(RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(&root)).unwrap());
@@ -84,18 +108,20 @@ impl Session {
                 "load_plugins clear-defaults=true
                 user_plugin_dir {:?}
                 plugins {{ panel location=\"file:sizes\" {{ shared {shared}; }}; }}
-                plugin_text_sizes {{ panel \"compact\"; }}\n",
+                {settings}\n",
                 root.join("plugins")
             ),
         )
         .unwrap();
 
         let endpoint = paths.socket_dir().join("main");
+        let resizes = Watched::new(0);
         let (tap, view) = channels::bounded(1);
         let server = {
-            let (paths, endpoint) = (paths.clone(), endpoint.clone());
+            let (paths, endpoint, resizes) = (paths.clone(), endpoint.clone(), resizes.clone());
             thread::spawn(move || {
                 let os = yinz_server_os::get_server_os_input().unwrap();
+                assert!(os.observe_pty_resizes(move || *resizes.lock() += 1));
                 run_server(paths, None, Box::new(os), endpoint, false, None, Some(tap))
             })
         };
@@ -103,20 +129,18 @@ impl Session {
         let TestServerView {
             session, owners, ..
         } = view.recv_timeout(WAIT).unwrap();
-        let mut native = Native::new(Peer::wait_for_listener(&endpoint), &owners);
+        let mut native = Native::connect(&endpoint, &owners, true);
         native.peer.send(ClientToServerMsg::FirstClientConnected {
             cli_assets: CliAssets {
                 config_file_path: Some(config),
                 data_dir: Some(paths.data_dir().to_owned()),
                 cwd: Some(root),
                 terminal_window_size: SIZE,
-                layout: Some(LayoutInfo::Stringified(
-                    "layout { pane { plugin location=\"panel\"; }; }".into(),
-                )),
+                layout: Some(LayoutInfo::Stringified(layout.into())),
                 ..Default::default()
             },
         });
-        native.wait("a measured frame", |window| window.pane().is_some());
+        native.wait("a measured frame", |window| window.pane(0).is_some());
 
         let senders = session.read().unwrap().as_ref().unwrap().senders.clone();
         let departed = Watched::new(vec![]);
@@ -130,6 +154,8 @@ impl Session {
         let session = Session {
             server,
             cleanup,
+            owners,
+            resizes,
             senders,
             departed,
             _tap: tap,
@@ -160,8 +186,41 @@ impl Session {
     }
 }
 
+/// Attach to a session that is running already.
+fn attach_message() -> ClientToServerMsg {
+    ClientToServerMsg::AttachClient {
+        cli_assets: CliAssets {
+            terminal_window_size: SIZE,
+            ..Default::default()
+        },
+        tab_number_to_focus: None,
+        pane_to_focus: None,
+    }
+}
+
+/// The id of a connection that has not attached yet, so that no output is skipped.
+fn identify(peer: &mut Peer) -> ClientId {
+    let identity = peer.request(&uuid::Uuid::new_v4().to_string(), Command::Identity);
+    let id = identity["requesting_client"].as_u64().unwrap();
+    ClientId::new(u32::try_from(id).unwrap())
+}
+
+/// The characters of `rect`'s content in a screen `cols` wide.
+fn content(rect: &PaneRect, cols: usize, character: impl Fn(usize) -> char) -> Vec<String> {
+    let left = usize::from(rect.content_x());
+    (rect.content_y()..rect.content_y() + rect.content_rows())
+        .map(|y| {
+            let start = usize::from(y) * cols + left;
+            let row = start..start + usize::from(rect.content_cols());
+            row.map(&character).collect()
+        })
+        .collect()
+}
+
 /// A native window: the frame, and each pane's grid under it.
 struct Native {
+    /// A window from before pane grids does not offer them.
+    offers_grids: bool,
     peer: Peer,
     client: ClientId,
     reports: u64,
@@ -172,12 +231,13 @@ struct Native {
 }
 
 impl Native {
-    fn new(mut peer: Peer, owners: &envs::SessionState) -> Self {
-        let identity = peer.request(&uuid::Uuid::new_v4().to_string(), Command::Identity);
-        let id = u32::try_from(identity["requesting_client"].as_u64().unwrap()).unwrap();
+    fn connect(endpoint: &Path, owners: &envs::SessionState, offers_grids: bool) -> Self {
+        let mut peer = Peer::wait_for_listener(endpoint);
+        let id = identify(&mut peer);
         Native {
+            offers_grids,
             peer,
-            client: owners.resolve_client(ClientId::new(id)).unwrap(),
+            client: owners.resolve_client(id).unwrap(),
             reports: 0,
             cols: 0,
             cells: vec![],
@@ -186,15 +246,29 @@ impl Native {
         }
     }
 
-    /// Apply frames, and answer them as a window does, until `ready`.
+    fn attach(session: &Session, offers_grids: bool) -> Self {
+        let mut native = Self::connect(&session.endpoint, &session.owners, offers_grids);
+        native.peer.send(attach_message());
+        native
+    }
+
     #[track_caller]
     fn wait(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
+        self.wait_checking(what, |_| {}, ready);
+    }
+
+    /// Apply frames, and answer them as a window does, until `ready`. `check` sees the window
+    /// after each frame, so a wrong frame cannot hide behind the one that corrects it.
+    #[track_caller]
+    fn wait_checking(&mut self, what: &str, check: impl Fn(&Self), ready: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + WAIT;
         while !ready(self) {
             match self.peer.reader.recv_native_server_msg(Some(deadline)) {
                 IpcRecv::Msg(ServerToClientMsg::Connected { .. }, _) => {
                     let mut offer = Offer::reader(None);
-                    offer.features |= caps::PANE_GRIDS;
+                    if self.offers_grids {
+                        offer.features |= caps::PANE_GRIDS;
+                    }
                     self.peer
                         .send(ClientToServerMsg::NativeRenderRequest(Request::Offer(
                             offer,
@@ -203,12 +277,18 @@ impl Native {
                 IpcRecv::Msg(ServerToClientMsg::NativeRenderResult(decision), _) => {
                     assert!(matches!(decision, Decision::Selected(_)), "{decision:?}");
                 },
-                IpcRecv::Msg(ServerToClientMsg::RenderFrame { frame }, _) => self.apply(&frame),
+                IpcRecv::Msg(ServerToClientMsg::RenderFrame { frame }, _) => {
+                    self.apply(&frame);
+                    check(self);
+                },
                 IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => {
                     panic!("the window was closed: {exit_reason:?}")
                 },
                 IpcRecv::Msg(..) => {},
-                _ => panic!("the window never showed {what}: {:#?}", self.shown()),
+                _ => {
+                    let shown: Vec<_> = (0..self.rects().len()).map(|n| self.shown(n)).collect();
+                    panic!("the window never showed {what}: {shown:#?}")
+                },
             }
         }
     }
@@ -227,6 +307,7 @@ impl Native {
         if let Some(geometry) = frame.geometry() {
             self.geometry = geometry;
         }
+        assert!(self.offers_grids || frame.pane_grids.is_none());
         let Some(mut grids) = frame.pane_grids else {
             return;
         };
@@ -262,62 +343,81 @@ impl Native {
         }));
     }
 
-    /// The plugin's pane, once the server has accepted this window's cells.
-    fn pane(&self) -> Option<(PaneRect, &PaneGrid)> {
+    /// Where each pane is, from left to right and top to bottom, and its index in the geometry.
+    fn rects(&self) -> Vec<(usize, PaneRect)> {
+        let panes = self.geometry.panes.iter().copied().enumerate();
+        let mut panes: Vec<_> = panes.filter(|(_, rect)| !rect.popup()).collect();
+        panes.sort_by_key(|(_, rect)| (rect.x, rect.y));
+        panes
+    }
+
+    /// The `nth` pane of `rects`, once the server has accepted this window's cells. A window
+    /// that has no pane grids has only the rectangle.
+    fn pane(&self, nth: usize) -> Option<(PaneRect, Option<&PaneGrid>)> {
+        let (index, rect) = *self.rects().get(nth)?;
+        if !self.offers_grids {
+            return Some((rect, None));
+        }
         let grids = self
             .grids
             .as_ref()
             .filter(|grids| grids.metrics.revision != 0)?;
-        let mut panes = self.geometry.panes.iter().zip(&grids.panes);
-        let (rect, grid) = panes.find(|(rect, _)| !rect.popup())?;
-        Some((rect.below_header(grid.header)?, grid))
+        let grid = &grids.panes[index];
+        Some((rect.below_header(grid.header)?, Some(grid)))
+    }
+
+    /// The pane's own grid, if it has one.
+    fn grid(&self, nth: usize) -> Option<&PaneGrid> {
+        self.pane(nth)?.1.filter(|grid| grid.has_grid())
+    }
+
+    fn compact(&self, nth: usize) -> bool {
+        self.grid(nth).is_some_and(|grid| grid.compact)
+    }
+
+    fn focuses(&self, nth: usize) -> bool {
+        self.pane(nth).is_some_and(|(rect, _)| rect.focused())
     }
 
     /// Columns and rows of the pane in the frame.
-    fn normal_size(&self) -> (u16, u16) {
-        let (rect, _) = self.pane().unwrap();
+    fn normal_size(&self, nth: usize) -> (u16, u16) {
+        let (rect, _) = self.pane(nth).unwrap();
         (rect.content_cols(), rect.content_rows())
     }
 
-    fn compact_size(&self) -> (u16, u16) {
-        let (cols, rows) = self.normal_size();
+    fn compact_size(&self, nth: usize) -> (u16, u16) {
+        let (cols, rows) = self.normal_size(nth);
         (cols * NORMAL.0 / COMPACT.0, rows * NORMAL.1 / COMPACT.1)
     }
 
     /// The pane's rows as the window shows them: its own grid, or the frame without one.
-    fn shown(&self) -> Vec<String> {
-        let Some((rect, grid)) = self.pane() else {
-            return vec![];
-        };
-        if grid.has_grid() {
+    fn shown(&self, nth: usize) -> Vec<String> {
+        if let Some(grid) = self.grid(nth) {
             let rows = grid.cells.chunks(grid.size.0.into());
             return rows
                 .map(|row| row.iter().map(|cell| cell.text(&grid.clusters)).collect())
                 .collect();
         }
-        let left = usize::from(rect.content_x());
-        (rect.content_y()..rect.content_y() + rect.content_rows())
-            .map(|y| {
-                let start = usize::from(y) * self.cols + left;
-                let row = &self.cells[start..start + usize::from(rect.content_cols())];
-                row.iter().map(WireCell::character).collect()
-            })
-            .collect()
+        let Some((rect, _)) = self.pane(nth) else {
+            return vec![];
+        };
+        content(&rect, self.cols, |at| self.cells[at].character())
     }
 
-    /// Press and release over a cell of the pane's compact grid.
-    fn click(&mut self, (col, row): (u16, u16)) {
-        let (rect, grid) = self.pane().unwrap();
+    /// Press and release over a cell of the pane as the window shows it.
+    fn click(&mut self, nth: usize, (col, row): (u16, u16)) {
+        let (rect, grid) = self.pane(nth).unwrap();
+        let cell = if self.compact(nth) { COMPACT } else { NORMAL };
         // The middle of the cell.
-        let x = col * COMPACT.0 + COMPACT.0 / 2;
-        let y = row * COMPACT.1 + COMPACT.1 / 2;
+        let x = col * cell.0 + cell.0 / 2;
+        let y = row * cell.1 + cell.1 / 2;
         let line = rect.content_y() + y / NORMAL.1;
         let position = Position::new(line.into(), rect.content_x() + x / NORMAL.0);
         let metrics = self.grids.as_ref().unwrap().metrics;
         let pointer = PaneMouse {
             epoch: metrics.epoch,
             revision: metrics.revision,
-            token: grid.token,
+            token: grid.unwrap().token,
             dx: x % NORMAL.0,
             dy: y % NORMAL.1,
             event: MouseEvent::new_left_press_event(position),
@@ -327,6 +427,14 @@ impl Native {
             event: MouseEvent::new_left_release_event(position),
             ..pointer
         }));
+    }
+
+    /// Focus another pane. Its program is not told of this click.
+    #[track_caller]
+    fn focus(&mut self, nth: usize) {
+        assert!(!self.focuses(nth));
+        self.click(nth, (0, 0));
+        self.wait("the focus", |window| window.focuses(nth));
     }
 }
 
@@ -354,33 +462,33 @@ fn blank_grid(size: Size) -> Grid {
 /// An ANSI terminal, attached or watching.
 struct Terminal {
     peer: Peer,
+    client: ClientId,
+    /// What the server has put on this terminal's clipboard.
+    copied: Vec<String>,
     grid: Grid,
 }
 
 impl Terminal {
     fn attach(session: &Session) -> Self {
-        let mut peer = Peer::wait_for_listener(&session.endpoint);
-        peer.send(ClientToServerMsg::AttachClient {
-            cli_assets: CliAssets {
-                terminal_window_size: SIZE,
-                ..Default::default()
-            },
-            tab_number_to_focus: None,
-            pane_to_focus: None,
-        });
-        Terminal {
-            peer,
-            grid: blank_grid(SIZE),
-        }
+        Self::connect(session, attach_message())
     }
 
     fn watch(session: &Session) -> Self {
+        let terminal_size = SIZE;
+        Self::connect(
+            session,
+            ClientToServerMsg::AttachWatcherClient { terminal_size },
+        )
+    }
+
+    fn connect(session: &Session, attach: ClientToServerMsg) -> Self {
         let mut peer = Peer::wait_for_listener(&session.endpoint);
-        peer.send(ClientToServerMsg::AttachWatcherClient {
-            terminal_size: SIZE,
-        });
+        let client = identify(&mut peer);
+        peer.send(attach);
         Terminal {
             peer,
+            client,
+            copied: vec![],
             grid: blank_grid(SIZE),
         }
     }
@@ -414,18 +522,28 @@ impl Terminal {
 
     #[track_caller]
     fn wait_for_any(&mut self, panes: &[Vec<String>]) {
+        self.wait(&format!("one of {panes:#?}"), |terminal| {
+            panes.iter().any(|pane| terminal.shows(pane))
+        });
+    }
+
+    #[track_caller]
+    fn wait(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + WAIT;
-        while !panes.iter().any(|pane| self.shows(pane)) {
+        while !ready(self) {
             match self.peer.reader.recv_server_msg_until(deadline) {
                 IpcRecv::Msg(ServerToClientMsg::Render { content }, _) => {
                     vte::Parser::new().advance(&mut self.grid, content.as_bytes());
+                },
+                IpcRecv::Msg(ServerToClientMsg::ClipboardUpdate { content }, _) => {
+                    self.copied.push(content);
                 },
                 IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => {
                     panic!("the terminal was closed: {exit_reason:?}")
                 },
                 IpcRecv::Msg(..) => {},
                 _ => panic!(
-                    "the terminal never showed the pane whole:\n{}\nwanted one of {panes:#?}",
+                    "the terminal never showed {what}:\n{}",
                     self.rows().join("\n")
                 ),
             }
@@ -435,31 +553,25 @@ impl Terminal {
 
 #[test]
 fn plugin_text_size_default_gives_each_viewer_of_a_shared_plugin_its_own_grid() {
-    let (session, mut native) = Session::start(true);
+    let (session, mut native) = Session::with_plugin_pane(true);
     let client = native.client;
     native.wait("compact text", |window| {
-        window.pane().is_some_and(|(_, grid)| grid.compact)
-            && window.shown() == drawn(window.compact_size(), client, "none")
+        window.compact(0) && window.shown(0) == drawn(window.compact_size(0), client, "none")
     });
-    let normal = native.normal_size();
-    let compact = native.compact_size();
+    let normal = native.normal_size(0);
+    let compact = native.compact_size(0);
     assert!(compact.0 > normal.0 && compact.1 > normal.1);
 
     let mut terminal = Terminal::attach(&session);
-    let other = {
-        let identity = terminal
-            .peer
-            .request(&uuid::Uuid::new_v4().to_string(), Command::Identity);
-        ClientId::new(u32::try_from(identity["requesting_client"].as_u64().unwrap()).unwrap())
-    };
+    let other = terminal.client;
     terminal.wait_for_any(&[drawn(normal, other, "none")]);
 
     // Past the last column and row that the terminal has, and past its layout, drawn last.
     let cell = (compact.0 - 1, compact.1 - 1);
     let hit = format!("{},{}", cell.0, cell.1);
-    native.click(cell);
+    native.click(0, cell);
     native.wait("the click", |window| {
-        window.shown() == drawn(compact, client, &hit)
+        window.shown(0) == drawn(compact, client, &hit)
     });
     terminal.wait_for_any(&[drawn(normal, other, &hit)]);
 
@@ -469,7 +581,7 @@ fn plugin_text_size_default_gives_each_viewer_of_a_shared_plugin_its_own_grid() 
     ] {
         native.peer.send(ClientToServerMsg::PaneTextSize(choice));
         native.wait("the chosen size", |window| {
-            window.pane().is_some() && window.shown() == drawn(size, client, &hit)
+            window.pane(0).is_some() && window.shown(0) == drawn(size, client, &hit)
         });
         assert!(terminal.shows(&drawn(normal, other, &hit)));
     }
@@ -487,15 +599,14 @@ fn plugin_text_size_default_gives_each_viewer_of_a_shared_plugin_its_own_grid() 
 /// The plugin's instance leaves with the window, so nothing draws the pane again for the watcher.
 #[test]
 fn plugin_text_size_of_a_departed_window_leaves_its_watchers_a_whole_pane() {
-    let (session, mut native) = Session::start(false);
+    let (session, mut native) = Session::with_plugin_pane(false);
     let client = native.client;
     native.wait("compact text", |window| {
-        window.pane().is_some_and(|(_, grid)| grid.compact)
-            && window.shown() == drawn(window.compact_size(), client, "none")
+        window.compact(0) && window.shown(0) == drawn(window.compact_size(0), client, "none")
     });
-    let normal = native.normal_size();
+    let normal = native.normal_size(0);
     // Watchers see the top left of the window's grid.
-    let mut visible = drawn(native.compact_size(), client, "none");
+    let mut visible = drawn(native.compact_size(0), client, "none");
     visible.truncate(normal.1.into());
     for row in &mut visible {
         row.truncate(normal.0.into());

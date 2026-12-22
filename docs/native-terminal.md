@@ -1087,6 +1087,87 @@ configuration too.
 Ctrl+Shift+plus/minus/0 or Command+plus/minus/0 changes or resets font zoom.
 Host queries do not receive clipboard contents.
 
+### Text size of one pane
+
+A window can show a single tiled pane with compact text, at 80% of the font size. The
+pane keeps its place, and its program gets more columns and rows. Borders, titles and the
+other panes do not change.
+
+**Choosing a size.** These keys act on the focused pane:
+
+| Keys | Text size |
+| --- | --- |
+| Ctrl+Alt+Shift+minus, or Command+Option+minus | Compact |
+| Ctrl+Alt+Shift+plus, or Command+Option+plus | Normal |
+| Ctrl+Alt+Shift+0, or Command+Option+0 | Forget the choice |
+
+When the focused pane has no choice of sizes, such as a floating pane, the same keys
+zoom the whole window.
+
+**Defaults.** `plugin_text_sizes` in `config.kdl` sets the size that a plugin's panes
+start with:
+
+```kdl
+plugin_text_sizes {
+    files "compact"
+}
+```
+
+See [default text size](PLUGINS.md#default-text-size) for what an entry can name. Shells
+have no default and start with normal text.
+
+**Precedence.** The window's own choice for the pane comes first, then the plugin's
+default, then normal text. A choice belongs to one window and one pane. It lasts until
+you reset it, the pane closes or the window detaches, and it is not saved.
+
+**Shells have one size.** A plugin draws each client separately, so every client has its
+own size. A shell runs one program for everybody:
+
+- The first window to choose compact text for a shell sets its size, and other windows
+  cannot take that over. It gives the size up when it chooses normal text, resets, detaches
+  or goes to another tab. Then the earliest other window in the tab that chose compact
+  text for the shell takes over. If there is none, the shell returns to its normal size.
+- If everybody leaves the tab, the shell keeps its last size.
+- A client with fewer cells than the shell sees part of it. This applies to ordinary
+  terminals and to windows that show the shell with larger text. The part follows the
+  cursor until you pan.
+
+**Panning.** Focus the shell and enter Scroll mode (Ctrl+s) or Search mode. The default
+keys are:
+
+| Key | Action | Configured as |
+| --- | --- | --- |
+| `,` and `.` | Pan half a view left and right | `PanPane "Left"`, `PanPane "Right"` |
+| `;` and `'` | Pan half a view up and down | `PanPane "Up"`, `PanPane "Down"` |
+| `v` | Follow the cursor again | `FollowPaneCursor` |
+
+The actions can be bound in any mode. The view stays where you pan it, also while you
+type, until you follow the cursor again. Panning changes only your own view, not the
+shell's size or what others see. Clicks, selection and copy use the cells you see. The
+keys do nothing when you already see the whole shell.
+
+**Attaching, detaching and resizing.** The tab is as wide as its narrowest interactive
+client and as high as its lowest one. When a client attaches, detaches or resizes, the
+panes are laid out again if that changes, and a compact pane then gets as many compact
+cells as fit its new place. Zooming a window, or moving it to a display with another
+scale, also measures its cells again. Attaching never changes the text size another
+window chose.
+
+**When text stays normal.** These cases use normal text:
+
+- Ordinary terminals, and windows or servers from before this feature. They can still
+  pan a shell that a newer window made compact, if the server has this feature.
+- Floating and overlay panes.
+- A pane that shows an image. In a shell only images in view count.
+- A plugin pane under the display cutout of a window in notch mode.
+- A pane too small for whole compact cells, or a font size at which compact and normal
+  cells come out the same.
+- Panes beyond the limit of 524288 compact cells in one window.
+
+Except for old programs, compact text returns when the reason ends. See
+[compact panes](#compact-panes-928) and
+[shared geometry and input](#shared-geometry-and-input) for the details.
+
 ### Pane `TERM`
 
 A session created by `yinz terminal` sets `TERM` for its panes and ignores the value
@@ -1564,6 +1645,11 @@ The neighboring text and divider stayed fixed. Returning to scale 1 restored
 the original pixels and hits. The feasibility tests use synthetic pane grids.
 The section on compact panes below describes how a pane's own grid is sent, drawn
 and hit, and how viewers with less room pan across a shell sized by a compact cell.
+
+The `mixed_clients` tests in `yinz-server` put real clients together: a native window and
+an ANSI terminal share a tab with a shell on a real PTY and a plugin that is compact by
+default. They check the size each program is told, panning, clicks, copy and reset, and
+a window that does not offer pane grids. They decode the frames instead of drawing them.
 
 Keep frames, dividers and overlays in base cells. Bound effective raster
 sizes to 4–512 px. Use `derive_metrics`, which rounds the M advance and

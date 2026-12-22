@@ -80,7 +80,7 @@ normal text. See [compact panes](native-terminal.md#compact-panes-928)
 for the other cases that stay normal.
 
 Each window can choose another size for a pane with the
-[text size shortcut](native-terminal.md#compact-panes-928). The choice wins over
+[text size shortcut](native-terminal.md#text-size-of-one-pane). The choice wins over
 the default until the window resets it, the pane closes or the window detaches.
 
 Yinz looks a relative `file:` entry up as it does a launch: at its declared path,
