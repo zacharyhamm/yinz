@@ -870,13 +870,6 @@ fn interrupted_startup(stage: &str, signal: Signal) {
         None
     };
     fs::write(root.join("ssh.py"), SSH_STUB).unwrap();
-    // Resolve before isolating HOME so version-manager shims keep their configured interpreter.
-    let python = Command::new("python3")
-        .args(["-c", "import sys; print(sys.executable)"])
-        .output()
-        .unwrap();
-    assert!(python.status.success(), "{python:?}");
-    let python = String::from_utf8(python.stdout).unwrap();
     yinz_test_support::write_warm_script(
         &root.join("ssh"),
         "exec \"$YINZ_TEST_PYTHON\" \"$YINZ_TEST_SSH_STUB\" \"$@\"",
@@ -891,7 +884,7 @@ fn interrupted_startup(stage: &str, signal: Signal) {
     let mut child = session
         .command()
         .env("PATH", std::env::join_paths(path).unwrap())
-        .env("YINZ_TEST_PYTHON", python.trim())
+        .env("YINZ_TEST_PYTHON", yinz_test_support::python_executable())
         .env("YINZ_TEST_SSH_STUB", root.join("ssh.py"))
         .env("YINZ_TEST_EVENTS", &events_path)
         .env("YINZ_TEST_PEER", &peer_path)
@@ -1133,7 +1126,7 @@ fn remote_cli_uses_forwarded_sessions_and_local_inputs() {
     fs::write(&stub, CLI_SSH_STUB).unwrap();
     yinz_test_support::write_warm_script(
         &local.0.path().join("ssh"),
-        "exec python3 \"$YINZ_TEST_RELAY\" \"$@\"",
+        "exec \"$YINZ_TEST_PYTHON\" \"$YINZ_TEST_RELAY\" \"$@\"",
     );
     let mut env: std::collections::BTreeMap<_, _> = remote
         .command()
@@ -1157,6 +1150,7 @@ fn remote_cli_uses_forwarded_sessions_and_local_inputs() {
     let command = |args: &[&str]| {
         let mut cmd = local.command();
         cmd.env("PATH", &path)
+            .env("YINZ_TEST_PYTHON", yinz_test_support::python_executable())
             .env("YINZ_TEST_RELAY", &stub)
             .env("YINZ_TEST_REMOTE_ENV", serde_json::to_string(&env).unwrap())
             .env("YINZ_TEST_BINARY", env!("CARGO_BIN_EXE_yinz"))

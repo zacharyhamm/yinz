@@ -74,17 +74,6 @@ fn start_server(image_count: u8) -> NativeFixture {
     start_images(&image_count.to_string())
 }
 
-pub(super) fn python_executable() -> String {
-    // Resolve version-manager shims before the fixture isolates HOME.
-    let python = std::process::Command::new("python3")
-        .args(["-c", "import sys; print(sys.executable)"])
-        .output()
-        .unwrap();
-    assert!(python.status.success(), "{python:?}");
-    let python = String::from_utf8(python.stdout).unwrap();
-    python.trim().to_owned()
-}
-
 pub(super) fn start_images(mode: &str) -> NativeFixture {
     start_images_in(mode, |pane| format!("layout {{ {pane}; }}"))
 }
@@ -112,7 +101,7 @@ fn start_images_in(mode: &str, layout: impl FnOnce(&str) -> String) -> NativeFix
         &fixture.layout,
         layout(&format!(
             "pane command={:?} {{ args \"{}\" \"{mode}\"; }}",
-            python_executable(),
+            yinz_test_support::python_executable(),
             script.display()
         )),
     )
@@ -1921,7 +1910,8 @@ fn attachment_generation_graphical_keybinding_keeps_source_until_promotion() {
         fs::write(
             &fixture.layout,
             format!(
-                "layout {{ pane command=\"python3\" {{ args \"{}\" \"{name}\"; }}; }}",
+                "layout {{ pane command={:?} {{ args \"{}\" \"{name}\"; }}; }}",
+                yinz_test_support::python_executable(),
                 script.display()
             ),
         )

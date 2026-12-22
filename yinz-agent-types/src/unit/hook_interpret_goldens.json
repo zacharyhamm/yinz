@@ -2017,14 +2017,14 @@
         }
       },
       "observe": {
-        "claude,codex,agy,pi": {
+        "claude,codex,pi": {
           "new": "null matches=false acknowledges=false",
           "new-other-prompt": "null matches=false acknowledges=false",
           "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
           "accepted": "\"target_changed\" matches=false acknowledges=true changed={\"finished\":true}",
           "accepted-other-turn": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}"
         },
-        "muse": {
+        "muse,agy": {
           "new": "null matches=false acknowledges=false",
           "new-other-prompt": "null matches=false acknowledges=false",
           "new-unpinned": "null matches=false acknowledges=false",
@@ -2154,14 +2154,14 @@
           "accepted": "null matches=true acknowledges=true",
           "accepted-other-turn": "null matches=false acknowledges=false"
         },
-        "codex,agy,pi": {
+        "codex,pi": {
           "new": "\"interrupted\" matches=false acknowledges=false",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
           "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
           "accepted": "\"status_unavailable\" matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },
-        "muse": {
+        "muse,agy": {
           "new": "\"interrupted\" matches=false acknowledges=false",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
           "new-unpinned": "\"interrupted\" matches=false acknowledges=false",
@@ -2452,7 +2452,7 @@
         "agy": {
           "new": "\"status_unavailable\" matches=true acknowledges=false",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=true acknowledges=false changed={\"finished\":true}",
+          "new-unpinned": "\"status_unavailable\" matches=true acknowledges=false",
           "accepted": "\"status_unavailable\" matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },
@@ -7003,7 +7003,7 @@
         "agy": {
           "new": "\"status_unavailable\" matches=true acknowledges=false",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=true acknowledges=false changed={\"finished\":true}",
+          "new-unpinned": "\"status_unavailable\" matches=true acknowledges=false",
           "accepted": "\"status_unavailable\" matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },
@@ -8505,7 +8505,7 @@
         "agy": {
           "new": "\"submitted\" matches=true acknowledges=false changed={\"prompt_id\":\"prompt\",\"acknowledged\":true}",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=true acknowledges=false changed={\"finished\":true}",
+          "new-unpinned": "\"status_unavailable\" matches=true acknowledges=false",
           "accepted": "null matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },
@@ -8585,7 +8585,7 @@
         "agy": {
           "new": "\"submitted\" matches=true acknowledges=false changed={\"prompt_id\":\"prompt\",\"acknowledged\":true}",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=true acknowledges=false changed={\"finished\":true}",
+          "new-unpinned": "\"status_unavailable\" matches=true acknowledges=false",
           "accepted": "null matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },
@@ -8664,7 +8664,7 @@
         "agy": {
           "new": "\"interrupted\" matches=false acknowledges=false",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
+          "new-unpinned": "\"interrupted\" matches=false acknowledges=false",
           "accepted": "\"status_unavailable\" matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },
@@ -8726,14 +8726,14 @@
           "accepted": "null matches=true acknowledges=true",
           "accepted-other-turn": "null matches=false acknowledges=false"
         },
-        "codex,agy,pi": {
+        "codex,pi": {
           "new": "\"status_unavailable\" matches=true acknowledges=false",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
           "new-unpinned": "\"target_changed\" matches=true acknowledges=false changed={\"finished\":true}",
           "accepted": "\"status_unavailable\" matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },
-        "muse": {
+        "muse,agy": {
           "new": "\"status_unavailable\" matches=true acknowledges=false",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
           "new-unpinned": "\"status_unavailable\" matches=true acknowledges=false",
@@ -8868,7 +8868,7 @@
         "agy": {
           "new": "\"submitted\" matches=true acknowledges=false changed={\"prompt_id\":\"prompt\",\"acknowledged\":true}",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=true acknowledges=false changed={\"finished\":true}",
+          "new-unpinned": "\"status_unavailable\" matches=true acknowledges=false",
           "accepted": "null matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },
@@ -8947,7 +8947,7 @@
         "agy": {
           "new": "\"submitted\" matches=true acknowledges=false changed={\"prompt_id\":\"prompt\",\"acknowledged\":true}",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=true acknowledges=false changed={\"finished\":true}",
+          "new-unpinned": "\"status_unavailable\" matches=true acknowledges=false",
           "accepted": "null matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },
@@ -9001,14 +9001,14 @@
         }
       },
       "observe": {
-        "claude,codex,agy,pi": {
+        "claude,codex,pi": {
           "new": "null matches=false acknowledges=false",
           "new-other-prompt": "null matches=false acknowledges=false",
           "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
           "accepted": "\"target_changed\" matches=false acknowledges=true changed={\"finished\":true}",
           "accepted-other-turn": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}"
         },
-        "muse": {
+        "muse,agy": {
           "new": "null matches=false acknowledges=false",
           "new-other-prompt": "null matches=false acknowledges=false",
           "new-unpinned": "null matches=false acknowledges=false",
@@ -9204,7 +9204,7 @@
         "agy": {
           "new": "\"status_unavailable\" matches=true acknowledges=false",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=true acknowledges=false changed={\"finished\":true}",
+          "new-unpinned": "\"status_unavailable\" matches=true acknowledges=false",
           "accepted": "\"status_unavailable\" matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },
@@ -9266,14 +9266,14 @@
           "accepted": "null matches=true acknowledges=true",
           "accepted-other-turn": "null matches=false acknowledges=false"
         },
-        "codex,agy,pi": {
+        "codex,pi": {
           "new": "\"status_unavailable\" matches=true acknowledges=false",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
           "new-unpinned": "\"target_changed\" matches=true acknowledges=false changed={\"finished\":true}",
           "accepted": "\"status_unavailable\" matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },
-        "muse": {
+        "muse,agy": {
           "new": "\"status_unavailable\" matches=true acknowledges=false",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
           "new-unpinned": "\"status_unavailable\" matches=true acknowledges=false",
@@ -9364,7 +9364,7 @@
         "agy": {
           "new": "\"submitted\" matches=true acknowledges=false changed={\"prompt_id\":\"prompt\",\"acknowledged\":true}",
           "new-other-prompt": "\"interrupted\" matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=true acknowledges=false changed={\"finished\":true}",
+          "new-unpinned": "\"status_unavailable\" matches=true acknowledges=false",
           "accepted": "null matches=true acknowledges=true",
           "accepted-other-turn": "\"interrupted\" matches=false acknowledges=false"
         },

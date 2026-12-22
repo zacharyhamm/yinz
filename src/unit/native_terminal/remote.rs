@@ -58,7 +58,7 @@ for arg in "$@"; do
 done
 if [ -n "$spec" ]; then
   echo $$ > "$STUB/forward.pid"
-  exec python3 '{relay}' "$spec"
+  exec "$YINZ_TEST_PYTHON" '{relay}' "$spec"
 fi
 echo $$ > "$STUB/bootstrap.pid"
 case "$(cat "$STUB/mode")" in
@@ -93,6 +93,7 @@ esac"#,
         paths.extend(std::env::split_paths(&path));
         command
             .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("YINZ_TEST_PYTHON", yinz_test_support::python_executable())
             .args(["terminal", "--remote", "loopback"])
             .args(args);
         let stderr = without_tty(&mut command, &self.native.fixture.path().join(label));

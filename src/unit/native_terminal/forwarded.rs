@@ -823,7 +823,7 @@ fn start_forward() -> NativeFixture {
         &fixture.layout,
         format!(
             "layout {{ pane command={:?} {{ args \"{}\"; }}; }}",
-            super::negotiation::python_executable(),
+            yinz_test_support::python_executable(),
             script.display()
         ),
     )

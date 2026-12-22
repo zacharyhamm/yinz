@@ -337,6 +337,17 @@ pub fn copy_executable(source: &Path, destination: &Path) {
     assert!(status.success(), "the executable copy failed");
 }
 
+/// Resolve version-manager shims before a fixture isolates HOME.
+pub fn python_executable() -> String {
+    let python = std::process::Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("resolve python3 on PATH");
+    assert!(python.status.success(), "resolve python3: {python:?}");
+    let python = String::from_utf8(python.stdout).unwrap();
+    python.trim().to_owned()
+}
+
 /// Write a `/bin/sh` stub and pay its first-launch cost before the test needs it.
 ///
 /// macOS evaluates a newly written executable the first time it runs, and under the suite's own

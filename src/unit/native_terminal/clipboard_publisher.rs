@@ -683,7 +683,8 @@ fn drive_window(binding: &str) {
     fs::write(
         &fixture.layout,
         format!(
-            "layout {{ pane command=\"python3\" {{ args \"{}\" \"{}\"; }}; }}",
+            "layout {{ pane command={:?} {{ args \"{}\" \"{}\"; }}; }}",
+            yinz_test_support::python_executable(),
             script.display(),
             root.join("received").display()
         ),

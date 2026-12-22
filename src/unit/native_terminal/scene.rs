@@ -527,13 +527,14 @@ fn graphics_layout(script: &Path) -> String {
         r#"layout {{
     pane split_direction="vertical" {{
         pane name="left" command="/bin/sh" {{ args "-c" "stty -echo; printf {LEFT}; exec /bin/sh"; }}
-        pane name="right" command="python3" {{ args "{}" "scene"; }}
+        pane name="right" command={:?} {{ args "{}" "scene"; }}
     }}
     floating_panes {{
         pane name="float" x=88 y=0 width=32 height=12 command="/bin/sh" {{ args "-c" "stty -echo; printf {FLOAT}; exec /bin/sh"; }}
     }}
 }}
 "#,
+        yinz_test_support::python_executable(),
         script.display()
     )
 }
