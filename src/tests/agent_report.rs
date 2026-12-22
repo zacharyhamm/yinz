@@ -131,23 +131,144 @@ fn accept_report(receiver: &IpcReceiverWithContext<ClientToServerMsg>, report_id
     }
 }
 
-/// The next confirmation an observer delivers. The observer sends it again when its reporter
-/// gave up before the session accepted it, so only an accepted one counts.
-fn receive_confirmation(
-    listener: &interprocess::local_socket::Listener,
-) -> yinz_types::agent::AgentHook {
-    loop {
-        let mut receiver =
-            IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
+/// A session that takes reports as they arrive, whatever the test thread is waiting for.
+///
+/// Observers report while the test waits on the provider's output. Left in the listener's
+/// backlog, such a report outlives its reporter's one-second deadline. Observers also send a
+/// confirmation again until a reporter has read its acceptance, so someone must accept reports
+/// until the observer exits.
+struct ReportPeer {
+    reports: std::sync::mpsc::Receiver<PeerReport>,
+    /// Whether the last permission report's reporter gave up before it was accepted.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only the Linux native hook test reads it")
+    )]
+    permission_refused: yinz_test_support::Watched<bool>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    socket: std::path::PathBuf,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct PeerReport {
+    hook: yinz_types::agent::AgentHook,
+    /// A native hook's report, which its hook waits on until the test accepts it.
+    held: Option<(IpcReceiverWithContext<ClientToServerMsg>, String)>,
+}
+
+impl PeerReport {
+    /// Nothing sends a native hook's report again, so its reporter must still be there.
+    fn accept(self) {
+        let (receiver, id) = self.held.expect("only native hooks await the test");
+        assert!(
+            accept_report(&receiver, id),
+            "a native hook lost its report"
+        );
+    }
+}
+
+impl ReportPeer {
+    fn new(dir: &std::path::Path) -> Self {
+        Self::serve(listener(dir), dir)
+    }
+
+    /// Take over a listener whose earlier reports the test received itself.
+    fn serve(listener: interprocess::local_socket::Listener, dir: &std::path::Path) -> Self {
+        use std::sync::atomic::Ordering;
+        let (tx, reports) = std::sync::mpsc::channel();
+        let permission_refused = yinz_test_support::Watched::new(false);
+        let refused = permission_refused.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        // Each connection has its own thread: a stalled reporter that has connected and not yet
+        // reported must not hold up a native hook, whose report is never sent again.
+        let thread = std::thread::spawn(move || {
+            let accepted = std::sync::Mutex::new(None);
+            std::thread::scope(|scope| loop {
+                let socket = listener.accept().unwrap();
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                scope.spawn(|| {
+                    let receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(socket);
+                    if let Some(report) = Self::take(receiver, &refused, &accepted) {
+                        // The test thread stops listening only when it is done or has failed.
+                        let _ = tx.send(report);
+                    }
+                });
+            });
+        });
+        Self {
+            reports,
+            permission_refused,
+            stop,
+            socket: dir
+                .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR)
+                .join("report-test"),
+            thread: Some(thread),
+        }
+    }
+
+    /// Read one connection's report and return it if the test should see it.
+    fn take(
+        mut receiver: IpcReceiverWithContext<ClientToServerMsg>,
+        permission_refused: &yinz_test_support::Watched<bool>,
+        accepted: &std::sync::Mutex<Option<yinz_types::agent::AgentHook>>,
+    ) -> Option<PeerReport> {
         receiver
             .set_recv_timeout(Some(Duration::from_secs(30)))
             .unwrap();
-        let IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) = receiver.recv_client_msg()
-        else {
-            panic!("expected confirmation");
+        let report = match receiver.recv_client_msg() {
+            IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) => report,
+            // Its reporter gave up between connecting and reporting. An observer tries again;
+            // a native hook does not, and the test misses its report.
+            IpcRecv::Eof => return None,
+            _ => panic!("expected hook report"),
         };
-        if accept_report(&receiver, report.report_id) {
-            return serde_json::from_str(&report.event.unwrap().raw).unwrap();
+        let hook: yinz_types::agent::AgentHook =
+            serde_json::from_str(&report.event.unwrap().raw).unwrap();
+        match hook.hook_event_name() {
+            yinz_types::agent::claude_permissions::EVENT => {
+                *permission_refused.lock() = !accept_report(&receiver, report.report_id);
+                None
+            },
+            "Stop" | "NotificationAccepted" => {
+                // The observer sends a refused confirmation again. The test waits for the one
+                // that was accepted, so one that never is fails it.
+                if !accept_report(&receiver, report.report_id) {
+                    return None;
+                }
+                // A reporter can also give up after the acceptance was written and before
+                // reading it. The observer then repeats what the test already has.
+                let mut accepted = accepted.lock().unwrap();
+                if accepted.as_ref() == Some(&hook) {
+                    return None;
+                }
+                *accepted = Some(hook.clone());
+                Some(PeerReport { hook, held: None })
+            },
+            _ => Some(PeerReport {
+                hook,
+                held: Some((receiver, report.report_id)),
+            }),
+        }
+    }
+
+    fn receive(&self) -> PeerReport {
+        self.reports
+            .recv_timeout(Duration::from_secs(30))
+            .expect("expected hook report")
+    }
+}
+
+impl Drop for ReportPeer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake accept().
+        let _ = std::os::unix::net::UnixStream::connect(&self.socket);
+        let result = self.thread.take().unwrap().join();
+        if !std::thread::panicking() {
+            result.expect("report peer failed");
         }
     }
 }
@@ -850,7 +971,7 @@ fn manual_reports_preserve_explicit_targets_and_do_not_read_stdin() {
 fn claude_observer_outlives_the_hook_and_reports_missing_evidence() {
     warm_binary();
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path());
+    let peer = ReportPeer::new(dir.path());
     let mut child = command(dir.path()).arg("--hook-json").spawn().unwrap();
     write_event(
         &mut child,
@@ -860,17 +981,9 @@ fn claude_observer_outlives_the_hook_and_reports_missing_evidence() {
         })
         .to_string(),
     );
-    let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
-    let IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) = receiver.recv_client_msg() else {
-        panic!("expected submit");
-    };
-    receiver
-        .get_sender::<ServerToClientMsg>()
-        .unwrap()
-        .send_server_msg(ServerToClientMsg::AgentReportAccepted {
-            report_id: report.report_id,
-        })
-        .unwrap();
+    let submit = peer.receive();
+    assert_eq!(submit.hook.hook_event_name(), "UserPromptSubmit");
+    submit.accept();
     // EOF on both hook output pipes proves the observer did not retain them.
     let output = child.wait_with_output().unwrap();
     assert!(
@@ -878,7 +991,7 @@ fn claude_observer_outlives_the_hook_and_reports_missing_evidence() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let hook = receive_confirmation(&listener);
+    let hook = peer.receive().hook;
     assert_eq!(
         hook.claude()
             .and_then(|claude| claude.turn_complete.value()),
@@ -893,7 +1006,7 @@ fn claude_observer_outlives_the_hook_and_reports_missing_evidence() {
 fn claude_observer_delivers_confirmation_after_its_binary_is_replaced() {
     warm_binary();
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path());
+    let peer = ReportPeer::new(dir.path());
     // Debug images can exceed /tmp's capacity. Keep the replaceable copy on
     // this worktree's build filesystem, with the short socket path still in /tmp.
     let images = tempfile::tempdir_in(
@@ -934,53 +1047,23 @@ fn claude_observer_delivers_confirmation_after_its_binary_is_replaced() {
         })
         .to_string(),
     );
-    let socket = dir
-        .path()
-        .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR)
-        .join("report-test");
-    let waiter = std::thread::spawn(move || {
-        let output = child.wait_with_output().unwrap();
-        // If the observer cannot spawn its reporter, wake accept() with EOF so
-        // this regression fails on its exit status rather than timing out.
-        let _ = std::os::unix::net::UnixStream::connect(socket);
-        output
-    });
-    let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
-    receiver
-        .set_recv_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    let received = match receiver.recv_client_msg() {
-        IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) => {
-            let hook: yinz_types::agent::AgentHook =
-                serde_json::from_str(&report.event.unwrap().raw).unwrap();
-            assert_eq!(
-                hook.claude()
-                    .and_then(|claude| claude.turn_complete.value()),
-                Some(false)
-            );
-            assert_eq!(hook.session_id(), "conversation");
-            assert_eq!(hook.prompt_id(), Some("prompt"));
-            receiver
-                .get_sender::<ServerToClientMsg>()
-                .unwrap()
-                .send_server_msg(ServerToClientMsg::AgentReportAccepted {
-                    report_id: report.report_id,
-                })
-                .unwrap();
-            true
-        },
-        _ => false,
-    };
-    let output = waiter.join().unwrap();
+    let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(received, "observer lost the turn confirmation");
+    let hook = peer.receive().hook;
+    assert_eq!(
+        hook.claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(false)
+    );
+    assert_eq!(hook.session_id(), "conversation");
+    assert_eq!(hook.prompt_id(), Some("prompt"));
 }
 
 #[test]
 fn claude_observer_accepts_an_observation_from_a_build_without_observer_paths() {
     warm_binary();
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path());
+    let peer = ReportPeer::new(dir.path());
     // Outside Linux the observer runs the binary installed at the reporter's
     // path, which an upgrade can make newer than the reporter. An older
     // reporter sends no `paths`; the observer resolves them from the
@@ -1009,46 +1092,16 @@ fn claude_observer_accepts_an_observation_from_a_build_without_observer_paths() 
         })
         .to_string(),
     );
-    let socket = dir
-        .path()
-        .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR)
-        .join("report-test");
-    let waiter = std::thread::spawn(move || {
-        let output = child.wait_with_output().unwrap();
-        // If the observer rejects the observation, wake accept() with EOF so
-        // this regression fails on its exit status rather than timing out.
-        let _ = std::os::unix::net::UnixStream::connect(socket);
-        output
-    });
-    let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
-    receiver
-        .set_recv_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    let received = match receiver.recv_client_msg() {
-        IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) => {
-            let hook: yinz_types::agent::AgentHook =
-                serde_json::from_str(&report.event.unwrap().raw).unwrap();
-            assert_eq!(
-                hook.claude()
-                    .and_then(|claude| claude.turn_complete.value()),
-                Some(false)
-            );
-            assert_eq!(hook.session_id(), "conversation");
-            assert_eq!(hook.prompt_id(), Some("prompt"));
-            receiver
-                .get_sender::<ServerToClientMsg>()
-                .unwrap()
-                .send_server_msg(ServerToClientMsg::AgentReportAccepted {
-                    report_id: report.report_id,
-                })
-                .unwrap();
-            true
-        },
-        _ => false,
-    };
-    let output = waiter.join().unwrap();
+    let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(received, "observer lost the turn confirmation");
+    let hook = peer.receive().hook;
+    assert_eq!(
+        hook.claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(false)
+    );
+    assert_eq!(hook.session_id(), "conversation");
+    assert_eq!(hook.prompt_id(), Some("prompt"));
 }
 
 #[test]
@@ -1442,7 +1495,7 @@ fn claude_observer_preserves_native_acquisition_until_acknowledged() {
     }
     warm_binary();
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path());
+    let peer = ReportPeer::new(dir.path());
     let provider = dir.path().join("claude");
     // The provider stays alive through both synchronous reporting and the notice observer.
     yinz_test_support::write_warm_script(&provider,
@@ -1474,16 +1527,9 @@ fn claude_observer_preserves_native_acquisition_until_acknowledged() {
         .spawn()
         .unwrap();
     let mut provider = Provider(Some(child));
-    let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
-    receiver
-        .set_recv_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    let IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) = receiver.recv_client_msg() else {
-        panic!("expected acquisition")
-    };
-    let hook: yinz_types::agent::AgentHook =
-        serde_json::from_str(&report.event.unwrap().raw).unwrap();
-    let facts = hook
+    let acquisition = peer.receive();
+    let facts = acquisition
+        .hook
         .claude()
         .and_then(|claude| claude.notification_evidence())
         .unwrap();
@@ -1510,15 +1556,9 @@ fn claude_observer_preserves_native_acquisition_until_acknowledged() {
         "prompt_id":"notice","transcript_path":transcript,"_yinz_claude_notifications":{"source":source}},
         "route":{"Local":{"session":"report-test","pane":"terminal_7"}},"process":[source.pid,source.started],
         "paths":observer_paths(dir.path())}).to_string()).unwrap();
-    receiver
-        .get_sender::<ServerToClientMsg>()
-        .unwrap()
-        .send_server_msg(ServerToClientMsg::AgentReportAccepted {
-            report_id: report.report_id,
-        })
-        .unwrap();
+    acquisition.accept();
     for expected in ["NotificationAccepted", "Stop"] {
-        let hook = receive_confirmation(&listener);
+        let hook = peer.receive().hook;
         assert_eq!(hook.hook_event_name(), expected);
         let evidence = hook
             .claude()
@@ -1537,117 +1577,6 @@ fn claude_observer_preserves_native_acquisition_until_acknowledged() {
     }
     let output = provider.0.take().unwrap().wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
-}
-
-/// A session that takes reports as they arrive, whatever the test thread is waiting for.
-///
-/// Observers report while the test waits on the provider's output. Left in the listener's
-/// backlog, such a report outlives its reporter's one-second deadline.
-#[cfg(target_os = "linux")]
-struct ReportPeer {
-    reports: std::sync::mpsc::Receiver<PeerReport>,
-    /// Whether the last permission report's reporter gave up before it was accepted.
-    permission_refused: yinz_test_support::Watched<bool>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    socket: std::path::PathBuf,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(target_os = "linux")]
-struct PeerReport {
-    hook: yinz_types::agent::AgentHook,
-    /// A native hook's report, which its hook waits on until the test accepts it.
-    held: Option<(IpcReceiverWithContext<ClientToServerMsg>, String)>,
-}
-
-#[cfg(target_os = "linux")]
-impl PeerReport {
-    /// Nothing sends a native hook's report again, so its reporter must still be there.
-    fn accept(self) {
-        let (receiver, id) = self.held.expect("only native hooks await the test");
-        assert!(
-            accept_report(&receiver, id),
-            "a native hook lost its report"
-        );
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl ReportPeer {
-    fn new(dir: &std::path::Path) -> Self {
-        use std::sync::atomic::Ordering;
-        let listener = listener(dir);
-        let (tx, reports) = std::sync::mpsc::channel();
-        let permission_refused = yinz_test_support::Watched::new(false);
-        let refused = permission_refused.clone();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopped = stop.clone();
-        let thread = std::thread::spawn(move || loop {
-            let socket = listener.accept().unwrap();
-            if stopped.load(Ordering::SeqCst) {
-                break;
-            }
-            let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(socket);
-            receiver
-                .set_recv_timeout(Some(Duration::from_secs(30)))
-                .unwrap();
-            let IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) =
-                receiver.recv_client_msg()
-            else {
-                panic!("expected hook report")
-            };
-            let hook: yinz_types::agent::AgentHook =
-                serde_json::from_str(&report.event.unwrap().raw).unwrap();
-            let report = match hook.hook_event_name() {
-                yinz_types::agent::claude_permissions::EVENT => {
-                    *refused.lock() = !accept_report(&receiver, report.report_id);
-                    continue;
-                },
-                "Stop" | "NotificationAccepted" => {
-                    // The observer sends a refused confirmation again. The test waits for
-                    // the one that was accepted, so one that never is fails it.
-                    if !accept_report(&receiver, report.report_id) {
-                        continue;
-                    }
-                    PeerReport { hook, held: None }
-                },
-                _ => PeerReport {
-                    hook,
-                    held: Some((receiver, report.report_id)),
-                },
-            };
-            // The test thread stops listening only when it is done or has failed.
-            let _ = tx.send(report);
-        });
-        Self {
-            reports,
-            permission_refused,
-            stop,
-            socket: dir
-                .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR)
-                .join("report-test"),
-            thread: Some(thread),
-        }
-    }
-
-    fn receive(&self) -> PeerReport {
-        self.reports
-            .recv_timeout(Duration::from_secs(30))
-            .expect("expected hook report")
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for ReportPeer {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Wake accept().
-        let _ = std::os::unix::net::UnixStream::connect(&self.socket);
-        let result = self.thread.take().unwrap().join();
-        if !std::thread::panicking() {
-            result.expect("report peer failed");
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1948,7 +1877,8 @@ fn issue85_observer_ack_loss(interrupted: bool) {
     drop(receiver);
     let unacknowledged: yinz_types::agent::AgentHook =
         serde_json::from_str(&report.event.unwrap().raw).unwrap();
-    let confirmed = receive_confirmation(&listener);
+    let peer = ReportPeer::serve(listener, dir.path());
+    let confirmed = peer.receive().hook;
     assert_eq!(unacknowledged, confirmed);
     assert_eq!(
         confirmed

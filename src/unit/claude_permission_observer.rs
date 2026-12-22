@@ -72,10 +72,11 @@ fn claude_observer_permission_starts_without_transcript_and_retries_failed_relea
             receiver
                 .set_recv_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) =
-                receiver.recv_client_msg()
-            else {
-                panic!("permission report missing");
+            let report = match receiver.recv_client_msg() {
+                IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) => report,
+                // Its reporter gave up between connecting and reporting. The observer retries.
+                IpcRecv::Eof => continue,
+                _ => panic!("permission report missing"),
             };
             let hook: AgentHook = serde_json::from_str(&report.event.unwrap().raw).unwrap();
             let status = hook
