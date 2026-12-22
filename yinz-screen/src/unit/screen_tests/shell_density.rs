@@ -143,7 +143,7 @@ impl Rig {
 
     fn negotiate(&mut self, client: ClientId) {
         let mut offer = Offer::reader(None);
-        offer.features |= caps::PANE_GRIDS;
+        offer.features |= caps::PANE_GRIDS | caps::PANE_TEXT_SCALES;
         self.run(ScreenInstruction::NativeRenderRequest(
             client,
             Request::Offer(offer),

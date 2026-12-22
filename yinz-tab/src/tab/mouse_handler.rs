@@ -669,6 +669,22 @@ fn reported_position(
     position.change_line(position.line().min(rows.saturating_sub(1) as isize));
     Some(position)
 }
+
+/// Where a selection released at `position` ends, exclusive. In the blanks beside the grid that is
+/// the end of the row, and below it the end of the last one: the rows that follow are scrolled out
+/// of sight.
+fn selection_end(pane: &dyn Pane, client: ClientId, mut position: Position) -> Position {
+    if pane.is_past_grid(client, &position) {
+        let (columns, rows) = pane.logical_size();
+        if position.line() >= rows as isize {
+            position.change_line(rows.saturating_sub(1) as isize);
+            position.change_column(columns);
+        } else {
+            position.change_column(position.column().min(columns));
+        }
+    }
+    position
+}
 impl MouseHandler {
     pub fn handle_mouse_event(
         tab: &mut Tab,
@@ -1692,6 +1708,8 @@ impl MouseHandler {
             } else {
                 let relative_position =
                     content_position(local, &**pane_with_selection, client_id, &position);
+                let relative_position =
+                    selection_end(&**pane_with_selection, client_id, relative_position);
                 pane_with_selection.end_selection(&relative_position, client_id);
                 send_plugin_mouse(
                     &**pane_with_selection,

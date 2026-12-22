@@ -1723,6 +1723,11 @@ impl Pane for TerminalPane {
             return false;
         }
         self.density = density;
+        // Kept for a pane with more room. Until then the grid has the cells it had, and a reflow
+        // would only lose its selection and tab stops.
+        if self.fitting_density() == self.grid_density {
+            return false;
+        }
         self.reflow_lines();
         self.render_full_viewport();
         true

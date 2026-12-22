@@ -587,6 +587,7 @@ fn another_text_size_with_as_many_cells_is_sent_with_the_cells_it_has() {
         Size { cols: 4, rows: 2 },
         vec![(pane(1), bare(0, 0, 4, 2), 0)],
     );
+    scene.state().agreement.features |= caps::PANE_TEXT_SCALES;
     let scale = |percent| TextScale::from_percent(percent).unwrap();
     let metrics = PaneMetrics {
         revision: 2,
@@ -615,4 +616,30 @@ fn another_text_size_with_as_many_cells_is_sent_with_the_cells_it_has() {
         (scale(200), (2, 1))
     );
     assert_eq!(line(&grids.panes[0], 0), "aa");
+}
+
+#[test]
+fn cells_beyond_compact_need_the_feature_that_carries_them() {
+    let mut scene = Scene::new(
+        Size { cols: 4, rows: 2 },
+        vec![(pane(1), bare(0, 0, 4, 2), 0)],
+    );
+    let double = TextScale::from_percent(200).unwrap();
+    let before = scene.state().pane_metrics();
+    let metrics = PaneMetrics {
+        revision: before.revision + 1,
+        scaled: ScaledCells::measure(|scale| match scale.percent() {
+            80 => (4, 8),
+            200 => (16, 32),
+            _ => (0, 0),
+        }),
+        ..before
+    };
+    assert!(!scene.state().accept_metrics(metrics, Some(CELL)));
+    assert_eq!(scene.state().pane_metrics(), before);
+    assert_eq!(scene.state().cell_density(double), None);
+    // The same revision still counts from a window that has the feature.
+    scene.state().agreement.features |= caps::PANE_TEXT_SCALES;
+    assert!(scene.state().accept_metrics(metrics, Some(CELL)));
+    assert!(scene.state().cell_density(double).is_some());
 }

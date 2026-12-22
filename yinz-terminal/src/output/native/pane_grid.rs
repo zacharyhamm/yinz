@@ -235,10 +235,13 @@ impl NativeRenderState {
         };
         previous != size
     }
+    /// Cells beyond the compact one put a tail on every record that echoes them, so they need the
+    /// feature that says the window can read it.
     pub fn accept_metrics(&mut self, m: PaneMetrics, cell: Option<SizeInPixels>) -> bool {
         let s = &mut self.grid;
         if !m.valid()
             || self.agreement.features & caps::PANE_GRIDS == 0
+            || m.scaled.beyond_compact() && self.agreement.features & caps::PANE_TEXT_SCALES == 0
             || s.binding.is_none()
             || m.epoch != s.metrics.epoch
             || m.revision <= s.metrics.revision

@@ -1436,7 +1436,7 @@ fn pane_grid_fallback_target_and_user_input_follow_live_replacement() {
 fn enable_grid(screen: &mut Screen, client: ClientId) {
     screen.set_client_size(client, SIZE).unwrap();
     let mut offer = Offer::reader(None);
-    offer.features |= caps::PANE_GRIDS;
+    offer.features |= caps::PANE_GRIDS | caps::PANE_TEXT_SCALES;
     screen
         .negotiate_render(client, Request::Offer(offer))
         .unwrap();

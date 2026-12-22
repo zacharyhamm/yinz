@@ -52,7 +52,7 @@ fn clamp(offset: (usize, usize), size: (usize, usize), logical: (usize, usize)) 
     )
 }
 
-/// One axis of the frame's offset. The frame shows part of the client's own view, or the whole
+/// One axis of the frame's offset. The frame shows part of the client's own view, or all of the
 /// view and more where it is the larger of the two.
 fn frame_axis(
     previous: usize,
@@ -64,7 +64,10 @@ fn frame_axis(
     let (first, last) = if size <= own.len() {
         (own.start, own.end - size)
     } else {
-        (0, logical.saturating_sub(size))
+        (
+            own.end.saturating_sub(size),
+            own.start.min(logical.saturating_sub(size)),
+        )
     };
     cursor
         .map_or(previous, |cells| follow(previous, size, cells))

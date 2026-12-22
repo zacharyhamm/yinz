@@ -1774,7 +1774,7 @@ measures its cell at each text size and reports them all; a size it did not meas
 unavailable. Record 14 then ends in a tail: the number of sizes (13), the width and
 height of each size's cell as `u16`, and one byte per entry with the index of its size.
 Without the bit the window reports only the compact cell, and the record has no tail and
-the same bytes as before.
+the same bytes as before. The server ignores a report of other cells without it.
 
 A decoder rejects unknown flags, a tail with another number of sizes or an unknown index, a popup with either flag, and a grid whose
 dimensions do not match the capacity of the pane's rectangle below its header.
@@ -1966,7 +1966,8 @@ viewer shares that grid, and each sees its own part of it.
   106 × 30 panned to column 26, row 6 hides a cursor at (0, 0). Local (79, 23)
   reaches (105, 29), zero based. A click at the exclusive right edge has no cell.
   A press on blanks beside the shared grid does nothing. A drag that began on a
-  cell and is released there ends on the last cell. Copying a wide character that
+  cell and is released there ends on the last cell. So does a selection: it never takes
+  rows that are scrolled out of sight. Copying a wide character that
   the edge cuts takes all of it.
 
 ### Graphics composition

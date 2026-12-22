@@ -144,6 +144,9 @@ impl App {
         let surfaces = self.state.pane_surfaces();
         let gone = |id: u64| !surfaces.iter().any(|surface| surface.id() == id);
         self.scaled.scenes.retain(|(id, _)| !gone(*id));
+        self.scaled
+            .glyphs
+            .retain(|glyphs| surfaces.iter().any(|s| s.scale() == glyphs.scale));
         self.retain_ended_selection(&ended);
     }
 
@@ -184,6 +187,12 @@ impl App {
             .iter()
             .filter_map(|glyphs| glyphs.cache.retry_at())
             .min()
+    }
+
+    /// How many text sizes have glyphs.
+    #[cfg(test)]
+    pub(super) fn pane_glyph_sizes(&self) -> usize {
+        self.scaled.glyphs.len()
     }
 
     fn pane_glyphs(&self, scale: TextScale) -> Option<&ScaledGlyphs> {
@@ -364,8 +373,8 @@ impl App {
         areas.into_iter().map(|(id, _, held)| (id, held)).collect()
     }
 
-    /// Whether there are glyphs in the window's current fonts for every text size on screen. Those
-    /// of other sizes are dropped.
+    /// Whether there are glyphs in the window's current fonts for every text size on screen.
+    /// [`Self::sync_pane_surfaces`] drops those of other sizes.
     fn prepare_pane_glyphs(&mut self) -> bool {
         let mut shown: Vec<_> = self
             .state
@@ -375,9 +384,6 @@ impl App {
             .collect();
         shown.sort_unstable();
         shown.dedup();
-        self.scaled
-            .glyphs
-            .retain(|glyphs| shown.contains(&glyphs.scale));
         // The server sized the grids for these cells.
         let expected = self.measured_metrics();
         let usable = shown.into_iter().all(|scale| {

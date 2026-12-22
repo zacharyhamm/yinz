@@ -1101,3 +1101,14 @@ fn pane_text_step_keeps_the_selected_text_for_copy() {
     // The text alone is kept: nothing is highlighted in the new cells.
     assert!(fixture.app.selection.range().is_none());
 }
+
+#[test]
+fn glyphs_go_with_the_last_pane_that_shows_them() {
+    let mut fixture = Fixture::scaled(200);
+    let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+    assert_eq!((areas.len(), fixture.app.pane_glyph_sizes()), (1, 1));
+    fixture.end_grid();
+    let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+    assert_eq!((areas.len(), fixture.app.pane_glyph_sizes()), (0, 0));
+    assert_eq!(fixture.app.pane_glyphs_retry_at(), None);
+}

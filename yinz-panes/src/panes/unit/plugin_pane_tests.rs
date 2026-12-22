@@ -1339,3 +1339,23 @@ fn enlarged_pane_withdrawal_keeps_its_frame_and_adds_blanks() {
     assert_eq!(rows[..2], expected);
     assert_eq!(rows[2..], [blank.clone(), blank.clone(), blank]);
 }
+
+/// A cursor from before the text grew can be outside the grid while it is inside the frame.
+#[test]
+fn enlarged_pane_shows_no_cursor_beside_its_grid() {
+    let client = ClientId::new(1);
+    let mut pane = compact_pane(Offset::default());
+    pane.set_client_grid_size(client, None);
+    pane.show_cursor(client, Some((8, 1)));
+    assert_eq!(pane.cursor_coordinates(Some(client)), Some((8, 1, true)));
+    pane.set_client_grid_size(client, Some((5, 2)));
+    assert_eq!(pane.client_grid_cursor(client), None);
+    assert_eq!(pane.cursor_coordinates(Some(client)), None);
+    pane.show_cursor(client, Some((4, 1)));
+    assert_eq!(pane.cursor_coordinates(Some(client)), Some((4, 1, true)));
+    // A grid larger than the frame can have a cursor the frame does not show.
+    pane.set_client_grid_size(client, Some((20, 10)));
+    pane.show_cursor(client, Some((12, 1)));
+    assert_eq!(pane.client_grid_cursor(client), Some((12, 1)));
+    assert_eq!(pane.cursor_coordinates(Some(client)), None);
+}

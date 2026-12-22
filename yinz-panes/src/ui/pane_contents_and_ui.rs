@@ -347,8 +347,11 @@ impl<'a> PaneContentsAndUi<'a> {
             );
         }
         pan_to_rect(&mut text, &mut sixel, &mut kitty, content, view.frame, cell);
-        // Larger text can leave the shared grid smaller than the pane.
-        pad_to_rect(&mut text, content, view.logical, whole);
+        // Larger text can leave the shared grid smaller than the pane. A placeholder is drawn at
+        // the pane's size already.
+        if !view.placeholder {
+            pad_to_rect(&mut text, content, view.logical, whole);
+        }
         (text, raw_vte_output, sixel, kitty)
     }
     fn add_rendered_contents(

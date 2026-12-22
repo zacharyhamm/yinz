@@ -687,13 +687,14 @@ impl Pane for PluginPane {
     fn cursor_coordinates(&self, client_id: Option<ClientId>) -> Option<(usize, usize, bool)> {
         let Offset { top, left, .. } = self.content_offset;
         let top = top + self.content_header_rows();
-        let (x, y) = self.content_cursor(client_id?)?;
+        let client_id = client_id?;
+        let (x, y) = self.content_cursor(client_id)?;
+        // Larger text can leave the client's grid smaller than the frame.
+        let (columns, rows) = self.client_logical_size(client_id);
+        let inside =
+            x < columns.min(self.get_content_columns()) && y < rows.min(self.get_content_rows());
         // plugins always show cursor when position is set
-        (x < self.get_content_columns() && y < self.get_content_rows()).then_some((
-            x + left,
-            y + top,
-            true,
-        ))
+        inside.then_some((x + left, y + top, true))
     }
     fn set_client_grid_size(&mut self, client: ClientId, size: Option<(usize, usize)>) -> bool {
         if self.grid_sizes.get(&client).copied() == size {

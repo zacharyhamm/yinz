@@ -740,3 +740,37 @@ fn a_pane_too_small_for_one_larger_cell_keeps_normal_cells() {
     assert_eq!(session.pane.logical_size(), (COLS, ROWS));
     assert_eq!(session.pane.pty_cell(shared), shared);
 }
+
+#[test]
+fn a_text_size_that_still_does_not_fit_leaves_the_grid_alone() {
+    let mut session = Session::new();
+    let larger = |cell| {
+        Some(CellDensity {
+            normal: (8, 16),
+            cell,
+        })
+    };
+    session.pane.set_density(larger((49, 65)));
+    assert_eq!(session.pane.logical_size(), (COLS, ROWS));
+    // The only tab stop is in the fourth column.
+    session.feed("\x1b[2J\x1b[H\x1b[3g\x1b[4G\x1bHword");
+    session.pane.start_selection(&Position::new(0, 3), A);
+    session.pane.end_selection(&Position::new(0, 6), A);
+    assert_eq!(session.pane.get_selected_text(A).as_deref(), Some("wor"));
+
+    let changed = session.pane.set_density(larger((50, 66)));
+    let selected = session.pane.get_selected_text(A);
+    session.feed("\x1b[H\t");
+    let (x, y, _) = session.pane.cursor_coordinates(None).unwrap();
+    assert_eq!((selected.as_deref(), (x, y)), (Some("wor"), (3, 0)));
+    assert!(!changed);
+
+    // The pane has the new size once there is room for it.
+    let roomy = geom(0, 0, COLS * 2, ROWS * 3);
+    session
+        .pane
+        .set_layout(roomy, None, true, Offset::default());
+    assert_eq!(session.pane.logical_size(), (1, 2));
+    let own = session.pane.pty_cell(None).unwrap();
+    assert_eq!((own.width, own.height), (50, 66));
+}

@@ -275,3 +275,73 @@ fn a_loading_pane_tab_withdraws_the_own_grid() {
     let pane = tab.get_pane_with_id(SHELL).unwrap();
     assert_eq!(pane.client_view(CLIENT), held);
 }
+
+/// Text twice the normal size: the shell ends inside its pane.
+const ENLARGED: CellDensity = CellDensity {
+    normal: (8, 16),
+    cell: (16, 32),
+};
+
+#[test]
+fn an_enlarged_shell_leaves_a_pane_tab_message_whole() {
+    use yinz_types::pane_tabs::*;
+    let (mut tab, _writes) = shell(&["text"]);
+    let layout = PaneTabsLayout {
+        active: 0,
+        tabs: ["Conversation", "Overview"]
+            .map(|label| PaneTabDescriptor {
+                metadata: Default::default(),
+                label: label.into(),
+                location: "yinz:fixture-plugin-for-tests".into(),
+                initial_cwd: None,
+                configuration: BTreeMap::new(),
+            })
+            .to_vec(),
+    };
+    let info = tab.mount_pane_tabs(SHELL, layout, 0, CLIENT).unwrap();
+    tab.set_pane_density(SHELL, Some(ENLARGED)).unwrap();
+    tab.select_pane_tab(info.id, 1, CLIENT).unwrap();
+    let shown = pass(&mut tab, None);
+    let message: String = "Loading Overview… Select Conversation to return."
+        .chars()
+        .take(VIEW.0)
+        .collect();
+    // The first row has the tab bar.
+    assert_eq!(shown[1], message);
+}
+
+#[test]
+fn a_selection_released_below_an_enlarged_shell_ends_with_its_last_row() {
+    let (mut tab, _writes) = shell(&[]);
+    tab.set_pane_density(SHELL, Some(ENLARGED)).unwrap();
+    let (columns, rows) = (VIEW.0 / 2, VIEW.1 / 2);
+    let pane = tab.get_pane_with_id(SHELL).unwrap();
+    assert_eq!(pane.logical_size(), (columns, rows));
+    let lines: Vec<_> = (0..20).map(|line| format!("line {line}")).collect();
+    print(&mut tab, &lines.join("\r\n"));
+    let pane = tab.get_pane_with_id_mut(SHELL).unwrap();
+    pane.terminal_mut().unwrap().scroll_up(8);
+    let shown = pass(&mut tab, None);
+    let visible: Vec<_> = shown[..rows].iter().map(|row| row.trim_end()).collect();
+    assert_eq!(visible, lines[7..12]);
+    // Without a motion, which would scroll.
+    let mut select = |from, to| {
+        for event in [
+            MouseEvent::new_left_press_event(outer(from)),
+            MouseEvent::new_left_release_event(outer(to)),
+        ] {
+            tab.handle_mouse_event(&event, CLIENT).unwrap();
+        }
+        let pane = tab.get_pane_with_id(SHELL).unwrap();
+        pane.get_selected_text(CLIENT)
+    };
+    // Each press is on another cell, so that no two are a double click.
+    let from = |column: usize, end: usize| {
+        let text = lines[7..end].join("\n");
+        Some(text[column..].to_owned())
+    };
+    assert_eq!(select((0, 0), (columns + 3, rows + 2)), from(0, 12));
+    assert_eq!(select((1, 0), (0, rows)), from(1, 12));
+    // Beside the grid the row is the pointer's, and all of it is selected.
+    assert_eq!(select((2, 0), (columns + 3, 1)), from(2, 9));
+}

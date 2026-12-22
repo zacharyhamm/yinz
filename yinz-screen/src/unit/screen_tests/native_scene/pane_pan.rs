@@ -250,7 +250,7 @@ impl Rig {
         let index = self.windows.len() - 1;
         self.report_cell(client);
         let mut offer = Offer::reader(None);
-        offer.features |= caps::PANE_GRIDS;
+        offer.features |= caps::PANE_GRIDS | caps::PANE_TEXT_SCALES;
         self.run(ScreenInstruction::NativeRenderRequest(
             client,
             Request::Offer(offer),
@@ -1197,5 +1197,35 @@ fn an_enlarged_shell_is_smaller_for_everybody_and_blank_around() {
     rig.fill();
     for client in [ANSI, NATIVE, SECOND_NATIVE] {
         rig.assert_sees(client, (0, 0), FRAME);
+    }
+}
+
+/// The viewer's own grid shows less than its frame can, of a shell larger than both.
+#[test]
+fn a_watcher_keeps_all_of_an_enlarged_view_in_sight() {
+    let mut rig = Rig::new();
+    rig.attach_window(SECOND_NATIVE, HALF);
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Compact);
+    rig.text_size(NATIVE, PaneTextSize::Larger);
+    rig.fill();
+    rig.watch();
+    assert_eq!(rig.pane(SHELL).logical_size(), GRID);
+    let own = (FRAME.0 / 2, FRAME.1 / 2);
+    rig.assert_sees(NATIVE, (0, 0), own);
+    // The frame holds still until the view would leave it.
+    for (direction, offset, frame) in [
+        (Direction::Right, (9, 0), (0, 0)),
+        (Direction::Right, (18, 0), (0, 0)),
+        (Direction::Right, (27, 0), (7, 0)),
+        (Direction::Down, (27, 5), (7, 0)),
+        (Direction::Down, (27, 10), (7, 0)),
+        (Direction::Down, (27, 15), (7, 5)),
+        (Direction::Left, (18, 15), (7, 5)),
+        (Direction::Left, (9, 15), (7, 5)),
+        (Direction::Left, (0, 15), (0, 5)),
+    ] {
+        rig.pan(NATIVE, direction);
+        rig.assert_sees(NATIVE, offset, own);
+        rig.assert_sees(WATCHER, frame, FRAME);
     }
 }
