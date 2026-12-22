@@ -35,10 +35,29 @@ impl Status {
     }
 }
 
+pub fn status_route(
+    sockets: &Path,
+    pane_token: Option<String>,
+    reference: Option<String>,
+) -> Option<Route> {
+    if let Some(pane_token) = pane_token.filter(|token| !token.is_empty()) {
+        return Some(Route::Remote {
+            socket: crate::pty_host::remote::broker::broker_socket_path(sockets),
+            pane_token,
+        });
+    }
+    reference
+        .filter(|s| !s.is_empty())
+        .map(|reference| Route::Pane {
+            reference,
+            pane: None,
+        })
+}
+
 /// Read only the lifecycle fields. The rest of the status includes account data.
 pub fn report_status(
     paths: &yinz_runtime::RuntimePaths,
-    reference: String,
+    route: Route,
     hooks_ready: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
     let status: Status = serde_json::from_reader(
@@ -53,15 +72,7 @@ pub fn report_status(
     };
     let marker = marker_path(paths.tmp_dir(), "agy", id);
     if let Some(hook) = update(&marker, status, hooks_ready)? {
-        let sent = send(
-            &Route::Pane {
-                reference,
-                pane: None,
-            },
-            "agy",
-            &hook,
-            &ObserverPaths::new(paths),
-        );
+        let sent = send(&route, "agy", &hook, &ObserverPaths::new(paths));
         if sent.is_err() && hook.hook_event_name() == "SessionStart" && !marker.exists() {
             std::fs::remove_file(marker.with_extension("status"))
                 .context("release undelivered AGY startup")
@@ -70,6 +81,22 @@ pub fn report_status(
         sent?;
     }
     Ok(())
+}
+
+pub(super) fn has_status_settings(args: &[std::ffi::OsString]) -> bool {
+    args.windows(2).any(|pair| {
+        pair[0] == "--settings"
+            && pair[1].to_str()
+                == Some(&yinz_agent_runtime::launch::agy_status_settings().to_string())
+    })
+}
+
+pub(super) fn claim_status(marker: &Path) -> Result<bool> {
+    match std::fs::File::create_new(marker.with_extension("status")) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error).context("claim AGY status"),
+    }
 }
 
 fn update(
@@ -88,10 +115,8 @@ fn update(
         .context("secure AGY status directory")?;
         // Editing the composer can refresh the status line while the guarded
         // prompt is being prepared. A second SessionStart cancels delivery.
-        match std::fs::File::create_new(&file) {
-            Ok(_) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
-            Err(error) => return Err(error).context("claim AGY startup"),
+        if !claim_status(marker)? {
+            return Ok(None);
         }
         let mut hook = AgentHook::new("SessionStart");
         hook.envelope.source = HookField::Set("startup".into());

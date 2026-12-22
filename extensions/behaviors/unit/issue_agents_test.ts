@@ -1,6 +1,9 @@
 import { codeOnlyDecision } from "./fixtures/issue_review/legacy.ts";
 import { launchReply, launchSupport } from "./launch_fixtures.ts";
-import { assignmentFileContents } from "../_lib/assignment_files.ts";
+import {
+  assignmentFileContents,
+  assignmentManifest,
+} from "../_lib/assignment_files.ts";
 import {
   createEvidenceMethods,
   type EvidenceContext,
@@ -17,6 +20,7 @@ import {
   AgentTaskSchema,
   assertNoPendingAgent,
   createAgentMethods,
+  defaultDependencies,
   type IssueAgentContext,
   type IssueAgentDependencies,
   RecoverySchema,
@@ -8764,6 +8768,52 @@ Deno.test("new assignments reference private assignment files instead of inlinin
   // Published exactly once, as the task the prompt binds.
   equal(h.controls.publishCalls.map((t) => t.id), [task.id]);
   equal(h.controls.publishCalls[0].promptDigest, task.promptDigest);
+});
+
+Deno.test("AGY evidence cleanup is bounded even when the helper ignores EOF and SIGTERM", async () => {
+  const h = harness();
+  await h.methods.run_agent.execute(
+    { ...options, role: "triage", kind: "agy" },
+    h.context,
+  );
+  const task = taskView(h.resources);
+  const root = await Deno.makeTempDir();
+  try {
+    const directory = `${root}/scripts/issue_lifecycle`;
+    await Deno.mkdir(directory, { recursive: true });
+    await Deno.writeTextFile(
+      `${directory}/submit_evidence.py`,
+      `
+import signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.alarm(12)
+sys.stdout.buffer.write(bytes([1]))
+sys.stdout.flush()
+signal.pause()
+`,
+    );
+    task.assignmentFiles = assignmentManifest(
+      `${root}/task`,
+      assignmentFileContents({ ...task, submission: task.submission! }),
+    );
+    const controller = new AbortController();
+    const close = await defaultDependencies.publishAssignment(
+      task,
+      defaultDependencies.diffStore!(h.context),
+      {
+        ...h.context,
+        repoDir: root,
+        signal: controller.signal,
+      },
+    );
+    assert(close);
+    const start = performance.now();
+    controller.abort();
+    await Promise.all([close(), close()]);
+    assert(performance.now() - start < 8000);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
 });
 
 Deno.test("assignment files are published before any prompt and failures send nothing", async () => {

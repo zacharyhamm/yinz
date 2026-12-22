@@ -219,13 +219,14 @@ fn main() {
         std::process::exit(1);
     }
     if std::env::args().nth(1).as_deref() == Some("--agy-status") {
-        if let Ok(reference) = std::env::var("YINZ_PANE_REF") {
-            yinz_process::claude_turn::agy::report_status(
-                &process_paths(),
-                reference,
-                agent_hooks::agy_hooks_ready,
-            )
-            .non_fatal();
+        use yinz_process::{claude_turn::agy, pty_host::remote::broker::PANE_TOKEN_ENV};
+        let paths = process_paths();
+        if let Some(route) = agy::status_route(
+            paths.socket_dir(),
+            std::env::var(PANE_TOKEN_ENV).ok(),
+            std::env::var("YINZ_PANE_REF").ok(),
+        ) {
+            agy::report_status(&paths, route, agent_hooks::agy_hooks_ready).non_fatal();
         }
         return;
     }

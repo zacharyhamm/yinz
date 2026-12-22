@@ -426,17 +426,26 @@ pub fn start(kind: &str, hook: &AgentHook, route: Route, paths: &ObserverPaths) 
         return Ok(());
     }
     let result = (|| {
+        let mut status_line = false;
         let process = hook
             .claude()
             .and_then(|claude| claude.notification_evidence())
             .and_then(|e| e.source.as_ref())
             .map(|s| (s.pid, s.started))
-            .or_else(|| agent_ancestor(kind));
+            .or_else(|| {
+                find_agent_ancestor(kind, |process| {
+                    status_line = kind == "agy" && agy::has_status_settings(process.cmd());
+                })
+            });
         // A clear/resume can leave the old transcript intact. Host-side lifecycle hooks
         // replace this process's conversation marker so its detached observers stop too.
         let conversation_file = process.map(|id| marker_path(tmp_dir, kind, id));
         if let Some(path) = &conversation_file {
             update_conversation_marker(path, kind, hook)?;
+            // An opening prompt can arrive before the first idle status callback.
+            if status_line && hook.hook_event_name() == "UserPromptSubmit" {
+                agy::claim_status(path)?;
+            }
         }
         let observation = Observation {
             recovery: false,
@@ -646,6 +655,10 @@ fn since_ms(started: u64) -> Option<u64> {
 }
 
 fn agent_ancestor(kind: &str) -> Option<(u32, u64)> {
+    find_agent_ancestor(kind, |_| {})
+}
+
+fn find_agent_ancestor(kind: &str, inspect: impl FnOnce(&sysinfo::Process)) -> Option<(u32, u64)> {
     let mut system = System::new();
     let mut pid = sysinfo::Pid::from_u32(std::process::id());
     for _ in 0..32 {
@@ -675,6 +688,7 @@ fn agent_ancestor(kind: &str) -> Option<(u32, u64)> {
             _ => false,
         };
         if matches {
+            inspect(process);
             return start_token(process).map(|started| (pid.as_u32(), started));
         }
         pid = process.parent()?;
@@ -1371,17 +1385,8 @@ impl Turn {
                 return Err(anyhow!("AGY turn failed"));
             }
 
-            self.answer_boundary = record["type"] == "PLANNER_RESPONSE"
-                && record["status"] == "DONE"
-                && record["tool_calls"].as_array().is_none_or(Vec::is_empty);
-            if record.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
-                && let Some(content) = record.get("content").and_then(Value::as_str)
-            {
-                let trimmed = content.trim();
-                if !trimmed.is_empty() {
-                    self.last_text = Some(trimmed.to_owned());
-                }
-            }
+            self.last_text = yinz_agent_runtime::hooks::agy_answer(record);
+            self.answer_boundary = self.last_text.is_some();
             return Ok(false);
         }
 

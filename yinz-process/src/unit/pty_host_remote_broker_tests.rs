@@ -622,11 +622,11 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
     let _generation = session.attach(wire);
 
     let dir = tempfile::tempdir().expect("tempdir failed");
-    let socket = dir.path().join("broker.sock");
+    let socket = broker_socket_path(dir.path());
     let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind failed");
     let broker_registry = registry.clone();
     let broker = std::thread::spawn(move || {
-        for _ in 0..13 {
+        for _ in 0..14 {
             let (stream, _) = listener.accept().expect("accept failed");
             let _ = serve_connection(
                 stream,
@@ -655,6 +655,23 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
             .decode_control::<BrokerToServerMsg>(),
         Ok(BrokerToServerMsg::AgentReport { kind, json })
             if kind == "claude" && json == r#"{"hook_event_name":"Stop"}"#
+    ));
+
+    let route =
+        crate::claude_turn::agy::status_route(dir.path(), Some("token".into()), None).unwrap();
+    let mut startup = yinz_types::agent::AgentHook::new("SessionStart");
+    startup.agy_mut().hooks_ready = Some(true).into();
+    crate::claude_turn::send(
+        &route,
+        "agy",
+        &startup,
+        &crate::claude_turn::tests::test_paths(),
+    )
+    .unwrap();
+    assert!(matches!(
+        protocol::read_frame(&mut server_side).unwrap().unwrap().decode_control::<BrokerToServerMsg>(),
+        Ok(BrokerToServerMsg::AgentReport { kind, json })
+            if kind == "agy" && serde_json::from_str::<yinz_types::agent::AgentHook>(&json).unwrap() == startup
     ));
 
     let confirmation = flat_hook(json!({

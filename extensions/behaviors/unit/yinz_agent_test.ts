@@ -940,6 +940,59 @@ Deno.test("an acknowledged AGY permission wait pins the first conversation for r
   equal(h.calls.filter((call) => call.args.includes("prompt")).length, 1);
 });
 
+Deno.test("first acknowledged Muse and AGY observations guard recovery by conversation and turn", async () => {
+  for (const kind of ["muse", "agy"]) {
+    const agents = [agent(`${kind}-1`, kind)];
+    for (const outcome of ["interrupted", "status_unavailable"]) {
+      const h = harness([
+        hooks,
+        spawned,
+        ready("", kind),
+        inputInterrupted({ agents, outcome }),
+        completed({ agents, turn_id: "other" }),
+      ], { kind });
+      const run = () =>
+        runAgent({ prompt: "Fix it" }, h.context, h.dependencies);
+      if (outcome === "status_unavailable") {
+        await rejects(run, outcome);
+        await rejects(
+          () => resumeAgent(h.context, h.dependencies),
+          "saved turn ID",
+        );
+      } else {
+        await rejects(run, "saved turn ID");
+      }
+      equal(h.calls[4].state?.turnId, "turn-1");
+      equal(h.calls[4].args.slice(-3), [
+        "--conversation",
+        `${kind}-1`,
+        "--json",
+      ]);
+      assert(!h.records.has("result"));
+    }
+    for (
+      const patch of [
+        { outcome: "target_changed" },
+        { outcome: "status_unavailable", submission_id: "other" },
+        { outcome: "status_unavailable", agents: [agent("other", "claude")] },
+      ]
+    ) {
+      const h = harness([
+        hooks,
+        spawned,
+        ready("", kind),
+        inputInterrupted({ agents, ...patch }),
+      ], { kind });
+      await rejects(
+        () => runAgent({ prompt: "Fix it" }, h.context, h.dependencies),
+        "",
+      );
+      assert(!h.records.get("state")?.conversationId);
+      assert(!h.records.get("state")?.turnId);
+    }
+  }
+});
+
 Deno.test("AGY preflight checks project hooks while user-only providers omit the project", async () => {
   for (const kind of ["agy", "codex", "muse"]) {
     const h = harness([

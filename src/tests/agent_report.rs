@@ -1424,6 +1424,15 @@ fn agent_submission_wait_forwards_its_receipt_and_preserves_failed_outcome() {
 
 #[test]
 fn agy_observer_reports_only_after_api_idle() {
+    check_agy_observer(false);
+}
+
+#[test]
+fn agy_observer_handles_opening_prompt_before_startup_idle() {
+    check_agy_observer(true);
+}
+
+fn check_agy_observer(status_line: bool) {
     use std::io::{BufRead, BufReader};
     warm_binary();
     let dir = tempfile::tempdir().unwrap();
@@ -1456,13 +1465,20 @@ fn agy_observer_reports_only_after_api_idle() {
         include_str!("../../yinz-test-support/fixtures/agy.py"),
     )
     .unwrap();
-    let mut child = Command::new("bash")
+    let mut command = Command::new("bash");
+    command
         .args([
             "-c",
             "exec -a agy bash -c 'python3 \"$@\"; exit $?' -- \"$@\"",
             "--",
         ])
-        .arg(script)
+        .arg(script);
+    if status_line {
+        command
+            .arg("--settings")
+            .arg(yinz_agent_runtime::launch::agy_status_settings().to_string());
+    }
+    let mut child = command
         .arg(dir.path().join("transcript.jsonl"))
         .arg(env!("CARGO_BIN_EXE_yinz"))
         .args([
@@ -1479,9 +1495,12 @@ fn agy_observer_reports_only_after_api_idle() {
         .env("YINZ_SOCKET_DIR", dir.path())
         .env("TMPDIR", dir.path())
         .env_remove("YINZ_PANE_REF")
+        .env_remove("YINZ_REMOTE_PANE_TOKEN")
+        .env_remove("ANTIGRAVITY_LS_ADDRESS")
+        .env_remove("ANTIGRAVITY_CSRF_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());

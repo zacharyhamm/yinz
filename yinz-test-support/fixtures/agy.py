@@ -6,6 +6,9 @@ import subprocess
 import sys
 import threading
 
+status_line = sys.argv[1] == "--settings"
+if status_line:
+    del sys.argv[1:3]
 transcript, reporter = sys.argv[1], sys.argv[2:]
 steps = [{"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}]
 response = {"status": "CASCADE_RUN_STATUS_RUNNING", "numTotalSteps": 1,
@@ -27,10 +30,11 @@ class API(http.server.BaseHTTPRequestHandler):
         pass
 
 
-server = http.server.HTTPServer(("127.0.0.1", 0), API)
-threading.Thread(target=server.serve_forever, daemon=True).start()
-os.environ["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:" + str(server.server_port)
-os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "fixture-token"
+if not status_line:
+    server = http.server.HTTPServer(("127.0.0.1", 0), API)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    os.environ["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:" + str(server.server_port)
+    os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "fixture-token"
 
 
 def record(kind, text):
@@ -61,8 +65,15 @@ report("PreInvocation", invocationNum=1, initialNumSteps=2)
 record("PLANNER_RESPONSE", "SECOND")
 report("Stop", fullyIdle=True)
 gate("continued-stop")
-steps = steps + [{"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE"}] * 2
-response = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": len(steps),
-            "trajectory": {"cascadeId": "fixture-conversation", "steps": steps}}
-gate("api-idle")
-server.shutdown()
+if status_line:
+    # The opening prompt was submitted before any status callback.
+    status = dict(conversation_id="fixture-conversation", cwd=os.getcwd(), agent_state="idle")
+    subprocess.run([reporter[0], "--agy-status"], input=json.dumps(status).encode(),
+                   env={**os.environ, "YINZ_REMOTE_PANE_TOKEN": "fixture"}, check=True)
+    gate("status-idle")
+else:
+    steps = steps + [{"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE"}] * 2
+    response = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": len(steps),
+                "trajectory": {"cascadeId": "fixture-conversation", "steps": steps}}
+    gate("api-idle")
+    server.shutdown()

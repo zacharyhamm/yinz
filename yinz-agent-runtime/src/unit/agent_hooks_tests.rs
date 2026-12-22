@@ -625,6 +625,26 @@ fn agy_last_assistant_message_is_bounded_to_current_turn() {
     .unwrap();
     assert_eq!(event.hook_event_name(), "Stop");
     assert_eq!(event.last_assistant_message(), Some("second turn answer"));
+
+    writeln!(
+        transcript,
+        "{}",
+        json!({
+            "step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "  "
+        })
+    )
+    .unwrap();
+    let (event, _) = parse_hook_event(
+        "agy",
+        json!({
+            "hook_event_name": "Stop",
+            "conversationId": "agy-conv-1",
+            "transcriptPath": transcript.path(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(event.last_assistant_message(), None);
 }
 
 #[test]

@@ -1231,10 +1231,12 @@ fn an_agy_model_response_never_confirms_completion() {
         "step_index": 1,
         "type": "PLANNER_RESPONSE",
         "status": "DONE",
+        "content": "Checking now",
         "tool_calls": [{"name": "run_command", "args": {"CommandLine": "cargo check"}}]
     });
     assert!(!turn.record(&tool_step).unwrap());
     assert!(!turn.answer_boundary);
+    assert_eq!(turn.last_text, None);
 
     // A failed file read is recoverable. Only the later model answer can finish.
     let generic_step = json!({
@@ -1258,6 +1260,18 @@ fn an_agy_model_response_never_confirms_completion() {
         turn.last_text.as_deref(),
         Some("I fixed the authentication bug.")
     );
+
+    // A continued Stop can supersede a seemingly final answer.
+    for content in [None, Some("  ")] {
+        turn.record(&final_step).unwrap();
+        let mut next = json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE"});
+        if let Some(text) = content {
+            next["content"] = json!(text);
+        }
+        turn.record(&next).unwrap();
+        assert!(!turn.answer_boundary);
+        assert_eq!(turn.last_text, None);
+    }
 }
 
 #[test]

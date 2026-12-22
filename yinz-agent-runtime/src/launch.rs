@@ -489,7 +489,7 @@ fn claude_question_only_settings() -> serde_json::Value {
     settings
 }
 
-fn agy_status_settings() -> serde_json::Value {
+pub fn agy_status_settings() -> serde_json::Value {
     serde_json::json!({"statusLine":{"command":"yinz --agy-status","stack_with_default":true}})
 }
 

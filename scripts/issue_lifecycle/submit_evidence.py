@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import select
 import shlex
+import signal
 import socket
 import stat
 import subprocess
@@ -254,6 +255,8 @@ def submit(target: dict, envelope: dict) -> tuple[int, dict]:
 
 def serve(task_dir: Path, target: dict, manifest_hash: str) -> int:
     """Let a sandboxed worker submit to exactly this slot while its controller waits."""
+    # Unwind subprocess.run so it kills and waits for Swamp before releasing the lock.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     directory = os.open(task_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(directory)

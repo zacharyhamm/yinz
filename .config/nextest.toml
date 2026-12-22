@@ -107,10 +107,10 @@ filter = 'binary(agent_report) & (test(=claude_tool_report::claude_reporter_deli
 threads-required = "num-test-threads"
 priority = 100
 
-# Native Claude observers use real bounded reporters; keep their latency/acknowledgement
+# Native Claude and AGY observers use real bounded reporters; keep their latency/acknowledgement
 # checks isolated when the broader unit profile schedules other binaries too.
 [[profile.unit.overrides]]
-filter = 'binary(agent_report) & test(claude_observer)'
+filter = 'binary(agent_report) & (test(claude_observer) | test(agy_observer))'
 threads-required = "num-test-threads"
 priority = 100
 

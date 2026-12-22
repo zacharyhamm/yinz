@@ -449,14 +449,28 @@ async function serveEvidence(
     stderr: "inherit",
   }).spawn();
   const reader = child.stdout.getReader();
-  const stop = () => child.stdin.close().catch(() => {});
-  context.signal.addEventListener("abort", stop, { once: true });
-  const close = async () => {
-    context.signal.removeEventListener("abort", stop);
-    await stop();
-    await child.status;
-    await reader.cancel();
+  const kill = (signal: Deno.Signal) => {
+    try {
+      child.kill(signal);
+    } catch { /* The helper may already have exited. */ }
   };
+  const shutdown = async () => {
+    context.signal.removeEventListener("abort", close);
+    // EOF stops an idle server. A busy one needs SIGTERM to unwind its Swamp call.
+    const terminate = setTimeout(() => kill("SIGTERM"), 1000);
+    const force = setTimeout(() => kill("SIGKILL"), 2000);
+    try {
+      await child.stdin.close().catch(() => {});
+      await child.status;
+    } finally {
+      clearTimeout(terminate);
+      clearTimeout(force);
+      await reader.cancel();
+    }
+  };
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= shutdown();
+  context.signal.addEventListener("abort", close, { once: true });
   try {
     const { value } = await reader.read();
     if (value?.[0] !== 1) {

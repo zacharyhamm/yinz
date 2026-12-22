@@ -75,3 +75,13 @@ fn agy_idle_requires_a_matching_stop_after_the_last_invocation() {
     report(status("session"));
     assert_eq!(state(), format!("idle {second}"));
 }
+
+#[test]
+fn agy_status_preserves_local_references_and_skips_unmanaged_panes() {
+    let sockets = Path::new("/sockets");
+    assert!(status_route(sockets, None, None).is_none());
+    assert!(matches!(
+        status_route(sockets, Some(String::new()), Some("host/session/terminal_7".into())),
+        Some(Route::Pane { reference, pane: None }) if reference == "host/session/terminal_7"
+    ));
+}

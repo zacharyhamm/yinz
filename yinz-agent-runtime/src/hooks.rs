@@ -443,25 +443,27 @@ fn extract_agy_prompt(tail: &[u8], initial_steps: Option<&str>) -> Option<String
     None
 }
 
-fn extract_agy_last_assistant_message(tail: &[u8]) -> Option<String> {
-    for line in tail.split_inclusive(|byte| *byte == b'\n').rev() {
-        let Ok(record) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        match record.get("type").and_then(Value::as_str) {
-            Some("USER_INPUT") => break,
-            Some("PLANNER_RESPONSE") => {
-                if let Some(content) = record.get("content").and_then(Value::as_str) {
-                    let trimmed = content.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_owned());
-                    }
-                }
-            },
-            _ => {},
-        }
+/// Only the latest finished, tool-free response can supply the turn's answer.
+pub fn agy_answer(record: &Value) -> Option<String> {
+    if record["type"] != "PLANNER_RESPONSE"
+        || record["status"] != "DONE"
+        || !(record["tool_calls"].is_null()
+            || record["tool_calls"].as_array().is_some_and(Vec::is_empty))
+    {
+        return None;
     }
-    None
+    record["content"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_agy_last_assistant_message(tail: &[u8]) -> Option<String> {
+    let last = tail
+        .rsplit(|byte| *byte == b'\n')
+        .find(|line| !line.is_empty())?;
+    agy_answer(&serde_json::from_slice(last).ok()?)
 }
 
 #[cfg(test)]

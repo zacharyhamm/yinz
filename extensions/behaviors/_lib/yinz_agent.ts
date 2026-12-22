@@ -887,9 +887,14 @@ async function response(
     if (
       !state.conversationId && conversation &&
       bindsOnFirstPrompt(state.config.kind) &&
-      ["needs_input", "timed_out", "failed", "submitted"].includes(
-        parsed.outcome,
-      )
+      [
+        "needs_input",
+        "timed_out",
+        "failed",
+        "submitted",
+        "interrupted",
+        "status_unavailable",
+      ].includes(parsed.outcome)
     ) {
       state.conversationId = conversation;
     }
