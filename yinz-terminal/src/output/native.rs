@@ -863,24 +863,33 @@ impl<'a> CellEncoder<'a> {
     }
 }
 
+/// A blank for a column of a cut glyph. It is still part of the glyph's button.
+fn blank_of(cut: &TerminalCharacter) -> TerminalCharacter {
+    let (background, button) = (cut.styles.background, cut.styles.button);
+    let mut blank = EMPTY_TERMINAL_CHARACTER;
+    blank.styles.update(|styles| {
+        styles.background = background;
+        styles.button = button;
+    });
+    blank
+}
+
 impl CharacterChunk {
     /// Cut this chunk before column `end`, on whole wide-character and cluster boundaries.
-    /// A column whose glyph does not fit becomes a blank with that glyph's background.
+    /// A column whose glyph does not fit becomes a blank with that glyph's background and button.
     pub(crate) fn crop_columns(&mut self, end: usize) {
         let layout = native_layout(self, end, 0);
         let kept = layout.units.last().map_or(0, |unit| unit.end);
         let mut visible = layout.cells[..kept].to_vec();
         if let Some(fill) = &layout.fill {
-            let background = layout.cells[fill.clipped].styles.background;
-            let mut pad = EMPTY_TERMINAL_CHARACTER;
-            pad.styles.update(|styles| styles.background = background);
+            let pad = blank_of(&layout.cells[fill.clipped]);
             visible.extend(std::iter::repeat_n(pad, fill.count));
         }
         self.terminal_characters = visible;
     }
 
     /// Cut this chunk before column `start`, on the same boundaries as [`Self::crop_columns`].
-    /// The visible rest of a cut glyph becomes blanks with that glyph's background.
+    /// The visible rest of a cut glyph becomes blanks with that glyph's background and button.
     pub(super) fn crop_columns_before(&mut self, start: usize) {
         let layout = native_layout(self, usize::MAX, 0);
         let mut visible = Vec::new();
@@ -891,9 +900,7 @@ impl CharacterChunk {
                 continue;
             }
             let end = unit.column + cells.iter().map(TerminalCharacter::width).sum::<usize>();
-            let background = cells[0].styles.background;
-            let mut pad = EMPTY_TERMINAL_CHARACTER;
-            pad.styles.update(|styles| styles.background = background);
+            let pad = blank_of(&cells[0]);
             visible.extend(std::iter::repeat_n(pad, end.saturating_sub(start)));
         }
         self.x = start;

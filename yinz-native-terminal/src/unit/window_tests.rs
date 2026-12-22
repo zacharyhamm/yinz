@@ -5658,8 +5658,29 @@ fn extended_padding_has_the_edges_of_the_buttons_beside_it() {
         );
     }
 
+    // Beside a notch, the cells are where the band has them.
+    app.settings.padding_color = None;
+    let band = Band {
+        origin: (left, 3),
+        height: metrics.height + 6,
+        rows: 1,
+        cell: metrics.height,
+        pitch: metrics.height,
+        crop: 0,
+    };
+    let rects = app.button_margins(Some(band), window, origin);
+    let cells = 3 - top;
+    assert_eq!(padding_painted(&rects, width, -top), light);
+    assert_eq!(padding_painted(&rects, width, cells + height + 2), dark);
+    for y in cells..cells + height {
+        for x in 0..grid_w {
+            assert_eq!(padding_painted(&rects, x, y), None, "{x} {y}");
+        }
+    }
+
     app.settings.button_depth = Some(false);
     assert!(app.button_margins(None, window, origin).is_empty());
+    assert!(app.button_margins(Some(band), window, origin).is_empty());
 }
 
 #[test]

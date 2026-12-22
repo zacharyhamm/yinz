@@ -3643,16 +3643,23 @@ impl App {
         };
         let mut in_band = self.button_places(band, target, origin);
         let padded = in_band.split_off(band.map_or(0, |band| band.rows as usize).min(size.rows));
-        let mut rects = edges(&padded);
         // The rows draw the edges over their own cells, unless a pane surface replaces those.
-        let grid = crate::render::scene::PixelRect {
-            left: 0,
-            top: 0,
-            right: (size.cols as u32 * metrics.width) as i32,
-            bottom: (size.rows as u32 * metrics.height) as i32,
+        let outside = |places: &[_], top: i32, height: u32| {
+            let mut rects = edges(places);
+            let cells = crate::render::scene::PixelRect {
+                left: 0,
+                top,
+                right: (size.cols as u32 * metrics.width) as i32,
+                bottom: top + height as i32,
+            };
+            crate::render::scene::cut_out(&mut rects, &cells);
+            rects
         };
-        crate::render::scene::cut_out(&mut rects, &grid);
-        rects.extend(edges(&in_band));
+        let mut rects = outside(&padded, 0, size.rows as u32 * metrics.height);
+        if let Some(band) = band {
+            let height = in_band.len() as u32 * band.pitch;
+            rects.extend(outside(&in_band, band.origin.1 - origin.1, height));
+        }
         rects
     }
 
@@ -4669,6 +4676,7 @@ impl App {
             &mut self.cache,
             self.retained.transparency(),
             self.retained.contrast(),
+            self.settings.button_depth_enabled(),
             self.retained.all_images(),
             now,
         );

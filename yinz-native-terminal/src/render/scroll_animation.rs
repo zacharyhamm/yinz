@@ -10,7 +10,7 @@ use crate::render::atlas::GlyphCache;
 use crate::render::scene::SceneInputs;
 use crate::render::scene::{
     self, CellRect, CursorOptions, GlyphQuad, HeldOut, ImageQuad, PixelRect, Rect, RowContext,
-    RowScene, RowScratch, Transparency,
+    RowPlace, RowScene, RowScratch, Transparency,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,9 +332,12 @@ impl ScrollAnimations {
         cache: &mut GlyphCache,
         transparency: Transparency,
         contrast: &Contrast,
+        button_depth: bool,
         images: &[ImageQuad],
         now: Instant,
     ) {
+        // The layer's rows move in whole cells, so no row is placed by the window.
+        let buttons: Option<&[RowPlace]> = button_depth.then_some(&[]);
         let inputs = SceneInputs {
             hovered_link: None,
             ..inputs
@@ -364,6 +367,7 @@ impl ScrollAnimations {
             let live = RowContext::new(inputs, cache)
                 .with_transparency(transparency)
                 .with_contrast(contrast)
+                .with_buttons(buttons)
                 .with_only(&held);
             for row in content.y..(content.y + content.rows).min(rows) {
                 scene::build_row(&live, cache, row, scratch, row_scene);
@@ -396,7 +400,8 @@ impl ScrollAnimations {
                 cache,
             )
             .with_transparency(transparency)
-            .with_contrast(contrast);
+            .with_contrast(contrast)
+            .with_buttons(buttons);
             for (index, position) in strip.positions.iter().enumerate() {
                 scene::build_row(&context, cache, index, scratch, row_scene);
                 let rows = content.y as isize + position - index as isize;

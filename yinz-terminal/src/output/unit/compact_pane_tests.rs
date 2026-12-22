@@ -549,21 +549,28 @@ fn compact_pane_crop_keeps_whole_characters_and_drops_the_row_shift() {
     assert_eq!(cropped("a界b", 4).as_deref(), Some("a "));
     assert_eq!(cropped("a界b", 5).as_deref(), Some("a界"));
 
-    // The blank in place of the cut half still shows the character's background.
+    // The blank in place of the cut half still shows the character's background and button.
     let mut wide = TerminalCharacter::new('界');
     let background = Some(AnsiCode::ColorIndex(4));
-    wide.styles.update(|styles| styles.background = background);
-    let mut chunks = vec![CharacterChunk::new(vec![wide], 0, 0)];
-    let bounds = CellRect {
-        x: 0,
-        y: 0,
-        cols: 1,
-        rows: 1,
-    };
-    crop_to_rect(&mut chunks, &mut vec![], &mut vec![], bounds, None);
-    let [blank] = &chunks[0].terminal_characters[..] else {
-        panic!("one column is left")
-    };
-    assert_eq!((blank.character, blank.width()), (' ', 1));
-    assert_eq!(blank.styles.background, background);
+    let button = Some(yinz_types::structured_render::ButtonCell::default());
+    wide.styles.update(|styles| {
+        styles.background = background;
+        styles.button = button;
+    });
+    for x in [0, 1] {
+        let mut chunks = vec![CharacterChunk::new(vec![wide.clone()], 0, 0)];
+        let bounds = CellRect {
+            x,
+            y: 0,
+            cols: 1,
+            rows: 1,
+        };
+        crop_to_rect(&mut chunks, &mut vec![], &mut vec![], bounds, None);
+        let [blank] = &chunks[0].terminal_characters[..] else {
+            panic!("one column is left")
+        };
+        assert_eq!((blank.character, blank.width()), (' ', 1));
+        assert_eq!(blank.styles.background, background);
+        assert_eq!(blank.styles.button, button);
+    }
 }

@@ -4,6 +4,7 @@ use crate::emulation::color::Paints;
 use crate::render::retained::RetainedScene;
 use crate::render::scene::BlinkPhase;
 use crate::text::font::{FontStack, DEFAULT_FONT_SIZE};
+use yinz_types::structured_render::{ButtonCell, WireColor};
 
 #[test]
 fn the_offset_starts_where_the_content_was_and_eases_to_nothing_over_the_duration() {
@@ -193,6 +194,15 @@ fn cache() -> GlyphCache {
 }
 
 fn layer_at(scene: &mut Scene, cache: &mut GlyphCache, at: Instant) -> ScrollLayer {
+    layer_with(scene, cache, at, true)
+}
+
+fn layer_with(
+    scene: &mut Scene,
+    cache: &mut GlyphCache,
+    at: Instant,
+    button_depth: bool,
+) -> ScrollLayer {
     let mut layer = ScrollLayer::default();
     let contrast = Contrast::new(1.0);
     scene.scroll.build_layer(
@@ -208,10 +218,35 @@ fn layer_at(scene: &mut Scene, cache: &mut GlyphCache, at: Instant) -> ScrollLay
         cache,
         Transparency::OPAQUE,
         &contrast,
+        button_depth,
         &[],
         at,
     );
     layer
+}
+
+/// Buttons in a scrolled pane keep their edges while they move.
+#[test]
+fn moving_rows_have_the_edges_of_their_buttons() {
+    let mut cache = cache();
+    let mut scene = Scene::new();
+    let start = Instant::now();
+    scene.scroll(3, start);
+    let content = CellRect::content_of(&panes().panes[0]);
+    crate::testing::painter::Painter::apply(&mut scene.state, |painter| {
+        painter.styled(content.y, content.x, "ab", |cell| {
+            cell.bg = WireColor::Rgb(100, 120, 140).pack();
+            cell.attrs |= ButtonCell::default().attrs();
+        });
+    });
+    let at = start + DURATION / 2;
+    let has_edges = |layer: &ScrollLayer| {
+        [[177, 187, 197], [60, 72, 84]]
+            .iter()
+            .all(|shade| layer.rects.iter().any(|rect| rect.color == *shade))
+    };
+    assert!(has_edges(&layer_with(&mut scene, &mut cache, at, true)));
+    assert!(!has_edges(&layer_with(&mut scene, &mut cache, at, false)));
 }
 
 fn inside(outer: &PixelRect, inner: &PixelRect) -> bool {
