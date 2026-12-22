@@ -663,13 +663,41 @@ fn is_off_cells(
     client: ClientId,
     position: &Position,
 ) -> bool {
-    let past_own_grid = local.is_some_and(|(target, cell)| {
+    is_past_own_grid(local, pane, client) || pane.is_past_grid(client, position)
+}
+
+fn is_past_own_grid(local: Option<(PaneId, Position)>, pane: &dyn Pane, client: ClientId) -> bool {
+    local.is_some_and(|(target, cell)| {
         target == pane.pid()
             && pane
                 .client_grid_size(client)
                 .is_some_and(|(cols, rows)| cell.column() >= cols || cell.line() >= rows as isize)
-    });
-    past_own_grid || pane.is_past_grid(client, position)
+    })
+}
+
+/// The columns and rows of the shared grid, counted from its first cell, where the part that
+/// `client` sees ends. `None` while `position` is not past that part.
+fn end_of_cells(
+    local: Option<(PaneId, Position)>,
+    pane: &dyn Pane,
+    client: ClientId,
+    position: &Position,
+) -> Option<(usize, usize)> {
+    let view = pane.client_view(client)?;
+    let (columns, rows) = view.logical;
+    let own = view
+        .own
+        .filter(|_| is_past_own_grid(local, pane, client))
+        .map(|own| {
+            (
+                (own.offset.0 + own.size.0).min(columns),
+                (own.offset.1 + own.size.1).min(rows),
+            )
+        });
+    own.or_else(|| {
+        pane.is_past_grid(client, position)
+            .then_some((columns, rows))
+    })
 }
 
 /// The position to report to the program in `pane`, if it can have one. Off the cells the client
@@ -685,21 +713,23 @@ fn reported_position(
     if !gesture && is_off_cells(local, pane, client, &position) {
         return None;
     }
-    if !pane.is_past_grid(client, &position) {
-        return Some(position);
+    if let Some((columns, rows)) = end_of_cells(local, pane, client, &position) {
+        position.change_column(position.column().min(columns.saturating_sub(1)));
+        position.change_line(position.line().min(rows.saturating_sub(1) as isize));
     }
-    let (columns, rows) = pane.logical_size();
-    position.change_column(position.column().min(columns.saturating_sub(1)));
-    position.change_line(position.line().min(rows.saturating_sub(1) as isize));
     Some(position)
 }
 
-/// Where a selection released at `position` ends, exclusive. In the blanks beside the grid that is
-/// the end of the row, and below it the end of the last one: the rows that follow are scrolled out
-/// of sight.
-fn selection_end(pane: &dyn Pane, client: ClientId, mut position: Position) -> Position {
-    if pane.is_past_grid(client, &position) {
-        let (columns, rows) = pane.logical_size();
+/// Where a selection released at `position` ends, exclusive. Beside the cells the client sees that
+/// is the end of the row, and below them the end of the last one: the rows that follow are out of
+/// sight.
+fn selection_end(
+    local: Option<(PaneId, Position)>,
+    pane: &dyn Pane,
+    client: ClientId,
+    mut position: Position,
+) -> Position {
+    if let Some((columns, rows)) = end_of_cells(local, pane, client, &position) {
         if position.line() >= rows as isize {
             position.change_line(rows.saturating_sub(1) as isize);
             position.change_column(columns);
@@ -1740,7 +1770,7 @@ impl MouseHandler {
                 let relative_position =
                     content_position(local, &**pane_with_selection, client_id, &position);
                 let relative_position =
-                    selection_end(&**pane_with_selection, client_id, relative_position);
+                    selection_end(local, &**pane_with_selection, client_id, relative_position);
                 pane_with_selection.end_selection(&relative_position, client_id);
                 send_plugin_mouse(
                     &**pane_with_selection,
@@ -2030,7 +2060,14 @@ impl MouseHandler {
                 .ok_or_else(|| anyhow!("Failed to find pane {pane_id:?}"))?;
             let relative_position = content_position(local, pane, client_id, &event.position);
             let gesture = tab.grid_gesture_pane(client_id, &event) == Some(pane_id);
-            let reported = reported_position(local, pane, client_id, relative_position, gesture);
+            let held = event.left || event.right || event.middle;
+            // A press off the cells was not the program's, so neither is the rest of its drag.
+            let began_off_cells = held
+                && event.event_type != MouseEventType::Press
+                && !gesture
+                && pane.client_view(client_id).is_some();
+            let reported = reported_position(local, pane, client_id, relative_position, gesture)
+                .filter(|_| !began_off_cells);
             // Off its content a plugin hears only motion, so its hover can follow the pointer
             // out. Anything else there is on a frame, not outside the content: its own frame
             // (a right press may already have toggled a floating plugin's pin), or a multipane
@@ -2781,6 +2818,17 @@ impl MouseHandler {
             || format!("failed to jump to prompt in pane {pane_id:?} for client {client_id}");
 
         let gesture = tab.grid_gesture_pane(client_id, event) == Some(pane_id);
+        if !gesture
+            && let Some(pane) = tab.get_pane_with_id(pane_id)
+            && pane
+                .terminal()
+                .is_some_and(|term| term.terminal_emulator_wants_mouse())
+            && let position = content_position(local, pane, client_id, &event.position)
+            && is_off_cells(local, pane, client_id, &position)
+        {
+            // As for a plain wheel, the program under the pointer has no cell there to scroll.
+            return Ok(MouseEffect::default());
+        }
         let report_for_pane = tab.get_pane_with_id(pane_id).and_then(|pane| {
             let position = content_position(local, pane, client_id, &event.position);
             let event_for_pane = MouseEvent {

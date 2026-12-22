@@ -16,6 +16,7 @@ const DENSITY: CellDensity = CellDensity {
 };
 
 type Writes = Receiver<(PtyWriteInstruction, ErrorContext)>;
+type NewEvent = fn(Position) -> MouseEvent;
 
 /// A shell twice the size of its pane each way, showing `lines` from its first row, and what is
 /// written to its process.
@@ -202,7 +203,7 @@ fn a_press_on_the_padding_is_not_the_programs() {
         pane.client_grid_size(CLIENT),
         Some((VIEW.0 * 4, VIEW.1 * 4))
     );
-    let send = |tab: &mut Tab, event: fn(Position) -> MouseEvent, (x, y): (i32, i32)| {
+    let send = |tab: &mut Tab, event: NewEvent, (x, y): (i32, i32)| {
         let local = Some((SHELL, Position::new(y, x as u16)));
         let at = outer(((x / 4) as usize, (y / 4) as usize));
         tab.handle_grid_mouse(&event(at), CLIENT, None, local)
@@ -241,7 +242,7 @@ fn input_past_the_last_whole_cell_scrolls_but_reports_nothing() {
     let pane = tab.get_pane_with_id(SHELL).unwrap();
     let (cols, rows) = pane.client_grid_size(CLIENT).unwrap();
     assert!(cols < GRID.0 && rows < GRID.1);
-    let send = |tab: &mut Tab, event: fn(Position) -> MouseEvent, (x, y): (usize, usize)| {
+    let send = |tab: &mut Tab, event: NewEvent, (x, y): (usize, usize)| {
         let local = Some((SHELL, Position::new(y as i32, x as u16)));
         let at = outer((x * 6 / 8, (y * 12 / 16).min(VIEW.1 - 1)));
         tab.handle_grid_mouse(&event(at), CLIENT, None, local)
@@ -287,6 +288,163 @@ fn input_past_the_last_whole_cell_scrolls_but_reports_nothing() {
     }
     assert_ne!(send(&mut tab, press, (3, rows - 1)), "");
     assert_ne!(send(&mut tab, release, below), "");
+}
+
+/// A drag released past the last whole cell of an own grid ends with what the client sees, also
+/// when the shared grid has more columns and rows there.
+#[test]
+fn a_drag_released_past_the_last_whole_cell_ends_on_a_visible_one() {
+    let lines: Vec<_> = (0..GRID.1)
+        .map(|line| format!("{line:02}{}", "x".repeat(GRID.0 - 2)))
+        .collect();
+    let lines: Vec<_> = lines.iter().map(String::as_str).collect();
+    let (mut tab, writes) = shell(&lines);
+    pass(&mut tab, Some((6, 12)));
+    let pane = tab.get_pane_with_id(SHELL).unwrap();
+    let (cols, rows) = pane.client_grid_size(CLIENT).unwrap();
+    assert!(cols < GRID.0 && rows < GRID.1);
+    let send = |tab: &mut Tab, event: NewEvent, (x, y): (usize, usize)| {
+        let local = Some((SHELL, Position::new(y as i32, x as u16)));
+        let at = outer(((x * 6 / 8).min(VIEW.0 - 1), (y * 12 / 16).min(VIEW.1 - 1)));
+        tab.handle_grid_mouse(&event(at), CLIENT, None, local)
+            .unwrap();
+        written(&writes)
+    };
+    let press = MouseEvent::new_left_press_event;
+    let motion = MouseEvent::new_left_motion_event;
+    let release = MouseEvent::new_left_release_event;
+    // Each press is on another cell, so that no two are a double click.
+    for (from, to) in [(0, (3, rows)), (1, (cols, rows - 1)), (2, (cols, rows))] {
+        send(&mut tab, press, (from, rows - 1));
+        send(&mut tab, motion, to);
+        send(&mut tab, release, to);
+        let pane = tab.get_pane_with_id(SHELL).unwrap();
+        let expected = &lines[rows - 1][from..cols];
+        assert_eq!(
+            pane.get_selected_text(CLIENT).as_deref(),
+            Some(expected),
+            "{to:?}"
+        );
+    }
+
+    print(&mut tab, "\x1b[?1003h\x1b[?1006h");
+    let last = format!("4;{rows}");
+    assert_eq!(
+        send(&mut tab, press, (3, rows - 1)),
+        format!("\x1b[<0;{last}M")
+    );
+    assert_eq!(
+        send(&mut tab, motion, (3, rows)),
+        format!("\x1b[<32;{last}M")
+    );
+    assert_eq!(
+        send(&mut tab, release, (3, rows)),
+        format!("\x1b[<0;{last}m")
+    );
+}
+
+/// A press past the last whole cell is withheld from a program that tracks the mouse, so the drag
+/// and the release that follow it onto a cell are too. The next press on a cell is reported.
+#[test]
+fn a_drag_onto_a_cell_from_past_the_last_whole_one_is_not_the_programs() {
+    let (mut tab, writes) = shell(&[]);
+    pass(&mut tab, Some((6, 12)));
+    let pane = tab.get_pane_with_id(SHELL).unwrap();
+    let (cols, rows) = pane.client_grid_size(CLIENT).unwrap();
+    assert!(cols < GRID.0 && rows < GRID.1);
+    print(&mut tab, "\x1b[?1003h\x1b[?1006h");
+    written(&writes);
+    let send = |tab: &mut Tab, event: NewEvent, (x, y): (usize, usize)| {
+        let local = Some((SHELL, Position::new(y as i32, x as u16)));
+        let at = outer(((x * 6 / 8).min(VIEW.0 - 1), (y * 12 / 16).min(VIEW.1 - 1)));
+        tab.handle_grid_mouse(&event(at), CLIENT, None, local)
+            .unwrap();
+        written(&writes)
+    };
+    let buttons: [(u8, [NewEvent; 3]); 3] = [
+        (
+            0,
+            [
+                MouseEvent::new_left_press_event,
+                MouseEvent::new_left_motion_event,
+                MouseEvent::new_left_release_event,
+            ],
+        ),
+        (
+            1,
+            [
+                MouseEvent::new_middle_press_event,
+                MouseEvent::new_middle_motion_event,
+                MouseEvent::new_middle_release_event,
+            ],
+        ),
+        (
+            2,
+            [
+                MouseEvent::new_right_press_event,
+                MouseEvent::new_right_motion_event,
+                MouseEvent::new_right_release_event,
+            ],
+        ),
+    ];
+    let cell = (3, rows - 1);
+    for (button, [press, motion, release]) in buttons {
+        for outside in [(3, rows), (cols, rows - 1), (cols, rows)] {
+            let case = format!("button {button} from {outside:?}");
+            assert_eq!(send(&mut tab, press, outside), "", "press, {case}");
+            assert_eq!(send(&mut tab, motion, cell), "", "motion, {case}");
+            assert_eq!(send(&mut tab, release, cell), "", "release, {case}");
+
+            let at = format!("4;{rows}");
+            assert_eq!(
+                send(&mut tab, press, cell),
+                format!("\x1b[<{button};{at}M"),
+                "press on a cell after {case}"
+            );
+            assert_eq!(
+                send(&mut tab, motion, cell),
+                format!("\x1b[<{};{at}M", button + 32),
+                "motion on a cell after {case}"
+            );
+            assert_eq!(
+                send(&mut tab, release, cell),
+                format!("\x1b[<{button};{at}m"),
+                "release on a cell after {case}"
+            );
+        }
+    }
+}
+
+/// Beside the cells of a program that tracks the mouse, Alt with the wheel does as little as the
+/// wheel alone.
+#[test]
+fn a_prompt_jump_past_the_last_whole_cell_leaves_a_mouse_program_alone() {
+    let (mut tab, writes) = shell(&[]);
+    pass(&mut tab, Some((6, 12)));
+    let (_, rows) = tab
+        .get_pane_with_id(SHELL)
+        .unwrap()
+        .client_grid_size(CLIENT)
+        .unwrap();
+    for _ in 0..GRID.1 {
+        print(
+            &mut tab,
+            "\x1b]133;A\x07$ \x1b]133;B\x07cmd\x1b]133;C\x07\r\nout\x1b]133;D;0\x07\r\n",
+        );
+    }
+    let jump = |tab: &mut Tab| {
+        let mut wheel = MouseEvent::new_scroll_up_event(outer((2, VIEW.1 - 1)));
+        wheel.alt = true;
+        let local = Some((SHELL, Position::new(rows as i32, 3)));
+        written(&writes);
+        tab.handle_grid_mouse(&wheel, CLIENT, None, local).unwrap();
+        let pane = tab.get_pane_with_id(SHELL).unwrap();
+        (written(&writes), pane.terminal().unwrap().is_scrolled())
+    };
+    print(&mut tab, "\x1b[?1003h\x1b[?1006h");
+    assert_eq!(jump(&mut tab), (String::new(), false));
+    print(&mut tab, "\x1b[?1003l\x1b[?1006l");
+    assert_eq!(jump(&mut tab), (String::new(), true));
 }
 
 /// A pane tab that is still loading shows its message in the frame, so the shell's own grid, which
