@@ -299,6 +299,34 @@ impl Scene {
     }
 }
 
+/// A shell's compact size is shared by every viewer, so its grid never travels as one viewer's
+/// own, and sizing it leaves a plugin pane's grid beside it alone.
+#[test]
+fn compact_pane_and_a_shell_sized_by_the_same_viewer_stay_independent() {
+    let mut scene = Scene::compact();
+    let shell = PaneId::Terminal(TerminalId::new(1));
+    for compact in [true, false] {
+        scene.screen.set_pane_compact(NATIVE, shell, compact);
+        scene.screen.reconcile_shell_density().unwrap();
+        scene.settle();
+        let pane = scene.tab().get_pane_with_id(shell).unwrap();
+        let (cols, rows) = (pane.get_content_columns(), pane.get_content_rows());
+        let scale = if compact { 2 } else { 1 };
+        assert_eq!(pane.logical_size(), (cols * scale, rows * scale));
+        assert_eq!(pane.client_grid_size(NATIVE), None);
+        let grids = &scene.windows[0].grids.panes;
+        assert_eq!(grids.iter().filter(|grid| grid.has_grid()).count(), 1);
+        scene.assert_compact('a');
+    }
+    scene.screen.set_pane_compact(NATIVE, shell, true);
+    scene.screen.reconcile_shell_density().unwrap();
+    scene.choose(PaneTextSize::Reset);
+    scene.settle();
+    scene.assert_normal();
+    let pane = scene.tab().get_pane_with_id(shell).unwrap();
+    assert_eq!(pane.logical_size().0, pane.get_content_columns() * 2);
+}
+
 #[test]
 fn compact_pane_leaves_a_second_attachment_alone() {
     let mut scene = Scene::new();
