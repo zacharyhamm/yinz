@@ -3628,6 +3628,79 @@ fn manifest_build_joining_client_replaces_a_departed_creators_instance() {
     }
 }
 
+/// The client that owns a plugin's instance can leave at the moment its load ends. The plugin
+/// keeps running for the client that stays, also when the one instance is shared.
+#[test]
+fn manifest_build_owner_leaving_as_the_load_ends_leaves_the_plugin_to_others() {
+    let owner = ClientId::new(1);
+    let other = ClientId::new(2);
+    for shared in [false, true] {
+        for reload in [false, true] {
+            let case = format!("shared {shared}, reload {reload}");
+            let (_dir, root) = fixture("pane", "pane");
+            let mut test = TestBridge::new();
+            test.connect(&[owner, other]);
+            let run = run(&root)
+                .with_configuration(BTreeMap::from([("shared".into(), shared.to_string())]));
+            let prior = reload.then(|| {
+                let id = queue_build(&mut test, run.clone());
+                finish_manifest(&mut test, id);
+                id
+            });
+            // A build holds the load until `pump_build`, after the hook below is installed.
+            fs::write(root.join("source"), "built").unwrap();
+            compiler(&root, COMPILE);
+            let id = if let Some(id) = prior {
+                test.bridge.reload_plugin_with_id(id).unwrap();
+                id
+            } else {
+                queue_build(&mut test, run)
+            };
+
+            // If the load lets go of the plugin map between deciding to retire an instance and
+            // removing it, the owner leaves right there. Otherwise it leaves after the load.
+            let (leave, leaving) = std::sync::mpsc::channel();
+            let (left, gone) = std::sync::mpsc::channel();
+            let executor = test.bridge.plugin_executor.clone();
+            executor.execute_for_plugin(id, move |_, map, _| {
+                lifecycle::BEFORE_RETIREMENT.set(Some(Box::new(move || {
+                    let exposed = map.try_lock().is_ok();
+                    if exposed {
+                        leave.send(()).unwrap();
+                        gone.recv_timeout(yinz_test_support::default_timeout())
+                            .unwrap();
+                    }
+                })));
+            });
+            pump_build(&mut test, false);
+            // Dropping an unused hook also ends the wait below.
+            executor.execute_for_plugin(id, |_, _, _| lifecycle::BEFORE_RETIREMENT.set(None));
+            let exposed = leaving.recv_timeout(rv::default_timeout());
+            assert_ne!(
+                exposed,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+                "{case}"
+            );
+            test.bridge.remove_client(owner);
+            if exposed.is_ok() {
+                left.send(()).unwrap();
+            }
+            test.finish_reload(id);
+
+            assert_eq!(test.bridge.all_plugin_ids(), [(id, other)], "{case}");
+            let (count, runtimes) = std::sync::mpsc::channel();
+            executor.execute_for_plugin(id, move |_, _, _| {
+                count.send(crate::plugin_process::runtime_count()).unwrap();
+            });
+            assert_eq!(
+                runtimes.recv_timeout(rv::default_timeout()).unwrap(),
+                1,
+                "{case}"
+            );
+        }
+    }
+}
+
 #[test]
 fn manifest_build_late_peer_replay_on_launch_and_replacement() {
     for reload in [false, true] {

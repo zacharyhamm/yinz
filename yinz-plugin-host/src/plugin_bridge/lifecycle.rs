@@ -489,32 +489,63 @@ fn cleanup_disconnected_instances(
         let connected = connected_clients.lock().unwrap().clone();
         plugin_map.remove_disconnected_instances(plugin_id, &connected)
     };
+    close_removed_instances(plugin_id, removed, senders);
+}
+
+fn close_removed_instances(
+    plugin_id: PluginId,
+    removed: Vec<(ClientId, crate::plugin_map::PluginAssets)>,
+    senders: ThreadSenders,
+) {
     for (client_id, (plugin, subscriptions)) in removed {
         close_plugin_instance(plugin_id, client_id, plugin, subscriptions, senders.clone());
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on a plugin's executor thread, after a load finds a superseded owner and before
+    /// it removes that owner's instance.
+    pub(super) static BEFORE_RETIREMENT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Retire the instance a load made for an owner that is not attached, once a client that joined
 /// during the load has its own. Such a client may have had nothing to attach to yet, or found its
 /// instance already made by the load, so no attachment follows to retire the owner's. Without
 /// one, the owner's instance keeps the plugin running.
+///
+/// A shared plugin has only one instance, so nothing supersedes it. A departed owner's is handed
+/// to a connected client instead; see [`PluginBridge::remove_client`].
 fn retire_superseded_owner(
     plugin_id: PluginId,
     connected_clients: &Arc<Mutex<Vec<ClientId>>>,
     plugin_map: &Arc<Mutex<PluginMap>>,
     senders: ThreadSenders,
 ) {
-    let superseded = {
-        let plugin_map = plugin_map.lock().unwrap();
-        let connected = connected_clients.lock().unwrap();
-        plugin_map
-            .owner_client_ids_of_plugin_id(plugin_id)
-            .iter()
-            .any(|owner| connected.contains(owner))
+    let removed = {
+        let mut plugin_map = plugin_map.lock().unwrap();
+        // One snapshot decides and removes, so the client whose instance supersedes the others
+        // is still listed if it leaves in between. Removal locks the list, so do not hold it.
+        let connected = connected_clients.lock().unwrap().clone();
+        let shared = plugin_map
+            .cached_metadata(plugin_id)
+            .is_some_and(|metadata| metadata.config.is_shared());
+        let superseded = !shared
+            && plugin_map
+                .owner_client_ids_of_plugin_id(plugin_id)
+                .iter()
+                .any(|owner| connected.contains(owner));
+        if !superseded {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(before_retirement) = BEFORE_RETIREMENT.take() {
+            before_retirement();
+        }
+        plugin_map.remove_disconnected_instances(plugin_id, &connected)
     };
-    if superseded {
-        cleanup_disconnected_instances(plugin_id, connected_clients, plugin_map, senders);
-    }
+    close_removed_instances(plugin_id, removed, senders);
 }
 
 impl Drop for PluginBridge {
