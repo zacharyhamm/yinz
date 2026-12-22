@@ -275,8 +275,8 @@ The window accepts input while the notice shows, and Esc goes to the session lik
 - If the tunnel resumes, the session receives the input typed meanwhile.
 - If it does not, that input is lost. The reconnecting overlay replaces the notice after about 10
   minutes without contact, or earlier if a write to the tunnel stalls for 3 seconds. Time that the
-  window's machine spends [asleep](#when-the-machine-sleeps) counts. Ctrl+Shift+R and Ctrl+Shift+Q
-  control recovery only in that overlay.
+  window's machine spends [asleep](#when-the-machine-sleeps) counts. If it has room, that overlay
+  says `Any unsent typing was lost.` Ctrl+Shift+R and Ctrl+Shift+Q control recovery only there.
 
 You do not have to wait. Close the window, which leaves the session running but
 drops input that has not arrived. Once the host is reachable, open the session again with

@@ -169,6 +169,67 @@ fn recovery_notice_names_the_host_session_attempt_and_countdown() {
 }
 
 #[test]
+fn contact_notice_loss_is_named_while_reconnecting() {
+    use unicode_width::UnicodeWidthStr;
+    let now = Instant::now();
+    let next = Some((2, now + Duration::from_secs(2)));
+    let notice = |host, armed, retry| recovery_notice(host, "work", None, next, now, armed, retry);
+    let named = |notice: &RecoveryNotice, columns, rows| {
+        let typing_lost = true;
+        let notice = notice.clone();
+        RecoveryNotice {
+            typing_lost,
+            ..notice
+        }
+        .text(columns, rows)
+    };
+    let context = "Stale · reconnecting to box / work\nAttempt 2 \u{b7} next retry 2s";
+    let lost = "Any unsent typing was lost.";
+    let discarded = "Input is discarded, not sent later.";
+    assert_eq!(
+        named(&notice("box", false, false), 120, 12),
+        format!("{context}\n{lost} Close this window to stop reconnecting. {discarded}")
+    );
+    assert_eq!(
+        named(&notice("box", true, true), 120, 12),
+        format!(
+            "{context}\nCtrl+Shift+R to retry\n{lost} Press Ctrl+Shift+Q or close this window to \
+             stop reconnecting. {discarded}"
+        )
+    );
+
+    // At 40 columns the longer hint takes four rows, one more than the usual one.
+    let armed = notice("box", true, true);
+    assert_eq!(
+        armed.text(40, 7),
+        named(&armed, 40, 7).replace(&format!("{lost} "), "")
+    );
+    assert!(named(&armed, 40, 7).contains(lost));
+    assert_eq!(named(&armed, 40, 6), armed.text(40, 6));
+    // A destination of two rows needs one more.
+    let long = notice("build-east.example.com", true, true);
+    assert_eq!(named(&long, 40, 7), long.text(40, 7));
+    assert!(named(&long, 40, 8).contains(lost));
+
+    // It appears only below the same destination, progress and retry rows.
+    for notice in [armed, long, notice("長い名前", false, false)] {
+        for (columns, rows) in (2..=100).flat_map(|columns| (1..=12).map(move |r| (columns, r))) {
+            let usual = notice.text(columns, rows);
+            let text = named(&notice, columns, rows);
+            assert!(
+                text == usual || text.replace(&format!("{lost} "), "") == usual,
+                "{columns}x{rows}: {text:?}"
+            );
+            let wrapped = |line: &str| line.width().div_ceil(columns as usize);
+            assert!(
+                text == usual || text.lines().map(wrapped).sum::<usize>() <= rows as usize,
+                "{columns}x{rows}: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn recovery_notice_reserves_visible_rows_for_actions_and_discarded_input() {
     let now = Instant::now();
     let notice = |host, armed| recovery_notice(host, "work", None, None, now, armed, false);

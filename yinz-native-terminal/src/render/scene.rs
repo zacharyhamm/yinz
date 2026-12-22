@@ -195,6 +195,8 @@ fn progress_lines(progress: &str, columns: u32, rows: usize) -> Option<Vec<Strin
     Some(lines)
 }
 
+const RECOVERY_LABEL: &str = "Stale · reconnecting to ";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RecoveryNotice {
     pub(crate) destination: String,
@@ -202,6 +204,8 @@ pub(crate) struct RecoveryNotice {
     pub(crate) compact_progress: String,
     pub(crate) cancel_armed: bool,
     pub(crate) retry_available: bool,
+    /// Whether a [`ContactNotice`] had promised to send input that this loss dropped.
+    pub(crate) typing_lost: bool,
 }
 
 impl RecoveryNotice {
@@ -214,7 +218,17 @@ impl RecoveryNotice {
         };
         // The hints are ASCII. Use the full hint if it can wrap below the destination and
         // progress. On a compact surface prefer instructions that fit without wrapping.
-        let full_rows = (full_hint.len() as u32).div_ceil(columns);
+        let wrapped_rows = |hint: &str| (hint.len() as u32).div_ceil(columns);
+        let loss_hint = format!("Any unsent typing was lost. {full_hint}");
+        let full_hint = if self.typing_lost
+            && columns >= 32
+            && self.full_context_fits(columns, rows.saturating_sub(wrapped_rows(&loss_hint)))
+        {
+            loss_hint.as_str()
+        } else {
+            full_hint
+        };
+        let full_rows = wrapped_rows(full_hint);
         let (hint, hint_rows) = if columns >= 32 && full_rows + 2 <= rows {
             (full_hint, full_rows)
         } else {
@@ -252,7 +266,7 @@ impl RecoveryNotice {
         });
         let context_rows = rows - hint_rows - u32::from(retry.is_some());
         let label = if columns >= 32 {
-            "Stale · reconnecting to "
+            RECOVERY_LABEL
         } else {
             "Stale "
         };
@@ -288,6 +302,24 @@ impl RecoveryNotice {
             .chain([hint])
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Whether the whole destination, the full progress and any retry row fit in `rows` of at
+    /// least 32 columns.
+    fn full_context_fits(&self, columns: u32, rows: u32) -> bool {
+        let mut destination = String::new();
+        push_notice_lines(
+            &mut destination,
+            RECOVERY_LABEL,
+            &self.destination,
+            columns,
+            // One more than fits, so that a cut destination counts as too long.
+            rows + 1,
+        );
+        let used = destination.lines().count() + usize::from(self.retry_available);
+        (rows as usize)
+            .checked_sub(used)
+            .is_some_and(|left| progress_lines(&self.progress, columns, left).is_some())
     }
 }
 

@@ -129,6 +129,9 @@ pub(super) struct Recovery {
     pub(super) healthy_since: Option<Instant>,
     suspend: SuspendDetector,
     pub(super) silence: Silence,
+    /// Whether a loss since the last presented attachment ended a contact notice, which had
+    /// promised to send the input typed under it.
+    typing_lost: bool,
     /// From loss until the replacement has been presented, including after adoption.
     pub(super) reconnecting: Option<Reconnecting>,
 }
@@ -158,6 +161,7 @@ impl Recovery {
             healthy_since: None,
             suspend: SuspendDetector::default(),
             silence: Silence::default(),
+            typing_lost: false,
             reconnecting: None,
         }
     }
@@ -450,6 +454,7 @@ pub(super) fn recovery_notice(
         compact_progress,
         cancel_armed,
         retry_available,
+        typing_lost: false,
     }
 }
 
@@ -520,6 +525,11 @@ impl App {
     pub(super) fn lose_connection(&mut self, mut diagnostic: String, now: Instant) {
         if self.stop_if_recovery_cancelled() || !self.recoverable() {
             return;
+        }
+        // Never cleared here: a replacement lost before it was presented keeps it.
+        let promised = self.contact_overlay(now).is_some();
+        if let Some(recovery) = &mut self.recovery {
+            recovery.typing_lost |= promised;
         }
         self.requests.detach();
         self.lost.borrow_mut().take();
@@ -706,7 +716,8 @@ impl App {
     }
 
     /// Act on what the tunnel's helper reported. Lost contact is not a loss, because the tunnel
-    /// resumes; [`Self::contact_overlay`] shows it. A helper that exited is one, unless the session had ended the attachment first.
+    /// resumes; [`Self::contact_overlay`] shows it. A helper that exited is one, unless the session
+    /// had ended the attachment first.
     fn read_tunnel_status(&mut self, now: Instant) {
         if !self.recoverable() {
             return;
@@ -1056,6 +1067,7 @@ impl App {
         };
         if self.sender.is_some() {
             recovery.reconnecting = None;
+            recovery.typing_lost = false;
         } else if let Some(reconnecting) = &mut recovery.reconnecting {
             reconnecting.presented_at.get_or_insert(now);
         }
@@ -1111,15 +1123,18 @@ impl App {
         let next_retry = reconnecting
             .next_retry
             .map(|at| (recovery.attempt_number + 1, at));
-        Some(recovery_notice(
-            &recovery.host,
-            self.session_label(),
-            attempt,
-            next_retry,
-            now,
-            reconnecting.cancel_armed(now),
-            self.retry_available(now),
-        ))
+        Some(RecoveryNotice {
+            typing_lost: recovery.typing_lost,
+            ..recovery_notice(
+                &recovery.host,
+                self.session_label(),
+                attempt,
+                next_retry,
+                now,
+                reconnecting.cancel_armed(now),
+                self.retry_available(now),
+            )
+        })
     }
 
     /// When the loop must wake for recovery: the next retry, the arming instant and the next

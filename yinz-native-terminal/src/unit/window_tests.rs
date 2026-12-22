@@ -11364,7 +11364,9 @@ fn quic_contact_notice_hands_over_to_recovery() {
     if stub_ssh() {
         return;
     }
-    for stalled in [false, true] {
+    // Whether a write stalls or the helper exits, and whether the replacement is lost before it
+    // was presented.
+    for (stalled, lost_early) in [(false, false), (true, false), (false, true)] {
         let replacements = Replacements::default();
         let mut window = quic_window(TEST, &replacements);
         let clocks = Clocks::start();
@@ -11384,7 +11386,9 @@ fn quic_contact_notice_hands_over_to_recovery() {
         let scene = window.overlay();
         assert_eq!(window.app.drawn_contact, None);
         let recovery = window.app.drawn_recovery.clone().expect("recovery overlay");
-        assert_eq!(scene, Some(window.notice(&recovery.text(100, 12))));
+        let text = recovery.text(100, 12);
+        assert!(text.contains("\nAny unsent typing was lost. "), "{text}");
+        assert_eq!(scene, Some(window.notice(&text)));
 
         window.tick(Instant::now());
         let mut peer = RemotePeer::new(replacement.accept_peer());
@@ -11412,10 +11416,21 @@ fn quic_contact_notice_hands_over_to_recovery() {
         assert!(!window.app.pane_ready());
         assert_eq!(adopted.shown(&window), None);
         assert_eq!(window.overlay(), None);
-        window.app.recovery_frame_presented(adopted.now);
-        assert_eq!(adopted.shown(&window), Some(3));
-        adopted.restore_contact(&mut window);
-        assert_eq!(adopted.shown(&window), None);
+        if !lost_early {
+            window.app.recovery_frame_presented(adopted.now);
+            assert_eq!(adopted.shown(&window), Some(3));
+            adopted.restore_contact(&mut window);
+            assert_eq!(adopted.shown(&window), None);
+        }
+
+        // Nobody has seen yet that the first typing was lost, or this loss had no notice.
+        window.app.lose_connection("lost".into(), adopted.now);
+        let text = window
+            .app
+            .recovery_overlay(adopted.now)
+            .unwrap()
+            .text(100, 12);
+        assert_eq!(text.contains("unsent typing"), lost_early, "{text}");
         window.finish();
     }
 }
