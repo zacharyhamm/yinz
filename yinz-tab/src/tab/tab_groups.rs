@@ -7,7 +7,7 @@ impl Tab {
         for mode in self.mode_info.values_mut() {
             mode.tab_groups = Some(enabled);
         }
-        self.sync_tab_bar_height()
+        self.sync_tab_bar_height().map(drop)
     }
 
     pub(super) fn tab_bar_rows(&self) -> TabBarRows {
@@ -22,14 +22,13 @@ impl Tab {
     }
 
     /// Records how many top rows the viewers' display cutouts cross and grows or shrinks the tab
-    /// bar to match. A viewer whose terminal this tab does not start at the top of needs none. One
-    /// that may still report a cutout needs the rows there are, so that a window that attaches
-    /// again does not resize the panes twice.
+    /// bar to match. Returns whether the pane geometry changed. A viewer awaiting a cutout
+    /// keeps the current rows so that reattaching does not resize the panes twice.
     /// Like its size, a tab without viewers keeps what it has, so that switching between tabs
     /// does not resize their panes. A tab that was never drawn is taken to start at the top, and
     /// without viewers it is fit to every client, so that its panes are not resized in view when
     /// the first of them comes.
-    pub fn sync_cutout_rows(&mut self) -> Result<()> {
+    pub fn sync_cutout_rows(&mut self) -> Result<bool> {
         let undrawn = self.client_offsets.is_empty().then_some((0, 0));
         let mut clients = self.connected_clients.to_vec();
         if clients.is_empty() && undrawn.is_some() {
@@ -42,11 +41,10 @@ impl Tab {
                 let cutout = self
                     .mode_info
                     .get(&client)
-                    .and_then(|mode_info| mode_info.top_cutout)
-                    .filter(|_| dy == 0);
+                    .and_then(|mode_info| mode_info.top_cutout);
                 Some(match cutout {
-                    Some(cutout) => cutout.rows,
-                    None if dy == 0 && self.cutouts_awaited.contains(&client) => self.cutout_rows,
+                    Some(cutout) => cutout.rows.saturating_sub(dy),
+                    None if self.cutouts_awaited.contains(&client) => self.cutout_rows,
                     None => 0,
                 })
             })
@@ -71,11 +69,14 @@ impl Tab {
         }
     }
 
-    pub(super) fn sync_tab_bar_height(&mut self) -> Result<()> {
-        if self.tiled_panes.tab_bar_needs_resize(self.tab_bar_rows()) {
-            self.resize_whole_tab_to(self.size)
-                .context("resize tab for its tab bar's rows")?;
+    pub(super) fn sync_tab_bar_height(&mut self) -> Result<bool> {
+        if !self.tiled_panes.tab_bar_needs_resize(self.tab_bar_rows()) {
+            return Ok(false);
         }
-        Ok(())
+        // A layout too short for the requested bar keeps its previous geometry.
+        let before = self.tiled_panes.fixed_pane_geoms();
+        self.resize_whole_tab_to(self.size)
+            .context("resize tab for its tab bar's rows")?;
+        Ok(before != self.tiled_panes.fixed_pane_geoms())
     }
 }

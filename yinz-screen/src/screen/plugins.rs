@@ -1187,8 +1187,9 @@ impl Screen {
                 && self.tab_containing_pane(pane_id).is_none())
         {
             self.cleanup_closed_pane(pane_id);
+        } else {
+            self.core.render_blocker.remove_blocking_plugin(plugin_id);
         }
-        self.core.render_blocker.remove_blocking_plugin(plugin_id);
         self.core.animating_plugin_loads.remove(&plugin_id);
         removed
     }

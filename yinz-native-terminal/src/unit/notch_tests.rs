@@ -5,6 +5,7 @@ fn band(width: u32, height: u32, window_width: u32) -> NotchBand {
     NotchBand {
         notch: NotchGeometry { width, height },
         window_width,
+        compact: None,
         multirow: true,
         text: TextSpan {
             top: 0,
@@ -102,6 +103,59 @@ fn notch_band_fits_two_rows_of_the_bundled_font_in_a_measured_notch() {
         }
     }
     assert!((33..=37).contains(&tallest), "{tallest}");
+}
+
+#[test]
+fn notch_band_leaves_room_for_compact_tab_bar_letters() {
+    use crate::text::font::{points_to_pixels, FaceStyle, FontStack};
+
+    let normal = FontStack::embedded(points_to_pixels(10.1)).unwrap();
+    let mut compact = FontStack::embedded(points_to_pixels(10.1 * 0.8)).unwrap();
+    let height = normal.metrics().height;
+    let cell = compact.metrics().height;
+    let text = compact.text_span().height;
+    let plain = NotchBand {
+        text: normal.text_span(),
+        gap: normal.metrics().stroke,
+        ..band(330, 64, 2560)
+    };
+    assert_eq!(plain.rows(height), 4);
+    assert_eq!(4 * height / cell, 5);
+    let clipped_pitch = 64 / 5;
+    assert!(clipped_pitch < text);
+    for letter in "gpyj".chars() {
+        let glyph = compact.lookup(FaceStyle::Bold, letter).unwrap();
+        let bitmap = compact.rasterize(glyph, 1).unwrap();
+        let bottom = compact.metrics().baseline as i32 - bitmap.top + bitmap.height as i32;
+        assert!(
+            bottom > clipped_pitch as i32 && bottom <= text as i32,
+            "{letter}"
+        );
+    }
+    let fitted = NotchBand {
+        compact: Some((cell, text)),
+        ..plain
+    };
+    assert_eq!(fitted.rows(height), 3);
+    for pixels in 1..=128 {
+        let band = NotchBand {
+            notch: NotchGeometry {
+                width: 330,
+                height: pixels,
+            },
+            ..fitted
+        };
+        let rows = band.rows(height);
+        for overlap in 1..=rows {
+            let available = if overlap == rows {
+                band.height(height)
+            } else {
+                overlap * band.row_pitch(height)
+            };
+            let count = overlap * height / cell;
+            assert!(available / count >= text, "{pixels}, {overlap} of {rows}");
+        }
+    }
 }
 
 #[test]

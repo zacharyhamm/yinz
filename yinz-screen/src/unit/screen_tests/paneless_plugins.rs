@@ -185,7 +185,7 @@ fn a_paneless_plugin_loses_its_layout_slot_without_a_pty_close() {
             .core
             .render_blocker
             .blocking_plugins
-            .contains_key(&PLUGIN),
+            .contains_key(&(PLUGIN, CLIENT)),
         "a landed layout plugin blocks the first render until it renders"
     );
     harness.pty_instructions();
@@ -202,7 +202,7 @@ fn a_paneless_plugin_loses_its_layout_slot_without_a_pty_close() {
         .core
         .render_blocker
         .blocking_plugins
-        .contains_key(&PLUGIN));
+        .contains_key(&(PLUGIN, CLIENT)));
     assert!(harness.screen.core.paneless_plugins.contains_key(&PLUGIN));
     assert!(harness
         .screen
@@ -230,7 +230,7 @@ fn a_layout_landing_after_the_plugin_went_paneless_drops_its_slot() {
                 .core
                 .render_blocker
                 .blocking_plugins
-                .contains_key(&PLUGIN),
+                .contains_key(&(PLUGIN, CLIENT)),
             "nothing will ever release a blocker registered for it (unloaded: {unloaded})"
         );
         assert!(
@@ -2612,7 +2612,7 @@ fn attachment_generation_layout_lands_after_requester_departure() {
                 .core
                 .render_blocker
                 .blocking_plugins
-                .contains_key(&PLUGIN),
+                .contains_key(&(PLUGIN, CLIENT)),
             client != CLIENT
         );
     }

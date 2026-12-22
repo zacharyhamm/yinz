@@ -256,61 +256,58 @@ pub(crate) use active_tab_and_connected_client_id;
 // before the tab is first rendered (with a sensible timeout of 100ms)
 #[derive(Debug, Clone)]
 pub struct RenderBlocker {
-    blocking_plugins: HashMap<PluginId, (ClientId, Instant)>,
-    #[cfg_attr(test, allow(dead_code))]
-    timeout_ms: u64,
+    blocking_plugins: HashMap<(PluginId, ClientId), Instant>,
+    // A plugin can legitimately stay blank for this viewer across tab switches.
+    expired: HashSet<(PluginId, ClientId)>,
+    timeout: Duration,
 }
 
 impl RenderBlocker {
     pub fn new(timeout_ms: u64) -> Self {
         Self {
             blocking_plugins: HashMap::new(),
-            timeout_ms,
+            expired: HashSet::new(),
+            timeout: Duration::from_millis(timeout_ms),
         }
     }
 
     pub fn register_blocking_plugin(&mut self, plugin_id: PluginId, owner: ClientId) {
-        self.blocking_plugins
-            .insert(plugin_id, (owner, Instant::now()));
+        let key = (plugin_id, owner);
+        if !self.expired.contains(&key) {
+            self.blocking_plugins
+                .entry(key)
+                .or_insert_with(Instant::now);
+        }
     }
 
     fn complete_render(&mut self, plugin_id: PluginId, recipient: ClientId) {
-        if self
-            .blocking_plugins
-            .get(&plugin_id)
-            .is_some_and(|(owner, _)| *owner == recipient)
-        {
-            self.blocking_plugins.remove(&plugin_id);
-        }
+        self.blocking_plugins.remove(&(plugin_id, recipient));
     }
 
     pub fn remove_blocking_plugin(&mut self, plugin_id: PluginId) {
-        self.blocking_plugins.remove(&plugin_id);
+        self.blocking_plugins.retain(|(id, _), _| *id != plugin_id);
+        self.expired.retain(|(id, _)| *id != plugin_id);
     }
 
-    #[cfg(test)]
-    pub fn can_render(&mut self) -> bool {
-        // we want the tests to be more deterministic and so we always render without any
-        // optimizations
-        true
+    fn remove_client(&mut self, client_id: ClientId) {
+        self.blocking_plugins.retain(|(_, id), _| *id != client_id);
+        self.expired.retain(|(_, id)| *id != client_id);
     }
 
-    #[cfg(not(test))]
     pub fn can_render(&mut self) -> bool {
-        let ret = if self.blocking_plugins.is_empty() {
+        // Screen tests drive frames synchronously without waiting on the plugin thread.
+        cfg!(test) || self.blocking_plugins.is_empty() || self.can_render_at(Instant::now())
+    }
+
+    fn can_render_at(&mut self, now: Instant) -> bool {
+        self.blocking_plugins.retain(|key, registered_at| {
+            if now.duration_since(*registered_at) >= self.timeout {
+                self.expired.insert(*key);
+                return false;
+            }
             true
-        } else {
-            let timeout = Duration::from_millis(self.timeout_ms);
-            let now = Instant::now();
-
-            self.blocking_plugins
-                .values()
-                .all(|&(_, registered_at)| now.duration_since(registered_at) >= timeout)
-        };
-        if ret {
-            self.blocking_plugins.clear();
-        }
-        ret
+        });
+        self.blocking_plugins.is_empty()
     }
 }
 
@@ -899,6 +896,7 @@ struct ScreenCore {
     pane_render_subscribers: HashMap<ClientId, PaneRenderSubscription>,
     /// General render requests invalidate all snapshots; output invalidates individual panes.
     pane_subscriber_snapshots_dirty: bool,
+    cutout_resize_pending: bool,
     pane_subscriber_dirty_panes: HashSet<PaneId>,
     pending_client_repaints: HashSet<ClientId>,
     deferred_render_tabs: HashSet<TabId>,
@@ -1687,6 +1685,7 @@ impl Screen {
                 cached_layout_errors: vec![],
                 pane_render_subscribers: HashMap::new(),
                 pane_subscriber_snapshots_dirty: true,
+                cutout_resize_pending: false,
                 pane_subscriber_dirty_panes: HashSet::new(),
                 pending_client_repaints: HashSet::new(),
                 deferred_render_tabs: HashSet::new(),
@@ -3333,6 +3332,7 @@ impl Screen {
         self.agents.forget_launch(id);
         self.close_context_menus_for_pane(id);
         if let PaneId::Plugin(plugin_id) = id {
+            self.core.render_blocker.remove_blocking_plugin(plugin_id);
             self.drop_quit_notice(plugin_id);
         }
         self.clear_nested_guest(id);

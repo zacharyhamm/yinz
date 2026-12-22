@@ -551,7 +551,7 @@ impl Tab {
         } else {
             self.relayout_tiled_panes(search_backwards)?;
         }
-        self.sync_tab_bar_height()
+        self.sync_tab_bar_height().map(drop)
     }
     pub fn next_swap_layout(&mut self) -> Result<()> {
         let search_backwards = false;
@@ -560,6 +560,6 @@ impl Tab {
         } else {
             self.relayout_tiled_panes(search_backwards)?;
         }
-        self.sync_tab_bar_height()
+        self.sync_tab_bar_height().map(drop)
     }
 }

@@ -12735,6 +12735,7 @@ fn notch_band_geometry_origins_and_pointer() {
             height: 64,
         },
         window_width: 2560,
+        compact: None,
         multirow: false,
         text: crate::text::font::TextSpan { top: 4, height: 24 },
         gap: 2,

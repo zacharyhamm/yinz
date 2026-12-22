@@ -2087,6 +2087,36 @@ fn cutout_widened_tabs_react_across_their_whole_width() {
 }
 
 #[test]
+fn cutout_shows_all_fitting_tabs_without_an_overflow_marker() {
+    for (active, gap, button) in [
+        (0, 14..30, true),
+        (2, 16..32, true),
+        (0, 16..35, true),
+        (0, 16..38, false),
+    ] {
+        let mut bar = Bar::new();
+        let mut info = cutout(gap.start, gap.end);
+        info.session_name = None;
+        bar.mode(&info);
+        bar.tabs(&[0, 1, 2].map(|i| tab(i, "zsh", i == active)));
+        let row = &bar.render(1, 44)[0];
+        assert_eq!(row.matches("zsh").count(), 3, "{row}");
+        assert!(!row.contains(['←', '→']), "{row}");
+        assert_eq!(bar.drawn(Target::NewTab), button, "{row}");
+        for i in 0..3 {
+            let (_, columns) = bar.at(Target::Tab(i));
+            assert!(
+                columns.end <= gap.start || columns.start >= gap.end,
+                "{row}"
+            );
+            if i != active {
+                bar.click((0, columns.start), switch(i as u32 + 1));
+            }
+        }
+    }
+}
+
+#[test]
 fn cutout_keeps_an_overflow_marker_on_the_other_side_of_the_active_tab() {
     let mut bar = Bar::on("a-long-hostname");
     let mut info = cutout(12, 26);

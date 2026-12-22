@@ -187,6 +187,10 @@ impl Screen {
     }
 
     pub(super) fn generate_and_report_pane_state(&mut self) -> Result<PaneManifest> {
+        // A tab switch may already be publishing the new geometry before the render pass.
+        if std::mem::take(&mut self.core.cutout_resize_pending) {
+            self.core.pane_subscriber_snapshots_dirty = true;
+        }
         self.agents.invalidate_event_snapshot();
         let mut pane_manifest = PaneManifest::default();
         for tab in self.core.tabs.values() {

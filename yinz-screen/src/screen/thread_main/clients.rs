@@ -9,9 +9,6 @@ use yinz_types::internal_ids::TabNumber;
 use yinz_types::pane_size::Size;
 
 pub(super) fn render_to_clients(state: &mut EventLoopState, screen: &mut Screen) -> Result<()> {
-    // render_blocker.can_render() returning true means that either all pending plugins
-    // (only those waiting for a new tab layout to be applied!) have been rendered or
-    // that a 100ms timeout has been reached (more info in the RenderBlocker comment)
     let tracing_attach = !state.attach_traces_waiting_for_first_render.is_empty();
     if screen.core.render_blocker.can_render() {
         let render_started_at = Instant::now();

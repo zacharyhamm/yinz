@@ -124,6 +124,8 @@ pub(crate) struct NotchBand {
     pub multirow: bool,
     /// The rows of a cell that its letters use. Rows in the band can give up the others.
     pub text: TextSpan,
+    /// Compact cell and text heights when the window lays out a compact tab bar.
+    pub compact: Option<(u32, u32)>,
     /// The least space between the letters of two rows.
     pub gap: u32,
 }
@@ -146,7 +148,24 @@ impl NotchBand {
         }
         let whole = self.notch.height / cell_height.max(1);
         let tight = (self.notch.height + self.gap) / (self.text.height + self.gap).max(1);
-        whole.max(tight).max(1)
+        let mut rows = whole.max(tight).max(1);
+        if let Some((cell, text)) = self.compact {
+            // A centred tab can occupy any suffix of the band. Only a bar covering the
+            // whole band gets the extra pixels outside the frame's evenly spaced rows.
+            for base in 1..=rows.min(cell) {
+                let needed = (base * cell_height / cell) * text;
+                if needed > self.notch.height {
+                    return (base - 1).max(1);
+                }
+                // At `cell` rows the density is exact, so no longer suffix needs a larger pitch.
+                let pitch = needed.div_ceil(base).max(1);
+                rows = rows.min((self.notch.height / pitch).max(base));
+                if rows == base {
+                    break;
+                }
+            }
+        }
+        rows
     }
 
     /// The height of each of the band's rows: a cell, or less if only that makes them fit.

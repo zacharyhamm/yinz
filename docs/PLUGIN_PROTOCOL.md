@@ -1034,7 +1034,7 @@ interface ModeInfo {
   nested_ascend_keys: KeyWithModifier[]; session_ascended: boolean | null; nested_descend_keys: KeyWithModifier[];
   // Columns of this pane's top `rows` rows behind the rendering client's display cutout (a camera
   // notch), in the cells the pane has for that client: compact ones where its text is compact.
-  // Present only for a pane in the screen's top row.
+  // Present only where the cutout overlaps the pane's content.
   top_cutout?: {start: Integer; end: Integer; rows: Integer};
 }
 

@@ -1473,8 +1473,7 @@ impl Tab {
     }
 
     /// [`Self::plugin_top_cutout`] in the frame's cells. A client's `ModeInfo` here holds its
-    /// cutout in its terminal's columns, where this tab may be centred; only a pane
-    /// whose content starts on the terminal's top row overlaps it.
+    /// cutout in terminal coordinates, where this tab may be centred.
     fn plugin_top_cutout_in_frame(
         &self,
         plugin_id: PluginId,
@@ -1487,28 +1486,35 @@ impl Tab {
             .get(&client_id)
             .copied()
             .unwrap_or_default();
-        if dy + pane.get_content_y() != 0 {
+        let rows = cutout
+            .rows
+            .saturating_sub(dy)
+            .saturating_sub(pane.get_content_y())
+            .min(pane.get_content_rows());
+        if rows == 0 {
             return None;
         }
         let cutout = cutout.within(dx + pane.get_content_x(), pane.get_content_columns())?;
-        Some(yinz_types::data::CutoutColumns {
-            rows: cutout.rows.min(pane.get_content_rows().max(1)),
-            ..cutout
-        })
+        Some(yinz_types::data::CutoutColumns { rows, ..cutout })
     }
 
     /// Records where this tab starts in `client_id`'s terminal and, when that or a layout
     /// change moved what the client's cutout covers of a plugin pane, tells the plugins.
     /// Called for every frame: no `ModeUpdate` follows a resize on its own.
-    pub fn sync_top_cutouts(&mut self, client_id: ClientId, offset: (usize, usize)) -> Result<()> {
+    pub fn sync_top_cutouts(
+        &mut self,
+        client_id: ClientId,
+        offset: (usize, usize),
+    ) -> Result<bool> {
         // `update_input_modes` tells only connected clients' plugins, so a client that is not one
         // would look unsynced on every frame.
         if !self.connected_clients.contains(&client_id) {
-            return Ok(());
+            return Ok(false);
         }
         self.client_offsets.insert(client_id, offset);
-        self.sync_cutout_rows()?;
-        self.tell_moved_cutouts(client_id)
+        let resized = self.sync_cutout_rows()?;
+        self.tell_moved_cutouts(client_id)?;
+        Ok(resized)
     }
 
     /// Tells `client_id`'s plugins their cutouts if one is not what they were last told.
@@ -3108,7 +3114,7 @@ impl Tab {
     }
     pub fn set_tab_group_count(&mut self, count: usize) -> Result<()> {
         self.tab_group_count = count;
-        self.sync_tab_bar_height()
+        self.sync_tab_bar_height().map(drop)
     }
     pub fn resize_whole_tab_to(&mut self, display_area: Size) -> Result<()> {
         // a floating pane outside the tab's viewport (over the tab bar, say) is not laid out by

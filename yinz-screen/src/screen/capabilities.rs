@@ -284,6 +284,7 @@ impl Screen {
         for tab in self.core.tabs.values_mut() {
             if tab.has_no_connected_clients() {
                 tab.sync_cutout_rows()
+                    .map(|resized| self.core.cutout_resize_pending |= resized)
                     .context("fit an unseen tab's bar to display cutouts")
                     .non_fatal();
             }

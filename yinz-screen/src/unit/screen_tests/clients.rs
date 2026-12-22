@@ -167,7 +167,7 @@ fn departed_plugin_output_updates_watchers_and_always_releases_its_blocker() {
             .core
             .render_blocker
             .blocking_plugins
-            .contains_key(&plugin));
+            .contains_key(&(plugin, client)));
         assert!(screen.show_plugin_cursor(plugin, client, Some((1, 1))));
     }
     watcher_frame(&mut screen, &receiver, watcher, &mut grid);
@@ -1995,7 +1995,7 @@ fn attachment_generation_late_asset_cannot_complete_the_replacements_blocker() {
                 .core
                 .render_blocker
                 .blocking_plugins
-                .contains_key(&PLUGIN_2),
+                .contains_key(&(PLUGIN_2, new)),
             owner == old
         );
         screen.show_plugin_cursor(PLUGIN_2, owner, Some((1, 1)));

@@ -888,8 +888,8 @@ pub struct ModeInfo {
     pub session_ascended: Option<bool>,
     pub nested_descend_keys: Vec<KeyWithModifier>,
     /// Columns of this pane's top rows hidden behind a display cutout, such as a
-    /// laptop camera notch, for the client being rendered. Set only for a pane in
-    /// the screen's top row; a bar can lay its parts out around the gap.
+    /// laptop camera notch, for the client being rendered. Set only where the
+    /// cutout overlaps the pane's content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
     pub top_cutout: Option<CutoutColumns>,
