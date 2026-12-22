@@ -921,7 +921,9 @@ struct Outage {
     address: Address,
     /// The largest payload the path carries once it returns.
     max_payload: usize,
-    /// How much each side tries to keep written but not yet received.
+    /// How much each side tries to keep written but not yet received. If this is more than the
+    /// peer's credit can cover, `run` requires that at least one writer has no credit left at the
+    /// cut, which means that it writes nothing until the path returns.
     backlog: u64,
 }
 
@@ -962,7 +964,15 @@ impl Outage {
         // Not a wait for a condition: the traffic itself has to last this long.
         sleep(self.warm_up).await;
         cut_when_blocked(std::slice::from_mut(&mut pair), &activity).await;
+        let written = pair.bulk().each_ref().map(Bulk::written);
         sleep(self.cut).await;
+        if self.backlog > STREAM_WINDOW {
+            let after = pair.bulk().each_ref().map(Bulk::written);
+            assert!(
+                written.iter().zip(&after).any(|(before, after)| before == after),
+                "both writers still had credit during the cut: {written:?}, then {after:?}, {self:?}"
+            );
+        }
         pair.proxy.limit_payload(self.max_payload);
         let (bulk, single) = pair
             .recover(self.address, Clock::Paused, limit, single)
@@ -1015,8 +1025,10 @@ async fn five_minute_cut_recovers_at_a_new_ip_address() {
     full_cuts_recover(Address::NewIp).await;
 }
 
-/// Each side has written all that its credit allows when the path is cut, so its writer stays blocked
-/// throughout. With the usual backlog this happens only when the peer's credit arrives late.
+/// The backlog is more than the peer's credit covers, so at least one writer is waiting for credit
+/// when the path is cut and stays blocked throughout. `Outage::run` checks that. Usually both are,
+/// but credit that arrived just before the cut can let one write a little more. With the usual
+/// backlog a writer is blocked like this only when the peer's credit arrives late.
 #[tokio::test(start_paused = true)]
 async fn five_minute_cut_recovers_when_the_writers_have_no_credit_left() {
     for rtt in RTTS_MS {

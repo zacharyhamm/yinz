@@ -12,7 +12,7 @@
 //! A connection survives 10 minutes without a path, and resumes when the path returns, even if the
 //! client then has another address. On a path without sustained random loss, new bytes arrive in
 //! both directions within 2 s. That was measured for round trips up to 300 ms and rates from
-//! 128 kbit/s to 2 MB/s.
+//! 128 kbit/s to 2 MB/s (prototype, see Limits). The committed tests cover 10 and 100 ms at 2 MB/s.
 //!
 //! Quinn alone does not do this. After an outage its congestion window is full of lost packets,
 //! which blocks new data, keep-alive pings and, while data is queued, ACKs. Only loss probes may
