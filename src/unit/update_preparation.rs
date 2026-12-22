@@ -487,8 +487,11 @@ fn recovery_commit_reports_installation_failure_in_returned_and_latest_error() {
     assert_eq!(active["errors"].as_array().unwrap().last().unwrap(), &error);
 }
 
-#[test]
-fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
+/// Each scenario is a separate test. One takes about 16 journal syncs, and all of them in one
+/// test exceeded the 60-second kill while other fixtures synced executables to the same disk.
+mod session_rollback_feedback {
+    use super::*;
+
     #[derive(Clone, Copy)]
     enum ClientState {
         Absent,
@@ -504,19 +507,68 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
     const INVENTORY_BUSY: &str = "another client update request is still running";
     const ROLLBACK_BUSY: &str = "participant is busy. Wait for preparation to finish";
     const TIMEOUT: &str = "client update request timed out; inspect its journal before retrying";
-    for state in [
-        Absent,
-        OtherInstallation,
-        DisconnectedDuringInventory(yinz_types::update_client::DISCONNECTED_CLIENT),
-        DisconnectedDuringInventory("update participant has disconnected"),
-        DisconnectedDuringRollback(yinz_types::update_client::DISCONNECTED_CLIENT),
-        DisconnectedDuringRollback("update participant has disconnected"),
-        TimedOutDuringInventory { departed: true },
-        TimedOutDuringInventory { departed: false },
-        InventoryBusy,
-        RollbackBusy,
-        RollbackBusyWithDepartedPeer,
-    ] {
+    const PARTICIPANT_DISCONNECTED: &str = "update participant has disconnected";
+
+    #[test]
+    fn absent_client() {
+        check(Absent);
+    }
+
+    #[test]
+    fn other_installation() {
+        check(OtherInstallation);
+    }
+
+    #[test]
+    fn client_disconnected_during_inventory() {
+        check(DisconnectedDuringInventory(
+            yinz_types::update_client::DISCONNECTED_CLIENT,
+        ));
+    }
+
+    #[test]
+    fn participant_disconnected_during_inventory() {
+        check(DisconnectedDuringInventory(PARTICIPANT_DISCONNECTED));
+    }
+
+    #[test]
+    fn client_disconnected_during_rollback() {
+        check(DisconnectedDuringRollback(
+            yinz_types::update_client::DISCONNECTED_CLIENT,
+        ));
+    }
+
+    #[test]
+    fn participant_disconnected_during_rollback() {
+        check(DisconnectedDuringRollback(PARTICIPANT_DISCONNECTED));
+    }
+
+    #[test]
+    fn departed_client_timed_out_during_inventory() {
+        check(TimedOutDuringInventory { departed: true });
+    }
+
+    #[test]
+    fn present_client_timed_out_during_inventory() {
+        check(TimedOutDuringInventory { departed: false });
+    }
+
+    #[test]
+    fn busy_during_inventory() {
+        check(InventoryBusy);
+    }
+
+    #[test]
+    fn busy_during_rollback() {
+        check(RollbackBusy);
+    }
+
+    #[test]
+    fn busy_during_rollback_with_departed_peer() {
+        check(RollbackBusyWithDepartedPeer);
+    }
+
+    fn check(state: ClientState) {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("session");
         let op = uuid::Uuid::new_v4().to_string();
