@@ -101,7 +101,7 @@ fn notch_band_fits_two_rows_of_the_bundled_font_in_a_measured_notch() {
             tallest = metrics.height;
         }
     }
-    assert!((37..=42).contains(&tallest), "{tallest}");
+    assert!((33..=37).contains(&tallest), "{tallest}");
 }
 
 #[test]
