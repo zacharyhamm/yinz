@@ -494,6 +494,29 @@ fn cleanup_disconnected_instances(
     }
 }
 
+/// Retire the instance a load made for an owner that is not attached, once a client that joined
+/// during the load has its own. Such a client may have had nothing to attach to yet, or found its
+/// instance already made by the load, so no attachment follows to retire the owner's. Without
+/// one, the owner's instance keeps the plugin running.
+fn retire_superseded_owner(
+    plugin_id: PluginId,
+    connected_clients: &Arc<Mutex<Vec<ClientId>>>,
+    plugin_map: &Arc<Mutex<PluginMap>>,
+    senders: ThreadSenders,
+) {
+    let superseded = {
+        let plugin_map = plugin_map.lock().unwrap();
+        let connected = connected_clients.lock().unwrap();
+        plugin_map
+            .owner_client_ids_of_plugin_id(plugin_id)
+            .iter()
+            .any(|owner| connected.contains(owner))
+    };
+    if superseded {
+        cleanup_disconnected_instances(plugin_id, connected_clients, plugin_map, senders);
+    }
+}
+
 impl Drop for PluginBridge {
     fn drop(&mut self) {
         self.cancel_all_plugins();
@@ -772,6 +795,13 @@ impl PluginBridge {
                 }
                 match loaded {
                     Ok(_) => {
+                        // Before the cached work is applied, so only the survivors receive it.
+                        retire_superseded_owner(
+                            plugin_id,
+                            &connected_clients,
+                            &plugin_map,
+                            senders.clone(),
+                        );
                         let plugin_list = plugin_map.lock().unwrap().list_plugins();
                         handle_plugin_successful_loading(&senders, plugin_id, plugin_list);
                     },
@@ -1470,6 +1500,14 @@ impl PluginBridge {
                 .start_replacement(),
                 Err(error) => (reload_client, Err(error)),
             };
+            if loaded.is_ok() {
+                retire_superseded_owner(
+                    plugin_id,
+                    &connected_clients,
+                    &plugin_map,
+                    senders.clone(),
+                );
+            }
             let mut plugin_map = plugin_map.lock().unwrap();
             if !plugin_map.load_is_current(plugin_id, &cancel) {
                 return;

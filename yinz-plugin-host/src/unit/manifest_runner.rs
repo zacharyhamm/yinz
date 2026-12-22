@@ -3552,6 +3552,82 @@ fn rejected_staged_peer(join_at_ready: bool) {
     }
 }
 
+/// A client attaching to a detached session takes over a plugin that is still building or
+/// starting for the departed creator. Without one, the creator's instance keeps running.
+#[test]
+fn manifest_build_joining_client_replaces_a_departed_creators_instance() {
+    let creator = ClientId::new(1);
+    let client = ClientId::new(2);
+    for reload in [false, true] {
+        for join in ["never", "during the build", "during startup"] {
+            let case = format!("reload {reload}, join {join}");
+            let (_dir, root) = fixture("pane", "pane");
+            let mut test = TestBridge::new();
+            test.bridge.reserve_client(creator);
+            let prior = reload.then(|| {
+                let id = queue_build(&mut test, run(&root));
+                finish_manifest(&mut test, id);
+                id
+            });
+            fs::write(root.join("source"), "built").unwrap();
+            compiler(
+                &root,
+                &format!("touch entered\nwhile [ ! -f release ]; do :; done\n{COMPILE}"),
+            );
+            let events = FileEvents::new(&root);
+            let id = if let Some(id) = prior {
+                test.bridge.reload_plugin_with_id(id).unwrap();
+                id
+            } else {
+                queue_build(&mut test, run(&root))
+            };
+            test.bridge.start_detached(creator);
+            test.bridge.remove_client(creator);
+            events.wait("compiler", || root.join("entered").exists());
+            if join == "during the build" {
+                test.bridge.add_client(client).unwrap();
+            }
+
+            // Whether the first instance is ready, and whether it may continue.
+            let first = Watched::new((false, join != "during startup"));
+            let barrier = first.clone();
+            let _probe = source::observe(&root.join("plugin.kdl"), move |_, phase| {
+                if matches!(phase, source::Phase::Ready(_)) {
+                    barrier.lock().0 = true;
+                    barrier.wait_until("release startup", rv::default_timeout(), |s| {
+                        s.1.then_some(())
+                    });
+                }
+            });
+            fs::write(root.join("release"), "").unwrap();
+            pump_build(&mut test, false);
+            first.wait_until("first instance ready", rv::default_timeout(), |s| {
+                s.0.then_some(())
+            });
+            if join == "during startup" {
+                test.bridge.add_client(client).unwrap();
+                first.lock().1 = true;
+            }
+            pump_build(&mut test, true);
+            test.finish_reload(id);
+
+            let owner = if join == "never" { creator } else { client };
+            assert_eq!(test.bridge.all_plugin_ids(), [(id, owner)], "{case}");
+            let (count, runtimes) = std::sync::mpsc::channel();
+            test.bridge
+                .plugin_executor
+                .execute_for_plugin(id, move |_, _, _| {
+                    count.send(crate::plugin_process::runtime_count()).unwrap();
+                });
+            assert_eq!(
+                runtimes.recv_timeout(rv::default_timeout()).unwrap(),
+                1,
+                "{case}"
+            );
+        }
+    }
+}
+
 #[test]
 fn manifest_build_late_peer_replay_on_launch_and_replacement() {
     for reload in [false, true] {
