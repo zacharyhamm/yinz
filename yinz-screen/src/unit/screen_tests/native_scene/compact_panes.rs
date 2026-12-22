@@ -559,14 +559,23 @@ fn compact_pane_needs_an_agreement_and_distinguishable_metrics() {
 fn compact_pane_follows_its_tab_and_its_moves() {
     let mut scene = Scene::compact();
     let other = TabId::new(1);
+    let size = scene.grid_size(NATIVE);
+    assert_eq!(scene.sizes_sent(NATIVE), [size]);
     new_tab(&mut scene.screen, 5, other);
     scene.settle();
-    assert_eq!(scene.grid_size(NATIVE), None);
+    // The first frame after coming back shows the whole pane, before the plugin draws again.
     scene.screen.go_to_tab(TabNumber::new(1), NATIVE).unwrap();
+    assert!(scene.step() > 0);
+    scene.assert_compact('a');
+    // It also shows what the plugin drew in the meantime.
+    scene.screen.go_to_tab(TabNumber::new(2), NATIVE).unwrap();
     scene.settle();
-    scene.fill(NATIVE, 'b');
-    scene.settle();
+    let frame = scene.frame(NATIVE, 'b', size);
+    scene.receive(vec![frame]);
+    scene.screen.go_to_tab(TabNumber::new(1), NATIVE).unwrap();
+    assert!(scene.step() > 0);
     scene.assert_compact('b');
+    assert!(scene.sizes_sent(NATIVE).is_empty());
 
     // Into a tab that nobody looks at.
     scene
@@ -1269,8 +1278,11 @@ fn plugin_default_size_leaves_watchers_what_they_were_shown() {
 
 #[test]
 fn plugin_default_size_is_withdrawn_once_when_its_viewer_leaves() {
-    for watched in [false, true] {
+    for (watched, away) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut scene = Scene::compact();
+        if away {
+            new_tab(&mut scene.screen, 5, TabId::new(1));
+        }
         if watched {
             let watcher = ClientId::new(9);
             scene.screen.set_followed_client(NATIVE).unwrap();
@@ -1281,6 +1293,6 @@ fn plugin_default_size_is_withdrawn_once_when_its_viewer_leaves() {
         assert_eq!(scene.sizes_sent(NATIVE).len(), 1);
         scene.screen.remove_client(NATIVE).unwrap();
         scene.settle();
-        assert_eq!(scene.sizes_sent(NATIVE), [None], "{watched}");
+        assert_eq!(scene.sizes_sent(NATIVE), [None], "{watched} {away}");
     }
 }

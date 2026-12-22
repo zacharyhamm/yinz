@@ -10,6 +10,7 @@ use crate::panes::EMPTY_TERMINAL_CHARACTER;
 use crate::ui::damage::overlay_damage;
 use crate::ui::damage::CellRect;
 use crate::ClientId;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -905,7 +906,7 @@ impl Tab {
     /// their own; they only need a pass that runs this. A pane has its own grid while all of
     /// these hold:
     ///
-    /// - the client is connected to this tab;
+    /// - the client is connected to this tab, or left the pane compact here (see below);
     /// - `inputs` has an entry for it: a native window that agreed to pane grids, with usable
     ///   measurements and a known size;
     /// - the pane is compact for the client, by its choice or the plugin's default;
@@ -915,7 +916,12 @@ impl Tab {
     /// - the client's window shows all of its content;
     /// - the window's grids fit the wire's cell budget, counted in pane order.
     ///
-    /// Tells the plugin host about every change, and returns the clients that had one.
+    /// A client that went to another tab keeps the compact grids it left here while the rest
+    /// holds, so that it finds them drawn when it returns. No pane becomes compact for it
+    /// meanwhile, and whether its window shows all of a pane is decided when it is back.
+    ///
+    /// Tells the plugin host about every change, and returns the clients for which one can end
+    /// a mouse gesture. A pane that a client left behind holds none of its gestures.
     pub fn sync_pane_grids(
         &mut self,
         clients: &[ClientId],
@@ -933,7 +939,10 @@ impl Tab {
                     if !pane.set_client_grid_size(client, size) {
                         continue;
                     }
-                    changed = true;
+                    changed |= !self
+                        .away_compact_panes
+                        .get(&client)
+                        .is_some_and(|left| left.contains(&id));
                 }
                 if let PaneId::Plugin(plugin_id) = id {
                     self.send_client_size(plugin_id, client, size);
@@ -971,10 +980,20 @@ impl Tab {
     ) -> HashMap<PaneId, (u16, u16)> {
         let Some(inputs) = inputs
             .get(&client)
-            .filter(|inputs| !inputs.compact.is_empty() && self.has_connected_client(&client))
+            .filter(|inputs| !inputs.compact.is_empty())
         else {
             return HashMap::new();
         };
+        let mut inputs = Cow::Borrowed(inputs);
+        if !self.has_connected_client(&client) {
+            let Some(left) = self.away_compact_panes.get(&client) else {
+                return HashMap::new();
+            };
+            let inputs = inputs.to_mut();
+            inputs.compact.retain(|pane| left.contains(pane));
+            // The clip is for the tab the client is in now, which can be centred differently.
+            inputs.clip = (u16::MAX, u16::MAX);
+        }
         let drawn = self.tiled_panes.rendered_pane_ids();
         let mut cells = yinz_types::structured_render::MAX_GRID_CELLS;
         self.native_panes(client, false)
@@ -1002,6 +1021,7 @@ impl Tab {
     fn sync_pane_grids_for_pass(&mut self, output: &mut Output, drawn: &HashSet<ClientId>) {
         let mut clients = drawn.clone();
         clients.extend(self.connected_clients.to_vec());
+        clients.extend(self.away_compact_panes.keys());
         for id in self.get_all_pane_ids() {
             if let Some(pane) = self.get_pane_with_id(id) {
                 clients.extend(pane.clients_with_grid_size());

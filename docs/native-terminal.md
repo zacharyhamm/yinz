@@ -1656,7 +1656,8 @@ or takes it away. It derives the answer in every render pass, after the pass's
 layout changes. A pane has a compact grid while all of these hold, and the grid of
 its content rectangle otherwise:
 
-- the client is connected to the pane's tab and has it on screen;
+- the client is connected to the pane's tab, or left the pane compact there when it went
+  to another tab;
 - the client agreed to pane grids, reported measurements whose compact cell
   is smaller than its normal one, and has a known window size;
 - the pane supports it, and the client chose Compact, or made no choice and it is the
@@ -1670,8 +1671,11 @@ its content rectangle otherwise:
 - the window's grids fit the 524288 cell budget, in pane order.
 
 A state that ends a condition needs no reset of its own, only a render pass.
-Detaching and switching tabs run the same rule at once, because no later pass draws
-that tab for the client.
+Detaching runs the same rule at once, because no later pass draws the pane for the
+client. Switching tabs changes nothing: the pane keeps its compact grid, and the plugin
+goes on drawing at that size, so the first frame after the client returns is complete.
+Meanwhile the size follows the pane's layout. Whether the window shows all of the
+pane is decided again on return.
 
 **Plugin sizes.** The tab sends `PluginInstruction::ResizeClient` when a client's grid
 changes, and once with no size when it ends. The host renders each client at its own

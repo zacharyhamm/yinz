@@ -473,6 +473,10 @@ pub struct Tab {
     client_offsets: HashMap<ClientId, (usize, usize)>,
     /// The cutout each plugin pane was last told about, for the panes that have one.
     sent_top_cutouts: HashMap<(ClientId, PluginId), yinz_types::data::CutoutColumns>,
+    /// For each client that went from here to another tab, the panes that had their own compact
+    /// grid when it left. `Tab::sync_pane_grids` keeps those up to date, so the client finds
+    /// them as it left them. An entry ends when the client comes back or detaches.
+    away_compact_panes: HashMap<ClientId, HashSet<PaneId>>,
     default_mode_info: ModeInfo,
     style: Style,
     /// Only the tab adds and removes clients; the pane collections hold read-only views.
@@ -750,6 +754,7 @@ impl Tab {
             mode_info,
             client_offsets: HashMap::new(),
             sent_top_cutouts: HashMap::new(),
+            away_compact_panes: HashMap::new(),
             default_mode_info,
             pane_frame_style,
             auto_layout,
@@ -1352,6 +1357,7 @@ impl Tab {
         // either state short of a reattach. A client with no pane to be focused on simply has
         // none; `TiledPanes::insert_pane` focuses it when a pane arrives.
         self.connected_clients.insert(client_id);
+        self.away_compact_panes.remove(&client_id);
         self.mode_info.insert(
             client_id,
             mode_info.unwrap_or_else(|| self.default_mode_info.clone()),
@@ -1526,6 +1532,7 @@ impl Tab {
         self.sent_top_cutouts
             .retain(|(client, _), _| *client != client_id);
         self.connected_clients.remove(&client_id);
+        self.away_compact_panes.remove(&client_id);
         // Watchers can go on following this client's panes, which must show their normal grid.
         self.sync_pane_grids(&[client_id], &HashMap::new());
         self.client_repaints.remove(&client_id);
@@ -1558,8 +1565,19 @@ impl Tab {
             .remove(&client_id)
             .unwrap_or_else(|| self.default_mode_info.clone());
         self.connected_clients.remove(&client_id);
-        // No later pass draws this tab for the client, so its panes return to normal here.
-        self.sync_pane_grids(&[client_id], &HashMap::new());
+        // The client can come back, and must not see a normal-size frame in a compact grid until
+        // the plugin has answered. So its panes keep their grids, and the plugin their size.
+        let compact: HashSet<_> = self
+            .get_all_pane_ids()
+            .into_iter()
+            .filter(|id| {
+                self.get_pane_with_id(*id)
+                    .is_some_and(|pane| pane.client_grid_size(client_id).is_some())
+            })
+            .collect();
+        if !compact.is_empty() {
+            self.away_compact_panes.insert(client_id, compact);
+        }
         self.client_repaints.remove(&client_id);
         // The client's later mouse events go to its new tab, so the release that would end a
         // drag it started here never arrives.
@@ -2103,6 +2121,7 @@ impl Tab {
     /// Forget what the panes keep for a client. This returns its panes to their normal grids
     /// first: the plugin host must get a `None` after the last size it was sent for the client.
     pub fn remove_client_pane_state(&mut self, client_id: ClientId) {
+        self.away_compact_panes.remove(&client_id);
         self.sync_pane_grids(&[client_id], &HashMap::new());
         self.tiled_panes.forget_client(client_id);
         self.floating_panes.forget_client(client_id);

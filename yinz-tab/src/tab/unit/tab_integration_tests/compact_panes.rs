@@ -335,26 +335,94 @@ fn header_rows(tab: &Tab) -> u8 {
 #[test]
 fn compact_pane_leaving_client_returns_only_its_own_grid_to_normal() {
     let other = ClientId::new(2);
-    for drained in [false, true] {
+    // The client detaches from this tab, or from another one it went to before.
+    for away in [false, true] {
         let (mut tab, _receiver) = compact_tab();
         tab.add_client(other, None).unwrap();
-        let mut output = Output::default();
-        let inputs = HashMap::from([(CLIENT, inputs(SIZE)), (other, inputs(SIZE))]);
-        output.set_pane_grid_inputs(inputs, true);
-        tab.render(&mut output, None).unwrap();
+        render_for(&mut tab, &[(CLIENT, SIZE), (other, SIZE)]);
         let size = grid_size(&tab, CLIENT);
         assert_eq!(grid_size(&tab, other), size);
-        if drained {
+        if away {
             tab.drain_single_client(CLIENT);
-        } else {
-            tab.remove_client(CLIENT);
+            render_for(&mut tab, &[(CLIENT, SIZE), (other, SIZE)]);
+            assert_eq!(grid_size(&tab, CLIENT), size);
         }
-        assert_eq!(grid_size(&tab, CLIENT), None);
-        assert_eq!(grid_size(&tab, other), size);
-        if drained {
-            assert_normal(&mut tab, false);
+        tab.remove_client(CLIENT);
+        // A later client can have the same id, and was never here.
+        for _ in 0..2 {
+            assert_eq!(grid_size(&tab, CLIENT), None);
+            assert_eq!(grid_size(&tab, other), size);
+            render_for(&mut tab, &[(CLIENT, SIZE), (other, SIZE)]);
         }
     }
+}
+
+/// A render pass for these clients' windows. Returns the clients whose gestures it ends.
+fn render_for(tab: &mut Tab, windows: &[(ClientId, Size)]) -> HashSet<ClientId> {
+    let mut output = Output::default();
+    let windows = windows
+        .iter()
+        .map(|(client, size)| (*client, inputs(*size)));
+    output.set_pane_grid_inputs(windows.collect(), true);
+    tab.render(&mut output, None).unwrap();
+    output.take_resized_pane_grids()
+}
+
+#[test]
+fn compact_pane_follows_its_layout_while_its_client_is_in_another_tab() {
+    let wider = Size {
+        cols: 100,
+        rows: 30,
+    };
+    for watched_by_another in [false, true] {
+        let (mut tab, receiver) = compact_tab();
+        if watched_by_another {
+            tab.add_client(ClientId::new(2), None).unwrap();
+        }
+        sizes_sent(&receiver, CLIENT);
+        tab.drain_single_client(CLIENT);
+        // The clip now describes the other tab, and says nothing about this one.
+        let small = Size { cols: 10, rows: 5 };
+        render_for(&mut tab, &[(CLIENT, small)]);
+        assert_compact(&tab);
+        assert!(sizes_sent(&receiver, CLIENT).is_empty());
+
+        tab.resize_whole_tab(wider).unwrap();
+        // The client can be dragging in the other tab, which this must not end.
+        assert!(render_for(&mut tab, &[(CLIENT, small)]).is_empty());
+        assert_compact(&tab);
+        let size = grid_size(&tab, CLIENT);
+        assert_eq!(sizes_sent(&receiver, CLIENT), [size]);
+        fill(&mut tab, 'a');
+
+        tab.add_client(CLIENT, None).unwrap();
+        assert!(render_for(&mut tab, &[(CLIENT, wider)]).is_empty());
+        assert_eq!(grid_size(&tab, CLIENT), size);
+        assert!(sizes_sent(&receiver, CLIENT).is_empty());
+    }
+}
+
+#[test]
+fn compact_pane_of_a_client_in_another_tab_ends_with_its_inputs() {
+    let (mut tab, receiver) = compact_tab();
+    sizes_sent(&receiver, CLIENT);
+    tab.drain_single_client(CLIENT);
+    let mut none_compact = inputs(SIZE);
+    none_compact.compact.clear();
+    let mut output = Output::default();
+    output.set_pane_grid_inputs(HashMap::from([(CLIENT, none_compact)]), true);
+    tab.render(&mut output, None).unwrap();
+    assert_eq!(sizes_sent(&receiver, CLIENT), [None]);
+    assert_normal(&mut tab, false);
+
+    // A pane that was normal when the client left stays so until it is back.
+    tab.add_client(CLIENT, None).unwrap();
+    tab.drain_single_client(CLIENT);
+    render_for(&mut tab, &[(CLIENT, SIZE)]);
+    assert_eq!(grid_size(&tab, CLIENT), None);
+    tab.add_client(CLIENT, None).unwrap();
+    render_for(&mut tab, &[(CLIENT, SIZE)]);
+    assert_compact(&tab);
 }
 
 #[test]
@@ -537,12 +605,12 @@ fn compact_pane_tells_the_host_each_size_once() {
     let wide = grid_size(&tab, CLIENT);
     assert_ne!(wide, size);
     assert_eq!(sizes_sent(&receiver, CLIENT), [wide]);
-    // The client goes to another tab, and comes back.
+    // The client goes to another tab, and comes back to the same size.
     tab.drain_single_client(CLIENT);
-    assert_eq!(sizes_sent(&receiver, CLIENT), [None]);
     tab.add_client(CLIENT, None).unwrap();
     pass(&mut tab, wider, None);
-    assert_eq!(sizes_sent(&receiver, CLIENT), [wide]);
+    assert_eq!(grid_size(&tab, CLIENT), wide);
+    assert!(sizes_sent(&receiver, CLIENT).is_empty());
 }
 
 /// A detach forgets the panes' state first; a client that is still followed is only removed.
