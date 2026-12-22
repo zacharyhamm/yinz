@@ -285,7 +285,7 @@ host's address. The host has a detached process with `remote-relay`. On Linux:
 
 ```sh
 pgrep -af remote-tunnel                          # on the window's machine
-ssh HOST "pgrep -af 'remote-relay --detached'"   # on the host; also lists this command's own shell
+ssh HOST "pgrep -af 'remote-relay --detached'"   # on the host; may also list this command's own shell
 ```
 
 For a machine that runs macOS, replace `-af` with `-fl`. This follows the macOS manual page and has not
