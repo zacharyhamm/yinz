@@ -13,23 +13,40 @@ const MEMORY_ROOM: u64 = 4 << 30;
 
 /// A private directory in memory for small fixtures that sync many files, or `None` where the
 /// host has no suitable one. It is leased and reclaimed like the run directory, so a killed test
-/// leaves nothing in memory. Tests reach it through `yinz_test_support::synced_fixture_parent`.
-pub fn memory_dir() -> anyhow::Result<Option<Arc<OwnedDir>>> {
+/// leaves nothing in memory. Tests reach it through `yinz_test_support::synced_fixture_parent`,
+/// which falls back to the ordinary temporary directory.
+pub fn memory_dir() -> Option<Arc<OwnedDir>> {
     #[cfg(target_os = "linux")]
     {
         let shared = Path::new("/dev/shm");
         if !is_roomy_tmpfs(shared) {
-            return Ok(None);
+            return None;
         }
         // SAFETY: geteuid has no preconditions.
-        let parent = shared.join(format!("yz-runs-{}", unsafe { libc::geteuid() }));
-        let root = OwnedDir::new(&parent).context("failed to create the in-memory directory")?;
-        root.inherit_lock()
-            .context("failed to pass the in-memory directory's lease to child processes")?;
-        Ok(Some(root))
+        lease_memory_dir(&shared.join(format!("yz-runs-{}", unsafe { libc::geteuid() })))
     }
     #[cfg(not(target_os = "linux"))]
-    Ok(None)
+    None
+}
+
+/// Lease a directory under `parent`. Memory only makes fixtures faster, so a host that refuses it,
+/// such as a sandbox with a read-only `/dev/shm`, gets a notice instead of a failed test run.
+#[cfg(target_os = "linux")]
+fn lease_memory_dir(parent: &Path) -> Option<Arc<OwnedDir>> {
+    let leased = OwnedDir::new(parent).and_then(|root| {
+        root.inherit_lock()?;
+        Ok(root)
+    });
+    match leased {
+        Ok(root) => Some(root),
+        Err(error) => {
+            eprintln!(
+                ">> Cannot keep test fixtures in memory under {}: {error}. Using the ordinary temporary directory.",
+                parent.display()
+            );
+            None
+        },
+    }
 }
 
 /// Whether `path` is a tmpfs with [`MEMORY_ROOM`] free that programs can be run from.

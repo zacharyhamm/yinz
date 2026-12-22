@@ -137,16 +137,27 @@ fn v1_retained_worker_is_a_private_copy() {
 #[cfg(target_os = "linux")]
 fn memory_directory_is_private_and_removed_with_its_owner() {
     use std::os::unix::fs::PermissionsExt;
-    assert!(!is_roomy_tmpfs(Path::new("/proc")));
-    assert!(!is_roomy_tmpfs(Path::new("/dev/shm/no-such-directory")));
-    let Some(memory) = memory_dir().unwrap() else {
-        assert!(!is_roomy_tmpfs(Path::new("/dev/shm")));
-        return;
-    };
+    let shared = tempfile::tempdir().unwrap();
+    let memory = lease_memory_dir(&shared.path().join("runs")).unwrap();
     let path = memory.path().to_path_buf();
-    assert!(path.starts_with("/dev/shm"));
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     std::fs::write(path.join("left-by-a-killed-test"), "x").unwrap();
     drop(memory);
     assert!(!path.exists());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_directory_is_optional() {
+    assert!(!is_roomy_tmpfs(Path::new("/proc")));
+    assert!(!is_roomy_tmpfs(Path::new("/dev/shm/no-such-directory")));
+    // A file where the parent belongs refuses the directory for every user, root included.
+    let shared = tempfile::tempdir().unwrap();
+    let blocked = shared.path().join("runs");
+    std::fs::write(&blocked, "").unwrap();
+    assert!(lease_memory_dir(&blocked).is_none());
+    // The host decides whether there is one, but asking never fails.
+    if let Some(memory) = memory_dir() {
+        assert!(memory.path().starts_with("/dev/shm"));
+    }
 }
