@@ -1556,10 +1556,25 @@ pub(crate) fn route_thread_main(
                             log::warn!("Server ready, retrying sending instruction.");
                             thread::sleep(Duration::from_millis(5));
                         }
-                        let should_break = handle_instruction(
+                        let should_break = match handle_instruction(
                             pending_instruction,
                             Some(&mut deferred_instructions),
-                        )?;
+                        ) {
+                            // This client has stopped reading, so its send queue is full. That ends
+                            // its connection. Any other error ends the server.
+                            Err(error)
+                                if matches!(
+                                    error.downcast_ref::<YinzError>(),
+                                    Some(YinzError::ClientTooSlow { .. })
+                                ) =>
+                            {
+                                Err::<(), _>(error)
+                                    .with_context(|| format!("disconnecting client {client_id}"))
+                                    .non_fatal();
+                                true
+                            },
+                            result => result?,
+                        };
                         if should_break {
                             break 'route_loop;
                         }

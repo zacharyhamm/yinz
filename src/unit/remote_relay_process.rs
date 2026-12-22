@@ -299,6 +299,61 @@ fn a_helper_that_is_stopped_with_queued_input_ends_the_relay() {
     assert!(session.list_panes().is_some(), "the session is gone");
 }
 
+/// A stalled reader is ordinary for a tunnel, whose client can lose its path for minutes. Each reply
+/// goes into the client's send queue, and the one that does not fit ends this connection only.
+#[test]
+fn a_client_that_never_reads_its_replies_does_not_end_the_session() {
+    use interprocess::local_socket::traits::Stream;
+    /// Several times the 5000 messages that the session queues for a client. It sends two for each
+    /// request.
+    const REQUESTS: usize = 20_000;
+    /// A write that waits this long has met a session that no longer reads this connection.
+    const BLOCKED: Duration = Duration::from_secs(10);
+
+    let session = Session::new();
+    session.success(&["attach", "--create-background", NAME]);
+    session.wait_for_panes(false);
+    let server = server_pid(&session);
+
+    let stream = UnixStream::connect(session.socket()).unwrap();
+    let stream: interprocess::local_socket::Stream =
+        interprocess::os::unix::uds_local_socket::Stream::from(stream).into();
+    stream.set_send_timeout(Some(BLOCKED)).unwrap();
+    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(stream);
+    let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
+    let sent = (0..REQUESTS)
+        .take_while(|id| {
+            sender
+                .send_client_msg(ClientToServerMsg::DataRequest {
+                    request_id: id.to_string(),
+                    request: yinz_types::cli::DataRequest::Catalog {
+                        namespace: Some("no-such-namespace".into()),
+                    },
+                })
+                .is_ok()
+        })
+        .count();
+    println!("{sent} requests were sent");
+
+    // The replies that were queued before the overflow, then the end of the connection.
+    let deadline = std::time::Instant::now() + default_timeout();
+    let mut replies = 0;
+    loop {
+        match receiver.recv_server_msg_until(deadline) {
+            IpcRecv::Msg(ServerToClientMsg::DataResponse { .. }, _) => replies += 1,
+            IpcRecv::Msg(..) => {},
+            IpcRecv::Eof => break,
+            _ => panic!("the connection is still open after {replies} replies"),
+        }
+    }
+    assert!(
+        (1..sent).contains(&replies),
+        "{replies} replies to {sent} requests: the queue never overflowed"
+    );
+    assert!(session.list_panes().is_some(), "the session is gone");
+    assert_eq!(server_pid(&session), server, "the server was replaced");
+}
+
 /// Runs a relay command that must fail, and returns its stderr.
 fn refused(mut command: Command, fingerprint: &str) -> String {
     let output = command.output().unwrap();
