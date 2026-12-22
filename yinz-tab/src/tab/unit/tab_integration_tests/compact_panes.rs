@@ -475,3 +475,30 @@ fn compact_pane_drag_keeps_its_grid_position_until_release() {
         .unwrap();
     assert_eq!(tab.grid_gesture_pane(CLIENT, &release), None);
 }
+
+#[test]
+fn compact_pane_context_menu_reports_the_logical_cell() {
+    let (mut tab, _receiver) = compact_tab();
+    tab.update_context_menu_on_right_click(true);
+    let (cols, rows) = grid_size(&tab, CLIENT).unwrap();
+    let pane = tab.get_pane_with_id(PANE).unwrap();
+    let outer = Position::new(
+        pane.get_content_y() as i32 + 2,
+        pane.get_content_x() as u16 + 3,
+    );
+    let press = MouseEvent::new_right_press_event(outer);
+    let past_the_frame = Position::new(rows as i32 - 1, cols as u16 - 1);
+    for (local, expected) in [
+        (Some((PANE, past_the_frame)), (cols - 1, rows - 1)),
+        // Without a cell of this pane's own grid, the frame's cell is the pane's.
+        (None, (3, 2)),
+        (Some((NEIGHBOUR, past_the_frame)), (3, 2)),
+    ] {
+        let effect = tab.handle_grid_mouse(&press, CLIENT, None, local).unwrap();
+        let menu = effect.open_context_menu.unwrap();
+        assert_eq!(menu.pane_id, PANE);
+        assert_eq!(menu.click_in_pane, expected, "{local:?}");
+        // The menu is drawn on the frame, so its anchor stays in frame cells.
+        assert_eq!(menu.click, (outer.column(), outer.line() as usize));
+    }
+}

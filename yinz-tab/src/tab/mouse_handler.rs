@@ -1140,7 +1140,9 @@ impl MouseHandler {
                 pane_id,
                 position,
                 on_frame,
-            } => Self::execute_open_context_menu(tab, pane_id, position, on_frame, client_id),
+            } => {
+                Self::execute_open_context_menu(tab, pane_id, position, on_frame, client_id, local)
+            },
             MouseAction::GroupAdd(pane_id) => Ok(MouseEffect::group_add(pane_id)),
             MouseAction::Ungroup => Ok(MouseEffect::ungroup()),
             MouseAction::StartResize {
@@ -1377,6 +1379,7 @@ impl MouseHandler {
         position: Position,
         on_frame: bool,
         client_id: ClientId,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         let err_context = || "failed to open context menu";
         clear_hover_for_client(tab, client_id);
@@ -1393,8 +1396,8 @@ impl MouseHandler {
         };
         // Both coordinate systems are kept: the absolute one anchors the menu, the pane-relative
         // one is what a plugin reasoning about pane content wants. Neither derives from the other
-        // once the context has left here.
-        let relative_position = pane.relative_position(&position);
+        // once the context has left here. A pane with its own grid reports that grid's cell.
+        let relative_position = content_position(local, pane_id, pane.relative_position(&position));
         let text_around = pane
             .terminal()
             .and_then(|term| term.text_around_position(&relative_position))

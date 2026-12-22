@@ -807,6 +807,25 @@ fn compact_pane_mouse_reaches_cells_past_the_frame() {
 }
 
 #[test]
+fn compact_pane_context_menu_names_the_cell_under_the_pointer() {
+    let mut scene = Scene::compact();
+    scene.tab().update_context_menu_on_right_click(true);
+    let (cols, rows) = scene.grid_size(NATIVE).unwrap();
+    // The last cell is past the part of the grid that the frame shows.
+    for cell in [(5, 3), (cols - 1, rows - 1)] {
+        let press = scene.at(cell, MouseEvent::new_right_press_event);
+        scene.screen.pane_mouse(NATIVE, press);
+        let context = &scene.screen.menus.context_menus[&NATIVE].context;
+        assert_eq!(context.pane_id, PANE);
+        assert_eq!(context.click_in_pane, cell);
+        let anchor = press.event.position;
+        assert_eq!(context.click, (anchor.column(), anchor.line() as usize));
+        scene.screen.close_context_menu(NATIVE);
+        scene.settle();
+    }
+}
+
+#[test]
 fn compact_pane_under_a_toast_keeps_its_grid_and_uncovered_cells() {
     let mut scene = Scene::compact();
     scene.selectable();
