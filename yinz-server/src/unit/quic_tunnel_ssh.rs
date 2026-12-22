@@ -1,8 +1,9 @@
 //! The QUIC tunnel over the fixture's real network: `yinz remote-relay` started through ssh on the
 //! far machine, `yinz remote-tunnel` here, and one stream to a real session through both.
 //!
-//! Nothing in Yinz starts the two together yet, so this test does. It needs `target/debug/yinz`,
-//! which `cargo x remote-test --test` builds and nextest does not.
+//! A native window starts the two together. This test starts them itself, to put a switch between
+//! them that changes the client's address. It needs `target/debug/yinz`, which
+//! `cargo x remote-test --test` builds and nextest does not.
 use super::*;
 use std::io::{BufRead, BufReader};
 use std::net::{Shutdown, SocketAddr, UdpSocket};

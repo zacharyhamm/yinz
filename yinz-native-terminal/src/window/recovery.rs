@@ -22,6 +22,8 @@ pub(super) enum RecoveryEvent {
     ReaderFinished(u64),
     WorkerJoined(u64),
     CancelClaimed,
+    /// Sent by a [`Teardowns`] thread before it releases anything.
+    TearingDown,
 }
 
 #[cfg(test)]
@@ -125,7 +127,48 @@ pub(super) struct Attempt {
     pub(super) grid: Arc<Mutex<Size>>,
     worker: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
-    worker_joined: Option<Box<dyn FnOnce()>>,
+    worker_joined: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Threads that release what recovery leaves behind while its overlay is up. A QUIC tunnel whose
+/// path is dead takes over a second to close, which would freeze the window. Nothing waits for
+/// them but the end of the run and an exec: a retry has a forward of its own.
+#[derive(Default)]
+pub(super) struct Teardowns(Vec<std::thread::JoinHandle<()>>);
+
+impl Teardowns {
+    /// Drop `released` on a thread, or here if none starts.
+    fn start(
+        &mut self,
+        released: impl Send + 'static,
+        #[cfg(test)] observer: Option<RecoveryObserver>,
+    ) {
+        self.0.retain(|teardown| !teardown.is_finished());
+        // A failed spawn drops the closure, and with it `released`.
+        let started = std::thread::Builder::new()
+            .name("native-forward-teardown".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(observer) = observer {
+                    observer(RecoveryEvent::TearingDown);
+                }
+                drop(released);
+            })
+            .context("release a lost forward off the window thread");
+        match started {
+            Ok(teardown) => self.0.push(teardown),
+            Err(error) => Err::<(), _>(error).non_fatal(),
+        }
+    }
+
+    /// Wait until everything handed over is released: no child, no local socket.
+    pub(super) fn join(&mut self) {
+        for teardown in self.0.drain(..) {
+            if teardown.join().is_err() {
+                log::error!("releasing a lost forward panicked");
+            }
+        }
+    }
 }
 
 impl Attempt {
@@ -185,7 +228,7 @@ impl PendingSwitch {
         let observer = app.recovery_observer.clone();
         #[cfg(test)]
         let worker_joined = observer.clone().map(|observer| {
-            Box::new(move || observer(RecoveryEvent::WorkerJoined(id))) as Box<dyn FnOnce()>
+            Box::new(move || observer(RecoveryEvent::WorkerJoined(id))) as Box<dyn FnOnce() + Send>
         });
         let worker = {
             let cancelled = cancelled.clone();
@@ -446,11 +489,13 @@ impl App {
         // Bounded at 100ms by AttachedSender::drop, so a dead forward cannot block here.
         self.sender = None;
         if let Some(prepared) = self.prepared.take() {
-            let reported = prepared.release();
+            // Before handing it over: this decides whether the loss is permanent.
+            let reported = prepared.diagnostics();
             if !reported.trim().is_empty() {
                 diagnostic.push('\n');
                 diagnostic.push_str(reported.trim_end());
             }
+            self.tear_down(prepared);
         }
         // Late wakes from the lost reader now name a retired id, which matches nothing.
         self.connection_id = self.next_connection_id;
@@ -458,13 +503,37 @@ impl App {
         if self.restart_lost(&diagnostic) {
             return;
         }
-        self.pending_switch = None;
+        if let Some(pending) = self.pending_switch.take() {
+            self.tear_down_switch(pending);
+        }
         if self.restart_recovery.is_some() {
             // A failed restart's reconnect lost the source it was staged beside (#260).
             self.resume_restart_recovery(&diagnostic, now);
             return;
         }
         self.begin_reconnecting(&diagnostic, now);
+    }
+
+    /// Release `released` off the window thread, see [`Teardowns`].
+    pub(super) fn tear_down(&mut self, released: impl Send + 'static) {
+        self.teardowns.start(
+            released,
+            #[cfg(test)]
+            self.recovery_observer.clone(),
+        );
+    }
+
+    /// Drop a staged switch. Its detach is sent here, before a recovery attempt's forward and
+    /// worker go to a teardown thread.
+    fn tear_down_switch(&mut self, mut pending: PendingSwitch) {
+        let attempt = pending.attempt.take();
+        if let Some(attempt) = &attempt {
+            attempt.cancelled.store(true, Ordering::Release);
+        }
+        drop(pending);
+        if let Some(attempt) = attempt {
+            self.tear_down(attempt);
+        }
     }
 
     /// The replacement never saw presses on the lost attachment. Ignore their releases, just
@@ -662,7 +731,7 @@ impl App {
                 .as_ref()
                 .and_then(|opening| opening.try_recv().ok())
                 .and_then(Result::err);
-            drop(pending);
+            self.tear_down_switch(pending);
             if let Some(error) = opening_error {
                 self.attempt_failed(number, error, now);
             } else {
@@ -728,8 +797,7 @@ impl App {
             None => self.show_switch_notice(&pending.destination, &error),
             Some(attempt) => {
                 let number = attempt.number;
-                // Dropping the attempt kills its forward and joins its worker.
-                drop(pending);
+                self.tear_down_switch(pending);
                 self.attempt_failed(number, error, now);
             },
         }
@@ -758,7 +826,7 @@ impl App {
             return;
         }
         if let Some(recovery) = &mut self.recovery {
-            // A staged write or its forward's cleanup can block after the event-loop sample.
+            // A staged write can block after the event-loop sample.
             // Start the full delay once the attempt has finished.
             recovery.schedule(Instant::now().max(now));
         }

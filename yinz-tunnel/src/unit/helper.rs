@@ -82,7 +82,8 @@ impl Helper {
         let task = tokio::spawn(async move {
             let stop = async { drop(stopped.await) };
             let report = |status| {
-                assert!(path.exists(), "{status:?} without a socket");
+                let failed = matches!(status, HelperStatus::Unreachable | HelperStatus::Refused);
+                assert_eq!(path.exists(), !failed, "{status:?}");
                 reports.send_modify(|all: &mut Statuses| all.push((Instant::now(), status)));
             };
             run_helper(relay, pin, identity, &path, stop, report).await
@@ -122,9 +123,11 @@ impl Helper {
         (local, send, recv)
     }
 
-    async fn stop(mut self) {
+    /// Returns what it had reported by then.
+    async fn stop(mut self) -> Vec<HelperStatus> {
         self.stop.take().unwrap().send(()).unwrap();
         self.ended().await.unwrap();
+        self.reported()
     }
 
     /// The helper's result. It never leaves its socket behind.
@@ -208,7 +211,7 @@ async fn a_relay_that_rejects_the_helper_never_makes_it_ready() {
         error.contains("rejected this client's TLS certificate"),
         "{error}"
     );
-    assert_eq!(helper.reported(), []);
+    assert_eq!(helper.reported(), [HelperStatus::Refused]);
 }
 
 #[tokio::test]
@@ -223,7 +226,7 @@ async fn a_relay_with_another_certificate_never_makes_the_helper_ready() {
         .is_err());
     let error = format!("{:#}", helper.ended().await.unwrap_err());
     assert!(error.contains("TLS rejected the relay"), "{error}");
-    assert_eq!(helper.reported(), []);
+    assert_eq!(helper.reported(), [HelperStatus::Refused]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -236,7 +239,7 @@ async fn an_unanswered_port_fails_at_the_connect_limit() {
     let took = start.elapsed();
     let latest = CONNECT_LIMIT + 2 * ABANDON_LIMIT;
     assert!((CONNECT_LIMIT..latest).contains(&took), "{took:?}");
-    assert_eq!(helper.reported(), []);
+    assert_eq!(helper.reported(), [HelperStatus::Unreachable]);
 }
 
 /// Everything the relay sends after the client's side of the handshake is lost, so the client is
@@ -256,7 +259,7 @@ async fn a_missing_confirmation_fails_at_the_connect_limit() {
     let took = start.elapsed();
     let latest = CONNECT_LIMIT + 2 * ABANDON_LIMIT;
     assert!((CONNECT_LIMIT..latest).contains(&took), "{took:?}");
-    assert_eq!(helper.reported(), []);
+    assert_eq!(helper.reported(), [HelperStatus::Unreachable]);
     drop(connection);
 }
 
@@ -268,7 +271,7 @@ async fn stop_interrupts_the_connection_attempt() {
     within("the attempt", silent.recv(&mut [0; 2048]))
         .await
         .unwrap();
-    helper.stop().await;
+    assert_eq!(helper.stop().await, []);
     assert!(start.elapsed() < CONNECT_LIMIT, "{:?}", start.elapsed());
 }
 

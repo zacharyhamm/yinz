@@ -296,6 +296,8 @@ struct App {
     /// A remote window's failed native restart (#260) while recovery reconnects it to the
     /// restart target: adoption shows its notice, and a recovery that stops shows its way back.
     restart_recovery: Option<restart::FailedRestart>,
+    /// Forwards and attempts recovery gave up, still being released.
+    teardowns: recovery::Teardowns,
     #[cfg(test)]
     recovery_observer: Option<recovery::RecoveryObserver>,
     /// The loss a failed write on a recoverable attachment recorded, acted on in the same loop
@@ -2377,6 +2379,7 @@ impl App {
             prepared: None,
             cancelled: None,
             recovery: None,
+            teardowns: Default::default(),
             #[cfg(test)]
             recovery_observer: None,
             remote_updates: None,
@@ -2590,6 +2593,7 @@ impl App {
         }
         self.connecting = None;
         self.release_attachment();
+        self.teardowns.join();
     }
 
     /// Detach, then release the forward: the session hears the detach before it goes away.
@@ -5588,6 +5592,7 @@ impl ApplicationHandler<u64> for App {
         self.cancel_reopen();
         self.discard_native_record();
         self.release_attachment();
+        self.teardowns.join();
     }
 }
 

@@ -1,5 +1,6 @@
 //! `yinz terminal --remote HOST [SESSION] [--create]`: a native window over a forward this
 //! process prepares through OpenSSH, without prompts and off the window loop.
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -10,7 +11,8 @@ use yinz_native_terminal::{
     Ended, Reattach, RemoteExit, RemoteHooks, RemoteSettings, RemoteUpdates,
 };
 use yinz_process::ssh;
-use yinz_runtime::errors::prelude::*;
+use yinz_runtime::{errors::prelude::*, own_binary::running_image};
+use yinz_types::input::native_terminal::RemoteTransport;
 
 const LOCAL_OVERRIDES: &str = "yinz terminal --remote does not support local session, layout, \
      working-directory or data-directory overrides; configure the session on the remote host";
@@ -117,14 +119,49 @@ pub(crate) fn read_settings(
     })
 }
 
+/// Finds the `yinz` executable that runs the local end of a QUIC tunnel. Outside in-process tests
+/// that is this process's own image, so a window that outlives an install starts its own version.
+pub(crate) type TunnelHelper = fn() -> std::io::Result<PathBuf>;
+
+/// Prepare a forward with a window's captured settings. Every native window goes through this, at
+/// launch, from the picker, in recovery and as an update's successor.
+pub(crate) fn connect(
+    sockets: &Path,
+    host: &str,
+    target: RemoteTarget,
+    settings: &RemoteSettings,
+    helper: TunnelHelper,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<PreparedRemote> {
+    let helper = match settings.transport {
+        RemoteTransport::Ssh => None,
+        RemoteTransport::Quic => Some(helper().context("find this Yinz for the QUIC tunnel")?),
+    };
+    remote_sessions::prepare_remote(
+        sockets,
+        host,
+        target,
+        helper.as_deref(),
+        &settings.env,
+        deadline,
+        cancelled,
+    )
+}
+
 /// Prepare the launch's forward, returning it with the settings read for it, which recovery
 /// reuses rather than reading the configuration again.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launch's inputs, passed through once"
+)]
 pub(crate) fn prepare(
     paths: &yinz_runtime::RuntimePaths,
     opts: &CliArgs,
     host: &str,
     session: Option<&str>,
     create: bool,
+    helper: TunnelHelper,
     cancelled: &AtomicBool,
     limit: Option<Instant>,
 ) -> Result<(PreparedRemote, RemoteSettings)> {
@@ -132,11 +169,12 @@ pub(crate) fn prepare(
     // Read here, so a configuration that cannot be read reaches the startup error window.
     let settings = read_settings(paths, opts)?;
     let target = target(host, session, create, cancelled, discovery, &settings.env)?;
-    let prepared = remote_sessions::prepare_remote(
+    let prepared = connect(
         paths.socket_dir(),
         host,
         target,
-        &settings.env,
+        &settings,
+        helper,
         deadline,
         cancelled,
     )?;
@@ -150,7 +188,7 @@ pub(crate) fn reattach_target(name: &str) -> RemoteTarget {
 }
 
 /// How one recovery attempt prepares its forward: the host, target, captured settings, deadline
-/// and cancellation flag. [`remote_sessions::prepare_remote`] takes only their environment.
+/// and cancellation flag, as [`connect`] takes them.
 pub(crate) type PrepareAttempt = dyn Fn(&str, RemoteTarget, &RemoteSettings, Instant, &AtomicBool) -> Result<PreparedRemote>
     + Send
     + Sync;
@@ -182,19 +220,15 @@ pub(crate) fn reattach(
     paths: &yinz_runtime::RuntimePaths,
     host: String,
     settings: Arc<OnceLock<RemoteSettings>>,
+    helper: TunnelHelper,
 ) -> Reattach {
     let sockets = paths.socket_dir().to_owned();
     reattach_with(
         host,
         settings,
         Arc::new(move |host, target, settings, deadline, cancelled| {
-            remote_sessions::prepare_remote(
-                &sockets,
-                host,
-                target,
-                &settings.env,
-                deadline,
-                cancelled,
+            connect(
+                &sockets, host, target, settings, helper, deadline, cancelled,
             )
         }),
     )
@@ -207,13 +241,39 @@ pub(crate) fn successor_reattach(
     host: String,
     settings: RemoteSettings,
 ) -> Reattach {
-    reattach(paths, host, Arc::new(OnceLock::from(settings)))
+    reattach(
+        paths,
+        host,
+        Arc::new(OnceLock::from(settings)),
+        running_image,
+    )
 }
 
-/// How the leased entry reaches a remote window's recorded host (#260).
+/// How the picker prepares the session chosen on a host, with the window's settings.
+fn prepare_picked(
+    paths: &yinz_runtime::RuntimePaths,
+    host: &str,
+    target: RemoteTarget,
+    settings: &RemoteSettings,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<PreparedRemote> {
+    connect(
+        paths.socket_dir(),
+        host,
+        target,
+        settings,
+        running_image,
+        deadline,
+        cancelled,
+    )
+}
+
+/// How the leased entry reaches a remote window's recorded host (#260), and the picker a chosen one.
 pub(crate) fn successor_hooks() -> RemoteHooks {
     RemoteHooks {
         reattach: successor_reattach,
+        prepare: prepare_picked,
         exit: RemoteExit {
             publish: crate::remote_commands::publish_exit_signal,
             terminate: crate::remote_commands::exit,
@@ -316,6 +376,7 @@ pub(crate) fn run(
                 &host,
                 session.as_deref(),
                 create,
+                running_image,
                 cancelled,
                 limit,
             )
@@ -324,7 +385,7 @@ pub(crate) fn run(
             Ok(prepared)
         })
     };
-    let reattach = reattach(paths, host.clone(), settings.clone());
+    let reattach = reattach(paths, host.clone(), settings.clone(), running_image);
     yinz_native_terminal::run_remote(
         std::sync::Arc::new(paths.clone()),
         args,

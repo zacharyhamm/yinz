@@ -159,7 +159,7 @@ first attempt.
 | Path | Purpose |
 |---|---|
 | `yinz-web/` | Native HTTP/1 listener, request policy, frozen sites and private password storage |
-| `yinz-tunnel/` | QUIC server and client endpoints that pin each other's one-time certificate and resume within seconds after an outage or address change; the remote relay that serves one client and connects each of its streams to a session's Unix socket; the local helper that forwards a private Unix socket over one connection, a stream per accepted client; no workspace dependencies; linked by the `yinz` binary for the hidden `yinz remote-relay` (`src/remote_relay.rs`) and `yinz remote-tunnel` (`src/remote_tunnel.rs`) commands, which nothing launches yet |
+| `yinz-tunnel/` | QUIC server and client endpoints that pin each other's one-time certificate and resume within seconds after an outage or address change; the remote relay that serves one client and connects each of its streams to a session's Unix socket; the local helper that forwards a private Unix socket over one connection, a stream per accepted client; no workspace dependencies; linked by the `yinz` binary for the hidden `yinz remote-relay` (`src/remote_relay.rs`) and `yinz remote-tunnel` (`src/remote_tunnel.rs`) commands. `yinz-client` launches both for native remote windows with `remote_transport "quic"` |
 | `yinz-server/` | Session bootstrap, client routing, server thread |
 | `yinz-screen/` | Screen thread: tabs, focus, overlays, rendering to clients |
 | `yinz-pty/` | Pty thread: spawning and supervising pane processes |
@@ -177,7 +177,7 @@ first attempt.
 | `yinz-codex/` | Codex conversation-to-pane binding for `yinz agent codex` |
 | `yinz-terminal/` | Terminal emulation (`Grid`) and output serialization; drives the graphics engine and emits host queries |
 | `yinz-terminal-graphics/` | Kitty graphics and Sixel protocol engine; re-exported as `yinz_terminal::panes::{kitty_graphics, sixel}` |
-| `yinz-client/` | Input handling and terminal I/O |
+| `yinz-client/` | Input handling and terminal I/O; SSH bootstrap, discovery and forwards for remote sessions (`remote_sessions`), and the QUIC tunnel that replaces the forward of a native window, with its fallback to SSH (`quic_tunnel`) |
 | `yinz-types/`, `yinz-runtime/`, `yinz-storage/` | Shared models (session, update, web, render, text and UI models; re-exports the core, agent, layout and plugin contracts at their old paths), host services (`RuntimePaths`, `RuntimeContext`), persistence |
 | `yinz-core/` | Identities (`internal_ids`, including `AttachmentGeneration`, and `pane_id`), key, coordinate and geometry primitives (`keys`, `position`, `pane_size`, `geometry`, `kitty_placeholders`), pane metadata limits (`pane_metadata`), shared value types (`command`, `units`, `secrets`, `tab_bar`) and the style, color and agent theme models (`style`, `colors`, `agent_theme`), re-exported at their `yinz_types::` paths; no workspace dependencies; agent contracts are in `yinz-agent-types`; layout contracts are in `yinz-layout-types`; plugin contracts are in `yinz-plugin-types` |
 | `yinz-agent-types/` | Agent contracts: hook events and hook model, control and launch models, provider descriptors and registry, tracking, tool capture and `program_status`; re-exports `yinz_core::agent_theme` as `theme`; re-exported at `yinz_plugin_types::agent` (which adds `history`), and so at `yinz_types::agent`, and at `yinz_types::program_status`; depends only on `yinz-core` |

@@ -33,8 +33,8 @@ pub const CLIENT_SERVER_CONTRACT_VERSION: usize = 1;
 /// `remote-relay` was added at version 3 without a bump, because nothing that existed changed. So a
 /// remote at version 3 may lack it, and then answers `unrecognized subcommand`.
 /// `bootstrap_failure` in `yinz-client/src/remote_sessions.rs` takes that answer as proof that the
-/// remote has no bootstrap version, which is not true for this command. A client that runs
-/// `remote-relay` must take it to mean that the host has no relay, not that it is incompatible.
+/// remote has no bootstrap version, which is not true for this command. `quic_tunnel.rs` beside it
+/// checks for the answer first, and takes it to mean that the host has no relay.
 pub const REMOTE_BOOTSTRAP_VERSION: usize = 3;
 
 /// Maximum protobuf frame length, excluding its four-byte length prefix. `yinz_ipc` re-exports

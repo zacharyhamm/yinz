@@ -53,7 +53,8 @@ mod resume;
 mod session;
 mod window;
 pub use remote::{
-    run_remote, Ended, Prepare, Reattach, RemoteExit, RemoteHooks, RemoteSettings, RemoteUpdates,
+    run_remote, Ended, Prepare, PreparePicked, Reattach, RemoteExit, RemoteHooks, RemoteSettings,
+    RemoteUpdates,
 };
 pub use window::run_session_picker;
 

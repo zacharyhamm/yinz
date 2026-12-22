@@ -314,18 +314,11 @@ impl App {
         };
         let reattach = (hooks.reattach)(&self.paths, host.clone(), settings.clone());
         self.remote_updates = Some(Arc::new(std::sync::OnceLock::from(settings.clone())));
-        let sockets = self.paths.socket_dir().to_owned();
+        let paths = self.paths.clone();
         let alias = host.clone();
         let prepare = Box::new(move |cancelled: &std::sync::atomic::AtomicBool, _| {
-            remote_sessions::prepare_remote(
-                &sockets,
-                &alias,
-                target,
-                &settings.env,
-                deadline,
-                cancelled,
-            )
-            .map_err(|error| with_host_key_hint(error, &alias))
+            (hooks.prepare)(&paths, &alias, target, &settings, deadline, cancelled)
+                .map_err(|error| with_host_key_hint(error, &alias))
         });
         self.picker_worker =
             Some(self.start_remote(host, prepare, attachment, None, Some(reattach))?);

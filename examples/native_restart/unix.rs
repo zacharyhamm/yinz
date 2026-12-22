@@ -251,6 +251,8 @@ fn remote_reattach(
             &sockets,
             &host,
             yinz_client::remote_sessions::RemoteTarget::Attach(name.to_owned()),
+            // This process is not `yinz`, and the fixture's settings ask for SSH.
+            None,
             &settings.env,
             deadline,
             cancelled,
@@ -261,6 +263,7 @@ fn remote_reattach(
 fn remote_hooks() -> yinz_native_terminal::RemoteHooks {
     yinz_native_terminal::RemoteHooks {
         reattach: remote_reattach,
+        prepare: |_, _, _, _, _, _| anyhow::bail!("the fixture has no session picker"),
         exit: yinz_native_terminal::RemoteExit {
             publish: |_| {},
             terminate: |status| std::process::exit(status),

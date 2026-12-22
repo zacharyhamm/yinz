@@ -20,6 +20,8 @@ pub enum BootstrapCategory {
     Configuration,
     AttachmentRejected,
     Unresponsive,
+    /// The host has no UDP port for a QUIC relay, so the client attaches over SSH instead.
+    RelayPort,
     Other,
 }
 
@@ -79,7 +81,9 @@ impl ConnectionFailure {
             FailureKind::Cancelled
         } else {
             match error.downcast_ref::<BootstrapError>().map(|e| e.category) {
-                Some(BootstrapCategory::Unresponsive) => FailureKind::Retryable,
+                Some(BootstrapCategory::Unresponsive | BootstrapCategory::RelayPort) => {
+                    FailureKind::Retryable
+                },
                 None | Some(BootstrapCategory::Other) => {
                     if permanent_diagnostic(&error.root_cause().to_string()) {
                         FailureKind::Permanent
@@ -152,7 +156,9 @@ fn permanent_line(line: &str) -> bool {
         || line_category(line).is_some_and(|category| {
             !matches!(
                 category,
-                BootstrapCategory::Unresponsive | BootstrapCategory::Other
+                BootstrapCategory::Unresponsive
+                    | BootstrapCategory::RelayPort
+                    | BootstrapCategory::Other
             )
         })
     {

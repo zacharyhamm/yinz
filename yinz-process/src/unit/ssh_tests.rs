@@ -226,6 +226,7 @@ fn dropping_a_forward_reaps_its_child_and_removes_only_its_socket() {
         local_socket: ours.clone(),
         ssh,
         stderr: None,
+        teardown: Teardown::Kill,
     });
     assert!(!ours.exists());
     assert!(other.exists());
@@ -515,4 +516,252 @@ fn inventory_bootstrap_cancellation_reaps_child_and_distinguishes_expiry() {
             );
         });
     }
+}
+
+fn sh(script: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script]);
+    command
+}
+
+fn soon() -> Instant {
+    Instant::now() + yinz_test_support::default_timeout()
+}
+
+fn pid(child: &Child) -> nix::unistd::Pid {
+    nix::unistd::Pid::from_raw(child.id() as i32)
+}
+
+fn reaped(pid: nix::unistd::Pid) -> bool {
+    nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG))
+        == Err(nix::errno::Errno::ECHILD)
+}
+
+/// A stand-in for a tunnel's helper, in a directory of its own.
+struct Tunnel {
+    dir: tempfile::TempDir,
+    socket: PathBuf,
+}
+
+impl Tunnel {
+    fn new() -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("yssh-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("t.sock");
+        Self { dir, socket }
+    }
+
+    fn start(&self, script: &str, deadline: Instant) -> (HostForward, FirstLine) {
+        let mut command = sh(script);
+        command.current_dir(self.dir.path());
+        HostForward::start_tunnel(
+            "host",
+            command,
+            &self.socket,
+            "the identity",
+            None,
+            deadline,
+        )
+        .unwrap()
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(name)).unwrap()
+    }
+}
+
+#[test]
+fn a_tunnel_gets_its_identity_and_ends_with_its_stdin() {
+    let tunnel = Tunnel::new();
+    let (forward, first) = tunnel.start(
+        "read -r line; echo \"$line\" > identity; : > t.sock; echo ready; \
+         read -r more; echo \"end:$more\" > ended",
+        soon(),
+    );
+    assert_eq!(first, FirstLine::Line("ready".into()));
+    assert_eq!(tunnel.read("identity"), "the identity\n");
+    assert!(!tunnel.dir.path().join("ended").exists());
+    let pid = pid(&forward.ssh);
+    drop(forward);
+    // It was not killed, but had the time to finish.
+    assert_eq!(tunnel.read("ended"), "end:\n");
+    assert!(reaped(pid));
+    assert!(!tunnel.socket.exists());
+}
+
+#[test]
+fn a_tunnel_that_ignores_the_end_of_its_stdin_is_killed_after_the_limit() {
+    let tunnel = Tunnel::new();
+    let (forward, first) = tunnel.start("echo ready; exec sleep 1000", soon());
+    assert_eq!(first, FirstLine::Line("ready".into()));
+    let pid = pid(&forward.ssh);
+    let start = Instant::now();
+    drop(forward);
+    assert!(start.elapsed() >= TUNNEL_CLOSE_LIMIT);
+    assert!(reaped(pid));
+}
+
+#[test]
+fn a_tunnel_reports_how_it_failed_to_start() {
+    let tunnel = Tunnel::new();
+    let (mut forward, first) = tunnel.start(
+        "echo unreachable; sleep 0.1; echo 'Error: no answer' >&2; exit 1",
+        soon(),
+    );
+    assert_eq!(first, FirstLine::Line("unreachable".into()));
+    assert_eq!(forward.final_diagnostics().unwrap(), "Error: no answer");
+
+    // It never reads the identity.
+    let (mut forward, first) = tunnel.start("echo 'Error: bad' >&2; exit 1", soon());
+    assert_eq!(first, FirstLine::Ended(String::new()));
+    assert_eq!(forward.final_diagnostics().unwrap(), "Error: bad");
+    drop(forward);
+
+    let (forward, first) = tunnel.start(
+        "read -r line; read -r end",
+        Instant::now() + Duration::from_millis(20),
+    );
+    assert_eq!(first, FirstLine::Expired);
+    let pid = pid(&forward.ssh);
+    drop(forward);
+    assert!(reaped(pid));
+}
+
+/// The helper has one thread, which a full pipe would stop.
+#[test]
+fn a_tunnels_later_status_lines_are_read_until_it_ends() {
+    let tunnel = Tunnel::new();
+    let (mut forward, first) = tunnel.start(
+        "echo ready; i=0; while [ $i -lt 20000 ]; do echo contact-lost; i=$((i+1)); done; \
+         echo done >&2",
+        soon(),
+    );
+    assert_eq!(first, FirstLine::Line("ready".into()));
+    let status = wait_exit(&mut forward.ssh, None, soon()).unwrap();
+    assert!(status.is_some_and(|status| status.success()), "{status:?}");
+}
+
+#[test]
+fn a_cancelled_tunnel_start_leaves_no_helper() {
+    let tunnel = Tunnel::new();
+    let cancelled = AtomicBool::new(false);
+    let marker = tunnel.dir.path().join("pid");
+    let mut command = sh("echo $$ > part; mv part pid; read -r line; read -r end");
+    command.current_dir(tunnel.dir.path());
+    let error = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let deadline = soon();
+            while !marker.exists() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            cancelled.store(true, Ordering::Release);
+        });
+        HostForward::start_tunnel(
+            "host",
+            command,
+            &tunnel.socket,
+            "the identity",
+            Some(&cancelled),
+            soon(),
+        )
+        .err()
+        .unwrap()
+    });
+    assert!(format!("{error:#}").contains("Interrupted"), "{error:#}");
+    let pid = nix::unistd::Pid::from_raw(tunnel.read("pid").trim().parse().unwrap());
+    assert!(reaped(pid));
+}
+
+fn holding(script: &str) -> (HeldSsh, String) {
+    match HeldSsh::start(sh(script), None, soon()).unwrap() {
+        HeldStart::Holding(held, line) => (held, line),
+        HeldStart::Exited(output) => panic!("{output:?}"),
+    }
+}
+
+#[test]
+fn a_held_command_learns_whether_it_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = dir.path().join("answer");
+    let script = format!(
+        "echo endpoint; read -r answer; echo \"$answer\" > '{}'",
+        answer.display()
+    );
+    let (mut held, line) = holding(&script);
+    assert_eq!(line, "endpoint");
+    held.keep().unwrap();
+    let kept = pid(&held.ssh);
+    held.finish(None, soon()).unwrap();
+    assert_eq!(std::fs::read_to_string(&answer).unwrap(), "keep\n");
+    assert!(reaped(kept));
+
+    std::fs::remove_file(&answer).unwrap();
+    let (held, _) = holding(&script);
+    let abandoned = pid(&held.ssh);
+    drop(held);
+    assert!(reaped(abandoned));
+    assert!(!answer.exists(), "a killed ssh passes nothing on");
+}
+
+#[test]
+fn a_command_that_ended_with_its_line_can_still_be_kept() {
+    let (mut held, line) = holding("echo endpoint");
+    assert_eq!(line, "endpoint");
+    wait_exit(&mut held.ssh, None, soon()).unwrap().unwrap();
+    held.keep().unwrap();
+    held.finish(None, soon()).unwrap();
+}
+
+#[test]
+fn a_held_command_that_fails_keeps_its_diagnostic() {
+    let start = HeldSsh::start(sh("printf half; echo refused >&2; exit 2"), None, soon());
+    let HeldStart::Exited(output) = start.unwrap() else {
+        panic!("nothing was reported");
+    };
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.stdout, b"half");
+    assert_eq!(output.stderr, b"refused\n");
+
+    let (mut held, _) = holding("echo endpoint; read -r answer; echo broke >&2; exit 3");
+    held.keep().unwrap();
+    let error = format!("{:#}", held.finish(None, soon()).unwrap_err());
+    assert!(
+        error.contains("exit status: 3") && error.contains("broke"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_held_command_is_bounded_and_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("pid");
+    let script = |rest: &str| format!("echo $$ > '{}'; {rest}", marker.display());
+    let gone = || {
+        let pid = std::fs::read_to_string(&marker).unwrap();
+        reaped(nix::unistd::Pid::from_raw(pid.trim().parse().unwrap()))
+    };
+
+    let long = script("head -c 10000 /dev/zero; exec sleep 1000");
+    let error = HeldSsh::start(sh(&long), None, soon()).err().unwrap();
+    assert!(error.to_string().contains("too long"), "{error:#}");
+    assert!(gone());
+
+    let started = Instant::now();
+    let limit = Duration::from_secs(1);
+    let error = HeldSsh::start(sh(&script("exec sleep 1000")), None, started + limit)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("timed out"), "{error:#}");
+    assert!(started.elapsed() >= limit);
+    assert!(gone());
+
+    let (mut held, _) = holding("echo endpoint; exec sleep 1000");
+    held.keep().unwrap();
+    let pid = pid(&held.ssh);
+    let cancelled = AtomicBool::new(true);
+    let error = held.finish(Some(&cancelled), soon()).unwrap_err();
+    assert!(error.to_string().contains("Interrupted"), "{error:#}");
+    assert!(reaped(pid));
 }

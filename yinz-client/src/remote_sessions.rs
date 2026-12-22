@@ -1,4 +1,5 @@
 //! SSH discovery and forwarding shared by startup and the attached session picker.
+use crate::quic_tunnel::Tunnel;
 use crate::remote_failure::{reported_error, BootstrapCategory, BootstrapError};
 use interprocess::local_socket::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -105,7 +106,7 @@ pub fn check_versions(version: &str, contract: usize, bootstrap: usize) -> Resul
 /// A failed SSH bootstrap or discovery that [`bootstrap_failure`] does not recognize. OpenSSH's
 /// own stderr (authentication, host key, a missing remote `yinz`) is kept with the suggested
 /// action, so every remote command reports these failures the same way.
-fn ssh_failure(what: &str, host: &str, output: &std::process::Output) -> anyhow::Error {
+pub(crate) fn ssh_failure(what: &str, host: &str, output: &std::process::Output) -> anyhow::Error {
     anyhow!("{}", String::from_utf8_lossy(&output.stderr).trim()).context(format!(
         "SSH {what} on {host} failed ({}). Check key/agent authentication and that compatible Yinz is on the remote PATH",
         output.status
@@ -286,6 +287,7 @@ pub fn connect_new(
         sockets,
         host,
         Request::New(name),
+        None,
         cancelled,
         Instant::now() + CONNECT_BUDGET,
         env,
@@ -307,7 +309,8 @@ pub(crate) fn connect_until(
     } else {
         Request::Attach(name)
     };
-    bootstrap_until(sockets, host, request, cancelled, deadline, env).map(|(forward, _)| forward)
+    bootstrap_until(sockets, host, request, None, cancelled, deadline, env)
+        .map(|(forward, _)| forward)
 }
 
 /// What the remote bootstrap is asked to do with the session.
@@ -343,6 +346,16 @@ pub fn ssh_command(
     args: &[impl AsRef<str>],
     env: &EnvironmentVariables,
 ) -> Result<Command> {
+    ssh_command_with(&[], host, args, env)
+}
+
+/// [`ssh_command`] with more ssh `options`.
+pub(crate) fn ssh_command_with(
+    options: &[&str],
+    host: &str,
+    args: &[impl AsRef<str>],
+    env: &EnvironmentVariables,
+) -> Result<Command> {
     ssh::validate_ssh_host(host).context("validate SSH host")?;
     let remote_command = args
         .iter()
@@ -354,6 +367,7 @@ pub fn ssh_command(
     command
         .envs(env.inner())
         .args(ssh::ssh_forward_args(&SshOptions::default()))
+        .args(options)
         .args(["-T", "--", host, &remote_command]);
     Ok(command)
 }
@@ -488,10 +502,13 @@ fn legacy_build_identity(bytes: &[u8]) -> Result<&str> {
     Ok(version)
 }
 
+/// Bootstrap the session once, then forward to it: through a QUIC tunnel whose local end the
+/// executable `tunnel` runs, if there is one and nothing rules it out, and otherwise through SSH.
 fn bootstrap_until(
     sockets: &Path,
     host: &str,
     request: Request,
+    tunnel: Option<&Path>,
     cancelled: &AtomicBool,
     deadline: Instant,
     env: &EnvironmentVariables,
@@ -515,7 +532,6 @@ fn bootstrap_until(
     if let Some(name) = name {
         args.extend(["--".to_owned(), name.to_owned()]);
     }
-    let options = SshOptions::default();
     let output = compatible_bootstrap(
         host,
         &args,
@@ -538,11 +554,41 @@ fn bootstrap_until(
             diagnostic,
         })
         .with_context(|| format!("read endpoint from {host}"))?;
-    let name = endpoint.session_name;
+    ssh::check_cancelled(Some(cancelled))?;
+    let tunnelled = match tunnel {
+        Some(helper) => Tunnel {
+            sockets,
+            host,
+            session: &endpoint.session_name,
+            helper,
+            env,
+            cancelled,
+            deadline,
+        }
+        .open()?,
+        None => None,
+    };
+    let forward = match tunnelled {
+        Some(forward) => forward,
+        None => ssh_forward(sockets, host, &endpoint, cancelled, deadline, env)?,
+    };
+    Ok((forward, endpoint.session_name))
+}
+
+/// A probed `ssh -L` forward to a bootstrapped session.
+fn ssh_forward(
+    sockets: &Path,
+    host: &str,
+    endpoint: &Endpoint,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    env: &EnvironmentVariables,
+) -> Result<HostForward> {
+    let name = &endpoint.session_name;
     let socket = client_socket(sockets)?;
     let mut forward = HostForward::start_until(
         host,
-        &options,
+        &SshOptions::default(),
         &socket,
         endpoint
             .socket
@@ -555,6 +601,20 @@ fn bootstrap_until(
     )
     // A session the remote just created and named is otherwise left behind unnamed.
     .with_context(|| format!("forward remote session {name:?} on {host}"))?;
+    probe_forward(&mut forward, name, host, "SSH", cancelled, deadline)?;
+    Ok(forward)
+}
+
+/// Check that the session answers through `forward`, whose child `via` names. A failure includes
+/// what the child reported.
+pub(crate) fn probe_forward(
+    forward: &mut HostForward,
+    name: &str,
+    host: &str,
+    via: &str,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<()> {
     ssh::check_cancelled(Some(cancelled))?;
     let probed = probe_until(forward.socket(), cancelled, deadline);
     ssh::check_cancelled(Some(cancelled))?;
@@ -566,10 +626,10 @@ fn bootstrap_until(
             anyhow!(stderr).context(format!("{error:#}"))
         };
         return Err(error).with_context(|| {
-            format!("remote session {name:?} on {host} is unreachable through SSH")
+            format!("remote session {name:?} on {host} is unreachable through {via}")
         });
     }
-    Ok((forward, name))
+    Ok(())
 }
 
 pub(crate) fn remaining(deadline: Instant) -> Result<Duration> {
@@ -825,10 +885,16 @@ pub enum RemoteTarget {
 /// other remote entry point. `deadline` bounds every stage, `cancelled` is checked between
 /// and during them, and whatever an error interrupts is released before it returns. A session
 /// the remote created for `Create` or `New` stays on the remote.
+///
+/// `tunnel` is the `yinz` executable that runs the local end of a QUIC tunnel, and `None` means
+/// SSH forwarding only. It is explicit because this process need not be `yinz`. With a tunnel, SSH
+/// still bootstraps the session, and it forwards the same session, without a second bootstrap, if
+/// UDP does not connect, or the host has no relay command or no free port. The log says why.
 pub fn prepare_remote(
     sockets: &Path,
     host: &str,
     target: RemoteTarget,
+    tunnel: Option<&Path>,
     env: &EnvironmentVariables,
     deadline: Instant,
     cancelled: &AtomicBool,
@@ -866,7 +932,8 @@ pub fn prepare_remote(
             Request::Attach(discovered.as_str())
         },
     };
-    let (forward, session) = bootstrap_until(sockets, host, request, cancelled, deadline, env)?;
+    let (forward, session) =
+        bootstrap_until(sockets, host, request, tunnel, cancelled, deadline, env)?;
     Ok(PreparedRemote::owning(
         host,
         SessionName::new(session),
@@ -875,8 +942,9 @@ pub fn prepare_remote(
 }
 
 /// A remote session ready to attach to through a forward this value alone owns. Dropping it
-/// kills and reaps the forward's child process and removes its local socket, leaving every
-/// other attachment's forward, and the terminal client's own, untouched.
+/// ends and reaps the forward's child process and removes its local socket, leaving every
+/// other attachment's forward, and the terminal client's own, untouched. A QUIC tunnel gets up to
+/// 1.5 s to tell the remote relay; `ssh` is killed at once.
 pub struct PreparedRemote {
     host: String,
     session: SessionName,
@@ -925,6 +993,17 @@ impl PreparedRemote {
                 self.host
             )
         })
+    }
+
+    /// What the forward's child process has reported so far. Later reports are lost.
+    pub fn diagnostics(&self) -> String {
+        self.forward
+            ._forward
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+            .and_then(|forward| forward.diagnostics().ok())
+            .unwrap_or_default()
     }
 
     /// Release the forward, returning what its child process reported.

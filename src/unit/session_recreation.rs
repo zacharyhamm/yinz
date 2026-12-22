@@ -25,6 +25,8 @@ mod restored_agent_adoption;
 mod remote_relay_process;
 #[path = "remote_startup.rs"]
 mod remote_startup;
+#[path = "remote_tunnel_attach.rs"]
+mod remote_tunnel_attach;
 #[path = "session_update_real.rs"]
 mod session_update_real;
 

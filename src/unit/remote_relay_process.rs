@@ -6,6 +6,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, UdpSocket},
     os::unix::{net::UnixStream, process::CommandExt},
+    time::Instant,
 };
 use yinz_client::remote_sessions::RelayEndpoint;
 use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
@@ -40,7 +41,12 @@ impl Session {
 }
 
 /// The processes with this client's fingerprint in their arguments. No other test has it.
-fn relays(fingerprint: &str) -> Vec<Pid> {
+pub(super) fn relays(fingerprint: &str) -> Vec<Pid> {
+    processes(|arg| arg == fingerprint)
+}
+
+/// The processes with such an argument.
+pub(super) fn processes(matches: impl Fn(&std::ffi::OsStr) -> bool) -> Vec<Pid> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut system = System::new();
     system.refresh_processes_specifics(
@@ -53,12 +59,19 @@ fn relays(fingerprint: &str) -> Vec<Pid> {
     system
         .processes()
         .iter()
-        .filter(|(_, process)| process.cmd().iter().any(|arg| arg == fingerprint))
+        .filter(|(_, process)| process.cmd().iter().any(|arg| matches(arg)))
         .map(|(pid, _)| Pid::from_raw(pid.as_u32() as i32))
         .collect()
 }
 
-fn wait_for(what: &str, condition: impl Fn() -> bool + Sync) {
+/// Runs a relay command as a client that keeps the relay, until the command ends.
+fn kept(mut command: Command) -> std::process::Output {
+    let mut launcher = command.stdin(Stdio::piped()).spawn().unwrap();
+    launcher.stdin.take().unwrap().write_all(b"keep\n").unwrap();
+    launcher.wait_with_output().unwrap()
+}
+
+pub(super) fn wait_for(what: &str, condition: impl Fn() -> bool + Sync) {
     let met = Watched::new(false);
     std::thread::scope(|scope| {
         let (met, condition) = (&met, &condition);
@@ -87,7 +100,7 @@ fn udp_sockets() -> Vec<(String, String)> {
 }
 
 /// Asks the session for its connection status over `stream`.
-fn assert_session_answers(stream: UnixStream) {
+pub(super) fn assert_session_answers(stream: UnixStream) {
     use interprocess::local_socket::traits::Stream;
     let stream: interprocess::local_socket::Stream =
         interprocess::os::unix::uds_local_socket::Stream::from(stream).into();
@@ -119,11 +132,9 @@ fn the_relay_outlives_its_launcher_and_leaves_nothing_behind() {
         .unwrap();
     let group_id = Pid::from_raw(group.id() as i32);
     // Returns only when nothing holds the pipes, which is also what sshd waits for.
-    let output = session
-        .remote_relay(&fingerprint, NAME)
-        .process_group(group_id.as_raw())
-        .output()
-        .unwrap();
+    let mut command = session.remote_relay(&fingerprint, NAME);
+    command.process_group(group_id.as_raw());
+    let output = kept(command);
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let line = String::from_utf8(output.stdout).unwrap();
@@ -208,7 +219,53 @@ fn the_relay_outlives_its_launcher_and_leaves_nothing_behind() {
     assert!(session.list_panes().is_some(), "the session is gone");
 }
 
-/// Both ends of the tunnel as their own processes, which nothing in Yinz starts together yet.
+/// The relay ends itself after 30 s without a client, so this must be over well before that.
+#[test]
+fn a_client_that_goes_away_without_keeping_the_relay_ends_it() {
+    let session = Session::new();
+    session.success(&["attach", "--create-background", NAME]);
+    session.wait_for_panes(false);
+    let ended = |fingerprint: &str, launcher: &mut std::process::Child, started: Instant| {
+        assert_eq!(launcher.wait().unwrap().code(), Some(1));
+        assert_eq!(relays(fingerprint), []);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    };
+
+    // Its input ends after it has read the endpoint.
+    let (fingerprint, started) = (new_fingerprint(), Instant::now());
+    let mut launcher = session
+        .remote_relay(&fingerprint, NAME)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(launcher.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    serde_json::from_str::<RelayEndpoint>(&line).unwrap();
+    assert_eq!(relays(&fingerprint).len(), 2, "the launcher and the relay");
+    drop(launcher.stdin.take());
+    ended(&fingerprint, &mut launcher, started);
+
+    // Its input stays open, but nobody can read the endpoint.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let (fingerprint, started) = (new_fingerprint(), Instant::now());
+    let mut launcher = session
+        .remote_relay(&fingerprint, NAME)
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .spawn()
+        .unwrap();
+    // Taken, because `wait` would close it.
+    let input = launcher.stdin.take();
+    ended(&fingerprint, &mut launcher, started);
+    drop(input);
+    assert!(session.list_panes().is_some(), "the session is gone");
+}
+
+/// Both ends of the tunnel as their own processes, started as a client starts them.
 struct Tunnel {
     fingerprint: String,
     socket: PathBuf,
@@ -221,7 +278,7 @@ impl Tunnel {
     fn start(session: &Session) -> Self {
         let identity = Identity::generate().unwrap();
         let fingerprint = identity.fingerprint().to_string();
-        let output = session.remote_relay(&fingerprint, NAME).output().unwrap();
+        let output = kept(session.remote_relay(&fingerprint, NAME));
         assert!(output.status.success(), "{output:?}");
         let endpoint: RelayEndpoint = serde_json::from_slice(&output.stdout).unwrap();
 

@@ -74,6 +74,41 @@ pub enum HelperStatus {
     ContactLost,
     /// Datagrams arrive again after [`ContactLost`](Self::ContactLost).
     ContactRestored,
+    /// No connection was completed within 3 s, or the attempt failed without either side judging the
+    /// other's certificate. The caller can fall back to SSH. Reported once, last.
+    Unreachable,
+    /// One side rejected the other's certificate, so something other than the expected peer may have
+    /// answered. That is no reason to fall back. Reported once, last.
+    Refused,
+}
+
+impl HelperStatus {
+    /// The line that `yinz remote-tunnel` prints for this status.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::ContactLost => "contact-lost",
+            Self::ContactRestored => "contact-restored",
+            Self::Unreachable => "unreachable",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// Why no connection to the relay came about.
+#[derive(Debug)]
+struct NotConnected {
+    status: HelperStatus,
+    error: anyhow::Error,
+}
+
+impl NotConnected {
+    fn unreachable(error: anyhow::Error) -> Self {
+        Self {
+            status: HelperStatus::Unreachable,
+            error,
+        }
+    }
 }
 
 /// Connects to the relay at `relay` and serves `socket` until `stop` resolves or the connection
@@ -85,6 +120,10 @@ pub enum HelperStatus {
 ///
 /// Ending because of `stop` is a success. Everything else is an error, including a relay that closes
 /// the connection.
+///
+/// An attempt to connect that `stop` does not interrupt reports exactly one of
+/// [`Ready`](HelperStatus::Ready), [`Unreachable`](HelperStatus::Unreachable) and
+/// [`Refused`](HelperStatus::Refused), unless the relay accepts and only the socket fails.
 pub async fn run_helper(
     relay: SocketAddr,
     relay_fingerprint: Fingerprint,
@@ -109,8 +148,13 @@ pub async fn run_helper(
     let connection = match connected {
         Ok(Some(connection)) => connection,
         ended => {
+            // Before the close, because the caller is waiting to fall back.
+            let ended = ended.map(drop).map_err(|failure| {
+                report(failure.status);
+                failure.error
+            });
             close(&endpoint, &closing, ABANDON_LIMIT).await;
-            return ended.map(drop);
+            return ended;
         },
     };
     // Outlives the close below: aborting a task drops its stream, which would finish it.
@@ -151,11 +195,12 @@ async fn close(endpoint: &Endpoint, closing: &Closing, limit: Duration) {
 }
 
 /// Returns only once the relay has accepted this client's certificate.
-async fn connect(endpoint: &Endpoint, relay: SocketAddr) -> anyhow::Result<Connection> {
+async fn connect(endpoint: &Endpoint, relay: SocketAddr) -> Result<Connection, NotConnected> {
     let attempt = async {
         let connection = endpoint
             .connect(relay, SERVER_NAME)
-            .with_context(|| format!("Cannot connect to the relay at {relay}"))?
+            .with_context(|| format!("Cannot connect to the relay at {relay}"))
+            .map_err(NotConnected::unreachable)?
             .await
             .map_err(|error| connect_error(relay, error))?;
         // The client finishes its handshake before the relay has checked its certificate. The relay
@@ -169,20 +214,21 @@ async fn connect(endpoint: &Endpoint, relay: SocketAddr) -> anyhow::Result<Conne
         Ok(connection)
     };
     timeout(CONNECT_LIMIT, attempt).await.unwrap_or_else(|_| {
-        Err(anyhow!(
+        Err(NotConnected::unreachable(anyhow!(
             "The relay at {relay} did not answer within {CONNECT_LIMIT:?}"
-        ))
+        )))
     })
 }
 
-fn connect_error(relay: SocketAddr, error: ConnectionError) -> anyhow::Error {
+fn connect_error(relay: SocketAddr, error: ConnectionError) -> NotConnected {
     let code = match &error {
         ConnectionError::TransportError(error) => Some(u64::from(error.code)),
         ConnectionError::ConnectionClosed(close) => Some(u64::from(close.error_code)),
         _ => None,
     };
     // QUIC carries TLS alerts as 0x100 plus the alert.
-    let context = if code.is_some_and(|code| (0x100..0x200).contains(&code)) {
+    let refused = code.is_some_and(|code| (0x100..0x200).contains(&code));
+    let context = if refused {
         match error {
             ConnectionError::TransportError(_) => {
                 format!(
@@ -194,7 +240,14 @@ fn connect_error(relay: SocketAddr, error: ConnectionError) -> anyhow::Error {
     } else {
         format!("Failed to connect to the relay at {relay}")
     };
-    anyhow!(error).context(context)
+    NotConnected {
+        status: if refused {
+            HelperStatus::Refused
+        } else {
+            HelperStatus::Unreachable
+        },
+        error: anyhow!(error).context(context),
+    }
 }
 
 /// A listening socket that only this user can connect to, removed on drop.

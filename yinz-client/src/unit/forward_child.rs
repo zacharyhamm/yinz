@@ -24,6 +24,7 @@ const ROOT: &str = "YINZ_TEST_CHILD_ROOT";
 const SOCKET: &str = "YINZ_TEST_CHILD_SOCKET";
 const REPORT: &str = "tunnel child reporting";
 const CLEAN: &str = "every child reaped and socket removed";
+const CLOSED: &str = "tunnel closed";
 
 /// Every child the owner started, checked after the production exit cleanup.
 static CHILDREN: Mutex<Vec<(Pid, PathBuf)>> = Mutex::new(Vec::new());
@@ -73,21 +74,39 @@ fn serve(root: &Path) {
     }
 }
 
+/// A tunnel's child, which ends by itself when its input does.
+fn tunnel(root: &Path) {
+    let mut input = std::io::stdin().lines();
+    assert_eq!(input.next().unwrap().unwrap(), "identity");
+    let _listener = UnixListener::bind(std::env::var_os(SOCKET).unwrap()).unwrap();
+    let mut control = UnixStream::connect(root.join("control")).unwrap();
+    control
+        .write_all(&std::process::id().to_ne_bytes())
+        .unwrap();
+    drop(control);
+    assert!(input.next().is_none());
+    std::fs::write(root.join(CLOSED), "").unwrap();
+}
+
 fn own_children(root: &Path) -> ! {
     // atexit runs in reverse registration order, after the production cleanup callback.
     assert_eq!(unsafe { nix::libc::atexit(check_cleanup) }, 0);
     let control = UnixListener::bind(root.join("control")).unwrap();
+    // Each child binds its socket before connecting here, so this waits for readiness.
+    let ready = |socket: &Path| {
+        let mut pid = [0; 4];
+        control.accept().unwrap().0.read_exact(&mut pid).unwrap();
+        let pid = Pid::from_raw(u32::from_ne_bytes(pid) as i32);
+        assert!(alive(pid), "the reporting process is not the owned child");
+        CHILDREN.lock().unwrap().push((pid, socket.to_owned()));
+        pid
+    };
     let start = |name: &str| {
         let socket = root.join(name);
         let mut command = role_command("child", root);
         command.env(SOCKET, &socket);
         let forward = HostForward::spawn_child("host", command, &socket).unwrap();
-        // The child binds its socket before connecting here, so this waits for readiness.
-        let mut pid = [0; 4];
-        control.accept().unwrap().0.read_exact(&mut pid).unwrap();
-        let pid = Pid::from_raw(u32::from_ne_bytes(pid) as i32);
-        assert!(alive(pid), "the reporting process is not the owned child");
-        CHILDREN.lock().unwrap().push((pid, socket.clone()));
+        let pid = ready(&socket);
         (forward, pid, socket)
     };
     let prepare = |name: &str| {
@@ -122,7 +141,17 @@ fn own_children(root: &Path) -> ! {
     assert!(alive(live_pid) && live_socket.exists());
     drop(live.connect().unwrap());
 
-    // Exiting skips destructors, so only the exit cleanup can release these two.
+    let socket = root.join("tunnel");
+    let mut command = role_command("tunnel", root);
+    command.env(SOCKET, &socket);
+    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    // The first line is the test harness's own.
+    let (forward, _) =
+        HostForward::start_tunnel("host", command, &socket, "identity", None, deadline).unwrap();
+    ready(&socket);
+    let _tunnel = PreparedRemote::owning("host", SessionName::new("tunnel"), forward);
+
+    // Exiting skips destructors, so only the exit cleanup can release these three.
     let (forward, slot_pid, slot_socket) = start("slot-live");
     set_forward(Some(forward));
     assert!(alive(slot_pid) && slot_socket.exists());
@@ -135,6 +164,7 @@ fn a_child_other_than_ssh_gets_the_same_ownership_and_cleanup() {
         let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
         match role.as_str() {
             "child" => return serve(&root),
+            "tunnel" => return tunnel(&root),
             "owner" => own_children(&root),
             role => panic!("unknown test role {role:?}"),
         }
@@ -174,4 +204,8 @@ fn a_child_other_than_ssh_gets_the_same_ownership_and_cleanup() {
         "{output:?}"
     );
     assert!(unrelated.exists());
+    assert!(
+        dir.path().join(CLOSED).exists(),
+        "the tunnel was killed before it could close"
+    );
 }

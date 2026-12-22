@@ -38,6 +38,11 @@ pub(super) mod sequential_ssh {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/yinz")
     }
 
+    /// The built binary, because this test process is not `yinz`.
+    fn tunnel_helper() -> std::io::Result<PathBuf> {
+        Ok(binary())
+    }
+
     fn quote(text: &str) -> String {
         format!("'{}'", text.replace('\'', "'\\''"))
     }
@@ -157,6 +162,9 @@ pub(super) mod sequential_ssh {
         Auth,
         /// Check the host key against an empty known_hosts.
         HostKey,
+        /// Ask the far binary for a relay command that it does not have, as every release before
+        /// the relay would answer.
+        Older,
     }
 
     impl Mode {
@@ -166,6 +174,7 @@ pub(super) mod sequential_ssh {
                 Mode::Hang => "hang",
                 Mode::Auth => "auth",
                 Mode::HostKey => "hostkey",
+                Mode::Older => "older",
             }
         }
     }
@@ -201,9 +210,24 @@ case " $* " in
   *" -L "*)
     echo $$ >> '{forwards}'
     [ "$YINZ_TEST_SSH_MODE" = hang ] && exec sleep 1000 ;;
+  *"'remote-relay'"*)
+    if [ "$YINZ_TEST_SSH_MODE" = older ]; then
+      for arg; do
+        shift
+        case "$arg" in
+          *"'remote-relay'"*) arg=$(printf %s "$arg" | sed "s/'remote-relay'/'remote-relay-x'/") ;;
+        esac
+        set -- "$@" "$arg"
+      done
+      {shim} "$@" 2> '{older}'
+      status=$?
+      sed 's/remote-relay-x/remote-relay/g' '{older}' >&2
+      exit $status
+    fi ;;
 esac
 exec {shim} "$@""#,
                     forwards = root.join("forwards").display(),
+                    older = root.join("older-reply").display(),
                     shim = quote(shim().to_str().unwrap()),
                 ),
             );
@@ -212,6 +236,25 @@ exec {shim} "$@""#,
 
         fn root(&self) -> PathBuf {
             self.dir.path().canonicalize().unwrap()
+        }
+
+        /// Configure `transport` for the spawned binary and for in-process windows, whose
+        /// options this returns. The configured environment leads the latter to the wrapper.
+        fn configure(&self, transport: &str) -> yinz_cli::args::CliArgs {
+            let config = self.root().join("config/config.kdl");
+            std::fs::write(
+                &config,
+                format!(
+                    "env {{\n    PATH {:?}\n}}\nterminal {{\n    remote_transport {transport:?}\n}}\n",
+                    self.path_env()
+                ),
+            )
+            .unwrap();
+            yinz_cli::args::CliArgs {
+                config: Some(config),
+                config_dir: Some(self.root().join("config")),
+                ..Default::default()
+            }
         }
 
         /// The spawned binary's `YINZ_SOCKET_DIR`.
@@ -305,6 +348,18 @@ exec {shim} "$@""#,
                 .lines()
                 .map(|pid| pid.parse().unwrap())
                 .collect()
+        }
+
+        /// The spawned binary's logged reason for SSH forwarding instead of the QUIC tunnel.
+        fn fallback(&self) -> Option<String> {
+            let uid = nix::unistd::getuid();
+            let log = self
+                .root()
+                .join(format!("tmp/yinz-{uid}/yinz-log/yinz.log"));
+            let log = std::fs::read_to_string(log).unwrap();
+            log.lines()
+                .find(|line| line.contains("instead of the QUIC tunnel"))
+                .map(str::to_owned)
         }
 
         /// Sockets left in the tunnel directory. A run that started a forward made the
@@ -752,6 +807,7 @@ while True:
                     HOST,
                     Some(&session),
                     false,
+                    tunnel_helper,
                     cancelled,
                     limit,
                 )
@@ -1018,22 +1074,17 @@ while True:
 
     /// The production remote window, display-free, with the launcher's preparation and its
     /// Reattach sharing the settings read once at launch.
-    fn recovering_window(local: &Local, name: &str) -> yinz_native_terminal::ForwardedWindow {
+    fn recovering_window(
+        local: &Local,
+        name: &str,
+        transport: &str,
+    ) -> yinz_native_terminal::ForwardedWindow {
         use std::sync::{Arc, OnceLock};
-        let config = local.root().join("config/config.kdl");
-        std::fs::write(
-            &config,
-            format!("env {{\n    PATH {:?}\n}}\n", local.path_env()),
-        )
-        .unwrap();
-        let opts = yinz_cli::args::CliArgs {
-            config: Some(config),
-            config_dir: Some(local.root().join("config")),
-            ..Default::default()
-        };
+        let opts = local.configure(transport);
         let paths = local.paths();
         let settings = Arc::new(OnceLock::new());
-        let reattach = crate::native_remote::reattach(&paths, HOST.into(), settings.clone());
+        let reattach =
+            crate::native_remote::reattach(&paths, HOST.into(), settings.clone(), tunnel_helper);
         let prepare_opts = opts.clone();
         let session = name.to_owned();
         yinz_native_terminal::ForwardedWindow::start_remote(
@@ -1051,6 +1102,7 @@ while True:
                     HOST,
                     Some(&session),
                     false,
+                    tunnel_helper,
                     cancelled,
                     limit,
                 )?;
@@ -1071,7 +1123,7 @@ while True:
         let name = unique("ynt-recover");
         let script = far.upload("input.py", INPUT);
         far.create(&name, "python3", &[&script]);
-        let mut window = recovering_window(&local, &name);
+        let mut window = recovering_window(&local, &name, "ssh");
         window
             .pump_until("the pane to be ready", TIMEOUT, |w| w.shows("INPUT-READY"))
             .unwrap();
@@ -1177,7 +1229,7 @@ while True:
         let name = unique("ynt-killed");
         let script = far.upload("input.py", INPUT);
         far.create(&name, "python3", &[&script]);
-        let mut window = recovering_window(&local, &name);
+        let mut window = recovering_window(&local, &name, "ssh");
         window
             .pump_until("the pane to be ready", TIMEOUT, |w| w.shows("INPUT-READY"))
             .unwrap();
@@ -1244,7 +1296,257 @@ while True:
         local.released();
         assert!(local.listed(&name), "the remote session ended");
     }
-}
 
-#[path = "native_inventory_ssh.rs"]
-mod inventory_ssh;
+    /// Far processes that serve the relay of the session `name`, or that started it.
+    fn far_relays(name: &str) -> String {
+        // The bracket keeps the shell that runs this out of the result.
+        let output = far_output(&format!("pgrep -f '[r]emote-relay .*{name}'; true"), None);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The local ends of this client's tunnels.
+    fn helpers(local: &Local) -> Vec<sysinfo::Pid> {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let sockets = local.tunnels();
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cmd(UpdateKind::Always)
+                .without_tasks(),
+        );
+        let processes = system.processes().iter();
+        processes
+            .filter(|(_, process)| {
+                let args = process.cmd();
+                args.iter().any(|arg| arg == "remote-tunnel")
+                    && args.iter().any(|arg| Path::new(arg).starts_with(&sockets))
+            })
+            .map(|(pid, _)| *pid)
+            .collect()
+    }
+
+    /// No end of any tunnel to the session `name` is left. The relay's own limit without a client
+    /// is 30 s, so it has to be told.
+    fn tunnel_released(local: &Local, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        assert_eq!(helpers(local), []);
+        while !far_relays(name).is_empty() {
+            assert!(Instant::now() < deadline, "the far relay was not released");
+        }
+        local.released();
+    }
+
+    /// UDP ports held on the far machine while this lives.
+    struct HeldPorts(Child);
+
+    impl HeldPorts {
+        fn new(last: u16) -> Self {
+            use std::io::BufRead;
+            let script = format!(
+                "import resource, socket, sys, time\n\
+                 resource.setrlimit(resource.RLIMIT_NOFILE, (2048, 2048))\n\
+                 held = []\n\
+                 for port in range(60000, {last} + 1):\n\
+                 \x20   while True:\n\
+                 \x20       holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n\
+                 \x20       try:\n\
+                 \x20           holder.bind((\"0.0.0.0\", port))\n\
+                 \x20           break\n\
+                 \x20       except OSError:\n\
+                 \x20           holder.close()\n\
+                 \x20           time.sleep(0.1)\n\
+                 \x20   held.append(holder)\n\
+                 print(\"held\", flush=True)\n\
+                 sys.stdin.read()\n"
+            );
+            let child = Command::new(shim())
+                .args([HOST, &format!("exec python3 -c {}", quote(&script))])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut held = Self(child);
+            let mut line = String::new();
+            std::io::BufReader::new(held.0.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "held\n");
+            held
+        }
+    }
+
+    impl Drop for HeldPorts {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The last port that the fixture passes on to the far machine.
+    const LAST_PUBLISHED: u16 = 60003;
+    const LAST_RELAY_PORT: u16 = 61000;
+
+    /// Attach the spawned binary to `name`, check the transport while it shows the session, and
+    /// detach. `fallback` is a part of the logged reason for SSH forwarding, if that is expected.
+    fn attach_and_detach(
+        local: &Local,
+        name: &str,
+        mode: Mode,
+        create: bool,
+        label: &str,
+        fallback: Option<&str>,
+    ) {
+        let capture = local.root().join(format!("{label}.frames"));
+        let mut args = vec![name, "--headless", "--record", capture.to_str().unwrap()];
+        args.extend(create.then_some("--create"));
+        let (mut command, stderr) = local.terminal(mode, &args, label);
+        let mut child = command.spawn().unwrap();
+        let mut replay = Replay::new();
+        watch(
+            &mut child,
+            &capture,
+            &mut replay,
+            "the first repaint",
+            |r| r.painted(),
+        );
+        let marker = format!("MARK-{label}");
+        far(
+            &format!(
+                "yinz --session {name} action write-chars {}",
+                quote(&format!("echo {}{}\n", &marker[..5], &marker[5..]))
+            ),
+            None,
+        );
+        watch(
+            &mut child,
+            &capture,
+            &mut replay,
+            "the far-side marker",
+            |r| r.shows(&marker),
+        );
+        local.forwarding();
+        let through_ssh = usize::from(fallback.is_some());
+        let logged = local.fallback();
+        assert_eq!(local.forwards().len(), through_ssh, "{logged:?}");
+        assert_eq!(helpers(local).len(), 1 - through_ssh, "{logged:?}");
+        assert_eq!(logged.is_some(), fallback.is_some(), "{logged:?}");
+        if let (Some(line), Some(reason)) = (logged, fallback) {
+            assert!(line.contains(HOST) && line.contains(reason), "{line}");
+        }
+        // On the far side, because the local command would use a forward of its own.
+        far(&format!("yinz --session {name} action detach"), None);
+        let status = wait_exit(&mut child, "the detached client to exit");
+        assert!(
+            status.success(),
+            "{status}: {}",
+            std::fs::read_to_string(stderr).unwrap()
+        );
+        assert_eq!(local.forwards().len(), through_ssh);
+        tunnel_released(local, name);
+        assert!(local.listed(name), "{label}: the remote session ended");
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_create_attach_detach_and_reattach() {
+        let far = Far::new();
+        let local = Local::new();
+        local.configure("quic");
+        let name = unique("ynt-quic");
+        far.own(&name);
+        attach_and_detach(&local, &name, Mode::Pass, true, "create", None);
+        attach_and_detach(&local, &name, Mode::Pass, false, "reattach", None);
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_type_and_resize_in_a_window() {
+        let far = Far::new();
+        let local = Local::new();
+        let name = unique("ynt-quic-input");
+        let script = far.upload("input.py", INPUT);
+        far.create(&name, "python3", &[&script]);
+        let mut window = recovering_window(&local, &name, "quic");
+        window
+            .pump_until("the pane to be ready", TIMEOUT, |w| w.shows("INPUT-READY"))
+            .unwrap();
+        assert_eq!(helpers(&local).len(), 1);
+        window.key("a").unwrap();
+        window
+            .pump_until("the key", TIMEOUT, |w| w.shows("GOT-61"))
+            .unwrap();
+        window
+            .resize(yinz_types::pane_size::Size { rows: 20, cols: 70 })
+            .unwrap();
+        window
+            .pump_until("the resize", TIMEOUT, |w| w.shows("SIZE-20x70"))
+            .unwrap();
+        drop(window);
+        assert_eq!(local.forwards(), Vec::<i32>::new());
+        tunnel_released(&local, &name);
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_blocked_udp_uses_one_ssh_forward() {
+        let far = Far::new();
+        let local = Local::new();
+        local.configure("quic");
+        let name = unique("ynt-quic-udp");
+        far.create(&name, "sh", &["-i"]);
+        // The relay then takes a port that nothing passes on.
+        let _held = HeldPorts::new(LAST_PUBLISHED);
+        let reason = Some("did not answer within 3s");
+        attach_and_detach(&local, &name, Mode::Pass, false, "blocked", reason);
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_without_a_free_port_uses_one_ssh_forward() {
+        let far = Far::new();
+        let local = Local::new();
+        local.configure("quic");
+        let name = unique("ynt-quic-port");
+        far.create(&name, "sh", &["-i"]);
+        let _held = HeldPorts::new(LAST_RELAY_PORT);
+        let reason = Some("no port for a QUIC relay");
+        attach_and_detach(&local, &name, Mode::Pass, false, "full", reason);
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_on_an_older_host_uses_one_ssh_forward() {
+        let far = Far::new();
+        let local = Local::new();
+        local.configure("quic");
+        let name = unique("ynt-quic-older");
+        far.create(&name, "sh", &["-i"]);
+        let reason = Some("has no QUIC relay");
+        attach_and_detach(&local, &name, Mode::Older, false, "older", reason);
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_cancelled_during_the_helpers_attempt_leaves_nothing() {
+        let far = Far::new();
+        let local = Local::new();
+        local.configure("quic");
+        let name = unique("ynt-quic-cancel");
+        far.create(&name, "sh", &["-i"]);
+        // The helper then tries for 3 s.
+        let _held = HeldPorts::new(LAST_PUBLISHED);
+        let (mut command, stderr) = local.terminal(Mode::Pass, &[&name, "--headless"], "cancel");
+        let mut child = command.spawn().unwrap();
+        wait_until("the helper to start", || !helpers(&local).is_empty());
+        kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+        let status = wait_exit(&mut child, "the cancelled run to exit");
+        let stderr = std::fs::read_to_string(stderr).unwrap();
+        assert_eq!(status.code(), Some(143), "{stderr}");
+        assert_eq!(local.forwards(), Vec::<i32>::new(), "SSH took over");
+        tunnel_released(&local, &name);
+        assert!(local.listed(&name), "the remote session ended");
+    }
+}

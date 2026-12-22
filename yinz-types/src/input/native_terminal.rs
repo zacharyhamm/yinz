@@ -54,7 +54,8 @@ pub enum RemoteTransport {
     /// A forward over the SSH connection.
     #[default]
     Ssh,
-    /// Accepted and carried, but nothing acts on it yet: connections still use SSH.
+    /// A QUIC tunnel to a relay that SSH starts. The window uses SSH instead when UDP does not reach
+    /// the host, or the host has no relay or no free port for one.
     Quic,
 }
 

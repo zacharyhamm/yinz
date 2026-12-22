@@ -53,7 +53,14 @@ impl Relay {
             runtime.block_on(async {
                 let endpoint = server((Ipv4Addr::LOCALHOST, 0).into(), identity, client).unwrap();
                 address.send(endpoint.local_addr().unwrap()).unwrap();
-                let connection = endpoint.accept().await.unwrap().await.unwrap();
+                let connection = match endpoint.accept().await.unwrap().await {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        *ended.lock() = Some(error.to_string());
+                        endpoint.wait_idle().await;
+                        return;
+                    },
+                };
                 let reason = loop {
                     tokio::select! {
                         order = received.recv() => match order {
@@ -372,12 +379,42 @@ fn an_unreachable_port_fails_without_becoming_ready() {
     );
     let (code, stdout, stderr) = process.finish();
     assert_eq!(code, Some(1), "{stderr}");
-    assert_eq!(stdout, Vec::<String>::new());
+    assert_eq!(stdout, ["unreachable"]);
     assert!(
         stderr.starts_with(&format!("Error: The relay at {address} did not answer")),
         "{stderr}"
     );
     assert!(!fixture.socket.exists());
+}
+
+/// Either side may be the one that finds the wrong certificate. Neither looks like a relay that did
+/// not answer, after which the parent would fall back.
+#[test]
+fn a_certificate_that_either_side_rejects_is_refused_and_not_unreachable() {
+    for (wrong_relay, expected) in [
+        (true, "TLS rejected the relay"),
+        (false, "rejected this client's TLS certificate"),
+    ] {
+        let fixture = Fixture::new();
+        let identity = Identity::generate().unwrap();
+        let stranger = Identity::generate().unwrap().fingerprint();
+        let (client, pin) = if wrong_relay {
+            (identity.fingerprint(), Some(stranger))
+        } else {
+            (stranger, None)
+        };
+        let relay = Relay::start(client);
+        let pin = pin.unwrap_or(relay.pin).to_string();
+        let process = Process::start(
+            &mut helper(relay.address, &pin, &fixture.socket),
+            &format!("{}\n", identity.to_secret_line()),
+        );
+        let (code, stdout, stderr) = process.finish();
+        assert_eq!(code, Some(1), "{stderr}");
+        assert_eq!(stdout, ["refused"], "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!fixture.socket.exists());
+    }
 }
 
 /// Takes a little more than three seconds, which is how long contact has to be missing.

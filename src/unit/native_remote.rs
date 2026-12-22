@@ -325,6 +325,123 @@ fn remote_transport_is_read_from_the_windows_own_configuration() {
     }
 }
 
+/// Launch, recovery, an update's successor and the picker all act on the transport the window
+/// captured: only `quic` looks for a helper and starts a tunnel. The stub `ssh` answers the
+/// bootstrap alone, so both transports end in a refused `-L`.
+#[test]
+fn every_native_route_connects_with_the_captured_transport() {
+    use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
+    type Route = fn(&yinz_runtime::RuntimePaths, &CliArgs, RemoteSettings) -> Result<()>;
+    fn helper() -> std::io::Result<PathBuf> {
+        Ok("/usr/bin/true".into())
+    }
+    fn no_helper() -> std::io::Result<PathBuf> {
+        Err(std::io::Error::other("no image"))
+    }
+    fn launch(
+        paths: &yinz_runtime::RuntimePaths,
+        opts: &CliArgs,
+        helper: TunnelHelper,
+    ) -> Result<()> {
+        let cancelled = AtomicBool::new(false);
+        prepare(
+            paths,
+            opts,
+            "box",
+            Some("demo"),
+            false,
+            helper,
+            &cancelled,
+            None,
+        )
+        .map(drop)
+    }
+    let routes: [(&str, Route); 4] = [
+        ("launch", |paths, opts, _| launch(paths, opts, helper)),
+        ("recovery", |paths, _, settings| {
+            let settings = Arc::new(OnceLock::from(settings));
+            let reattach = reattach(paths, "box".into(), settings, helper);
+            reattach("demo", &AtomicBool::new(false), deadline()).map(drop)
+        }),
+        ("successor", |paths, _, settings| {
+            let reattach = (successor_hooks().reattach)(paths, "box".into(), settings);
+            reattach("demo", &AtomicBool::new(false), deadline()).map(drop)
+        }),
+        ("picker", |paths, _, settings| {
+            let target = RemoteTarget::Attach("demo".into());
+            let cancelled = AtomicBool::new(false);
+            (successor_hooks().prepare)(paths, "box", target, &settings, deadline(), &cancelled)
+                .map(drop)
+        }),
+    ];
+    fn deadline() -> Instant {
+        Instant::now() + yinz_test_support::default_timeout()
+    }
+
+    // The canonical macOS TMPDIR can leave too little room for the client socket name.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let paths = yinz_runtime::RuntimePaths::resolve(&yinz_runtime::paths::PathInputs::for_root(
+        &root.join("r"),
+    ))
+    .unwrap();
+    let endpoint = serde_json::to_string(&remote_sessions::Endpoint {
+        session_name: "demo".into(),
+        socket: "/remote/demo".into(),
+        yinz_version: VERSION.into(),
+        build_version: None,
+        contract_version: CLIENT_SERVER_CONTRACT_VERSION,
+        bootstrap_version: REMOTE_BOOTSTRAP_VERSION,
+    })
+    .unwrap();
+    yinz_test_support::write_warm_script(
+        &root.join("ssh"),
+        &format!(
+            r#"
+case " $* " in
+  *" -G "*) kind=G ;;
+  *" -L "*) kind=L ;;
+  *"'remote-session'"*) kind=B; echo '{endpoint}' ;;
+  *) kind=other ;;
+esac
+echo $kind >> '{}/calls'
+[ $kind = B ]"#,
+            root.display()
+        ),
+    );
+    let calls = || {
+        let calls = std::fs::read_to_string(root.join("calls")).unwrap_or_default();
+        let _ = std::fs::remove_file(root.join("calls"));
+        calls.lines().collect::<String>()
+    };
+    let config = root.join("config.kdl");
+    let opts = CliArgs {
+        config: Some(config.clone()),
+        config_dir: Some(root.clone()),
+        ..Default::default()
+    };
+    for (transport, expected) in [("ssh", "BL"), ("quic", "BGL")] {
+        std::fs::write(
+            &config,
+            format!(
+                "env {{ PATH \"{}\"; }}\nterminal {{ remote_transport \"{transport}\"; }}",
+                root.display()
+            ),
+        )
+        .unwrap();
+        let settings = read_settings(&paths, &opts).unwrap();
+        for (name, route) in &routes {
+            let error = route(&paths, &opts, settings.clone()).unwrap_err();
+            assert_eq!(calls(), expected, "{name} over {transport}: {error:#}");
+        }
+        // Without its helper a tunnel cannot start, which is a fault of this machine.
+        let error = format!("{:#}", launch(&paths, &opts, no_helper).unwrap_err());
+        let quic = transport == "quic";
+        assert_eq!(error.contains("find this Yinz"), quic, "{error}");
+        assert_eq!(calls().is_empty(), quic);
+    }
+}
+
 /// The replacement completes bootstrap and loses the probe reply through its new forward.
 #[test]
 fn interrupted_probe_classifies_ssh_diagnostics_without_the_session_label() {
@@ -395,6 +512,7 @@ exec /bin/cat "$STUB/endpoint"
                 &sockets,
                 host,
                 target,
+                None,
                 &settings.env,
                 deadline,
                 cancelled,

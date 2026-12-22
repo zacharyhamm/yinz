@@ -1355,6 +1355,7 @@ pub mod store_client;
 
 pub mod wait_client;
 
+mod quic_tunnel;
 pub mod remote_failure;
 #[doc(hidden)]
 pub mod remote_recovery;

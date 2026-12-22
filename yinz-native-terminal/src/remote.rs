@@ -44,7 +44,7 @@ pub type Reattach =
 pub struct RemoteSettings {
     /// The environment of every SSH invocation.
     pub env: yinz_types::envs::EnvironmentVariables,
-    /// The configured transport. Nothing acts on it yet: every connection uses SSH.
+    /// The configured transport. The launcher that prepares the connection acts on it.
     pub transport: yinz_types::input::native_terminal::RemoteTransport,
 }
 
@@ -57,13 +57,27 @@ pub struct RemoteUpdates {
     pub settings: Arc<std::sync::OnceLock<RemoteSettings>>,
 }
 
-/// How a remote window's successor reaches its recorded host (#260): `reattach` builds the
-/// launcher's attach-only [`Reattach`] to a host with the recorded settings, which never creates
-/// or resurrects a session, and `exit` ends the process for a signal, as the launcher's window
+/// Prepares the forward to the session chosen on a host, with the window's settings, by the
+/// instant and honoring the flag.
+pub type PreparePicked = fn(
+    &yinz_runtime::RuntimePaths,
+    &str,
+    yinz_client::remote_sessions::RemoteTarget,
+    &RemoteSettings,
+    Instant,
+    &AtomicBool,
+) -> anyhow::Result<PreparedRemote>;
+
+/// How a window reaches a host that its launcher did not prepare. `reattach` builds the launcher's
+/// attach-only [`Reattach`] to a host with the captured settings, which never creates or resurrects
+/// a session: a remote window's successor (#260) and a picked session's recovery use it. `prepare`
+/// makes the picker's first connection. Only the launcher knows which executable is `yinz`, so it
+/// acts on the settings' transport. `exit` ends the process for a signal, as the launcher's window
 /// does.
 #[derive(Clone, Copy)]
 pub struct RemoteHooks {
     pub reattach: fn(&yinz_runtime::RuntimePaths, String, RemoteSettings) -> Reattach,
+    pub prepare: PreparePicked,
     pub exit: RemoteExit,
 }
 

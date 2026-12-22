@@ -68,8 +68,8 @@ It only lists their sessions until you select one.
   or throttling a window is not mistaken for a loss, and a hidden window whose forward drops still
   reconnects. Retries reuse the original host argument, and the environment settings and
   [`remote_transport`](native-terminal.md#remote-transport) read from this machine's Yinz
-  configuration at launch. `remote_transport "quic"` has no effect yet; connections use SSH.
-  Each new SSH process reads the current OpenSSH configuration, so changes to a host alias or
+  configuration at launch. With `remote_transport "quic"`, each retry prepares a new
+  [tunnel](#quic-tunnel). Each new SSH process reads the current OpenSSH configuration, so changes to a host alias or
   its identity file setting can affect the next attempt.
 - **Stopping.** Ctrl+Shift+Q, once the overlay has been up for a second, or closing the
   window stops reconnecting and exits 130. A signal exits 128+N. Authentication, host-key,
@@ -192,33 +192,63 @@ a prompt promptly after a Ctrl-C; see
   rather than through SSH. That is slower than sending them only on links above roughly
   300 Mbit/s, where a 100 MiB image takes about 3 s longer.
 
-### QUIC relay
+### QUIC tunnel
 
-`yinz remote-relay` is a hidden command for a future QUIC transport. Its counterpart on the
-local host is `yinz remote-tunnel`, also hidden, which connects to a relay and serves a
-private Unix socket. Nothing launches either command yet: connections use SSH, and
-`remote_transport "quic"` still has no effect.
+With [`remote_transport "quic"`](native-terminal.md#remote-transport), a native remote window
+attaches through a QUIC tunnel instead of `ssh -L`. The tunnel resumes after an outage of up to 10
+minutes or a change of the client's address. After the window's machine has slept, the window
+reconnects, as over SSH. Only native windows use the tunnel: `yinz attach --remote` and remote
+panes stay on SSH.
 
-`yinz remote-relay` is meant to be run over SSH. It checks compatibility, finds the
-session, starts a detached relay process on the remote host, prints the relay's UDP port
-and certificate fingerprint as one JSON line, and exits. The relay accepts one client,
-identified by the certificate fingerprint given on the command line, and connects each of
-its QUIC streams to the session's socket.
+SSH is still required. It authenticates you, bootstraps the session as for any other window, and
+starts the tunnel's remote end with the hidden command `yinz remote-relay`. The window then starts
+the local end, the hidden command `yinz remote-tunnel`, which connects to the relay over UDP and
+serves a private Unix socket. Each end has a one-time certificate, and accepts only the peer whose
+fingerprint arrived over SSH. Once the session has answered through the tunnel, no SSH connection
+is left.
 
+- **Address.** The window connects to the address behind the `HostName` that `ssh -G HOST`
+  reports, so aliases work. It has to reach that address directly: `ProxyJump` and
+  `ProxyCommand` do not carry UDP. The relay listens on the address where the SSH connection
+  arrived (`SSH_CONNECTION`), or on all addresses if that is unavailable.
 - **Ports.** The relay uses the first free UDP port from 60000 to 61000. A firewall in
   front of the remote host must allow that range. Mosh uses the same range, and the two
   can run side by side because busy ports are skipped.
-- **Address.** It listens on the address where the SSH connection arrived
-  (`SSH_CONNECTION`). If that is unavailable, it listens on all addresses.
-- **Exit.** The relay exits when its client closes the connection, after 10 minutes
-  without contact, or after 30 seconds if no client connects. It first gives the session
-  up to 10 seconds to read input that has already arrived. The session keeps running.
+- **Compression.** The tunnel does not compress. On a slow link, SSH can be faster.
+
+**Falling back to SSH.** The window attaches to the same session through `ssh -L`, without
+bootstrapping it again, in these cases only:
+
+- `ssh -G` fails, or the host name has no address here;
+- the host's Yinz has no `remote-relay` command;
+- the host has no free port in the range;
+- UDP does not connect within 3 seconds.
+
+The client log (see [Diagnostics](native-terminal.md#diagnostics)) then has one warning, `Attaching to HOST
+through SSH forwarding instead of the QUIC tunnel`, with the reason. Each reconnect tries the
+tunnel again.
+
+**Errors.** Everything else ends the attempt without a fallback, and is retried or shown like a
+failure of the SSH forward. In particular, a certificate that is not the expected one is
+an error and stops retries, because something else may have answered in the relay's place. So are a
+version mismatch, an authentication failure, and a session that does not answer through the tunnel.
+
+**The relay's life.** `yinz remote-relay` checks compatibility, finds the session, starts a
+detached relay process, and prints the relay's UDP port and certificate fingerprint as one JSON
+line. It then holds the relay. The line `keep` on its input lets go of the relay, which outlives
+the SSH connection, and the command exits with 0. If its input ends without that line, the client has given up,
+and the command ends the relay. After 35 seconds without either, it exits and leaves the relay to
+its own limits.
+
+The relay accepts one client and connects each of its QUIC streams to the session's socket. It
+exits when its client closes the connection, after 10 minutes without contact, or after 30 seconds
+if no client connects. It first gives the session up to 10 seconds to read input that has already
+arrived. The session keeps running.
 
 `yinz remote-relay` was added without a new bootstrap version, so a host whose bootstrap
 version matches can predate it. Such a host answers `unrecognized subcommand`. For this
-command that means only that the relay is missing. The client that will use the relay must
-distinguish it from a host without bootstrap versioning, for which the other commands'
-clients take the same answer.
+command that means only that the relay is missing. For the other remote commands the same answer
+means a host without bootstrap versioning, which is a compatibility mismatch.
 
 ## Configuration and session switching
 
@@ -351,7 +381,7 @@ cargo x remote-test --build
 cargo x remote-test --test -- --exact tests::native_pacing_ssh::sequential_ssh::typed_text_appears_while_an_image_loads
 ```
 
-A test of the [QUIC relay](#quic-relay) starts one over SSH, connects the helper to it
+A test of the [QUIC relay](#quic-tunnel) starts one over SSH, connects the helper to it
 and exchanges 4 KiB payloads with a real session over one stream. It cuts the link until
 an SSH connection with Yinz's keepalive options has given up, about a minute, and brings
 it back with another client address. The SSH connection that started the relay has ended
@@ -374,6 +404,23 @@ after each commit. While developing on a dirty tree, use
 `cargo x remote-test --test -- link_profiles_ssh::`, which holds the lease for the
 tests and does not check the commit.
 
+The `quic_` tests attach native windows through the [QUIC tunnel](#quic-tunnel) and through each
+fallback that the far host can cause. Run each by name, for example:
+
+```sh
+cargo x remote-test --build
+cargo x remote-test --test -- --exact tests::native_terminal_remote_ssh::sequential_ssh::quic_create_attach_detach_and_reattach
+```
+
+The others are `quic_type_and_resize_in_a_window`, `quic_blocked_udp_uses_one_ssh_forward`,
+`quic_without_a_free_port_uses_one_ssh_forward`, `quic_on_an_older_host_uses_one_ssh_forward` and
+`quic_cancelled_during_the_helpers_attempt_leaves_nothing`. This one checks the relay command's hold
+and release through a real SSH server, and that an unused relay ends by itself:
+
+```sh
+cargo x remote-test --test -- --exact the_quic_relay_outlives_the_ssh_that_started_it_and_ends_without_a_client
+```
+
 Host traffic reaches the far container through Toxiproxy (TCP) or the `link-relay`
 service (UDP). Give a new host-facing port an entry in one of them. A port
 published on `remote` itself bypasses the shaping under rootless Podman.
@@ -384,7 +431,8 @@ reports. It is not the whole range up to 61000, because that would leave no port
 relays that other tests start on this host. A relay takes the lowest free port, so four
 are enough for one test at a time. `link-relay-2` leads to the same four ports from
 127.0.0.1:2230 to 2233. It is a container of its own with its own IP address, so a client
-that moves from one to the other changes its address as the relay sees it.
+that moves from one to the other changes its address as the relay sees it. All these ports
+must be free on this host.
 
 The container engine's kernel needs the `netem`, `tbf`, `prio` and `ingress`
 queueing disciplines, the `matchall` classifier and the `mirred` action. Without

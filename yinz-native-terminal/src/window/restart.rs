@@ -1079,6 +1079,8 @@ impl App {
             _ => false,
         };
         self.detach_for_exec(deadline);
+        // The new image could not reap what an earlier recovery is still releasing.
+        self.teardowns.join();
         mark_close_on_exec()
             .context("close inherited descriptors on exec")
             .non_fatal();

@@ -143,16 +143,8 @@ fn restored_state(status: Option<&str>) -> Option<yinz_types::agent::AgentState>
 }
 
 fn observer_executable() -> Result<PathBuf> {
-    // An observer can outlive an install. On Linux current_exe() then ends in
-    // " (deleted)", which cannot be spawned. Re-exec the running image instead.
-    #[cfg(target_os = "linux")]
-    {
-        Ok(PathBuf::from("/proc/self/exe"))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        std::env::current_exe().context("resolve turn observer binary")
-    }
+    // An observer can outlive an install.
+    yinz_runtime::own_binary::running_image().context("resolve turn observer binary")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

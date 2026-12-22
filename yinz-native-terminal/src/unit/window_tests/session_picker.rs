@@ -8,6 +8,7 @@ use yinz_types::input::native_terminal::RemoteTransport;
 
 const HOOKS: crate::RemoteHooks = crate::RemoteHooks {
     reattach: |_, _, _| panic!("unexpected SSH connection"),
+    prepare: |_, _, _, _, _, _| panic!("unexpected SSH connection"),
     exit: crate::RemoteExit {
         publish: |_| panic!("unexpected signal"),
         terminate: |_| panic!("unexpected exit"),
@@ -300,13 +301,27 @@ fn captured(app: &App) -> crate::RemoteSettings {
     app.remote_updates.as_ref().unwrap().get().unwrap().clone()
 }
 
-/// Hooks to "box" that check the reattachment gets the quic transport the window configured.
+/// Hooks to "box" that check the first connection and the reattachment get the quic transport the
+/// window configured. The connection then uses the stub `ssh` alone.
 const QUIC_HOOKS: crate::RemoteHooks = crate::RemoteHooks {
     reattach: |_, host, settings| {
         assert_eq!(host, "box");
         assert_eq!(settings.transport, RemoteTransport::Quic);
         assert_ne!(settings.env, Default::default());
         Arc::new(|_, _, _| panic!("unexpected retry"))
+    },
+    prepare: |paths, host, target, settings, deadline, cancelled| {
+        assert_eq!(host, "box");
+        assert_eq!(settings.transport, RemoteTransport::Quic);
+        yinz_client::remote_sessions::prepare_remote(
+            paths.socket_dir(),
+            host,
+            target,
+            None,
+            &settings.env,
+            deadline,
+            cancelled,
+        )
     },
     ..HOOKS
 };

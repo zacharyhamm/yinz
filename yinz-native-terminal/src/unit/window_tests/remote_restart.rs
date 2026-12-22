@@ -7,6 +7,7 @@ use super::*;
 use crate::prepared_tests::{stub_ssh, Fixture, Mode};
 use crate::window::restart::{FailedRestart, FORWARD_RELEASE_LIMIT, PREPARE_LIMIT};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use yinz_client::update::resume::{AttemptTicket, BoundRecord, NativeInputError, PinnedExecutable};
 use yinz_types::data::ClientId;
 use yinz_types::update_client::{
@@ -72,6 +73,20 @@ fn refuse_exec(
 ) -> anyhow::Error {
     anyhow::Error::new(NativeInputError::ExecFailed(nix::libc::ENOEXEC))
         .context("exec pinned native resume executable")
+}
+
+/// Whether the gate was open when [`exec_after_teardown`] ran.
+static TORN_DOWN: AtomicBool = AtomicBool::new(false);
+static EXEC_WAITED: AtomicBool = AtomicBool::new(false);
+
+fn exec_after_teardown(
+    record: &BoundRecord,
+    image: &PinnedExecutable,
+    ticket: &AttemptTicket,
+    grant: &NativeGrant,
+) -> anyhow::Error {
+    EXEC_WAITED.store(TORN_DOWN.load(Ordering::Acquire), Ordering::Release);
+    refuse_exec(record, image, ticket, grant)
 }
 
 /// An exec the kernel denies, as on a `noexec` mount: its reason reads `Permission denied`.
@@ -414,6 +429,39 @@ fn session_end(mut peer: RemotePeer, close: bool) -> std::thread::JoinHandle<Ses
         }
         (replies, peer)
     })
+}
+
+/// A child that an earlier recovery is still ending would be a zombie of the new image.
+#[test]
+fn remote_native_restart_execs_after_earlier_teardowns() {
+    const TEST: &str =
+        "window::tests::remote_restart::remote_native_restart_execs_after_earlier_teardowns";
+    if stub_ssh() {
+        return;
+    }
+    let mut participant = Participant::attach(TEST);
+    participant.prepare();
+    let (earlier, prepared) = Fixture::start(TEST, Mode::Relay);
+    let gate = TeardownGate::install(&mut participant.window.app);
+    participant.window.app.tear_down(prepared);
+    gate.wait("the teardown to start", |(started, _)| *started == 1);
+    assert!(earlier.alive());
+
+    participant.window.app.exec = exec_after_teardown;
+    let launch = participant.launch();
+    let session = session_end(participant.window.peer.take().unwrap(), true);
+    let opener = std::thread::spawn(move || {
+        // The window has detached for the exec by the time the session end returns.
+        let end = session.join().unwrap();
+        TORN_DOWN.store(true, Ordering::Release);
+        gate.open();
+        end
+    });
+    participant.send("launch", launch);
+    assert!(EXEC_WAITED.load(Ordering::Acquire));
+    assert!(earlier.reaped() && !earlier.socket().exists());
+    drop(opener.join().unwrap());
+    participant.window.finish();
 }
 
 #[test]

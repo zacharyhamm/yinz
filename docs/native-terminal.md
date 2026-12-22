@@ -1247,8 +1247,10 @@ writes. The terminal name (`TN`) is not answered; use `TERM` or XTVERSION.
 ### Remote transport
 
 `remote_transport` names the transport a native remote window uses to reach its host:
-`"ssh"` (the default) or `"quic"`. **`"quic"` has no effect yet:** it is accepted and
-carried, but every connection still uses SSH. The value is one plain lowercase string;
+`"ssh"` (the default) or `"quic"`. With `"quic"`, SSH still authenticates and starts the session,
+and the window then attaches through a [QUIC tunnel](REMOTE_SESSIONS.md#quic-tunnel) over UDP. If
+the tunnel is unavailable, for example because a firewall blocks UDP, the window uses SSH
+forwarding, and the client log says why. The value is one plain lowercase string;
 anything else fails with `terminal remote_transport must be "ssh" or "quic"`. Set it
 inside `terminal { }`. Yinz ignores unknown top-level settings, so a `remote_transport`
 outside the block does nothing. A later drop-in's explicit `"ssh"` overrides an earlier

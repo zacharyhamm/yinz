@@ -103,11 +103,6 @@ fn read_identity(input: &mut impl BufRead) -> Result<Identity> {
 
 /// A parent that has closed the pipe or has gone is not an error here. Stdin decides about that.
 fn report(status: HelperStatus) {
-    let line = match status {
-        HelperStatus::Ready => "ready",
-        HelperStatus::ContactLost => "contact-lost",
-        HelperStatus::ContactRestored => "contact-restored",
-    };
     let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
+    let _ = writeln!(stdout, "{}", status.as_str()).and_then(|()| stdout.flush());
 }

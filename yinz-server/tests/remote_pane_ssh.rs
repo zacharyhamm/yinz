@@ -881,8 +881,9 @@ struct FarRelay {
 }
 
 impl FarRelay {
-    /// Every test starts its relay here, so this is the only place that knows the launcher's side
-    /// of the contract.
+    /// Start a relay, keep it, and wait for the ssh that held it until then to end. Every test
+    /// starts its relay here, so this is the only place that knows the launcher's side of the
+    /// contract.
     fn start(session: &FarSession, client_fingerprint: &str) -> Self {
         use yinz_runtime::consts::{
             CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION,
@@ -892,21 +893,39 @@ impl FarRelay {
         wait_for_remote("earlier relays to end", || {
             remote_pids("remote-relay --detached").is_empty()
         });
-        let output = over_ssh(&format!(
-            "echo $PPID; yinz remote-relay --client-version {VERSION} \
-             --contract-version {CLIENT_SERVER_CONTRACT_VERSION} \
-             --bootstrap-version {REMOTE_BOOTSTRAP_VERSION} \
-             --client-fingerprint {client_fingerprint} -- {}",
-            session.0
-        ));
-        let lines: Vec<_> = output.lines().collect();
-        let [sshd, endpoint] = lines[..] else {
-            panic!("expected a process ID and an endpoint: {output:?}");
+        let mut holding = Command::new("ssh")
+            .args(["-o", "BatchMode=yes", "-o", "StdinNull=no", HOST])
+            .arg(format!(
+                "echo $PPID; yinz remote-relay --client-version {VERSION} \
+                 --contract-version {CLIENT_SERVER_CONTRACT_VERSION} \
+                 --bootstrap-version {REMOTE_BOOTSTRAP_VERSION} \
+                 --client-fingerprint {client_fingerprint} -- {}",
+                session.0
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("failed to run ssh");
+        let mut stdout = std::io::BufReader::new(holding.stdout.take().unwrap());
+        let mut line = || {
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+            line
         };
+        let (sshd, endpoint) = (line(), line());
+        assert_eq!(
+            holding.try_wait().unwrap(),
+            None,
+            "nothing held the relay: {sshd}{endpoint}"
+        );
+        std::io::Write::write_all(&mut holding.stdin.take().unwrap(), b"keep\n").unwrap();
+        let status = holding.wait().unwrap();
+        assert!(status.success(), "{status}");
+        assert_eq!(line(), "", "expected only a process ID and an endpoint");
         Self {
-            endpoint: serde_json::from_str(endpoint).unwrap(),
+            endpoint: serde_json::from_str(&endpoint).unwrap(),
             client_fingerprint: client_fingerprint.to_owned(),
-            sshd: sshd.parse().unwrap(),
+            sshd: sshd.trim().parse().unwrap(),
         }
     }
 
@@ -921,8 +940,9 @@ impl Drop for FarRelay {
     }
 }
 
-/// The relay is started by an ssh that must return although the relay runs on, on the address that
-/// this ssh reached. Nobody connects to it here, so it also has to end by itself.
+/// The ssh that starts the relay holds it until it is told to keep it. It must then return although
+/// the relay runs on, on the address that this ssh reached. Nobody connects to it here, so it also
+/// has to end by itself.
 #[test]
 #[ignore]
 fn the_quic_relay_outlives_the_ssh_that_started_it_and_ends_without_a_client() {

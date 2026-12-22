@@ -10,14 +10,15 @@
 //!
 //! On the remote host, [`bind`] finds a port and [`serve`] takes one client and gives each of its
 //! streams a connection of its own to the session, through [`bridge`]. The hidden command
-//! `yinz remote-relay`, which is meant to be run over SSH, starts it as a detached process and prints
-//! its port and fingerprint. [`serve`] says when it ends and what its client has to do.
+//! `yinz remote-relay`, which is meant to be run over SSH, starts it as a detached process, prints
+//! its port and fingerprint, and holds it until the client keeps it. [`serve`] says when it ends and
+//! what its client has to do.
 //!
 //! # The helper
 //!
 //! [`run_helper`] is the client's side, in the place of `ssh -L`: it connects to a relay and serves
 //! a Unix socket that only its user can reach. The hidden command `yinz remote-tunnel` runs it as a
-//! child process. Nothing launches either command yet.
+//! child process. `quic_tunnel` in `yinz-client` starts both commands for a native window.
 //!
 //! Each connection to the socket is one bidirectional stream of raw bytes. Ending one direction
 //! finishes it on the other side, and a failure resets the stream. The client has to write first,
@@ -37,10 +38,13 @@
 //!   received by then is lost.
 //! - SIGKILL allows no cleanup. The relay then notices only at its idle timeout, so close stdin
 //!   first and give the helper a moment. It needs up to 1 s.
-//! - Stdout has one line for each [`HelperStatus`]: `ready`, `contact-lost` after 3 s without a
-//!   datagram, and `contact-restored`. The parent must read it.
-//! - Any other end is a failure: exit code 1 and one error on stderr, which tells a relay that did
-//!   not answer from a certificate that was refused.
+//! - Stdout has one line for each [`HelperStatus`]. The parent must read it. The first line is
+//!   `ready`, `unreachable` if the relay did not answer, or `refused` if either side rejected the
+//!   other's certificate. `ready` is followed by `contact-lost` after 3 s without a datagram, and by
+//!   `contact-restored`.
+//! - Any other end is a failure: exit code 1 and one error on stderr. That includes `unreachable` and
+//!   `refused`. The parent may fall back to SSH after `unreachable`, but not after `refused`. Without
+//!   any status line, the helper itself failed.
 //!
 //! The relay has 3 s to accept the helper, because the caller then falls back to SSH. On a link like
 //! `Rtt500` below, 15% of the attempts to reach a working relay took longer: 89 of 600 (prototype).

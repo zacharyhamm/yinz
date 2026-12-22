@@ -19,6 +19,7 @@ yinz-cli = { workspace = true }
 yinz-config = { workspace = true }
 yinz-ipc = { workspace = true }
 yinz-key-codec = { workspace = true }
+yinz-tunnel = { workspace = true }
 yinz-types = { workspace = true }
 yinz-runtime = { workspace = true }
 anyhow = { workspace = true }

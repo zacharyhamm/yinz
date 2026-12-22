@@ -613,6 +613,9 @@ pub enum Command {
         session_name: Option<String>,
     },
     /// Internal QUIC relay to one session, started over SSH.
+    ///
+    /// Prints where the relay listens, then holds it until stdin says `keep`. Input that ends
+    /// without that ends the relay.
     #[clap(hide = true)]
     RemoteRelay {
         #[clap(long)]

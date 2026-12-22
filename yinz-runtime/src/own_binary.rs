@@ -16,6 +16,20 @@ pub fn server_binary() -> Option<&'static PathBuf> {
     BINARY.as_ref()
 }
 
+/// A path that starts the image this process runs, for a child that has to match it.
+///
+/// A long-lived process can outlive an install. On Linux `current_exe()` then ends in " (deleted)",
+/// which cannot be spawned, so this names the running image itself. The link is resolved in the
+/// child, so pass it only to a direct spawn. Elsewhere this is the executable's path, which an
+/// install may have replaced.
+pub fn running_image() -> std::io::Result<PathBuf> {
+    if cfg!(target_os = "linux") {
+        Ok(PathBuf::from("/proc/self/exe"))
+    } else {
+        std::env::current_exe()
+    }
+}
+
 #[cfg(unix)]
 pub mod generation_identity;
 

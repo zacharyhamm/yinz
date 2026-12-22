@@ -625,6 +625,7 @@ fn a_pane_whose_forward_has_gone_stale_is_retried_through_a_fresh_one() {
             local_socket: local_socket.clone(),
             ssh,
             stderr: None,
+            teardown: crate::ssh::Teardown::Kill,
         }),
     );
 
@@ -707,6 +708,7 @@ fn a_resume_through_a_forward_that_never_answers_gives_up_and_rebuilds() {
             local_socket: local_socket.clone(),
             ssh,
             stderr: None,
+            teardown: crate::ssh::Teardown::Kill,
         }),
     );
 

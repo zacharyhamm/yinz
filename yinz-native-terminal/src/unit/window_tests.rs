@@ -9011,6 +9011,7 @@ fn remote_recovery_starts_on_a_lost_forward_after_the_first_frame() {
     assert!(!window.app.exit_requested && window.app.error.is_none());
     assert!(window.app.sender.is_none() && window.app.messages.is_none());
     assert!(window.app.prepared.is_none());
+    window.app.teardowns.join();
     assert!(window.fixture.reaped(), "the lost forward was not released");
     assert!(!window.fixture.socket().exists());
     // The last frame stays on screen under the overlay.
@@ -9488,6 +9489,7 @@ fn remote_recovery_retries_an_incomplete_envelope_on_close() {
         app.pending_switch.is_none()
     });
     assert!(!window.app.exit_requested && window.app.error.is_none());
+    window.app.teardowns.join();
     assert!(replacement.reaped() && !replacement.socket().exists());
     let recovery = window.app.recovery.as_ref().unwrap();
     let retry = recovery.reconnecting.as_ref().unwrap().next_retry.unwrap();
@@ -9599,6 +9601,7 @@ fn remote_recovery_keeps_a_published_malformed_result_during_retirement() {
                 }
             },
         }
+        window.app.teardowns.join();
         assert!(replacement.reaped() && !replacement.socket().exists());
         deliver_wake(&mut window.app, id);
         window.tick(now + FIRST_FRAME_TIMEOUT);
@@ -9662,6 +9665,7 @@ fn remote_recovery_keeps_an_active_malformed_result_across_suspend_or_write_loss
         }
         assert_stopped(&window.app, suspend, "Malformed native attachment message");
         assert_eq!(window.app.session_label(), "renamed");
+        window.app.teardowns.join();
         assert!(window.fixture.reaped() && !window.fixture.socket().exists());
         deliver_wake(&mut window.app, id);
         window.tick(now + FIRST_FRAME_TIMEOUT);
@@ -9714,6 +9718,7 @@ fn remote_recovery_shows_an_oversized_length_in_an_active_or_staged_attachment()
         let fixture = replacement
             .as_ref()
             .map_or(&window.fixture, |(fixture, _)| fixture);
+        window.app.teardowns.join();
         assert!(fixture.reaped() && !fixture.socket().exists());
         window.tick(Instant::now() + FIRST_FRAME_TIMEOUT);
         assert_eq!(
@@ -9771,12 +9776,15 @@ fn remote_recovery_retirement_excludes_a_reader_waiting_for_space() {
     assert!(window.app.pending_switch.is_none());
     assert!(window.app.recovering() && window.app.error.is_none());
     assert_eq!(window.app.session_label(), "renamed");
+    window.app.teardowns.join();
     assert!(forward.reaped() && !forward.socket().exists());
     let completed = [
         observations.recv_timeout(timeout).unwrap(),
         observations.recv_timeout(timeout).unwrap(),
+        observations.recv_timeout(timeout).unwrap(),
     ];
     assert!(completed.contains(&RecoveryEvent::ReaderFinished(id)));
+    assert!(completed.contains(&RecoveryEvent::TearingDown));
     assert!(completed.contains(&RecoveryEvent::WorkerJoined(id)));
     assert_eq!(window.wakes.try_recv(), Err(mpsc::TryRecvError::Empty));
     deliver_wake(&mut window.app, id);
@@ -10144,6 +10152,120 @@ fn remote_recovery_reads_a_prompt_advertisement_with_the_opened_result() {
 
 /// After a loss, late wakes, frames and exits of the lost connection, and a superseded attempt,
 /// change nothing; the superseded attempt's forward is released and the next one scheduled.
+/// Holds every teardown thread before it releases anything, until the gate opens.
+#[cfg(unix)]
+#[derive(Clone)]
+struct TeardownGate(yinz_test_support::Watched<(usize, bool)>);
+
+#[cfg(unix)]
+impl TeardownGate {
+    fn install(app: &mut App) -> Self {
+        let gate = Self(yinz_test_support::Watched::new((0, false)));
+        let held = gate.clone();
+        app.recovery_observer = Some(Arc::new(move |event| {
+            if event == recovery::RecoveryEvent::TearingDown {
+                held.0.lock().0 += 1;
+                held.wait("the gate to open", |(_, open)| *open);
+            }
+        }));
+        gate
+    }
+
+    fn wait(&self, what: &str, done: impl Fn(&(usize, bool)) -> bool) {
+        self.0
+            .wait_until(what, yinz_test_support::default_timeout(), |state| {
+                done(state).then_some(())
+            });
+    }
+
+    fn open(&self) {
+        self.0.lock().1 = true;
+    }
+}
+
+/// A dead tunnel takes over a second to close. The window shows its overlay and schedules its
+/// retry meanwhile, after a loss and after an attempt that expired or failed, and only the end of
+/// the run waits.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_releases_forwards_off_the_window_thread() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    const TEST: &str = "window::tests::remote_recovery_releases_forwards_off_the_window_thread";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    let gate = TeardownGate::install(&mut window.app);
+    let assert_reconnecting = |window: &mut RemoteWindow, teardowns: usize| -> Instant {
+        gate.wait("the teardown to start", |(started, _)| {
+            *started == teardowns
+        });
+        assert!(window.app.recovering() && window.app.pending_switch.is_none());
+        assert!(window.overlay().is_some());
+        window
+            .app
+            .recovery
+            .as_ref()
+            .and_then(|recovery| recovery.reconnecting.as_ref()?.next_retry)
+            .expect("the next attempt is scheduled")
+    };
+    window.lose();
+    let mut retry = assert_reconnecting(&mut window, 1);
+    assert!(window.fixture.alive() && window.fixture.socket().exists());
+
+    let mut attempts = Vec::new();
+    for expires in [true, false] {
+        let (forward, prepared) = Fixture::start(TEST, Mode::Relay);
+        replacements.push(Ok(prepared));
+        window.tick(retry);
+        let mut peer = RemotePeer::new(forward.accept_peer());
+        peer.opened(&window.app.paints);
+        window.pump("the attempt to open", |app| {
+            app.pending_switch.as_ref().unwrap().opening.is_none()
+        });
+        if expires {
+            let deadline = window.app.pending_switch.as_ref().unwrap().deadline;
+            window.tick(deadline);
+        } else {
+            window
+                .app
+                .pending_failed(anyhow!("Broken pipe (os error 32)"), Instant::now());
+        }
+        retry = assert_reconnecting(&mut window, attempts.len() + 2);
+        assert!(forward.alive() && forward.socket().exists());
+        // The session heard the detach although the forward is still up.
+        while !matches!(peer.recv(), ClientToServerMsg::ClientExited) {}
+        attempts.push(forward);
+    }
+
+    let RemoteWindow {
+        mut app,
+        attachment,
+        worker,
+        fixture,
+        ..
+    } = window;
+    let opener = {
+        let (attachment, gate) = (attachment.clone(), gate.clone());
+        std::thread::spawn(move || {
+            // `finish_remote` begins with this.
+            while !attachment
+                .cancelled
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            gate.open();
+        })
+    };
+    app.finish_remote(&attachment, worker);
+    for forward in attempts.iter().chain([&fixture]) {
+        assert!(forward.reaped() && !forward.socket().exists());
+    }
+    opener.join().unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn remote_recovery_ignores_stale_traffic_and_superseded_attempts() {
@@ -10169,6 +10291,7 @@ fn remote_recovery_ignores_stale_traffic_and_superseded_attempts() {
     window.app.send(ClientToServerMsg::ClientExited).unwrap();
     window.app.take_write_loss(Instant::now());
     assert!(window.app.recovering());
+    window.app.teardowns.join();
     assert!(window.fixture.reaped());
     let before = window.app.state.screen().cell(0, 0).character();
     for _ in 0..3 {
@@ -10217,6 +10340,7 @@ fn remote_recovery_ignores_stale_traffic_and_superseded_attempts() {
     window.tick(deadline);
     assert!(window.app.pending_switch.is_none());
     assert!(window.app.switch_notice.is_none());
+    window.app.teardowns.join();
     assert!(
         superseded.reaped(),
         "the superseded attempt kept its forward"
@@ -10317,6 +10441,7 @@ fn remote_recovery_retries_with_the_shared_backoff() {
         anyhow!("confirm destination connection: Broken pipe (os error 32)"),
         Instant::now(),
     );
+    window.app.teardowns.join();
     assert!(unconfirmed.reaped());
     assert!(window.app.switch_notice.is_none());
     assert!(next_retry(&window).is_some());
@@ -10401,6 +10526,7 @@ fn remote_recovery_stops_on_a_partial_first_frame() {
         window.pump("the partial frame to fail", |app| {
             app.pending_switch.is_none()
         });
+        window.app.teardowns.join();
         assert!(partial.reaped());
         assert!(window.app.switch_notice.is_none());
         assert_stopped(&window.app, show_errors, "full first frame");
@@ -10592,6 +10718,7 @@ fn remote_recovery_stops_on_permanent_failures() {
     assert!(window.app.exit_requested);
     assert!(format!("{:#}", window.app.error.as_ref().unwrap())
         .contains("rejected native rendering: unsupported"));
+    window.app.teardowns.join();
     assert!(
         refusing.reaped(),
         "the refused replacement kept its forward"
@@ -10725,6 +10852,7 @@ fn remote_recovery_detects_suspend_but_not_throttling() {
         .recovery_tick(later, wall + throttled + Duration::from_secs(30));
     assert!(window.app.recovering());
     assert!(window.app.sender.is_none());
+    window.app.teardowns.join();
     assert!(window.fixture.reaped());
     window.finish();
 }
@@ -10760,6 +10888,7 @@ fn remote_recovery_turns_a_stalled_write_into_a_loss() {
     }
     window.app.recovery_tick(Instant::now(), SystemTime::now());
     assert!(window.app.recovering());
+    window.app.teardowns.join();
     assert!(window.fixture.reaped());
     window.finish();
 }
@@ -11592,6 +11721,7 @@ fn remote_recovery_expiry_never_adopts_a_published_opening_success() {
     assert!(window.app.recovering() && window.app.error.is_none());
     assert!(window.app.sender.is_none() && window.app.pending_switch.is_none());
     assert_ne!(window.app.connection_id, id);
+    window.app.teardowns.join();
     assert!(forward.reaped() && !forward.socket().exists());
     assert!(window.app.recovery_wake(now).is_some());
     window.finish();

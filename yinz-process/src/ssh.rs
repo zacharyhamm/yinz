@@ -1,9 +1,9 @@
 //! Owned OpenSSH command and Unix-socket forwarding lifecycle.
 use crate::pty_host::protocol::check_socket_path_length;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,6 +13,12 @@ const FORWARD_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const FORWARD_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const SSH_OUTPUT_CAPACITY: usize = 64 * 1024;
+/// How long a tunnel's helper may take to close its connection and exit once its stdin has ended.
+/// It gives up on a dead path after 1 s.
+const TUNNEL_CLOSE_LIMIT: Duration = Duration::from_millis(1500);
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// The line with which a client lets go of what a [`HeldSsh`] holds.
+const KEEP: &[u8] = b"keep\n";
 
 // Inventory is one JSON document, including saved and unavailable sessions that
 // callers may later filter. Bound its wire representation per SSH process.
@@ -33,14 +39,25 @@ impl std::fmt::Display for ResponseTooLarge {
 
 impl std::error::Error for ResponseTooLarge {}
 
-/// A live child process serving a local Unix socket that reaches one host. Dropping it kills
-/// and reaps the child and removes the socket.
+/// A live child process serving a local Unix socket that reaches one host. Dropping it ends
+/// and reaps the child, as its [`Teardown`] says, and removes the socket.
 pub struct HostForward {
     pub(crate) host: String,
     pub(crate) local_socket: PathBuf,
-    /// The child serving `local_socket`. OpenSSH is the only one production starts.
+    /// The child serving `local_socket`: OpenSSH, or the helper of a tunnel.
     pub(crate) ssh: Child,
     pub(crate) stderr: Option<SshOutputCapture>,
+    pub(crate) teardown: Teardown,
+}
+
+/// How a forward's child ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Teardown {
+    /// At once. The kernel closes what OpenSSH had open, and its peer notices.
+    Kill,
+    /// By the end of its stdin, and killed only if that takes longer than [`TUNNEL_CLOSE_LIMIT`].
+    /// Nothing tells a QUIC peer that a killed process is gone.
+    CloseStdin,
 }
 
 /// Whether a forward asks SSH to compress what it carries.
@@ -78,14 +95,7 @@ impl SshOutputCapture {
         mut pipe: impl Read + AsFd + Send + 'static,
         policy: CapturePolicy,
     ) -> Result<Self> {
-        use nix::fcntl::{fcntl, FcntlArg, OFlag};
-        let flags =
-            fcntl(pipe.as_fd(), FcntlArg::F_GETFL).context("failed to read SSH output flags")?;
-        fcntl(
-            pipe.as_fd(),
-            FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
-        )
-        .context("failed to make SSH output nonblocking")?;
+        set_nonblocking(&mut pipe, true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let overflow = Arc::new(AtomicBool::new(false));
@@ -185,6 +195,14 @@ impl Drop for SshOutputCapture {
 
 impl Drop for HostForward {
     fn drop(&mut self) {
+        if self.teardown == Teardown::CloseStdin {
+            drop(self.ssh.stdin.take());
+            let deadline = Instant::now() + TUNNEL_CLOSE_LIMIT;
+            while matches!(self.ssh.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(EXIT_POLL_INTERVAL);
+            }
+        }
+        // Without effect on a child that has been reaped.
         let _ = self.ssh.kill();
         let _ = self.ssh.wait();
         let _ = std::fs::remove_file(&self.local_socket);
@@ -382,6 +400,13 @@ impl HostForward {
         Ok(String::from_utf8_lossy(&output).trim().to_owned())
     }
 
+    /// The [`Self::diagnostics`] of a child that has reported a failure and is about to end by
+    /// itself, including what it writes as it does.
+    pub fn final_diagnostics(&mut self) -> Result<String> {
+        wait_exit(&mut self.ssh, None, Instant::now() + TUNNEL_CLOSE_LIMIT)?;
+        self.diagnostics()
+    }
+
     pub fn start(
         host: &str,
         options: &SshOptions,
@@ -459,7 +484,64 @@ impl HostForward {
     /// This returns before the child has bound the socket, so the caller waits for readiness.
     /// Teardown kills only this direct child: it must serve the socket itself, not from a
     /// descendant. Its stdin stays open until then and its stderr feeds [`Self::diagnostics`].
-    pub fn spawn_child(host: &str, mut command: Command, local_socket: &Path) -> Result<Self> {
+    pub fn spawn_child(host: &str, command: Command, local_socket: &Path) -> Result<Self> {
+        Self::spawn_owned(host, command, local_socket, Stdio::null(), Teardown::Kill)
+    }
+
+    /// Own `command` as the helper of a tunnel that serves `local_socket`, and wait for the first
+    /// line it reports.
+    ///
+    /// The helper gets `identity` as the first line of its stdin, which then stays open until
+    /// teardown. The identity holds a private key, so no error repeats it. Later lines are logged.
+    /// A helper that reports nothing by `deadline` or ends first is returned as well, so that the
+    /// caller can read its [`Self::diagnostics`]; only cancellation and local failures are errors.
+    pub fn start_tunnel(
+        host: &str,
+        command: Command,
+        local_socket: &Path,
+        identity: &str,
+        cancelled: Option<&AtomicBool>,
+        deadline: Instant,
+    ) -> Result<(Self, FirstLine)> {
+        check_cancelled(cancelled)?;
+        let mut tunnel = Self::spawn_owned(
+            host,
+            command,
+            local_socket,
+            Stdio::piped(),
+            Teardown::CloseStdin,
+        )?;
+        let stdin = tunnel
+            .ssh
+            .stdin
+            .as_mut()
+            .context("the tunnel's stdin was unavailable")?;
+        ignore_closed(
+            stdin
+                .write_all(identity.as_bytes())
+                .and_then(|()| stdin.write_all(b"\n")),
+        )
+        .context("pass the tunnel its identity")?;
+        let mut stdout = tunnel
+            .ssh
+            .stdout
+            .take()
+            .context("the tunnel's stdout was unavailable")?;
+        let first = FirstLine::read(&mut stdout, cancelled, deadline)
+            .context("read the tunnel's first status")?;
+        if matches!(first, FirstLine::Line(_)) {
+            log_tunnel_status(host.to_owned(), stdout)?;
+        }
+        Ok((tunnel, first))
+    }
+
+    fn spawn_owned(
+        host: &str,
+        mut command: Command,
+        local_socket: &Path,
+        stdout: Stdio,
+        teardown: Teardown,
+    ) -> Result<Self> {
         check_socket_path_length(local_socket, 0)?;
         match std::fs::symlink_metadata(local_socket) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
@@ -472,7 +554,7 @@ impl HostForward {
         let child = command
             // Child owns this open pipe until teardown, keeping the remote command alive.
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| {
@@ -490,6 +572,7 @@ impl HostForward {
             local_socket: local_socket.to_owned(),
             ssh: child,
             stderr: None,
+            teardown,
         };
         let stderr = forward
             .ssh
@@ -546,6 +629,224 @@ impl HostForward {
             std::thread::sleep(
                 FORWARD_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
             );
+        }
+    }
+}
+
+/// Drain a tunnel's stdout until it ends, because a full pipe would block the helper's only thread.
+fn log_tunnel_status(host: String, mut stdout: ChildStdout) -> Result<()> {
+    set_nonblocking(&mut stdout, false)?;
+    std::thread::Builder::new()
+        .name("tunnel-status".into())
+        .spawn(move || {
+            for status in BufReader::new(stdout).lines().map_while(Result::ok) {
+                match status.as_str() {
+                    "contact-lost" => log::warn!("the tunnel to {host} lost contact"),
+                    "contact-restored" => log::info!("the tunnel to {host} has contact again"),
+                    status => log::info!("the tunnel to {host} reported {status:?}"),
+                }
+            }
+        })
+        .context("start the tunnel's status reader")?;
+    Ok(())
+}
+
+/// What a child wrote to its stdout first.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FirstLine {
+    /// Without its line ending.
+    Line(String),
+    /// The output ended without a complete line; this is what there was.
+    Ended(String),
+    /// Neither happened by the deadline.
+    Expired,
+}
+
+impl FirstLine {
+    /// Several times what any child here writes in a line.
+    const LIMIT: usize = 8192;
+
+    /// Leaves everything after the line unread, and `pipe` nonblocking.
+    fn read(
+        pipe: &mut (impl Read + AsFd),
+        cancelled: Option<&AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self> {
+        set_nonblocking(pipe, true)?;
+        let text = |line: &[u8]| String::from_utf8_lossy(line).into_owned();
+        let mut line = Vec::new();
+        loop {
+            check_cancelled(cancelled)?;
+            // One byte at a time, so that nothing behind the line is lost.
+            let mut byte = [0];
+            match pipe.read(&mut byte) {
+                Ok(0) => return Ok(Self::Ended(text(&line))),
+                Ok(_) if byte == *b"\n" => return Ok(Self::Line(text(&line))),
+                Ok(_) => {
+                    anyhow::ensure!(line.len() < Self::LIMIT, "the first line is too long");
+                    line.extend(byte);
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {},
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(Self::Expired);
+                    }
+                    let mut ready = [nix::poll::PollFd::new(
+                        pipe.as_fd(),
+                        nix::poll::PollFlags::POLLIN,
+                    )];
+                    // At least 1 ms, so that the last wait does not spin.
+                    let wait = left.min(FORWARD_POLL_INTERVAL).as_millis().max(1) as u16;
+                    match nix::poll::poll(&mut ready, wait) {
+                        Ok(_) | Err(nix::errno::Errno::EINTR) => {},
+                        Err(error) => return Err(error).context("wait for the first line"),
+                    }
+                },
+                Err(error) => return Err(error).context("read the first line"),
+            }
+        }
+    }
+}
+
+fn set_nonblocking(pipe: &mut impl AsFd, nonblocking: bool) -> Result<()> {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    let flags = fcntl(pipe.as_fd(), FcntlArg::F_GETFL).context("failed to read pipe flags")?;
+    let mut flags = OFlag::from_bits_truncate(flags);
+    flags.set(OFlag::O_NONBLOCK, nonblocking);
+    fcntl(pipe.as_fd(), FcntlArg::F_SETFL(flags)).context("failed to set pipe flags")?;
+    Ok(())
+}
+
+/// A child that has already ended reads nothing. What it reported says why.
+fn ignore_closed(written: std::io::Result<()>) -> std::io::Result<()> {
+    match written {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        written => written,
+    }
+}
+
+/// A live `ssh` whose remote command started something on this client's behalf, reported it in one
+/// line, and holds it until the client says to keep it. Dropping this kills and reaps ssh. The
+/// remote command then reads the end of its input, and has to undo what it started.
+pub struct HeldSsh {
+    ssh: Child,
+    stdin: Option<ChildStdin>,
+    /// Open, so that a late remote write does not end ssh with an error.
+    _stdout: ChildStdout,
+    stderr: SshOutputCapture,
+}
+
+/// How the start of a [`HeldSsh`] ended.
+pub enum HeldStart {
+    /// The remote command holds what this line describes.
+    Holding(HeldSsh, String),
+    /// ssh ended without a complete line.
+    Exited(Output),
+}
+
+impl HeldSsh {
+    /// Run `command` until it writes a line or ends. It must pass `-o StdinNull=no`, or a user's
+    /// `StdinNull yes` would end the remote command's input at once.
+    pub fn start(
+        mut command: Command,
+        cancelled: Option<&AtomicBool>,
+        deadline: Instant,
+    ) -> Result<HeldStart> {
+        /// Reaps the child on every early return.
+        struct Owned(Option<Child>);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        check_cancelled(cancelled)?;
+        let mut owned = Owned(Some(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("failed to spawn the held ssh")?,
+        ));
+        let child = owned.0.as_mut().context("the held ssh is gone")?;
+        let stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().context("ssh stdout was unavailable")?;
+        let stderr = child.stderr.take().context("ssh stderr was unavailable")?;
+        let mut stderr = SshOutputCapture::new(stderr)?;
+        let expired = || anyhow!("timed out waiting for the remote command to answer over SSH");
+        match FirstLine::read(&mut stdout, cancelled, deadline)? {
+            FirstLine::Line(line) => Ok(HeldStart::Holding(
+                Self {
+                    ssh: owned.0.take().context("the held ssh is gone")?,
+                    stdin,
+                    _stdout: stdout,
+                    stderr,
+                },
+                line,
+            )),
+            FirstLine::Ended(output) => {
+                let status = wait_exit(child, cancelled, deadline)?.ok_or_else(expired)?;
+                Ok(HeldStart::Exited(Output {
+                    status,
+                    stdout: output.into_bytes(),
+                    stderr: stderr.finish().context("failed to collect ssh stderr")?,
+                }))
+            },
+            FirstLine::Expired => Err(expired()),
+        }
+    }
+
+    /// Tell the remote command to let go of what it holds and to end.
+    pub fn keep(&mut self) -> Result<()> {
+        let Some(mut stdin) = self.stdin.take() else {
+            return Ok(());
+        };
+        // A remote command from before this contract has already ended successfully.
+        ignore_closed(stdin.write_all(KEEP)).context("keep what the remote command holds")
+    }
+
+    /// Wait for a kept command to end. Anything but success is an error with what ssh reported.
+    pub fn finish(mut self, cancelled: Option<&AtomicBool>, deadline: Instant) -> Result<()> {
+        let status = wait_exit(&mut self.ssh, cancelled, deadline)?
+            .context("timed out waiting for the held SSH command to end")?;
+        if status.success() {
+            return Ok(());
+        }
+        let stderr = self
+            .stderr
+            .finish()
+            .context("failed to collect ssh stderr")?;
+        Err(anyhow!("{}", String::from_utf8_lossy(&stderr).trim()))
+            .with_context(|| format!("the held SSH command failed ({status})"))
+    }
+}
+
+impl Drop for HeldSsh {
+    fn drop(&mut self) {
+        // Without effect on a child that has been reaped.
+        let _ = self.ssh.kill();
+        let _ = self.ssh.wait();
+    }
+}
+
+/// None if `child` still runs at the deadline.
+fn wait_exit(
+    child: &mut Child,
+    cancelled: Option<&AtomicBool>,
+    deadline: Instant,
+) -> Result<Option<ExitStatus>> {
+    loop {
+        check_cancelled(cancelled)?;
+        match child.try_wait() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {},
+            Err(error) => return Err(error).context("wait for ssh"),
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) if Instant::now() >= deadline => return Ok(None),
+            Ok(None) => std::thread::sleep(EXIT_POLL_INTERVAL),
         }
     }
 }
