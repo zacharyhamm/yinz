@@ -61,6 +61,19 @@ pub(in crate::controller) struct ParkedPrompt {
     pub blocker: String,
 }
 
+impl ParkedPrompt {
+    fn resets_conversation(&self) -> bool {
+        self.web_command
+            && yinz_types::agent::control::web_slash_input(&self.kind, &self.prompt)
+                .is_ok_and(|(command, _)| resets_conversation(&command))
+    }
+}
+
+/// Whether a web slash command starts another conversation.
+pub(in crate::controller) fn resets_conversation(command: &[u8]) -> bool {
+    matches!(command, b"/clear" | b"/new" | b"/reset")
+}
+
 #[derive(Default)]
 pub(in crate::controller) struct ParkedQueue {
     prompts: std::collections::VecDeque<ParkedPrompt>,
@@ -71,11 +84,12 @@ pub(in crate::controller) struct ParkedQueue {
 }
 
 /// A prompt that still owns the pane's input before its acknowledgement, or a web command
-/// before its delivery. A conversation reset is never waited behind: once delivered it leaves
-/// nothing to release into but a different conversation.
+/// before its delivery. A conversation reset, from the web or not, is never waited behind: once
+/// delivered it leaves nothing to release into but a different conversation.
 fn live_prompt(pending: &Pending) -> bool {
     !pending.abandoned
         && !pending.clear
+        && !pending.command_resets
         && (pending.command || pending.prompt.is_some())
         && pending.not_ready_reason() == Some(NotReadyReason::PendingSubmission)
 }
@@ -130,6 +144,15 @@ impl super::AgentController {
                 unconfirmed: Some(old),
             })
         };
+        // A web reset may itself be held. A prompt queued after it would only be refused later.
+        if released.is_none()
+            && self
+                .agent_parked_prompts
+                .get(&pane)
+                .is_some_and(|queue| queue.prompts.iter().any(ParkedPrompt::resets_conversation))
+        {
+            return reject(NotReadyReason::PendingSubmission);
+        }
         let mut live_blocker = None;
         match status.not_ready_reason {
             Some(NotReadyReason::ClearingDraft) => {
@@ -278,7 +301,7 @@ impl super::AgentController {
         self.agent_draft_clears
             .get(&pane)
             .and_then(|operation| operation.prompt.as_ref())
-            .filter(|(pending, _, _)| !pending.clear)
+            .filter(|(pending, _, _)| !pending.clear && !pending.command_resets)
             .and_then(|(pending, _, _)| pending.submission_id.clone())
     }
 

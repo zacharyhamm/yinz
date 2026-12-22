@@ -652,6 +652,7 @@ impl super::AgentController {
                         queued: false,
                         submit_receipt: false,
                         waiting_report: None,
+                        command_resets: false,
                     });
                     return None;
                 }

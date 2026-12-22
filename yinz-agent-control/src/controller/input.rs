@@ -311,6 +311,10 @@ impl super::AgentController {
     ) -> yinz_runtime::errors::prelude::Result<()> {
         let revision = host.agent_input_revision(pane);
         let pre_submit_dialog = self.pi_pre_submit_dialog(pane, &status.agent);
+        // Text submitted to a working agent left the editor, whether or not it was taken up yet.
+        let steered = self.agent_controls.iter().any(|pending| {
+            pending.pane == pane && pending.awaits_take_up() && pending.input_revision == revision
+        });
         let dialog = ((startup && !(provisional && providers::muse_composer(host, pane, false)))
             || status.agent.state == AgentState::Waiting)
             && (self
@@ -319,6 +323,7 @@ impl super::AgentController {
                 .is_some_and(|lifecycle| lifecycle.input_revision == Some(revision))
                 || (startup && revision == 0)
                 || pre_submit_dialog
+                || steered
                 || self.agent_dialog_inputs.get(&pane).is_some_and(|input| {
                     input.kind == status.agent.kind
                         && input.conversation == status.agent.session_id
@@ -327,7 +332,7 @@ impl super::AgentController {
             && !self.agent_controls.iter().any(|pending| {
                 pending.pane == pane
                     && pending.prompt.as_ref().is_some_and(|prompt| {
-                        (!prompt.acknowledged() && !pre_submit_dialog)
+                        (!prompt.acknowledged() && !pre_submit_dialog && !pending.queued)
                             || pending.delivery.is_some()
                             || pending.enter_at.is_some()
                             || pending.input_revision != revision
@@ -754,6 +759,9 @@ impl super::AgentController {
             waiting_report: (status.agent.state == AgentState::Waiting)
                 .then(|| self.agent_lifecycle.get(&pane).map(|l| l.last_report))
                 .flatten(),
+            command_resets: command_input
+                .as_ref()
+                .is_some_and(|(command, _)| super::parked::resets_conversation(command)),
         };
         // Expose Claude's slash command before its arguments can collapse into a chip,
         // and type Codex's `/new`: a pasted command is draft text, not a command.

@@ -24178,3 +24178,147 @@ fn a_command_taken_up_mid_turn_does_not_interrupt_an_accepted_prompt() {
         );
     }
 }
+
+#[test]
+fn no_prompt_is_held_behind_a_web_command_that_resets_the_conversation() {
+    for (kind, reset) in [("claude", "/clear"), ("codex", "/new"), ("pi", "/new")] {
+        // Empty and filled editors take different paths to delivery.
+        for draft in ["", "draft"] {
+            let (mut screen, messages, writes) = working(kind);
+            working_frame(&mut screen, kind, draft);
+            let now = Instant::now();
+            for (id, text, client) in [("one", reset, 1), ("two", "next", 2)] {
+                screen.agent_control_at(
+                    web_prompt(kind, id, text),
+                    crate::screen::agent_control::Reply::Client(ClientId::new(client)),
+                    now,
+                );
+            }
+            let refused = replies(&messages, ClientId::new(2)).pop();
+            let refused = refused.unwrap_or_else(|| panic!("held: {kind} {draft:?}"));
+            assert_eq!(refused.outcome, AgentOutcome::Rejected, "{kind} {draft:?}");
+            let mut written = finish_paste(&writes);
+            // The drawn draft never changes, so Claude's is killed as often as Yinz allows.
+            for step in 1..=60 {
+                screen.refresh_agent_controls_at(now + Duration::from_millis(step * 250));
+                written.extend(finish_paste(&writes));
+            }
+            assert_eq!(
+                replies(&messages, ClientId::new(1)).pop().unwrap().outcome,
+                AgentOutcome::CommandSent,
+                "{kind} {draft:?}"
+            );
+            assert!(
+                written.ends_with(format!("{reset}\r").as_bytes()),
+                "{kind} {draft:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_later_turn_resolves_an_interrupted_one() {
+    let (mut screen, messages, writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    screen.agent_control_with_clear(text_prompt("one", "first", true), CLIENT, &writes);
+    finish_paste(&writes);
+    let turn = |name: &str, text: Option<&str>, turn: &str| {
+        with_fields(&hook(name), json!({ "prompt": text, "turn_id": turn }))
+    };
+    report(&mut screen, turn("UserPromptSubmit", Some("first"), "a"));
+    report(&mut screen, turn("Interrupt", None, "a"));
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::Interrupted
+    );
+    assert_eq!(
+        screen.agent_status_for_test().not_ready_reason,
+        Some(NotReadyReason::UnresolvedTurn)
+    );
+    screen.agent_control_with_clear(text_prompt("two", "second", true), CLIENT, &writes);
+    finish_paste(&writes);
+    report(&mut screen, turn("UserPromptSubmit", Some("second"), "b"));
+    report(&mut screen, turn("Stop", None, "b"));
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::Completed
+    );
+    assert_eq!(screen.agent_status_for_test().not_ready_reason, None);
+    screen.agent_control(wait(AgentState::Idle), CLIENT);
+    screen.refresh_agent_controls();
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::Ok
+    );
+}
+
+#[test]
+fn no_prompt_is_held_behind_a_web_reset_that_is_itself_held() {
+    for (kind, reset) in [("claude", "/clear"), ("codex", "/new"), ("pi", "/new")] {
+        let (mut screen, messages, writes) = working(kind);
+        let now = Instant::now();
+        for (id, text, client) in [("one", "first", 1), ("two", reset, 2), ("three", "next", 3)] {
+            screen.agent_control_at(
+                web_prompt(kind, id, text),
+                crate::screen::agent_control::Reply::Client(ClientId::new(client)),
+                now,
+            );
+        }
+        assert!(replies(&messages, ClientId::new(2)).is_empty(), "{kind}");
+        let refused = replies(&messages, ClientId::new(3)).pop();
+        let refused = refused.unwrap_or_else(|| panic!("held: {kind}"));
+        assert_eq!(refused.outcome, AgentOutcome::Rejected, "{kind}");
+        let mut written = finish_paste(&writes);
+        for step in 1..=60 {
+            screen.refresh_agent_controls_at(now + Duration::from_millis(step * 250));
+            written.extend(finish_paste(&writes));
+        }
+        assert_eq!(
+            replies(&messages, ClientId::new(2)).pop().unwrap().outcome,
+            AgentOutcome::CommandSent,
+            "{kind}"
+        );
+        assert!(written.ends_with(format!("{reset}\r").as_bytes()), "{kind}");
+    }
+}
+
+#[test]
+fn a_dialog_answer_is_recorded_beside_an_unacknowledged_steer() {
+    for kind in ["claude", "codex", "pi", "muse", "agy"] {
+        for steered in [false, true] {
+            let (mut screen, messages, writes) = setup(kind);
+            report_kind(&mut screen, kind, hook("SessionStart"));
+            working_frame(&mut screen, kind, "");
+            let (_, _) = steer(
+                &mut screen,
+                &messages,
+                &writes,
+                web_prompt(kind, "work", "task"),
+            );
+            report_kind(&mut screen, kind, submit_hook("task", "running"));
+            assert_eq!(pane_state(&screen), AgentState::Busy, "{kind}");
+            if steered {
+                let (answer, _) = steer(
+                    &mut screen,
+                    &messages,
+                    &writes,
+                    web_prompt(kind, "steer", "also"),
+                );
+                assert_eq!(answer.unwrap().outcome, AgentOutcome::Steered, "{kind}");
+            }
+            report_kind(&mut screen, kind, opened_dialog(kind));
+            assert_eq!(pane_state(&screen), AgentState::Waiting, "{kind}");
+            screen.agent_control(send_keys(vec![BareKey::Enter]), CLIENT);
+            assert_eq!(
+                replies(&messages, CLIENT).pop().unwrap().outcome,
+                AgentOutcome::Ok
+            );
+            screen.agent_control(wait(AgentState::Idle), CLIENT);
+            screen.refresh_agent_controls();
+            assert!(
+                replies(&messages, CLIENT).is_empty(),
+                "{kind} steered={steered}: the answered dialog must not end the wait"
+            );
+        }
+    }
+}

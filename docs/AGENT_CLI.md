@@ -518,7 +518,7 @@ When several conditions block readiness, the first matching reason applies:
 | `not_idle` | The agent is waiting or exited, or it is a busy agent from a plugin provider. Built-in agents stay ready while busy |
 | `pending_submission` | An earlier submission still owns the input and has not been acknowledged. A prompt sent now waits behind a live submission; an unconfirmed one does not block different text (see [Unconfirmed and held submissions](#unconfirmed-and-held-submissions)) |
 | `clearing_draft` | Draft clearing owns the composer until verification or queued writes finish |
-| `unresolved_turn` | The agent is idle, but an accepted turn ended without a confirmed outcome. A prompt is still accepted; recover only to clear the record, after the agent has stopped and its draft is empty |
+| `unresolved_turn` | The agent is idle, but an accepted turn ended without a confirmed outcome. A prompt is still accepted, and starting its turn clears the record of an interrupted one. Otherwise recover after the agent has stopped and its draft is empty |
 | `unconsumed_input` | Input consumption is unknown. An explicit prompt clears it before delivery, and `close-completed` discards it; neither needs recovery |
 
 A ready agent has no reason (`null` in JSON). Older responses without the field
@@ -935,8 +935,8 @@ timeout and all checks run again. A held prompt is refused with
 A retry with the same submission ID takes over the held prompt's reply; the earlier
 caller is told it was replaced. If the caller disconnects, its held prompts are
 dropped unsent. Web slash commands are held like prompts. Conversation resets sent
-with `agent prompt` are never held and need an idle agent, and no prompt is held
-behind one: it is refused at once.
+with `agent prompt` are never held and need an idle agent. No prompt is held
+behind a reset, including a web `/clear`, `/new` or `/reset`: it is refused at once.
 
 Codex's bridge observes the final `turn/completed` notification with status `failed`
 and reports it through the existing `StopFailure` lifecycle path.

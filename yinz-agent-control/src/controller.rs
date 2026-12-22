@@ -226,6 +226,9 @@ struct Pending {
     /// Admitted during a wait that left the prompt editor usable: the report that began it.
     /// A later report may have opened a dialog, which must never receive the submit key.
     waiting_report: Option<Instant>,
+    /// A web command that starts another conversation. Unlike `clear`, only its delivery is
+    /// observed.
+    command_resets: bool,
 }
 
 impl Pending {

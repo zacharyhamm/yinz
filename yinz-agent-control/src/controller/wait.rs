@@ -280,6 +280,11 @@ impl super::AgentController {
                         };
                         match submit {
                             Err(error) => {
+                                // The text is still in the editor; nothing was submitted.
+                                pending.queued = false;
+                                if std::mem::take(&mut pending.submit_receipt) {
+                                    pending.delivery = None;
+                                }
                                 delivery_error = Some(error.to_string());
                                 outcome = Some(AgentOutcome::Failed);
                             },
@@ -496,6 +501,23 @@ impl super::AgentController {
         for mut pending in std::mem::take(&mut self.agent_controls) {
             if pending.pane != pane || pending.command {
                 keep.push(pending);
+                continue;
+            }
+            // A later turn proves that the agent left this one, whose result is already
+            // recorded. Keeping the claim would leave the agent unresolved for good.
+            if parent
+                && event.hook == "UserPromptSubmit"
+                && pending.abandoned
+                && pending.delivery.is_none()
+                && pending.prompt.as_ref().is_some_and(|prompt| {
+                    prompt.acknowledged() && hook.is_some_and(|hook| !prompt.acknowledges(hook))
+                })
+                && pending
+                    .submission_id
+                    .as_deref()
+                    .and_then(|id| self.submission(pane, id))
+                    .is_some_and(|submission| submission.result.is_some())
+            {
                 continue;
             }
             // Queued text is taken up in order: only the oldest match owns a submit, and a
@@ -855,6 +877,7 @@ impl super::AgentController {
             queued: false,
             submit_receipt: false,
             waiting_report: None,
+            command_resets: false,
         });
         Some(Completion::Refresh)
     }
@@ -910,6 +933,7 @@ impl super::AgentController {
             queued: false,
             submit_receipt: false,
             waiting_report: None,
+            command_resets: false,
         });
         Some(Completion::Refresh)
     }

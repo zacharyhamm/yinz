@@ -28,6 +28,7 @@ struct RecordingHost {
     input_revision: u64,
     reject_preparation: bool,
     reject_application: bool,
+    reject_keys: bool,
     trace: RefCell<Vec<&'static str>>,
     replies: RefCell<Vec<AgentResponse>>,
     events: RefCell<Vec<serde_json::Value>>,
@@ -67,6 +68,7 @@ impl RecordingHost {
             input_revision: 4,
             reject_preparation: false,
             reject_application: false,
+            reject_keys: false,
             trace: Default::default(),
             replies: Default::default(),
             events: Default::default(),
@@ -317,6 +319,9 @@ impl AgentHost for RecordingHost {
     ) -> yinz_runtime::errors::prelude::Result<()> {
         assert!(self.live_input);
         self.trace.borrow_mut().push("write_key");
+        if self.reject_keys {
+            return Err(yinz_runtime::errors::prelude::anyhow!("test writer closed"));
+        }
         self.input_revision += 1;
         Ok(())
     }
@@ -1494,4 +1499,53 @@ fn prompt_preparation_pins_the_provider_before_command_detection() {
         .contains("command input"));
     assert!(host.writes.is_empty());
     provider::unregister_owner(owner);
+}
+
+#[test]
+fn a_prompt_whose_submit_key_cannot_be_written_is_not_queued() {
+    use std::time::Duration;
+    for accept_steered in [false, true] {
+        let mut agents = AgentController::default();
+        let mut host = RecordingHost::new();
+        host.live_input = true;
+        host.input_revision = 0;
+        host.current.kind = "codex".into();
+        host.current.state = AgentState::Busy;
+        let pane = host.pane;
+        let start = hook("SessionStart");
+        let event = super::AgentEvent::from_hook(
+            "codex",
+            TerminalId::new(7),
+            &start,
+            serde_json::to_string(&start).unwrap(),
+        );
+        agents.observe_control_hook(&host, &event, Some(&start));
+        let now = Instant::now();
+        agents.handle(
+            &mut host,
+            AgentRequest::Prompt {
+                pane_id: pane,
+                expected_session_id: Some("old".into()),
+                prompt: "review".into(),
+                preserve_draft: false,
+                submission_id: Some("work".into()),
+                wait: false,
+                timeout_ms: 30000,
+                accept_steered,
+            },
+            Reply::Client(ClientId::new(1)),
+            now,
+        );
+        host.reject_keys = true;
+        for offset in 1..=3 {
+            agents.advance_pending_controls(&mut host, now + Duration::from_secs(offset));
+        }
+        assert_eq!(
+            host.replies.borrow().last().unwrap().outcome,
+            AgentOutcome::Failed
+        );
+        assert!(!agents.agent_controls[0].queued);
+        assert!(agents.agent_controls[0].unconfirmed());
+        assert!(!agents.submission(pane, "work").unwrap().steered);
+    }
 }
