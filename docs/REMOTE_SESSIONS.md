@@ -275,12 +275,15 @@ Attaching to HOST through SSH forwarding instead of the QUIC tunnel: REASON
 ```
 
 With `remote_transport "ssh"` there is neither line. While a window uses the tunnel, its machine has a
-process with the argument `remote-tunnel`, and the host has a detached one with `remote-relay`:
+process with the argument `remote-tunnel`, and the host has a detached one with `remote-relay`. On Linux:
 
 ```sh
 pgrep -af remote-tunnel                          # on the window's machine
 ssh HOST "pgrep -af 'remote-relay --detached'"   # on the host; also lists this command's own shell
 ```
+
+For a machine that runs macOS, replace `-af` with `-fl`. This follows the macOS manual page and has not
+been run on a Mac. The client log lines are the same on both systems.
 
 #### Hosts behind ProxyJump
 
@@ -396,9 +399,9 @@ drops the UDP packets, the window uses SSH after about 3 seconds, and the
 
 **Tailscale SSH check mode.** An SSH rule with `"action": "check"` makes you
 [reauthenticate in a browser](https://tailscale.com/kb/1193/tailscale-ssh) from time to time. Yinz runs
-SSH without prompts and does not show the URL for that check. The window waits, then reports a
-timeout: after about 10 seconds if you named no session, or up to 85 seconds if you did. A reconnect
-that needs the check times out and retries in the same way.
+SSH without prompts and does not show the URL for that check. The window waits, then reports
+`timed out waiting for the bootstrap ssh`: after about 10 seconds if you named no session, or about
+60 seconds if you did. A reconnect that needs the check times out and retries in the same way.
 
 - Run `ssh HOST` in a terminal first and complete the check. Connections then pass until `checkPeriod`
   ends, 12 hours by default.
@@ -445,6 +448,7 @@ Retries continue indefinitely for connection refusals, network failures, timeout
 | --- | --- |
 | Compatibility mismatch | Install matching Yinz versions on both machines. The error reports this machine's Yinz, contract, and bootstrap versions, and the peer's when it can report them. An older peer without bootstrap versioning is named as such. |
 | Authentication or host-key failure | Verify `ssh HOST yinz --version` with the same account and SSH configuration. |
+| `timed out waiting for the bootstrap ssh` | SSH did not finish in time. Run `ssh HOST yinz --version` in a terminal to see what it waits for. If it shows a URL, complete the check there; see [Tailscale SSH check mode](#tailscale). |
 | Remote Yinz missing | Add the remote Yinz installation to the noninteractive SSH command's `PATH`. |
 | Session missing | Check the name. To explicitly create or resurrect it, start a new attachment with `--create`; recovery never does this. |
 | Session unresponsive | Inspect the server on the remote host. Yinz will not replace its socket. |
