@@ -163,8 +163,13 @@ impl Auth {
             {
                 hook();
             }
-            let Ok(_lock) = password::lock(&auth.data_dir.join("web")) else {
-                return AuthResponse::error(503, "session_store_unavailable");
+            let _lock = match password::lock(&auth.data_dir.join("web")) {
+                Ok(lock) => lock,
+                // The store is fine, only in use. Trying again is enough.
+                Err(error) if password::is_lock_timeout(&error) => {
+                    return AuthResponse::error(503, "session_store_busy");
+                },
+                Err(_) => return AuthResponse::error(503, "session_store_unavailable"),
             };
             let password::PasswordState::Ready(current) = password::read_state(&auth.data_dir)
             else {

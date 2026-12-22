@@ -769,17 +769,26 @@ async fn rename_during_activation_refreshes_initial_record() {
     assert_no_records(temp.path());
 }
 
-/// Waits for the serving loop's next checks of its state, each of which activates the backend.
-async fn checks(server: &WebServer, backend: &Fake, count: usize) {
-    let wanted = backend.activations.load(Ordering::SeqCst) + count;
+/// Waits for a refresh other than `previous` to finish writing its file, and returns the file's
+/// name. The refresh then holds the file until it has the web lock or gives up.
+async fn staged_refresh(server: &WebServer, dir: &Path, previous: Option<&str>) -> String {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut tick = tokio::time::interval(Duration::from_millis(10));
-        while backend.activations.load(Ordering::SeqCst) < wanted {
+        loop {
             tick.tick().await;
+            for entry in std::fs::read_dir(dir.join("web/listeners")).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                let complete = std::fs::read(entry.path())
+                    .is_ok_and(|bytes| serde_json::from_slice::<ListenerRecord>(&bytes).is_ok());
+                if complete && !name.ends_with(".json") && previous != Some(name.as_str()) {
+                    return name;
+                }
+            }
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("the listener stopped its checks: {:?}", server.status()));
+    .unwrap_or_else(|_| panic!("no refresh was staged: {:?}", server.status()))
 }
 
 /// Another process, or a login whose disk sync is slow, can hold the web lock past its deadline.
@@ -800,15 +809,10 @@ async fn a_record_refresh_that_cannot_lock_keeps_serving_and_is_retried() {
     let web = temp.path().join("web");
     let lock = crate::auth::password::lock(&web).unwrap();
     *backend.name.write().unwrap() = "renamed".into();
-    // The first check can have read the old name. The second starts the refresh.
-    checks(&server, &backend, 2).await;
-    // Started after the refresh, so the refresh has given up as well once this has.
-    let refused = tokio::task::spawn_blocking(move || crate::auth::password::lock(&web))
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert!(is_lock_timeout(&refused), "{refused:#}");
-    checks(&server, &backend, 2).await;
+    // The file is written although the lock is held, so its sync delays nobody else.
+    let refused = staged_refresh(&server, temp.path(), None).await;
+    // At most one refresh runs, so a second one means that the first has given up.
+    staged_refresh(&server, temp.path(), Some(&refused)).await;
     assert_eq!(server.status(), WebStatus::Serving { addr });
     keepalive.write_all(HEALTH).await.unwrap();
     assert!(read_reply(&mut keepalive).await.contains("200 OK"));

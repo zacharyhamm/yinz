@@ -1,6 +1,6 @@
 // Entry point for `/login`: native password login through fetch (never a native
-// form submission). The password is cleared after every attempt and is never
-// logged, stored or placed in a URL.
+// form submission). The password is cleared after every attempt, except when the
+// host was too busy to finish one, and is never logged, stored or placed in a URL.
 import {
   readBootstrapConfig, safeStorage, createTokenStore, createApi, describeError, takeReturn, takeNotice, setNotice,
 } from './api.js';
@@ -57,6 +57,7 @@ const LOGIN_TEXT = {
   invalid_credentials: 'Wrong password.',
   invalid_request: 'The sign-in request was rejected. Check the password and device label.',
   no_password: 'No web password is set. Run `yinz set-password` on the host.',
+  session_store_busy: 'The host is busy. Try again.',
   session_store_unavailable: 'The host session store is unavailable. Run `yinz set-password --revoke-sessions` on the host.',
   unauthenticated: 'Sign in again.',
 };
@@ -82,6 +83,8 @@ async function signIn(event) {
   setBusy(true);
   show('Signing in…');
   const result = await api.post('/api/login', body, { auth: false });
+  // A busy host said nothing about the password, so it need not be typed again.
+  if (!result.ok && result.code === 'session_store_busy' && !password.value) password.value = body.password;
   body.password = '';
   setBusy(false);
   if (!result.ok) {

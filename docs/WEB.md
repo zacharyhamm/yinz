@@ -227,6 +227,8 @@ return `401 invalid_credentials`. Missing/malformed/revoked bearer tokens return
 returns `503 no_password`. Unsafe, corrupt or unsupported session stores fail
 closed with `503 session_store_unavailable` and are not overwritten by login.
 Recover with `set-password --revoke-sessions`, setting a new password, or clearing.
+Login returns `503 session_store_busy` when another task or process keeps the store
+locked for two seconds. Nothing is wrong with the store: send the login again.
 Policy, body and transport failures keep their `400/403/408/413/415` codes.
 
 Random 256-bit tokens are never stored: `web/sessions.json` holds SHA-256 hashes
@@ -777,7 +779,8 @@ tab. Signing in removes the token from the other store. If `localStorage`
 refuses the token, the app falls back to `sessionStorage` and says that the
 device will not be remembered. If neither store works, the app revokes the new
 session and asks you to allow site data. A `429` or `503` with `Retry-After`
-disables **Sign in** and shows a countdown.
+disables **Sign in** and shows a countdown. If the host is too busy to finish a
+sign-in, the page says so and keeps the password in the field for another try.
 
 The token is sent only as an `Authorization: Bearer` header to same-origin
 paths. It never appears in a URL, page markup or log. Any `401` clears the
@@ -1056,7 +1059,7 @@ are recorded in the implementation evidence, not here.
 | Builtin loading | `cargo x test -p yinz-plugin-host -E 'test(migrated_builtins_load_through_the_real_host_dispatcher)'` | Host dispatcher publishing the installed `web` tree | No listener |
 | Static tree | `cargo x test -p yinz --bin yinz -E 'test(/web_tests::/)'` | Shipped `web/static` files: installation, served-file allowlist and limits, page and manifest references, import graph, vendor provenance and digests, the single HTML sink, CSP-safe templates | — |
 | Retained builtin assets | `cargo x test -p yinz-runtime -E 'test(nested_static_assets_survive_exchange_without_unserved_records)'` | Nested `web/static` files across installation exchange | Temporary data directory |
-| Frontend logic | `node --test yinz-builtins/src/unit/web/{api,section,timeline,submission,push}.test.mjs` | `api.js`, `app-route.js`, `section-host.js`, `timeline.js`, `submission.js`, `push.js` | Injected fetch, storage, clocks, timers and section modules |
+| Frontend logic | `node --test yinz-builtins/src/unit/web/{api,login,section,timeline,submission,push}.test.mjs` | `api.js`, `login.js`, `app-route.js`, `section-host.js`, `timeline.js`, `submission.js`, `push.js` | Injected fetch, storage, clocks, timers and section modules |
 | Plugin sections | `cargo x integration-test -E 'test(web_sections_)' -j 16` | Listener, auth, plugin host and the SDK sections peer: sections bootstrap, nested `/static/plugins/` assets, authenticated section route, unchanged CSP | Fake PTY |
 | Production HTTP | `cargo x integration-test -E 'test(web_builtin_production_http)' -j 16` | Listener, password and bearer auth, plugin host, the default builtin from this checkout in its own process, real terminals | Scripted shell |
 | Clean and stale installations | `cargo x integration-test -E 'test(/web_builtin_(clean_install_without_scheme\|ignores_stale_scheme)/)' -j 16` | Default app without Scheme files, and beside a stale `web.scm` | Scripted shell |

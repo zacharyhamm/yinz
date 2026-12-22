@@ -1,5 +1,7 @@
 //! Private listener records, ownership-safe updates and bounded local status probes.
-use crate::auth::password::{atomic_write, lock, private_dir, random_id, sync_dir};
+use crate::auth::password::{
+    atomic_write, lock, private_dir, publish_staged, random_id, stage, sync_dir,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::OpenOptions,
@@ -71,7 +73,9 @@ impl OwnedRecord {
             reservation: Some((metadata.dev(), metadata.ino())),
             startup_config,
         };
-        let published = owned.refresh_locked(session, application);
+        let published = owned
+            .encode(session, application)
+            .and_then(|bytes| atomic_write(&owned.dir, &owned.name, &bytes));
         drop(_lock);
         published?;
         // After publication the reservation inode can be reused.
@@ -91,18 +95,19 @@ impl OwnedRecord {
         session: String,
         application: Option<yinz_types::web::ApplicationStatus>,
     ) -> Result<()> {
-        let _lock = lock(
+        // Sign-ins wait for the web lock, so a slow disk sync must not run while it is held.
+        let staged = stage(&self.dir, &self.encode(session, application)?)?;
+        let lock = lock(
             self.dir
                 .parent()
                 .ok_or_else(|| anyhow!("missing web directory"))?,
         )?;
-        self.refresh_locked(session, application)
+        self.check_owned()?;
+        publish_staged(staged, &self.dir, &self.name)?;
+        drop(lock);
+        sync_dir(&self.dir)
     }
-    fn refresh_locked(
-        &self,
-        session: String,
-        application: Option<yinz_types::web::ApplicationStatus>,
-    ) -> Result<()> {
+    fn check_owned(&self) -> Result<()> {
         let path = self.dir.join(&self.name);
         let metadata = std::fs::symlink_metadata(&path).context("inspect listener ownership")?;
         if Some((metadata.dev(), metadata.ino())) != self.reservation {
@@ -111,6 +116,13 @@ impl OwnedRecord {
                 bail!("listener record ownership changed");
             }
         }
+        Ok(())
+    }
+    fn encode(
+        &self,
+        session: String,
+        application: Option<yinz_types::web::ApplicationStatus>,
+    ) -> Result<Vec<u8>> {
         let record = ListenerRecord {
             version: 1,
             pid: std::process::id(),
@@ -124,7 +136,7 @@ impl OwnedRecord {
         if bytes.len() > 65536 {
             bail!("listener record exceeds 65536 bytes");
         }
-        atomic_write(&self.dir, &self.name, &bytes)
+        Ok(bytes)
     }
 }
 impl Drop for OwnedRecord {

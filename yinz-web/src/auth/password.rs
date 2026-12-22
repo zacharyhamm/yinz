@@ -102,16 +102,27 @@ pub(crate) fn is_lock_timeout(error: &anyError) -> bool {
 }
 
 pub(crate) fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    publish_staged(stage(dir, bytes)?, dir, name)?;
+    sync_dir(dir)
+}
+
+/// Writes and syncs a private temporary file in `dir`, ready for `publish_staged`.
+pub(crate) fn stage(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let mut temp = tempfile::NamedTempFile::new_in(dir).context("create private temporary file")?;
     temp.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o600))
         .context("set private file permissions")?;
     temp.write_all(bytes).context("write private file")?;
     temp.as_file().sync_all().context("sync private file")?;
+    Ok(temp)
+}
+
+/// Renames a staged file into place. The caller syncs `dir` afterwards.
+pub(crate) fn publish_staged(temp: tempfile::NamedTempFile, dir: &Path, name: &str) -> Result<()> {
     temp.persist(dir.join(name))
         .map_err(|e| e.error)
         .context("publish private file")?;
-    sync_dir(dir)
+    Ok(())
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {

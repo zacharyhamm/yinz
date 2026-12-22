@@ -95,6 +95,26 @@ async fn strict_dto_and_store_errors_are_sanitized() {
     assert_eq!(r.json["error"]["code"], "session_store_unavailable");
     assert!(!r.json.to_string().contains("private corrupt"));
 }
+#[tokio::test]
+async fn a_held_lock_asks_for_another_login_but_an_unsafe_store_does_not() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, a) = fixture();
+    let web = t.path().join("web");
+    let lock = password::lock(&web).unwrap();
+    let r = login(&a, GOOD).await;
+    assert_eq!(r.status, 503);
+    assert_eq!(r.json["error"]["code"], "session_store_busy");
+    // Still held, but now the lock file itself cannot be trusted.
+    lock.set_permissions(std::fs::Permissions::from_mode(0o644))
+        .unwrap();
+    let r = login(&a, GOOD).await;
+    assert_eq!(r.status, 503);
+    assert_eq!(r.json["error"]["code"], "session_store_unavailable");
+    lock.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    drop(lock);
+    assert_eq!(login(&a, GOOD).await.status, 200);
+}
 // Use an explicit gate rather than the speed of Argon2 to control cancellation and queueing.
 fn gated(
     a: &Arc<Auth>,

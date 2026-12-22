@@ -95,7 +95,7 @@ The frontend's DOM-free modules have Node tests with injected fetch, storage,
 clocks and timers. They need no installed packages:
 
 ```sh
-node --test yinz-builtins/src/unit/web/{api,section,timeline,submission,push}.test.mjs
+node --test yinz-builtins/src/unit/web/{api,login,section,timeline,submission,push}.test.mjs
 ```
 
 To inspect reconstructed terminal cells and the next PTY update with the vendored xterm, run the Node-backed pane test:
