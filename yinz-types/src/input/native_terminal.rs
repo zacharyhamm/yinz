@@ -47,6 +47,17 @@ pub enum PaddingColor {
     Extend,
 }
 
+/// How a native remote window reaches its host. Unset means [`RemoteTransport::Ssh`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTransport {
+    /// A forward over the SSH connection.
+    #[default]
+    Ssh,
+    /// Accepted and carried, but nothing acts on it yet: connections still use SSH.
+    Quic,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalConfig {
@@ -131,6 +142,12 @@ pub struct TerminalConfig {
     /// window process; unset means `false`, see
     /// [`TerminalConfig::clipboard_publisher_enabled`]. Accepted and ignored elsewhere.
     pub clipboard_publisher: Option<bool>,
+    /// The transport of native remote windows, read on the window's machine; unset means
+    /// [`RemoteTransport::Ssh`], see [`TerminalConfig::remote_transport_or_default`].
+    /// Skipped when unset, so a native resume record without it keeps its bytes and an
+    /// image that predates the setting still reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_transport: Option<RemoteTransport>,
 }
 
 /// The scroll animation length when `scroll_animation_duration` is unset.
@@ -181,6 +198,11 @@ impl TerminalConfig {
     /// Whether copies use the separate Linux clipboard publisher; unset means `false`.
     pub fn clipboard_publisher_enabled(&self) -> bool {
         self.clipboard_publisher.unwrap_or(false)
+    }
+
+    /// The effective remote transport; unset means [`RemoteTransport::Ssh`].
+    pub fn remote_transport_or_default(&self) -> RemoteTransport {
+        self.remote_transport.unwrap_or_default()
     }
 
     /// The effective blur request; unset means `false`.

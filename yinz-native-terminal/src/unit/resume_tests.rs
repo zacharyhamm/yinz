@@ -574,15 +574,17 @@ fn native_resume_bound_writer_sheds_an_oversized_observation() {
     assert_eq!(decoded.clipboard_lease, lease);
 }
 
-/// A remote window's record (#260): the host and SSH environment its successor reattaches
-/// with, validated as the launcher validates them, and admitted only on the bound path.
+/// A remote window's record (#260): the host and remote settings its successor reattaches with, validated as the launcher validates them, and admitted only on the bound path.
 fn remote() -> NativeResume {
     let mut state = fixture();
     state.remote = Some(crate::resume::RemoteResumeTarget::new(
         "box.example".into(),
-        yinz_types::envs::EnvironmentVariables::from_data(
-            [("SSH_AUTH_SOCK".into(), "/agent.sock".into())].into(),
-        ),
+        crate::remote::RemoteSettings {
+            env: yinz_types::envs::EnvironmentVariables::from_data(
+                [("SSH_AUTH_SOCK".into(), "/agent.sock".into())].into(),
+            ),
+            ..Default::default()
+        },
     ));
     state
 }
@@ -622,6 +624,40 @@ fn native_resume_remote_target_validates_its_host_name_and_revision() {
     let mut extra = serde_json::to_value(remote()).unwrap();
     extra["remote"]["port"] = 22.into();
     assert!(serde_json::from_value::<NativeResume>(extra).is_err());
+}
+
+/// The captured transport survives the record. ssh is left out of the target, so a window that
+/// never set the key writes a record an image without the setting accepts, and that image's
+/// target decodes as ssh. An explicit value stays in `settings`, which such an image refuses.
+#[test]
+fn native_resume_remote_transport_is_recorded_and_defaults_to_ssh() {
+    use yinz_types::input::native_terminal::RemoteTransport;
+    let decode = |value: &serde_json::Value| serde_json::from_value::<NativeResume>(value.clone());
+
+    let unset = serde_json::to_value(remote()).unwrap();
+    let mut keys: Vec<_> = unset["remote"].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["env", "host", "revision"]);
+    assert!(unset["settings"].get("remote_transport").is_none());
+    let decoded = decode(&unset).unwrap();
+    assert_eq!(decoded.remote.unwrap().transport, RemoteTransport::Ssh);
+
+    let mut quic = remote();
+    quic.remote.as_mut().unwrap().transport = RemoteTransport::Quic;
+    let mut value = serde_json::to_value(&quic).unwrap();
+    assert_eq!(value["remote"]["transport"], "quic");
+    assert_eq!(value["remote"]["revision"], 1);
+    let decoded = decode(&value).unwrap();
+    decoded.validate().unwrap();
+    assert_eq!(decoded.remote.unwrap().transport, RemoteTransport::Quic);
+    value["remote"]["transport"] = "tcp".into();
+    assert!(decode(&value).is_err());
+
+    let mut explicit = remote();
+    explicit.settings.remote_transport = Some(RemoteTransport::Ssh);
+    let value = serde_json::to_value(&explicit).unwrap();
+    assert_eq!(value["settings"]["remote_transport"], "ssh");
+    assert!(value["remote"].get("transport").is_none());
 }
 
 #[test]

@@ -2202,6 +2202,52 @@ overlay_tab_plugins {{ tool; }}"#
         }
     }
 
+    /// The value a later drop-in shadows is restored to the disk winner everywhere the session
+    /// keeps it. The resolved view alone would be right without that restore.
+    #[test]
+    fn plugin_runners_mixed_save_shadowed_remote_transport() {
+        use yinz_types::input::native_terminal::RemoteTransport::{Quic, Ssh};
+
+        let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
+        let clients = f.state.read().unwrap().interactive_client_ids();
+        assert_eq!(clients.len(), 2);
+        let overlay = f.dir.path().join("config.d");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(
+            overlay.join("zz.kdl"),
+            r#"terminal { remote_transport "ssh"; }"#,
+        )
+        .unwrap();
+        f.seed(A);
+        f.apply(
+            clients[0],
+            &format!("{B}\nterminal {{ remote_transport \"quic\"; }}"),
+            true,
+            true,
+        )
+        .unwrap();
+
+        let managed = std::fs::read_to_string(overlay.join("yinz-managed.kdl")).unwrap();
+        let managed = Config::from_kdl(&managed, None).unwrap();
+        assert_eq!(managed.terminal.remote_transport, Some(Quic));
+        let resolved = f.dirs().observe(None).unwrap().resolved;
+        assert_eq!(resolved.plugin_runners["demo"].program, "B");
+        assert_eq!(resolved.terminal.remote_transport, Some(Ssh));
+        f.with(|s| {
+            let state = &s.session_configuration;
+            assert_eq!(state.saved_config.terminal.remote_transport, Some(Ssh));
+            assert_eq!(
+                state.application_theme_source().terminal.remote_transport,
+                Some(Ssh)
+            );
+        });
+        for client in clients {
+            let live = f.client_config(client);
+            assert_eq!(live.plugin_runners["demo"].program, "B");
+            assert_eq!(live.terminal.remote_transport, Some(Ssh), "{client:?}");
+        }
+    }
+
     #[test]
     fn plugin_runners_mixed_save_shadowed_mouse_preserves_shell_and_theme() {
         let f = Fixture::new(&[CLIENT]);

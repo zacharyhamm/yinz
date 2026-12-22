@@ -6,7 +6,7 @@ use yinz_config::config::Config;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     data::{ClientId, SessionConnection},
-    input::native_terminal::TerminalConfig,
+    input::native_terminal::{RemoteTransport, TerminalConfig},
     update_client::{NativeGrant, NATIVE_REMOTE_TARGET_REVISION, NATIVE_RESUME_REVISION},
 };
 
@@ -45,25 +45,36 @@ pub(crate) struct NativeResume {
 }
 
 /// Where a remote window's successor reattaches: the SSH host exactly as the launch gave it,
-/// and the Yinz configuration's SSH environment the launch read, which every reconnection of
-/// the window reuses rather than reading the configuration again. OpenSSH still reads its own
-/// configuration on each invocation. The record is private (0600, in the secure temporary
-/// root), the same trust boundary as the terminal client's resume record, which carries the
-/// whole configuration.
+/// and the Yinz configuration's SSH environment and transport the launch read, which every
+/// reconnection of the window reuses rather than reading the configuration again. OpenSSH
+/// still reads its own configuration on each invocation. The record is private (0600, in the
+/// secure temporary root), the same trust boundary as the terminal client's resume record,
+/// which carries the whole configuration.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoteResumeTarget {
     pub revision: u32,
     pub host: String,
     pub env: yinz_types::envs::EnvironmentVariables,
+    /// Left out for ssh, so such a target keeps the bytes images without the field accept; a
+    /// target without it, from such an image, is ssh. The revision stays: launchers require an
+    /// exact support report, so raising it would stop running windows from updating here.
+    #[serde(default, skip_serializing_if = "is_ssh")]
+    pub transport: RemoteTransport,
+}
+
+fn is_ssh(transport: &RemoteTransport) -> bool {
+    *transport == RemoteTransport::Ssh
 }
 
 impl RemoteResumeTarget {
-    pub(crate) fn new(host: String, env: yinz_types::envs::EnvironmentVariables) -> Self {
+    pub(crate) fn new(host: String, settings: crate::remote::RemoteSettings) -> Self {
+        let crate::remote::RemoteSettings { env, transport } = settings;
         Self {
             revision: NATIVE_REMOTE_TARGET_REVISION,
             host,
             env,
+            transport,
         }
     }
 }

@@ -62,7 +62,7 @@ pub(crate) struct RemoteAdmission {
     pub(crate) admitted: Result<(yinz_client::remote_sessions::PreparedRemote, Stream)>,
     pub(crate) started: Instant,
     pub(crate) reattach: crate::remote::Reattach,
-    pub(crate) env: yinz_types::envs::EnvironmentVariables,
+    pub(crate) settings: crate::remote::RemoteSettings,
 }
 
 /// A remote reopening's forward: held from admission until promotion opens over it, after
@@ -271,10 +271,11 @@ impl App {
                 (Some(stream), socket, None, Instant::now() + limit)
             },
             Transport::Remote(admission) => {
-                // The successor keeps the recorded SSH environment for its own restart record
-                // and replaces a lost forward through the recorded host, attach-only.
+                // The successor keeps the recorded SSH environment and transport for its own
+                // restart record and replaces a lost forward through the recorded host,
+                // attach-only.
                 self.recovery = Some(Recovery::new(admission.host.clone(), admission.reattach));
-                self.remote_updates = Some(Arc::new(std::sync::OnceLock::from(admission.env)));
+                self.remote_updates = Some(Arc::new(std::sync::OnceLock::from(admission.settings)));
                 let (stream, socket, forward, failure) = match admission.admitted {
                     Ok((forward, stream)) => {
                         let socket = forward.socket().to_owned();

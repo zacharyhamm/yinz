@@ -597,3 +597,37 @@ fn opacity_mode_defaults_to_background_and_serializes_lowercase() {
         );
     }
 }
+
+#[test]
+fn remote_transport_defaults_to_ssh_and_is_omitted_when_unset() {
+    let unset = TerminalConfig::default();
+    assert_eq!(unset.remote_transport, None);
+    assert_eq!(unset.remote_transport_or_default(), RemoteTransport::Ssh);
+    // An image that predates the setting refuses the key, so an unset one is not written.
+    let value = serde_json::to_value(&unset).unwrap();
+    assert!(value.get("remote_transport").is_none());
+    assert_eq!(
+        serde_json::from_value::<TerminalConfig>(value).unwrap(),
+        unset
+    );
+    for (name, transport) in [
+        ("ssh", RemoteTransport::Ssh),
+        ("quic", RemoteTransport::Quic),
+    ] {
+        let config: TerminalConfig =
+            serde_json::from_value(serde_json::json!({"remote_transport": name})).unwrap();
+        assert_eq!(config.remote_transport, Some(transport));
+        assert_eq!(config.remote_transport_or_default(), transport);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["remote_transport"],
+            name
+        );
+    }
+    for bad in ["SSH", "tcp", ""] {
+        assert!(
+            serde_json::from_value::<TerminalConfig>(serde_json::json!({"remote_transport": bad}))
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+}

@@ -265,14 +265,14 @@ impl NativeParticipant {
     }
 
     /// Attach to `session` on `host` as the `yinz terminal --remote` window does (#260):
-    /// through a forward `reattach` prepares with `env`, attach-only, as an update participant
+    /// through a forward `reattach` prepares with `settings`, attach-only, as an update participant
     /// whose lost forward is replaced through `reattach`.
     pub fn attach_remote(
         paths: yinz_runtime::RuntimePaths,
         host: &str,
         session: &str,
         reattach: crate::remote::Reattach,
-        env: yinz_types::envs::EnvironmentVariables,
+        settings: crate::remote::RemoteSettings,
         options: SourceOptions,
     ) -> Result<Self> {
         let host = host.to_owned();
@@ -289,7 +289,7 @@ impl NativeParticipant {
                     Instant::now() + yinz_client::remote_sessions::CONNECT_BUDGET,
                 )
                 .context("prepare the remote source window's forward")?;
-                app.remote_updates = Some(Arc::new(std::sync::OnceLock::from(env)));
+                app.remote_updates = Some(Arc::new(std::sync::OnceLock::from(settings)));
                 app.recovery = Some(super::recovery::Recovery::new(host.clone(), reattach));
                 let connection = session::forwarded(
                     prepared.connect()?,

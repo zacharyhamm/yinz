@@ -87,20 +87,23 @@ impl App {
     }
 
     /// Where a remote window's successor reattaches (#260): the host this window's forward
-    /// reaches and the SSH environment it was prepared with. A local window has none.
+    /// reaches and the settings it was prepared with. A local window has none.
     pub(super) fn remote_target(&self) -> Result<Option<RemoteResumeTarget>> {
         match &self.endpoint {
             session::Endpoint::Local => Ok(None),
             session::Endpoint::Forwarded(Some(host)) => {
-                let env = self
+                let settings = self
                     .remote_updates
                     .as_ref()
-                    .and_then(|env| env.get())
+                    .and_then(|settings| settings.get())
                     .context(
                         "the SSH configuration read at launch is unavailable to the restart \
                          record",
                     )?;
-                Ok(Some(RemoteResumeTarget::new(host.clone(), env.clone())))
+                Ok(Some(RemoteResumeTarget::new(
+                    host.clone(),
+                    settings.clone(),
+                )))
             },
             session::Endpoint::Forwarded(None) => {
                 bail!("a forward without a known host cannot be resumed")

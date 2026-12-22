@@ -64,9 +64,11 @@ It only lists their sessions until you select one.
   from a held key, release it and press it again after the repaint. Each replacement releases
   the forward it replaces. A sleeping laptop reconnects when it wakes. Hiding, minimizing
   or throttling a window is not mistaken for a loss, and a hidden window whose forward drops still
-  reconnects. Retries reuse the original host argument and the environment settings read from
-  Yinz configuration at launch. Each new SSH process reads the current OpenSSH configuration,
-  so changes to a host alias or its identity file setting can affect the next attempt.
+  reconnects. Retries reuse the original host argument, and the environment settings and
+  [`remote_transport`](native-terminal.md#remote-transport) read from this machine's Yinz
+  configuration at launch. `remote_transport "quic"` has no effect yet; connections use SSH.
+  Each new SSH process reads the current OpenSSH configuration, so changes to a host alias or
+  its identity file setting can affect the next attempt.
 - **Stopping.** Ctrl+Shift+Q, once the overlay has been up for a second, or closing the
   window stops reconnecting and exits 130. A signal exits 128+N. Authentication, host-key,
   missing-Yinz, missing-session, compatibility and forwarding-permission failures stop

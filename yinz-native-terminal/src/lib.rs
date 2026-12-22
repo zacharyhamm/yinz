@@ -52,7 +52,9 @@ mod remote;
 mod resume;
 mod session;
 mod window;
-pub use remote::{run_remote, Ended, Prepare, Reattach, RemoteExit, RemoteHooks, RemoteUpdates};
+pub use remote::{
+    run_remote, Ended, Prepare, Reattach, RemoteExit, RemoteHooks, RemoteSettings, RemoteUpdates,
+};
 pub use window::run_session_picker;
 
 #[derive(Clone, Copy)]
@@ -232,7 +234,7 @@ pub fn admit_native_input(
 }
 
 /// [`admit_native_input`] that also admits a remote window's successor (#260): it prepares an
-/// attach-only forward to the recorded host with the recorded SSH environment through
+/// attach-only forward to the recorded host with the recorded remote settings through
 /// `hooks.reattach`, inside the successor's budget, and never touches a local session of the
 /// same name. Signals end it through `hooks.exit`, as they end the launched remote window.
 pub fn admit_native_input_with(
@@ -372,7 +374,12 @@ fn admit_remote(
         #[cfg(feature = "attachment-test-support")]
         Surface::Free => None,
     };
-    let reattach = (hooks.reattach)(&paths, remote.host.clone(), remote.env.clone());
+    // The recorded settings, never this image's reading of the configuration.
+    let settings = remote::RemoteSettings {
+        env: remote.env,
+        transport: remote.transport,
+    };
+    let reattach = (hooks.reattach)(&paths, remote.host.clone(), settings.clone());
     let deadline = started + window::reopen::BOUND_ADMIT_LIMIT;
     let admitted = reattach(&name, &attachment.cancelled, deadline)
         .and_then(|prepared| {
@@ -397,7 +404,7 @@ fn admit_remote(
         admitted,
         started,
         reattach,
-        env: remote.env,
+        settings,
     });
     let record = window::reopen::Record::Bound(input);
     let ran = match surface {

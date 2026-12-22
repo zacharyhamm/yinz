@@ -1857,7 +1857,7 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         opacity_mode, blur, startup_mode, initial_columns, initial_rows, cursor_style,
         macos_option_as_alt, cursor_blink, cursor_trail, cursor_unfocused_hollow,
         smooth_scrolling, scroll_animation_duration, open_links, middle_click_paste,
-        clipboard_publisher,
+        clipboard_publisher, remote_transport,
     });
     fields!(web: WebConfig {
         enabled, address, port, allow_non_loopback, plugin, allowed_hosts, allowed_origins,

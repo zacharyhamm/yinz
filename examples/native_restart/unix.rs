@@ -227,21 +227,23 @@ fn process_paths() -> anyhow::Result<RuntimePaths> {
     Ok(paths)
 }
 
-/// The SSH environment of a remote source and its successor: this process's `PATH`, which
-/// names the fixture's ssh, as the launcher's configured environment would.
-fn remote_env() -> yinz_types::envs::EnvironmentVariables {
-    yinz_types::envs::EnvironmentVariables::from_data(std::collections::HashMap::from([(
-        "PATH".into(),
-        std::env::var("PATH").unwrap_or_default(),
-    )]))
+/// The settings of a remote source and its successor: this process's `PATH`, which names the
+/// fixture's ssh, as the launcher's configured environment would, and the default transport.
+fn remote_settings() -> yinz_native_terminal::RemoteSettings {
+    yinz_native_terminal::RemoteSettings {
+        env: yinz_types::envs::EnvironmentVariables::from_data(std::collections::HashMap::from([
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+        ])),
+        ..Default::default()
+    }
 }
 
 /// The launcher's attach-only reattachment (#260), as `yinz terminal --remote` builds it:
-/// each attempt prepares a forward to the existing session with the recorded environment.
+/// each attempt prepares a forward to the existing session with the recorded settings.
 fn remote_reattach(
     paths: &RuntimePaths,
     host: String,
-    env: yinz_types::envs::EnvironmentVariables,
+    settings: yinz_native_terminal::RemoteSettings,
 ) -> yinz_native_terminal::Reattach {
     let sockets = paths.socket_dir().to_owned();
     Arc::new(move |name, cancelled, deadline| {
@@ -249,7 +251,7 @@ fn remote_reattach(
             &sockets,
             &host,
             yinz_client::remote_sessions::RemoteTarget::Attach(name.to_owned()),
-            &env,
+            &settings.env,
             deadline,
             cancelled,
         )
@@ -299,10 +301,11 @@ fn source(args: &[OsString]) -> anyhow::Result<i32> {
     };
     if let Some(host) = host {
         anyhow::ensure!(!desktop(), "a remote source window runs surface-free");
-        let env = remote_env();
-        let reattach = remote_reattach(&paths, host.clone(), env.clone());
-        let participant =
-            fx::NativeParticipant::attach_remote(paths, &host, &session, reattach, env, options)?;
+        let settings = remote_settings();
+        let reattach = remote_reattach(&paths, host.clone(), settings.clone());
+        let participant = fx::NativeParticipant::attach_remote(
+            paths, &host, &session, reattach, settings, options,
+        )?;
         report(serde_json::json!({ "event": "attached", "pid": pid(), "remote": host }));
         return watch(|| participant.failure(), || participant.restart_failures());
     }

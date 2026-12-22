@@ -36,23 +36,34 @@ pub type Prepare =
 pub type Reattach =
     Arc<dyn Fn(&str, &AtomicBool, Instant) -> anyhow::Result<PreparedRemote> + Send + Sync>;
 
+/// What a remote window's connections use from the Yinz configuration of the machine it runs
+/// on, read together at launch or when a host is picked. Recovery and a restart's successor
+/// reuse the captured value rather than reading the configuration again. The remote host's
+/// configuration never supplies it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RemoteSettings {
+    /// The environment of every SSH invocation.
+    pub env: yinz_types::envs::EnvironmentVariables,
+    /// The configured transport. Nothing acts on it yet: every connection uses SSH.
+    pub transport: yinz_types::input::native_terminal::RemoteTransport,
+}
+
 /// A remote CLI window's update participation (#260). Only the `yinz terminal --remote`
-/// launcher passes it: `env` is the SSH environment its preparation reads, which the window's
-/// restart record carries so the successor reattaches with it. Embedders never pass it, so
-/// their windows decline updates.
+/// launcher passes it: `settings` is what its preparation reads, which the window's restart
+/// record carries so the successor reattaches with it. Embedders never pass it, so their
+/// windows decline updates.
 #[derive(Clone)]
 pub struct RemoteUpdates {
-    pub env: Arc<std::sync::OnceLock<yinz_types::envs::EnvironmentVariables>>,
+    pub settings: Arc<std::sync::OnceLock<RemoteSettings>>,
 }
 
 /// How a remote window's successor reaches its recorded host (#260): `reattach` builds the
-/// launcher's attach-only [`Reattach`] to a host with the recorded SSH environment, which never
-/// creates or resurrects a session, and `exit` ends the process for a signal, as the launcher's
-/// window does.
+/// launcher's attach-only [`Reattach`] to a host with the recorded settings, which never creates
+/// or resurrects a session, and `exit` ends the process for a signal, as the launcher's window
+/// does.
 #[derive(Clone, Copy)]
 pub struct RemoteHooks {
-    pub reattach:
-        fn(&yinz_runtime::RuntimePaths, String, yinz_types::envs::EnvironmentVariables) -> Reattach,
+    pub reattach: fn(&yinz_runtime::RuntimePaths, String, RemoteSettings) -> Reattach,
     pub exit: RemoteExit,
 }
 

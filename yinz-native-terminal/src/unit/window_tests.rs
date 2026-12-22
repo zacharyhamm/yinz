@@ -8680,14 +8680,14 @@ impl RemoteWindow {
     }
 
     /// The `yinz terminal --remote` window, which takes part in updates (#260), launched with
-    /// the SSH environment `env`. Returns its opening's assets too.
+    /// the remote settings `settings`. Returns its opening's assets too.
     fn attach_participant(
         test: &str,
         replacements: &Replacements,
-        env: yinz_types::envs::EnvironmentVariables,
+        settings: crate::remote::RemoteSettings,
     ) -> (Self, yinz_types::input::cli_assets::CliAssets) {
         Self::attach_configured(test, true, replacements, |app| {
-            app.remote_updates = Some(Arc::new(std::sync::OnceLock::from(env)));
+            app.remote_updates = Some(Arc::new(std::sync::OnceLock::from(settings)));
         })
     }
 

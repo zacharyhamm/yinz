@@ -1,5 +1,6 @@
 use super::*;
 use std::time::Duration;
+use yinz_types::input::native_terminal::RemoteTransport;
 
 /// Clap's complete command tree requires more stack than a default test thread.
 fn with_stack(test: impl FnOnce() + Send + 'static) {
@@ -201,22 +202,22 @@ fn reattach_always_attaches_even_after_create() {
     }
 }
 
-/// Each attempt reuses the environment the launch read, targets the name it is given (the
+/// Each attempt reuses the environment and transport the launch read, targets the name it is given (the
 /// window's current one, renames included), and never reads the configuration itself.
 #[test]
 fn reattach_reuses_the_launch_environment_and_attaches_by_name() {
     use std::sync::Mutex;
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let env = Arc::new(OnceLock::new());
+    let settings = Arc::new(OnceLock::new());
     let reattach = {
         let seen = seen.clone();
         reattach_with(
             "box".into(),
-            env.clone(),
-            Arc::new(move |host, target, env, _, _| {
+            settings.clone(),
+            Arc::new(move |host, target, settings, _, _| {
                 seen.lock()
                     .unwrap()
-                    .push((host.to_owned(), target, env.clone()));
+                    .push((host.to_owned(), target, settings.clone()));
                 Err(anyhow!("Host key verification failed."))
             }),
         )
@@ -231,10 +232,13 @@ fn reattach_reuses_the_launch_environment_and_attaches_by_name() {
         yinz_client::remote_failure::FailureKind::Permanent
     );
     assert!(seen.lock().unwrap().is_empty());
-    let captured = yinz_types::envs::EnvironmentVariables::from_data(
-        [("PATH".into(), "/captured/bin".into())].into(),
-    );
-    assert!(env.set(captured.clone()).is_ok());
+    let captured = RemoteSettings {
+        env: yinz_types::envs::EnvironmentVariables::from_data(
+            [("PATH".into(), "/captured/bin".into())].into(),
+        ),
+        transport: RemoteTransport::Quic,
+    };
+    assert!(settings.set(captured.clone()).is_ok());
     for name in ["demo", "renamed"] {
         let error = reattach(name, &cancelled, deadline).unwrap_err();
         // Errors keep the launch's host-key hint.
@@ -242,10 +246,82 @@ fn reattach_reuses_the_launch_environment_and_attaches_by_name() {
     }
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    for ((host, target, env), name) in seen.iter().zip(["demo", "renamed"]) {
+    for ((host, target, settings), name) in seen.iter().zip(["demo", "renamed"]) {
         assert_eq!(host, "box");
         assert_eq!(target, &RemoteTarget::Attach(name.into()));
-        assert!(env == &captured, "the attempt used another environment");
+        assert_eq!(settings, &captured, "the attempt used other settings");
+    }
+}
+
+/// The transport and the SSH environment come together from the files `--config` and
+/// `--config-dir` select on this machine, drop-ins included. Reading them runs no SSH, so the
+/// remote host cannot supply either.
+#[test]
+fn remote_transport_is_read_from_the_windows_own_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let paths = yinz_runtime::RuntimePaths::resolve(&yinz_runtime::paths::PathInputs::for_root(
+        &root.join("runtime"),
+    ))
+    .unwrap();
+    let config = root.join("config.kdl");
+    let opts = CliArgs {
+        config: Some(config.clone()),
+        config_dir: Some(root.clone()),
+        ..Default::default()
+    };
+    let read = |text: &str| {
+        std::fs::write(&config, text).unwrap();
+        read_settings(&paths, &opts)
+    };
+    let env = yinz_types::envs::EnvironmentVariables::from_data(
+        [("PATH".into(), "/window/bin".into())].into(),
+    );
+    let base = "env { PATH \"/window/bin\"; }\n";
+    for (setting, transport) in [
+        ("", RemoteTransport::Ssh),
+        (
+            "terminal { remote_transport \"ssh\"; }",
+            RemoteTransport::Ssh,
+        ),
+        (
+            "terminal { remote_transport \"quic\"; }",
+            RemoteTransport::Quic,
+        ),
+    ] {
+        assert_eq!(
+            read(&format!("{base}{setting}")).unwrap(),
+            RemoteSettings {
+                env: env.clone(),
+                transport,
+            },
+            "{setting:?}"
+        );
+    }
+    // An unknown value reaches the launch's startup error, naming both values.
+    let error = read("terminal { remote_transport \"tcp\"; }").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("terminal remote_transport must be \"ssh\" or \"quic\""),
+        "{error:#}"
+    );
+    // A drop-in overrides the main file, back to an explicit ssh too.
+    let overlay = root.join("config.d");
+    std::fs::create_dir_all(&overlay).unwrap();
+    for (main, drop_in, transport) in [
+        ("ssh", "quic", RemoteTransport::Quic),
+        ("quic", "ssh", RemoteTransport::Ssh),
+    ] {
+        std::fs::write(
+            overlay.join("10-transport.kdl"),
+            format!("terminal {{ remote_transport \"{drop_in}\"; }}"),
+        )
+        .unwrap();
+        let settings = read(&format!(
+            "{base}terminal {{ remote_transport \"{main}\"; }}"
+        ))
+        .unwrap();
+        assert_eq!(settings.transport, transport, "{main} then {drop_in}");
+        assert_eq!(settings.env, env);
     }
 }
 
@@ -310,9 +386,19 @@ exec /bin/cat "$STUB/endpoint"
     );
     let reattach = reattach_with(
         "box".into(),
-        Arc::new(OnceLock::from(env)),
-        Arc::new(move |host, target, env, deadline, cancelled| {
-            remote_sessions::prepare_remote(&sockets, host, target, env, deadline, cancelled)
+        Arc::new(OnceLock::from(RemoteSettings {
+            env,
+            ..Default::default()
+        })),
+        Arc::new(move |host, target, settings, deadline, cancelled| {
+            remote_sessions::prepare_remote(
+                &sockets,
+                host,
+                target,
+                &settings.env,
+                deadline,
+                cancelled,
+            )
         }),
     );
     let cancelled = AtomicBool::new(false);

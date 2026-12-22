@@ -9240,5 +9240,6 @@ Config {
         open_links: None,
         middle_click_paste: None,
         clipboard_publisher: None,
+        remote_transport: None,
     },
 }

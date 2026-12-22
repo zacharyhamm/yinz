@@ -4,6 +4,7 @@ use yinz_cli::session_picker::{Destination, PickerRow, PickerState};
 use yinz_cli::sessions::SessionListing;
 use yinz_client::remote_sessions::Discovered;
 use yinz_client::session_discovery::Discovery;
+use yinz_types::input::native_terminal::RemoteTransport;
 
 const HOOKS: crate::RemoteHooks = crate::RemoteHooks {
     reattach: |_, _, _| panic!("unexpected SSH connection"),
@@ -261,10 +262,58 @@ fn mixed_discovery_keeps_the_selected_local_session_and_enter_attaches() {
     ));
 }
 
+/// A stub `ssh` in `root` that lists the running sessions `names`, logs each call to
+/// `root/calls`, and refuses everything but discovery.
+fn listing_ssh(root: &std::path::Path, names: &[&str]) {
+    use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
+    let sessions: Vec<_> = names
+        .iter()
+        .map(|name| (name, Duration::ZERO, SessionListing::Running))
+        .collect();
+    let response = serde_json::json!({
+        "yinz_version": VERSION,
+        "contract_version": CLIENT_SERVER_CONTRACT_VERSION,
+        "bootstrap_version": REMOTE_BOOTSTRAP_VERSION,
+        "sessions": sessions,
+    });
+    yinz_test_support::write_warm_script(
+        &root.join("ssh"),
+        &format!(
+            r#"
+echo "$*" >> "$PATH/calls"
+case "$*" in
+  *"'remote-sessions'"*) echo '{response}' ;;
+  *) exit 1 ;;
+esac"#
+        ),
+    );
+}
+
+fn path_env(root: &std::path::Path) -> yinz_types::envs::EnvironmentVariables {
+    yinz_types::envs::EnvironmentVariables::from_data(
+        [("PATH".into(), root.to_str().unwrap().into())].into(),
+    )
+}
+
+/// The value the window captured for its recovery and restart record.
+fn captured(app: &App) -> crate::RemoteSettings {
+    app.remote_updates.as_ref().unwrap().get().unwrap().clone()
+}
+
+/// Hooks to "box" that check the reattachment gets the quic transport the window configured.
+const QUIC_HOOKS: crate::RemoteHooks = crate::RemoteHooks {
+    reattach: |_, host, settings| {
+        assert_eq!(host, "box");
+        assert_eq!(settings.transport, RemoteTransport::Quic);
+        assert_ne!(settings.env, Default::default());
+        Arc::new(|_, _, _| panic!("unexpected retry"))
+    },
+    ..HOOKS
+};
+
 #[test]
 fn explicit_host_discovers_once_and_bootstraps_only_the_chosen_target() {
-    use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
-    use yinz_test_support::{default_timeout, write_warm_script};
+    use yinz_test_support::default_timeout;
 
     for (names, expected) in [
         (vec![], "'--new'"),
@@ -272,42 +321,14 @@ fn explicit_host_discovers_once_and_bootstraps_only_the_chosen_target() {
         (vec!["one", "two"], "'--' 'two'"),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let sessions: Vec<_> = names
-            .iter()
-            .map(|name| (name, Duration::ZERO, SessionListing::Running))
-            .collect();
-        let response = serde_json::json!({
-            "yinz_version": VERSION,
-            "contract_version": CLIENT_SERVER_CONTRACT_VERSION,
-            "bootstrap_version": REMOTE_BOOTSTRAP_VERSION,
-            "sessions": sessions,
-        });
-        write_warm_script(
-            &root.path().join("ssh"),
-            &format!(
-                r#"
-echo "$*" >> "$PATH/calls"
-case "$*" in
-  *"'remote-sessions'"*) echo '{response}' ;;
-  *) exit 1 ;;
-esac"#
-            ),
-        );
+        listing_ssh(root.path(), &names);
         let mut app = picker_app();
         app.opts.remote = Some("box".into());
-        app.inventory_env = Arc::new(yinz_types::envs::EnvironmentVariables::from_data(
-            [("PATH".into(), root.path().to_str().unwrap().into())].into(),
-        ));
+        app.inventory_env = Arc::new(path_env(root.path()));
+        app.settings.remote_transport = Some(RemoteTransport::Quic);
         let (tx, rx) = mpsc::channel();
         app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
-        let hooks = crate::RemoteHooks {
-            reattach: |_, host, _| {
-                assert_eq!(host, "box");
-                Arc::new(|_, _, _| panic!("unexpected retry"))
-            },
-            ..HOOKS
-        };
-        app.start_picker(vec![], hooks).unwrap();
+        app.start_picker(vec![], QUIC_HOOKS).unwrap();
         assert_eq!(rx.recv_timeout(default_timeout()), Ok(REMOTE_WAKE));
         app.remote_wake(|| panic!("discovery failed"));
         if names.len() > 1 {
@@ -318,6 +339,13 @@ esac"#
             }
         }
         assert!(app.connecting.is_some() && app.remote_participation().participant());
+        assert_eq!(
+            captured(&app),
+            crate::RemoteSettings {
+                env: path_env(root.path()),
+                transport: RemoteTransport::Quic,
+            }
+        );
         assert_eq!(rx.recv_timeout(default_timeout()), Ok(REMOTE_WAKE));
         let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
         assert_eq!(calls.lines().count(), 2, "{calls}");
@@ -325,4 +353,62 @@ esac"#
         let worker = app.picker_worker.take();
         app.finish_remote(&app.attachment.clone().unwrap(), worker);
     }
+}
+
+/// A reload replaces the settings a later pick reads, but not what an attached window captured.
+#[test]
+fn remote_transport_reload_keeps_the_attached_windows_capture() {
+    use yinz_test_support::default_timeout;
+
+    let root = tempfile::tempdir().unwrap();
+    listing_ssh(root.path(), &["one"]);
+    let config = root.path().join("config.kdl");
+    let write = |path: &std::path::Path, transport: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                "env {{ PATH {:?}; }}\nterminal {{ system_fonts false; remote_transport {transport:?}; }}",
+                path.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+    };
+    let mut app = picker_app();
+    app.opts.config = Some(config.clone());
+    app.opts.config_dir = Some(root.path().to_owned());
+    app.opts.remote = Some("box".into());
+    // The session end the reload message arrives from.
+    let (sender, _peer) = switch_peer();
+    app.sender = Some(sender);
+    let reload = |app: &mut App| {
+        app.handle_message(ServerToClientMsg::ConfigFileUpdated, || panic!())
+            .unwrap();
+    };
+    write(root.path(), "quic");
+    reload(&mut app);
+    let (tx, rx) = mpsc::channel();
+    app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
+    app.start_picker(vec![], QUIC_HOOKS).unwrap();
+    assert_eq!(rx.recv_timeout(default_timeout()), Ok(REMOTE_WAKE));
+    app.remote_wake(|| panic!("discovery failed"));
+    let launched = crate::RemoteSettings {
+        env: path_env(root.path()),
+        transport: RemoteTransport::Quic,
+    };
+    assert_eq!(captured(&app), launched);
+
+    let edited = root.path().join("edited");
+    write(&edited, "ssh");
+    reload(&mut app);
+    // The window read the edited file, and still keeps what it connected with.
+    assert_eq!(app.settings.remote_transport, Some(RemoteTransport::Ssh));
+    assert_eq!(*app.inventory_env, path_env(&edited));
+    assert_eq!(captured(&app), launched);
+    app.endpoint = session::Endpoint::Forwarded(Some("box".into()));
+    let target = app.remote_target().unwrap().unwrap();
+    assert_eq!(target.transport, RemoteTransport::Quic);
+    assert_eq!(target.env, launched.env);
+
+    let worker = app.picker_worker.take();
+    app.finish_remote(&app.attachment.clone().unwrap(), worker);
 }

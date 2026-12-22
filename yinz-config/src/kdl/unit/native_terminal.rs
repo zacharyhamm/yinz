@@ -970,6 +970,86 @@ fn clipboard_publisher_validates_roundtrips_and_overlays() {
 }
 
 #[test]
+fn remote_transport_validates_roundtrips_and_overlays() {
+    use yinz_types::input::native_terminal::RemoteTransport::{Quic, Ssh};
+    let omitted = Config::from_kdl("terminal {}", None).unwrap();
+    assert_eq!(omitted.terminal.remote_transport, None);
+    assert_eq!(omitted.terminal.remote_transport_or_default(), Ssh);
+    assert!(!omitted
+        .to_string(false)
+        .unwrap()
+        .contains("remote_transport"));
+    for (name, transport, other_name, other) in
+        [("ssh", Ssh, "quic", Quic), ("quic", Quic, "ssh", Ssh)]
+    {
+        let config = Config::from_kdl(
+            &format!("terminal {{ remote_transport \"{name}\"; padding 2; }}"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.terminal.remote_transport, Some(transport));
+        assert_eq!(config.terminal.remote_transport_or_default(), transport);
+        let text = config.to_string(false).unwrap();
+        let roundtrip = Config::from_kdl(&text, None).unwrap();
+        assert_eq!(roundtrip.terminal, config.terminal);
+        let inherited = Config::from_kdl("terminal { opacity 0.5; }", Some(config)).unwrap();
+        assert_eq!(inherited.terminal.remote_transport, Some(transport));
+        let overridden = Config::from_kdl(
+            &format!("terminal {{ remote_transport \"{other_name}\"; }}"),
+            Some(inherited),
+        )
+        .unwrap();
+        assert_eq!(overridden.terminal.remote_transport, Some(other));
+        assert_eq!(overridden.terminal.padding, Some(2.0));
+        assert_eq!(overridden.terminal.opacity, Some(0.5));
+    }
+    for bad in [
+        "remote_transport",
+        "remote_transport \"tcp\"",
+        "remote_transport \"\"",
+        "remote_transport \"SSH\"",
+        "remote_transport \"Quic\"",
+        "remote_transport \"ssh\" \"quic\"",
+        "remote_transport x=\"ssh\"",
+        "remote_transport \"ssh\" {}",
+        "(t)remote_transport \"ssh\"",
+        "remote_transport (t)\"ssh\"",
+        "remote_transport 1",
+        "remote_transport true",
+        "remote_transport null",
+    ] {
+        let input = format!("terminal {{ padding 4; {bad}; opacity 0.5; }}");
+        let ConfigError::KdlError(error) = Config::from_kdl(&input, None).unwrap_err() else {
+            panic!("{input}: expected KdlError");
+        };
+        assert!(
+            error
+                .error_message
+                .contains("terminal remote_transport must be \"ssh\" or \"quic\""),
+            "{input}: {error:?}"
+        );
+        let offset = error.offset.unwrap();
+        let source = &input[offset..offset + error.len.unwrap()];
+        assert!(
+            source.contains("remote_transport")
+                && !source.contains("padding")
+                && !source.contains("opacity"),
+            "{input}: {source:?}"
+        );
+    }
+    let input = "terminal { remote_transport \"ssh\"; remote_transport \"quic\"; }";
+    let ConfigError::KdlError(error) = Config::from_kdl(input, None).unwrap_err() else {
+        panic!("{input}: expected KdlError");
+    };
+    assert!(
+        error
+            .error_message
+            .contains("duplicate terminal setting remote_transport"),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn padding_overlays_keep_sides_from_any_layer_over_shorthand() {
     use yinz_types::input::native_terminal::PaddingSides;
     // A later shorthand does not clear an earlier side.

@@ -212,6 +212,7 @@ terminal {
     open_links true
     middle_click_paste true
     clipboard_publisher false
+    remote_transport "ssh"
 }
 ```
 
@@ -1120,6 +1121,41 @@ Programs can also ask any Yinz pane about its features with XTGETTCAP
 truecolor, styled and colored underlines (unless `styled_underlines` is off),
 strikethrough, cursor styles, synchronized output, scrolling and clipboard
 writes. The terminal name (`TN`) is not answered; use `TERM` or XTVERSION.
+
+### Remote transport
+
+`remote_transport` names the transport a native remote window uses to reach its host:
+`"ssh"` (the default) or `"quic"`. **`"quic"` has no effect yet:** it is accepted and
+carried, but every connection still uses SSH. The value is one plain lowercase string;
+anything else fails with `terminal remote_transport must be "ssh" or "quic"`. Set it
+inside `terminal { }`. Yinz ignores unknown top-level settings, so a `remote_transport`
+outside the block does nothing. A later drop-in's explicit `"ssh"` overrides an earlier
+`"quic"`.
+
+The window reads it from the configuration of the machine the window runs on, never from
+the remote host's. It is captured together with the SSH environment when
+`yinz terminal --remote` launches, or when you pick a host in the session picker.
+Recovery and an update restart reuse the captured value, so an edit affects windows opened
+later. An unsaved `action reconfigure` of this key is accepted but does not reach any
+window. `yinz attach --remote` does not use the setting.
+
+A build without this setting refuses any explicit value, `"ssh"` included. If you only
+want the default, leave the line out. The value is refused in:
+
+- the configuration file;
+- the state a native window, local or remote, carries across an update restart, and the
+  state a `yinz attach` client carries, which includes its configuration as KDL;
+- the state a session server hands to its replacement when the session is updated in
+  place, even with no native window attached. It includes each client's session
+  configuration, so it carries a value from the session host's files or from an unsaved
+  `action reconfigure`.
+
+Before you roll back to such a build or pin it, remove the line on the window's machine and
+on the session's host, including from `config.d/yinz-managed.kdl`, and reopen the windows
+and `yinz attach` clients. A value set by an unsaved `action reconfigure` is in no file, and
+reconfiguring to `"ssh"` keeps it explicit. End the session to drop it, or save a change to
+another setting in the session host's configuration file: the reload replaces every unsaved
+session setting.
 
 ### Clipboard publisher
 
@@ -2124,8 +2160,10 @@ advertise the native participant revision (`native_participant`); a remote windo
 also advertise `native_remote_participant`. Embedded forwards, provisional, headless,
 recording and duration-limited openings never do. A participant answers update
 requests, and a restart captures it. A remote window's record also names its SSH host
-and the SSH environment its launch read, so the successor reattaches to that host with
-that environment, attach-only. A forwarded window still refuses session switches.
+and the SSH environment and [transport](#remote-transport) its launch read, so the
+successor reattaches to that host with those settings, attach-only. An `ssh` transport is
+left out of the record's target, and a target without one is `ssh`. A forwarded window
+still refuses session switches.
 
 The internal native record describes the active local graphical attachment,
 including its session name, original client ID, operation, applied colors and fonts,
@@ -2457,8 +2495,8 @@ coordinator therefore receives `Restarting` without waiting out the server's 30-
 request window.
 
 The successor runs the leased entry on the window's host. It prepares a fresh forward to
-the recorded host with the recorded SSH environment, attach-only, within its 24-second
-budget, and presents its grant and promotes through that forward. It never probes or
+the recorded host with the recorded SSH environment and transport, attach-only, within its
+24-second budget, and presents its grant and promotes through that forward. It never probes or
 connects to a local session, so a same-named session on the window's host is untouched.
 The promoted attachment keeps the forward as its own, advertises
 `native_remote_participant` again, so a later update still restarts it remotely, and

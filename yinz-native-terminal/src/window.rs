@@ -284,10 +284,11 @@ struct App {
     cancelled: Option<i32>,
     /// A remote window's recovery of a lost forward; `None` when a loss ends the window.
     recovery: Option<Recovery>,
-    /// The SSH environment a remote CLI window that takes part in updates read at launch, or
-    /// a remote successor's recorded one (#260). Its restart record carries it with the host,
-    /// so the successor reattaches with it. `None` for every other window.
-    remote_updates: Option<Arc<std::sync::OnceLock<yinz_types::envs::EnvironmentVariables>>>,
+    /// The SSH environment and transport a remote CLI window that takes part in updates read at
+    /// launch, or a remote successor's recorded ones (#260). Its restart record carries them
+    /// with the host, so the successor reattaches with them. A configuration reload never
+    /// changes them. `None` for every other window.
+    remote_updates: Option<Arc<std::sync::OnceLock<crate::remote::RemoteSettings>>>,
     /// What the next adopted recovery attempt shows until Esc: a remote successor's fallback
     /// explains the update it could not restore (#260).
     adopted_notice: Option<String>,
@@ -1044,7 +1045,7 @@ pub(crate) fn run_remote(
     }
     app.requests.shutdown = attachment.shutdown.clone();
     app.show_errors = show_errors;
-    app.remote_updates = updates.map(|updates| updates.env);
+    app.remote_updates = updates.map(|updates| updates.settings);
     let worker = match startup_error {
         Some(error) => {
             // Signals still end the run while the error is shown.

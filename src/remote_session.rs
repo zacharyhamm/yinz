@@ -547,7 +547,8 @@ pub(crate) fn read_local_config(
         false,
         paths.config(),
     )
-    .map_err(|e| anyhow!("{e}"))
+    // Names the file, line and setting; the error's own text is only "Failed to parse".
+    .map_err(|e| anyhow!("{}", e.diagnostic_message()))
     .context("load local terminal configuration")
 }
 

@@ -1017,7 +1017,7 @@ while True:
     }
 
     /// The production remote window, display-free, with the launcher's preparation and its
-    /// Reattach sharing the SSH environment read once at launch.
+    /// Reattach sharing the settings read once at launch.
     fn recovering_window(local: &Local, name: &str) -> yinz_native_terminal::ForwardedWindow {
         use std::sync::{Arc, OnceLock};
         let config = local.root().join("config/config.kdl");
@@ -1032,8 +1032,8 @@ while True:
             ..Default::default()
         };
         let paths = local.paths();
-        let env = Arc::new(OnceLock::new());
-        let reattach = crate::native_remote::reattach(&paths, HOST.into(), env.clone());
+        let settings = Arc::new(OnceLock::new());
+        let reattach = crate::native_remote::reattach(&paths, HOST.into(), settings.clone());
         let prepare_opts = opts.clone();
         let session = name.to_owned();
         yinz_native_terminal::ForwardedWindow::start_remote(
@@ -1054,7 +1054,7 @@ while True:
                     cancelled,
                     limit,
                 )?;
-                let _ = env.set(read);
+                let _ = settings.set(read);
                 Ok(prepared)
             }),
             Some(reattach),

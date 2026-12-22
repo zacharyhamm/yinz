@@ -16,11 +16,14 @@ use yinz_types::update_client::{
 
 const ORIGINAL: ClientId = ClientId::new(7);
 
-/// The SSH environment the window's launch read.
-fn launch_env() -> yinz_types::envs::EnvironmentVariables {
-    yinz_types::envs::EnvironmentVariables::from_data(
-        [("SSH_AUTH_SOCK".into(), "/launch/agent.sock".into())].into(),
-    )
+/// The settings the window's launch read.
+fn launch_settings() -> crate::remote::RemoteSettings {
+    crate::remote::RemoteSettings {
+        env: yinz_types::envs::EnvironmentVariables::from_data(
+            [("SSH_AUTH_SOCK".into(), "/launch/agent.sock".into())].into(),
+        ),
+        transport: yinz_types::input::native_terminal::RemoteTransport::Quic,
+    }
 }
 
 /// A prepared installation that answers the native and remote-target support probes and the
@@ -96,7 +99,7 @@ impl Participant {
     fn attach(test: &str) -> Self {
         let replacements = Replacements::default();
         let (mut window, assets) =
-            RemoteWindow::attach_participant(test, &replacements, launch_env());
+            RemoteWindow::attach_participant(test, &replacements, launch_settings());
         assert_eq!(
             assets.native_participant,
             Some(update_client::NATIVE_PARTICIPANT_REVISION)
@@ -430,9 +433,10 @@ fn remote_native_restart_records_its_host_and_releases_the_forward_after_the_rep
             state["remote"]["env"].clone()
         )
         .unwrap(),
-        launch_env(),
+        launch_settings().env,
         "the successor reattaches with the launch's SSH environment"
     );
+    assert_eq!(state["remote"]["transport"], "quic");
     participant.window.app.exec = refuse_exec;
     let launch = participant.launch();
     let session = session_end(participant.window.peer.take().unwrap(), true);
@@ -727,7 +731,7 @@ fn remote_participant_recovery_after_retirement_reattaches_the_replacement_name(
     for participates in [true, false] {
         let replacements = Replacements::default();
         let mut window = if participates {
-            RemoteWindow::attach_participant(TEST, &replacements, launch_env()).0
+            RemoteWindow::attach_participant(TEST, &replacements, launch_settings()).0
         } else {
             RemoteWindow::attach(TEST, true, &replacements)
         };
@@ -887,7 +891,7 @@ fn remote_duration_limited_window_declines_updates() {
     }
     let replacements = Replacements::default();
     let (window, assets) = RemoteWindow::attach_configured(TEST, true, &replacements, |app| {
-        app.remote_updates = Some(Arc::new(std::sync::OnceLock::from(launch_env())));
+        app.remote_updates = Some(Arc::new(std::sync::OnceLock::from(launch_settings())));
         app.args.duration_secs = Some(60);
     });
     assert!(assets.native_participant.is_none());

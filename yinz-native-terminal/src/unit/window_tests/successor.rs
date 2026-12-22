@@ -488,11 +488,14 @@ fn native_successor_fallback_notice_says_how_to_dismiss_and_recover() {
     assert!(notice.contains("--resume-client ORIGINAL"), "{notice}");
 }
 
-/// The SSH environment a remote window's record carries (#260).
-fn recorded_env() -> yinz_types::envs::EnvironmentVariables {
-    yinz_types::envs::EnvironmentVariables::from_data(
-        [("SSH_AUTH_SOCK".into(), "/recorded/agent.sock".into())].into(),
-    )
+/// The SSH environment and transport a remote window's record carries (#260).
+fn recorded_settings() -> crate::remote::RemoteSettings {
+    crate::remote::RemoteSettings {
+        env: yinz_types::envs::EnvironmentVariables::from_data(
+            [("SSH_AUTH_SOCK".into(), "/recorded/agent.sock".into())].into(),
+        ),
+        transport: yinz_types::input::native_terminal::RemoteTransport::Quic,
+    }
 }
 
 /// A reattachment that records the names it was asked for and refuses each attempt.
@@ -522,7 +525,7 @@ fn native_successor_remote_promotes_over_its_forward_and_stays_remote() {
                 admitted: Ok((prepared, UdsStream::from(local).into())),
                 started: Instant::now(),
                 reattach,
-                env: recorded_env(),
+                settings: recorded_settings(),
             })
         },
         |app, provisional, listener, bound, wakes| {
@@ -560,7 +563,10 @@ fn native_successor_remote_promotes_over_its_forward_and_stays_remote() {
             );
             let target = app.remote_target().unwrap().unwrap();
             assert_eq!(target.host, "host");
-            assert_eq!(target.env, recorded_env());
+            // The next restart's record keeps the recorded settings, not the configuration's.
+            assert_eq!(app.settings.remote_transport, None);
+            assert_eq!(target.env, recorded_settings().env);
+            assert_eq!(target.transport, recorded_settings().transport);
             assert!(names.lock().unwrap().is_empty());
             app.release_attachment();
             assert!(stub.reaped());
@@ -581,7 +587,7 @@ fn native_successor_remote_admission_failure_falls_back_to_the_recorded_host() {
                 admitted: Err(anyhow!("ssh: connect to host port 22: Connection refused")),
                 started: Instant::now(),
                 reattach,
-                env: recorded_env(),
+                settings: recorded_settings(),
             })
         },
         |app, _provisional, listener, bound, wakes| {
