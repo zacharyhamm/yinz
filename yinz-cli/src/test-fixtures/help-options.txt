@@ -110,7 +110,8 @@ Options:
 
 
       --max-agent-width <MAX_AGENT_WIDTH>
-          Maximum text columns for any agent pane (values below 80 disable the limit)
+          Maximum width of any agent pane, in columns of normal text size (values below 80 disable
+          the limit)
 
       --copy-command <COPY_COMMAND>
           Switch to using a user supplied command for clipboard instead of OSC52

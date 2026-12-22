@@ -470,6 +470,33 @@ impl KittyImageStoreModel {
         self.store.release_completed_frame_image(id);
     }
 
+    #[rule]
+    fn fit_rasters(&mut self, tc: hegel::TestCase) {
+        let (id, other) = (self.any_id(&tc), self.any_id(&tc));
+        let placeable = self.store.get(id).is_some_and(|image| {
+            image.width > 0 && image.height > 0 && image.displayed_rgba().len() >= 4
+        });
+        let drawn: Vec<_> = (tc.draw(generators::booleans()) && placeable)
+            .then(|| {
+                let side = || generators::integers::<u16>().min_value(1).max_value(4);
+                (id, key(tc.draw(side()), tc.draw(side())))
+            })
+            .into_iter()
+            .collect();
+        let before = self.store.total_bytes();
+        self.store
+            .fit_rasters([id, other].into_iter(), &HashSet::new(), &drawn);
+        assert!(self.store.total_bytes() <= before);
+    }
+
+    #[invariant]
+    fn fitted_rasters_stay_in_their_own_room(&self, _: hegel::TestCase) {
+        let images = self.store.images.values();
+        let expected: usize = images.map(StoredImage::fitted_bytes).sum();
+        assert_eq!(self.store.fitted_bytes, expected);
+        assert!(expected <= self.store.quota_bytes / FITTED_QUOTA_DIVISOR);
+    }
+
     #[invariant]
     fn accounting_matches_the_live_images(&self, _: hegel::TestCase) {
         let live: Vec<InternalImageId> = self

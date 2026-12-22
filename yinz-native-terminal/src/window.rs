@@ -3793,17 +3793,14 @@ impl App {
             let Some(m) = self.measured_pointer(event) else {
                 return Ok(());
             };
-            // A release in the padding of a pane still has to end the server's capture, and a drag
-            // there still moves with the pointer.
+            // The padding past a pane's last whole cell has no cell to hover, but a press there
+            // still focuses the pane and the wheel scrolls it. A release has to end the server's
+            // capture, and a drag moves with the pointer.
             let held = event.left || event.right || event.middle;
             reported.local = match g.local(self.state.geometry(), m) {
                 Some(hit) => hit,
-                None if kind == MouseEventType::Release
-                    || kind == MouseEventType::Motion && held =>
-                {
-                    None
-                },
-                None => return Ok(()),
+                None if kind == MouseEventType::Motion && !held => return Ok(()),
+                None => None,
             };
             reported.epoch = m.epoch;
             Some(m)

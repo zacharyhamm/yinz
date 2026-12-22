@@ -119,18 +119,14 @@ impl VirtualPlacement {
 }
 
 /// The raster the frame draws for a placement with `key`, whose size is in the grid's pixels.
-/// `None` draws the image's own pixels.
-fn frame_raster(
-    scale: Option<FrameScale>,
-    key: ScaledImageKey,
-    is_scaled: bool,
-) -> Option<ScaledImageKey> {
-    match scale {
-        Some(scale) => Some(ScaledImageKey {
-            size: scale.size(key.size),
-            ..key
-        }),
-        None => is_scaled.then_some(key),
+///
+/// A placement given a size in cells needs it. One that draws the image at its own size only
+/// wants it, and only while the frame has other cells; [`KittyGrid::fit_to_frame`] draws the
+/// image's own pixels if there is no room.
+fn frame_raster(scale: Option<FrameScale>, key: ScaledImageKey) -> ScaledImageKey {
+    ScaledImageKey {
+        size: scale.map_or(key.size, |scale| scale.size(key.size)),
+        ..key
     }
 }
 
@@ -421,15 +417,15 @@ impl KittyGrid {
         let scale = self.frame_scale();
         self.placements
             .iter()
-            .filter(|p| p.internal_id == internal && keep_placement(p))
-            .filter_map(|p| frame_raster(scale, p.variant_key, p.scaled_px.is_some()))
+            .filter(|p| p.internal_id == internal && p.scaled_px.is_some() && keep_placement(p))
+            .map(|p| frame_raster(scale, p.variant_key))
             .chain(
                 self.virtual_placements
                     .iter()
                     .filter(|p| {
                         p.internal_id == internal && p.pending_geometry.is_none() && keep_virtual(p)
                     })
-                    .filter_map(|p| frame_raster(scale, p.variant_key(), true)),
+                    .map(|p| frame_raster(scale, p.variant_key())),
             )
             // These come from chunks, which name the raster of the frame already.
             .chain(
@@ -906,7 +902,7 @@ impl KittyGrid {
             },
             |_| true,
         );
-        let raster = frame_raster(self.frame_scale(), variant_key, is_scaled);
+        let raster = is_scaled.then(|| frame_raster(self.frame_scale(), variant_key));
         live.extend(raster);
         if !self
             .kitty_image_store
@@ -1213,8 +1209,7 @@ impl KittyGrid {
             },
             |p| !(p.image_id == pane_image_id && p.placement_id == placement_id),
         );
-        let required =
-            cell.and_then(|_| frame_raster(self.frame_scale(), prototype.variant_key(), true));
+        let required = cell.map(|_| frame_raster(self.frame_scale(), prototype.variant_key()));
         live.extend(required);
         let mut store = self.kitty_image_store.borrow_mut();
         if !store.retain_scaled_variants(internal, &live, required) {
@@ -1850,6 +1845,26 @@ impl KittyGrid {
                 placement.display_rect.y =
                     placement.display_rect.y / previous.height as isize * cell.height as isize;
             }
+            // The offset is drawn in the frame's pixels and stays the same number of those. For
+            // normal text, whose cells are the frame's, that is the offset itself.
+            let frames = self.previous_frame_cell_size.zip(frame_cell);
+            let (from, to) = frames.unwrap_or((cell, cell));
+            let offset = |offset: u32, (previous, cell): (usize, usize), (from, to)| {
+                let scaled = (offset as usize).saturating_mul(cell).saturating_mul(from);
+                (scaled / previous.saturating_mul(to).max(1)) as u32
+            };
+            placement.cell_offset = (
+                offset(
+                    placement.cell_offset.0,
+                    (previous.width, cell.width),
+                    (from.width, to.width),
+                ),
+                offset(
+                    placement.cell_offset.1,
+                    (previous.height, cell.height),
+                    (from.height, to.height),
+                ),
+            );
             placement.position_cell_size = cell;
             if placement.scaled_px.is_some() {
                 let (Some(width), Some(height)) = (
@@ -1868,18 +1883,9 @@ impl KittyGrid {
                 placement.display_rect.height = size.1;
                 placement.emit_x = 0;
                 placement.emit_y = 0;
-            }
-            let raster = frame_raster(scale, placement.variant_key, placement.scaled_px.is_some());
-            let has_rasters = || {
-                let store = self.kitty_image_store.borrow();
-                let image = store.get(placement.internal_id);
-                image.is_some_and(|image| !image.scaled_variants.is_empty())
-            };
-            // An image drawn as it is again gives up the rasters it had at another text size.
-            if raster.is_some() || has_rasters() {
                 keys.entry(placement.internal_id)
                     .or_default()
-                    .extend(raster);
+                    .insert(frame_raster(scale, placement.variant_key));
             }
         }
         for placement in &mut virtual_placements {
@@ -1898,12 +1904,17 @@ impl KittyGrid {
             placement.fitted_px = fit_into_box((width, height), (box_width, box_height));
             keys.entry(placement.internal_id)
                 .or_default()
-                .extend(frame_raster(scale, placement.variant_key(), true));
+                .insert(frame_raster(scale, placement.variant_key()));
         }
         {
             let store = self.kitty_image_store.borrow();
             for &(id, key) in &self.completed_frame_keys {
-                if let Some(key) = key.filter(|_| store.get(id).is_some()) {
+                // A fitted raster is kept apart from these.
+                let required = |key: &ScaledImageKey| {
+                    let image = store.get(id);
+                    image.is_some_and(|image| image.scaled_variants.contains_key(key))
+                };
+                if let Some(key) = key.filter(required) {
                     keys.entry(id).or_default().insert(key);
                 }
             }
@@ -2037,22 +2048,58 @@ impl KittyGrid {
         scrollback_size_in_lines: usize,
         viewport_width_in_cells: usize,
     ) -> bool {
-        let Some(cell) = *self.character_cell_size.borrow() else {
-            return false;
-        };
-        let viewport = PixelRect::new(
-            0,
-            scrollback_size_in_lines * cell.height,
-            viewport_height * cell.height,
-            viewport_width_in_cells * cell.width,
-        );
-        self.placements.iter().any(|placement| {
-            !placement.is_placeholder
-                && placement
-                    .display_rect
-                    .intersecting_rect(&viewport)
-                    .is_some()
+        self.placements_in_view(
+            viewport_height,
+            scrollback_size_in_lines,
+            viewport_width_in_cells,
+        )
+        .any(|placement| !placement.is_placeholder)
+    }
+    fn placements_in_view(
+        &self,
+        viewport_height: usize,
+        scrollback_size_in_lines: usize,
+        viewport_width_in_cells: usize,
+    ) -> impl Iterator<Item = &KittyPlacement> {
+        let viewport = self.character_cell_size.borrow().map(|cell| {
+            PixelRect::new(
+                0,
+                scrollback_size_in_lines * cell.height,
+                viewport_height * cell.height,
+                viewport_width_in_cells * cell.width,
+            )
+        });
+        self.placements.iter().filter(move |placement| {
+            viewport.is_some_and(|viewport| {
+                let shown = placement.display_rect.intersecting_rect(&viewport);
+                shown.is_some()
+            })
         })
+    }
+    /// Scale the images in view that are drawn at their own size to the frame's cells, as far as
+    /// there is room, and give up those that left it. The others are drawn from their own pixels.
+    fn fit_to_frame(
+        &self,
+        viewport_height: usize,
+        scrollback_size_in_lines: usize,
+        viewport_width_in_cells: usize,
+    ) {
+        let scale = self.frame_scale();
+        let drawn: Vec<_> = self
+            .placements_in_view(
+                viewport_height,
+                scrollback_size_in_lines,
+                viewport_width_in_cells,
+            )
+            .filter(|placement| scale.is_some() && placement.scaled_px.is_none())
+            .map(|p| (p.internal_id, frame_raster(scale, p.variant_key)))
+            .collect();
+        let images = self.image_ids.values().chain(&self.anonymous_image_ids);
+        self.kitty_image_store.borrow_mut().fit_rasters(
+            images.copied(),
+            &self.completed_frame_keys,
+            &drawn,
+        );
     }
     pub fn viewport_kitty_chunks(
         &self,
@@ -2062,6 +2109,11 @@ impl KittyGrid {
         viewport_x_offset: usize,
         viewport_y_offset: usize,
     ) -> Vec<KittyImageChunk> {
+        self.fit_to_frame(
+            viewport_height,
+            scrollback_size_in_lines,
+            viewport_width_in_cells,
+        );
         let mut full = HashMap::new();
         full.insert(0, viewport_height);
         self.changed_kitty_chunks_in_viewport(
@@ -2148,13 +2200,25 @@ impl KittyGrid {
                             (columns, rows) = (scaled_columns, scaled_rows);
                             cell_offset = scale.cell_offset(cell_offset);
                         }
-                        let raster = frame_raster(
-                            scale,
-                            placement.variant_key,
-                            placement.scaled_px.is_some(),
-                        );
+                        let raster = frame_raster(scale, placement.variant_key);
+                        let store = self.kitty_image_store.borrow();
+                        let raster = (placement.scaled_px.is_some()
+                            || scale.is_some()
+                                && store
+                                    .scaled_variant(placement.internal_id, raster)
+                                    .is_some())
+                        .then_some(raster);
                         // A raster holds the source rectangle alone.
                         if raster.is_none() {
+                            if scale.is_some() {
+                                // Pixel for pixel, but over no more cells than the raster.
+                                let own = placement.source_rect;
+                                columns.1 = columns.1.min(own.width.saturating_sub(columns.0));
+                                rows.1 = rows.1.min(own.height.saturating_sub(rows.0));
+                                if columns.1 == 0 || rows.1 == 0 {
+                                    continue;
+                                }
+                            }
                             columns.0 += placement.source_rect.x;
                             rows.0 += placement.source_rect.y as usize;
                         }

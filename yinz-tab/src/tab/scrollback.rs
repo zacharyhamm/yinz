@@ -374,7 +374,7 @@ impl Tab {
         if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
             // prevent overflow when row == 0
             let rows = active_pane.rows().max(1).saturating_sub(1);
-            let scroll_rows = page_rows(&**active_pane, rows, Some(client_id)) / 2;
+            let scroll_rows = half_page_rows(&**active_pane, rows, Some(client_id));
             scroll_up(&mut **active_pane, scroll_rows, Some(client_id));
         }
     }
@@ -385,7 +385,7 @@ impl Tab {
 
         if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
             let rows = active_pane.rows().max(1) - 1;
-            let scroll_rows = page_rows(&**active_pane, rows, Some(client_id)) / 2;
+            let scroll_rows = half_page_rows(&**active_pane, rows, Some(client_id));
             if let Some(raw_fd) = scroll_down(&mut **active_pane, scroll_rows, Some(client_id)) {
                 self.process_pending_vte_events(raw_fd)
                     .with_context(err_context)?;
@@ -518,14 +518,14 @@ impl Tab {
     pub fn half_page_scroll_up_by_pane_id(&mut self, pane_id: PaneId) {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
             let rows = pane.rows().max(1).saturating_sub(1);
-            let scroll_rows = page_rows(&**pane, rows, None) / 2;
+            let scroll_rows = half_page_rows(&**pane, rows, None);
             scroll_up(&mut **pane, scroll_rows, None);
         }
     }
     pub fn half_page_scroll_down_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
             let rows = pane.rows().max(1).saturating_sub(1);
-            let scroll_rows = page_rows(&**pane, rows, None) / 2;
+            let scroll_rows = half_page_rows(&**pane, rows, None);
             if let Some(raw_fd) = scroll_down(&mut **pane, scroll_rows, None) {
                 self.process_pending_vte_events(raw_fd)?;
             }
@@ -545,6 +545,12 @@ fn page_rows(pane: &dyn Pane, rows: usize, client: Option<ClientId>) -> usize {
     } else {
         rows
     }
+}
+
+/// Half of [`page_rows`]. Half a page of one row is that row, or it would not scroll.
+fn half_page_rows(pane: &dyn Pane, rows: usize, client: Option<ClientId>) -> usize {
+    let page = page_rows(pane, rows, client);
+    (page / 2).max(page.min(1))
 }
 
 fn scroll_up(pane: &mut dyn Pane, count: usize, client: Option<ClientId>) {

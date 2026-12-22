@@ -306,7 +306,7 @@ pub struct Options {
     /// Set behaviour on force close (quit or detach)
     pub on_force_close: Option<OnForceClose>,
     pub scroll_buffer_size: Option<usize>,
-    /// Maximum text columns for any agent pane (values below 80 disable the limit).
+    /// Maximum width of any agent pane, in columns of normal text size (values below 80 disable the limit).
     #[serde(default)]
     pub max_agent_width: Option<usize>,
 

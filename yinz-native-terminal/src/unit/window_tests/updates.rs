@@ -2593,6 +2593,22 @@ fn pane_grid_motion_distinguishes_compact_hits_and_revokes_fallback() {
     assert_eq!((release.epoch, release.token, release.dy), (1, 7, 16));
     assert_eq!(grids.local(&geometry, release), None);
     app.buttons.1 = false;
+    // The padding has no cell to hover, but the wheel and a press there reach the pane.
+    point_at_pixel(&mut app, 7., 17.);
+    app.mouse(MouseEventType::Press, (false, true, false, false))
+        .unwrap();
+    left_button(&mut app, ElementState::Pressed);
+    left_button(&mut app, ElementState::Released);
+    for kind in [
+        MouseEventType::Press,
+        MouseEventType::Press,
+        MouseEventType::Release,
+    ] {
+        let ClientToServerMsg::PaneMouse(m) = peer.receive() else {
+            panic!("expected input in padding")
+        };
+        assert_eq!((m.event.event_type, m.token, m.dy), (kind, 7, 17));
+    }
     grids.metrics.epoch = 2;
     grids.panes[0] = PaneGrid {
         token: 8,

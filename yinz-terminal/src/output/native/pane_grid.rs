@@ -205,7 +205,8 @@ pub(super) struct GridState {
 pub struct PaneHit {
     pub target: Option<PaneId>,
     /// A pane with its own grid and the pointer's position in it: the pane under the pointer,
-    /// or the one holding the client's gesture, whose position can lie outside its grid.
+    /// or the one holding the client's gesture. The position can lie outside the grid, past the
+    /// last whole cell or wherever a gesture goes.
     pub local: Option<(PaneId, Position)>,
 }
 
@@ -325,19 +326,21 @@ impl NativeRenderState {
             .rposition(|r| !r.popup() && r.contains(x as u16, y as u16))
             .and_then(|i| s.visible.get(i))
             .map(|(pane, _)| *pane);
+        if !grids.accepts(&s.geometry, m) {
+            return None;
+        }
         let local = if let Some(holder) = holder {
-            if !grids.accepts(&s.geometry, m) {
-                return None;
-            }
             s.tokens
                 .get(&holder)
                 .and_then(|token| grids.project(&s.geometry, m, *token))
                 // A position has no negative columns: past the left edge is the first one.
                 .map(|(column, line)| (holder, Position::new(line, column.max(0) as u16)))
+        } else if let Some(cell) = grids.local(&s.geometry, m) {
+            cell.and_then(|(column, line)| Some((target?, Position::new(line.into(), column))))
         } else {
-            grids
-                .local(&s.geometry, m)?
-                .and_then(|(column, line)| Some((target?, Position::new(line.into(), column))))
+            // Past the last whole cell. The pane takes the event at a position outside its grid.
+            let (column, line) = grids.project(&s.geometry, m, m.token)?;
+            Some((target?, Position::new(line, column.max(0) as u16)))
         };
         Some(PaneHit { target, local })
     }

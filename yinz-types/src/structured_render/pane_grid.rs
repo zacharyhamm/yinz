@@ -347,6 +347,8 @@ impl PaneGrids {
             && m.token == self.target(g, x, y)
             && (a.revision == 0 || m.dx < a.normal.0 && m.dy < a.normal.1)
     }
+    /// The cell of a pane's own grid that a pointer is on, or `Some(None)` over the frame's cells.
+    /// `None` if the pointer is not accepted, or is past the last whole cell of the grid.
     pub fn local(&self, g: &GeometryRecord, m: PaneMouse) -> Option<Option<(u16, u16)>> {
         if !self.accepts(g, m) {
             return None;

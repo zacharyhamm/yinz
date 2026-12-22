@@ -1144,6 +1144,16 @@ font size. The pane keeps its place, and its program gets more or fewer columns 
 Borders, titles and the other panes do not change. Zooming the window scales every pane
 and keeps their proportions.
 
+`max_agent_width` limits an agent pane's width on screen, in columns of normal text. With a
+limit of 100, an agent has up to 200 columns at 50% and 50 at 200%.
+
+The pixels past a pane's last whole cell belong to no cell. A click there focuses the pane and
+the wheel scrolls it, but a program that tracks the mouse hears of neither.
+
+An image shown at its own size is scaled to cover as many cells as at 100%. If there is no
+memory left for the scaled copies, further images are drawn unscaled: at small text sizes they
+cover fewer cells, and at large ones their right and bottom are cut.
+
 **Choosing a size.** These keys act on the focused pane:
 
 | Keys | Text size |
@@ -1794,8 +1804,11 @@ A negotiated mouse message carries the outer event, pixel offsets,
 epoch, revision and target token. Screen checks the live layout before
 notifying plugins of the original outer action. Only pane delivery uses
 the selected cell size. A stale event is discarded without a legacy retry.
-A press needs a cell: pixels past the last whole cell of its grid belong to the pane
-but hit nothing. A drag or release goes to the pane that holds the press, at the
+Pixels past the last whole cell of a grid belong to the pane but to no cell. The window
+sends presses and wheel steps there, but no hover. The server focuses or scrolls the pane
+and reports no position to its program. A wheel step reaches a plugin without the hover
+position that otherwise comes first. Older servers ignore such a press, and older windows
+do not send it. A drag or release goes to the pane that holds the press, at the
 row and column the pointer projects to, which can be outside the grid.
 
 #### Scaled panes (#928)

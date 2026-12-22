@@ -231,6 +231,64 @@ fn a_press_on_the_padding_is_not_the_programs() {
     assert_eq!(send(&mut tab, release, outside), "\x1b[<0;78;20m");
 }
 
+/// The pixels past the last whole cell of an own grid. The shared grid goes on there, out of
+/// sight, and no input may reach the cells the client does not see.
+#[test]
+fn input_past_the_last_whole_cell_scrolls_but_reports_nothing() {
+    let (mut tab, writes) = shell(&[]);
+    // Three cells of 6x12 fit where four of the shell's go, so this client sees part of it.
+    pass(&mut tab, Some((6, 12)));
+    let pane = tab.get_pane_with_id(SHELL).unwrap();
+    let (cols, rows) = pane.client_grid_size(CLIENT).unwrap();
+    assert!(cols < GRID.0 && rows < GRID.1);
+    let send = |tab: &mut Tab, event: fn(Position) -> MouseEvent, (x, y): (usize, usize)| {
+        let local = Some((SHELL, Position::new(y as i32, x as u16)));
+        let at = outer((x * 6 / 8, (y * 12 / 16).min(VIEW.1 - 1)));
+        tab.handle_grid_mouse(&event(at), CLIENT, None, local)
+            .unwrap();
+        written(&writes)
+    };
+    let press = MouseEvent::new_left_press_event;
+    let release = MouseEvent::new_left_release_event;
+    let below = (3, rows);
+    send(&mut tab, press, below);
+    assert!(tab.selecting_with_mouse_in_pane.is_empty());
+    send(&mut tab, release, below);
+
+    // The wheel scrolls the shell itself.
+    let lines: Vec<_> = (0..60).map(|line| line.to_string()).collect();
+    print(&mut tab, &lines.join("\r\n"));
+    let scrolled = |tab: &Tab| {
+        let pane = tab.get_pane_with_id(SHELL).unwrap();
+        pane.terminal().unwrap().is_scrolled()
+    };
+    assert_eq!(send(&mut tab, MouseEvent::new_scroll_up_event, below), "");
+    assert!(scrolled(&tab));
+    assert_eq!(send(&mut tab, MouseEvent::new_scroll_down_event, below), "");
+    assert!(!scrolled(&tab));
+
+    // A program that tracks the mouse hears nothing, until a gesture that began on a cell.
+    print(&mut tab, "\x1b[?1003h\x1b[?1006h");
+    written(&writes);
+    for event in [
+        press,
+        release,
+        MouseEvent::new_right_press_event,
+        MouseEvent::new_buttonless_motion,
+        MouseEvent::new_scroll_up_event,
+        MouseEvent::new_scroll_down_event,
+    ] {
+        assert_eq!(
+            send(&mut tab, event, below),
+            "",
+            "{:?}",
+            event(outer((0, 0)))
+        );
+    }
+    assert_ne!(send(&mut tab, press, (3, rows - 1)), "");
+    assert_ne!(send(&mut tab, release, below), "");
+}
+
 /// A pane tab that is still loading shows its message in the frame, so the shell's own grid, which
 /// would hide it, goes until the shell is back.
 #[test]
@@ -373,4 +431,32 @@ fn a_page_of_an_enlarged_shell_passes_over_no_row() {
     assert_eq!(shown_after(&down), lines[28..33]);
     let down = |tab: &mut Tab| tab.half_page_scroll_down_by_pane_id(SHELL).unwrap();
     assert_eq!(shown_after(&down), lines[30..35]);
+}
+
+/// Half of a page that is one row is still a row.
+#[test]
+fn half_a_page_scrolls_a_shell_enlarged_to_one_row() {
+    let (mut tab, _writes) = shell(&[]);
+    let density = CellDensity {
+        normal: (8, 16),
+        cell: (48, 96),
+    };
+    tab.set_pane_density(SHELL, Some(density)).unwrap();
+    let pane = tab.get_pane_with_id(SHELL).unwrap();
+    assert_eq!(pane.logical_size().1, 1);
+    let lines: Vec<_> = (0..9).map(|line| line.to_string()).collect();
+    print(&mut tab, &lines.join("\r\n"));
+    let mut shown_after = |scroll: &dyn Fn(&mut Tab)| {
+        scroll(&mut tab);
+        pass(&mut tab, None)[0].trim_end().to_owned()
+    };
+    assert_eq!(shown_after(&|_| ()), "8");
+    let up = |tab: &mut Tab| tab.scroll_active_terminal_up_half_page(CLIENT);
+    assert_eq!(shown_after(&up), "7");
+    let up = |tab: &mut Tab| tab.half_page_scroll_up_by_pane_id(SHELL);
+    assert_eq!(shown_after(&up), "6");
+    let down = |tab: &mut Tab| tab.scroll_active_terminal_down_half_page(CLIENT).unwrap();
+    assert_eq!(shown_after(&down), "7");
+    let down = |tab: &mut Tab| tab.half_page_scroll_down_by_pane_id(SHELL).unwrap();
+    assert_eq!(shown_after(&down), "8");
 }

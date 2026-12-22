@@ -1584,6 +1584,67 @@ fn enlarged_pane_fills_its_own_grid_and_leaves_blanks_in_the_frame() {
     scene.assert_normal();
 }
 
+/// With large text the pixels past the last whole cell can be rows high.
+#[test]
+fn enlarged_pane_takes_input_past_its_last_whole_cell() {
+    let mut scene = Scene::new();
+    scene.accept_cells(0, every_cell());
+    let last = scene.content_size().1 - 1;
+    // A size that leaves the pane's last row outside its grid.
+    let found = TextScale::all().any(|_| {
+        scene.choose(PaneTextSize::Larger);
+        scene.settle();
+        scene.fill(NATIVE, 'a');
+        scene.settle();
+        let (_, grid) = scene.entry(0);
+        let used = grid.size.1 * every_cell().get(grid.scale).1;
+        usize::from(used) <= last * usize::from(CELL.1)
+    });
+    assert!(found);
+    let below = |scene: &mut Scene, event: fn(Position) -> MouseEvent| {
+        let mut pointer = scene.at((0, 0), event);
+        let line = pointer.event.position.line() + last as isize;
+        pointer.event.position.change_line(line);
+        let window = &scene.windows[0];
+        let geometry = window.viewer.geometry.as_ref().unwrap();
+        assert_eq!(window.grids.local(geometry, pointer), None);
+        while scene.to_plugins.try_recv().is_ok() {}
+        scene.screen.pane_mouse(NATIVE, pointer);
+        let heard = scene.to_plugins.try_iter();
+        let heard: Vec<_> = heard
+            .filter_map(|(instruction, _)| match instruction {
+                PluginInstruction::Update(updates) => Some(updates),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|(_, _, event)| match event {
+                Event::Mouse(mouse) => Some(mouse),
+                _ => None,
+            })
+            .collect();
+        scene.settle();
+        heard
+    };
+    let panes = scene.tab().get_all_pane_ids();
+    let other = panes.into_iter().find(|id| *id != PANE).unwrap();
+    scene
+        .tab()
+        .focus_pane_with_id(other, false, false, NATIVE)
+        .unwrap();
+    scene.settle();
+    // The press focuses the pane, but the plugin hears of no cell.
+    for _ in 0..2 {
+        assert_eq!(below(&mut scene, MouseEvent::new_left_press_event), []);
+        assert_eq!(scene.screen.get_active_pane_id(&NATIVE), Some(PANE));
+        assert!(scene.tab().selecting_with_mouse_in_pane().is_empty());
+        assert_eq!(below(&mut scene, MouseEvent::new_left_release_event), []);
+    }
+    assert_eq!(
+        below(&mut scene, MouseEvent::new_scroll_down_event),
+        [Mouse::ScrollDown(3)]
+    );
+}
+
 #[test]
 fn pane_text_steps_start_at_the_plugins_default_and_stop_at_the_smallest() {
     let (_directory, root) = plugin_root();

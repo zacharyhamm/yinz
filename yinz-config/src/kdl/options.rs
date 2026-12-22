@@ -741,7 +741,8 @@ pub fn to_kdl(value: &Options, add_comments: bool) -> Vec<KdlNode> {
         Some(0.into()),
         concat!(
             "\n",
-            "// Limit agent panes in all layouts to this many text columns.\n",
+            "// Limit agent panes in all layouts to the width of this many columns of normal text.\n",
+            "// A pane with another text size keeps that width, and fits more or fewer columns.\n",
             "// Center the grid when it cannot fill the screen. Frames are outside the text width.\n",
             "// Values below 80 disable the limit. Default: 0 (unrestricted).\n",
         ),

@@ -9,12 +9,13 @@
 //! cursor movement or scrollback. The deviations still outstanding are indexed in the module doc
 //! of `kitty_graphics/mod.rs`.
 
-use super::super::grid_state::{KittyGrid, KittyVerticalAnchor};
+use super::super::grid_state::{KittyGrid, KittyImageChunk, KittyVerticalAnchor};
 use super::super::parser::{
     KittyAction, KittyCommand, KittyCommandParser, KittyError, KittyErrorCode,
 };
-use super::super::store::KittyImageStore;
+use super::super::store::{KittyImageStore, ScaledImageKey};
 use super::super::test_support::*;
+use crate::sixel::PixelRect;
 use std::cell::RefCell;
 use std::rc::Rc;
 use yinz_core::pane_size::SizeInPixels;
@@ -1301,8 +1302,20 @@ fn only_the_rasters_of_the_frame_are_stored() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(stored(&model), [(10, 10), (15, 20), (20, 20)]);
+    // The second placement needs no raster, and gets one only while it is in view.
+    let fitted = |model: &Model, size| {
+        let key = ScaledImageKey {
+            source: PixelRect::new(0, 0, 20, 20),
+            size,
+        };
+        let store = model.store.borrow();
+        store.scaled_variant(internal, key).map(<[u8]>::len)
+    };
+    assert_eq!(stored(&model), [(15, 20), (20, 20)]);
+    let bytes = model.store.borrow().total_bytes();
     let chunks = model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0);
+    assert_eq!(fitted(&model, (10, 10)), Some(400));
+    assert_eq!(model.store.borrow().total_bytes(), bytes);
     let mut drawn: Vec<_> = chunks
         .iter()
         .map(|chunk| (chunk.cell_x, chunk.source_px_width, chunk.source_px_height))
@@ -1315,11 +1328,20 @@ fn only_the_rasters_of_the_frame_are_stored() {
         height: 40,
     });
     model.kitty.character_cell_size_possibly_changed();
-    assert_eq!(stored(&model), [(40, 40), (60, 80), (80, 80)]);
+    model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0);
+    assert_eq!(stored(&model), [(60, 80), (80, 80)]);
+    assert_eq!(fitted(&model, (10, 10)), None);
+    assert_eq!(fitted(&model, (40, 40)), Some(6400));
+    // Scrolled out of view.
+    model.kitty.viewport_kitty_chunks(10, 5, 20, 0, 0);
+    assert_eq!(fitted(&model, (40, 40)), None);
 
     // With the frame's cells the second placement draws the image as it is.
+    model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0);
     model.kitty.set_character_cell_size(frame);
+    model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0);
     assert_eq!(stored(&model), [(60, 80), (80, 80)]);
+    assert_eq!(fitted(&model, (40, 40)), None);
 }
 
 /// Not from the specification: drawing in other cells crops the same source.
@@ -1341,4 +1363,104 @@ fn a_source_rectangle_is_cropped_once_when_the_frame_has_other_cells() {
     let source = chunk.variant_key.source;
     assert_eq!((source.x, source.y), (10, 20));
     assert_eq!((source.width, source.height), (20, 20));
+}
+
+/// Spec, on `X` and `Y`: "Note that the offsets must be smaller than the size of the cell." An
+/// offset that fitted the cell it was given for keeps its place in one of another size.
+#[test]
+fn a_cell_offset_stays_inside_a_cell_of_another_size() {
+    let sized = |width, height| SizeInPixels { width, height };
+    let mut model = Model::new();
+    let grid = Rc::new(RefCell::new(Some(sized(30, 60))));
+    let frame = Rc::new(RefCell::new(Some(sized(10, 20))));
+    model.kitty = KittyGrid::new(grid, model.store.clone()).with_frame_cell_size(frame.clone());
+    model.ok("a=t,i=1,f=32,s=30,v=60", &rgba_block(30, 60));
+    model.ok("a=p,i=1,p=1,X=21,Y=48", &[]);
+    let mut offset = |cell| {
+        let handle = Rc::new(RefCell::new(Some(cell)));
+        model.kitty.set_character_cell_size(handle);
+        let chunks = model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0);
+        let [chunk] = chunks[..] else {
+            panic!("{chunks:?}");
+        };
+        let placed = model.kitty.placements()[0].cell_offset;
+        (placed, (chunk.cell_offset_x, chunk.cell_offset_y))
+    };
+    assert_eq!(offset(sized(30, 60)), ((21, 48), (7, 16)));
+    assert_eq!(offset(sized(10, 20)), ((7, 16), (7, 16)));
+    assert_eq!(offset(sized(5, 10)), ((3, 8), (6, 16)));
+}
+
+/// Not from the specification: fitting an image to the frame's cells is worth less than the next
+/// image. A quota that holds ten images at normal text holds ten at any text size, and an image
+/// without room for its raster is drawn from its own pixels, over no more cells.
+#[test]
+fn rasters_for_the_frame_never_cost_an_image_its_place() {
+    let sized = |width, height| Rc::new(RefCell::new(Some(SizeInPixels { width, height })));
+    // A 20x20 image, at half and at three times the frame's cell of 10x20.
+    for (cell, fitted, unfitted) in [
+        (sized(5, 10), (40, 40), (20, 20)),
+        (sized(30, 60), (7, 7), (7, 7)),
+    ] {
+        let mut model = Model::new();
+        *model.store.borrow_mut() = KittyImageStore::with_quota(10 * 20 * 20 * 4);
+        model.kitty = KittyGrid::new(cell, model.store.clone()).with_frame_cell_size(sized(10, 20));
+        for id in 1..=10 {
+            model.ok(&format!("a=T,i={id},f=32,s=20,v=20"), &rgba_block(20, 20));
+            model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0);
+        }
+        let chunks = model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0);
+        assert_eq!(chunks.len(), 10);
+        for chunk in &chunks {
+            let drawn = (chunk.source_px_width, chunk.source_px_height);
+            match chunk.scaled_px {
+                Some(size) => assert_eq!((size, drawn), (fitted, fitted)),
+                None => assert_eq!(drawn, unfitted),
+            }
+        }
+        let has_raster = |chunks: &[KittyImageChunk]| {
+            let fitted = chunks.iter().filter(|chunk| chunk.scaled_px.is_some());
+            fitted
+                .map(|chunk| chunk.internal_image_id)
+                .collect::<Vec<_>>()
+        };
+        // Half the quota is room for one of the larger rasters. It stays with its image.
+        let before = has_raster(&chunks);
+        assert_eq!(before.len(), if fitted.0 > 20 { 1 } else { 10 });
+        let again = model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0);
+        assert_eq!(has_raster(&again), before);
+        // Room that an image gives up goes to the next one.
+        model.ok("a=d,d=I,i=1", &[]);
+        let after = has_raster(&model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0));
+        assert_eq!(after.len(), if fitted.0 > 20 { 1 } else { 9 });
+        model.kitty.teardown();
+        assert_eq!(model.store.borrow().total_bytes(), 0);
+    }
+}
+
+/// Not from the specification: the rows of an image drawn from its own pixels still follow the
+/// cells of the frame when its top is scrolled out.
+#[test]
+fn an_image_without_a_raster_is_cropped_in_the_frames_pixels() {
+    let sized = |width, height| Rc::new(RefCell::new(Some(SizeInPixels { width, height })));
+    let mut model = Model::new();
+    // Room for the image, but not for a raster of four times its size.
+    *model.store.borrow_mut() = KittyImageStore::with_quota(60 * 60 * 4);
+    model.kitty =
+        KittyGrid::new(sized(5, 10), model.store.clone()).with_frame_cell_size(sized(10, 20));
+    model.ok(
+        "a=T,i=1,f=32,s=60,v=60,x=10,y=10,w=50,h=50",
+        &rgba_block(60, 60),
+    );
+    let rows = |scrollback| {
+        let chunks = model.kitty.viewport_kitty_chunks(10, scrollback, 20, 0, 0);
+        let chunk = chunks.first()?;
+        assert_eq!(chunk.scaled_px, None);
+        assert_eq!((chunk.source_px_x, chunk.source_px_width), (10, 50));
+        Some((chunk.source_px_y, chunk.source_px_height))
+    };
+    assert_eq!(rows(0), Some((10, 50)));
+    assert_eq!(rows(2), Some((50, 10)));
+    // The raster would still show here, but the image has ended.
+    assert_eq!(rows(3), None);
 }

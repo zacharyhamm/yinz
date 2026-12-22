@@ -2512,7 +2512,10 @@ fn pane_grid_supplied_compact_content_uses_the_live_target_and_padding_checks() 
     };
     assert_eq!(hit(0, 5).unwrap().local, Some((id, Position::new(0, 0))));
     assert_eq!(hit(0, 6).unwrap().local, Some((id, Position::new(0, 1))));
-    assert!(hit(1, 4).is_none());
+    // Past the last whole cell the pane is hit, but at a position outside its grid.
+    let past = hit(1, 4).unwrap();
+    assert_eq!(past.target, Some(id));
+    assert_eq!(past.local, Some((id, Position::new(0, 2))));
 }
 
 #[test]

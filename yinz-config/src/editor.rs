@@ -141,7 +141,7 @@ pub fn catalog() -> Vec<Setting> {
                     vec![],
                     Some(0),
                     None,
-                    "Limit the text width of agent panes in columns. Values below 80 disable the limit.",
+                    "Limit the width of agent panes, in columns of normal text size. Values below 80 disable the limit.",
                 ),
                 "agent_pane_min_columns" | "agent_pane_min_rows" => (
                     "number",
