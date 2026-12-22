@@ -524,6 +524,87 @@ fn attaching_again_beside_a_cutout_resizes_no_program() {
     assert!(screen.cutout_deadline().is_none());
 }
 
+/// The first time a client comes to a tab, its bar already has its height, its plugin has heard of
+/// the cutout, and frames wait until the plugin has drawn something.
+#[test]
+fn a_tab_seen_for_the_first_time_is_ready_before_its_first_frame() {
+    let size = Size { cols: 80, rows: 24 };
+    let mut screen = create_non_mirrored_screen(size);
+    let (sender, plugins): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    let (sender, ptys): ChannelWithContext<PtyWriteInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(sender));
+    let _server = screen_wired_to_server(&mut screen);
+    let draw = |screen: &mut Screen, plugin: u32, frame: &str| {
+        let asset =
+            PluginRenderAsset::new(PluginId::new(plugin), CLIENT, frame.as_bytes().to_vec());
+        screen.handle_plugin_render_assets(vec![asset]).unwrap();
+    };
+    let awaited = |screen: &Screen| {
+        let blocker = &screen.core.render_blocker;
+        blocker.blocking_plugins.keys().copied().collect::<Vec<_>>()
+    };
+    for index in 0..2 {
+        tab_with_bar(&mut screen, index, 1, false);
+        draw(&mut screen, index + 1, "tabs");
+        screen.render_to_clients().unwrap();
+    }
+
+    // To a client that attaches again, every tab but the one it lands on is new.
+    screen.remove_client(CLIENT).unwrap();
+    screen.add_client(CLIENT).unwrap();
+    screen.set_client_size(CLIENT, size).unwrap();
+    draw(&mut screen, 2, "tabs");
+    screen.render_to_clients().unwrap();
+    let cutout = Some(yinz_types::data::CutoutColumns {
+        start: 30,
+        end: 50,
+        rows: 3,
+    });
+    screen.update_top_row_cutout(CLIENT, cutout).unwrap();
+    assert_bar_height(&screen, 0, 3);
+    screen.render_to_clients().unwrap();
+    assert_bar_height(&screen, 1, 3);
+    while ptys.try_recv().is_ok() {}
+    while plugins.try_recv().is_ok() {}
+
+    let go_to = |screen: &mut Screen, index: usize| {
+        let position = screen.core.tabs[&TabId::new(index)].position();
+        screen
+            .switch_active_tab(position, None, true, CLIENT)
+            .unwrap();
+    };
+    go_to(&mut screen, 0);
+    assert_bar_height(&screen, 0, 3);
+    assert_eq!(awaited(&screen), [PluginId::new(1)]);
+    let told = std::iter::from_fn(|| plugins.try_recv().ok())
+        .filter_map(|(instruction, _)| match instruction {
+            PluginInstruction::Update(updates) => Some(updates),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|(plugin, _, event)| match event {
+            Event::ModeUpdate(mode) if plugin == Some(PluginId::new(1)) => Some(mode.top_cutout),
+            _ => None,
+        })
+        .last();
+    assert_eq!(told, Some(cutout));
+    draw(&mut screen, 1, "");
+    assert_eq!(awaited(&screen), [PluginId::new(1)], "an empty frame");
+    draw(&mut screen, 1, "tabs");
+    assert!(awaited(&screen).is_empty());
+    screen.render_to_clients().unwrap();
+    let resized = std::iter::from_fn(|| ptys.try_recv().ok())
+        .any(|(instruction, _)| matches!(instruction, PtyWriteInstruction::ResizePty(..)));
+    assert!(!resized, "the tab's program was resized in view");
+
+    // Tabs the client has seen are shown at once.
+    for index in [1, 0] {
+        go_to(&mut screen, index);
+        assert!(awaited(&screen).is_empty(), "{index}");
+    }
+}
+
 /// Floating layouts have focus hints of their own.
 #[test]
 fn tab_bar_height_changes_for_a_cutout_keep_the_focused_floating_pane() {

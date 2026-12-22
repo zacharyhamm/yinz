@@ -1051,6 +1051,9 @@ impl Screen {
                             .with_context(err_context)
                             .non_fatal();
                     }
+                    // Before the report below, which has the new tab's plugins draw.
+                    self.ready_tab_for_viewers(new_tab_index);
+                    self.await_first_plugin_frames(new_tab_index);
 
                     self.log_and_report_session_state()
                         .with_context(err_context)?;
@@ -1775,6 +1778,8 @@ impl Screen {
                 self.recompute_tab_size(tab_id)
                     .with_context(err_context)
                     .non_fatal();
+                self.ready_tab_for_viewers(tab_id);
+                self.await_first_plugin_frames(tab_id);
             }
             self.log_and_report_session_state()
                 .with_context(err_context)?;

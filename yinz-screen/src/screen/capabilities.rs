@@ -278,6 +278,18 @@ impl Screen {
         awaited
     }
 
+    /// Resizes tabs that no client has seen yet for the cutouts their first viewer can have, while
+    /// they are out of sight.
+    fn fit_unseen_tabs_to_cutouts(&mut self) {
+        for tab in self.core.tabs.values_mut() {
+            if tab.has_no_connected_clients() {
+                tab.sync_cutout_rows()
+                    .context("fit an unseen tab's bar to display cutouts")
+                    .non_fatal();
+            }
+        }
+    }
+
     pub(super) fn cutout_deadline(&self) -> Option<Duration> {
         let deadline = self.core.cutouts_awaited.values().min()?;
         Some(deadline.saturating_duration_since(Instant::now()))
@@ -294,6 +306,7 @@ impl Screen {
             self.stop_awaiting_cutout(*client);
         }
         if !expired.is_empty() {
+            self.fit_unseen_tabs_to_cutouts();
             self.schedule_render()
                 .context("fit the tab bar to clients that reported no cutout")?;
         }
@@ -326,6 +339,7 @@ impl Screen {
             if awaited {
                 self.schedule_render()
                     .context("fit the tab bar to a window without a cutout")?;
+                self.fit_unseen_tabs_to_cutouts();
             }
             return Ok(());
         }
@@ -334,6 +348,7 @@ impl Screen {
         for tab in self.core.tabs.values_mut() {
             tab.change_mode_info(mode_info.clone(), client_id);
         }
+        self.fit_unseen_tabs_to_cutouts();
         for tab in self.core.tabs.values_mut() {
             tab.update_input_modes()
                 .context("failed to push the top row cutout to plugins")?;
@@ -450,6 +465,7 @@ impl Screen {
                         // The repaint below fits the bar.
                         if agreement.features & caps::DISPLAY_CUTOUT_ROWS == 0 {
                             self.stop_awaiting_cutout(client);
+                            self.fit_unseen_tabs_to_cutouts();
                         }
                         let root = root.filter(|_| agreement.media & caps::SHARED != 0);
                         // Every negotiated viewer gets its own budget, drawn on by shared

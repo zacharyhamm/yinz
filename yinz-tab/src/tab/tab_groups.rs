@@ -26,12 +26,16 @@ impl Tab {
     /// that may still report a cutout needs the rows there are, so that a window that attaches
     /// again does not resize the panes twice.
     /// Like its size, a tab without viewers keeps what it has, so that switching between tabs
-    /// does not resize their panes. A tab that was never drawn is taken to start at the top.
-    pub(super) fn sync_cutout_rows(&mut self) -> Result<()> {
+    /// does not resize their panes. A tab that was never drawn is taken to start at the top, and
+    /// without viewers it is fit to every client, so that its panes are not resized in view when
+    /// the first of them comes.
+    pub fn sync_cutout_rows(&mut self) -> Result<()> {
         let undrawn = self.client_offsets.is_empty().then_some((0, 0));
-        let rows = self
-            .connected_clients
-            .to_vec()
+        let mut clients = self.connected_clients.to_vec();
+        if clients.is_empty() && undrawn.is_some() {
+            clients.extend(self.mode_info.keys().chain(&self.cutouts_awaited));
+        }
+        let rows = clients
             .into_iter()
             .filter_map(|client| {
                 let (_, dy) = self.client_offsets.get(&client).copied().or(undrawn)?;

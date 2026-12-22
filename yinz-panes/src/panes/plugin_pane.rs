@@ -114,6 +114,8 @@ pub struct PluginPane {
     /// Clients whose grid holds the pane's own loading or error text instead of a plugin frame.
     /// Nothing draws that text again when the grid's size changes.
     own_text: HashSet<ClientId>,
+    /// Clients for which a frame that was not empty was drawn; see `awaits_first_frame`.
+    seen_by: HashSet<ClientId>,
     cursor_visibility: HashMap<ClientId, Option<(usize, usize)>>,
     prev_pane_name: String,
     frame: HashMap<ClientId, PaneFrame>,
@@ -213,6 +215,7 @@ impl PluginPane {
             grids: HashMap::new(),
             grid_sizes: HashMap::new(),
             own_text: HashSet::new(),
+            seen_by: HashSet::new(),
             cursor_visibility: HashMap::new(),
             style,
             pane_frame_color_override: None,
@@ -279,6 +282,10 @@ impl PluginPaneControl for PluginPane {
     fn handle_plugin_bytes(&mut self, client_id: ClientId, bytes: VteBytes) {
         self.handle_plugin_frame(client_id, bytes, None);
         self.own_text.insert(client_id);
+        self.seen_by.remove(&client_id);
+    }
+    fn awaits_first_frame(&self, client_id: ClientId) -> bool {
+        !self.seen_by.contains(&client_id) && !self.loading_indication.is_error()
     }
     fn handle_plugin_frame(
         &mut self,
@@ -288,6 +295,9 @@ impl PluginPaneControl for PluginPane {
     ) {
         self.set_client_should_render(client_id, true);
         self.own_text.remove(&client_id);
+        if !bytes.is_empty() {
+            self.seen_by.insert(client_id);
+        }
 
         let vte_bytes = bytes;
 
@@ -747,6 +757,7 @@ impl Pane for PluginPane {
         self.grids.remove(&client_id);
         self.grid_sizes.remove(&client_id);
         self.own_text.remove(&client_id);
+        self.seen_by.remove(&client_id);
         self.vte_parsers.remove(&client_id);
         self.kitty_interceptors.remove(&client_id);
         self.should_render.remove(&client_id);

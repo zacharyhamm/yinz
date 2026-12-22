@@ -152,6 +152,9 @@ pub trait PluginPaneControl {
         bytes: VteBytes,
         ribbon_arrows: Option<bool>,
     );
+    /// Whether the client sees nothing of this plugin yet: no frame but empty ones was drawn since
+    /// the client came or the plugin loaded, and there is no error to show instead.
+    fn awaits_first_frame(&self, client_id: ClientId) -> bool;
     fn show_cursor(&mut self, client_id: ClientId, cursor_position: Option<(usize, usize)>);
     fn set_should_be_suppressed(&mut self, should_be_suppressed: bool);
     fn query_should_be_suppressed(&self) -> bool;

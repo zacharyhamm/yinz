@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use insta::assert_snapshot;
+use std::time::{Duration, Instant};
 use yinz_integration_tests::{
     claim_first_terminal_and_wait_for_prompt, col, keys, normalized, start_yinz,
     tab_bar_shows_no_lone_pane_id, FakePtyHandle, GridSnapshot, Size, TestSession, PROMPT,
@@ -501,5 +502,58 @@ fn move_tab_to_right_until_it_wraps_around() {
         tabs_in_order(grid_snapshot, &["Tab #3", "Tab #1", "Tab #2"])
     });
     assert_snapshot!(normalized(&grid_snapshot));
+    yinz.quit();
+}
+
+/// A plugin that has drawn nothing for a client yet gets time to draw before the client sees its
+/// tab, so no frame has a blank tab bar or status bar.
+#[test]
+fn a_tab_seen_for_the_first_time_never_shows_blank_bars() {
+    // A plugin that takes longer, as on a busy machine, is shown blank.
+    const LIMIT: Duration = Duration::from_millis(100);
+    let assert_bars = |what: &str, sent: Instant, frames: Vec<(Instant, GridSnapshot)>| {
+        assert!(!frames.is_empty(), "{what}");
+        for (index, (at, frame)) in frames.iter().enumerate() {
+            if at.duration_since(sent) >= LIMIT {
+                break;
+            }
+            let lines = frame.lines();
+            assert!(
+                lines[0].contains("Tab #1") && !lines[TERMINAL_SIZE.rows - 1].trim().is_empty(),
+                "{what}, frame {index} of {}:\n{frame}",
+                frames.len()
+            );
+        }
+    };
+    let mut yinz = start_yinz();
+    let first = claim_first_terminal_and_wait_for_prompt(&yinz);
+    label_first_tab_pane(&yinz, &first, "MARKER 1");
+    for tab in 2..5 {
+        let start = yinz.raw_bytes().len();
+        let sent = Instant::now();
+        open_marked_tab(&yinz, &format!("Tab #{tab}"), &format!("MARKER {tab}"));
+        assert_bars("a new tab", sent, yinz.frames_after(start));
+    }
+
+    // A client that attaches again has seen only the tab it lands on.
+    yinz.detach_main_client();
+    let client = yinz.attach_client(TERMINAL_SIZE);
+    client.wait_until("the last tab again", |grid| {
+        grid.status_bar_appears() && grid.contains("MARKER 4") && grid.contains("Tab #4")
+    });
+    for tab in [3, 2, 1] {
+        let start = client.raw_bytes().len();
+        let sent = Instant::now();
+        client.send_stdin(format!("\x14{tab}").as_bytes());
+        let marker = format!("MARKER {tab}");
+        client.wait_until("the tab's pane and bars", |grid| {
+            grid.status_bar_appears() && grid.contains(&marker) && grid.contains("Tab #1")
+        });
+        assert_bars(
+            "a tab the client has not seen",
+            sent,
+            client.frames_after(start),
+        );
+    }
     yinz.quit();
 }

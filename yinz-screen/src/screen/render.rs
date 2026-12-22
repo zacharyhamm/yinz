@@ -304,6 +304,92 @@ impl Screen {
         }
     }
 
+    /// Records where each client's tab starts in its terminal, and fits the tab bar to the display
+    /// cutouts there.
+    fn sync_presentations(&mut self) {
+        let presentations: Vec<_> = self
+            .core
+            .active_tab_ids
+            .iter()
+            .filter_map(|(client, tab_id)| {
+                let tab = self.core.tabs.get(tab_id)?;
+                let terminal = *self.core.client_sizes.get(client)?;
+                Some((
+                    *client,
+                    *tab_id,
+                    crate::output::Presentation {
+                        terminal,
+                        content: tab.size(),
+                        background: self.core.style.pane_surround(),
+                    },
+                ))
+            })
+            .collect();
+        for (client, tab_id, presentation) in presentations {
+            if self
+                .core
+                .client_presentations
+                .insert(client, (tab_id, presentation))
+                != Some((tab_id, presentation))
+                && let Some(tab) = self.core.tabs.get_mut(&tab_id)
+            {
+                tab.forget_host_cursor_state(client);
+                tab.request_client_repaint(client, true);
+                self.permissions
+                    .presentation_changed(client, presentation.offset());
+            }
+            if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
+                tab.sync_top_cutouts(client, presentation.offset())
+                    .context("fit a tab to its viewer's display cutout")
+                    .non_fatal();
+            }
+        }
+    }
+
+    /// Readies a tab for clients that just came to it. Its plugins learn now, rather than from the
+    /// first frame, what size and cutout they have there, so that they draw once.
+    pub(super) fn ready_tab_for_viewers(&mut self, tab_id: TabId) {
+        self.sync_presentations();
+        let inputs = self.pane_grid_inputs();
+        let viewers = self.viewers_of(tab_id);
+        let resized = self
+            .core
+            .tabs
+            .get_mut(&tab_id)
+            .map(|tab| tab.sync_pane_grids(&viewers, &inputs))
+            .unwrap_or_default();
+        for client in resized {
+            self.interrupt_grid_gesture(client);
+        }
+    }
+
+    /// Holds the next frames until the plugins on screen that a viewer of this tab has not seen
+    /// yet draw something, within the limit of `RenderBlocker`. A tab's plugins hear about tabs
+    /// and modes only while it has a viewer, so the first time their panes would be blank.
+    pub(super) fn await_first_plugin_frames(&mut self, tab_id: TabId) {
+        for client in self.viewers_of(tab_id) {
+            if !self.core.bus.senders.session.owns_attachment(client) {
+                continue;
+            }
+            let Some(tab) = self.core.tabs.get(&tab_id) else {
+                return;
+            };
+            for plugin_id in tab.plugins_awaiting_first_frame(client) {
+                self.core
+                    .render_blocker
+                    .register_blocking_plugin(plugin_id, client);
+            }
+        }
+    }
+
+    fn viewers_of(&self, tab_id: TabId) -> Vec<ClientId> {
+        self.core
+            .active_tab_ids
+            .iter()
+            .filter_map(|(client, tab)| (*tab == tab_id).then_some(*client))
+            .collect()
+    }
+
     pub fn render_to_clients(&mut self) -> Result<()> {
         self.render_to_clients_traced(false)
     }
@@ -361,43 +447,7 @@ impl Screen {
         // thread treats a failed frame as fatal, and a rejected client is still on its way out.
         self.reflow_all_tabs().context(err_context).non_fatal();
         let permission_modals = self.prepare_permission_modal_render();
-        let presentations: Vec<_> = self
-            .core
-            .active_tab_ids
-            .iter()
-            .filter_map(|(client, tab_id)| {
-                let tab = self.core.tabs.get(tab_id)?;
-                let terminal = *self.core.client_sizes.get(client)?;
-                Some((
-                    *client,
-                    *tab_id,
-                    crate::output::Presentation {
-                        terminal,
-                        content: tab.size(),
-                        background: self.core.style.pane_surround(),
-                    },
-                ))
-            })
-            .collect();
-        for (client, tab_id, presentation) in presentations {
-            if self
-                .core
-                .client_presentations
-                .insert(client, (tab_id, presentation))
-                != Some((tab_id, presentation))
-                && let Some(tab) = self.core.tabs.get_mut(&tab_id)
-            {
-                tab.forget_host_cursor_state(client);
-                tab.request_client_repaint(client, true);
-                self.permissions
-                    .presentation_changed(client, presentation.offset());
-            }
-            if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
-                tab.sync_top_cutouts(client, presentation.offset())
-                    .context(err_context)
-                    .non_fatal();
-            }
-        }
+        self.sync_presentations();
         let surface = self.surface_size();
         if trace_attach {
             log::info!(
