@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
-use yinz_process::ssh::{self, HostForward, SshOptions};
+use yinz_process::ssh::{self, Compression, HostForward, SshOptions};
 use yinz_runtime::{
     consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION},
     errors::prelude::*,
@@ -541,6 +541,7 @@ fn bootstrap_until(
         Some(cancelled),
         deadline,
         env,
+        Compression::On,
     )
     // A session the remote just created and named is otherwise left behind unnamed.
     .with_context(|| format!("forward remote session {name:?} on {host}"))?;
@@ -947,6 +948,7 @@ impl PreparedRemote {
             None,
             deadline,
             env,
+            Compression::On,
         )
         .context("start test forward")?;
         Ok(Self::owning(host, session, forward))

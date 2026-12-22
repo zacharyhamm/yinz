@@ -89,6 +89,7 @@ fn fatal_exit_reaps_owned_forwards_with_inherited_stderr() {
                 None,
                 Instant::now() + yinz_test_support::default_timeout(),
                 &env,
+                Compression::On,
             )
             .unwrap();
             let pid = std::fs::read_to_string(socket.with_extension("pid"))

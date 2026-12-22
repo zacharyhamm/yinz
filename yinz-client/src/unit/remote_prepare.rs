@@ -323,6 +323,11 @@ fn discovery_attaches_the_only_running_session_and_keeps_its_bootstrap_category(
         "{bootstraps:?}"
     );
     assert_eq!(stub.forward_pid(), None);
+    let calls = stub.calls();
+    assert!(
+        !calls.iter().any(|call| call.contains("Compression")),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -476,6 +481,15 @@ fn the_caller_deadline_bounds_forward_readiness() {
         "{error:#}"
     );
     assert!(elapsed < Duration::from_secs(12), "{elapsed:?}");
+    // Only the session's forward compresses.
+    let calls = stub.calls();
+    let [bootstrap, forward] = &calls[..] else {
+        panic!("one bootstrap and one forward: {calls:?}");
+    };
+    assert!(bootstrap.contains("'yinz' 'remote-session' "), "{calls:?}");
+    assert!(!bootstrap.contains("Compression"), "{calls:?}");
+    assert!(forward.contains(" -L "), "{calls:?}");
+    assert!(forward.contains(" -o Compression=yes "), "{calls:?}");
     let pid = stub.forward_pid().expect("the forward stage started");
     assert_eq!(waitpid(pid, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD));
     assert!(stub.client_sockets().is_empty());

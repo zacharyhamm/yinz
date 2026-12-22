@@ -348,6 +348,7 @@ impl Sessions {
                 None,
                 Instant::now() + TIMEOUT,
                 &env,
+                yinz_process::ssh::Compression::On,
             )
             .unwrap()
         });

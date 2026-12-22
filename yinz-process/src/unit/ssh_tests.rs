@@ -72,11 +72,58 @@ fn forwarding_uses_configured_child_environment_without_mutating_parent() {
         None,
         Instant::now() + Duration::from_secs(10),
         &env,
+        Compression::Off,
     )
     .is_err());
     assert_eq!(std::fs::read_to_string(output).unwrap(), "configured");
     assert_eq!(std::env::var_os("PATH"), parent_path);
     assert_eq!(std::env::var_os("YINZ_TEST_SSH_VALUE"), parent_value);
+}
+
+#[test]
+fn a_forward_compresses_only_when_asked() {
+    let dir = tempfile::Builder::new()
+        .prefix("yssh-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let log = dir.path().join("args");
+    yinz_test_support::write_warm_script(
+        &dir.path().join("ssh"),
+        &format!("printf '%s\\n' \"$@\" > '{}'\nexit 1", log.display()),
+    );
+    let env = yinz_types::envs::EnvironmentVariables::from_data(
+        [("PATH".into(), dir.path().to_str().unwrap().into())].into(),
+    );
+    let args = |compression| {
+        assert!(HostForward::start_until(
+            "host",
+            &SshOptions::default(),
+            &dir.path().join("socket"),
+            "/remote/socket",
+            None,
+            Instant::now() + yinz_test_support::default_timeout(),
+            &env,
+            compression,
+        )
+        .is_err());
+        let args = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        args.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let plain = args(Compression::Off);
+    assert!(
+        !plain.iter().any(|arg| arg.contains("Compression")),
+        "{plain:?}"
+    );
+    let mut compressed = args(Compression::On);
+    let option = compressed
+        .iter()
+        .position(|arg| arg == "Compression=yes")
+        .unwrap_or_else(|| panic!("{compressed:?}"));
+    assert!(option < compressed.iter().position(|arg| arg == "--").unwrap());
+    assert_eq!(compressed[option - 1], "-o");
+    compressed.drain(option - 1..=option);
+    assert_eq!(compressed, plain, "nothing else changes");
 }
 
 #[test]
@@ -248,6 +295,7 @@ fn check_forward_readiness(outcome: BacklogOutcome) {
         &socket_path,
         "/remote",
         &env,
+        Compression::Off,
     )
     .unwrap();
     let pid = nix::unistd::Pid::from_raw(forward.ssh.id() as i32);
@@ -393,8 +441,15 @@ fn forward_readiness_preserves_an_exited_childs_diagnostic_at_the_deadline() {
     );
     for is_cancelled in [false, true] {
         let path = dir.path().join("forward.sock");
-        let mut forward =
-            HostForward::spawn("example", &SshOptions::default(), &path, "/remote", &env).unwrap();
+        let mut forward = HostForward::spawn(
+            "example",
+            &SshOptions::default(),
+            &path,
+            "/remote",
+            &env,
+            Compression::Off,
+        )
+        .unwrap();
         assert_eq!(forward.ssh.wait().unwrap().code(), Some(255));
         let cancelled = AtomicBool::new(is_cancelled);
         let error = forward

@@ -43,6 +43,18 @@ pub struct HostForward {
     pub(crate) stderr: Option<SshOutputCapture>,
 }
 
+/// Whether a forward asks SSH to compress what it carries.
+///
+/// This is not part of [`SshOptions`]: remote pane sockets and control paths are keyed by
+/// those, and remote panes do not compress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compression {
+    /// Terminal frames compress well, and a slow link otherwise takes over a second for one
+    /// repaint. OpenSSH connects uncompressed if the server refuses.
+    On,
+    Off,
+}
+
 /// Drain SSH output according to the calling command's capture policy.
 // shortcut: one polling thread per capture; share readiness polling if host counts grow large.
 pub struct SshOutputCapture {
@@ -385,6 +397,7 @@ impl HostForward {
             cancelled,
             Instant::now() + FORWARD_READY_TIMEOUT,
             &Default::default(),
+            Compression::Off,
         )
     }
 
@@ -397,11 +410,12 @@ impl HostForward {
         cancelled: Option<&AtomicBool>,
         deadline: Instant,
         env: &yinz_types::envs::EnvironmentVariables,
+        compression: Compression,
     ) -> Result<Self> {
         let deadline = deadline.min(Instant::now() + FORWARD_READY_TIMEOUT);
         check_cancelled(cancelled)?;
         anyhow::ensure!(Instant::now() < deadline, "SSH forwarding deadline expired");
-        Self::spawn(host, options, local_socket, remote_socket, env)?.wait_until(
+        Self::spawn(host, options, local_socket, remote_socket, env, compression)?.wait_until(
             deadline,
             cancelled,
             |_| {},
@@ -414,12 +428,17 @@ impl HostForward {
         local_socket: &Path,
         remote_socket: &str,
         env: &yinz_types::envs::EnvironmentVariables,
+        compression: Compression,
     ) -> Result<Self> {
         validate_ssh_host(host)?;
         let mut ssh = Command::new("ssh");
         ssh.envs(env.inner())
             .args(ssh_forward_args(options))
             .args(["-o", "StdinNull=no"])
+            .args(match compression {
+                Compression::On => &["-o", "Compression=yes"][..],
+                Compression::Off => &[],
+            })
             .arg("-T")
             .arg("-L")
             .arg(format!(
