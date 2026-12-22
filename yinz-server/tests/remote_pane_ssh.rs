@@ -829,54 +829,119 @@ fn the_broker_outlives_the_ssh_that_started_it() {
     );
 }
 
+/// What `command` prints over the fixture's own ssh, which has ended when this returns.
+fn over_ssh(command: &str) -> String {
+    let output = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", HOST, command])
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run ssh");
+    assert!(output.status.success(), "{command}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// A session on the far machine, deleted on drop.
+struct FarSession(String);
+
+impl FarSession {
+    fn create(name: String) -> Self {
+        let session = Self(name);
+        let created = remote_exec(&["yinz", "attach", "--create-background", &session.0]);
+        assert!(!created.contains("Error:"), "{created}");
+        session
+    }
+
+    fn assert_lists_panes(&self) {
+        let panes = remote_exec(&[
+            "yinz",
+            "--session",
+            &self.0,
+            "action",
+            "list-panes",
+            "--json",
+        ]);
+        let panes: serde_json::Value = serde_json::from_str(&panes).unwrap();
+        assert!(!panes.as_array().unwrap().is_empty());
+    }
+}
+
+impl Drop for FarSession {
+    fn drop(&mut self) {
+        remote_exec(&["yinz", "delete-session", "--force", &self.0]);
+    }
+}
+
+/// A relay on the far machine, ended on drop. It would otherwise keep its port for up to ten
+/// minutes after a test that failed, and the fixture publishes only a few.
+struct FarRelay {
+    endpoint: yinz_client::remote_sessions::RelayEndpoint,
+    client_fingerprint: String,
+    /// The sshd process that ran the launcher.
+    sshd: u32,
+}
+
+impl FarRelay {
+    /// Every test starts its relay here, so this is the only place that knows the launcher's side
+    /// of the contract.
+    fn start(session: &FarSession, client_fingerprint: &str) -> Self {
+        use yinz_runtime::consts::{
+            CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION,
+        };
+        // What a killed run left behind. The fixture's lease allows no other run now.
+        remote_exec(&["pkill", "-f", "remote-relay --detached"]);
+        wait_for_remote("earlier relays to end", || {
+            remote_pids("remote-relay --detached").is_empty()
+        });
+        let output = over_ssh(&format!(
+            "echo $PPID; yinz remote-relay --client-version {VERSION} \
+             --contract-version {CLIENT_SERVER_CONTRACT_VERSION} \
+             --bootstrap-version {REMOTE_BOOTSTRAP_VERSION} \
+             --client-fingerprint {client_fingerprint} -- {}",
+            session.0
+        ));
+        let lines: Vec<_> = output.lines().collect();
+        let [sshd, endpoint] = lines[..] else {
+            panic!("expected a process ID and an endpoint: {output:?}");
+        };
+        Self {
+            endpoint: serde_json::from_str(endpoint).unwrap(),
+            client_fingerprint: client_fingerprint.to_owned(),
+            sshd: sshd.parse().unwrap(),
+        }
+    }
+
+    fn pids(&self) -> Vec<u32> {
+        remote_pids(&self.client_fingerprint)
+    }
+}
+
+impl Drop for FarRelay {
+    fn drop(&mut self) {
+        remote_exec(&["pkill", "-f", &self.client_fingerprint]);
+    }
+}
+
 /// The relay is started by an ssh that must return although the relay runs on, on the address that
 /// this ssh reached. Nobody connects to it here, so it also has to end by itself.
 #[test]
 #[ignore]
 fn the_quic_relay_outlives_the_ssh_that_started_it_and_ends_without_a_client() {
-    use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
-    struct Cleanup(String);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            remote_exec(&["yinz", "delete-session", "--force", &self.0]);
-        }
-    }
-    let over_ssh = |command: &str| {
-        let output = Command::new("ssh")
-            .args(["-o", "BatchMode=yes", HOST, command])
-            .stdin(Stdio::null())
-            .output()
-            .expect("failed to run ssh");
-        assert!(output.status.success(), "{command}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
     test_env();
     proxy_set_enabled(true);
-    let name = format!("remote-relay-{}", std::process::id());
-    let _cleanup = Cleanup(name.clone());
-    let created = remote_exec(&["yinz", "attach", "--create-background", &name]);
-    assert!(!created.contains("Error:"), "{created}");
+    let session = FarSession::create(format!("remote-relay-{}", std::process::id()));
 
     // Unique, so that it also finds the relay's process.
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
-    let fingerprint = format!("{:064x}", started.as_nanos());
-    let output = over_ssh(&format!(
-        "yinz remote-relay --client-version {VERSION} \
-         --contract-version {CLIENT_SERVER_CONTRACT_VERSION} \
-         --bootstrap-version {REMOTE_BOOTSTRAP_VERSION} \
-         --client-fingerprint {fingerprint} -- {name}"
-    ));
-    assert_eq!(output.lines().count(), 1, "{output}");
-    let endpoint: serde_json::Value = serde_json::from_str(&output).unwrap();
-    let port = endpoint["port"].as_u64().unwrap();
-    assert!((60000..=61000).contains(&port), "{output}");
-    assert_eq!(endpoint["fingerprint"].as_str().unwrap().len(), 64);
+    let relay = FarRelay::start(&session, &format!("{:064x}", started.as_nanos()));
+    let port = relay.endpoint.port;
+    assert!((60000..=61000).contains(&port), "{:?}", relay.endpoint);
+    assert_eq!(relay.endpoint.fingerprint.len(), 64);
 
-    let relay = remote_pids(&fingerprint);
-    assert_eq!(relay.len(), 1, "expected one relay, got {relay:?}");
-    let parent = remote_sh(&format!("ps -o ppid= -p {}", relay[0]));
+    let running = relay.pids();
+    assert_eq!(running.len(), 1, "expected one relay, got {running:?}");
+    let parent = remote_sh(&format!("ps -o ppid= -p {}", running[0]));
     assert_eq!(parent.trim(), "1", "the relay was not reparented");
 
     let connection = over_ssh("echo $SSH_CONNECTION");
@@ -892,12 +957,10 @@ fn the_quic_relay_outlives_the_ssh_that_started_it_and_ends_without_a_client() {
 
     // 30 s without a client, and some time for a busy container.
     wait_within("the relay to end", Duration::from_secs(60), || {
-        remote_pids(&fingerprint).is_empty()
+        relay.pids().is_empty()
     });
     assert!(!remote_exec(&["cat", "/proc/net/udp"]).contains(&listening));
-    let panes = remote_exec(&["yinz", "--session", &name, "action", "list-panes", "--json"]);
-    let panes: serde_json::Value = serde_json::from_str(&panes).unwrap();
-    assert!(!panes.as_array().unwrap().is_empty());
+    session.assert_lists_panes();
 }
 
 /// One forward per host, shared by every pane on it. ssh opens a channel per
@@ -2908,6 +2971,9 @@ read -r finish
 
 #[path = "../src/unit/link_profiles_ssh.rs"]
 mod link_profiles_ssh;
+
+#[path = "../src/unit/quic_tunnel_ssh.rs"]
+mod quic_tunnel_ssh;
 
 #[path = "../src/unit/remote_client_ssh.rs"]
 mod remote_client_ssh;

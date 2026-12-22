@@ -50,6 +50,7 @@ base64 = { version = "0.22", default-features = false, features = ["std"] }
 criterion = { workspace = true }
 prost = { workspace = true }
 yinz-test-support = { path = "../yinz-test-support", features = ["remote-fixture"] }
+yinz-tunnel = { workspace = true }
 tempfile = "3.2.0"
 vte = { workspace = true }
 

@@ -123,7 +123,11 @@
 //!   the caller limits it. See [`client`] and [`server`].
 //! - A client bound to one interface's address cannot follow the host to another network. Bind it to
 //!   a wildcard address.
-//! - No real network change has been tested, and nothing here has run on macOS.
+//! - The SSH fixture's test `quic_tunnel_ssh` (docs/REMOTE_SESSIONS.md) runs the relay and the helper
+//!   as two processes in two network namespaces on Linux. The kernel drops every packet between them
+//!   for about a minute, and the client comes back from another IP address. A physical network
+//!   change, such as from Wi-Fi to a mobile network, has not been tested, and nothing here has run
+//!   on macOS.
 //!
 //! # Crypto provider
 //!

@@ -225,6 +225,12 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 filter = 'binary(remote_pane_ssh) & test(/^link_profiles_ssh::/)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# Cuts the link until a real ssh gives up on it, about a minute, and starts a session, a relay
+# and a helper before that. Its own wait for the ssh ends after 120 seconds.
+[[profile.unit.overrides]]
+filter = 'binary(remote_pane_ssh) & test(/^quic_tunnel_ssh::/)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 # Ten floods and interrupts over a 512 kbit/s link take 25 to 50 seconds, and took 83 when each
 # prompt needed several. The image test types for some ten seconds on the same link. Leave a slow
 # run time to report its samples.

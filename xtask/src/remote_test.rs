@@ -372,9 +372,18 @@ fn build(sh: &Shell, native: bool) -> anyhow::Result<()> {
     // explicitly rather than debug a "Permission denied (publickey)" later, or
     // publish an identity for a fixture that is not running this checkout's
     // configuration.
-    compose(sh, &["restart", "remote", "toxiproxy", "link-relay"])
-        .run()
-        .context("failed to restart the containers")?;
+    compose(
+        sh,
+        &[
+            "restart",
+            "remote",
+            "toxiproxy",
+            "link-relay",
+            "link-relay-2",
+        ],
+    )
+    .run()
+    .context("failed to restart the containers")?;
 
     wait_for_sshd().context("the containers came up but sshd never started answering")?;
     compose(sh, &["exec", "-T", "remote", "/usr/local/bin/yinz", "--version"])

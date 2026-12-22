@@ -244,7 +244,7 @@ Detach normally to leave the remote session running. To reattach, run the same a
 
 After its first render, the terminal client (`yinz attach --remote`) automatically reconnects through sleep, network changes, and outages. The last screen stays visible with a local status row showing the host/session, attempt number, next retry, and “Ctrl-C to cancel.” The row follows terminal resizes. Keyboard, paste, and mouse input received during recovery is discarded. Ctrl-C cancels locally, restores the terminal, and exits with status 130.
 
-The first retry starts immediately. Further retries wait 1, 2, 4, 8, 16, then 30 seconds, with ±20% jitter and a 30-second maximum delay. Each attempt shares a 30-second deadline across bootstrap, forwarding, probing, and attachment. Backoff resets after 60 seconds of healthy attachment. SSH keepalives still use a 15-second interval and allow three unanswered requests, so a silent network failure can take about 45 seconds to detect before recovery starts.
+The first retry starts immediately. Further retries wait 1, 2, 4, 8, 16, then 30 seconds, with ±20% jitter and a 30-second maximum delay. Each attempt shares a 30-second deadline across bootstrap, forwarding, probing, and attachment. Backoff resets after 60 seconds of healthy attachment. SSH keepalives still use a 15-second interval and allow three unanswered requests. SSH gives up when a fourth would be due, so it takes about 60 seconds from the last answer to detect a silent network failure before recovery starts.
 
 Recovery attaches to the active host and session, following session renames and picker handoffs. It never creates or resurrects a session, even when the original command used `--create`. A replacement is installed after its first render is ready, then fully repaints and receives the current terminal size and negotiated capabilities. It uses normal attachment focus selection.
 
@@ -351,6 +351,23 @@ cargo x remote-test --build
 cargo x remote-test --test -- --exact tests::native_pacing_ssh::sequential_ssh::typed_text_appears_while_an_image_loads
 ```
 
+A test of the [QUIC relay](#quic-relay) starts one over SSH, connects the helper to it
+and exchanges 4 KiB payloads with a real session over one stream. It cuts the link until
+an SSH connection with Yinz's keepalive options has given up, about a minute, and brings
+it back with another client address. The SSH connection that started the relay has ended
+before the helper connects. The test fails if a payload is lost, repeated or changed, if
+new ones take longer than 15 s to arrive after the cut, or if closing the helper does not
+end the relay and leave the session running. It prints when SSH gave up and how long the
+stream took to resume:
+
+```sh
+cargo x remote-test --build
+cargo x remote-test --test -- --exact quic_tunnel_ssh::a_stream_survives_a_cut_longer_than_ssh_keepalive_and_a_new_client_address
+```
+
+Through nextest, that test runs `target/debug/yinz` as it is, so run `cargo x build`
+first. `remote-test --test` builds it.
+
 Through nextest, every test in `remote_pane_ssh` takes the fixture lease itself
 and fails unless the fixture was built from the current clean commit, so rebuild
 after each commit. While developing on a dirty tree, use
@@ -360,6 +377,14 @@ tests and does not check the commit.
 Host traffic reaches the far container through Toxiproxy (TCP) or the `link-relay`
 service (UDP). Give a new host-facing port an entry in one of them. A port
 published on `remote` itself bypasses the shaping under rootless Podman.
+
+`link-relay` also publishes UDP ports 60000 to 60003 on 127.0.0.1, for QUIC relays on the
+far container. The numbers match because a client connects to the port that the relay
+reports. It is not the whole range up to 61000, because that would leave no port for the
+relays that other tests start on this host. A relay takes the lowest free port, so four
+are enough for one test at a time. `link-relay-2` leads to the same four ports from
+127.0.0.1:2230 to 2233. It is a container of its own with its own IP address, so a client
+that moves from one to the other changes its address as the relay sees it.
 
 The container engine's kernel needs the `netem`, `tbf`, `prio` and `ingress`
 queueing disciplines, the `matchall` classifier and the `mirred` action. Without

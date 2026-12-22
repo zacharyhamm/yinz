@@ -53,8 +53,8 @@ services:
       net.ipv4.conf.default.rp_filter: "0"
     # Publish no ports here. Under rootless Podman a port published on this
     # container arrives on its loopback, past the shaped eth0, so every profile
-    # would silently do nothing. Host traffic enters through `toxiproxy` or
-    # `link-relay`.
+    # would silently do nothing. Host traffic enters through `toxiproxy`,
+    # `link-relay` or `link-relay-2`.
     restart: unless-stopped
 
   # The network between the two machines, as something a test can cut.
@@ -82,17 +82,53 @@ services:
       - remote
     restart: unless-stopped
 
-  # UDP into the far machine, which Toxiproxy cannot carry. UDP has no end of
-  # file, so -T ends each client's relay process after a minute without traffic;
-  # that must stay longer than any cut a test holds.
+  # UDP into the far machine, which Toxiproxy cannot carry: the slow-link
+  # measurements on 2225, and the QUIC relays of `yinz remote-relay`.
+  #
+  # A relay takes the first free port from 60000 on, and a client connects to the
+  # port that the relay reports, so the numbers here must match. The whole range
+  # up to 61000 would leave none for the relays that other tests start on this
+  # host. These four are enough while one test at a time uses the fixture.
+  #
+  # The arguments are the ports. UDP has no end of file, so -T ends each client's
+  # process after a minute without traffic in either direction. A cut that a test
+  # holds must be shorter, unless the client keeps sending, as a QUIC client does.
+  # A forwarder that dies ends the container, which then restarts.
   link-relay:
     build:
       context: ./docker
       dockerfile: remote-pane-sshd.Dockerfile
     container_name: yinz-remote-pane-relay
-    entrypoint: ["socat", "-T", "60", "UDP4-LISTEN:2225,fork,reuseaddr", "UDP4:remote:2225"]
+    entrypoint: &forward-udp
+      - bash
+      - -c
+      - |
+        trap exit TERM
+        for port; do
+          socat -T 60 "UDP4-LISTEN:$$port,fork,reuseaddr" "UDP4:remote:$$port" &
+        done
+        wait -n
+        exit 1
+      - link-relay
+    command: ["2225", "60000", "60001", "60002", "60003"]
     ports:
       - "127.0.0.1:2225:2225/udp"
+      - "127.0.0.1:60000-60003:60000-60003/udp"
+    depends_on:
+      - remote
+    restart: unless-stopped
+
+  # Another way to the same relays. This container has its own IP address, so a
+  # client that moves here has a new address as the relay sees it.
+  link-relay-2:
+    build:
+      context: ./docker
+      dockerfile: remote-pane-sshd.Dockerfile
+    container_name: yinz-remote-pane-relay-2
+    entrypoint: *forward-udp
+    command: ["60000", "60001", "60002", "60003"]
+    ports:
+      - "127.0.0.1:2230-2233:60000-60003/udp"
     depends_on:
       - remote
     restart: unless-stopped

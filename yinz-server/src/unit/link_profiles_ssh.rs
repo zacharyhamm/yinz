@@ -782,23 +782,37 @@ fn shaping_is_confined_to_the_far_machine() {
     assert!(remote_exec(&["tc", "qdisc", "show"]).contains("netem"));
 }
 
-/// Without the timeout every UDP client would leave a process in the relay for
-/// good, and nothing else here would notice.
+/// Without the timeout every UDP client would leave a process in its relay for
+/// good, and nothing else here would notice. Each port has its own listener, in
+/// either relay, so each of them needs it.
 #[test]
 #[ignore = "requires the Docker SSH fixture"]
 fn relay_ends_idle_clients() {
     test_env();
-    let output = Command::new("docker")
-        .args(["compose", "-p", COMPOSE_PROJECT, "-f", COMPOSE_FILE])
-        .args(["exec", "-T", "link-relay", "cat", "/proc/1/cmdline"])
-        .current_dir(repo_root())
-        .output()
-        .expect("failed to run docker compose exec");
-    assert!(output.status.success(), "{output:?}");
-    let command = String::from_utf8(output.stdout).unwrap();
-    let arguments: Vec<&str> = command.trim_end_matches('\0').split('\0').collect();
-    assert!(
-        arguments[0].ends_with("socat") && arguments[1..].starts_with(&["-T", "60"]),
-        "{arguments:?}"
-    );
+    for (service, ports) in [
+        ("link-relay", &[2225, 60000, 60001, 60002, 60003][..]),
+        ("link-relay-2", &[60000, 60001, 60002, 60003]),
+    ] {
+        let output = Command::new("docker")
+            .args(["compose", "-p", COMPOSE_PROJECT, "-f", COMPOSE_FILE])
+            .args(["exec", "-T", service])
+            .args(["ps", "-ww", "-C", "socat", "-o", "args="])
+            .current_dir(repo_root())
+            .output()
+            .expect("failed to run docker compose exec");
+        assert!(output.status.success(), "{service}: {output:?}");
+        let commands = String::from_utf8(output.stdout).unwrap();
+        // A set, because a client's process has the same arguments as its listener.
+        let listening: std::collections::BTreeSet<u16> = commands
+            .lines()
+            .map(|command| {
+                command
+                    .strip_prefix("socat -T 60 UDP4-LISTEN:")
+                    .and_then(|rest| rest.split_once(','))
+                    .and_then(|(port, _)| port.parse().ok())
+                    .unwrap_or_else(|| panic!("{service}: unexpected {command:?}"))
+            })
+            .collect();
+        assert_eq!(listening, ports.iter().copied().collect(), "{service}");
+    }
 }

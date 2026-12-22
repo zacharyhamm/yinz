@@ -7900,6 +7900,7 @@ dependencies = [
  "yinz-storage",
  "yinz-terminal",
  "yinz-test-support",
+ "yinz-tunnel",
  "yinz-types",
  "yinz-web",
 ]
