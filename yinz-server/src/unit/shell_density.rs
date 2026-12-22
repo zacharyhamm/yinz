@@ -91,8 +91,16 @@ fn shell_density_reaches_the_kernel_window_size_and_is_restored() {
     let script = root.join("pane");
     yinz_test_support::write_warm_script(
         &script,
-        "#!/bin/sh\necho \"$YINZ_PANE_ID $(tty)\" > \"$0.new\"\nmv \"$0.new\" \"$0.tty\"\nwhile read -r line; do :; done\n",
+        "#!/bin/sh\necho \"$YINZ_PANE_ID $(tty)\" > \"$0.tty\"\nwhile read -r line; do :; done\n",
     );
+    // The shell can start after the last resize, so its report has to wake the test itself.
+    let started = Watched::new(None::<String>);
+    let report = root.join("pane.tty");
+    nix::unistd::mkfifo(&report, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    {
+        let started = started.clone();
+        thread::spawn(move || *started.lock() = Some(fs::read_to_string(report).unwrap()));
+    }
     let config = root.join("config.kdl");
     // Without a supervisor the shell is this process's own child, on the same kernel pty calls.
     fs::write(
@@ -138,13 +146,10 @@ fn shell_density_reaches_the_kernel_window_size_and_is_restored() {
     });
     measure(&mut peer);
 
-    let started = root.join("pane.tty");
-    let (pane_id, tty) = resizes.wait_until("the shell to name its terminal", WAIT, |_| {
-        let started = fs::read_to_string(&started).ok()?;
-        let (id, tty) = started.trim().split_once(' ')?;
-        let tty = fs::File::open(tty).unwrap();
-        Some((PaneId::Terminal(TerminalId::new(id.parse().unwrap())), tty))
-    });
+    let started = started.wait_until("the shell to name its terminal", WAIT, Clone::clone);
+    let (id, tty) = started.trim().split_once(' ').unwrap();
+    let pane_id = PaneId::Terminal(TerminalId::new(id.parse().unwrap()));
+    let tty = fs::File::open(tty).unwrap();
     let window = || {
         let mut size = libc::winsize {
             ws_row: 0,

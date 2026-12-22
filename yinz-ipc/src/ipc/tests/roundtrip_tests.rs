@@ -119,6 +119,7 @@ fn server_client_contract() {
         .spawn(|| {
             test_client_messages();
             pane_grid_reports_and_mouse_roundtrip();
+            compact_pane_text_size_round_trips_and_rejects_unknown_choices();
             test_server_messages();
             test_native_update_messages();
 
