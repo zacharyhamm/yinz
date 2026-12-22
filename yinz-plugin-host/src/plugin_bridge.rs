@@ -234,6 +234,11 @@ pub struct PluginBridge {
     cli_event_subscribers: HashMap<ClientId, HashSet<EventType>>,
     attaching: HashMap<(PluginId, ClientId), AttachmentCache>,
     cached_events_for_pending_plugins: HashMap<PluginId, Vec<EventOrPipeMessage>>,
+    /// Palette messages that arrived while their plugin was loading, in order. A provider can be
+    /// asked for its actions as soon as `load` registers it, before the events its load cached
+    /// are replayed; its answer must reflect those events, because the palette keeps it.
+    palette_messages_for_loading_plugins:
+        HashMap<PluginId, Vec<yinz_bus::command_palette::Delivery>>,
     cached_resizes_for_pending_plugins: HashMap<PluginId, (usize, usize)>, // (rows, columns)
     cached_worker_messages: HashMap<PluginId, Vec<(ClientId, String, String, String)>>, // Vec<clientid,
     // worker_name,
@@ -456,6 +461,7 @@ impl PluginBridge {
             shared_plugin_ids: HashSet::new(),
             attaching: HashMap::new(),
             cached_events_for_pending_plugins: HashMap::new(),
+            palette_messages_for_loading_plugins: HashMap::new(),
             plugin_ids_waiting_for_permission_request: HashSet::new(),
             cached_resizes_for_pending_plugins: HashMap::new(),
             cached_worker_messages: HashMap::new(),
@@ -1967,6 +1973,9 @@ impl PluginBridge {
                         .iter()
                         .any(|((id, _, _, _), _)| *id == plugin_id))
             {
+                // The events stay cached until the permission is answered, which may be never.
+                // The provider is running, so the palette does not wait for that.
+                self.schedule_held_palette(plugin_id, &shutdown_sender);
                 continue;
             }
             self.plugin_ids_waiting_for_permission_request
@@ -1982,6 +1991,7 @@ impl PluginBridge {
             self.apply_cached_events_and_resizes_for_plugin(plugin_id, shutdown_sender.clone())
                 .with_context(|| format!("replay cached events for plugin {plugin_id}"))
                 .non_fatal();
+            self.schedule_held_palette(plugin_id, &shutdown_sender);
         }
         for plugin_id in plugin_ids {
             if !done_receiving_permissions {
@@ -2195,7 +2205,37 @@ impl PluginBridge {
         }
     }
 
+    /// Deliver a palette message, after the cached events of a load still in progress. The load
+    /// occupies the plugin's executor, so holding the message here does not delay it further.
     pub fn plugin_palette(
+        &mut self,
+        delivery: yinz_bus::command_palette::Delivery,
+        shutdown: Sender<()>,
+    ) {
+        let plugin_id = delivery.owner.plugin_id;
+        if self.run_plugin_of_loading_plugin_id(plugin_id).is_some() {
+            self.palette_messages_for_loading_plugins
+                .entry(plugin_id)
+                .or_default()
+                .push(delivery);
+        } else {
+            self.schedule_palette(delivery, shutdown);
+        }
+    }
+
+    /// Schedule what `plugin_palette` held, once the plugin has left `loading_plugins`.
+    fn schedule_held_palette(&mut self, plugin_id: PluginId, shutdown: &Sender<()>) {
+        for delivery in self
+            .palette_messages_for_loading_plugins
+            .remove(&plugin_id)
+            .into_iter()
+            .flatten()
+        {
+            self.schedule_palette(delivery, shutdown.clone());
+        }
+    }
+
+    fn schedule_palette(
         &self,
         delivery: yinz_bus::command_palette::Delivery,
         shutdown: Sender<()>,

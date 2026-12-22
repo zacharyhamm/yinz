@@ -900,6 +900,7 @@ impl PluginBridge {
             (removed, pending_manifest, had_metadata)
         };
         self.cached_events_for_pending_plugins.remove(&pid);
+        self.palette_messages_for_loading_plugins.remove(&pid);
         self.cached_resizes_for_pending_plugins.remove(&pid);
 
         // Schedule cleanup on each plugin's pinned thread. Every (plugin, client)
@@ -1162,6 +1163,8 @@ impl PluginBridge {
         if failed_to_load {
             let run_plugin = self.run_plugin_of_loading_plugin_id(plugin_id).cloned();
             self.cached_events_for_pending_plugins.remove(&plugin_id);
+            // Nothing of this plugin runs, so no instance is left to answer the palette.
+            self.palette_messages_for_loading_plugins.remove(&plugin_id);
             self.cached_resizes_for_pending_plugins.remove(&plugin_id);
             self.loading_plugins.retain(|(id, _)| *id != plugin_id);
             self.plugin_ids_waiting_for_permission_request

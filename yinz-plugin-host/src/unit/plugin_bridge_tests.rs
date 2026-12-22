@@ -9759,8 +9759,17 @@ fn strict_peer(
     client: ClientId,
     pane: bool,
 ) -> (LoadingContext, PathBuf) {
+    strict_peer_with(test, id, client, pane, if pane { "render" } else { "" })
+}
+
+fn strict_peer_with(
+    test: &mut TestBridge,
+    id: u32,
+    client: ClientId,
+    pane: bool,
+    caps: &str,
+) -> (LoadingContext, PathBuf) {
     let dir = test._dirs[0].path().canonicalize().unwrap();
-    let caps = if pane { "render" } else { "" };
     let path = dir.join("v1_peer.py");
     std::fs::write(&path, include_str!("v1_peer.py")).unwrap();
     let script = dir.join("v1_peer");
@@ -9977,6 +9986,126 @@ fn v1_palette_capability_registration_and_delivery() {
     test.settle(id);
     assert_eq!(wire_ops(&log), before);
     assert!(!running.lock().unwrap().is_disposed());
+}
+
+/// A provider that `load` just registered is asked for its actions while its load still caches the
+/// events it subscribed to. The palette keeps the first answer, so it must follow those events.
+#[test]
+fn palette_requests_during_a_load_follow_the_events_the_load_cached() {
+    use yinz_types::command_palette::{Context, Message, Scope};
+    use yinz_types::data::PermissionType;
+    for awaiting_permission in [false, true] {
+        let mut test = TestBridge::new();
+        let client = ClientId::new(1);
+        test.connect(&[client]);
+        let (context, log) = strict_peer_with(&mut test, 65, client, false, "palette");
+        let id = context.plugin_id;
+        test.load(context).unwrap();
+        let generation = {
+            let (running, subscriptions) = test
+                .bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .get_running_plugin_and_subscriptions(id, client)
+                .unwrap();
+            subscriptions
+                .lock()
+                .unwrap()
+                .insert(EventType::ClientTimezoneChanged);
+            let running = running.lock().unwrap();
+            *running.env().permissions.lock().unwrap() =
+                Some(HashSet::from([PermissionType::ReadApplicationState]));
+            running.generation().unwrap()
+        };
+        let instance = test.instance_id(id, client);
+        let (shutdown, _) = tokio::sync::mpsc::channel(1);
+        // The load has registered its provider and has not reported back yet.
+        test.bridge.loading_plugins.insert((id, run_plugin()));
+        test.bridge
+            .cached_events_for_pending_plugins
+            .insert(id, vec![]);
+        if awaiting_permission {
+            test.bridge
+                .plugin_ids_waiting_for_permission_request
+                .insert(id);
+        }
+        let before = wire_ops(&log).len();
+        test.bridge
+            .client_timezone_snapshot(
+                id,
+                client,
+                instance,
+                Some(generation),
+                vec![Event::ClientTimezoneChanged {
+                    client_id: client,
+                    timezone: Some("Asia/Kolkata".into()),
+                }],
+                shutdown.clone(),
+            )
+            .unwrap();
+        let owner = yinz_bus::command_palette::Owner {
+            plugin_id: id,
+            generation,
+            client_id: Some(client),
+        };
+        test.bridge.plugin_palette(
+            yinz_bus::command_palette::Delivery {
+                owner: owner.clone(),
+                client,
+                message: Message::Discover {
+                    scope: Scope {
+                        registration: "palette:1".into(),
+                        opening: 1,
+                        view: 0,
+                        revision: 1,
+                    },
+                    context: Context {
+                        client_id: client.get(),
+                        pane_id: PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1)),
+                        tab_id: 0,
+                        current_project: None,
+                        timezone: None,
+                        viewport: None,
+                    },
+                    query: String::new(),
+                    source: None,
+                },
+                active: Some(Arc::new(AtomicBool::new(true))),
+            },
+            shutdown.clone(),
+        );
+        test.settle(id);
+        assert_eq!(wire_ops(&log).len(), before, "the load is still running");
+        test.bridge
+            .apply_cached_events(vec![id], false, shutdown.clone())
+            .unwrap();
+        test.settle(id);
+        let delivered = wire_ops(&log).split_off(before);
+        if awaiting_permission {
+            // Its events wait for an answer that may never come; the palette does not.
+            assert_eq!(delivered, ["Palette"]);
+            assert_eq!(test.bridge.cached_events_for_pending_plugins[&id].len(), 1);
+        } else {
+            assert_eq!(delivered, ["Update", "Palette"]);
+        }
+        assert!(test.bridge.palette_messages_for_loading_plugins.is_empty());
+        // Once loaded, a message goes straight to the plugin, and an unload drops held ones.
+        let disconnect = || yinz_bus::command_palette::Delivery {
+            owner: owner.clone(),
+            client,
+            message: Message::Disconnect,
+            active: None,
+        };
+        test.bridge.plugin_palette(disconnect(), shutdown.clone());
+        test.settle(id);
+        assert_eq!(wire_ops(&log).last().unwrap(), "Palette");
+        assert_eq!(wire_ops(&log).len(), before + delivered.len() + 1);
+        test.bridge.loading_plugins.insert((id, run_plugin()));
+        test.bridge.plugin_palette(disconnect(), shutdown);
+        test.bridge.unload_plugin(id).unwrap();
+        assert!(test.bridge.palette_messages_for_loading_plugins.is_empty());
+    }
 }
 
 #[test]

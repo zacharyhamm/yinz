@@ -75,3 +75,38 @@ fn client_timezone_multiclient_queries_listing_disconnect_and_late_headless_pale
     missing.quit();
     session.quit();
 }
+
+/// An open palette discovers a provider as soon as its load registers it, while the load still
+/// holds back the instance's events. The timezone snapshot the same load asked for must reach
+/// the provider first: the palette keeps the first answer.
+#[test]
+fn client_timezone_snapshot_precedes_discovery_from_an_open_palette() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_timezone(Some("America/Chicago"))
+        .with_config("load_plugins clear-defaults=true {}\nmirror_session false")
+        .start();
+    session.wait_until("shell pane", |grid| grid.contains("Pane #1"));
+    session.send_stdin(b"\x1b[112;7u");
+    session.send_stdin(b"tzprovider");
+    session.wait_until("open palette", |grid| grid.contains("> tzprovider"));
+    let provider = yinz_test_support::stage_sdk_peer(
+        directory.path(),
+        "timezone",
+        "permissions \"ReadApplicationState\"",
+    );
+    let response = lifecycle(
+        &session,
+        yinz_types::cli::PluginOperation::Start,
+        &provider,
+        Some(std::collections::BTreeMap::from([(
+            "shared".into(),
+            "true".into(),
+        )])),
+    );
+    assert!(!response.plugins.is_empty(), "{response:?}");
+    session.wait_until("discovery after the subscription snapshot", |grid| {
+        grid.contains("tzprovider America/Chicago America/Chicago 1")
+    });
+    session.quit();
+}

@@ -2187,6 +2187,13 @@ and its runtime generation. The payload's `client_id` is the subject, while the
 callback retains the recipient's normal actor. Select the subject explicitly
 when resolving its offset.
 
+Events that arrive while an instance loads, including a snapshot requested by a
+subscription in `load`, are delivered before palette messages that arrive during
+the same load. A provider registered in `load` after its subscription therefore
+answers discovery with the snapshot applied. An instance still waiting for a
+permission answer receives those events only after the answer, but serves the
+palette without waiting for it.
+
 A null payload does not distinguish a disconnect from an attached client without
 a report. Treat it as invalidating that subject's cached zone and offset, and
 present the zone as unknown without querying the subject in response: after a
