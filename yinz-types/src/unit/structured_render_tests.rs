@@ -1814,6 +1814,13 @@ mod compact_panes {
             assert_eq!(pane.size, (16, 2 * (4 - u16::from(header))));
             assert_eq!(decoded((20, 10), framed(), pane.clone()), Some(pane));
         }
+        let bar = PaneGrid {
+            bar: true,
+            ..grid(&framed(), 0)
+        };
+        assert!(bar.unchanged().bar && !bar.token_only().bar);
+        assert!(!bar.same_binding(&grid(&framed(), 0)));
+        assert_eq!(decoded((20, 10), framed(), bar.clone()), Some(bar));
         let token_only = grid(&framed(), 1).token_only();
         assert!(token_only.changeable && !token_only.has_grid());
         assert_eq!(
@@ -1835,6 +1842,10 @@ mod compact_panes {
             },
             PaneGrid {
                 compact: true,
+                ..bare.clone()
+            },
+            PaneGrid {
+                bar: true,
                 ..bare.clone()
             },
         ] {
@@ -1867,11 +1878,43 @@ mod compact_panes {
             .position(|(a, b)| a != b)
             .unwrap();
         assert!(decode(&known).is_ok());
-        for unknown in [4u8, 0x80] {
+        for unknown in [8u8, 0x80] {
             let mut bytes = known.clone();
             bytes[flags] |= unknown;
             assert!(decode(&bytes).is_err(), "flag {unknown:#x}");
         }
+    }
+
+    #[test]
+    fn compact_rows_split_at_a_notch_bands_edge_only_if_none_is_lost() {
+        let density = CellDensity {
+            normal: (10, 20),
+            compact: (8, 16),
+        };
+        for (rows, band, split) in [
+            (1, 0, Some((0, 1))),
+            (1, 1, Some((1, 0))),
+            (2, 2, Some((2, 0))),
+            (3, 3, Some((3, 0))),
+            (4, 4, Some((5, 0))),
+            // Tab groups, with a band of one row.
+            (2, 1, Some((1, 1))),
+            // A band taller than the bar.
+            (1, 3, Some((1, 0))),
+            (4, 2, None),
+        ] {
+            assert_eq!(density.band_split(rows, band), split, "{rows} {band}");
+            if let Some((above, below)) = split {
+                assert_eq!(density.grid_size(1, rows), Some((1, above + below)));
+            }
+        }
+        assert_eq!(density.columns(4, 8), (5, 10));
+        assert_eq!(density.columns(3, 7), (3, 9));
+        let same = CellDensity {
+            compact: density.normal,
+            ..density
+        };
+        assert_eq!(same.band_split(1, 1), None);
     }
 
     #[test]

@@ -1168,18 +1168,13 @@ fn plugin_default_applies_to_the_matching_plugin_only() {
     assert!(!scene.is_compact(PLUGIN) && !scene.is_compact(second));
 }
 
-#[test]
-fn plugin_default_matches_a_builtin_by_its_resolved_location() {
+/// A tab with only the builtin plugin `url`, for a window with these extra features.
+fn builtin_scene(url: &str, features: u32) -> Scene {
     let mut screen = create_non_mirrored_screen(SIZE);
     let (sender, to_plugins) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
-    let run = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-        "yinz:strider",
-        &None,
-        None,
-        None,
-    )
-    .unwrap();
+    let run = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(url, &None, None, None)
+        .unwrap();
     screen
         .new_tab(TAB, (vec![], vec![]), None, Some(NATIVE))
         .unwrap();
@@ -1203,7 +1198,12 @@ fn plugin_default_matches_a_builtin_by_its_resolved_location() {
         )
         .unwrap();
     let receiver = screen_wired_to_server(&mut screen);
-    enable_grid(&mut screen, NATIVE);
+    screen.set_client_size(NATIVE, SIZE).unwrap();
+    let mut offer = Offer::reader(None);
+    offer.features |= caps::PANE_GRIDS | features;
+    screen
+        .negotiate_render(NATIVE, Request::Offer(offer))
+        .unwrap();
     let mut scene = Scene {
         screen,
         receiver,
@@ -1215,6 +1215,45 @@ fn plugin_default_matches_a_builtin_by_its_resolved_location() {
     scene.screen.force_client_repaint(NATIVE);
     scene.settle();
     scene.accept_metrics(0, COMPACT);
+    scene
+}
+
+#[test]
+fn compact_tab_bar_is_the_default_in_windows_that_place_its_rows() {
+    let mut scene = builtin_scene("yinz:tab-bar", caps::COMPACT_TAB_BAR);
+    assert!(scene.is_compact(PLUGIN));
+    scene.fill(NATIVE, 'a');
+    scene.settle();
+    let (_, entry) = scene.entry(0);
+    assert!(entry.compact && entry.bar);
+    let aliases = [("bar", "yinz:tab-bar")];
+    for (size, compact) in [
+        (PluginTextSize::Normal, false),
+        (PluginTextSize::Compact, true),
+    ] {
+        scene.configure(&[("bar", size)], &aliases);
+        assert_eq!(scene.is_compact(PLUGIN), compact, "{size:?}");
+    }
+    scene.configure(&[], &aliases);
+    assert!(scene.is_compact(PLUGIN));
+
+    // Other windows show it compact only when asked, and hear nothing of the bar.
+    let mut older = builtin_scene("yinz:tab-bar", 0);
+    assert!(!older.is_compact(PLUGIN));
+    older.configure(&[("bar", PluginTextSize::Compact)], &aliases);
+    assert!(older.is_compact(PLUGIN));
+    older.fill(NATIVE, 'a');
+    older.settle();
+    let (_, entry) = older.entry(0);
+    assert!(entry.compact && !entry.bar);
+
+    let other = builtin_scene("yinz:strider", caps::COMPACT_TAB_BAR);
+    assert!(!other.is_compact(PLUGIN));
+}
+
+#[test]
+fn plugin_default_matches_a_builtin_by_its_resolved_location() {
+    let mut scene = builtin_scene("yinz:strider", 0);
     let aliases = [("files", "yinz:strider"), ("bar", "yinz:tab-bar")];
     scene.configure(&[("bar", PluginTextSize::Compact)], &aliases);
     assert!(!scene.is_compact(PLUGIN));

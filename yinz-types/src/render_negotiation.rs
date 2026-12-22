@@ -19,6 +19,9 @@ pub const DISPLAY_CUTOUT: u32 = 128;
 /// The server lays its tab bar out over every row of a cutout, so the window may put
 /// several rows beside it. Without this the window keeps one row there.
 pub const DISPLAY_CUTOUT_ROWS: u32 = 512;
+/// The window places the rows of a compact tab bar itself, so the bar can be compact by
+/// default and under a cutout. Selected only with [`PANE_GRIDS`], whose entries mark the bar.
+pub const COMPACT_TAB_BAR: u32 = 1024;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -29,7 +32,7 @@ pub const CHUNKED: u32 = 4;
 const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
 const PRODUCED: u32 =
     LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT | DISPLAY_CUTOUT_ROWS;
-const READABLE: u32 = PRODUCED | PANE_GRIDS;
+const READABLE: u32 = PRODUCED | PANE_GRIDS | COMPACT_TAB_BAR;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -135,6 +138,9 @@ impl Offer {
         }
         if features & GEOMETRY == 0 || version < 4 {
             features &= !(PANE_ASSOCIATIONS | PANE_GRIDS);
+        }
+        if features & PANE_GRIDS == 0 {
+            features &= !COMPACT_TAB_BAR;
         }
         let mut media = if features & (KITTY | SIXEL) != 0 {
             INLINE

@@ -466,9 +466,11 @@ plugins {
 // }
 
 // The text size that tiled plugin panes start with in native windows: "compact" or "normal".
-// Each entry names a plugin alias or location. See docs/PLUGINS.md.
+// Each entry names a plugin alias or location. The tab bar is compact unless an entry says
+// otherwise. See docs/PLUGINS.md.
 // plugin_text_sizes {
 //     strider "compact"
+//     tab-bar "normal"
 // }
 
 load_plugins {

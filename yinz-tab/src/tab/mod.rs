@@ -474,6 +474,8 @@ pub struct Tab {
     client_offsets: HashMap<ClientId, (usize, usize)>,
     /// The cutout each plugin pane was last told about, for the panes that have one.
     sent_top_cutouts: HashMap<(ClientId, PluginId), yinz_types::data::CutoutColumns>,
+    /// The cells each native client measured, as of the pass that last sized its compact grids.
+    cell_densities: HashMap<ClientId, yinz_types::structured_render::CellDensity>,
     /// For each client that went from here to another tab, the panes that had their own compact
     /// grid when it left. `Tab::sync_pane_grids` keeps those up to date, so the client finds
     /// them as it left them. An entry ends when the client comes back or detaches.
@@ -757,6 +759,7 @@ impl Tab {
             mode_info,
             client_offsets: HashMap::new(),
             sent_top_cutouts: HashMap::new(),
+            cell_densities: HashMap::new(),
             away_compact_panes: HashMap::new(),
             default_mode_info,
             pane_frame_style,
@@ -1439,12 +1442,37 @@ impl Tab {
     }
 
     /// The part of `client_id`'s top-row cutout that falls in plugin `plugin_id`'s
-    /// top rows, in the pane's own columns. A client's `ModeInfo` here holds its
-    /// cutout in its terminal's columns, where this tab may be centred; only a pane
-    /// whose content starts on the terminal's top row overlaps it. Every
+    /// top rows, in the cells the plugin draws in for that client. Every
     /// `ModeUpdate` a plugin pane receives carries this value instead of the
     /// terminal-wide one.
     pub fn plugin_top_cutout(
+        &self,
+        plugin_id: PluginId,
+        client_id: ClientId,
+    ) -> Option<yinz_types::data::CutoutColumns> {
+        let cutout = self.plugin_top_cutout_in_frame(plugin_id, client_id)?;
+        let pane = self.get_pane_with_id(PaneId::Plugin(plugin_id))?;
+        let Some((cols, _)) = pane.client_grid_size(client_id) else {
+            return Some(cutout);
+        };
+        let density = self.cell_densities.get(&client_id)?;
+        let (start, end) = density.columns(cutout.start, cutout.end);
+        let (rows, _) = density.band_split(
+            u16::try_from(pane.get_content_rows()).ok()?,
+            u16::try_from(cutout.rows).ok()?,
+        )?;
+        yinz_types::data::CutoutColumns {
+            start,
+            end,
+            rows: rows.into(),
+        }
+        .within(0, cols)
+    }
+
+    /// [`Self::plugin_top_cutout`] in the frame's cells. A client's `ModeInfo` here holds its
+    /// cutout in its terminal's columns, where this tab may be centred; only a pane
+    /// whose content starts on the terminal's top row overlaps it.
+    fn plugin_top_cutout_in_frame(
         &self,
         plugin_id: PluginId,
         client_id: ClientId,
@@ -1477,6 +1505,14 @@ impl Tab {
         }
         self.client_offsets.insert(client_id, offset);
         self.sync_cutout_rows()?;
+        self.tell_moved_cutouts(client_id)
+    }
+
+    /// Tells `client_id`'s plugins their cutouts if one is not what they were last told.
+    fn tell_moved_cutouts(&mut self, client_id: ClientId) -> Result<()> {
+        if !self.connected_clients.contains(&client_id) {
+            return Ok(());
+        }
         let has_cutout = self
             .mode_info
             .get(&client_id)

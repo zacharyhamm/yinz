@@ -1048,8 +1048,9 @@ impl Tab {
     /// - the pane shows its own content to the client, not the guest session modal or the message
     ///   of a loading pane tab, which exist in the frame alone;
     /// - its content holds no images;
-    /// - for a plugin, no display cutout covers its top row, because it is told the hidden columns
-    ///   of the frame;
+    /// - for a plugin, no display cutout covers its top row, because the window draws the rows
+    ///   there closer together than whole cells. The builtin tab bar is an exception in windows
+    ///   that place its rows themselves, if none of them crosses the edge of the cutout's rows;
     /// - the client's window shows all of its content;
     /// - the window's grids fit the wire's cell budget, counted in pane order.
     ///
@@ -1068,6 +1069,13 @@ impl Tab {
         let mut resized = vec![];
         for &client in clients {
             let wanted = self.wanted_pane_grids(client, inputs);
+            match inputs
+                .get(&client)
+                .and_then(|inputs| inputs.metrics.density())
+            {
+                Some(density) => self.cell_densities.insert(client, density),
+                None => self.cell_densities.remove(&client),
+            };
             let mut changed = false;
             for id in self.get_all_pane_ids() {
                 let size = wanted
@@ -1089,6 +1097,8 @@ impl Tab {
             if changed {
                 resized.push(client);
             }
+            // A cutout is told in the cells the plugin draws in.
+            self.tell_moved_cutouts(client).non_fatal();
         }
         resized
     }
@@ -1144,9 +1154,15 @@ impl Tab {
                     return None;
                 }
                 if let PaneId::Plugin(plugin_id) = entry.pane
-                    && self.plugin_top_cutout(plugin_id, client).is_some()
+                    && let Some(cutout) = self.plugin_top_cutout_in_frame(plugin_id, client)
                 {
-                    return None;
+                    let rows = u16::try_from(pane.get_content_rows()).ok()?;
+                    let band = u16::try_from(cutout.rows).ok()?;
+                    inputs
+                        .tab_bars
+                        .contains(&entry.pane)
+                        .then(|| inputs.metrics.density()?.band_split(rows, band))
+                        .flatten()?;
                 }
                 let size = inputs.compact_size(&rect, pane.content_header_rows())?;
                 cells = cells.checked_sub(usize::from(size.0) * usize::from(size.1))?;

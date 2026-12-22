@@ -54,6 +54,7 @@ fn pass(tab: &mut Tab, compact: Option<(u16, u16)>) -> Vec<String> {
             },
             clip: native_clip(SIZE, None),
             compact: HashSet::from([SHELL]),
+            tab_bars: HashSet::new(),
         };
         output.set_pane_grid_inputs(HashMap::from([(CLIENT, inputs)]), true);
     }

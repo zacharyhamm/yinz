@@ -4,6 +4,7 @@ use anyhow::{anyhow, Result};
 use glow::HasContext;
 
 use crate::render::atlas::Atlases;
+use crate::render::bar_rows::BarRows;
 use crate::render::graphics::ShaderDialect;
 use crate::render::retained::RetainedScene;
 use crate::render::scene::{ImageKey, ImageQuad, PixelRect};
@@ -91,6 +92,9 @@ pub struct PaneLayer<'a> {
     pub origin: (i32, i32),
     /// The visible parts of the pane, from the base grid's origin.
     pub regions: Vec<PixelRect>,
+    /// Where the rows of the tab bar are drawn. They then ignore `origin` and `regions`, and
+    /// `fill` starts at the window's top and the bar's first cell.
+    pub(crate) bar: Option<BarRows>,
 }
 
 struct Pass {
@@ -385,6 +389,7 @@ impl Renderer {
                     self.draw_panes(frame.panes, viewport, frame.origin, (0, target.1 as i32));
                 },
             }
+            self.draw_bars(frame.panes, viewport);
             if let Some(splash) = frame.splash {
                 self.draw_overlay(splash, &atlases, viewport, origin);
             }
@@ -504,7 +509,7 @@ impl Renderer {
             bottom: clip.1,
         };
         unsafe {
-            for pane in &panes.layers {
+            for pane in panes.layers.iter().filter(|pane| pane.bar.is_none()) {
                 let at = (
                     (origin.0 + pane.origin.0) as f32,
                     (origin.1 + pane.origin.1) as f32,
@@ -520,23 +525,94 @@ impl Renderer {
                         continue;
                     };
                     self.gl.enable(glow::SCISSOR_TEST);
-                    // GL scissor boxes count rows from the bottom of the target.
-                    self.gl.scissor(
-                        region.left,
-                        viewport.1 as i32 - region.bottom,
-                        region.right - region.left,
-                        region.bottom - region.top,
-                    );
-                    self.draw_pane_cells(pane, &panes.atlases, viewport, at);
+                    self.scissor(region, viewport);
+                    self.draw_pane_cells(&pane.fill, pane.rows, &panes.atlases, viewport, at);
                 }
             }
             self.gl.disable(glow::SCISSOR_TEST);
         }
     }
 
+    /// Draws the tab bar's rows where the window placed them, whatever the frame's rows do.
+    unsafe fn draw_bars(&mut self, panes: Option<&PanePass<'_>>, viewport: (f32, f32)) {
+        let Some(panes) = panes else { return };
+        let target = PixelRect {
+            left: 0,
+            top: 0,
+            right: viewport.0 as i32,
+            bottom: viewport.1 as i32,
+        };
+        unsafe {
+            for (pane, bar) in panes
+                .layers
+                .iter()
+                .filter_map(|pane| Some((pane, pane.bar.as_ref()?)))
+            {
+                for (part, region) in bar
+                    .parts
+                    .iter()
+                    .flat_map(|part| part.regions.iter().map(move |region| (part, region)))
+                {
+                    let Some(region) = region.intersection(&target) else {
+                        continue;
+                    };
+                    let left = bar.left as f32;
+                    self.gl.enable(glow::SCISSOR_TEST);
+                    self.scissor(region, viewport);
+                    self.draw_pane_cells(&pane.fill, &[], &panes.atlases, viewport, (left, 0.0));
+                    // Whole cells are drawn together. Rows closer than that take a pass each.
+                    let count = part.rows.len() as i32;
+                    let (passes, rows) = if part.pitch == bar.cell {
+                        (1, count)
+                    } else {
+                        (count, 1)
+                    };
+                    for pass in 0..passes {
+                        let top = part.first + pass * part.pitch as i32;
+                        let slot = PixelRect {
+                            top,
+                            bottom: top + rows * part.pitch as i32,
+                            ..region
+                        };
+                        let Some(slot) = slot.intersection(&region) else {
+                            continue;
+                        };
+                        self.scissor(slot, viewport);
+                        let row = part.rows.start as i32 + pass;
+                        let y = top - part.crop as i32 - row * bar.cell as i32;
+                        // Only the rows that show here: a multisampled target can let the edge
+                        // of a row beyond the scissor box through.
+                        let shown = row as usize..((row + rows) as usize).min(pane.rows.len());
+                        self.draw_pane_cells(
+                            &[],
+                            pane.rows.get(shown).unwrap_or_default(),
+                            &panes.atlases,
+                            viewport,
+                            (left, y as f32),
+                        );
+                    }
+                }
+            }
+            self.gl.disable(glow::SCISSOR_TEST);
+        }
+    }
+
+    unsafe fn scissor(&self, area: PixelRect, viewport: (f32, f32)) {
+        unsafe {
+            // GL scissor boxes count rows from the bottom of the target.
+            self.gl.scissor(
+                area.left,
+                viewport.1 as i32 - area.bottom,
+                area.right - area.left,
+                area.bottom - area.top,
+            );
+        }
+    }
+
     unsafe fn draw_pane_cells(
         &mut self,
-        pane: &PaneLayer<'_>,
+        fill: &[crate::render::scene::Rect],
+        rows: &[crate::render::scene::RowScene],
         atlases: &Atlases<'_>,
         viewport: (f32, f32),
         origin: (f32, f32),
@@ -544,8 +620,8 @@ impl Renderer {
         unsafe {
             self.gl.active_texture(glow::TEXTURE0);
             self.layer_vertices.clear();
-            push_solid_vertices(&mut self.layer_vertices, &pane.fill);
-            for row in pane.rows {
+            push_solid_vertices(&mut self.layer_vertices, fill);
+            for row in rows {
                 push_solid_vertices(&mut self.layer_vertices, &row.rects);
             }
             draw_pass(
@@ -557,7 +633,7 @@ impl Renderer {
                 origin,
             );
             self.layer_vertices.clear();
-            for row in pane.rows {
+            for row in rows {
                 push_glyph_vertices(&mut self.layer_vertices, &row.glyphs, atlases.mask);
             }
             self.gl
@@ -571,7 +647,7 @@ impl Renderer {
                 origin,
             );
             self.layer_vertices.clear();
-            for row in pane.rows {
+            for row in rows {
                 push_glyph_vertices(&mut self.layer_vertices, &row.color_glyphs, atlases.color);
             }
             self.gl

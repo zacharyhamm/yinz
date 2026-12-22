@@ -2067,6 +2067,9 @@ impl Output {
                     state.seq,
                     image_panes,
                     &self.changeable_panes.remove(client).unwrap_or_default(),
+                    self.pane_grid_inputs
+                        .get(client)
+                        .map_or(&HashSet::new(), |inputs| &inputs.tab_bars),
                 );
             }
             state.record_frame(frame.len());

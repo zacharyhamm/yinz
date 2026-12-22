@@ -75,7 +75,8 @@ plugin_text_sizes {
 
 An entry names a plugin alias or location and takes `"compact"` or `"normal"`. It
 covers every pane of that plugin, whatever name the pane was launched by. Plugins
-without an entry are normal. Floating and overlay panes and ANSI terminals always use
+without an entry are normal, except the builtin tab bar, which is compact in current
+windows. `tab-bar "normal"` changes that. Floating and overlay panes and ANSI terminals always use
 normal text. See [compact panes](native-terminal.md#compact-panes-928)
 for the other cases that stay normal.
 

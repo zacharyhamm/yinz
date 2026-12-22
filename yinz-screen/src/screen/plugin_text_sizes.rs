@@ -1,11 +1,12 @@
 //! The default text size of tiled plugin panes, resolved with the host's plugin directories.
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use yinz_config::config::{PluginTextSize, PluginTextSizes};
 use yinz_config::kdl::plugin_text_sizes::{resolve, ResolvedPluginTextSizes};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::input::layout::{Run, RunPluginLocation, RunPluginOrAlias};
-use yinz_types::input::plugins::PluginAliases;
+use yinz_types::input::plugins::{PluginAliases, PluginTag};
 
 use super::{Screen, ScreenCore};
 use crate::panes::PaneId;
@@ -73,7 +74,32 @@ impl ScreenCore {
         changed
     }
 
-    /// Every plugin pane that is compact unless its viewer chose otherwise.
+    /// The builtin tab bars of every tab.
+    pub(super) fn tab_bars(&self) -> HashSet<PaneId> {
+        self.tabs
+            .values()
+            .flat_map(|tab| {
+                tab.get_plugin_ids()
+                    .into_iter()
+                    .map(PaneId::Plugin)
+                    .filter(|id| {
+                        tab.get_pane_with_id(*id)
+                            .is_some_and(|pane| pane.is_builtin_tab_bar())
+                    })
+            })
+            .collect()
+    }
+
+    /// Whether an entry sets the builtin tab bar's size. Without one it is compact in windows
+    /// that place its rows themselves.
+    pub(super) fn tab_bar_size_is_set(&self) -> bool {
+        self.plugin_text_sizes
+            .resolved
+            .sizes
+            .contains_key(&RunPluginLocation::Yinz(PluginTag::new("tab-bar")))
+    }
+
+    /// Every plugin pane that an entry makes compact unless its viewer chose otherwise.
     pub(super) fn default_compact_panes(&self) -> Vec<PaneId> {
         let sizes = &self.plugin_text_sizes.resolved.sizes;
         if !sizes.values().any(|size| *size == PluginTextSize::Compact) {

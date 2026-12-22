@@ -583,7 +583,7 @@ fn compact_pane_returns_with_grids_for_the_new_measurements() {
     fixture.measure_again();
     assert_ne!(fixture.surface(), old);
     let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
-    let pass = fixture.app.pane_pass(&areas).unwrap();
+    let pass = fixture.app.pane_pass(&areas, (0, 0), (0, 0), None).unwrap();
     assert_eq!(pass.layers[0].rows.len(), fixture.size().1);
 }
 
@@ -607,7 +607,7 @@ fn compact_pane_layer_covers_the_content_below_its_header() {
         }
         fixture.frame();
         let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
-        let pass = fixture.app.pane_pass(&areas).unwrap();
+        let pass = fixture.app.pane_pass(&areas, (0, 0), (0, 0), None).unwrap();
         let layer = &pass.layers[0];
         let (width, height) = fixture.grids.metrics.normal;
         let (width, height) = (i32::from(width), i32::from(height));
@@ -712,5 +712,91 @@ fn compact_pane_chord_chooses_a_size_or_zooms() {
                 .all(|message| !matches!(message, ClientToServerMsg::PaneTextSize(_))),
             "{sent:?}"
         );
+    }
+}
+
+/// The tab bar's row is centred in a higher one of the frame, and all of that height is its.
+#[test]
+fn compact_tab_bar_takes_the_pointer_over_its_whole_height() {
+    let mut fixture = Fixture::new();
+    for rows in [1, 2] {
+        fixture.geometry.panes = vec![
+            PaneRect {
+                cols: 20,
+                rows,
+                ..Default::default()
+            },
+            PaneRect {
+                y: rows,
+                cols: 20,
+                rows: 6 - rows,
+                flags: PANE_FOCUSED,
+                ..Default::default()
+            },
+        ];
+        fixture.geometry.panes.swap(0, PANE);
+        fixture.compact(0);
+        fixture.grids.panes[PANE].bar = true;
+        fixture.grids.panes[PANE].cursor = None;
+        fixture.frame();
+        let id = fixture.surface();
+        // The first refresh makes the glyphs that say where the rows go.
+        let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+        let origin = fixture.app.content_origin((0, 0));
+        let pass = fixture
+            .app
+            .pane_pass(&areas, (900, 600), origin, None)
+            .unwrap();
+        let bar = pass.layers[0].bar.clone().unwrap();
+        // The draw says which band there is, and the bar covers it from the window's top.
+        let cell = u32::from(fixture.grids.metrics.normal.1);
+        let band = Band {
+            origin: (origin.0, 2),
+            height: u32::from(rows) * cell + 4,
+            rows: rows.into(),
+            cell,
+            pitch: cell,
+            crop: 0,
+        };
+        let pass = fixture
+            .app
+            .pane_pass(&areas, (900, 600), (origin.0, 4), Some(band))
+            .unwrap();
+        let region = pass.layers[0].bar.as_ref().unwrap().parts[0].regions[0];
+        assert_eq!((region.top, region.bottom), (0, band.height as i32));
+        let part = &bar.parts[0];
+        let (first, pitch) = (part.first - origin.1, part.pitch as i32);
+        let count = fixture.size().1 as i32;
+        let height = i32::from(rows * fixture.grids.metrics.normal.1);
+        assert!(height > count * pitch, "the bar has space to spread");
+        for y in 0..height {
+            fixture.point(0, y);
+            let row = (y - first).div_euclid(pitch).clamp(0, count - 1) as usize;
+            assert_eq!(
+                fixture.app.pointer_target(),
+                PointerTarget::Pane(id, row, 0),
+                "{rows} {y}"
+            );
+        }
+        fixture.point(0, height);
+        assert_eq!(
+            fixture.app.pointer_target(),
+            PointerTarget::Base(rows.into(), 0)
+        );
+        // Presses reach the session with a position that finds the same cell there.
+        sent(&mut fixture);
+        fixture.point(0, height - 1);
+        left_button(&mut fixture.app, ElementState::Pressed);
+        let found = sent(&mut fixture).into_iter().find_map(|message| {
+            let ClientToServerMsg::PaneMouse(mouse) = message else {
+                return None;
+            };
+            mouse
+                .event
+                .left
+                .then(|| fixture.grids.local(&fixture.geometry, mouse))
+        });
+        assert_eq!(found, Some(Some(Some((0, count as u16 - 1)))));
+        left_button(&mut fixture.app, ElementState::Released);
     }
 }

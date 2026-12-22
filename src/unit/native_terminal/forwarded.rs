@@ -1162,7 +1162,10 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
     {
         let log = relay.log.lock();
         assert_forwarded_opening(log.opening.as_ref().unwrap(), opening, true);
-        assert_portable_offer(log.offer.as_ref().unwrap(), caps::PANE_GRIDS);
+        assert_portable_offer(
+            log.offer.as_ref().unwrap(),
+            caps::PANE_GRIDS | caps::COMPACT_TAB_BAR,
+        );
         let first = log
             .position(0, |e| matches!(e, Event::Frame { .. }))
             .unwrap();

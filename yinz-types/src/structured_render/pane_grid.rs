@@ -8,6 +8,7 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 const ENTRY_LEN: usize = 21;
 const ENTRY_COMPACT: u8 = 1;
 const ENTRY_CHANGEABLE: u8 = 2;
+const ENTRY_BAR: u8 = 4;
 
 /// A native window's text size choice for the pane it has focused. Like a key, it names no
 /// pane: the server applies it to that attachment's focused pane when it processes it.
@@ -54,6 +55,26 @@ impl CellDensity {
             cells_across(rows, self.normal.1, self.compact.1),
         );
         (size.0 >= cols && size.1 >= rows).then_some(size)
+    }
+    /// How many of the compact rows that fill `rows` normal ones go in a notch band that holds
+    /// the first `band` of these, and how many below it. No compact row can cross the band's
+    /// edge, so `None` says that the two parts hold fewer than the whole.
+    pub fn band_split(self, rows: u16, band: u16) -> Option<(u16, u16)> {
+        if !self.valid() {
+            return None;
+        }
+        let across = |rows| cells_across(rows, self.normal.1, self.compact.1);
+        let band = band.min(rows);
+        let split = (across(band), across(rows - band));
+        (split.0 + split.1 == across(rows)).then_some(split)
+    }
+    /// The compact columns that the normal columns `start..end` touch.
+    pub fn columns(self, start: usize, end: usize) -> (usize, usize) {
+        let (normal, compact) = (
+            usize::from(self.normal.0),
+            usize::from(self.compact.0.max(1)),
+        );
+        (start * normal / compact, (end * normal).div_ceil(compact))
     }
 }
 fn cells_across(cells: u16, from: u16, to: u16) -> u16 {
@@ -112,6 +133,9 @@ pub struct PaneGrid {
     pub compact: bool,
     /// The attachment can choose this pane's text size. Meaningful without a grid.
     pub changeable: bool,
+    /// The compact tab bar. The window spreads its rows over the pane's height and beside a
+    /// notch. Sent only to windows that negotiated `COMPACT_TAB_BAR`.
+    pub bar: bool,
     /// Rows of the pane's content rect above its grid, drawn on the base grid.
     pub header: u8,
     /// Zero dimensions mean outer routing. Empty cells with dimensions reuse a complete base.
@@ -135,6 +159,7 @@ impl PaneGrid {
             token: self.token,
             compact: self.compact,
             changeable: self.changeable,
+            bar: self.bar,
             header: self.header,
             size: self.size,
             ..Default::default()
@@ -264,7 +289,9 @@ impl PaneGrids {
                 out.extend(n.to_le_bytes())
             }
             out.extend([
-                (p.compact as u8 * ENTRY_COMPACT) | (p.changeable as u8 * ENTRY_CHANGEABLE),
+                (p.compact as u8 * ENTRY_COMPACT)
+                    | (p.changeable as u8 * ENTRY_CHANGEABLE)
+                    | (p.bar as u8 * ENTRY_BAR),
                 p.cursor.is_some() as u8,
                 c.shape,
                 (!p.cells.is_empty()) as u8,
@@ -318,7 +345,7 @@ impl PaneGrids {
             data = rest;
             let token = take_u64(h, 0)?;
             if token != 0 && !tokens.insert(token)
-                || h[16] & !(ENTRY_COMPACT | ENTRY_CHANGEABLE) != 0
+                || h[16] & !(ENTRY_COMPACT | ENTRY_CHANGEABLE | ENTRY_BAR) != 0
                 || token == 0 && h[16] != 0
                 || h[17] > 1
                 || h[19] > 1
@@ -330,6 +357,7 @@ impl PaneGrids {
                 size: (word(h, 8), word(h, 10)),
                 compact: h[16] & ENTRY_COMPACT != 0,
                 changeable: h[16] & ENTRY_CHANGEABLE != 0,
+                bar: h[16] & ENTRY_BAR != 0,
                 header: h[20],
                 ..Default::default()
             };
@@ -338,6 +366,7 @@ impl PaneGrids {
                 || r > 4096
                 || (w == 0) != (r == 0)
                 || w == 0 && (p.compact || h[19] != 0 || p.header != 0)
+                || p.bar && !p.compact
                 || h[17] > h[19]
             {
                 return None;
