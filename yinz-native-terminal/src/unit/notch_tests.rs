@@ -1,10 +1,68 @@
 use super::*;
 
+/// A band for letters that fill their cells, so that no row can be tightened.
 fn band(width: u32, height: u32, window_width: u32) -> NotchBand {
     NotchBand {
         notch: NotchGeometry { width, height },
         window_width,
         multirow: true,
+        text: TextSpan {
+            top: 0,
+            height: u32::MAX / 2,
+        },
+        gap: 1,
+    }
+}
+
+/// Rows give up the blank space around their letters when that fits more of them.
+#[test]
+fn notch_band_tightens_rows_to_fit_more_of_them() {
+    let band = band(330, 64, 2560);
+    // The usual proportions of a cell: letters take about three quarters of it.
+    let tight = |cell: u32| NotchBand {
+        text: TextSpan {
+            top: cell / 6,
+            height: (cell * 3).div_ceil(4),
+        },
+        gap: 2,
+        ..band
+    };
+    for (cell, rows, pitch) in [
+        (80, 1, 80),
+        (42, 1, 42),
+        (41, 2, 32),
+        (33, 2, 32),
+        (32, 2, 32),
+        (26, 3, 21),
+        (22, 3, 21),
+    ] {
+        let band = tight(cell);
+        assert_eq!(
+            (band.rows(cell), band.row_pitch(cell)),
+            (rows, pitch),
+            "{cell}"
+        );
+    }
+    for cell in 4..100 {
+        let tight = tight(cell);
+        let (rows, pitch, crop) = (
+            tight.rows(cell),
+            tight.row_pitch(cell),
+            tight.row_crop(cell),
+        );
+        assert!(rows >= band.rows(cell), "{cell}");
+        assert!(pitch <= cell && crop <= cell - pitch, "{cell}");
+        assert!(tight.rows_height(cell) <= tight.height(cell), "{cell}");
+        assert!(crop <= tight.text.top, "{cell}: letters are cut above");
+        assert!(
+            crop + pitch >= tight.text.top + tight.text.height,
+            "{cell}: letters are cut below"
+        );
+        let one_row = NotchBand {
+            multirow: false,
+            ..tight
+        };
+        assert_eq!((one_row.rows(cell), one_row.row_pitch(cell)), (1, cell));
     }
 }
 
@@ -21,6 +79,29 @@ fn notch_band_holds_the_rows_that_fit() {
         ..band
     };
     assert_eq!((one_row.rows(20), one_row.first_row_y(20)), (1, 22));
+}
+
+/// The bundled font gets its second row at sizes where two whole cells are too tall.
+#[test]
+fn notch_band_fits_two_rows_of_the_bundled_font_in_a_measured_notch() {
+    use crate::text::font::FontStack;
+
+    let mut tallest = 0;
+    for size in 16..48 {
+        let fonts = FontStack::embedded(size as f32).unwrap();
+        let (metrics, text) = (fonts.metrics(), fonts.text_span());
+        let band = NotchBand {
+            text,
+            gap: metrics.stroke,
+            ..band(330, 64, 2560)
+        };
+        let rows = band.rows(metrics.height);
+        assert!(band.row_pitch(metrics.height) >= text.height.min(metrics.height));
+        if rows == 2 {
+            tallest = metrics.height;
+        }
+    }
+    assert!((37..=42).contains(&tallest), "{tallest}");
 }
 
 #[test]

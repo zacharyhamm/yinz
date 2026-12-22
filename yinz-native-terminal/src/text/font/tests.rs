@@ -111,6 +111,56 @@ fn line_height_grows_the_cell_and_moves_the_baseline_down_by_half_the_growth() {
 }
 
 #[test]
+fn the_text_span_holds_the_drawn_letters_and_follows_the_baseline() {
+    for size in [8.0, DEFAULT_FONT_SIZE, 27.5, 64.0] {
+        let mut stack = FontStack::embedded(size).unwrap();
+        let (metrics, span) = (stack.metrics(), stack.text_span());
+        assert!(span.top + span.height <= metrics.height, "{size}");
+        assert!(span.height < metrics.height, "blank rows are left out");
+        let (mut top, mut bottom) = (i32::MAX, i32::MIN);
+        for letter in ['A', 'Q', 'b', 'd', 'f', 'g', 'j', 'l', 'p', 'y', '0', '8'] {
+            let glyph = stack.lookup(FaceStyle::Regular, letter).unwrap();
+            let bitmap = stack
+                .render(
+                    stack.faces[glyph.font.0],
+                    &[],
+                    glyph.glyph,
+                    size,
+                    PRIMARY_SOURCES,
+                )
+                .unwrap();
+            let first = metrics.baseline as i32 - bitmap.top;
+            top = top.min(first);
+            bottom = bottom.max(first + bitmap.height as i32);
+        }
+        assert!(span.top as i32 <= top, "{size}: {span:?} {top}");
+        assert!(
+            (span.top + span.height) as i32 >= bottom.min(metrics.height as i32),
+            "{size}: {span:?} {bottom}"
+        );
+    }
+    let natural = fonts().text_span();
+    let taller = adjusted(CellAdjust {
+        line_height: 1.5,
+        ..CellAdjust::default()
+    });
+    assert_eq!(taller.text_span().top, natural.top + 5);
+    assert_eq!(taller.text_span().height, natural.height);
+    let raised = adjusted(CellAdjust {
+        baseline_offset: -1.0,
+        ..CellAdjust::default()
+    });
+    assert_eq!(raised.text_span().top, natural.top - 1);
+    // Letters that do not fit in a short cell are measured only as far as it goes.
+    let short = adjusted(CellAdjust {
+        line_height: 0.5,
+        ..CellAdjust::default()
+    });
+    let span = short.text_span();
+    assert!(span.top + span.height <= short.metrics().height);
+}
+
+#[test]
 fn a_shorter_line_still_keeps_its_lines_inside_the_cell() {
     let stack = adjusted(CellAdjust {
         line_height: 0.5,
@@ -1947,6 +1997,7 @@ fn baseline_offset_and_cell_metrics_updates_preserve_faces_discovery_coverage_an
         .unwrap();
         assert_eq!(stack.metrics(), fresh.metrics());
         assert_eq!(stack.placement(), fresh.placement());
+        assert_eq!(stack.text_span(), fresh.text_span());
         assert_eq!(stack.styled, fresh.styled);
         for styled in stack.styled.iter().flatten() {
             assert_eq!(styled.in_cell, stack.shares_cell(styled.font, &cell));

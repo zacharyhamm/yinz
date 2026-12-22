@@ -1608,18 +1608,19 @@ fn cutout_plus_hover_tracks_final_regions_after_expiry_and_resize() {
         bar.mode(&m);
         bar.tabs(&[
             grouped(tab(0, "A", true), 0, "G"),
-            grouped(tab(1, "B", false), 1, "H"),
+            grouped(tab(1, "B", false), 0, "G"),
+            grouped(tab(2, "C", false), 1, "H"),
         ]);
         bar.hint(10, "0123456789");
         let plain = bar.cells(rows, 100)[0][86].clone();
-        assert_eq!(bar.at(target), (0, 84..89));
+        assert_eq!(bar.at(target), (0, 86..89));
         assert!(bar.hover((0, 86)));
         let highlighted = bar.cells(rows, 100)[0][86].clone();
         assert_ne!(plain, highlighted);
         assert_eq!(bar.cells(rows, 100)[0][86], highlighted);
         assert!(bar.timer());
         assert_eq!(bar.cells(rows, 100)[0][96], plain);
-        assert_eq!(bar.at(target), (0, 94..99));
+        assert_eq!(bar.at(target), (0, 96..99));
         bar.click_does_nothing((0, 86));
         bar.click((0, 96), command);
         assert!(bar.hover((0, 96)));
@@ -1648,37 +1649,39 @@ fn cutout_hover_clears_when_a_title_moves_a_tab_or_a_group_moves_past_the_gap() 
         let column = row.iter().position(|cell| cell.0 == name).unwrap();
         (column, row[column].clone())
     };
+    // Without arrows, every other tile already has the hover color.
     let mut tabs = [tab(0, "A", true), tab(1, "B", false), tab(2, "C", false)];
     bar.tabs(&tabs);
-    let (column, plain) = label(&mut bar, 1, 'B');
+    let (column, plain) = label(&mut bar, 1, 'C');
     assert!(bar.hover((0, column)));
-    assert_ne!(label(&mut bar, 1, 'B').1, plain);
+    assert_ne!(label(&mut bar, 1, 'C').1, plain);
     tabs[0].name = "Alpha".into();
     bar.tabs(&tabs);
-    let (moved, cell) = label(&mut bar, 1, 'B');
+    let (moved, cell) = label(&mut bar, 1, 'C');
     assert_ne!(moved, column);
     assert_eq!(cell, plain);
-    bar.click((0, moved), switch(2));
+    bar.click((0, moved), switch(3));
 
     bar.tabs(&[
         grouped(tab(0, "A", true), 0, "G"),
         grouped(tab(1, "B", false), 1, "H"),
+        grouped(tab(2, "C", false), 2, "I"),
     ]);
-    let (column, plain) = label(&mut bar, 2, 'H');
+    let (column, plain) = label(&mut bar, 2, 'I');
     assert!(column < 30);
     assert!(bar.hover((0, column)));
-    assert_ne!(label(&mut bar, 2, 'H').1, plain);
+    assert_ne!(label(&mut bar, 2, 'I').1, plain);
     m.top_cutout = Some(CutoutColumns {
         start: 12,
         end: 30,
         rows: 1,
     });
     bar.mode(&m);
-    let (moved, cell) = label(&mut bar, 2, 'H');
+    let (moved, cell) = label(&mut bar, 2, 'I');
     assert!(moved >= 30);
     assert_eq!(cell, plain);
     bar.click_does_nothing((0, column));
-    bar.click((0, moved), run(Action::SwitchTabGroup { id: 1 }));
+    bar.click((0, moved), run(Action::SwitchTabGroup { id: 2 }));
     bar.hover((0, moved));
     m.capabilities.arrow_fonts = true;
     bar.mode(&m);
@@ -1837,11 +1840,11 @@ fn cutout_tabs_fill_three_rows_on_both_sides() {
 /// Checks tabs or groups beside a cutout that crosses this many rows.
 fn check_filled_sides(crossed: usize) {
     let mut bar = Bar::new();
-    for (arrow_fonts, grouped_tabs, scroll) in (0..8).map(|i| (i & 1 == 1, i & 2 == 2, i & 4 == 4))
-    {
+    for (grouped_tabs, scroll) in [(false, false), (true, false), (false, true), (true, true)] {
         bar.event(Event::ActivePaneScroll(scroll.then_some((2, 20))));
         for (columns, gap) in [(127, 55..72), (100, 40..60), (160, 71..88)] {
-            let mut info = mode(arrow_fonts);
+            // The font's arrows make no difference beside a cutout.
+            let mut info = mode(false);
             info.session_name = Some(SessionName::from("session"));
             let colors = &mut info.style.colors;
             colors.text_unselected.background = PaletteColor::EightBit(1);
@@ -1883,6 +1886,7 @@ fn check_filled_sides(crossed: usize) {
                         assert!(row.chars().count() < columns, "{case}");
                         let hidden: String = row.chars().take(gap.end).skip(gap.start).collect();
                         assert!(hidden.trim().is_empty(), "{case}");
+                        assert!(!row.contains(ARROW), "{case}");
                     }
                     // Every tile and the button take all the rows of their strip.
                     let regions = bar.regions();
@@ -1913,6 +1917,17 @@ fn check_filled_sides(crossed: usize) {
 
                     let [left, right] = sides_of(&bar, &gap);
                     assert!(!left.is_empty() || !right.is_empty(), "{case}");
+                    // Without arrows, neighbors are told apart by their backgrounds.
+                    let background = |column: usize| {
+                        let (_, background) = cells[column].1.split_once("48;").unwrap();
+                        background.to_owned()
+                    };
+                    let start = plus.columns.start;
+                    assert!(
+                        right.last().is_none_or(|last| last.columns.end < start)
+                            || background(start - 1) != background(start),
+                        "{case}"
+                    );
                     // No side stays empty while a tab is hidden, unless it is too short for a marker
                     // and a tab with a shortened name.
                     let hidden = row.contains(['←', '→']);
@@ -1943,21 +1958,44 @@ fn check_filled_sides(crossed: usize) {
                             continue;
                         };
                         assert_eq!(last.columns.end, end, "{case}");
-                        if arrow_fonts {
-                            continue;
-                        }
-                        // An arrow in its own background color is not visible.
-                        let arrow = |region: &Region| cells[region.columns.end - 1].clone();
-                        let flat = |cell: &Cell| {
-                            let colors = cell.1.trim_end_matches('m');
-                            let (text, background) = colors.split_once(";48;").unwrap();
-                            text.strip_prefix("38;") == Some(background)
-                        };
-                        assert_eq!(arrow(last).0, ARROW, "{case}");
-                        assert!(flat(&arrow(last)), "{case}");
-                        assert!(others.iter().all(|tile| !flat(&arrow(tile))), "{case}");
+                        assert!(
+                            others.iter().all(|tile| {
+                                let end = tile.columns.end;
+                                background(end - 1) != background(end)
+                            }),
+                            "{case}"
+                        );
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_rows_beside_a_cutout_lose_their_arrows() {
+    let mut bar = Bar::new();
+    let tabs: Vec<_> = (0..30)
+        .map(|index| {
+            let group = index as u32 / 2;
+            grouped(tab(index, "title", index == 15), group, "group")
+        })
+        .collect();
+    for (groups, rows) in [(true, 3), (false, 3)] {
+        let mut info = mode(false);
+        info.tab_groups = Some(groups);
+        bar.tabs(&tabs);
+        for crossed in 0..=rows {
+            info.top_cutout = (crossed > 0).then_some(CutoutColumns {
+                start: 40,
+                end: 57,
+                rows: crossed,
+            });
+            bar.mode(&info);
+            let drawn = bar.render(rows, 100);
+            assert!(drawn.concat().contains('→'), "a marker: {drawn:?}");
+            for (row, text) in drawn.iter().enumerate() {
+                assert_eq!(text.contains(ARROW), row >= crossed, "{crossed}: {text}");
             }
         }
     }
@@ -2067,6 +2105,40 @@ fn cutout_keeps_an_overflow_marker_on_the_other_side_of_the_active_tab() {
 }
 
 #[test]
+fn cutout_keeps_the_wider_marker_if_only_that_one_fits() {
+    let mut bar = Bar::new();
+    bar.mode(&cutout(23, 34));
+    // The active tab fits only on the left, where nothing fits before it.
+    let mut tabs: Vec<_> = (0..9)
+        .map(|index| tab(index, "implementation", index == 4))
+        .collect();
+    tabs[4].is_fullscreen_active = true;
+    bar.tabs(&tabs);
+    let row = &bar.render(1, 47)[0];
+    assert!(bar.at(Target::Tab(4)).1.end <= 23, "{row}");
+    assert!(row.contains("+4 →"), "{row}");
+}
+
+/// The new tab is often the last one, after others with long titles.
+#[test]
+fn cutout_does_not_leave_the_right_side_empty_beside_a_short_last_tab() {
+    let mut bar = Bar::new();
+    let long = "n".repeat(NAME_CAP);
+    let mut tabs: Vec<_> = (0..4).map(|index| tab(index, &long, false)).collect();
+    tabs.push(tab(4, "zsh", true));
+    bar.tabs(&tabs);
+    // The left side has room for a shortened title, or only for a marker.
+    for (columns, gap, beside) in [(127, 55..72, true), (92, 22..39, false)] {
+        bar.mode(&cutout(gap.start, gap.end));
+        let row = &bar.render(1, columns)[0];
+        assert!(bar.at(Target::Tab(4)).1.start >= gap.end, "{row}");
+        let (_, title) = bar.at(Target::Tab(3));
+        assert_eq!(title.end == gap.start, beside, "{row}");
+        assert!(row.contains("← +3") && row.contains("nn…"), "{row}");
+    }
+}
+
+#[test]
 fn cutout_drops_a_session_name_that_leaves_no_room_for_the_button() {
     let mut bar = Bar::new();
     let mut info = cutout(55, 72);
@@ -2143,6 +2215,48 @@ fn cutout_rows_give_free_columns_to_wrapped_titles_first() {
 }
 
 #[test]
+fn cutout_rows_do_not_shorten_a_whole_title_to_fill_free_columns() {
+    let mut bar = Bar::new();
+    // Below the width of its flags, a shortened name takes more columns than the whole one does on
+    // two rows. The other titles leave a few columns free without room for one more line.
+    let names = [
+        "fix a",
+        "bbbbb bbbbb",
+        "ccccc ccccc",
+        "ddddd ddddd",
+        "eeeee eeeee",
+    ];
+    let mut tabs: Vec<_> = (0..names.len())
+        .map(|index| tab(index, names[index], index == 1))
+        .collect();
+    tabs[0].is_fullscreen_active = true;
+    bar.tabs(&tabs);
+    for columns in 60..140 {
+        let gap = columns / 2 - 8;
+        bar.mode(&tall_cutout(gap, gap + 16, 2));
+        let rows = bar.render(2, columns);
+        let shown = title(&bar, &rows, 0).join(" ");
+        assert!(
+            shown.contains("fix a") || shown.contains('←'),
+            "{columns}: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn cutout_rows_split_a_word_before_they_shorten_a_title() {
+    let mut bar = Bar::new();
+    bar.mode(&tall_cutout(24, 40, 2));
+    bar.tabs(&[tab(0, "a supercalifragilistic", true), tab(1, "b", false)]);
+    let rows = bar.render(2, 64);
+    assert_eq!(
+        title(&bar, &rows, 0).concat(),
+        "a supercalifragilistic",
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn cutout_rows_react_over_the_whole_button() {
     let mut bar = Bar::new();
     let mut info = tall_cutout(55, 72, 2);
@@ -2198,10 +2312,10 @@ fn groups_take_the_first_cutout_row_and_tabs_the_others() {
 
 #[test]
 fn wrapped_names_break_between_words_and_keep_their_flags() {
-    use Shown::{OneLine, Short, Wrapped};
+    use Shown::{OneLine, Short, Split, Wrapped};
     /// A name, its flags, the budget, the rows, and what they should give.
     type Case<'a> = (&'a str, &'a str, usize, usize, &'a [&'a str], Shown);
-    let cases: [Case; 11] = [
+    let cases: [Case; 13] = [
         ("one line", " [!]", 12, 3, &["one line [!]"], OneLine),
         ("two words", "", 8, 2, &["two", "words"], Wrapped),
         (
@@ -2240,6 +2354,23 @@ fn wrapped_names_break_between_words_and_keep_their_flags() {
             Wrapped,
         ),
         ("界界界界", "", 5, 2, &["界界", "界界"], Wrapped),
+        // Splitting a shorter word is still better than losing the end of the name.
+        (
+            "fix implementation",
+            "",
+            9,
+            2,
+            &["fix imple", "mentation"],
+            Split,
+        ),
+        (
+            "fix implementation",
+            "",
+            14,
+            2,
+            &["fix", "implementation"],
+            Wrapped,
+        ),
         (
             "far too many words here",
             "",

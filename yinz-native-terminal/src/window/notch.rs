@@ -1,13 +1,15 @@
-//! Notch mode: in fullscreen on a panel with a camera notch, the first grid row
-//! is drawn in the strip beside the notch and the rest of the grid starts below
-//! it. The columns of that first row under the notch form the top-row cutout,
-//! which the session passes to the tab bar so it lays its parts out around it.
+//! Notch mode: in fullscreen on a panel with a camera notch, the first grid rows
+//! are drawn in the strip beside the notch and the rest of the grid starts below
+//! it. The rows there can be closer together than cells are high. Their columns
+//! under the notch form the top-row cutout, which the session passes to the tab
+//! bar so it lays its parts out around it.
 //!
 //! Asahi Linux shows the notch area when `appledrm.show_notch=1` and records the
 //! notch height in the display controller's device-tree node. The width is not
 //! recorded anywhere, so it comes from a table of measured models or from the
 //! `notch_width` setting.
 
+use crate::text::font::TextSpan;
 use std::path::Path;
 use yinz_types::input::native_terminal::TerminalConfig;
 
@@ -114,26 +116,54 @@ pub(crate) struct NotchBand {
     /// Whether the session lays its tab bar out over several rows, so that as many as fit
     /// go beside the notch.
     pub multirow: bool,
+    /// The rows of a cell that its letters use. Rows in the band can give up the others.
+    pub text: TextSpan,
+    /// The least space between the letters of two rows.
+    pub gap: u32,
 }
 
 impl NotchBand {
-    /// The band's height: the notch height, or one cell when cells are taller.
+    /// The band's height: the notch height, or one cell when a single row's cell is taller.
     pub(crate) fn height(self, cell_height: u32) -> u32 {
-        self.notch.height.max(cell_height.max(1))
+        if self.rows(cell_height) > 1 {
+            self.notch.height
+        } else {
+            self.notch.height.max(cell_height.max(1))
+        }
     }
 
-    /// How many grid rows the band holds: as many as fit in it, and at least one.
+    /// How many grid rows the band holds: as many as fit in it without cutting ASCII letters,
+    /// and at least one.
     pub(crate) fn rows(self, cell_height: u32) -> u32 {
-        if self.multirow {
-            (self.notch.height / cell_height.max(1)).max(1)
-        } else {
-            1
+        if !self.multirow {
+            return 1;
         }
+        let whole = self.notch.height / cell_height.max(1);
+        let tight = (self.notch.height + self.gap) / (self.text.height + self.gap).max(1);
+        whole.max(tight).max(1)
+    }
+
+    /// The height of each of the band's rows: a cell, or less if only that makes them fit.
+    pub(crate) fn row_pitch(self, cell_height: u32) -> u32 {
+        let cell = cell_height.max(1);
+        match self.rows(cell_height) {
+            1 => cell,
+            rows => cell.min(self.notch.height / rows),
+        }
+    }
+
+    /// How much is cut off the top of each of the band's rows, which centres the letters in
+    /// what is left.
+    pub(crate) fn row_crop(self, cell_height: u32) -> u32 {
+        let pitch = self.row_pitch(cell_height);
+        let above = pitch.saturating_sub(self.text.height) / 2;
+        let cut = cell_height.max(1) - pitch;
+        self.text.top.saturating_sub(above).min(cut)
     }
 
     /// The height of the band's rows together.
     pub(crate) fn rows_height(self, cell_height: u32) -> u32 {
-        self.rows(cell_height) * cell_height.max(1)
+        self.rows(cell_height) * self.row_pitch(cell_height)
     }
 
     /// The y of the first row inside the band, centring the band's rows on it.

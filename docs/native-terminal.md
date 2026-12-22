@@ -263,8 +263,12 @@ leftover (rounded down) goes before the grid, and an odd pixel goes after it.
 applies only while the window is fullscreen and covers a whole panel with a known
 notch. The top of the grid is then drawn vertically centred in a band as tall as
 the notch (or one cell, if cells are taller), so it sits beside the notch rather
-than under it. The band holds as many rows as fit in it, so a smaller font can
-put two or more there. The rest of the grid starts below the band. The window
+than under it. The band holds as many rows as fit in it without cutting
+unaccented Latin letters or digits: rows there move closer together, giving up the
+space above and below those letters, if that makes room for another one. Accents
+on capitals reach into that space and can be cut, so a tab named "Übersicht" may
+read "Ubersicht". With a 64-pixel notch, two rows fit up to a cell height of about
+40 pixels, depending on the font. The rest of the grid starts below the band. The window
 tells the session which columns of those rows the notch hides, and the builtin
 tab bar grows to cover them all, whatever height its layout gives it.
 
@@ -273,8 +277,9 @@ left side in order and continue on the right. With several rows, every tab
 button takes all of them. Titles stay on one line while they all fit. Otherwise
 the longest ones wrap, between words where possible, and a title is shortened
 only when it does not fit on all the rows. Free columns go to wrapped titles
-first. On each side that has tabs they then widen to fill it, and the last tile
-there has a flat right edge instead of an arrow. With one row, a tab's name can
+first. On each side that has tabs they then widen to fill it. Tabs, groups and
+the new-tab button have no arrows in the band, and alternate their background
+colours instead. With one row, a tab's name can
 be shortened so that it fits beside the notch. The new-tab button and the
 swap-layout, scroll and hint indicators stay at the right edge, and a hint too
 wide for the right side gives way to a shorter version or the indicator. Clicks
@@ -282,7 +287,7 @@ over the notch do nothing.
 
 With several tab groups, the group row takes the band's first row. The tabs take
 the others, so their titles wrap only if the band holds three rows or more. In a
-band of one row the tab row is below it and is laid out as usual.
+band of one row the tab row is below it and is laid out as usual, with arrows.
 
 Other content in the band's rows is simply hidden behind the notch, such as a
 terminal pane that covers the tab bar or a layout without the builtin tab bar on

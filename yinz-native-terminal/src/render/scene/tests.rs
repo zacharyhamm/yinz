@@ -1222,6 +1222,7 @@ fn extended_padding_continues_the_colour_of_the_nearest_edge_cell() {
 fn notch_band_continues_the_first_row_across_the_band() {
     let state = edge_state();
     let metrics = cache().metrics();
+    let (w, h) = (metrics.width as i32, metrics.height as i32);
     let rects = band_rects(
         &state,
         &Paints::default(),
@@ -1229,9 +1230,10 @@ fn notch_band_continues_the_first_row_across_the_band() {
         Transparency::OPAQUE,
         1,
         -1,
-        margins(),
+        metrics.height,
+        -3..h,
+        (5, 7),
     );
-    let (w, h) = (metrics.width as i32, metrics.height as i32);
     let red = color::test_helpers::indexed(1);
     assert_eq!(
         painted(&rects, 0, -3),
@@ -1261,7 +1263,9 @@ fn notch_band_continues_the_first_row_across_the_band() {
         Transparency::OPAQUE,
         2,
         first_row,
-        margins(),
+        metrics.height,
+        -3..2 * h,
+        (5, 7),
     );
     let blue = color::test_helpers::indexed(4);
     let boundary = first_row + h;
@@ -1272,6 +1276,65 @@ fn notch_band_continues_the_first_row_across_the_band() {
     assert_eq!(painted(&rects, 2 * w, boundary), Some(blue));
     assert_eq!(painted(&rects, 3 * w + 6, 2 * h - 1), Some(blue));
     assert_eq!(painted(&rects, 2 * w, 2 * h), None, "below the band");
+
+    // Rows closer together than cells meet at their pitch. The origin is above the window then.
+    let pitch = h - 4;
+    let (top, bottom) = (5, 2 * h);
+    let first_row = top + 1;
+    let rects = band_rects(
+        &state,
+        &Paints::default(),
+        metrics,
+        Transparency::OPAQUE,
+        2,
+        first_row,
+        pitch as u32,
+        top..bottom,
+        (5, 7),
+    );
+    let boundary = first_row + pitch;
+    assert_eq!(painted(&rects, 0, top - 1), None, "above the window");
+    assert_eq!(painted(&rects, 0, top), Some(red));
+    assert_eq!(painted(&rects, 0, boundary - 1), Some(red));
+    assert_eq!(painted(&rects, 0, boundary), None);
+    assert_eq!(painted(&rects, 2 * w, boundary - 1), None);
+    assert_eq!(painted(&rects, 2 * w, boundary), Some(blue));
+    assert_eq!(painted(&rects, 2 * w, bottom - 1), Some(blue));
+    assert_eq!(painted(&rects, 2 * w, bottom), None);
+}
+
+/// The padding beside a band's rows is the band's: extended padding has them a cell apart.
+#[test]
+fn extended_padding_stops_below_a_notch_band() {
+    let state = edge_state();
+    let metrics = cache().metrics();
+    let (w, h) = (metrics.width as i32, metrics.height as i32);
+    let whole = padding_rects(
+        &state,
+        &Paints::default(),
+        metrics,
+        Transparency::OPAQUE,
+        margins(),
+    );
+    let red = color::test_helpers::indexed(1);
+    let blue = color::test_helpers::indexed(4);
+    let grid_right = state.size().cols as i32 * w;
+    assert_eq!(painted(&whole, -1, 0), Some(red));
+    assert_eq!(painted(&whole, grid_right, h), Some(blue));
+    let mut rects = whole.clone();
+    let top = h + 2;
+    keep_below(&mut rects, top);
+    assert!(rects.iter().all(|rect| rect.y >= top && rect.height > 0));
+    for y in top..whole
+        .iter()
+        .map(|rect| rect.y + rect.height as i32)
+        .max()
+        .unwrap()
+    {
+        for x in [-1, 0, grid_right] {
+            assert_eq!(painted(&rects, x, y), painted(&whole, x, y), "{x}, {y}");
+        }
+    }
 }
 
 #[test]

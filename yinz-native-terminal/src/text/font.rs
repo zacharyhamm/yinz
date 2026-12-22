@@ -258,6 +258,14 @@ pub struct CellPlacement {
     pub underline_stroke: u32,
 }
 
+/// The pixel rows of a cell that ASCII letters and digits use, without the space above and below
+/// them. Accents on capitals reach into that space, so tightened rows beside a notch can cut them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSpan {
+    pub top: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CellChange {
     Equivalent,
@@ -401,6 +409,9 @@ pub struct FontStack {
     shapes: bool,
     metrics: CellMetrics,
     placement: CellPlacement,
+    /// How far ASCII letters and digits reach above and below the baseline, if the regular face
+    /// has outlines for them.
+    letters: Option<(f32, f32)>,
     context: ScaleContext,
     shaping: ShapeContext,
     discovery: Option<Discovery>,
@@ -473,6 +484,7 @@ impl FontStack {
             features,
             metrics,
             placement,
+            letters: None,
             context: ScaleContext::new(),
             shaping: ShapeContext::new(),
             discovery,
@@ -518,6 +530,7 @@ impl FontStack {
         );
         stack.metrics = metrics;
         stack.placement = placement;
+        stack.letters = stack.measure_letters();
         stack.styled = stack.requested_styles(options);
         stack.report_unprovided_features(&options.features);
         Ok(stack)
@@ -614,6 +627,45 @@ impl FontStack {
 
     pub fn placement(&self) -> CellPlacement {
         self.placement
+    }
+
+    /// The rows of the cell that ASCII letters and digits use, or all of them if that is unknown.
+    pub fn text_span(&self) -> TextSpan {
+        let CellMetrics {
+            baseline, height, ..
+        } = self.metrics;
+        let Some((above, below)) = self.letters else {
+            return TextSpan { top: 0, height };
+        };
+        let top = baseline
+            .saturating_sub(above.ceil() as u32)
+            .min(height.saturating_sub(1));
+        let bottom = (baseline + below.ceil() as u32).clamp(top + 1, height.max(top + 1));
+        TextSpan {
+            top,
+            height: bottom - top,
+        }
+    }
+
+    fn measure_letters(&mut self) -> Option<(f32, f32)> {
+        let regular = self.primary[0].0;
+        let font = self.faces[regular];
+        let mut scaler = self
+            .context
+            .builder(font)
+            .size(self.size)
+            .hint(false)
+            .normalized_coords(self.coords[regular].iter())
+            .build();
+        let charmap = font.charmap();
+        ('0'..='9')
+            .chain('A'..='Z')
+            .chain('a'..='z')
+            .filter_map(|letter| scaler.scale_outline(charmap.map(letter)))
+            .map(|outline| outline.bounds())
+            .filter(|bounds| !bounds.is_empty())
+            .map(|bounds| (bounds.max.y, -bounds.min.y))
+            .reduce(|(above, below), (up, down)| (above.max(up), below.max(down)))
     }
 
     pub fn shapes_runs(&self) -> bool {

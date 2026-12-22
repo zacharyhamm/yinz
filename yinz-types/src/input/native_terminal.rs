@@ -93,7 +93,7 @@ pub struct TerminalConfig {
     pub padding_balance: Option<bool>,
     /// Padding paint mode; unset means [`PaddingColor::Background`].
     pub padding_color: Option<PaddingColor>,
-    /// In fullscreen on a panel with a camera notch, draws the first grid row
+    /// In fullscreen on a panel with a camera notch, draws the first grid rows
     /// beside the notch and starts the rest below it; unset means `false`, see
     /// [`TerminalConfig::notch_mode_enabled`].
     pub notch_mode: Option<bool>,
