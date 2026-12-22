@@ -778,6 +778,7 @@ struct AskedLayout {
     tab_id: TabId,
     layout: TiledPaneLayout,
     floating: Vec<FloatingPaneLayout>,
+    focus: bool,
     completion: Option<NotificationEnd>,
 }
 
@@ -793,13 +794,14 @@ fn layouts_asked_for(receiver: &Receiver<(PluginInstruction, ErrorContext)>) -> 
                 tab_id,
                 _,
                 _,
-                _,
+                focus,
                 _,
                 completion,
             ) => Some(AskedLayout {
                 tab_id,
                 layout,
                 floating: floating.unwrap_or_default(),
+                focus,
                 completion,
             }),
             _ => None,
@@ -817,7 +819,7 @@ fn land_asked_layout(screen: &mut Screen, asked: AskedLayout, pending: &mut Pend
             vec![],
             ui_plugin_ids(),
             asked.tab_id,
-            false,
+            asked.focus,
             CLIENT,
             asked.completion,
             None,
@@ -903,7 +905,16 @@ fn assert_agent_fills_default_layout(
     let snapshot = gate.snapshot();
     assert_eq!(snapshot.revoked, None, "{case}");
     assert_eq!(snapshot.slot.map(|slot| slot.pane_id), Some(pane), "{case}");
+    assert_pane_fills_default_layout(screen, tab_id, pane, rows, case);
+}
 
+fn assert_pane_fills_default_layout(
+    screen: &Screen,
+    tab_id: TabId,
+    pane: PaneId,
+    rows: usize,
+    case: &str,
+) {
     let tab = &screen.core.tabs[&tab_id];
     let geom = |id: PaneId| {
         let geom = tab.get_pane_with_id(id).unwrap().position_and_size();
@@ -912,7 +923,7 @@ fn assert_agent_fills_default_layout(
     let cols = SURFACE.cols;
     assert!(tab.get_pane_with_id(TAB_BAR).unwrap().is_builtin_tab_bar());
     assert_eq!(geom(TAB_BAR), (0, 0, cols, 1), "{case}: tab bar");
-    assert_eq!(geom(pane), (0, 1, cols, rows - 2), "{case}: agent");
+    assert_eq!(geom(pane), (0, 1, cols, rows - 2), "{case}: pane");
     assert_eq!(
         geom(STATUS_BAR),
         (0, rows - 1, cols, 1),
@@ -1009,10 +1020,167 @@ fn an_explicit_new_agent_tab_gives_its_pane_the_default_layouts_content_slot() {
     }
 }
 
+/// `NewPane` for a warped pane usually reaches the screen while the new tab is pending, but the
+/// tab's layout can land first. The pane must be visible and focused either way.
 #[test]
-fn only_tabs_opened_for_an_agent_hold_a_layout_slot() {
+fn a_pane_warped_to_a_new_tab_fills_the_content_slot_in_either_order() {
+    for (layout_first, plugins_first, shell) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let case =
+            format!("layout_first={layout_first}, plugins_first={plugins_first}, shell={shell}");
+        let mut screen = screen_with_default_layout();
+        let plugins = plugin_capture(&mut screen);
+        let command = if shell {
+            RunCommand {
+                command: screen.core.default_shell.clone(),
+                use_terminal_title: true,
+                ..Default::default()
+            }
+        } else {
+            RunCommand {
+                command: "worker".into(),
+                ..Default::default()
+            }
+        };
+        let (invoked_with, placement, target) = adopted_pane_new_pane(
+            &mut screen,
+            yinz_types::data::WarpPlacement::NewTab,
+            CLIENT,
+            command,
+        );
+        let asked = layouts_asked_for(&plugins).remove(0);
+        let tab_id = asked.tab_id;
+        assert_eq!(target, ClientTabIndexOrPaneId::TabIndex(tab_id), "{case}");
+        let mut pending = PendingEvents::default();
+        let pane = PaneId::Terminal(crate::TerminalId::new(50));
+        let place = |screen: &mut Screen, pending: &mut PendingEvents| {
+            screen
+                .place_new_pane(
+                    pane,
+                    None,
+                    None,
+                    invoked_with,
+                    placement,
+                    false,
+                    target,
+                    None,
+                    false,
+                    pending,
+                )
+                .unwrap();
+        };
+        if layout_first {
+            land_asked_layout(&mut screen, asked, &mut pending);
+            if plugins_first {
+                load_ui_plugins(&mut screen, tab_id);
+            }
+            // As after every instruction: the tab is empty, but not abandoned.
+            screen.settle_tabs().unwrap();
+            place(&mut screen, &mut pending);
+        } else {
+            place(&mut screen, &mut pending);
+            screen.settle_tabs().unwrap();
+            land_asked_layout(&mut screen, asked, &mut pending);
+        }
+        screen.settle_tabs().unwrap();
+        if !plugins_first {
+            load_ui_plugins(&mut screen, tab_id);
+        }
+
+        assert_pane_fills_default_layout(&screen, tab_id, pane, SURFACE.rows, &case);
+        assert_eq!(
+            screen.core.active_tab_ids.get(&CLIENT),
+            Some(&tab_id),
+            "{case}: active tab"
+        );
+        assert_eq!(
+            screen.core.tabs[&tab_id].get_active_pane_id(CLIENT),
+            Some(pane),
+            "{case}: focused pane"
+        );
+    }
+}
+
+/// A layout without bars leaves the new tab with no panes at all until the warped one arrives.
+#[test]
+fn a_new_tab_without_bars_waits_for_its_warped_pane_and_no_longer() {
+    for refused in [false, true] {
+        let mut screen = small_screen();
+        tab_with_panes(&mut screen, TabId::new(0), 1, 1);
+        let plugins = plugin_capture(&mut screen);
+        let (invoked_with, placement, target) = adopted_pane_new_pane(
+            &mut screen,
+            yinz_types::data::WarpPlacement::NewTab,
+            CLIENT,
+            RunCommand::default(),
+        );
+        let asked = layouts_asked_for(&plugins).remove(0);
+        let tab_id = asked.tab_id;
+        let mut pending = PendingEvents::default();
+        screen
+            .land_layout(
+                asked.layout,
+                asked.floating,
+                vec![],
+                vec![],
+                vec![],
+                Default::default(),
+                tab_id,
+                asked.focus,
+                CLIENT,
+                asked.completion,
+                None,
+                &mut pending,
+            )
+            .unwrap();
+        assert!(screen.core.tabs[&tab_id].get_all_pane_ids().is_empty());
+        screen.settle_tabs().unwrap();
+        assert!(screen.core.tabs.contains_key(&tab_id), "refused={refused}");
+
+        let pane = PaneId::Terminal(crate::TerminalId::new(50));
+        // The arrival ends the wait even when the pane is refused: it names no tab.
+        let target = if refused {
+            ClientTabIndexOrPaneId::TabIndex(TabId::new(99))
+        } else {
+            target
+        };
+        let placed = screen.place_new_pane(
+            pane,
+            None,
+            None,
+            invoked_with,
+            placement,
+            false,
+            target,
+            None,
+            false,
+            &mut pending,
+        );
+        assert_eq!(placed.is_err(), refused);
+        screen.settle_tabs().unwrap();
+        assert_eq!(screen.core.tabs.contains_key(&tab_id), !refused);
+        if !refused {
+            assert_eq!(screen.core.tabs[&tab_id].get_tiled_pane_ids(), vec![pane]);
+            assert_eq!(
+                screen.core.tabs[&tab_id].get_active_pane_id(CLIENT),
+                Some(pane)
+            );
+            assert_eq!(screen.core.active_tab_ids.get(&CLIENT), Some(&tab_id));
+        }
+    }
+}
+
+#[test]
+fn only_tabs_that_expect_a_pane_hold_a_layout_slot() {
     use yinz_types::agent::control::AgentPlacement;
-    // A warp's new tab is opened the same way, but its pane is not an agent launch.
+    // Opening the tab holds nothing by itself: a web move opens one the same way, but puts its
+    // pane there before the layout lands. Launches and warps ask for the slot.
     let mut screen = screen_with_default_layout();
     let plugins = plugin_capture(&mut screen);
     let tab_id = screen

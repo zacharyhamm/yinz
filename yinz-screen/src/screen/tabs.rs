@@ -1202,6 +1202,7 @@ impl Screen {
                 !tab.is_pending()
                     && (self.core.deferred_tab_closes.contains(&tab.id())
                         || (!tab.is_waiting_for_agent_pane()
+                            && !self.warp.tabs_awaiting_pane.contains_key(&tab.id())
                             && !selectable(tab)
                             && (!has_live_terminal(tab)
                                 || usable.is_empty()
@@ -1405,7 +1406,10 @@ impl Screen {
                         .tabs
                         .get(id)
                         .filter(|tab| {
-                            !tab.is_pending() && !tab.has_selectable_panes() && !doomed.contains(id)
+                            !tab.is_pending()
+                                && !self.warp.tabs_awaiting_pane.contains_key(id)
+                                && !tab.has_selectable_panes()
+                                && !doomed.contains(id)
                         })
                         .map(|_| *client)
                 })
@@ -1422,7 +1426,7 @@ impl Screen {
         }
         if usable.is_empty() {
             // A pending user, plugin, adopted or replacement tab is not a destination yet.
-            if self.has_pending_tabs() {
+            if self.has_pending_tabs() || !self.warp.tabs_awaiting_pane.is_empty() {
                 return Ok(());
             }
             if self.core.replacement_pending && self.core.replacement_tab.is_some() {

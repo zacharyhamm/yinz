@@ -109,7 +109,7 @@ impl Tab {
 
     pub fn apply_layout(
         &mut self,
-        layout: TiledPaneLayout,
+        mut layout: TiledPaneLayout,
         floating_panes_layout: Vec<FloatingPaneLayout>,
         new_terminal_ids: Vec<(TerminalId, HoldForCommand)>,
         new_floating_terminal_ids: Vec<(TerminalId, HoldForCommand)>,
@@ -117,8 +117,13 @@ impl Tab {
         client_id: ClientId,
         mut blocking_terminal: Option<(TerminalId, NotificationEnd)>,
     ) -> Result<()> {
-        // A tab opened for an agent pane gets its layout before the pane arrives: hold the
-        // slot of the absent pane for it. The marker is consumed whatever happens below.
+        // Panes record the default shell as no run at all. Name the panes to ignore the same way,
+        // or one that already arrived looks absent.
+        for run in &mut layout.run_instructions_to_ignore {
+            *run = self.normalize_invoked_with_for_default_shell(run.take());
+        }
+        // The pane a tab was opened for, launched or warped, can arrive after the layout: hold
+        // the slot of an absent pane for it. The marker is consumed whatever happens below.
         let reserve_slot = std::mem::take(&mut self.agent_tab.layout_slot_expected)
             && layout
                 .run_instructions_to_ignore

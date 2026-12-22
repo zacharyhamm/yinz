@@ -178,6 +178,13 @@ impl super::WarpController {
             let _ = response.send(Err(anyhow!("the adopted tab closed before placement")));
         }
         self.pending_warp_relationships.remove(&tab_id);
+        self.tabs_awaiting_pane.remove(&tab_id);
+    }
+
+    /// The pane's `NewPane` is being handled: whatever comes of it, no tab waits for it now.
+    pub(super) fn pane_arrived(&mut self, pane: PaneId) {
+        self.tabs_awaiting_pane
+            .retain(|_, awaited| *awaited != pane);
     }
 
     pub(super) fn complete_tab_adoption(&mut self, tab_id: TabId) {
@@ -1699,6 +1706,7 @@ impl Screen {
             WarpPlacement::FocusedTab => self.connected_client_to_act_for(client_id),
             _ => None,
         };
+        let opens_tab = placement == WarpPlacement::NewTab;
 
         let (placement, tab_target) = match placement {
             WarpPlacement::Floating => (
@@ -1718,6 +1726,11 @@ impl Screen {
             WarpPlacement::NewTab => {
                 let tab_index =
                     self.new_tab_for_adopted_pane(invoked_with.clone(), client_id, true, true)?;
+                // The tab's layout and the `NewPane` below reach the screen by different
+                // threads, so either can be first.
+                if let Some(tab) = self.core.tabs.get_mut(&tab_index) {
+                    tab.expect_pane_for_layout_slot();
+                }
                 (
                     NewPanePlacement::Tiled {
                         direction: None,
@@ -1772,6 +1785,9 @@ impl Screen {
                 set_blocking: false,
             })))
             .with_context(err_context)?;
+        if let (true, ClientTabIndexOrPaneId::TabIndex(tab)) = (opens_tab, tab_target) {
+            self.warp.tabs_awaiting_pane.insert(tab, pane_id);
+        }
         if let Some(caption) = payload.caption {
             self.core
                 .bus

@@ -342,6 +342,7 @@ impl Screen {
         set_blocking: bool,
         pending: &mut PendingEvents,
     ) -> Result<()> {
+        self.warp.pane_arrived(pid);
         if let Some(c) = completion_tx.as_mut() {
             c.set_affected_pane_id(pid)
         }

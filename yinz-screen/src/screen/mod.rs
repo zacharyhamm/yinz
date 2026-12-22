@@ -671,6 +671,9 @@ struct WarpController {
     pending_group_placements: HashMap<TabId, warp_ops::GroupPlacement>,
     pending_tab_adoptions: HashMap<TabId, crossbeam::channel::Sender<Result<()>>>,
     pending_warp_relationships: HashMap<TabId, yinz_types::data::WarpRelationships>,
+    /// Tabs opened for one warped pane whose `NewPane` is still queued. The layout can land
+    /// first, and the tab must outlive its emptiness until then.
+    tabs_awaiting_pane: HashMap<TabId, PaneId>,
     pending_tab_warps: HashMap<TabId, (TabWarpReplySender, PreparedTabWarp, std::time::Instant)>,
 }
 
@@ -1550,6 +1553,7 @@ impl Screen {
                 pending_group_placements: HashMap::new(),
                 pending_tab_adoptions: HashMap::new(),
                 pending_warp_relationships: HashMap::new(),
+                tabs_awaiting_pane: HashMap::new(),
                 pending_tab_warps: HashMap::new(),
             },
             transfer: MigrationController {

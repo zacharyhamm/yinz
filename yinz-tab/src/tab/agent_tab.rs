@@ -24,9 +24,9 @@ pub(super) struct AgentTabState {
     pub(super) background_layout: bool,
     /// Keep an empty default layout alive until its reserved agent pane arrives.
     pub(super) waiting_for_pane: bool,
-    /// Set by the screen when it opens this tab for an agent pane that arrives only after the
-    /// layout lands. Consumed by [`Tab::apply_layout`], which then holds the layout slot of the
-    /// absent pane in `reserved_layout_slot`.
+    /// Set by the screen when it opens this tab for a pane that can arrive after the layout
+    /// lands: a launched agent's, or one warped here. Consumed by [`Tab::apply_layout`], which
+    /// then holds the layout slot of an absent pane in `reserved_layout_slot`.
     pub(super) layout_slot_expected: bool,
     /// The initial layout's slot for a pane that had not arrived when it landed. The first
     /// content pane to arrive fills it by re-applying the base layout, rather than by splitting
@@ -84,6 +84,12 @@ impl Tab {
     pub fn reserve_for_late_agent_pane(&mut self) {
         self.agent_tab.background_layout = true;
         self.agent_tab.waiting_for_pane = true;
+        self.expect_pane_for_layout_slot();
+    }
+
+    /// Hold the layout's slot for the pane this tab was opened for, should the layout land
+    /// before the pane arrives.
+    pub fn expect_pane_for_layout_slot(&mut self) {
         self.agent_tab.layout_slot_expected = true;
     }
 
