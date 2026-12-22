@@ -265,9 +265,14 @@ notch. The tab bar's row is then drawn vertically centred in a band as tall as
 the notch (or one cell, if cells are taller), so it sits beside the notch rather
 than under it. The rest of the grid starts below the band. The window tells the
 session which columns of that first row the notch hides, and the builtin tab bar
-lays its parts out around them: a part that would cross the notch moves to just
-after it, the new-tab button and the swap-layout, scroll and hint indicators stay
-right-aligned, and clicks over the notch do nothing. Other content in the first
+treats the two sides as separate spaces. Tabs fill the left side in order and
+continue on the right. On each side that has tabs they widen to fill it, and the
+last tile there has a flat right edge instead of an arrow. A tab's name can be
+shortened so that it fits beside the notch. The new-tab button and the
+swap-layout, scroll and hint indicators stay at the right edge, and a hint too
+wide for the right side gives way to a shorter version or the indicator. Clicks
+over the notch do nothing. With several tab groups, this applies to the group
+row, and the tab row below it is unchanged. Other content in the first
 row, such as a terminal pane in a layout without a top bar, is simply hidden
 behind the notch. The band shows the first row's colours whatever
 `padding_color` says. Vertical `padding_balance` does not apply below the band,
