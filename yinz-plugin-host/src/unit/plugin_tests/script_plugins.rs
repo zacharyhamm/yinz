@@ -1192,46 +1192,31 @@ pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Esc)),
     )]));
+    // The close goes to the screen, and the hook closes itself only after it.
     observed!(
         teardown,
-        received_pty_instructions.seen("ClosePane", 1, |e| matches!(
-            e,
-            PtyInstruction::ClosePane(..)
-        ))
-    );
-    observed!(
-        teardown,
-        received_screen_instructions.seen("ClosePane", 1, |i| matches!(
-            i,
-            ScreenInstruction::ClosePane(PaneId::Terminal(TERMINAL_7), ..)
-        ))
+        received_screen_instructions.wait("ClosePane of pane 7, then CloseSelf", |events| {
+            let closed = events.iter().position(|i| {
+                matches!(
+                    i,
+                    ScreenInstruction::ClosePane(PaneId::Terminal(TERMINAL_7), ..)
+                )
+            })?;
+            events[closed..]
+                .iter()
+                .any(|i| matches!(i, ScreenInstruction::CloseSelf(..)))
+                .then_some(())
+        })
     );
     teardown.finish();
 
-    let closed = received_pty_instructions.lock().iter().any(|instruction| {
-        matches!(
-            instruction,
-            PtyInstruction::ClosePane(PaneId::Terminal(TERMINAL_7), _)
-        )
-    });
+    // The screen closes the terminal; a second close from here would bypass it.
+    let pty_instructions = received_pty_instructions.lock();
     assert!(
-        closed,
-        "expected Escape to close pane 7, got: {:?}",
-        received_pty_instructions.lock()
-    );
-    let closed_in_screen = received_screen_instructions
-        .lock()
-        .iter()
-        .any(|instruction| {
-            matches!(
-                instruction,
-                ScreenInstruction::ClosePane(PaneId::Terminal(TERMINAL_7), ..)
-            )
-        });
-    assert!(
-        closed_in_screen,
-        "expected Escape to close pane 7 in the screen too, got: {:?}",
-        received_screen_instructions.lock()
+        !pty_instructions
+            .iter()
+            .any(|i| matches!(i, PtyInstruction::ClosePane(..))),
+        "expected no direct pty close, got: {pty_instructions:?}"
     );
 }
 

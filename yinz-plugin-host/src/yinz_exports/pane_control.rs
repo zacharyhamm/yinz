@@ -431,12 +431,6 @@ pub(super) fn close_terminal_pane(env: &PluginEnv, terminal_pane_id: TerminalId)
         pane_id: terminal_pane_id,
     };
     apply_action!(action, error_msg, env);
-    env.senders
-        .send_to_pty(PtyInstruction::ClosePane(
-            PaneId::Terminal(terminal_pane_id),
-            None,
-        ))
-        .non_fatal();
 }
 
 pub(super) fn close_plugin_pane(env: &PluginEnv, plugin_pane_id: PluginId) {
@@ -445,9 +439,6 @@ pub(super) fn close_plugin_pane(env: &PluginEnv, plugin_pane_id: PluginId) {
         pane_id: plugin_pane_id,
     };
     apply_action!(action, error_msg, env);
-    env.senders
-        .send_to_plugin(PluginInstruction::Unload(plugin_pane_id))
-        .non_fatal();
 }
 
 pub(super) fn focus_terminal_pane(

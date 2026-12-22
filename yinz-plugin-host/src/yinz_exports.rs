@@ -48,6 +48,9 @@ thread_local! {
     pub(crate) static DELETE_BARRIER: std::cell::Cell<Option<DeleteBarrier>> = const {std::cell::Cell::new(None)};
     pub(crate) static WATCH_REGISTERED: std::cell::Cell<Option<WatchObserver>> = const {std::cell::Cell::new(None)};
 }
+#[cfg(test)]
+#[path = "unit/close_panes.rs"]
+mod close_panes_tests;
 mod execution;
 mod filesystem;
 #[cfg(test)]

@@ -107,7 +107,7 @@ impl Screen {
 
     /// Closes a pane, whether its command exited on its own (no client, no completion: the
     /// `pane_exit` hook's moment) or an action asked for it. A close for a pane that has not
-    /// been placed yet waits in `pending` for it.
+    /// been placed yet waits in `pending` for it; a plugin is also unloaded meanwhile.
     pub(super) fn close_pane_from_instruction(
         &mut self,
         id: PaneId,
@@ -169,6 +169,18 @@ impl Screen {
                         completion_tx,
                         exit_status,
                     ));
+                // A terminal ends when it is placed. A plugin's pane may never come: its load
+                // can fail before it declares one, or its placement can wait for a client. So
+                // ask for the unload now, which `PluginUnloaded` reports and which settles the
+                // close. The close still waits, for a placement already queued ahead of that.
+                if matches!(id, PaneId::Plugin(_)) {
+                    self.core
+                        .bus
+                        .senders
+                        .send_to_pty(PtyInstruction::ClosePane(id, None))
+                        .context("failed to unload a plugin that has no pane yet")
+                        .non_fatal();
+                }
             }
         } else {
             self.repaint_tab_of_closing_overlay(id);

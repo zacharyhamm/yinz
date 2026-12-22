@@ -901,6 +901,17 @@ impl FakePtyHandle {
         })
     }
 
+    /// Wait until the fake process has ended, whether it exited or was closed.
+    pub fn wait_for_exit(&self) {
+        self.shared_ptys.wait_for("the process to end", |registry| {
+            registry
+                .fake_pty_states
+                .get(&self.terminal_id)
+                .is_none_or(|state| state.exited)
+                .then_some(())
+        });
+    }
+
     pub fn stdin_bytes(&self) -> Vec<u8> {
         self.shared_ptys.read(|fake_pty_registry| {
             fake_pty_registry

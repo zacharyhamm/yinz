@@ -654,6 +654,48 @@ overlay_tab_plugins {{ launcher label="Launch"; content label="Content"; denied 
     yinz.quit();
 }
 
+#[test]
+fn a_plugin_closes_a_terminal_and_its_process_ends() {
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = yinz_test_support::stage_sdk_peer(directory.path(), "closer", "");
+    fs::write(
+        plugin.join("plugin.kdl"),
+        r#"runner "exec"
+command "./peer" "key-action" "opener" "{\"CloseTerminalPane\":0}"
+pane
+permissions "ChangeApplicationState"
+"#,
+    )
+    .unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config_dir(directory.path().to_owned())
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified(format!(
+            "layout {{ pane; pane focus=true {{ plugin location=\"file:{}\"; }}; }}",
+            plugin.display()
+        )))
+        .start();
+    let terminal = yinz.expect_pty_spawn();
+    assert_eq!(
+        terminal.terminal_id(),
+        yinz_types::internal_ids::TerminalId::new(0),
+        "the manifest names this terminal"
+    );
+    terminal.output(b"TERMINAL READY\r\n");
+    yinz.wait_until("both panes are ready", |grid| {
+        grid.contains("opener") && grid.contains("TERMINAL READY")
+    });
+    assert!(!terminal.is_exited());
+
+    yinz.send_stdin(b"x");
+
+    terminal.wait_for_exit();
+    yinz.wait_until("only the plugin pane remains", |grid| {
+        grid.contains("opener") && !grid.contains("TERMINAL READY")
+    });
+    yinz.quit();
+}
+
 #[path = "unit/manifest_plugins/client_timezone.rs"]
 mod client_timezone;
 

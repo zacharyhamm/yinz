@@ -13,40 +13,41 @@ const SIZE: Size = Size {
     cols: 100,
     rows: 30,
 };
-const CLIENT: ClientId = ClientId::new(1);
-const PLUGIN: PluginId = PluginId::new(7);
+pub(super) const CLIENT: ClientId = ClientId::new(1);
+pub(super) const PLUGIN: PluginId = PluginId::new(7);
 const LAYOUT_TAB: TabId = TabId::new(1);
 
-type Completion = tokio::sync::oneshot::Receiver<yinz_bus::route::ActionCompletionResult>;
+pub(super) type Completion =
+    tokio::sync::oneshot::Receiver<yinz_bus::route::ActionCompletionResult>;
 
 fn run(url: &str) -> RunPluginOrAlias {
     yinz_runtime::plugin_location::run_plugin_or_alias_from_url(url, &None, None, None).unwrap()
 }
 
-fn headless_run() -> RunPluginOrAlias {
+pub(super) fn headless_run() -> RunPluginOrAlias {
     run("file:/path/to/headless/plugin")
 }
 
-fn completion() -> (NotificationEnd, Completion) {
+pub(super) fn completion() -> (NotificationEnd, Completion) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     (NotificationEnd::new(tx), rx)
 }
 
-fn answer(mut rx: Completion) -> yinz_bus::route::ActionCompletionResult {
+pub(super) fn answer(mut rx: Completion) -> yinz_bus::route::ActionCompletionResult {
     rx.try_recv().expect("the completion must be answered")
 }
 
 /// A screen with one tab holding terminal 1, whose pty and plugin instructions land in the
 /// returned receivers instead of going nowhere.
-struct Harness {
-    screen: Screen,
+pub(super) struct Harness {
+    pub(super) screen: Screen,
     pty: Receiver<(PtyInstruction, ErrorContext)>,
     plugin: Receiver<(PluginInstruction, ErrorContext)>,
-    pending: PendingEvents,
+    pub(super) pending: PendingEvents,
 }
 
 impl Harness {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut screen = create_new_screen(SIZE, false, false);
         let (to_pty, pty): ChannelWithContext<PtyInstruction> = channels::unbounded();
         screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
@@ -61,26 +62,30 @@ impl Harness {
         }
     }
 
-    fn pty_instructions(&self) -> Vec<PtyInstruction> {
+    pub(super) fn pty_instructions(&self) -> Vec<PtyInstruction> {
         self.pty
             .try_iter()
             .map(|(instruction, _)| instruction)
             .collect()
     }
 
-    fn has_pane(&self, plugin: PluginId) -> bool {
+    pub(super) fn has_pane(&self, plugin: PluginId) -> bool {
         self.screen
             .tab_containing_pane(PaneId::Plugin(plugin))
             .is_some()
     }
 
-    fn paneless(&mut self, plugin: PluginId) {
+    pub(super) fn paneless(&mut self, plugin: PluginId) {
         self.screen
             .plugin_paneless(plugin, headless_run(), None, &mut self.pending)
             .unwrap();
     }
 
-    fn unloaded(&mut self, plugin: PluginId, intercepts: &mut HashMap<ClientId, PluginId>) {
+    pub(super) fn unloaded(
+        &mut self,
+        plugin: PluginId,
+        intercepts: &mut HashMap<ClientId, PluginId>,
+    ) {
         self.screen
             .plugin_unloaded(plugin, intercepts, &mut self.pending)
             .unwrap();
@@ -116,7 +121,7 @@ impl Harness {
 
     /// `AddPlugin` for `plugin` as a floating pane in tab 0, answered through the returned
     /// completion. Returns whether the screen placed (or parked) it.
-    fn add_plugin(&mut self, plugin: PluginId) -> (bool, Completion) {
+    pub(super) fn add_plugin(&mut self, plugin: PluginId) -> (bool, Completion) {
         self.add_plugin_at(plugin, Some(TabId::new(0)), Some(CLIENT))
     }
 
@@ -373,6 +378,9 @@ fn a_close_waiting_for_the_pane_unloads_a_plugin_that_turns_out_paneless() {
         .pending
         .waiting_for_pane
         .contains_key(&PaneId::Plugin(PLUGIN)));
+    // The close asks for an unload of its own. Drop it, so that only the report can satisfy
+    // the assertion below.
+    harness.pty_instructions();
 
     harness.paneless(PLUGIN);
 
