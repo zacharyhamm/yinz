@@ -8702,8 +8702,18 @@ impl RemoteWindow {
         replacements: &Replacements,
         configure: impl FnOnce(&mut App),
     ) -> (Self, yinz_types::input::cli_assets::CliAssets) {
-        use crate::prepared_tests::{Fixture, Mode};
-        let (fixture, prepared) = Fixture::start(test, Mode::Relay);
+        let mode = crate::prepared_tests::Mode::Relay;
+        Self::attach_over(mode, test, show_errors, replacements, configure)
+    }
+
+    fn attach_over(
+        mode: crate::prepared_tests::Mode,
+        test: &str,
+        show_errors: bool,
+        replacements: &Replacements,
+        configure: impl FnOnce(&mut App),
+    ) -> (Self, yinz_types::input::cli_assets::CliAssets) {
+        let (fixture, prepared) = crate::prepared_tests::Fixture::start(test, mode);
         let (wake, wakes) = mpsc::channel();
         let mut app = switch_app(CliArgs::default());
         configure(&mut app);
@@ -10857,6 +10867,216 @@ fn remote_recovery_detects_suspend_but_not_throttling() {
     window.finish();
 }
 
+/// A remote window over a stub tunnel, with its replacements.
+#[cfg(unix)]
+fn quic_window(test: &str, replacements: &Replacements) -> RemoteWindow {
+    let mode = crate::prepared_tests::Mode::Tunnel;
+    RemoteWindow::attach_over(mode, test, true, replacements, |_| {}).0
+}
+
+/// Run the loop's recovery work until `done`, without delivering any wake. Nothing announces a
+/// tunnel's report, so the window polls for it as well.
+#[cfg(unix)]
+fn tick_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+    let limit = Instant::now() + yinz_test_support::default_timeout();
+    while !done(app) {
+        assert!(Instant::now() < limit, "timed out waiting for {what}");
+        app.recovery_tick(Instant::now(), SystemTime::now());
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+}
+
+#[cfg(unix)]
+fn out_of_contact_since(app: &App) -> Option<Instant> {
+    app.recovery.as_ref().unwrap().out_of_contact_since
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_attachment_survives_a_suspend_that_loses_an_ssh_one() {
+    use crate::prepared_tests::{stub_ssh, Mode};
+    const TEST: &str = "window::tests::quic_attachment_survives_a_suspend_that_loses_an_ssh_one";
+    if stub_ssh() {
+        return;
+    }
+    for (mode, survives) in [(Mode::Tunnel, true), (Mode::Relay, false)] {
+        let replacements = Replacements::default();
+        let (mut window, _) = RemoteWindow::attach_over(mode, TEST, true, &replacements, |_| {});
+        let socket = window.fixture.socket().to_owned();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        window.app.recovery_tick(now, wall);
+        window.app.recovery_tick(
+            now + Duration::from_millis(500),
+            wall + Duration::from_secs(30),
+        );
+        assert_eq!(window.app.recovering(), !survives);
+        assert_eq!(window.app.sender.is_some(), survives);
+        if survives {
+            assert!(window.fixture.alive());
+            let prepared = window.app.prepared.as_ref().unwrap();
+            assert_eq!(prepared.socket(), socket);
+            window
+                .app
+                .send(ClientToServerMsg::Paste("after the sleep".into()))
+                .unwrap();
+            assert!(matches!(window.peer.as_mut().unwrap().recv(),
+                ClientToServerMsg::Paste(text) if text == "after the sleep"));
+        }
+        window.finish();
+    }
+}
+
+/// A window configured for QUIC can end up on `ssh -L`. The rule follows the forward it owns.
+#[cfg(unix)]
+#[test]
+fn quic_suspend_is_not_blamed_on_a_later_ssh_forward() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    const TEST: &str = "window::tests::quic_suspend_is_not_blamed_on_a_later_ssh_forward";
+    if stub_ssh() {
+        return;
+    }
+    let mut window = quic_window(TEST, &Replacements::default());
+    let (now, wall) = (Instant::now(), SystemTime::now());
+    let tick = |app: &mut App, awake_ms, wall_secs| {
+        app.recovery_tick(
+            now + Duration::from_millis(awake_ms),
+            wall + Duration::from_secs(wall_secs),
+        );
+    };
+    tick(&mut window.app, 0, 0);
+    tick(&mut window.app, 500, 30);
+    assert!(!window.app.recovering());
+    // What adoption does with a replacement's forward.
+    let (ssh, prepared) = Fixture::start(TEST, Mode::Relay);
+    window.app.prepared = Some(prepared);
+    tick(&mut window.app, 1000, 31);
+    assert!(
+        !window.app.recovering(),
+        "the sleep was before this forward"
+    );
+    tick(&mut window.app, 1500, 61);
+    assert!(window.app.recovering());
+    window.app.teardowns.join();
+    assert!(ssh.reaped() && window.fixture.reaped());
+    window.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_contact_reports_reach_the_window_and_lose_nothing() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::quic_contact_reports_reach_the_window_and_lose_nothing";
+    if stub_ssh() {
+        return;
+    }
+    let mut window = quic_window(TEST, &Replacements::default());
+    let connection = window.app.connection_id;
+    assert_eq!(out_of_contact_since(&window.app), None);
+    window.fixture.tell("contact-lost");
+    tick_until(&mut window.app, "lost contact", |app| {
+        out_of_contact_since(app).is_some()
+    });
+    let since = out_of_contact_since(&window.app);
+    window.tick(Instant::now() + Duration::from_secs(60));
+    assert_eq!(out_of_contact_since(&window.app), since);
+    window.fixture.tell("contact-restored");
+    tick_until(&mut window.app, "restored contact", |app| {
+        out_of_contact_since(app).is_none()
+    });
+    assert!(!window.app.recovering() && window.app.sender.is_some());
+    assert_eq!(window.app.connection_id, connection);
+    window.finish();
+}
+
+/// The window sees the end of the stream and the end of the helper, in either order.
+#[cfg(unix)]
+#[test]
+fn quic_helper_exit_starts_one_recovery() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::quic_helper_exit_starts_one_recovery";
+    if stub_ssh() {
+        return;
+    }
+    for wake_first in [false, true] {
+        let replacements = Replacements::default();
+        let mut window = quic_window(TEST, &replacements);
+        window.fixture.tell("contact-lost");
+        tick_until(&mut window.app, "lost contact", |app| {
+            out_of_contact_since(app).is_some()
+        });
+        window.fixture.tell("exit");
+        if wake_first {
+            window.pump("the end of the stream", App::recovering);
+        } else {
+            tick_until(&mut window.app, "the helper's exit", App::recovering);
+        }
+        assert!(window.app.prepared.is_none() && window.app.error.is_none());
+        assert_eq!(out_of_contact_since(&window.app), None);
+        let connection = window.app.connection_id;
+        // The first attempt starts at once and fails, because there is no replacement. The lost
+        // reader's wakes are delivered on the way.
+        window.tick(Instant::now());
+        window.pump("the first attempt to fail", |app| {
+            app.pending_switch.is_none()
+        });
+        assert!(window.app.recovering());
+        assert_eq!(window.app.connection_id, connection);
+        assert_eq!(window.app.recovery.as_ref().unwrap().attempt_number, 1);
+        assert_eq!(*replacements.names.lock().unwrap(), ["work"]);
+        window.app.teardowns.join();
+        assert!(window.fixture.reaped());
+        window.finish();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_session_end_wins_over_the_helper_exit_behind_it() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::quic_session_end_wins_over_the_helper_exit_behind_it";
+    if stub_ssh() {
+        return;
+    }
+    let mut window = quic_window(TEST, &Replacements::default());
+    let peer = window.peer.as_mut().unwrap();
+    peer.send(ServerToClientMsg::RenamedSession {
+        name: "renamed".into(),
+    });
+    peer.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    // The reader has queued both, and the window has taken neither.
+    for _ in 0..2 {
+        let id = window
+            .wakes
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        assert_eq!(id, window.app.connection_id);
+    }
+    window.fixture.tell("exit");
+    tick_until(&mut window.app, "the session's end", |app| {
+        app.exit_requested || app.recovering()
+    });
+    assert!(window.app.exit_requested && !window.app.recovering());
+    assert!(window.app.error.is_none(), "{:?}", window.app.error);
+    assert_eq!(window.app.session_label(), "renamed");
+    window.finish();
+}
+
+/// A helper whose buffer is full stops reading.
+#[cfg(unix)]
+#[test]
+fn quic_helper_that_stops_reading_starts_recovery() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::quic_helper_that_stops_reading_starts_recovery";
+    if stub_ssh() {
+        return;
+    }
+    let mut window = quic_window(TEST, &Replacements::default());
+    stall_writes(&mut window);
+    window.finish();
+}
+
 /// A write to a stalled forward fails within its bound and becomes a loss.
 #[cfg(unix)]
 #[test]
@@ -10868,6 +11088,13 @@ fn remote_recovery_turns_a_stalled_write_into_a_loss() {
     }
     let replacements = Replacements::default();
     let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    stall_writes(&mut window);
+    window.finish();
+}
+
+/// Write to a peer that does not read until the window counts its forward as lost.
+#[cfg(unix)]
+fn stall_writes(window: &mut RemoteWindow) {
     // The forward's connection opened with the recovery write bound.
     assert_eq!(
         window.app.write_timeout,
@@ -10890,7 +11117,6 @@ fn remote_recovery_turns_a_stalled_write_into_a_loss() {
     assert!(window.app.recovering());
     window.app.teardowns.join();
     assert!(window.fixture.reaped());
-    window.finish();
 }
 
 #[cfg(unix)]

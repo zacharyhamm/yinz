@@ -50,15 +50,17 @@
 //! `Rtt500` below, 15% of the attempts to reach a working relay took longer: 89 of 600 (prototype).
 //! On `Rtt150` none did, and the slowest took 1.9 s (prototype).
 //!
-//! A relay that disappears without closing the connection is noticed only at the idle timeout of 10
-//! minutes. `contact-lost` is reported long before, but an outage looks the same.
+//! A relay that disappears without closing the connection is noticed only after 10 minutes, by the
+//! idle timeout or, if the machine slept, by the wall clock (see Sleep). `contact-lost` is reported
+//! long before, but an outage looks the same.
 //!
 //! # Outages
 //!
-//! A connection survives 10 minutes without a path, and resumes when the path returns, even if the
-//! client then has another address. On a path without sustained random loss, new bytes arrive in
-//! both directions within 2 s. That was measured for round trips up to 300 ms and rates from
-//! 128 kbit/s to 2 MB/s (prototype, see Limits). The committed tests cover 10 and 100 ms at 2 MB/s.
+//! A connection survives 10 minutes without a path, including any time that a machine slept (see
+//! Sleep), and resumes when the path returns, even if the client then has another address. On a
+//! path without sustained random loss, new bytes arrive in both directions within 2 s. That was
+//! measured for round trips up to 300 ms and rates from 128 kbit/s to 2 MB/s (prototype, see
+//! Limits). The committed tests cover 10 and 100 ms at 2 MB/s.
 //!
 //! Quinn alone does not do this. After an outage its congestion window is full of lost packets,
 //! which blocks new data, keep-alive pings and, while data is queued, ACKs. Only loss probes may
@@ -132,6 +134,25 @@
 //!   for about a minute, and the client comes back from another IP address. A physical network
 //!   change, such as from Wi-Fi to a mobile network, has not been tested, and nothing here has run
 //!   on macOS.
+//!
+//! # Sleep
+//!
+//! Quinn measures its idle timeout with [`std::time::Instant`], which stands still while a Linux or
+//! macOS machine sleeps. The peer's keeps running. So after the client's machine has slept for 10
+//! minutes, the relay has exited, silently, but the client's own timer would let the helper wait for up
+//! to 10 more minutes.
+//!
+//! The helper therefore also ends, with the error `timed out`, when both of these hold:
+//!
+//! - no datagram has arrived for 3 s during which the helper ran
+//! - at least 600 s have passed on the wall clock since the relay was last heard
+//!
+//! The first keeps a step of the wall clock from ending a live tunnel. The second counts from a time
+//! up to 750 ms before the last datagram arrived, because Quinn reports only how many have arrived.
+//! After a shorter sleep the connection resumes as after any outage. If the relay's machine slept too,
+//! its relay may still be there, and the cost is one reconnect.
+//!
+//! The tests move the wall clock. A real sleep has not been tested.
 //!
 //! # Crypto provider
 //!

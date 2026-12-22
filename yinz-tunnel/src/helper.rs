@@ -4,7 +4,6 @@
 
 use std::{
     collections::VecDeque,
-    convert::Infallible,
     fs::{remove_file, set_permissions, Permissions},
     future::Future,
     io::{self, ErrorKind, Read},
@@ -12,7 +11,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     pin::pin,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{anyhow, Context};
@@ -25,7 +24,11 @@ use tokio::{
     time::{interval_at, sleep, timeout, Instant, MissedTickBehavior},
 };
 
-use crate::{endpoint::closable_client, recovery::Closing, Fingerprint, Identity, SERVER_NAME};
+use crate::{
+    endpoint::{closable_client, IDLE_TIMEOUT},
+    recovery::Closing,
+    Fingerprint, Identity, SERVER_NAME,
+};
 
 /// How long the relay may take to complete a connection and accept this client's certificate.
 ///
@@ -159,7 +162,15 @@ pub async fn run_helper(
     };
     // Outlives the close below: aborting a task drops its stream, which would finish it.
     let mut forwards = JoinSet::new();
-    let served = serve(&connection, &mut forwards, socket, stop, &mut report).await;
+    let served = serve(
+        &connection,
+        &mut forwards,
+        socket,
+        stop,
+        SystemTime::now,
+        &mut report,
+    )
+    .await;
     close(&endpoint, &closing, CLOSE_LIMIT).await;
     served.with_context(|| format!("The tunnel to the relay at {relay} failed"))
 }
@@ -171,6 +182,7 @@ async fn serve(
     forwards: &mut JoinSet<()>,
     socket: &Path,
     stop: impl Future<Output = ()>,
+    wall: impl Fn() -> SystemTime,
     report: &mut impl FnMut(HelperStatus),
 ) -> anyhow::Result<()> {
     let local = PrivateSocket::bind(socket)?;
@@ -180,7 +192,7 @@ async fn serve(
         () = stop => return Ok(()),
         error = connection.closed() => error,
         error = accept_connections(&local.listener, connection, forwards) => error,
-        never = watch_contact(connection, report) => match never {},
+        error = watch_contact(connection, wall, report) => error,
     };
     Err(anyhow!(lost).context("Lost the connection"))
 }
@@ -302,29 +314,97 @@ async fn accept_connections(
     }
 }
 
-/// Counts checks instead of elapsed time. A process that was suspended or starved then does not
+/// What one check of [`Contact`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checked {
+    Unchanged,
+    /// [`HelperStatus::ContactLost`] or [`HelperStatus::ContactRestored`].
+    Report(HelperStatus),
+    /// The relay has not heard this client for its idle timeout either, so it has exited.
+    RelayGone,
+}
+
+/// Judges the contact with the relay from regular checks.
+///
+/// It counts checks instead of elapsed time. A process that was suspended or starved then does not
 /// report a loss before it has read the datagrams that are waiting for it.
+///
+/// Quinn's idle timer does not run while the machine sleeps, but the relay's does. Only the wall
+/// clock shows that. A step of the wall clock looks the same, so the relay counts as gone only if it
+/// is also silent.
+struct Contact {
+    /// Datagrams received up to the previous check.
+    seen: u64,
+    /// Checks in a row without a new one.
+    silent: u32,
+    /// The wall-clock times of the last two checks, the older one first.
+    checks: [SystemTime; 2],
+    /// The last datagram arrived at this wall-clock time or later.
+    heard: SystemTime,
+}
+
+impl Contact {
+    fn new(wall: SystemTime, received: u64) -> Self {
+        Self {
+            seen: received,
+            silent: 0,
+            checks: [wall; 2],
+            heard: wall,
+        }
+    }
+
+    /// `wall` must have been read before `received`. A sleep between the two then cannot make a
+    /// datagram look newer than it is.
+    fn check(&mut self, wall: SystemTime, received: u64) -> Checked {
+        let [before_previous, previous] = self.checks;
+        self.checks = [previous, wall];
+        if received != self.seen {
+            // The time of this check would hide a sleep between the arrival and now. The previous
+            // one can too: the first check after a sleep may run before the task that reads the
+            // socket, and the datagram is then counted by the second.
+            self.heard = before_previous;
+            self.seen = received;
+            let restored = self.silent >= SILENT_TICKS;
+            self.silent = 0;
+            return if restored {
+                Checked::Report(HelperStatus::ContactRestored)
+            } else {
+                Checked::Unchanged
+            };
+        }
+        self.silent = self.silent.saturating_add(1);
+        if self.silent < SILENT_TICKS {
+            return Checked::Unchanged;
+        }
+        // It fails if the clock was set back. Quinn's own timer then decides alone.
+        let unheard = wall.duration_since(self.heard).unwrap_or_default();
+        if unheard >= IDLE_TIMEOUT {
+            Checked::RelayGone
+        } else if self.silent == SILENT_TICKS {
+            Checked::Report(HelperStatus::ContactLost)
+        } else {
+            Checked::Unchanged
+        }
+    }
+}
+
+/// Returns once the relay must have given up, see [`Contact`].
 async fn watch_contact(
     connection: &Connection,
+    wall: impl Fn() -> SystemTime,
     report: &mut impl FnMut(HelperStatus),
-) -> Infallible {
+) -> ConnectionError {
     let received = || connection.stats().udp_rx.datagrams;
     let mut ticks = interval_at(Instant::now() + CONTACT_TICK, CONTACT_TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let (mut seen, mut silent) = (received(), 0);
+    let mut contact = Contact::new(wall(), received());
     loop {
         ticks.tick().await;
-        let now = received();
-        if now == seen {
-            silent += 1;
-            if silent == SILENT_TICKS {
-                report(HelperStatus::ContactLost);
-            }
-        } else {
-            if silent >= SILENT_TICKS {
-                report(HelperStatus::ContactRestored);
-            }
-            (seen, silent) = (now, 0);
+        let now = wall();
+        match contact.check(now, received()) {
+            Checked::Unchanged => {},
+            Checked::Report(status) => report(status),
+            Checked::RelayGone => return ConnectionError::TimedOut,
         }
     }
 }

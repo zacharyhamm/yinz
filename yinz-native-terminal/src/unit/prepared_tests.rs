@@ -1,5 +1,6 @@
 //! `run_prepared` owns its forward for exactly the attachment's lifetime. The forward is served
-//! by this test binary, re-executed as the `ssh` on the prepared environment's `PATH`.
+//! by this test binary, re-executed as the `ssh` on the prepared environment's `PATH` or as the
+//! helper of a tunnel.
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::{UnixListener, UnixStream},
@@ -25,6 +26,9 @@ pub(crate) enum Mode {
     /// Relay one attachment to the test's peer socket, see [`Fixture::accept_peer`], until
     /// either side closes or the forward is killed.
     Relay,
+    /// The same as a tunnel's helper: it reports `ready`, then each line that
+    /// [`Fixture::tell`] gives it, until that is `exit` or its stdin ends.
+    Tunnel,
 }
 
 impl Mode {
@@ -33,11 +37,55 @@ impl Mode {
             Mode::Serve => "serve",
             Mode::Unlink => "unlink",
             Mode::Relay => "relay",
+            Mode::Tunnel => "tunnel",
         }
     }
 }
 
-/// Serve the forward when this process is the stub `ssh`; true when it was.
+/// Pass one attachment on to the test's peer socket.
+fn relay_attachment(listener: &UnixListener, control: &mut UnixStream) {
+    let (stream, _) = listener.accept().unwrap();
+    let peer = UnixStream::connect(std::env::var_os(PEER).unwrap()).unwrap();
+    writeln!(control, "relaying").unwrap();
+    let pipe = |mut from: UnixStream, mut to: UnixStream| {
+        move || {
+            let _ = std::io::copy(&mut from, &mut to);
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        }
+    };
+    std::thread::spawn(pipe(stream.try_clone().unwrap(), peer.try_clone().unwrap()));
+    std::thread::spawn(pipe(peer, stream));
+}
+
+/// Serve as a tunnel's helper. The harness prints to stdout itself, so the script that started
+/// this process made the owner's pipe descriptor 3.
+fn stub_helper(listener: &UnixListener) -> ! {
+    let mut control = UnixStream::connect(std::env::var_os(CONTROL).unwrap()).unwrap();
+    let mut statuses = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/fd/3")
+        .unwrap();
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        std::process::exit(0);
+    });
+    writeln!(statuses, "ready").unwrap();
+    relay_attachment(listener, &mut control);
+    for line in BufReader::new(control).lines() {
+        let line = line.unwrap();
+        if line == "exit" {
+            eprintln!("Error: Lost the connection: timed out");
+            std::process::exit(1);
+        }
+        writeln!(statuses, "{line}").unwrap();
+    }
+    // The test is over, and stdin ends with it.
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Serve the forward when this process is the stub `ssh` or helper; true when it was.
 pub(crate) fn stub_ssh() -> bool {
     let Ok(role) = std::env::var(ROLE) else {
         return false;
@@ -45,6 +93,9 @@ pub(crate) fn stub_ssh() -> bool {
     let socket = PathBuf::from(std::env::var_os(SOCKET).unwrap());
     std::fs::write(socket.with_extension("pid"), std::process::id().to_string()).unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
+    if role == Mode::Tunnel.as_str() {
+        stub_helper(&listener);
+    }
     // `HostForward::start_until`'s readiness check.
     drop(listener.accept().unwrap());
     let mut control = UnixStream::connect(std::env::var_os(CONTROL).unwrap()).unwrap();
@@ -53,17 +104,7 @@ pub(crate) fn stub_ssh() -> bool {
         drop(listener);
         writeln!(control, "unlinked").unwrap();
     } else if role == Mode::Relay.as_str() {
-        let (stream, _) = listener.accept().unwrap();
-        let peer = UnixStream::connect(std::env::var_os(PEER).unwrap()).unwrap();
-        writeln!(control, "relaying").unwrap();
-        let pipe = |mut from: UnixStream, mut to: UnixStream| {
-            move || {
-                let _ = std::io::copy(&mut from, &mut to);
-                let _ = to.shutdown(std::net::Shutdown::Write);
-            }
-        };
-        std::thread::spawn(pipe(stream.try_clone().unwrap(), peer.try_clone().unwrap()));
-        std::thread::spawn(pipe(peer, stream));
+        relay_attachment(&listener, &mut control);
     } else {
         let (stream, _) = listener.accept().unwrap();
         let stream = interprocess::os::unix::uds_local_socket::Stream::from(stream);
@@ -99,7 +140,7 @@ pub(crate) struct Fixture {
     socket: PathBuf,
     control: Watched<Control>,
     pid: libc::pid_t,
-    /// Where a [`Mode::Relay`] forward delivers its attachment.
+    /// Where a [`Mode::Relay`] or [`Mode::Tunnel`] forward delivers its attachment.
     peer: UnixListener,
 }
 
@@ -110,7 +151,12 @@ impl Fixture {
         write_warm_script(
             &root.join("ssh"),
             &format!(
-                "exec '{}' --exact {test} --nocapture\n",
+                "{}exec '{}' --exact {test} --nocapture\n",
+                if matches!(mode, Mode::Tunnel) {
+                    "exec 3>&1 >/dev/null\n"
+                } else {
+                    ""
+                },
                 std::env::current_exe().unwrap().display()
             ),
         );
@@ -141,13 +187,14 @@ impl Fixture {
             ]
             .into(),
         );
-        let prepared = PreparedRemote::forward_for_test(
-            &socket,
-            "host",
-            "work".into(),
-            &env,
-            Instant::now() + default_timeout(),
-        )
+        let deadline = Instant::now() + default_timeout();
+        let prepared = if matches!(mode, Mode::Tunnel) {
+            let mut helper = std::process::Command::new(root.join("ssh"));
+            helper.envs(env.inner());
+            PreparedRemote::tunnel_for_test(&socket, "host", "work".into(), helper, deadline)
+        } else {
+            PreparedRemote::forward_for_test(&socket, "host", "work".into(), &env, deadline)
+        }
         .unwrap();
         assert_eq!(prepared.socket(), socket);
         let pid = std::fs::read_to_string(socket.with_extension("pid"))
@@ -166,7 +213,7 @@ impl Fixture {
         )
     }
 
-    /// The server end of a [`Mode::Relay`] forward's attachment, once a client connected.
+    /// The server end of a relayed attachment, once a client connected.
     pub(crate) fn accept_peer(&self) -> UnixStream {
         self.wait_for("relaying");
         // The relay connected before reporting, so the connection is already queued.

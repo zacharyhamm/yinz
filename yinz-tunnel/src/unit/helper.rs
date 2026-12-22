@@ -670,10 +670,35 @@ async fn each_connection_buffers_its_own_input_through_a_cut() {
 
 // Contact.
 
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// A wall clock that follows the test's clock, except where the test makes it jump as a sleep does.
+struct Wall {
+    start: (SystemTime, Instant),
+    slept: Cell<Duration>,
+}
+
+impl Wall {
+    fn new() -> Self {
+        Self {
+            start: (SystemTime::now(), Instant::now()),
+            slept: Cell::default(),
+        }
+    }
+
+    fn sleep(&self, time: Duration) {
+        self.slept.set(self.slept.get() + time);
+    }
+
+    fn now(&self) -> SystemTime {
+        self.start.0 + self.start.1.elapsed() + self.slept.get()
+    }
+}
+
 /// Serves a connection that the test can observe, and cuts the path for `cut` while a stream is
-/// open. Returns when the client had last received a datagram as the path returned, when that was,
-/// and what was reported.
-async fn cut_for(rtt_ms: u64, cut: Duration) -> (Instant, Instant, Statuses) {
+/// open. The wall clock jumps by `slept` as the cut begins. Returns when the client had last
+/// received a datagram as the path returned, when that was, and what was reported.
+async fn cut_for(rtt_ms: u64, cut: Duration, slept: Duration) -> (Instant, Instant, Statuses) {
     let mut pins = Pins::new();
     let relay = pins.relay();
     let proxy = Proxy::new(relay.local_addr().unwrap(), Shape::lossless(rtt_ms), 0);
@@ -692,12 +717,14 @@ async fn cut_for(rtt_ms: u64, cut: Duration) -> (Instant, Instant, Statuses) {
     let mut forwards = JoinSet::new();
     // When the client last received a datagram. The cut itself can be 500 ms later.
     let last = Cell::new(Instant::now());
+    let wall = Wall::new();
 
     let serving = serve(
         &connection,
         &mut forwards,
         &socket,
         async { drop(stopped.await) },
+        || wall.now(),
         &mut report,
     );
     let test = async {
@@ -709,6 +736,7 @@ async fn cut_for(rtt_ms: u64, cut: Duration) -> (Instant, Instant, Statuses) {
         let (_send, mut recv) = within("a stream", accepted.accept_bi()).await.unwrap();
 
         proxy.cut();
+        wall.sleep(slept);
         local.write_all(b"during ").await.unwrap();
         // The length of the cut is what the test is about.
         sleep(cut).await;
@@ -748,7 +776,7 @@ async fn cut_for(rtt_ms: u64, cut: Duration) -> (Instant, Instant, Statuses) {
 #[tokio::test(start_paused = true)]
 async fn a_five_second_cut_reports_lost_and_then_restored_contact() {
     for rtt in [10, 100] {
-        let (last, returned, statuses) = cut_for(rtt, Duration::from_secs(5)).await;
+        let (last, returned, statuses) = cut_for(rtt, Duration::from_secs(5), Duration::ZERO).await;
         let [(_, HelperStatus::Ready), (lost, HelperStatus::ContactLost), (restored, HelperStatus::ContactRestored)] =
             statuses[..]
         else {
@@ -768,9 +796,164 @@ async fn a_five_second_cut_reports_lost_and_then_restored_contact() {
 #[tokio::test(start_paused = true)]
 async fn a_cut_of_a_second_and_a_half_reports_nothing() {
     for rtt in [10, 100] {
-        let (_, _, statuses) = cut_for(rtt, Duration::from_millis(1500)).await;
+        let (_, _, statuses) = cut_for(rtt, Duration::from_millis(1500), Duration::ZERO).await;
         let [(_, HelperStatus::Ready)] = statuses[..] else {
             panic!("{statuses:?} at {rtt} ms");
         };
     }
+}
+
+/// The relay still waits for its client. `cut_for` checks that every byte arrives.
+#[tokio::test(start_paused = true)]
+async fn a_sleep_of_nine_minutes_with_a_cut_only_loses_contact() {
+    let (_, _, statuses) = cut_for(10, Duration::from_secs(5), 9 * MINUTE).await;
+    let statuses: Vec<_> = statuses.iter().map(|(_, status)| *status).collect();
+    assert_eq!(
+        statuses,
+        [
+            HelperStatus::Ready,
+            HelperStatus::ContactLost,
+            HelperStatus::ContactRestored
+        ]
+    );
+}
+
+/// The relay has given up by then, but a path that carries datagrams shows that it has not.
+#[tokio::test(start_paused = true)]
+async fn a_sleep_of_eleven_minutes_ends_the_helper_only_if_the_relay_is_silent() {
+    let mut pins = Pins::new();
+    let relay = pins.relay();
+    let proxy = Proxy::new(relay.local_addr().unwrap(), Shape::lossless(10), 0);
+    let _ticker = ticker();
+    let identity = pins.helper.take().unwrap();
+    let (endpoint, closing) = closable_client(LOOPBACK, identity, pins.relay_pin).unwrap();
+    let (connection, _accepted) = tokio::join!(connect(&endpoint, proxy.address()), accept(&relay));
+    let connection = connection.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("tunnel.sock");
+    let wall = Wall::new();
+    let statuses = std::cell::RefCell::new(Vec::new());
+    let mut report = |status| statuses.borrow_mut().push(status);
+    let mut forwards = JoinSet::new();
+
+    let mut serving = pin!(serve(
+        &connection,
+        &mut forwards,
+        &socket,
+        pending(),
+        || wall.now(),
+        &mut report,
+    ));
+    // Not a wait for a condition: the end that must not come would have come by then.
+    let live = 2 * SILENT_TICKS * CONTACT_TICK;
+    assert!(timeout(live, &mut serving).await.is_err());
+    wall.sleep(11 * MINUTE);
+    let ended = timeout(live, &mut serving).await;
+    assert!(ended.is_err(), "{ended:?}");
+
+    proxy.cut();
+    wall.sleep(11 * MINUTE);
+    let start = Instant::now();
+    let error = format!("{:#}", within("the end", serving).await.unwrap_err());
+    let took = start.elapsed();
+    assert_eq!(error, "Lost the connection: timed out");
+    // The last datagram may have come one keep-alive before the cut.
+    assert!(
+        (Duration::from_millis(2500)..Duration::from_millis(3500)).contains(&took),
+        "{took:?}"
+    );
+    assert_eq!(*statuses.borrow(), [HelperStatus::Ready]);
+    assert!(!socket.exists());
+    close(&endpoint, &closing, CLOSE_LIMIT).await;
+}
+
+/// Checks at the times a test gives.
+struct Checks {
+    contact: Contact,
+    wall: SystemTime,
+    received: u64,
+}
+
+impl Checks {
+    /// A path on which datagrams arrive.
+    fn new() -> Self {
+        let wall = SystemTime::UNIX_EPOCH + 1000 * MINUTE;
+        let mut checks = Self {
+            contact: Contact::new(wall, 0),
+            wall,
+            received: 0,
+        };
+        checks.live(8);
+        checks
+    }
+
+    /// One check, a tick after the last one, that counts `arrived` new datagrams.
+    fn check(&mut self, arrived: u64) -> Checked {
+        self.wall += CONTACT_TICK;
+        self.received += arrived;
+        self.contact.check(self.wall, self.received)
+    }
+
+    fn live(&mut self, checks: u32) {
+        for _ in 0..checks {
+            assert_eq!(self.check(1), Checked::Unchanged);
+        }
+    }
+
+    fn silent(&mut self, checks: u32) {
+        for _ in 0..checks {
+            assert_eq!(self.check(0), Checked::Unchanged);
+        }
+    }
+}
+
+const LOST: Checked = Checked::Report(HelperStatus::ContactLost);
+const RESTORED: Checked = Checked::Report(HelperStatus::ContactRestored);
+
+/// A datagram that arrived just before the sleep says nothing about the time after it. The first
+/// check after waking can run before the task that reads the socket.
+#[test]
+fn a_datagram_from_before_a_sleep_does_not_hide_it() {
+    for (minutes, expected) in [(9, LOST), (11, Checked::RelayGone)] {
+        for late in [0, 1] {
+            let mut checks = Checks::new();
+            checks.wall += minutes * MINUTE;
+            checks.silent(late);
+            checks.live(1);
+            checks.silent(SILENT_TICKS - 1);
+            assert_eq!(checks.check(0), expected, "{minutes} min, {late} late");
+        }
+    }
+}
+
+#[test]
+fn a_sleep_that_the_relay_survived_leaves_no_trace() {
+    let mut checks = Checks::new();
+    checks.wall += 11 * MINUTE;
+    checks.live(3);
+    checks.silent(SILENT_TICKS - 1);
+    assert_eq!(checks.check(0), LOST);
+    checks.silent(100);
+    assert_eq!(checks.check(1), RESTORED);
+}
+
+#[test]
+fn sleeps_without_a_datagram_between_them_add_up() {
+    let mut checks = Checks::new();
+    checks.wall += 6 * MINUTE;
+    checks.silent(SILENT_TICKS - 1);
+    assert_eq!(checks.check(0), LOST);
+    checks.silent(4);
+    checks.wall += 6 * MINUTE;
+    assert_eq!(checks.check(0), Checked::RelayGone);
+}
+
+#[test]
+fn a_clock_that_is_set_back_ends_nothing() {
+    let mut checks = Checks::new();
+    checks.wall -= 60 * MINUTE;
+    checks.silent(SILENT_TICKS - 1);
+    assert_eq!(checks.check(0), LOST);
+    checks.silent(100);
+    assert_eq!(checks.check(1), RESTORED);
 }

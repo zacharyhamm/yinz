@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
+pub use yinz_process::ssh::TunnelStatus;
 use yinz_process::ssh::{self, Compression, HostForward, SshOptions};
 use yinz_runtime::{
     consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION},
@@ -995,6 +996,17 @@ impl PreparedRemote {
         })
     }
 
+    /// What the helper of a QUIC tunnel last reported. `None` means that `ssh -L` serves this
+    /// forward, whichever transport was configured.
+    pub fn tunnel_status(&self) -> Option<TunnelStatus> {
+        self.forward
+            ._forward
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(HostForward::tunnel_status)
+    }
+
     /// What the forward's child process has reported so far. Later reports are lost.
     pub fn diagnostics(&self) -> String {
         self.forward
@@ -1041,6 +1053,27 @@ impl PreparedRemote {
         )
         .context("start test forward")?;
         Ok(Self::owning(host, session, forward))
+    }
+
+    /// The same over a tunnel whose helper is `command`. It must report `ready` once it serves
+    /// `local_socket`.
+    #[cfg(any(test, feature = "attachment-test-support"))]
+    pub fn tunnel_for_test(
+        local_socket: &Path,
+        host: &str,
+        session: SessionName,
+        command: std::process::Command,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let (mut tunnel, first) =
+            HostForward::start_tunnel(host, command, local_socket, "test identity", None, deadline)
+                .context("start test tunnel")?;
+        anyhow::ensure!(
+            first == ssh::FirstLine::Line("ready".into()),
+            "the test tunnel reported {first:?}: {}",
+            tunnel.diagnostics()?
+        );
+        Ok(Self::owning(host, session, tunnel))
     }
 }
 

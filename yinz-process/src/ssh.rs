@@ -5,7 +5,7 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use yinz_runtime::errors::prelude::*;
 
@@ -48,6 +48,19 @@ pub struct HostForward {
     pub(crate) ssh: Child,
     pub(crate) stderr: Option<SshOutputCapture>,
     pub(crate) teardown: Teardown,
+    /// What the helper of a tunnel last reported. `None` for OpenSSH.
+    pub(crate) tunnel: Option<Arc<Mutex<TunnelStatus>>>,
+}
+
+/// The state of a tunnel, as its helper reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunnelStatus {
+    /// The remote end answers.
+    InContact,
+    /// Nothing arrives from the remote end. The tunnel stays open and may recover.
+    ContactLost,
+    /// The helper has closed its stdout, which it does only by exiting.
+    Ended,
 }
 
 /// How a forward's child ends.
@@ -390,6 +403,13 @@ impl HostForward {
         &self.local_socket
     }
 
+    /// The last report of a tunnel's helper, or `None` if OpenSSH serves this forward.
+    pub fn tunnel_status(&self) -> Option<TunnelStatus> {
+        self.tunnel
+            .as_ref()
+            .map(|status| *status.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+
     pub fn diagnostics(&mut self) -> Result<String> {
         let output = self
             .stderr
@@ -492,7 +512,8 @@ impl HostForward {
     /// line it reports.
     ///
     /// The helper gets `identity` as the first line of its stdin, which then stays open until
-    /// teardown. The identity holds a private key, so no error repeats it. Later lines are logged.
+    /// teardown. The identity holds a private key, so no error repeats it. Later lines are logged
+    /// and update [`Self::tunnel_status`].
     /// A helper that reports nothing by `deadline` or ends first is returned as well, so that the
     /// caller can read its [`Self::diagnostics`]; only cancellation and local failures are errors.
     pub fn start_tunnel(
@@ -529,8 +550,16 @@ impl HostForward {
             .context("the tunnel's stdout was unavailable")?;
         let first = FirstLine::read(&mut stdout, cancelled, deadline)
             .context("read the tunnel's first status")?;
-        if matches!(first, FirstLine::Line(_)) {
-            log_tunnel_status(host.to_owned(), stdout)?;
+        let reads_on = matches!(first, FirstLine::Line(_));
+        let status = Arc::new(Mutex::new(if reads_on {
+            TunnelStatus::InContact
+        } else {
+            // Nothing reads what it may still report, and the caller gives it up.
+            TunnelStatus::Ended
+        }));
+        tunnel.tunnel = Some(status.clone());
+        if reads_on {
+            follow_tunnel_status(host.to_owned(), stdout, status)?;
         }
         Ok((tunnel, first))
     }
@@ -573,6 +602,7 @@ impl HostForward {
             ssh: child,
             stderr: None,
             teardown,
+            tunnel: None,
         };
         let stderr = forward
             .ssh
@@ -633,19 +663,32 @@ impl HostForward {
     }
 }
 
-/// Drain a tunnel's stdout until it ends, because a full pipe would block the helper's only thread.
-fn log_tunnel_status(host: String, mut stdout: ChildStdout) -> Result<()> {
+/// Log a tunnel's reports and keep the last one in `current`, until its stdout ends. This must
+/// never wait for anything else, because a full pipe would block the helper's only thread.
+fn follow_tunnel_status(
+    host: String,
+    mut stdout: ChildStdout,
+    current: Arc<Mutex<TunnelStatus>>,
+) -> Result<()> {
     set_nonblocking(&mut stdout, false)?;
     std::thread::Builder::new()
         .name("tunnel-status".into())
         .spawn(move || {
+            let set = |status| *current.lock().unwrap_or_else(|error| error.into_inner()) = status;
             for status in BufReader::new(stdout).lines().map_while(Result::ok) {
                 match status.as_str() {
-                    "contact-lost" => log::warn!("the tunnel to {host} lost contact"),
-                    "contact-restored" => log::info!("the tunnel to {host} has contact again"),
+                    "contact-lost" => {
+                        log::warn!("the tunnel to {host} lost contact");
+                        set(TunnelStatus::ContactLost);
+                    },
+                    "contact-restored" => {
+                        log::info!("the tunnel to {host} has contact again");
+                        set(TunnelStatus::InContact);
+                    },
                     status => log::info!("the tunnel to {host} reported {status:?}"),
                 }
             }
+            set(TunnelStatus::Ended);
         })
         .context("start the tunnel's status reader")?;
     Ok(())

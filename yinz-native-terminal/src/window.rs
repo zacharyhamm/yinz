@@ -5467,7 +5467,7 @@ impl App {
             return;
         }
         let now = Instant::now();
-        // A wake after a sleep must not apply anything from a forward the sleep made stale.
+        // A wake after a sleep must not apply anything from an SSH forward the sleep made stale.
         self.sample_suspend(now, SystemTime::now());
         if self.exit_requested {
             exit();

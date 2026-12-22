@@ -2,7 +2,9 @@
 //! involved: src/unit/remote_tunnel_attach.rs runs the real relay and helper.
 use super::*;
 use crate::remote_failure::{ConnectionFailure, FailureKind};
-use crate::remote_sessions::{prepare_remote, Endpoint, PreparedRemote, RemoteTarget};
+use crate::remote_sessions::{
+    prepare_remote, Endpoint, PreparedRemote, RemoteTarget, TunnelStatus,
+};
 use nix::{
     errno::Errno,
     sys::wait::{waitpid, WaitPidFlag},
@@ -303,6 +305,7 @@ fn a_tunnel_takes_the_place_of_the_ssh_forward() {
     assert_eq!(stub.read("answer").as_deref(), Some("keep\n"));
     stub.assert_reaped(&["config", "relay"]);
     assert!(stub.read("closed").is_none());
+    assert_eq!(prepared.tunnel_status(), Some(TunnelStatus::InContact));
 
     drop(prepared);
     assert!(stub.read("closed").is_some(), "the helper was killed");
@@ -384,6 +387,7 @@ fn each_listed_reason_falls_back_to_ssh_for_the_same_session() {
                 let (_, forward) = calls.last().unwrap();
                 assert!(forward.contains(":/remote/socket "), "{forward}");
                 stub.assert_reaped(&["config", "relay", "helper"]);
+                assert_eq!(prepared.tunnel_status(), None, "{script:?}");
                 drop(prepared);
                 stub.assert_released();
             });

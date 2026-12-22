@@ -38,7 +38,7 @@ pub const MAX_BIDIRECTIONAL_STREAMS: u32 = 32;
 pub const MAX_UNIDIRECTIONAL_STREAMS: u32 = 0;
 
 /// How long a connection survives without hearing from its peer.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Binds an endpoint that accepts only the client whose certificate has `client_fingerprint`.
 /// Must be called within a Tokio runtime.

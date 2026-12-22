@@ -626,6 +626,7 @@ fn a_pane_whose_forward_has_gone_stale_is_retried_through_a_fresh_one() {
             ssh,
             stderr: None,
             teardown: crate::ssh::Teardown::Kill,
+            tunnel: None,
         }),
     );
 
@@ -709,6 +710,7 @@ fn a_resume_through_a_forward_that_never_answers_gives_up_and_rebuilds() {
             ssh,
             stderr: None,
             teardown: crate::ssh::Teardown::Kill,
+            tunnel: None,
         }),
     );
 

@@ -20,11 +20,19 @@ fn peer_closed(error: &anyhow::Error) -> bool {
 pub(super) fn end_after_failed_write(
     messages: &ReaderMessages,
     error: &anyhow::Error,
-    mut renamed: impl FnMut(String),
+    renamed: impl FnMut(String),
 ) -> Option<Result<ExitReason>> {
     if !peer_closed(error) {
         return None;
     }
+    end_of_stream(messages, renamed)
+}
+
+/// The same once the connection is known to be over.
+fn end_of_stream(
+    messages: &ReaderMessages,
+    mut renamed: impl FnMut(String),
+) -> Option<Result<ExitReason>> {
     let deadline = Instant::now() + session::CLOSED_WRITE_EXIT_GRACE;
     while let Some(message) = messages.recv_until(deadline) {
         if let Some(ended) = attachment_end(message, &mut renamed) {
@@ -47,11 +55,18 @@ impl App {
         if !error.is::<session::SendFailed>()
             || self.startup_error.is_some()
             || self.recovery_cancelled_status().is_some()
+            || !peer_closed(error)
         {
             return None;
         }
+        self.server_end_in_stream()
+    }
+
+    /// How the server ended the active attachment, if it did so before the connection, which
+    /// is over, ended.
+    pub(super) fn server_end_in_stream(&mut self) -> Option<Result<ExitReason>> {
         let mut names = Vec::new();
-        let ended = end_after_failed_write(self.messages.as_ref()?, error, |name| names.push(name));
+        let ended = end_of_stream(self.messages.as_ref()?, |name| names.push(name));
         for name in names {
             self.session_renamed(name);
         }

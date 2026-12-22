@@ -50,7 +50,8 @@ It only lists their sessions until you select one.
   leaves the remote session running.
 - **Reconnecting.** After its first frame, a graphical window without a duration limit keeps the
   last screen visible and marks it stale if the forward closes, a socket write fails or stalls
-  for 3 seconds, or the machine wakes from sleep. The overlay shows the host, session,
+  for 3 seconds, or the machine wakes from sleep. Over a QUIC tunnel, a
+  [sleep is treated differently](#when-the-machine-sleeps). The overlay shows the host, session,
   attempt number and time until the next retry or the current attempt's deadline. The first
   retry starts immediately. Further retries wait 1, 2, 4, 8, 16, then 30 seconds, with ±20% jitter and a maximum wait of
   30 seconds. Once the overlay has been visible for a second, press Ctrl+Shift+R to skip
@@ -64,7 +65,7 @@ It only lists their sessions until you select one.
   after the replacement negotiates native rendering and the window displays its first
   complete repaint, so images, size and colors match the window. If recovery discarded input
   from a held key, release it and press it again after the repaint. Each replacement releases
-  the forward it replaces. A sleeping laptop reconnects when it wakes. Hiding, minimizing
+  the forward it replaces. Hiding, minimizing
   or throttling a window is not mistaken for a loss, and a hidden window whose forward drops still
   reconnects. Retries reuse the original host argument, and the environment settings and
   [`remote_transport`](native-terminal.md#remote-transport) read from this machine's Yinz
@@ -198,8 +199,8 @@ a prompt promptly after a Ctrl-C; see
 With [`remote_transport "quic"`](native-terminal.md#remote-transport), a native remote window
 attaches through a QUIC tunnel instead of `ssh -L`. The tunnel resumes after an outage of up to 10
 minutes or a change of the client's address, but until then the window
-[gives no sign of the outage](#when-the-tunnel-goes-silent). After the window's machine has slept, the window
-reconnects, as over SSH. Only native windows use the tunnel: `yinz attach --remote` and remote
+[gives no sign of the outage](#when-the-tunnel-goes-silent). It also
+[outlasts a short sleep](#when-the-machine-sleeps) of the window's machine. Only native windows use the tunnel: `yinz attach --remote` and remote
 panes stay on SSH.
 
 SSH is still required. It authenticates you, bootstraps the session as for any other window, and
@@ -263,7 +264,8 @@ tunnel resumes. A network outage and a relay that is gone look the same.
 
 - If the tunnel resumes, the session receives the input typed meanwhile.
 - If it does not, that input is lost. The window starts reconnecting after about 10 minutes without
-  contact, or earlier if a write to the tunnel stalls for 3 seconds or the machine wakes from sleep.
+  contact, or earlier if a write to the tunnel stalls for 3 seconds. Time that the window's machine
+  spends [asleep](#when-the-machine-sleeps) counts.
 
 If a window stops responding, you do not have to wait. Close it, which leaves the session running but
 drops input that has not arrived. Once the host is reachable, open the session again with
@@ -271,6 +273,23 @@ drops input that has not arrived. Once the host is reachable, open the session a
 
 To have a lost connection noticed sooner, set `remote_transport "ssh"` for windows you open later.
 SSH takes about 60 seconds to detect a silent connection.
+
+#### When the machine sleeps
+
+A window attached through `ssh -L` reconnects as soon as its machine wakes. That includes a window
+with `remote_transport "quic"` that fell back to SSH.
+
+A window on a QUIC tunnel keeps its attachment, because the tunnel resumes. How long the machine
+slept decides what happens next:
+
+- **Under 10 minutes.** The window stays attached. The relay waits that long for its client, and the
+  tunnel resumes once the network is back.
+- **10 minutes or more.** The relay has exited. The local end of the tunnel notices once it has been
+  awake for a few seconds without an answer, and the window then reconnects. Input typed between
+  waking and that reconnect is lost.
+
+As in any outage, the window does not show that contact is lost. If its session ended, or
+dropped it, during the sleep, the window closes on waking, as it would while awake.
 
 ## Configuration and session switching
 
@@ -494,6 +513,8 @@ builtins, readiness, commit, and installation claim cleanup are exercised.
 ### Sleep and wake
 
 For sleep/wake verification on both Linux and macOS, attach to a session that prints a recognizable marker, sleep the client machine, and wake it after the SSH connection has expired. Verify the local status, a full replacement repaint, and continued input in the same remote process. Also change networks while attached and cancel an outage with Ctrl-C. These manual checks complement the SSH proxy tests.
+
+Repeat it in a native window with `remote_transport "quic"`, once with a sleep of under 10 minutes and once with a longer one. After the short sleep, the window must accept input without ever showing the reconnecting overlay. After the long one, it must reconnect within seconds of waking. See [When the machine sleeps](#when-the-machine-sleeps).
 
 ### Native inventory
 

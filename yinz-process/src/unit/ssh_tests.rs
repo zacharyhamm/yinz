@@ -227,6 +227,7 @@ fn dropping_a_forward_reaps_its_child_and_removes_only_its_socket() {
         ssh,
         stderr: None,
         teardown: Teardown::Kill,
+        tunnel: None,
     });
     assert!(!ours.exists());
     assert!(other.exists());
@@ -641,6 +642,38 @@ fn a_tunnels_later_status_lines_are_read_until_it_ends() {
     assert_eq!(first, FirstLine::Line("ready".into()));
     let status = wait_exit(&mut forward.ssh, None, soon()).unwrap();
     assert!(status.is_some_and(|status| status.success()), "{status:?}");
+}
+
+#[test]
+fn a_tunnels_reports_change_its_status_until_it_ends() {
+    let tunnel = Tunnel::new();
+    // Each line on stdin, after the identity, lets it go on.
+    let (mut forward, first) = tunnel.start(
+        "read -r line; echo ready; read -r go; echo contact-lost; read -r go; echo other; \
+         echo contact-restored; read -r go; echo contact-lost; exit 1",
+        soon(),
+    );
+    assert_eq!(first, FirstLine::Line("ready".into()));
+    assert_eq!(forward.tunnel_status(), Some(TunnelStatus::InContact));
+    for expected in [
+        TunnelStatus::ContactLost,
+        TunnelStatus::InContact,
+        TunnelStatus::Ended,
+    ] {
+        writeln!(forward.ssh.stdin.as_mut().unwrap(), "go").unwrap();
+        let deadline = soon();
+        while forward.tunnel_status() != Some(expected) {
+            assert!(Instant::now() < deadline, "timed out for {expected:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn an_openssh_forward_has_no_tunnel_status() {
+    let tunnel = Tunnel::new();
+    let forward = HostForward::spawn_child("host", sh("exec sleep 1000"), &tunnel.socket).unwrap();
+    assert_eq!(forward.tunnel_status(), None);
 }
 
 #[test]

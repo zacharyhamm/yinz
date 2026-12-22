@@ -4,12 +4,17 @@ use super::remote_relay_process::{assert_session_answers, processes, relays, wai
 use super::*;
 use nix::unistd::Pid;
 use std::{
+    net::{SocketAddr, UdpSocket},
     os::unix::net::UnixStream,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Instant,
 };
 use yinz_client::remote_sessions::{prepare_remote, PreparedRemote, RemoteTarget};
+use yinz_native_terminal::ForwardedWindow;
 use yinz_test_support::{default_timeout, python_executable, write_warm_script};
 use yinz_tunnel::Identity;
 use yinz_types::envs::EnvironmentVariables;
@@ -29,6 +34,11 @@ impl Host {
         let session = Session::new();
         session.success(&["attach", "--create-background", NAME]);
         session.wait_for_panes(false);
+        Self::reaching(session, address)
+    }
+
+    /// The same for a session that runs already.
+    fn reaching(session: Session, address: &str) -> Self {
         // Short enough for the client's sockets.
         let dir = tempfile::Builder::new()
             .prefix("yta-")
@@ -321,4 +331,185 @@ fn cancelling_while_the_helper_connects_leaves_nothing() {
     host.assert_no_local_end();
     host.assert_relay_released(started);
     host.assert_session_remains();
+}
+
+/// Passes datagrams between a helper and the relay until the path is cut.
+struct UdpPath {
+    socket: Arc<UdpSocket>,
+    cut: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    pump: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UdpPath {
+    /// The relay's port is in the file `port` before a helper sends anything.
+    fn new(port: PathBuf) -> Self {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let (cut, closed) = (Arc::new(never()), Arc::new(never()));
+        let pump = std::thread::spawn({
+            let (socket, cut, closed) = (socket.clone(), cut.clone(), closed.clone());
+            move || {
+                let mut relay = None;
+                let mut helper = None;
+                let mut datagram = [0; 65536];
+                loop {
+                    let received = socket.recv_from(&mut datagram);
+                    if closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    // An end that has gone can be reported here. QUIC repeats what is lost.
+                    let Ok((len, from)) = received else { continue };
+                    let relay = *relay.get_or_insert_with(|| {
+                        let port = fs::read_to_string(&port).unwrap();
+                        SocketAddr::from(([127, 0, 0, 1], port.trim().parse().unwrap()))
+                    });
+                    let to = if from == relay {
+                        helper
+                    } else {
+                        helper = Some(from);
+                        Some(relay)
+                    };
+                    if let Some(to) = to
+                        && !cut.load(Ordering::Acquire)
+                    {
+                        let _ = socket.send_to(&datagram[..len], to);
+                    }
+                }
+            }
+        });
+        Self {
+            socket,
+            cut,
+            closed,
+            pump: Some(pump),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.socket.local_addr().unwrap().port()
+    }
+
+    fn set_cut(&self, cut: bool) {
+        self.cut.store(cut, Ordering::Release);
+    }
+}
+
+impl Drop for UdpPath {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self
+            .socket
+            .send_to(b"closed", self.socket.local_addr().unwrap());
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+    }
+}
+
+/// Appends what its terminal receives to a file.
+const RECORDER: &str = r#"import os, sys, tty
+tty.setraw(0)
+record = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+os.write(1, b"RECORDING\r\n")
+while data := os.read(0, 1024):
+    os.write(record, data)
+"#;
+
+/// The window, the helper, the relay and the session are the real ones. Takes over 3 s, because the
+/// helper reports lost contact only after 3 s of silence.
+#[test]
+fn a_window_delivers_input_typed_during_a_cut_once_and_in_order() {
+    let session = Session::new();
+    let root = session.0.path().to_path_buf();
+    let (script, record) = (root.join("record.py"), root.join("typed"));
+    fs::write(&script, RECORDER).unwrap();
+    session.success(&[
+        "--layout-string",
+        &format!(
+            "layout {{ pane command={:?} {{ args {script:?} {record:?}; }}; }}",
+            python_executable()
+        ),
+        "attach",
+        "--create-background",
+        NAME,
+    ]);
+    session.wait_for_panes(false);
+
+    let host = Host::reaching(session, "127.0.0.1");
+    let port = host.root().join("port");
+    let path = UdpPath::new(port.clone());
+    host.relay(&format!(
+        r#"relay() {{
+  sh -c "$command" | {{
+    read -r line
+    echo "$line" | sed 's/.*"port":\([0-9]*\).*/\1/' > "$dir/port.part"
+    mv "$dir/port.part" "$dir/port"
+    echo "$line" | sed 's/"port":[0-9]*/"port":{}/'
+    cat
+  }}
+}}"#,
+        path.port()
+    ));
+    let prepared = host.prepare(&never()).unwrap();
+    assert_eq!(host.kinds(), ["bootstrap", "configuration", "relay"]);
+
+    let mut window = ForwardedWindow::start_remote(
+        yinz_cli::args::CliArgs {
+            config: Some(root.join("config.kdl")),
+            config_dir: Some(root.join("config")),
+            data_dir: Some(root.join("data")),
+            ..Default::default()
+        },
+        yinz_cli::args::TerminalArgs {
+            rows: Some(16),
+            cols: Some(60),
+            ..Default::default()
+        },
+        "box".into(),
+        Box::new(move |_, _| Ok(prepared)),
+        Some(Arc::new(|_, _, _| {
+            Err(anyhow::anyhow!("the window tried to reconnect"))
+        })),
+        default_timeout(),
+    )
+    .unwrap();
+    let pump =
+        |window: &mut ForwardedWindow, what: &str, done: &dyn Fn(&ForwardedWindow) -> bool| {
+            window.pump_until(what, default_timeout(), done).unwrap();
+        };
+    let typed = || fs::read_to_string(&record).unwrap_or_default();
+    let type_keys = |window: &mut ForwardedWindow, keys: &str| {
+        for key in keys.chars() {
+            window.key(&key.to_string()).unwrap();
+        }
+    };
+    pump(&mut window, "the recorder", &|window| {
+        window.shows("RECORDING")
+    });
+    let socket = window.forward_socket();
+    type_keys(&mut window, "abc");
+    pump(&mut window, "input before the cut", &|_| typed() == "abc");
+
+    path.set_cut(true);
+    type_keys(&mut window, "defg");
+    pump(&mut window, "lost contact", &|window| {
+        window.out_of_contact()
+    });
+    type_keys(&mut window, "hijklm");
+    assert_eq!(typed(), "abc");
+
+    path.set_cut(false);
+    type_keys(&mut window, "nopq");
+    pump(&mut window, "restored contact", &|window| {
+        !window.out_of_contact() && typed().len() >= 17
+    });
+    // Whatever arrived twice would come before this.
+    type_keys(&mut window, "z");
+    pump(&mut window, "the last key", &|_| typed().ends_with('z'));
+    assert_eq!(typed(), "abcdefghijklmnopqz");
+    assert!(!window.recovering());
+    assert_eq!(window.recovery_attempts(), 0);
+    assert_eq!(window.forward_socket(), socket);
+    drop(window);
+    host.assert_no_local_end();
 }
