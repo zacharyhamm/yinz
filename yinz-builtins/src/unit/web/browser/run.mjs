@@ -11617,6 +11617,10 @@ async function desktopUxSteadyCards(open) {
   fx.rows = [added, c, conversation(a, 'conv-2'), b, other];
   await refreshFixture(page, fx, '/api/agents');
   check(await under() === b.id && await order(a, b, c, added), `a new conversation moved cards under the pointer: ${await shownCards(page)}`);
+  // A touch leaves before its click, so a tap must not end the mouse's hold.
+  await page.evaluate(() => document.getElementById('main').dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'touch' })));
+  await nextFrame(page);
+  check(await under() === b.id && await order(a, b, c, added), `a tap moved cards under the pointer: ${await shownCards(page)}`);
   await cardLink(page, c.id).focus();
   await page.mouse.move(700, 400);
   await until('the server order returns when the pointer leaves', () => order(added, c, a, b));

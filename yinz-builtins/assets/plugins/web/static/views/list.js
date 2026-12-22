@@ -293,7 +293,10 @@ function useSteadyOrder({ enabled, pageKey, rows, idOf }) {
       timer.current = window.setTimeout(release, HOLD_MS);
       if (!pointing) setPointing(true);
     },
-    onPointerLeave: release,
+    // A touch leaves before its click, so releasing here would move the cards under a tap.
+    onPointerLeave: (event) => {
+      if (event.pointerType === 'mouse') release();
+    },
   } : null];
 }
 
