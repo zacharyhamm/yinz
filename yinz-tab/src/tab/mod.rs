@@ -201,6 +201,11 @@ impl SuppressedPane {
 /// is always found by the id it has everywhere else.
 pub type SuppressedPanes = HashMap<PaneId, SuppressedPane>;
 
+pub type PaneTabHits = BTreeMap<
+    yinz_types::pane_tabs::PaneTabsId,
+    Vec<(usize, usize, yinz_types::tab_bar::TabTarget)>,
+>;
+
 pub type StackListId = usize;
 
 #[derive(Debug, Clone)]

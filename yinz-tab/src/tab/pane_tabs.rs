@@ -1012,6 +1012,41 @@ impl Tab {
         Ok(true)
     }
 
+    fn pane_tab_cells(
+        &self,
+        info: &PaneTabsInfo,
+        client: ClientId,
+        width: usize,
+    ) -> Vec<yinz_types::tab_bar::TabCell<yinz_types::tab_bar::TabTarget>> {
+        let view = self.pane_tabs[&info.id]
+            .views
+            .get(&client)
+            .copied()
+            .unwrap_or_default();
+        bar_cells_with_titles(
+            info,
+            view,
+            info.bar_focused.contains(&client),
+            width,
+            &self.pane_tab_title_presentations(info),
+        )
+    }
+
+    pub fn grid_pane_tab_hits(&self, client: ClientId) -> PaneTabHits {
+        self.pane_tabs
+            .iter()
+            .filter_map(|(&id, tabs)| {
+                let pane = self.get_pane_with_id(tabs.info.pane_id)?;
+                let hits = self
+                    .pane_tab_cells(&tabs.info, client, pane.get_content_columns())
+                    .into_iter()
+                    .map(|cell| (cell.x, cell.width, cell.target))
+                    .collect();
+                Some((id, hits))
+            })
+            .collect()
+    }
+
     pub(super) fn pane_tabs_mouse(&mut self, event: &MouseEvent, client: ClientId) -> Result<bool> {
         let Some(pane_id) =
             MouseHandler::get_pane_at(self, &event.position, false)?.map(|pane| pane.pid())
@@ -1047,19 +1082,7 @@ impl Tab {
         if col >= pane.get_content_columns() {
             return Ok(false);
         }
-        let view = self.pane_tabs[&id]
-            .views
-            .get(&client)
-            .copied()
-            .unwrap_or_default();
-        let titles = self.pane_tab_title_presentations(&info);
-        let cells = bar_cells_with_titles(
-            &info,
-            view,
-            info.bar_focused.contains(&client),
-            pane.get_content_columns(),
-            &titles,
-        );
+        let cells = self.pane_tab_cells(&info, client, pane.get_content_columns());
         let target = cells
             .iter()
             .find(|cell| col >= cell.x && col < cell.x + cell.width)

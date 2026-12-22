@@ -35,7 +35,7 @@ pub(super) fn strip(active: usize) -> PaneTabsLayout {
     }
 }
 
-fn plugin_run(slot: &PaneTabDescriptor) -> RunPluginOrAlias {
+pub(super) fn plugin_run(slot: &PaneTabDescriptor) -> RunPluginOrAlias {
     yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
         &slot.location,
         &Some(slot.configuration.clone()),

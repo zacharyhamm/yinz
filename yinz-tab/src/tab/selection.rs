@@ -296,7 +296,15 @@ impl Tab {
         local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
         if let Some(button) = MouseButton::transition(event) {
-            self.terminal_mouse_presses.remove(&(client_id, button));
+            // Host Alt gestures consume releases before terminal dispatch.
+            if event.event_type == MouseEventType::Release
+                && event.alt
+                && passthrough_pane_id.is_none()
+            {
+                self.release_terminal_mouse(client_id, button)?;
+            } else {
+                self.terminal_mouse_presses.remove(&(client_id, button));
+            }
         }
         // A drag belongs to the pane it started in, across a pane-tab bar as across a toast.
         // The bar would otherwise take its motion and release, and the release with it would

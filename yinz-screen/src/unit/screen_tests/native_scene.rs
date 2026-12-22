@@ -1520,6 +1520,66 @@ fn pane_grid_resize_owner_and_stale_release() {
 }
 
 #[test]
+fn pane_grid_pane_tab_rename_rejects_delayed_click() {
+    let mut screen = create_non_mirrored_screen(SIZE);
+    let rx = screen_wired_to_server(&mut screen);
+    let (tx, plugins) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    let mut strip = super::pane_tab_layouts::strip(0);
+    for (slot, label) in strip.tabs.iter_mut().zip(["A", "B", "C"]) {
+        slot.label = label.into();
+    }
+    let run = super::pane_tab_layouts::plugin_run(&strip.tabs[0]);
+    let plugin = yinz_types::internal_ids::PluginId::new(7);
+    let id = PaneId::Plugin(plugin);
+    let tab_id = TabId::new(0);
+    screen
+        .new_tab(tab_id, (vec![], vec![]), None, Some(NATIVE))
+        .unwrap();
+    screen
+        .apply_layout(
+            TiledPaneLayout {
+                run: Some(Run::Plugin(run.clone())),
+                ..Default::default()
+            },
+            vec![],
+            vec![],
+            vec![],
+            [(run, vec![plugin])].into(),
+            tab_id,
+            true,
+            NATIVE,
+            None,
+        )
+        .unwrap();
+    let t = tab(&mut screen);
+    t.set_pane_frames(yinz_types::input::options::PaneFrameStyle::Full);
+    let info = t.mount_pane_tabs(id, strip, 0, NATIVE).unwrap();
+    enable_grid(&mut screen, NATIVE);
+    let frame = grid_frame(&mut screen, &rx, NATIVE);
+    let pane = tab(&mut screen).get_pane_with_id(id).unwrap();
+    let click = |col| {
+        MouseEvent::new_left_press_event(Position::new(
+            pane.get_content_y() as i32 - 1,
+            (pane.get_content_x() + col) as u16,
+        ))
+    };
+    let delayed = frame(click(5));
+    let on_b = click(9);
+    tab(&mut screen).rename_pane(b"Alpha".to_vec(), id).unwrap();
+    screen.pane_mouse(NATIVE, delayed);
+    let fresh = grid_frame(&mut screen, &rx, NATIVE);
+    assert_ne!(fresh(on_b).epoch, delayed.epoch);
+    screen.pane_mouse(NATIVE, delayed);
+    assert!(!plugins
+        .try_iter()
+        .any(|(msg, _)| matches!(msg, PluginInstruction::UserInput { .. })));
+    assert_eq!(tab(&mut screen).pane_tabs_info(info.id).unwrap().active, 0);
+    screen.pane_mouse(NATIVE, fresh(on_b));
+    assert_eq!(tab(&mut screen).pane_tabs_info(info.id).unwrap().active, 1);
+}
+
+#[test]
 fn pane_grid_peer_resize_allows_pane_tab_click() {
     for negotiated in [false, true] {
         let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
@@ -1843,6 +1903,37 @@ fn pane_grid_disconnect_finishes_terminal_press_before_reattach() {
     assert!(writes
         .try_iter()
         .all(|(msg, _)| !matches!(msg, PtyWriteInstruction::Write(..))));
+}
+
+#[test]
+fn pane_grid_palette_and_alt_finish_terminal_press_once() {
+    let mut screen = create_non_mirrored_screen(SIZE);
+    let rx = screen_wired_to_server(&mut screen);
+    let (tx, writes) = channels::unbounded();
+    screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+    new_tab(&mut screen, 1, TabId::new(0));
+    print(&mut screen, 1, "\x1b[?1002h\x1b[?1006h");
+    enable_grid(&mut screen, NATIVE);
+    let point = Position::new(5, 5);
+    for (palette, alt) in [(true, false), (false, true), (false, false)] {
+        let frame = grid_frame(&mut screen, &rx, NATIVE);
+        writes.try_iter().for_each(drop);
+        screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_press_event(point)));
+        if palette {
+            screen.toggle_command_palette(NATIVE);
+        }
+        let fresh = grid_frame(&mut screen, &rx, NATIVE);
+        let mut release = fresh(MouseEvent::new_left_release_event(point));
+        assert_eq!(screen.palette.command_palette_is_open(NATIVE), palette);
+        release.event.alt = alt;
+        assert_ne!(release.token, 0);
+        screen.pane_mouse(NATIVE, release);
+        screen.pane_mouse(NATIVE, release);
+        assert_terminal_release(&writes, 1, 0, 2);
+        if palette {
+            screen.toggle_command_palette(NATIVE);
+        }
+    }
 }
 
 #[test]

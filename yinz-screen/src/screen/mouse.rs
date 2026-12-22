@@ -13,6 +13,7 @@ use crate::ui::damage::CellRect;
 pub(super) struct GridSurfaces {
     tab: Option<yinz_types::internal_ids::TabId>,
     headers: std::collections::HashMap<crate::panes::PaneId, Vec<crate::panes::PaneId>>,
+    pane_tabs: crate::tab::PaneTabHits,
     notifications: Vec<CellRect>,
     browser: bool,
     menu: Option<Vec<CellRect>>,
@@ -50,6 +51,10 @@ impl Screen {
             headers: self
                 .get_active_tab(client)
                 .map(|tab| tab.grid_stack_headers())
+                .unwrap_or_default(),
+            pane_tabs: self
+                .get_active_tab(client)
+                .map(|tab| tab.grid_pane_tab_hits(client))
                 .unwrap_or_default(),
             notifications: surface
                 .map(|s| self.notification_occlusion_rects(s, now, client))
@@ -273,10 +278,13 @@ impl Screen {
             // was the end of whatever drag the client had going there, which must not stay
             // open waiting for a release that will not come.
             if event.event_type == MouseEventType::Release
-                && event.left
+                && let Some(button) = MouseButton::transition(&event)
                 && let Ok(tab) = self.get_active_tab_mut(client_id)
             {
-                tab.interrupt_left_gesture(client_id);
+                tab.release_terminal_mouse(client_id, button).non_fatal();
+                if button == MouseButton::Left {
+                    tab.interrupt_left_gesture(client_id);
+                }
             }
             return;
         }
