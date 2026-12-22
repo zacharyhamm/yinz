@@ -344,11 +344,16 @@ impl TerminalState {
         std::mem::take(&mut self.ended_pane_surfaces)
     }
 
-    /// Stop showing every pane's own cells and return them. The next frame that carries grids
-    /// shows them again.
+    /// Stop showing the own cells of panes whose text size `ends`, and return them. The next frame
+    /// that carries their grids shows them again.
     #[must_use]
-    pub(crate) fn drop_pane_surfaces(&mut self) -> Vec<PaneSurface> {
-        std::mem::take(&mut self.pane_surfaces)
+    pub(crate) fn drop_pane_surfaces(
+        &mut self,
+        mut ends: impl FnMut(structured_render::TextScale) -> bool,
+    ) -> Vec<PaneSurface> {
+        self.pane_surfaces
+            .extract_if(.., |surface| ends(surface.scale()))
+            .collect()
     }
 
     /// Show a pane's own grid as this state's whole screen. Returns the changed rows.
@@ -406,6 +411,17 @@ impl TerminalState {
             return Err(FrameError::Protocol(
                 h.seq,
                 "unnegotiated pane grids".into(),
+            ));
+        }
+        if view
+            .pane_grids
+            .as_ref()
+            .is_some_and(|grids| grids.metrics.scaled.beyond_compact())
+            && !self.negotiated(caps::PANE_TEXT_SCALES)
+        {
+            return Err(FrameError::Protocol(
+                h.seq,
+                "unnegotiated pane text sizes".into(),
             ));
         }
         let mut grids = view.pane_grids.clone();

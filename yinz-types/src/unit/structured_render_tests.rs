@@ -1836,6 +1836,58 @@ fn next_text_scale_skips_sizes_that_look_the_same() {
 }
 
 #[test]
+fn a_cell_on_the_wrong_side_of_normal_is_no_text_size() {
+    let scale = |percent| TextScale::from_percent(percent).unwrap();
+    let rect = PaneRect {
+        cols: 40,
+        rows: 20,
+        ..Default::default()
+    };
+    // An older window rejects a compact grid of larger cells.
+    let compact = PaneMetrics {
+        normal: (8, 16),
+        scaled: ScaledCells::compact((10, 20)),
+        ..scaled_metrics()
+    };
+    assert!(compact.valid());
+    assert_eq!(compact.density(TextScale::COMPACT), None);
+    assert_eq!(compact.capacity(&rect, TextScale::COMPACT), None);
+    assert_eq!(compact.next_scale(TextScale::NORMAL, true), None);
+
+    // 60% measured larger than normal, 80% like normal and 125% smaller than it.
+    let mixed = PaneMetrics {
+        scaled: ScaledCells::measure(|scale| match scale.percent() {
+            60 => (12, 24),
+            80 => (10, 20),
+            125 => (8, 16),
+            percent => (percent / 10, percent / 5),
+        }),
+        ..scaled_metrics()
+    };
+    for percent in [60, 80, 125] {
+        assert_eq!(mixed.density(scale(percent)), None);
+        assert_eq!(mixed.capacity(&rect, scale(percent)), None);
+    }
+    let steps = |from, larger| {
+        std::iter::successors(mixed.next_scale(from, larger), |from| {
+            mixed.next_scale(*from, larger)
+        })
+        .map(TextScale::percent)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        steps(scale(50), true),
+        [70, 90, 100, 110, 150, 175, 200, 250, 300]
+    );
+    assert_eq!(
+        steps(scale(300), false),
+        [250, 200, 175, 150, 110, 100, 90, 70, 50]
+    );
+    // From a size drawn with normal cells, the steps go on from normal.
+    assert_eq!(mixed.next_scale(scale(125), false), Some(scale(90)));
+}
+
+#[test]
 fn pane_grids_carry_each_panes_scale_only_to_a_window_that_measured_it() {
     let rect = |x| PaneRect {
         x,

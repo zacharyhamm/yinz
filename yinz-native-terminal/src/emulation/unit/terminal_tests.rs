@@ -1347,7 +1347,56 @@ fn compact_pane_surface_lives_as_long_as_its_grid() {
     show(&mut state, 5, second.token_only()).unwrap();
     show(&mut state, 6, first).unwrap();
     assert!(state.take_ended_pane_surfaces().is_empty());
-    let dropped = state.drop_pane_surfaces();
+    let dropped = state.drop_pane_surfaces(|scale| scale == TextScale::COMPACT);
     assert_eq!(dropped.len(), 1);
     assert!(state.pane_surfaces().is_empty());
+}
+
+#[test]
+fn pane_grids_of_every_text_size_need_the_feature_that_carries_them() {
+    use yinz_types::render_negotiation as caps;
+    use yinz_types::structured_render::{GeometryRecord, PaneGrids, PaneMetrics};
+    let frame = |seq, scaled| {
+        let mut builder = FrameBuilder::new(4, 2, seq);
+        builder.set_full_repaint(seq == 1);
+        builder.push_geometry(&GeometryRecord::default());
+        builder.push_pane_grids(&PaneGrids {
+            metrics: PaneMetrics {
+                epoch: seq,
+                revision: seq,
+                normal: (8, 16),
+                scaled,
+            },
+            panes: vec![],
+        });
+        builder.finish()
+    };
+    let compact = ScaledCells::compact((4, 8));
+    let every = ScaledCells::measure(|scale| (scale.percent() / 10, scale.percent() / 5));
+    let state = |features| {
+        let mut offer = caps::Offer::reader(None);
+        offer.features |= features;
+        let mut state = TerminalState::new(2, 4);
+        state.negotiate(offer.select(None).unwrap(), None);
+        state
+    };
+
+    let mut old = state(caps::PANE_GRIDS);
+    assert!(matches!(
+        old.apply_frame(&frame(1, every)),
+        Err(FrameError::Protocol(1, _))
+    ));
+    assert!(old.pane_grids.is_none());
+    old.apply_frame(&frame(1, compact)).unwrap();
+    assert!(matches!(
+        old.apply_frame(&frame(2, every)),
+        Err(FrameError::Protocol(2, _))
+    ));
+    assert_eq!(old.pane_grids.as_ref().unwrap().metrics.scaled, compact);
+    old.apply_frame(&frame(2, compact)).unwrap();
+
+    let mut new = state(caps::PANE_GRIDS | caps::PANE_TEXT_SCALES);
+    new.apply_frame(&frame(1, every)).unwrap();
+    new.apply_frame(&frame(2, every)).unwrap();
+    assert_eq!(new.pane_grids.as_ref().unwrap().metrics.scaled, every);
 }

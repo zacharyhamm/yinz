@@ -210,16 +210,22 @@ impl PaneMetrics {
         }
     }
     /// The measured cells alone. Epoch and revision change with each binding and must not
-    /// resize a pane. `None` where text of this size has the normal cell or none.
+    /// resize a pane. `None` where text of this size has the normal cell or none, or a cell on the
+    /// wrong side of normal, which an older window rejects for compact text.
     pub fn density(self, scale: TextScale) -> Option<CellDensity> {
         let density = CellDensity {
             normal: self.normal,
             cell: self.cell(scale),
         };
-        (self.valid() && density.valid()).then_some(density)
+        let ordered = if scale < TextScale::NORMAL {
+            smaller(density.cell, density.normal)
+        } else {
+            smaller(density.normal, density.cell)
+        };
+        (self.valid() && density.valid() && ordered).then_some(density)
     }
     /// The next text size after `from`, up or down, whose cell shows a difference. A size without
-    /// a density is drawn with normal cells, so it counts as those.
+    /// a density is drawn with normal cells, so it counts as those and is never the next one.
     pub fn next_scale(self, from: TextScale, larger: bool) -> Option<TextScale> {
         if !self.valid() {
             return None;
@@ -229,7 +235,7 @@ impl PaneMetrics {
             .map_or(self.normal, |density| density.cell);
         let differs = |scale: &TextScale| {
             let cell = self.cell(*scale);
-            measurable(cell)
+            (*scale == TextScale::NORMAL || self.density(*scale).is_some())
                 && if larger {
                     smaller(shown, cell)
                 } else {

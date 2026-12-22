@@ -520,3 +520,29 @@ fn a_viewer_that_changes_its_size_keeps_the_shell() {
     assert_eq!(rig.choose(FIRST, PaneTextSize::Smaller), [SHELL]);
     rig.assert_sized(SHELL, scale(80));
 }
+
+#[test]
+fn a_viewer_without_every_text_size_cannot_step() {
+    let mut rig = Rig::new();
+    let mut offer = Offer::reader(None);
+    offer.features |= caps::PANE_GRIDS;
+    rig.run(ScreenInstruction::NativeRenderRequest(
+        FIRST,
+        Request::Offer(offer),
+    ));
+    rig.measure(FIRST, SIXTEEN);
+    for step in [PaneTextSize::Smaller, PaneTextSize::Larger] {
+        assert_eq!(rig.choose(FIRST, step), []);
+        rig.assert_sized(SHELL, NORMAL);
+        assert!(rig.screen.core.shell_density.is_empty());
+    }
+    assert_eq!(rig.choose(FIRST, PaneTextSize::Compact), [SHELL]);
+    rig.assert_sized(SHELL, SIXTEEN);
+    // A step does not take the size away either.
+    assert_eq!(rig.choose(FIRST, PaneTextSize::Larger), []);
+    rig.assert_sized(SHELL, SIXTEEN);
+    assert_eq!(rig.choose(FIRST, PaneTextSize::Normal), [SHELL]);
+    assert_eq!(rig.choose(FIRST, PaneTextSize::Compact), [SHELL]);
+    assert_eq!(rig.choose(FIRST, PaneTextSize::Reset), [SHELL]);
+    rig.assert_sized(SHELL, NORMAL);
+}

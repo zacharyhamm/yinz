@@ -1105,10 +1105,118 @@ fn pane_text_step_keeps_the_selected_text_for_copy() {
 #[test]
 fn glyphs_go_with_the_last_pane_that_shows_them() {
     let mut fixture = Fixture::scaled(200);
-    let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+    let areas = fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
     assert_eq!((areas.len(), fixture.app.pane_glyph_sizes()), (1, 1));
     fixture.end_grid();
-    let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+    let areas = fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
     assert_eq!((areas.len(), fixture.app.pane_glyph_sizes()), (0, 0));
     assert_eq!(fixture.app.pane_glyphs_retry_at(), None);
+}
+
+/// Two panes at two text sizes. The second has the fixture's selection, and the glyphs of the
+/// first one's size do not have the cells the window measured. Returns that size and the id of
+/// the second pane's surface.
+fn one_unusable_text_size() -> (Fixture, TextScale, u64) {
+    let mut fixture = Fixture::scaled(200);
+    let id = fixture.surface();
+    let small = TextScale::from_percent(50).unwrap();
+    let (width, height) = fixture.app.measured_metrics().cell(small);
+    fixture.app.mismeasure_pane_text(small, (width, height + 1));
+    let metrics = PaneMetrics {
+        epoch: fixture.seq,
+        revision: fixture.grids.metrics.revision + 1,
+        ..fixture.app.measured_metrics()
+    };
+    let size = metrics.capacity(&fixture.geometry.panes[0], small).unwrap();
+    fixture.grids.panes[0] = PaneGrid {
+        token: 6,
+        scale: small,
+        size,
+        cells: vec![
+            WireCell {
+                ch: 'M' as u32,
+                ..WireCell::BLANK
+            };
+            usize::from(size.0) * usize::from(size.1)
+        ],
+        ..Default::default()
+    };
+    fixture.measure_again();
+    assert_eq!(fixture.app.state.pane_surfaces().len(), 2);
+    fixture.select((0, 0), (0, 1));
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cc"));
+    (fixture, small, id)
+}
+
+#[test]
+fn unusable_glyphs_at_one_text_size_leave_the_other_panes_alone() {
+    let (mut fixture, _, id) = one_unusable_text_size();
+    let areas = fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+    assert_eq!(fixture.surface(), id);
+    assert_eq!(areas.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [id]);
+    let pass = fixture
+        .app
+        .pane_pass(&areas, (900, 600), (0, 0), None)
+        .unwrap();
+    assert_eq!((pass.layers.len(), pass.atlases.len()), (1, 1));
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cc"));
+    // The selection is still the surface's own, so it can be extended and is highlighted.
+    assert_eq!(fixture.app.selection.text(fixture.app.state.screen()), None);
+}
+
+#[test]
+fn a_text_size_without_usable_glyphs_is_reported_as_normal_text() {
+    let (mut fixture, small, id) = one_unusable_text_size();
+    sent(&mut fixture);
+    fixture.app.sync_pane_metrics().unwrap();
+    assert_eq!(fixture.surface(), id);
+    let sent_messages = sent(&mut fixture);
+    let [ClientToServerMsg::PaneMetrics(reported)] = sent_messages[..] else {
+        panic!("{sent_messages:?}")
+    };
+    let before = fixture.grids.metrics;
+    assert_eq!(reported.cell(small), reported.normal);
+    assert_eq!(reported.density(small), None);
+    for scale in TextScale::all().filter(|scale| *scale != small) {
+        assert_eq!(reported.cell(scale), before.cell(scale));
+    }
+    fixture.app.sync_pane_metrics().unwrap();
+    assert_eq!(sent(&mut fixture), []);
+
+    // The server answers with a pane that has no grid, and input goes to the frame's cells.
+    fixture.grids.metrics = reported;
+    fixture.grids.panes[0] = fixture.grids.panes[0].token_only();
+    fixture.frame();
+    fixture.app.sync_pane_metrics().unwrap();
+    assert_eq!(fixture.surface(), id);
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cc"));
+    assert_eq!(sent(&mut fixture), []);
+    point_at(&mut fixture.app, 2, 4);
+    assert_eq!(fixture.app.pointer_target(), PointerTarget::Base(2, 4));
+    left_button(&mut fixture.app, ElementState::Pressed);
+    left_button(&mut fixture.app, ElementState::Released);
+    let pointers = sent(&mut fixture);
+    assert!(!pointers.is_empty());
+    for message in pointers {
+        let ClientToServerMsg::PaneMouse(pointer) = message else {
+            panic!("{message:?}")
+        };
+        assert_eq!(pointer.token, 6);
+        assert_eq!(
+            fixture.grids.local(&fixture.geometry, pointer),
+            Some(None),
+            "the frame's own cells"
+        );
+    }
+
+    // Other measurements give the size another try.
+    fixture.app.change_scale(1.5, 1.0).unwrap();
+    let again = fixture.app.measured_metrics();
+    assert!(again.cell(small).1 < again.normal.1);
 }

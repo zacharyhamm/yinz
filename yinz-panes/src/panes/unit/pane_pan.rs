@@ -774,3 +774,39 @@ fn a_text_size_that_still_does_not_fit_leaves_the_grid_alone() {
     let own = session.pane.pty_cell(None).unwrap();
     assert_eq!((own.width, own.height), (50, 66));
 }
+
+#[test]
+fn a_text_size_with_as_many_cells_keeps_the_selection_and_tab_stops() {
+    let mut session = Session::new();
+    let larger = |cell| {
+        Some(CellDensity {
+            normal: (8, 20),
+            cell,
+        })
+    };
+    session
+        .pane
+        .set_layout(geom(0, 0, 10, 6), None, true, Offset::default());
+    // 175% and 200%: both leave room for five by three cells.
+    assert!(session.pane.set_density(larger((14, 35))));
+    assert_eq!(session.pane.logical_size(), (5, 3));
+    // The only tab stop is in the third column.
+    session.feed("\x1b[2J\x1b[H\x1b[3g\x1b[3G\x1bHab");
+    session.pane.start_selection(&Position::new(0, 2), A);
+    session.pane.end_selection(&Position::new(0, 4), A);
+    assert_eq!(session.pane.get_selected_text(A).as_deref(), Some("ab"));
+
+    assert!(session.pane.set_density(larger((16, 40))));
+    assert_eq!(session.pane.logical_size(), (5, 3));
+    let selected = session.pane.get_selected_text(A);
+    session.feed("\x1b[H\t");
+    let (x, y, _) = session.pane.cursor_coordinates(None).unwrap();
+    assert_eq!((selected.as_deref(), (x, y)), (Some("ab"), (2, 0)));
+    // The process still learns the pixels it has now.
+    let size = session.pane.pty_size(None);
+    assert_eq!((size.cols, size.rows), (5, 3));
+    assert_eq!(
+        (size.width_in_pixels, size.height_in_pixels),
+        (Some(80), Some(120))
+    );
+}

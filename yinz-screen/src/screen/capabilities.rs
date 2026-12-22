@@ -557,6 +557,11 @@ impl Screen {
         else {
             return Ok(());
         };
+        if matches!(choice, PaneTextSize::Smaller | PaneTextSize::Larger)
+            && state.agreement.features & caps::PANE_TEXT_SCALES == 0
+        {
+            return Ok(());
+        }
         let step = |larger| {
             let now = state.text_size(pane).or(default).unwrap_or_default();
             state.pane_metrics().next_scale(now, larger)

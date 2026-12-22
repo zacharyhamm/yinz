@@ -3345,8 +3345,10 @@ impl App {
             return Ok(());
         };
         let echo = grids.metrics;
-        let measured = self.measured_metrics();
         self.sync_pane_surfaces();
+        // Before measuring, because a text size without usable glyphs measures as normal text.
+        self.prepare_pane_glyphs();
+        let measured = self.measured_metrics();
         let last = self.connection_geometry.pane_metrics.unwrap_or_default();
         let mut m = yinz_types::structured_render::PaneMetrics {
             epoch: echo.epoch,
@@ -4561,7 +4563,13 @@ impl App {
             let depth = self.settings.button_depth_enabled();
             let places = depth.then(|| self.button_places(band, size, origin));
             self.retained.set_buttons(places);
-            self.refresh_pane_surfaces(preedit.as_ref(), size, origin, band, Instant::now())
+            let measured = self.measured_metrics();
+            let panes =
+                self.refresh_pane_surfaces(preedit.as_ref(), size, origin, band, Instant::now());
+            if self.measured_metrics() != measured {
+                self.sync_pane_metrics()?;
+            }
+            panes
         } else {
             Vec::new()
         };

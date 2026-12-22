@@ -1728,7 +1728,13 @@ impl Pane for TerminalPane {
         if self.fitting_density() == self.grid_density {
             return false;
         }
-        self.reflow_lines();
+        self.adopt_density();
+        // As many cells of another size change the pixels alone, and a reflow would lose the same.
+        if self.logical_size() == (self.grid.width(), self.grid.height()) {
+            self.set_should_render(true);
+        } else {
+            self.reflow_lines();
+        }
         self.render_full_viewport();
         true
     }
@@ -2837,13 +2843,8 @@ impl TerminalPane {
                     .is_some_and(|(cols, rows)| density.grid_size(cols, rows).is_some())
         })
     }
-    /// Resizes the grid to the pane's logical size, and only the grid. The pty gets its size
-    /// separately: the pane's container or the tab sends `resize_pty!` through the pty writer,
-    /// where the screen thread's `ResizeCache` collapses a burst of resizes into one per pane, and
-    /// `ServerOsApi` delivers it over the pane's transport.
-    /// Resizing the pty from here would signal the child at every intermediate size.
-    fn reflow_lines(&mut self) {
-        let (cols, rows) = self.logical_size();
+    /// Give the grid the cell of the density that fits now, without resizing it.
+    fn adopt_density(&mut self) {
         let density = self.fitting_density();
         if self.grid_density != density {
             self.grid_density = density;
@@ -2853,6 +2854,15 @@ impl TerminalPane {
                 None => self.shared_cell_size.clone(),
             });
         }
+    }
+    /// Resizes the grid to the pane's logical size, and only the grid. The pty gets its size
+    /// separately: the pane's container or the tab sends `resize_pty!` through the pty writer,
+    /// where the screen thread's `ResizeCache` collapses a burst of resizes into one per pane, and
+    /// `ServerOsApi` delivers it over the pane's transport.
+    /// Resizing the pty from here would signal the child at every intermediate size.
+    fn reflow_lines(&mut self) {
+        let (cols, rows) = self.logical_size();
+        self.adopt_density();
         self.web_terminal = None;
         let before = self.grid.selection_cursor_coordinates();
         self.grid.force_change_size(rows, cols);

@@ -12,7 +12,8 @@ use yinz_types::structured_render::{PaneMetrics, PaneMouse, PaneTextSize, Scaled
 pub(super) struct ScaledPanes {
     /// Glyphs at each text size on screen, made when a pane first needs them.
     glyphs: Vec<ScaledGlyphs>,
-    /// The cells at every text size, and what they were measured for.
+    /// The cells at every text size, and what they were measured for. A size whose glyphs turned
+    /// out unusable has the normal cell here, so the server gives it no grid.
     measured: std::cell::RefCell<Option<(MeasuredFor, ScaledCells)>>,
     /// See [`App::compact_row`].
     compact_row: std::cell::OnceCell<Option<(u32, u32)>>,
@@ -130,16 +131,17 @@ impl App {
         }
     }
 
-    /// Drop the panes' own cells once this window measures cells differently than their grids,
-    /// and everything kept for surfaces that are gone, except the selected text. The frame shows
-    /// the panes' outer cells until the server sends grids for the new measurements.
+    /// Drop a pane's own cells once this window measures the normal cell or the one of its text
+    /// size differently than its grid, and everything kept for surfaces that are gone, except the
+    /// selected text. The frame shows the pane's outer cells until the server sends a grid for the
+    /// new measurements.
     pub(super) fn sync_pane_surfaces(&mut self) {
         let now = self.measured_metrics();
         let mut ended = self.state.take_ended_pane_surfaces();
-        if self.state.pane_grids.as_ref().is_some_and(|grids| {
-            (grids.metrics.normal, grids.metrics.scaled) != (now.normal, now.scaled)
-        }) {
-            ended.extend(self.state.drop_pane_surfaces());
+        if let Some(shown) = self.state.pane_grids.as_ref().map(|grids| grids.metrics) {
+            ended.extend(self.state.drop_pane_surfaces(|scale| {
+                shown.normal != now.normal || shown.cell(scale) != now.cell(scale)
+            }));
         }
         let surfaces = self.state.pane_surfaces();
         let gone = |id: u64| !surfaces.iter().any(|surface| surface.id() == id);
@@ -285,6 +287,7 @@ impl App {
         now: Instant,
     ) -> Vec<(u64, HeldOut)> {
         self.sync_pane_surfaces();
+        self.prepare_pane_glyphs();
         let areas: Vec<(u64, usize, HeldOut)> = self
             .state
             .pane_surfaces()
@@ -300,7 +303,7 @@ impl App {
         let mut held = self.scroll_animations.held_out(&self.state);
         held.extend(areas.iter().map(|(_, _, held)| held.clone()));
         self.retained.set_held_out(held);
-        if areas.is_empty() || !self.prepare_pane_glyphs() {
+        if areas.is_empty() {
             return Vec::new();
         }
 
@@ -373,9 +376,11 @@ impl App {
         areas.into_iter().map(|(id, _, held)| (id, held)).collect()
     }
 
-    /// Whether there are glyphs in the window's current fonts for every text size on screen.
-    /// [`Self::sync_pane_surfaces`] drops those of other sizes.
-    fn prepare_pane_glyphs(&mut self) -> bool {
+    /// Make glyphs in the window's current fonts for every text size on screen.
+    /// [`Self::sync_pane_surfaces`] drops those of other sizes. A size without usable glyphs counts
+    /// as normal text until the fonts are measured again: its panes show the frame's cells, and
+    /// [`App::sync_pane_metrics`] tells the server, so input agrees with them.
+    pub(super) fn prepare_pane_glyphs(&mut self) {
         let mut shown: Vec<_> = self
             .state
             .pane_surfaces()
@@ -386,19 +391,49 @@ impl App {
         shown.dedup();
         // The server sized the grids for these cells.
         let expected = self.measured_metrics();
-        let usable = shown.into_iter().all(|scale| {
-            self.make_pane_glyphs(scale);
-            self.pane_glyphs(scale)
-                .is_some_and(|glyphs| wire_size(glyphs.cache.metrics()) == expected.cell(scale))
+        shown.retain(|scale| {
+            self.make_pane_glyphs(*scale);
+            let made = self
+                .pane_glyphs(*scale)
+                .map(|glyphs| wire_size(glyphs.cache.metrics()));
+            if let Some(made) = made
+                && made != expected.cell(*scale)
+            {
+                log::error!(
+                    "glyphs for a pane at {}% have cells of {made:?}, not {:?}",
+                    scale.percent(),
+                    expected.cell(*scale)
+                );
+            }
+            made != Some(expected.cell(*scale))
         });
-        if !usable {
-            // Without usable glyphs the panes' outer cells are the only thing to draw.
-            let ended = self.state.drop_pane_surfaces();
-            self.retain_ended_selection(&ended);
-            self.retained
-                .set_held_out(self.scroll_animations.held_out(&self.state));
+        if shown.is_empty() {
+            return;
         }
-        usable
+        if let Some((_, cells)) = self.scaled.measured.get_mut() {
+            *cells = ScaledCells::measure(|scale| {
+                if shown.contains(&scale) {
+                    expected.normal
+                } else {
+                    cells.get(scale)
+                }
+            });
+        }
+        self.sync_pane_surfaces();
+    }
+
+    /// Measure a text size as `cell`, which its glyphs do not have.
+    #[cfg(test)]
+    pub(super) fn mismeasure_pane_text(&mut self, text: TextScale, cell: (u16, u16)) {
+        self.measured_metrics();
+        let (_, cells) = self.scaled.measured.get_mut().as_mut().unwrap();
+        *cells = ScaledCells::measure(|scale| {
+            if scale == text {
+                cell
+            } else {
+                cells.get(scale)
+            }
+        });
     }
 
     fn pane_font_options(&self, scale: TextScale) -> FontOptions {

@@ -1771,10 +1771,12 @@ already has in the same epoch. An entry also has these fields:
 
 **Every text size.** `PANE_TEXT_SCALES` (bit 2048) needs `PANE_GRIDS`. A window with it
 measures its cell at each text size and reports them all; a size it did not measure is
-unavailable. Record 14 then ends in a tail: the number of sizes (13), the width and
+unavailable. So is a size whose cell is not smaller than the normal one below 100%, or not
+larger above it: its panes get no grid. Record 14 then ends in a tail: the number of sizes (13), the width and
 height of each size's cell as `u16`, and one byte per entry with the index of its size.
 Without the bit the window reports only the compact cell, and the record has no tail and
-the same bytes as before. The server ignores a report of other cells without it.
+the same bytes as before. Without it the server ignores a report of other cells and the
+Smaller and Larger choices, and the window rejects a record that has the tail.
 
 A decoder rejects unknown flags, a tail with another number of sizes or an unknown index, a popup with either flag, and a grid whose
 dimensions do not match the capacity of the pane's rectangle below its header.
@@ -1823,8 +1825,8 @@ is kept per attachment and pane until the pane closes, the client resets it, or
 the attachment ends. Reset returns to the plugin's default. The window keeps no copy.
 
 The server finds the next step for Smaller and Larger. It starts at the client's choice,
-else the plugin's default, else normal text. It skips steps the window did not measure
-and steps whose cell is the same as the current one.
+else the plugin's default, else normal text. It skips unavailable steps and steps whose cell
+is the same as the current one.
 
 Ctrl+Alt+Shift, or Command+Option, with minus, plus or zero sends Smaller, Larger
 or Reset when the focused pane has flag 2. Without `PANE_TEXT_SCALES` minus and plus
@@ -1892,9 +1894,14 @@ above it. Popups do not end a pane's grid. Remaining pixels at the right and
 bottom edge are padding in the edge cells' background. The tab bar's rows (flag 4) are instead
 centred in the pane's height, and in a notch band they are spaced by their own height
 (`render/bar_rows.rs`). The bar's colours fill what is left around them. When a grid goes
-away or changes size, or the window's cell measurements change, its cells, highlight and
-cursor go with it and the frame's cells show until the next grid arrives. Copy keeps the
-selected text.
+away or changes size, or the window's normal cell or its cell at that text size changes, its
+cells, highlight and cursor go with it and the frame's cells show until the next grid
+arrives. Copy keeps the selected text.
+
+When the window cannot make glyphs for a text size, or they do not have the cell it measured,
+it reports the normal cell for that size. The server then sends those panes without a grid, so
+drawing and input both use the frame's cells. Panes at other sizes keep their grids. The window
+tries the size again when its fonts, zoom or display scale change.
 
 **Input.** The pointer, links, local selection and copy use the cells that are
 drawn: the pane's own grid inside it, the frame's cells for headers, borders and
