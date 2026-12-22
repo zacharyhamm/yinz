@@ -36,12 +36,16 @@ fn edge_fill(
 }
 
 /// Fills notch mode's band with its rows' colours, column by column, whatever
-/// the padding colour mode. The band spans from the window top, `margins.top`
-/// above the grid origin, down to the bottom of the slots its `rows` rows have
-/// at the origin; `left` and `right` extend it to the window edges. The renderer
-/// draws the rows themselves over this fill, from `first_row` relative to the
-/// origin. The first one's colours continue up to the top of the band and the
-/// last one's down to its bottom.
+/// the padding colour mode. `span` is the band's top and bottom relative to the
+/// grid origin, which can be above the window when the band's rows are closer
+/// together than cells; `left` and `right` extend it to the window edges. The
+/// renderer draws the `rows` rows themselves over this fill, `pitch` apart from
+/// `first_row` relative to the origin. The first one's colours continue up to
+/// the top of the band and the last one's down to its bottom.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one caller passes a frame's geometry"
+)]
 pub fn band_rects(
     state: &TerminalState,
     paints: &Paints,
@@ -49,27 +53,29 @@ pub fn band_rects(
     transparency: Transparency,
     rows: usize,
     first_row: i32,
-    margins: Margins,
+    pitch: u32,
+    span: std::ops::Range<i32>,
+    (left, right): (u32, u32),
 ) -> Vec<Rect> {
     let size = state.size();
     let rows = rows.min(size.rows);
     if rows == 0 || size.cols == 0 {
         return Vec::new();
     }
-    let (width, cell) = (metrics.width as i32, metrics.height as i32);
+    let (width, pitch) = (metrics.width as i32, pitch as i32);
     let mut rects: Vec<Rect> = Vec::new();
     let mut push = |(row, col): (usize, usize), x: i32, w: u32| {
         let Some(color) = edge_fill(state, paints, transparency, row, col) else {
             return;
         };
         let y = match row {
-            0 => -(margins.top as i32),
-            row => first_row + row as i32 * cell,
+            0 => span.start,
+            row => first_row + row as i32 * pitch,
         };
         let bottom = if row + 1 == rows {
-            rows as i32 * cell
+            span.end
         } else {
-            first_row + (row as i32 + 1) * cell
+            first_row + (row as i32 + 1) * pitch
         };
         let height = (bottom - y).max(0) as u32;
         if w == 0 || height == 0 {
@@ -93,13 +99,23 @@ pub fn band_rects(
     };
     let last_col = size.cols - 1;
     for row in 0..rows {
-        push((row, 0), -(margins.left as i32), margins.left);
+        push((row, 0), -(left as i32), left);
         for col in 0..size.cols {
             push((row, col), col as i32 * width, metrics.width);
         }
-        push((row, last_col), width * size.cols as i32, margins.right);
+        push((row, last_col), width * size.cols as i32, right);
     }
     rects
+}
+
+/// Cuts off what the rects cover above `top`.
+pub fn keep_below(rects: &mut Vec<Rect>, top: i32) {
+    rects.retain_mut(|rect| {
+        let bottom = rect.y + rect.height as i32;
+        rect.y = rect.y.max(top);
+        rect.height = (bottom - rect.y).max(0) as u32;
+        rect.height > 0
+    });
 }
 
 /// Paints the window padding around the grid. A caller must pass margins

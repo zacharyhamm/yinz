@@ -9,7 +9,7 @@ use crate::emulation::screen_buffer::TermSize;
 use crate::render::sprites;
 use crate::text::font::{
     CellChange, CellMetrics, ClusterRaster, FaceStyle, FontId, FontStack, Glyph, GlyphBitmap,
-    GlyphContent, GlyphId, ShapedGlyph,
+    GlyphContent, GlyphId, ShapedGlyph, TextSpan,
 };
 
 const ATLAS_WIDTH: u32 = 4096;
@@ -424,6 +424,11 @@ impl GlyphCache {
     }
     pub fn metrics(&self) -> CellMetrics {
         self.fonts.metrics()
+    }
+
+    /// The rows of the cell that letters use.
+    pub fn text_span(&self) -> TextSpan {
+        self.fonts.text_span()
     }
 
     pub fn underline_stroke(&self) -> u32 {

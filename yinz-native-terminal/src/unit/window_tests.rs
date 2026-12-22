@@ -12731,6 +12731,8 @@ fn notch_band_geometry_origins_and_pointer() {
         },
         window_width: 2560,
         multirow: false,
+        text: crate::text::font::TextSpan { top: 4, height: 24 },
+        gap: 2,
     };
     for balance in [false, true] {
         let layout = PaddingLayout {
@@ -12751,7 +12753,8 @@ fn notch_band_geometry_origins_and_pointer() {
         assert_eq!(origin.1, 64 - 30, "rows are not balanced vertically");
         let first = layout.band_origin(origin, metrics).unwrap();
         assert_eq!(first.origin, (origin.0, 17));
-        assert_eq!((first.height, first.rows, first.row_height), (64, 1, 30));
+        assert_eq!((first.height, first.rows), (64, 1));
+        assert_eq!((first.cell, first.pitch, first.crop), (30, 30, 0));
 
         let size = crate::emulation::screen_buffer::TermSize {
             rows: geometry.grid.rows,
@@ -12796,6 +12799,57 @@ fn notch_band_geometry_origins_and_pointer() {
         ] {
             assert_eq!(row_at(two, origin, y), row, "y = {y}");
         }
+
+        // Three rows fit without the blank space around their letters, 21 pixels apart. The
+        // grid then starts above the window, so that the fourth row is at the band's edge.
+        let text = crate::text::font::TextSpan { top: 6, height: 19 };
+        let three = PaddingLayout {
+            band: two.band.map(|band| notch::NotchBand { text, ..band }),
+            ..layout
+        };
+        let geometry = Geometry::calculate(2560, 1664, three, metrics).unwrap();
+        assert_eq!(geometry.grid.rows, 56);
+        let origin = three.origin(2560, 1664, geometry.grid, metrics);
+        assert_eq!(origin.1, 64 - 3 * 30);
+        let first = three.band_origin(origin, metrics).unwrap();
+        assert_eq!((first.origin.1, first.height, first.rows), (0, 64, 3));
+        assert_eq!((first.cell, first.pitch, first.crop), (30, 21, 5));
+        assert_eq!([0, 1, 2].map(|row| first.cell_y(row)), [-5, 16, 37]);
+        for (y, row) in [
+            (0.0, 0),
+            (20.9, 0),
+            (21.0, 1),
+            (41.9, 1),
+            (42.0, 2),
+            (63.9, 2),
+            (64.0, 3),
+            (93.9, 3),
+            (94.0, 4),
+        ] {
+            assert_eq!(row_at(three, origin, y), row, "y = {y}");
+        }
+        // Above the window it is past the grid, on the first row, however far up that starts.
+        let spread = PaddingLayout {
+            band: three.band.map(|band| notch::NotchBand {
+                text: crate::text::font::TextSpan { top: 2, height: 10 },
+                ..band
+            }),
+            ..three
+        };
+        let high = spread.origin(2560, 1664, geometry.grid, metrics);
+        assert!(high.1 < -30, "{high:?}");
+        for (layout, origin) in [(two, (origin.0, 4)), (three, origin), (spread, high)] {
+            for y in [-0.5, -1.0, -20.0, -500.0] {
+                let pointer = (x, layout.grid_y(y, origin, metrics));
+                assert!(pointer_past_grid(pointer, origin, metrics, size), "{y}");
+                assert_eq!(pointer_cell(pointer, origin, metrics, size).0, 0, "{y}");
+            }
+        }
+        // The pointer is where the cell under it was drawn.
+        assert_eq!(
+            three.grid_y(23.0, origin, metrics),
+            -26.0 + 30.0 + 2.0 + 5.0
+        );
     }
     // Cells taller than the notch make the band one cell high.
     let tall = padding_test_metrics(20, 80);

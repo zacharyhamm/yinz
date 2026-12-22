@@ -3048,10 +3048,11 @@ fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
     with_renderer(|renderer| {
         let state = Painter::state(3, 4, |p| {
             for col in 0..4 {
-                p.styled(0, col, " ", |cell| {
+                let text = if col == 3 { "g" } else { " " };
+                p.styled(0, col, text, |cell| {
                     cell.bg = WireColor::Rgb(200, 0, 0).pack();
                 });
-                p.styled(1, col, " ", |cell| {
+                p.styled(1, col, text, |cell| {
                     cell.bg = WireColor::Rgb(0, 0, 200).pack();
                 });
             }
@@ -3079,7 +3080,9 @@ fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
                     origin: (0, row_y),
                     height: band as u32,
                     rows: 1,
-                    row_height: cell as u32,
+                    cell: cell as u32,
+                    pitch: cell as u32,
+                    crop: 0,
                 }),
                 ..Default::default()
             },
@@ -3114,7 +3117,9 @@ fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
                     origin: (0, row_y),
                     height: band as u32,
                     rows: 2,
-                    row_height: cell as u32,
+                    cell: cell as u32,
+                    pitch: cell as u32,
+                    crop: 0,
                 }),
                 ..Default::default()
             },
@@ -3127,6 +3132,48 @@ fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
         assert_eq!(pixel(&banded, row_y + 2 * cell - 1), blue);
         assert_eq!(pixel(&banded, band - 1), background, "below both rows");
         assert_eq!(pixel(&banded, band), background, "third row");
+
+        // Two rows closer together than cells: each shows the middle of its cell.
+        let (pitch, crop) = (cell - 4, 2);
+        let band = 2 * pitch;
+        renderer.draw_retained(
+            &retained,
+            cache.atlases(),
+            (768, 384),
+            Frame {
+                origin: (0, band - 2 * cell),
+                band: Some(Band {
+                    origin: (0, 0),
+                    height: band as u32,
+                    rows: 2,
+                    cell: cell as u32,
+                    pitch: pitch as u32,
+                    crop: crop as u32,
+                }),
+                ..Default::default()
+            },
+        );
+        let banded = read_framebuffer(renderer);
+        assert_eq!(pixel(&banded, 0), red);
+        assert_eq!(pixel(&banded, pitch - 1), red);
+        assert_eq!(pixel(&banded, pitch), blue);
+        assert_eq!(pixel(&banded, band - 1), blue);
+        assert_eq!(pixel(&banded, band), background, "third row");
+        // The letters move with their cells.
+        let width = cache.metrics().width;
+        for (row, x) in [0, 1]
+            .into_iter()
+            .flat_map(|row| (3 * width..4 * width).map(move |x| (row, x)))
+        {
+            for y in 0..pitch {
+                assert_eq!(
+                    baseline_offset_atlas_retry_pixel(&banded, x, (row * pitch + y) as u32),
+                    baseline_offset_atlas_retry_pixel(&plain, x, (row * cell + crop + y) as u32),
+                    "row {row}, {x}, {y}"
+                );
+            }
+        }
+        let band = 2 * cell + 6;
         let row_y = (band - cell) / 2;
 
         // A notice starts below the band, where the notch cannot hide its first line.
@@ -3134,7 +3181,9 @@ fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
             origin: (0, row_y),
             height: band as u32,
             rows: 1,
-            row_height: cell as u32,
+            cell: cell as u32,
+            pitch: cell as u32,
+            crop: 0,
         };
         let notice = crate::render::scene::notice_scene(
             crate::render::scene::Notice::Text("notice"),
@@ -3475,10 +3524,12 @@ fn compact_pane_follows_the_first_row_into_a_notch_band() {
             origin: (0, 3),
             height: row + 9,
             rows: 1,
-            row_height: row,
+            cell: row,
+            pitch: row,
+            crop: 0,
         };
         // `draw` places a pane by `CONTENT`, one row lower than this one is.
-        let drawn = {
+        let mut draw = |own: &crate::emulation::terminal::TerminalState, band: Option<Band>| {
             use crate::render::scene::{BlinkPhase, CursorOptions, HeldOut, SceneInputs};
             let paints = crate::emulation::color::Paints::default();
             let held = HeldOut::below_header(&scene.geometry, 0, 0).unwrap();
@@ -3493,7 +3544,7 @@ fn compact_pane_follows_the_first_row_into_a_notch_band() {
             };
             retained.refresh(inputs(&scene.base), &mut scene.normal);
             let mut cells = RetainedScene::new();
-            cells.refresh(inputs(&own), &mut scene.compact);
+            cells.refresh(inputs(own), &mut scene.compact);
             let pass = PanePass {
                 atlases: scene.compact.atlases(),
                 layers: vec![PaneLayer {
@@ -3508,14 +3559,17 @@ fn compact_pane_follows_the_first_row_into_a_notch_band() {
                 scene.normal.atlases(),
                 (768, 384),
                 Frame {
-                    origin: (0, band.height as i32 - row as i32),
-                    band: Some(band),
+                    origin: band.map_or((0, 0), |band| {
+                        (0, band.height as i32 - (band.rows * band.cell) as i32)
+                    }),
+                    band,
                     panes: Some(&pass),
                     ..Default::default()
                 },
             );
             read_framebuffer(renderer)
         };
+        let drawn = draw(&own, Some(band));
         let green = [0, 200, 0, 255];
         let pixel = |y| baseline_offset_atlas_retry_pixel(&drawn, left + 1, y);
         assert_ne!(pixel(2), green, "above the first row");
@@ -3524,5 +3578,33 @@ fn compact_pane_follows_the_first_row_into_a_notch_band() {
         assert_ne!(pixel(3 + row), green, "between the first row and the rest");
         assert_eq!(pixel(band.height), green, "the second row");
         assert_eq!(pixel(band.height + 2 * row), green);
+
+        // Rows closer together than cells take the pane's cells with them.
+        let striped = compact_pane_filled((size.0 as usize, size.1 as usize), |row, _| {
+            [0, 20 * (row as u8 + 1), 0]
+        });
+        let tight = Band {
+            origin: (0, 0),
+            height: 2 * (row - 4),
+            rows: 2,
+            cell: row,
+            pitch: row - 4,
+            crop: 2,
+        };
+        let (plain, drawn) = (draw(&striped, None), draw(&striped, Some(tight)));
+        let pixel = |frame: &[u8], y| baseline_offset_atlas_retry_pixel(frame, left + 1, y);
+        for (at, y) in [0, 1]
+            .into_iter()
+            .flat_map(|at| (0..row - 4).map(move |y| (at, y)))
+        {
+            assert_eq!(
+                pixel(&drawn, at * tight.pitch + y),
+                pixel(&plain, at * row + tight.crop + y),
+                "row {at}, {y}"
+            );
+        }
+        for y in 0..row {
+            assert_eq!(pixel(&drawn, tight.height + y), pixel(&plain, 2 * row + y));
+        }
     });
 }

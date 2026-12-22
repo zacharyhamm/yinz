@@ -35,19 +35,33 @@ const SLOT_QUADS: usize = 4;
 const WHOLE_BUFFER_DIVISOR: usize = 2;
 
 /// Notch mode's top band: the first `rows` rows are drawn from `origin` inside the band's
-/// `height`, and every other row is drawn with the frame's own origin below it.
+/// `height`, and every other row is drawn with the frame's own origin below it. The band's rows
+/// are `pitch` apart. That can be less than a `cell`, of which they then show only the part
+/// that starts `crop` below its top.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Band {
     pub origin: (i32, i32),
     pub height: u32,
     pub rows: u32,
-    pub row_height: u32,
+    pub cell: u32,
+    pub pitch: u32,
+    pub crop: u32,
 }
 
 impl Band {
     /// Where a notice starts: at the band's bottom edge, so the notch hides none of it.
     pub fn notice_origin(self) -> (i32, i32) {
         (self.origin.0, self.height as i32)
+    }
+
+    /// The y of the top of a row's cell, which can be above the part of it that shows.
+    pub fn cell_y(self, row: u32) -> i32 {
+        self.origin.1 + (row * self.pitch) as i32 - self.crop as i32
+    }
+
+    /// Where a grid of whole cells starts if its `row` is where the band has it.
+    pub fn grid_y(self, row: u32) -> i32 {
+        self.cell_y(row) - (row * self.cell) as i32
     }
 }
 
@@ -328,22 +342,33 @@ impl Renderer {
             match frame.band {
                 Some(band) => {
                     let target_height = target.1 as i32;
-                    let rows_height = (band.rows * band.row_height) as i32;
-                    let row_top = band.origin.1.clamp(0, target_height);
-                    let row_bottom = (band.origin.1 + rows_height).clamp(row_top, target_height);
                     let band_bottom = (band.height as i32).clamp(0, target_height);
                     self.gl.enable(glow::SCISSOR_TEST);
-                    // GL scissor boxes count rows from the bottom of the target.
-                    self.gl.scissor(
-                        0,
-                        target_height - row_bottom,
-                        target.0 as i32,
-                        row_bottom - row_top,
-                    );
-                    let band_origin = (band.origin.0 as f32, band.origin.1 as f32);
-                    self.draw_grid(layer, frame.trail, &atlases, viewport, band_origin);
-                    self.draw_panes(frame.panes, viewport, band.origin, (row_top, row_bottom));
-                    self.gl.enable(glow::SCISSOR_TEST);
+                    // Whole cells are drawn together. Rows closer than that take a pass each.
+                    let (passes, rows) = if band.pitch == band.cell {
+                        (1, band.rows)
+                    } else {
+                        (band.rows, 1)
+                    };
+                    for row in 0..passes {
+                        let top = band.origin.1 + (row * band.pitch) as i32;
+                        let bottom = top + (rows * band.pitch) as i32;
+                        let top = top.clamp(0, target_height);
+                        let bottom = bottom.clamp(top, target_height);
+                        // GL scissor boxes count rows from the bottom of the target.
+                        self.gl
+                            .scissor(0, target_height - bottom, target.0 as i32, bottom - top);
+                        let (x, y) = (band.origin.0, band.grid_y(row));
+                        self.draw_grid(
+                            layer,
+                            frame.trail,
+                            &atlases,
+                            viewport,
+                            (x as f32, y as f32),
+                        );
+                        self.draw_panes(frame.panes, viewport, (x, y), (top, bottom));
+                        self.gl.enable(glow::SCISSOR_TEST);
+                    }
                     self.gl
                         .scissor(0, 0, target.0 as i32, target_height - band_bottom);
                     self.draw_grid(layer, frame.trail, &atlases, viewport, origin);

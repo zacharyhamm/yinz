@@ -1867,7 +1867,8 @@ impl PaddingLayout {
     ///
     /// With a band this is the origin of every row below it: it puts the first
     /// of them at the band's bottom edge, and rows are not balanced
-    /// vertically. [`Self::band_origin`] places the band's own rows.
+    /// vertically. That is above the window if the band's rows are closer
+    /// together than cells. [`Self::band_origin`] places the band's own rows.
     fn origin(
         self,
         width: u32,
@@ -1885,8 +1886,8 @@ impl PaddingLayout {
         }
         match self.band {
             Some(band) => {
-                let height = band.height(metrics.height) - band.rows_height(metrics.height);
-                (x as i32, height as i32)
+                let cells = band.rows(metrics.height) * metrics.height.max(1);
+                (x as i32, band.height(metrics.height) as i32 - cells as i32)
             },
             None => (x as i32, y as i32),
         }
@@ -1904,22 +1905,32 @@ impl PaddingLayout {
             origin: (origin.0, band.first_row_y(metrics.height) as i32),
             height: band.height(metrics.height),
             rows: band.rows(metrics.height),
-            row_height: metrics.height.max(1),
+            cell: metrics.height.max(1),
+            pitch: band.row_pitch(metrics.height),
+            crop: band.row_crop(metrics.height),
         })
     }
 
     /// A pointer's y as if every row were drawn from `origin`. In notch mode the whole
     /// band belongs to its rows: above them is the first one and below them the last.
+    /// `origin` can be above the window then, but a pointer there is still past the grid.
     fn grid_y(self, y: f64, origin: (i32, i32), metrics: crate::text::font::CellMetrics) -> f64 {
         let Some(band) = self.band else {
             return y;
         };
-        if !(0.0..f64::from(band.height(metrics.height))).contains(&y) {
+        if y < 0.0 {
+            return f64::from(origin.1) + y;
+        }
+        if y >= f64::from(band.height(metrics.height)) {
             return y;
         }
         let last = f64::from(band.rows_height(metrics.height) - 1);
         let first_row = f64::from(band.first_row_y(metrics.height));
-        f64::from(origin.1) + (y - first_row).clamp(0.0, last)
+        let y = (y - first_row).clamp(0.0, last);
+        let pitch = f64::from(band.row_pitch(metrics.height));
+        let row = (y / pitch).floor();
+        let in_cell = y - row * pitch + f64::from(band.row_crop(metrics.height));
+        f64::from(origin.1) + row * f64::from(metrics.height.max(1)) + in_cell
     }
 }
 
@@ -3420,6 +3431,8 @@ impl App {
                 || self
                     .state
                     .negotiated(yinz_types::render_negotiation::DISPLAY_CUTOUT_ROWS),
+            text: self.cache.text_span(),
+            gap: self.cache.metrics().stroke,
         })
     }
     /// The configured `opacity` and `opacity_mode`.
@@ -3519,12 +3532,12 @@ impl App {
             self.effective_transparency(),
             band.rows as usize,
             band.origin.1 - origin.1,
-            Margins {
+            band.pitch,
+            -origin.1..band.height as i32 - origin.1,
+            (
                 left,
-                top: origin.1.max(0) as u32,
-                right: target.0.saturating_sub(left.saturating_add(grid_width)),
-                bottom: 0,
-            },
+                target.0.saturating_sub(left.saturating_add(grid_width)),
+            ),
         )
     }
 
@@ -3545,7 +3558,9 @@ impl App {
                 let grid_width = metrics.width.saturating_mul(grid.cols as u32);
                 let grid_height = metrics.height.saturating_mul(grid.rows as u32);
                 let (left, top) = (origin.0.max(0) as u32, origin.1.max(0) as u32);
-                crate::render::scene::padding_rects(
+                // The grid can start above the window in notch mode.
+                let grid_bottom = i64::from(origin.1) + i64::from(grid_height);
+                let mut rects = crate::render::scene::padding_rects(
                     &self.state,
                     &self.paints,
                     metrics,
@@ -3554,9 +3569,14 @@ impl App {
                         left,
                         top,
                         right: target.0.saturating_sub(left.saturating_add(grid_width)),
-                        bottom: target.1.saturating_sub(top.saturating_add(grid_height)),
+                        bottom: (i64::from(target.1) - grid_bottom).max(0) as u32,
                     },
-                )
+                );
+                // The band's rows are not where a whole grid has them. `band_fill` colours it.
+                if let Some(band) = self.padding_layout().band_height(metrics) {
+                    crate::render::scene::keep_below(&mut rects, band as i32 - origin.1);
+                }
+                rects
             },
         }
     }
@@ -4469,7 +4489,7 @@ impl App {
                 }
             });
             let grid_y = match band {
-                Some(band) if area.row < band.rows as usize => band.origin.1,
+                Some(band) if area.row < band.rows as usize => band.grid_y(area.row as u32),
                 _ => origin.1,
             };
             surfaces.window.set_ime_cursor_area(
