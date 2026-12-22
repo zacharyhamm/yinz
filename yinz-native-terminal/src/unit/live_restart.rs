@@ -260,7 +260,7 @@ impl NativeParticipant {
             opts,
             session,
             options,
-            Box::new(|app| app.open_connection(None, Host::YinzCli)),
+            Box::new(|app| live_window::open_running(app, Host::YinzCli)),
         )
     }
 

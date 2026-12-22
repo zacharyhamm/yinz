@@ -77,7 +77,7 @@ fn seed(f: &NativeFixture, template: bool) {
     save(&f.cache, &text);
 }
 
-fn start(f: &NativeFixture, global: bool, force: bool, label: &str) -> (GuardedChild, PathBuf) {
+fn client(f: &NativeFixture, global: bool, force: bool, label: &str) -> (Command, PathBuf) {
     let path = f.fixture.path().join(label);
     let mut command = f.command();
     if global {
@@ -88,13 +88,22 @@ fn start(f: &NativeFixture, global: bool, force: bool, label: &str) -> (GuardedC
     if force {
         command.arg("--force-run-commands");
     }
-    let child = GuardedChild::spawn(
-        command
-            .env_remove("YINZ_HOST_ID")
-            .args(["--headless", "--record"])
-            .arg(&path),
-    );
-    (child, path)
+    command
+        .env_remove("YINZ_HOST_ID")
+        .args(["--headless", "--record"])
+        .arg(&path);
+    (command, path)
+}
+
+fn start(f: &NativeFixture, global: bool, force: bool, label: &str) -> (GuardedChild, PathBuf) {
+    let (mut command, path) = client(f, global, force, label);
+    (GuardedChild::spawn(&mut command), path)
+}
+
+/// Attach to the session [`start`] left running.
+fn reattach(f: &NativeFixture, label: &str) -> (GuardedChild, PathBuf) {
+    let (mut command, path) = client(f, false, false, label);
+    (attach(&mut command, &path), path)
 }
 
 fn observed(child: &mut GuardedChild, path: &Path, text: &str) {
@@ -111,7 +120,23 @@ fn observed(child: &mut GuardedChild, path: &Path, text: &str) {
 }
 
 fn failure(child: GuardedChild, expected: &[&str]) -> String {
-    let output = child.wait_with_output().unwrap();
+    refused(child.wait_with_output().unwrap(), expected)
+}
+
+/// The [`failure`] of a client that a running, responding server's session refuses.
+fn live_failure(command: &mut Command, expected: &[&str]) -> String {
+    let output = with_every_server_responding(wait_deadline(), || {
+        let output = GuardedChild::spawn(command).wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if missed_server(&stderr) {
+            return Err(stderr.into_owned());
+        }
+        Ok(output)
+    });
+    refused(output, expected)
+}
+
+fn refused(output: Output, expected: &[&str]) -> String {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8(output.stderr).unwrap();
     for item in expected {
@@ -136,11 +161,10 @@ fn counts(f: &NativeFixture) {
 fn saved_command_stays_held_until_enter() {
     let f = NativeFixture::new();
     seed(&f, false);
-    let (mut client, path) = start(&f, false, false, "held");
-    observed(&mut client, &path, "Waiting to run");
-    let (live, _) = start(&f, true, true, "live");
-    failure(
-        live,
+    let (mut held, path) = start(&f, false, false, "held");
+    observed(&mut held, &path, "Waiting to run");
+    live_failure(
+        &mut client(&f, true, true, "live").0,
         &[
             NAME,
             "Attach without --force-run-commands",
@@ -149,7 +173,7 @@ fn saved_command_stays_held_until_enter() {
     );
     assert_eq!(calls(&f, "saved"), 0);
     f.action(NAME, &["write", "13"]);
-    observed(&mut client, &path, MARKER);
+    observed(&mut held, &path, MARKER);
     counts(&f);
 }
 
@@ -232,7 +256,7 @@ fn concurrent_restorers_serialize_until_opening_write() {
     assert_eq!(calls(&f, "saved"), 0);
     drop(claim);
     observed(&mut winner, &path, MARKER);
-    let (mut attached, path) = start(&f, false, false, "attached");
+    let (mut attached, path) = reattach(&f, "attached");
     observed(&mut attached, &path, MARKER);
     counts(&f);
     assert_eq!(f.log_text().matches("server launcher_pid=").count(), 1);
@@ -269,7 +293,7 @@ fn unresponsive_after_opening_preserves_initializing_server() {
     assert_eq!(calls(&f, "saved"), 0);
     drop(lock);
     observed(&mut winner, &path, MARKER);
-    let (mut attached, path) = start(&f, false, false, "reattach");
+    let (mut attached, path) = reattach(&f, "reattach");
     observed(&mut attached, &path, MARKER);
     assert_eq!(inode, fs::metadata(&socket).unwrap().ino());
     counts(&f);
@@ -710,20 +734,21 @@ fn explicitly_selected_config_wins_over_conflicting_inherited_selectors() {
         if force {
             command.arg("--force-run-commands");
         }
-        (GuardedChild::spawn(&mut command), capture)
+        (command, capture)
     };
-    let (mut client, capture) = launch("explicit-config", true);
+    let (mut command, capture) = launch("explicit-config", true);
+    let mut client = GuardedChild::spawn(&mut command);
     observed(&mut client, &capture, "selected-config-marker");
     counts(&f);
-    let (live, _) = launch("live-force", true);
-    failure(
-        live,
+    live_failure(
+        &mut launch("live-force", true).0,
         &[
             "yinz terminal -- restored",
             "Keep any original --config and --config-dir options before terminal",
         ],
     );
-    let (mut attached, capture) = launch("reattach", false);
+    let (mut command, capture) = launch("reattach", false);
+    let mut attached = attach(&mut command, &capture);
     observed(&mut attached, &capture, "selected-config-marker");
 }
 
@@ -738,8 +763,8 @@ fn named_attach_prefers_daemon_exit_reason_when_offer_write_fails() {
         let f = NativeFixture::new();
         let socket = socket(&f);
         let listener = UnixListener::bind(socket).unwrap();
-        let (child, _) = start(&f, false, false, "error");
-        let mut stream = negotiation::accept_scripted_attachment(&listener);
+        let (child, mut stream) =
+            negotiation::attach_scripted(&mut client(&f, false, false, "error").0, &listener);
         stream.shutdown(std::net::Shutdown::Read).unwrap();
         negotiation::write_packet(&mut stream, &negotiation::advertisement(Some(1)));
         if let Some(reason) = reason {
@@ -1112,8 +1137,8 @@ fn headless_live_attach_before_initialization_reports_retry_and_leaves_daemon_av
     )
     .unwrap();
     let inode = fs::metadata(&socket).unwrap().ino();
-    failure(
-        start(&f, false, false, "early").0,
+    live_failure(
+        &mut client(&f, false, false, "early").0,
         &["still starting", "yinz terminal -- restored"],
     );
     let mut sender =
@@ -1151,7 +1176,7 @@ fn headless_live_attach_before_initialization_reports_retry_and_leaves_daemon_av
             _ => panic!("initializer never received a render"),
         }
     }
-    let (mut client, capture) = start(&f, false, false, "late");
+    let (mut client, capture) = reattach(&f, "late");
     observed(&mut client, &capture, CONTENT);
     assert_eq!(fs::metadata(&socket).unwrap().ino(), inode);
 }
@@ -1287,14 +1312,11 @@ fn offer_write_failure_without_a_terminal_reason_respects_capture_deadline() {
     let f = NativeFixture::new();
     let path = socket(&f);
     let listener = UnixListener::bind(path).unwrap();
-    let child = GuardedChild::spawn(f.command().args([
-        "terminal",
-        NAME,
-        "--headless",
-        "--duration-secs",
-        "2",
-    ]));
-    let mut peer = negotiation::accept_scripted_attachment(&listener);
+    let (child, mut peer) = negotiation::attach_scripted(
+        f.command()
+            .args(["terminal", NAME, "--headless", "--duration-secs", "2"]),
+        &listener,
+    );
     peer.shutdown(std::net::Shutdown::Read).unwrap();
     negotiation::write_packet(&mut peer, &negotiation::advertisement(Some(1)));
     failure(

@@ -80,7 +80,7 @@ impl LiveClipboard {
             }
             clipboard.bind(binding.0.clone(), binding.1, publisher);
         }
-        app.open_connection(None, Host::Embedding)?;
+        live_window::open_running(&mut app, Host::Embedding)?;
         Ok(Self {
             app,
             wakes,

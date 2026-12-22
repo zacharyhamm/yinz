@@ -184,15 +184,6 @@ fn pane_id_in(fixture: &NativeFixture, session: &str, title: &str) -> u32 {
         .unwrap_or_else(|| panic!("no pane titled {title}: {panes}")) as u32
 }
 
-fn start(fixture: &NativeFixture, create: bool, path: &Path) -> Child {
-    fixture
-        .terminal(SESSION, create, path)
-        .arg("--headless")
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap()
-}
-
 /// Wait for the recorded scene. The bound leaves the whole test inside nextest's kill, and a
 /// timeout reports what the viewer last held.
 fn wait(
@@ -243,10 +234,10 @@ fn native_scene_tracks_panes_overlays_and_cursor_across_transitions_and_reattach
     )
     .unwrap();
     let path = fixture.fixture.path().join("scene.frames");
-    let mut child = start(&fixture, true, &path);
+    let mut child = attach(&mut fixture.headless_terminal(SESSION, true, &path), &path);
     let mut recording = LiveRecording::new();
     wait(
-        &mut child,
+        child.child(),
         &mut recording,
         &path,
         "both tiled markers",
@@ -265,7 +256,7 @@ fn native_scene_tracks_panes_overlays_and_cursor_across_transitions_and_reattach
         let shown = !recording.floats().is_empty();
         fixture.action(SESSION, &["toggle-floating-panes"]);
         wait(
-            &mut child,
+            child.child(),
             &mut recording,
             &path,
             if shown {
@@ -283,7 +274,7 @@ fn native_scene_tracks_panes_overlays_and_cursor_across_transitions_and_reattach
     }
     if !recording.floats().is_empty() {
         fixture.action(SESSION, &["toggle-floating-panes"]);
-        wait(&mut child, &mut recording, &path, "floats hidden", |r| {
+        wait(child.child(), &mut recording, &path, "floats hidden", |r| {
             r.floats().is_empty() && !r.text().contains(FLOAT) && r.cursor_in_focused_pane()
         });
     }
@@ -291,20 +282,26 @@ fn native_scene_tracks_panes_overlays_and_cursor_across_transitions_and_reattach
 
     // Fullscreen: one rect and one marker, then both again with nothing stale.
     fixture.action(SESSION, &["toggle-fullscreen"]);
-    wait(&mut child, &mut recording, &path, "fullscreen", |r| {
+    wait(child.child(), &mut recording, &path, "fullscreen", |r| {
         let text = r.text();
         r.panes().len() == 1
             && (text.contains(LEFT) != text.contains(RIGHT))
             && r.cursor_in_focused_pane()
     });
     fixture.action(SESSION, &["toggle-fullscreen"]);
-    wait(&mut child, &mut recording, &path, "fullscreen off", |r| {
-        let text = r.text();
-        r.panes().len() == 2
-            && text.contains(LEFT)
-            && text.contains(RIGHT)
-            && r.cursor_in_focused_pane()
-    });
+    wait(
+        child.child(),
+        &mut recording,
+        &path,
+        "fullscreen off",
+        |r| {
+            let text = r.text();
+            r.panes().len() == 2
+                && text.contains(LEFT)
+                && text.contains(RIGHT)
+                && r.cursor_in_focused_pane()
+        },
+    );
 
     // Moving the focused pane swaps the markers' columns; each still appears once.
     let (left, right) = (
@@ -312,7 +309,7 @@ fn native_scene_tracks_panes_overlays_and_cursor_across_transitions_and_reattach
         recording.column_of(RIGHT).unwrap(),
     );
     fixture.action(SESSION, &["move-pane"]);
-    wait(&mut child, &mut recording, &path, "panes swapped", |r| {
+    wait(child.child(), &mut recording, &path, "panes swapped", |r| {
         r.column_of(LEFT) == Some(right)
             && r.column_of(RIGHT) == Some(left)
             && r.cursor_in_focused_pane()
@@ -333,7 +330,7 @@ fn native_scene_tracks_panes_overlays_and_cursor_across_transitions_and_reattach
         ],
     );
     wait(
-        &mut child,
+        child.child(),
         &mut recording,
         &path,
         "a collapsed title rect",
@@ -349,15 +346,21 @@ fn native_scene_tracks_panes_overlays_and_cursor_across_transitions_and_reattach
 
     // A toast is a popup while it shows, and leaves no rect or cell behind once it expires.
     fixture.action(SESSION, &["notify", TOAST]);
-    wait(&mut child, &mut recording, &path, "the toast popup", |r| {
-        r.popups().len() == 1
-            && r.panes()
-                .last()
-                .is_some_and(|rect| rect.popup() && !rect.focused())
-            && r.text().contains(TOAST)
-    });
     wait(
-        &mut child,
+        child.child(),
+        &mut recording,
+        &path,
+        "the toast popup",
+        |r| {
+            r.popups().len() == 1
+                && r.panes()
+                    .last()
+                    .is_some_and(|rect| rect.popup() && !rect.focused())
+                && r.text().contains(TOAST)
+        },
+    );
+    wait(
+        child.child(),
         &mut recording,
         &path,
         "the toast expires",
@@ -371,10 +374,10 @@ fn native_scene_tracks_panes_overlays_and_cursor_across_transitions_and_reattach
 
     // Reattach: a new attachment rebuilds the same scene and cursor from a fresh sequence.
     let path = fixture.fixture.path().join("scene-reattach.frames");
-    let mut child = start(&fixture, false, &path);
+    let mut child = attach(&mut fixture.headless_terminal(SESSION, false, &path), &path);
     let mut reattached = LiveRecording::new();
     wait(
-        &mut child,
+        child.child(),
         &mut reattached,
         &path,
         "the reattached scene",
@@ -585,28 +588,30 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
     )
     .unwrap();
     let path = fixture.fixture.path().join("graphics.frames");
-    let mut child = fixture
-        .terminal(GRAPHICS_SESSION, true, &path)
-        .arg("--headless")
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
+    let mut child = attach(
+        &mut fixture.headless_terminal(GRAPHICS_SESSION, true, &path),
+        &path,
+    );
     let mut recording = LiveRecording::with_cell(CELL.0, CELL.1);
-    wait(&mut child, &mut recording, &path, "the left marker", |r| {
-        r.text().contains(LEFT) && r.tiled().len() == 2
-    });
+    wait(
+        child.child(),
+        &mut recording,
+        &path,
+        "the left marker",
+        |r| r.text().contains(LEFT) && r.tiled().len() == 2,
+    );
     // The headless capture never reports pixels. A text-profile reader reports the 8x16
     // cell, which becomes the session's: without it no Sixel is composed and no image cut.
     let _cell_reporter = super::negotiation::text_viewer_in(&fixture, GRAPHICS_SESSION);
     // Start with the floating layer hidden, whichever way the layout opened it.
     if !recording.floats().is_empty() {
         fixture.action(GRAPHICS_SESSION, &["toggle-floating-panes"]);
-        wait(&mut child, &mut recording, &path, "floats hidden", |r| {
+        wait(child.child(), &mut recording, &path, "floats hidden", |r| {
             r.floats().is_empty() && !r.text().contains(FLOAT)
         });
     }
     fs::write(fixture.fixture.path().join("scene-1"), []).unwrap();
-    wait(&mut child, &mut recording, &path, "both images", |r| {
+    wait(child.child(), &mut recording, &path, "both images", |r| {
         r.text().contains("SCENE-SENT") && r.shows_both_images()
     });
     let image_pane = recording.image_pane().expect("the placement has an owner");
@@ -627,7 +632,7 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
         &["move-pane", "--pane-id", &format!("terminal_{right}")],
     );
     wait(
-        &mut child,
+        child.child(),
         &mut recording,
         &path,
         "images moved with their pane",
@@ -645,7 +650,7 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
         &["move-pane", "--pane-id", &format!("terminal_{right}")],
     );
     wait(
-        &mut child,
+        child.child(),
         &mut recording,
         &path,
         "images moved back",
@@ -663,7 +668,7 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
         ],
     );
     wait(
-        &mut child,
+        child.child(),
         &mut recording,
         &path,
         "images follow a resize",
@@ -684,7 +689,7 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
         ],
     );
     wait(
-        &mut child,
+        child.child(),
         &mut recording,
         &path,
         "the resize undone",
@@ -694,7 +699,7 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
     // The floating pane covers the images: nothing of them shows through it.
     fixture.action(GRAPHICS_SESSION, &["toggle-floating-panes"]);
     wait(
-        &mut child,
+        child.child(),
         &mut recording,
         &path,
         "the float over the images",
@@ -705,14 +710,18 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
         },
     );
     fixture.action(GRAPHICS_SESSION, &["toggle-floating-panes"]);
-    wait(&mut child, &mut recording, &path, "the float gone", |r| {
-        r.floats().is_empty() && (r.placements(), r.sixel_canvas()) == at_rest
-    });
+    wait(
+        child.child(),
+        &mut recording,
+        &path,
+        "the float gone",
+        |r| r.floats().is_empty() && (r.placements(), r.sixel_canvas()) == at_rest,
+    );
 
     // A toast slides in over the clean image pane and hides what it covers, then expires.
     fixture.action(GRAPHICS_SESSION, &["notify", TOAST]);
     wait(
-        &mut child,
+        child.child(),
         &mut recording,
         &path,
         "the toast over the images",
@@ -725,7 +734,7 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
         },
     );
     wait(
-        &mut child,
+        child.child(),
         &mut recording,
         &path,
         "the toast expires",
@@ -745,9 +754,13 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
             &format!("terminal_{left}"),
         ],
     );
-    wait(&mut child, &mut recording, &path, "images retired", |r| {
-        r.panes().len() == 1 && r.placements().is_empty() && r.sixel_canvas().is_empty()
-    });
+    wait(
+        child.child(),
+        &mut recording,
+        &path,
+        "images retired",
+        |r| r.panes().len() == 1 && r.placements().is_empty() && r.sixel_canvas().is_empty(),
+    );
     fixture.action(
         GRAPHICS_SESSION,
         &[
@@ -757,7 +770,7 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
         ],
     );
     wait(
-        &mut child,
+        child.child(),
         &mut recording,
         &path,
         "images shown again",
@@ -767,15 +780,13 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
     // A second capture attaches while the first stays: the server rebuilds the same images
     // for the new attachment, next to a client that kept its state through every change.
     let second_path = fixture.fixture.path().join("graphics-second.frames");
-    let mut second = fixture
-        .terminal(GRAPHICS_SESSION, false, &second_path)
-        .arg("--headless")
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
+    let mut second = attach(
+        &mut fixture.headless_terminal(GRAPHICS_SESSION, false, &second_path),
+        &second_path,
+    );
     let mut second_recording = LiveRecording::with_cell(CELL.0, CELL.1);
     wait_both(
-        [&mut child, &mut second],
+        [child.child(), second.child()],
         [&mut recording, &mut second_recording],
         [&path, &second_path],
         "the new attachment's images",
@@ -790,26 +801,24 @@ fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
     // `action detach` ends one client of its choosing; with several attached, end both
     // captures by disconnecting them.
     for capture in [&mut child, &mut second] {
-        capture.kill().unwrap();
-        capture.wait().unwrap();
+        capture.child().kill().unwrap();
+        capture.child().wait().unwrap();
     }
 
     // After both leave, a reattached capture reconstructs the images again.
     let path = fixture.fixture.path().join("graphics-reattach.frames");
-    let mut child = fixture
-        .terminal(GRAPHICS_SESSION, false, &path)
-        .arg("--headless")
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
+    let mut child = attach(
+        &mut fixture.headless_terminal(GRAPHICS_SESSION, false, &path),
+        &path,
+    );
     let mut reattached = LiveRecording::with_cell(CELL.0, CELL.1);
     wait(
-        &mut child,
+        child.child(),
         &mut reattached,
         &path,
         "the reattached images",
         |r| (r.placements(), r.sixel_canvas()) == scene,
     );
-    child.kill().unwrap();
-    child.wait().unwrap();
+    child.child().kill().unwrap();
+    child.child().wait().unwrap();
 }

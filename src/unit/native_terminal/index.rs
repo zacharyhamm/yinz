@@ -34,29 +34,9 @@ pub(super) fn inventory(fixture: &NativeFixture) -> Vec<String> {
         .collect()
 }
 
-/// Repeat an indexed command until its own discovery sweep heard from every server.
-///
-/// A server that misses the 500 ms liveness deadline has no index and is listed after the
-/// sessions that answered. A stalled host can therefore change what any single command lists or
-/// selects, and waiting beforehand cannot rule that out. `sweep` returns `Err` only with evidence
-/// that this command missed a server. Assert the order or selection on the value returned here,
-/// so that a wrong answer from a complete sweep still fails at once.
-fn with_every_server_responding<T>(mut sweep: impl FnMut() -> Result<T, String>) -> T {
-    let deadline = Instant::now() + yinz_test_support::default_timeout();
-    loop {
-        match sweep() {
-            Ok(value) => return value,
-            Err(missed) => assert!(
-                Instant::now() < deadline,
-                "timed out waiting for every server to respond: {missed}"
-            ),
-        }
-    }
-}
-
 /// The default list's order, with every listed server responding.
 fn index_order(fixture: &NativeFixture) -> Vec<String> {
-    with_every_server_responding(|| {
+    with_every_server_responding(wait_deadline(), || {
         let output = fixture
             .command()
             .args(["list-sessions", "--no-formatting"])
@@ -150,7 +130,7 @@ fn native_headless_index_uses_the_default_list_and_ansi_attachment_order() {
     }
 
     assert_eq!(index_order(&fixture), ["beta", "alpha"]);
-    let listing = with_every_server_responding(|| {
+    let listing = with_every_server_responding(wait_deadline(), || {
         let output = fixture
             .command()
             .args(["attach", "--index", "2"])
@@ -183,27 +163,15 @@ fn native_headless_index_uses_the_default_list_and_ansi_attachment_order() {
         .arg(&capture)
         .arg("--working-directory")
         .arg(fixture.fixture.path().join("removed-project"));
-    let stderr = fixture.fixture.path().join("indexed.stderr");
     // Both attachments below select the last index, so a missed server leaves nothing at that
     // index. At an earlier one, the command would attach to the wrong session instead.
-    let recording = with_every_server_responding(|| {
-        fixture
-            .try_capture_until(
-                "alpha",
-                command.stderr(fs::File::create(&stderr).unwrap()),
-                &capture,
-                "indexed alpha repaint",
-                |recording| recording.grid_and_marker("chosen-alpha").is_some(),
-            )
-            .map_err(|status| {
-                let stderr = fs::read_to_string(&stderr).unwrap();
-                assert!(
-                    stderr.contains("No local session at index 1."),
-                    "native client exited with {status}: {stderr}"
-                );
-                stderr
-            })
-    });
+    let recording = fixture.capture_until(
+        "alpha",
+        &mut command,
+        &capture,
+        "indexed alpha repaint",
+        |recording| recording.grid_and_marker("chosen-alpha").is_some(),
+    );
     assert!(recording.grid_and_marker("chosen-alpha").is_some());
     assert!(recording.grid_and_marker("other-beta").is_none());
     assert_eq!(index_order(&fixture), ["beta", "alpha"]);
@@ -211,7 +179,7 @@ fn native_headless_index_uses_the_default_list_and_ansi_attachment_order() {
     let beta_time = alpha_time + Duration::from_nanos(1);
     set_socket_mtime(&beta, beta_time);
     assert_eq!(index_order(&fixture), ["alpha", "beta"]);
-    let (child, _master) = with_every_server_responding(|| {
+    let (child, _master) = with_every_server_responding(wait_deadline(), || {
         let mut command = fixture.command();
         let (mut child, mut master) = ansi_client(command.args(["attach", "--index", "1"]));
         match try_wait_for_ansi_marker(&mut child, &mut master, "other-beta") {
@@ -245,7 +213,7 @@ fn native_headless_index_reports_count_or_discovery_error_and_refuses_top_level_
     );
     assert!(inventory(&fixture).is_empty());
     start_named(&fixture, "alpha", CONTENT);
-    let invalid = with_every_server_responding(|| {
+    let invalid = with_every_server_responding(wait_deadline(), || {
         let stderr = fixture.failure_without_tty(&["--index", "1"], "invalid");
         if stderr.contains("Responding sessions: 0") {
             return Err(stderr);
@@ -399,7 +367,7 @@ fn native_headless_index_reports_normal_exit_after_attach_before_repaint() {
     fs::create_dir_all(&sockets).unwrap();
     let listener = UnixListener::bind(sockets.join(name)).unwrap();
     let capture = fixture.fixture.path().join("early-exit.frames");
-    let child = GuardedChild::spawn(
+    let (child, mut peer) = negotiation::attach_scripted(
         fixture
             .command()
             .args([
@@ -412,8 +380,8 @@ fn native_headless_index_reports_normal_exit_after_attach_before_repaint() {
                 "--record",
             ])
             .arg(&capture),
+        &listener,
     );
-    let mut peer = negotiation::accept_scripted_attachment(&listener);
     let exit = wire::ServerToClientMsg::from(ServerToClientMsg::Exit {
         exit_reason: ExitReason::Normal,
     });

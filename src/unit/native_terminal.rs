@@ -134,36 +134,18 @@ impl NativeFixture {
         what: &str,
         ready: impl Fn(&Recording) -> bool,
     ) -> Recording {
-        self.try_capture_until(session, command.stderr(Stdio::inherit()), path, what, ready)
-            .unwrap_or_else(|status| panic!("native client exited with {status} before {what}"))
-    }
-
-    /// [`Self::capture_until`], returning the status of a client that exits before `ready`.
-    /// The caller chooses where the client's stderr goes.
-    fn try_capture_until(
-        &self,
-        session: &str,
-        command: &mut Command,
-        path: &Path,
-        what: &str,
-        ready: impl Fn(&Recording) -> bool,
-    ) -> Result<Recording, ExitStatus> {
-        assert!(
-            !path.try_exists().unwrap(),
-            "expected a fresh capture at {}",
-            path.display()
-        );
-        let mut child = GuardedChild::spawn(command);
+        let deadline = wait_deadline();
+        let mut child = attach_by(deadline, command, path);
         let mut recording = Recording::default();
-        try_while_running(
+        while_running(
             child.child(),
             what,
-            yinz_test_support::default_timeout(),
+            deadline.saturating_duration_since(Instant::now()),
             || {
                 recording.read(path);
                 ready(&recording).then_some(())
             },
-        )?;
+        );
         let mut detach = self.command();
         detach.args(["--session", session, "action", "detach"]);
         assert_success(
@@ -177,7 +159,7 @@ impl NativeFixture {
                 .expect("reap detached native client"),
         );
         recording.read(path);
-        Ok(recording)
+        recording
     }
 
     fn action(&self, session: &str, args: &[&str]) {
@@ -241,15 +223,106 @@ fn try_while_running<T>(
     }
 }
 
-struct GuardedChild(Option<Child>);
+fn wait_deadline() -> Instant {
+    Instant::now() + yinz_test_support::default_timeout()
+}
+
+/// How a client refuses to attach when a running server misses the product's 500 ms liveness
+/// deadline, as any server can on a stalled host.
+const MISSED_SERVER: [&str; 4] = [
+    // A named local session, then one behind `--remote`.
+    "is not responding yet",
+    "is unresponsive; refusing to replace it",
+    // Discovery ranks and chooses among the sessions that responded.
+    "No local session at index",
+    "Choose a session on loopback",
+];
+
+fn missed_server(stderr: &str) -> bool {
+    MISSED_SERVER.iter().any(|refusal| stderr.contains(refusal))
+}
+
+/// Repeat a client command until its own discovery heard from every server it needs.
+///
+/// Waiting for the servers beforehand cannot rule out a stall during the command. `attempt`
+/// returns `Err` only with evidence that this command missed a server. Assert its result on the
+/// value returned here, so that a wrong answer from a complete discovery still fails at once.
+/// Each missed server has already cost the command its liveness deadline, which paces the loop.
+fn with_every_server_responding<T>(
+    deadline: Instant,
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> T {
+    loop {
+        match attempt() {
+            Ok(value) => return value,
+            Err(missed) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for every server to respond: {missed}"
+                );
+                eprintln!("a server missed its liveness deadline, trying again: {missed}");
+            },
+        }
+    }
+}
+
+/// Start a headless client and return once it records its first frame to `capture`. A client
+/// that exits first must have missed a server, and is started again until `deadline`. Its
+/// stderr goes to a file beside the capture, see [`stderr_beside`].
+///
+/// Use this for every client of a session that is already running.
+fn attach_by(deadline: Instant, command: &mut Command, capture: &Path) -> GuardedChild {
+    assert!(
+        !capture.try_exists().unwrap(),
+        "expected a fresh capture at {}",
+        capture.display()
+    );
+    let stderr = stderr_beside(capture);
+    with_every_server_responding(deadline, || {
+        let mut child = GuardedChild::spawn(command.stderr(fs::File::create(&stderr).unwrap()));
+        child.stderr = Some(stderr.clone());
+        try_while_running(
+            child.child(),
+            "the first recorded frame",
+            deadline.saturating_duration_since(Instant::now()),
+            || capture.try_exists().unwrap().then_some(()),
+        )
+        .map_err(|status| {
+            let stderr = fs::read_to_string(&stderr).unwrap();
+            assert!(
+                missed_server(&stderr),
+                "native client exited with {status} before its first frame"
+            );
+            stderr
+        })?;
+        Ok(child)
+    })
+}
+
+fn attach(command: &mut Command, capture: &Path) -> GuardedChild {
+    attach_by(wait_deadline(), command, capture)
+}
+
+fn stderr_beside(capture: &Path) -> PathBuf {
+    capture.with_extension("stderr")
+}
+
+struct GuardedChild {
+    child: Option<Child>,
+    /// A file that receives the child's stderr, shown if the test fails while the child is held.
+    stderr: Option<PathBuf>,
+}
 
 impl GuardedChild {
     fn spawn(command: &mut Command) -> Self {
-        Self(Some(command.spawn().unwrap()))
+        Self {
+            child: Some(command.spawn().unwrap()),
+            stderr: None,
+        }
     }
 
     fn child(&mut self) -> &mut Child {
-        self.0.as_mut().unwrap()
+        self.child.as_mut().unwrap()
     }
 
     fn wait_with_output(mut self) -> std::io::Result<Output> {
@@ -263,15 +336,25 @@ impl GuardedChild {
             }
             std::thread::park_timeout(Duration::from_millis(10));
         }
-        self.0.take().unwrap().wait_with_output()
+        let mut output = self.child.take().unwrap().wait_with_output()?;
+        if let Some(stderr) = &self.stderr {
+            output.stderr = fs::read(stderr)?;
+        }
+        Ok(output)
     }
 }
 
 impl Drop for GuardedChild {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.0 {
+        if let Some(child) = &mut self.child {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(stderr) = self.stderr.as_ref().filter(|_| std::thread::panicking()) {
+                eprintln!(
+                    "native client's stderr: {}",
+                    fs::read_to_string(stderr).unwrap_or_default()
+                );
+            }
         }
     }
 }
@@ -1810,11 +1893,11 @@ impl NativeFixture {
     fn capture_without_tty(&self, session: &str, create: bool, label: &str) {
         let path = self.fixture.path().join(format!("{label}.frames"));
         let mut command = self.terminal(session, create, &path);
-        let stderr = without_tty(&mut command, &self.fixture.path().join(label));
-        let mut child = command.arg("--headless").spawn().unwrap();
+        without_tty(&mut command, &self.fixture.path().join(label));
+        let mut child = attach(command.arg("--headless"), &path);
         let mut recording = Recording::default();
         while_running(
-            &mut child,
+            child.child(),
             &format!("{label} repaint"),
             yinz_test_support::default_timeout(),
             || {
@@ -1823,12 +1906,7 @@ impl NativeFixture {
             },
         );
         self.action(session, &["detach"]);
-        let status = child.wait().unwrap();
-        assert!(
-            status.success(),
-            "{status}: {}",
-            fs::read_to_string(stderr).unwrap()
-        );
+        assert_success(child.wait_with_output().unwrap());
     }
 
     /// A bounded headless startup without a terminal that must fail; returns its stderr.
@@ -1859,7 +1937,19 @@ fn native_startup_without_tty_reports_each_failure_class() {
     fixture.capture_without_tty("beta", true, "beta");
     fixture.capture_without_tty("alpha", true, "alpha");
 
-    let ambiguous = fixture.failure_without_tty(&[], "ambiguous");
+    // With a server missed, this command would attach or create instead of refusing. The absent
+    // directory, which a refusal never reaches, stops it before either.
+    let absent = fixture.fixture.path().join("absent-cwd");
+    let ambiguous = with_every_server_responding(wait_deadline(), || {
+        let stderr = fixture.failure_without_tty(
+            &["--working-directory", absent.to_str().unwrap()],
+            "ambiguous",
+        );
+        if stderr.contains("resolve native working directory") {
+            return Err(stderr);
+        }
+        Ok(stderr)
+    });
     assert!(
         ambiguous.contains(
             "Several local sessions are running: alpha, beta. Choose one with \
@@ -1868,7 +1958,13 @@ fn native_startup_without_tty_reports_each_failure_class() {
         "{ambiguous}"
     );
 
-    let missing = fixture.failure_without_tty(&["absent"], "missing");
+    let missing = with_every_server_responding(wait_deadline(), || {
+        let stderr = fixture.failure_without_tty(&["absent"], "missing");
+        if ["alpha", "beta"].iter().any(|name| !stderr.contains(name)) {
+            return Err(stderr);
+        }
+        Ok(stderr)
+    });
     assert!(
         missing.contains(
             "Session \"absent\" does not exist. Create it with `yinz terminal --create absent`. \

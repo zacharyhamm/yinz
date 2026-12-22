@@ -1,6 +1,28 @@
 //! Display-free graphical client driven by the real-binary switch fixture.
 use super::*;
 
+/// The bound on each step a live fixture window waits for.
+const STEP: Duration = Duration::from_secs(15);
+
+/// Whether an attachment failed only because a running server missed the 500 ms liveness
+/// deadline, as any server can on a stalled host. A window's named opening and its switch
+/// refuse in different words.
+fn missed_server(error: &str) -> bool {
+    error.contains("is not responding yet") || error.contains("its server is not responding")
+}
+
+/// Open the window's attachment to a session whose server is already running, again for as long
+/// as the server misses its liveness deadline.
+pub(super) fn open_running(app: &mut App, host: Host) -> Result<()> {
+    let limit = Instant::now() + STEP;
+    loop {
+        match app.open_connection(None, host) {
+            Err(error) if missed_server(&format!("{error:#}")) && Instant::now() < limit => {},
+            opened => return opened,
+        }
+    }
+}
+
 /// Drive the actual window key, reader, staging and promotion paths. Holding the
 /// destination's wake events lets source input deterministically overtake its repaint.
 pub fn exercise_live_switch(opts: CliArgs, cli_switch: impl FnOnce()) -> Result<()> {
@@ -24,10 +46,10 @@ pub fn exercise_live_switch(opts: CliArgs, cli_switch: impl FnOnce()) -> Result<
         Arc::new(move |id| wake.send(id).is_ok()),
         Clipboard::in_memory,
     )?;
-    app.open_connection(None, Host::Embedding)?;
+    open_running(&mut app, Host::Embedding)?;
     let until =
         |app: &mut App, what: &str, promote: bool, done: &dyn Fn(&App) -> bool| -> Result<()> {
-            let limit = Instant::now() + Duration::from_secs(15);
+            let limit = Instant::now() + STEP;
             while !done(app) {
                 let id = wakes
                     .recv_timeout(limit.saturating_duration_since(Instant::now()))
@@ -88,9 +110,21 @@ pub fn exercise_live_switch(opts: CliArgs, cli_switch: impl FnOnce()) -> Result<
     app.receive_switch(failed.id, failed.deadline)?;
     anyhow::ensure!(app.switch_notice.is_some(), "missing switch timeout notice");
     probe(&mut app, "d", "source-d")?;
-    request(&mut app)?;
-    until(&mut app, "destination repaint", true, &|app| {
-        app.args.session_name.as_deref() == Some("destination")
-    })?;
+    let limit = Instant::now() + STEP;
+    loop {
+        request(&mut app)?;
+        until(&mut app, "destination repaint", true, &|app| {
+            app.args.session_name.as_deref() == Some("destination") || app.pending_switch.is_none()
+        })?;
+        if app.args.session_name.as_deref() == Some("destination") {
+            break;
+        }
+        let notice = app.switch_notice.as_deref().unwrap_or("no switch notice");
+        anyhow::ensure!(
+            missed_server(notice) && Instant::now() < limit,
+            "the switch did not reach its destination: {notice}"
+        );
+        app.key_pressed(&escape, false)?;
+    }
     probe(&mut app, "e", "destination-e")
 }

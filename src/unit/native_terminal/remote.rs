@@ -215,6 +215,16 @@ fn bounded_failure(fixture: &RemoteFixture, args: &[&str], label: &str, expected
     command.args(["--headless", "--duration-secs", "60"]);
     let status = command.status().unwrap();
     let stderr = fs::read_to_string(stderr).unwrap();
+    assert_failed(fixture, status, &stderr, label, expected);
+}
+
+fn assert_failed(
+    fixture: &RemoteFixture,
+    status: ExitStatus,
+    stderr: &str,
+    label: &str,
+    expected: &[&str],
+) {
     assert_eq!(status.code(), Some(1), "{label}: {stderr}");
     for expected in expected {
         assert!(stderr.contains(expected), "{label}: {stderr}");
@@ -238,12 +248,12 @@ fn unnamed_remote_creates_once_then_attaches() {
             .fixture
             .path()
             .join(format!("{label}.frames"));
-        let (mut command, stderr) =
+        let (mut command, _) =
             fixture.terminal(&["--headless", "--record", path.to_str().unwrap()], label);
-        let mut child = command.spawn().unwrap();
+        let mut child = attach(&mut command, &path);
         let mut recording = Recording::default();
         while_running(
-            &mut child,
+            child.child(),
             "remote session repaint",
             yinz_test_support::default_timeout(),
             || {
@@ -254,12 +264,7 @@ fn unnamed_remote_creates_once_then_attaches() {
         let sessions = super::index::inventory(&fixture.native);
         assert_eq!(sessions.len(), 1);
         fixture.native.action(&sessions[0], &["detach"]);
-        let status = wait_exit(&mut child, label);
-        assert!(
-            status.success(),
-            "{status}: {}",
-            fs::read_to_string(stderr).unwrap()
-        );
+        assert_success(child.wait_with_output().unwrap());
         fixture.assert_released("forward.pid");
         if let Some(expected) = previous {
             assert_eq!(sessions, expected);
@@ -312,9 +317,45 @@ fn headless_failures_keep_their_messages() {
     );
     fixture.native.capture_without_tty("alpha", true, "alpha");
     fixture.native.capture_without_tty("beta", true, "beta");
-    bounded_failure(
+    // Discovery that misses one server attaches to the other, the only one it found running.
+    let capture = fixture.native.fixture.path().join("choose.frames");
+    let deadline = wait_deadline();
+    let (status, stderr) = with_every_server_responding(deadline, || {
+        let (mut command, stderr) = fixture.terminal(
+            &[
+                "--headless",
+                "--duration-secs",
+                "60",
+                "--record",
+                capture.to_str().unwrap(),
+            ],
+            "choose",
+        );
+        let mut child = GuardedChild::spawn(&mut command);
+        let attached = try_while_running(
+            child.child(),
+            "a choice of sessions",
+            deadline.saturating_duration_since(Instant::now()),
+            || capture.try_exists().unwrap().then_some(()),
+        );
+        let stderr = fs::read_to_string(stderr).unwrap();
+        match attached {
+            Ok(()) => {
+                signal(child.child(), Signal::SIGTERM);
+                wait_exit(child.child(), "the attached client to exit");
+                fixture.assert_released("forward.pid");
+                fs::remove_file(&capture).unwrap();
+                Err("attached to the only session that responded".to_owned())
+            },
+            // The one it found then missed the deadline itself.
+            Err(_) if stderr.contains("is unresponsive; refusing to replace it") => Err(stderr),
+            Err(status) => Ok((status, stderr)),
+        }
+    });
+    assert_failed(
         &fixture,
-        &[],
+        status,
+        &stderr,
         "choose",
         &["Choose a session on loopback with `yinz terminal --remote loopback SESSION`. Sessions on loopback: "],
     );
@@ -426,11 +467,11 @@ fn post_attach_signal(fixture: &RemoteFixture, headless: bool, sig: Signal, labe
     if headless {
         args.push("--headless");
     }
-    let (mut command, stderr) = fixture.terminal(&args, label);
-    let mut child = command.spawn().unwrap();
+    let (mut command, _) = fixture.terminal(&args, label);
+    let mut child = attach(&mut command, &recording);
     let mut seen = Recording::default();
     while_running(
-        &mut child,
+        child.child(),
         &format!("{label} to show the session"),
         yinz_test_support::default_timeout(),
         || {
@@ -439,9 +480,9 @@ fn post_attach_signal(fixture: &RemoteFixture, headless: bool, sig: Signal, labe
         },
     );
     assert!(fixture.pid("forward.pid").is_some());
-    signal(&child, sig);
-    let status = wait_exit(&mut child, &format!("{label} to exit"));
-    let stderr = fs::read_to_string(stderr).unwrap();
+    signal(child.child(), sig);
+    let status = wait_exit(child.child(), &format!("{label} to exit"));
+    let stderr = fs::read_to_string(stderr_beside(&recording)).unwrap();
     assert_eq!(status.code(), Some(128 + sig as i32), "{label}: {stderr}");
     assert!(
         !stderr.contains("Error:") && !stderr.contains("Lost the connection"),

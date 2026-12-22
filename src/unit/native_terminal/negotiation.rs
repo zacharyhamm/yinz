@@ -379,27 +379,26 @@ pub(super) fn refusal() {
     fs::create_dir(&dir).unwrap();
     let listener = UnixListener::bind(dir.join(SESSION)).unwrap();
     let record = fixture.fixture.path().join("held.frames");
-    let mut child = fixture
-        .terminal(SESSION, false, &record)
-        .env("YINZ_SOCKET_DIR", proxy.path())
-        .arg("--headless")
-        .spawn()
-        .unwrap();
-    // The local CLI discovers its named endpoint with a separate probe.
-    let mut probe = bounded(listener.accept().unwrap().0);
-    let mut upstream = server(&fixture);
-    let request = read_packet(&mut probe);
-    assert_eq!(client_message(&request), Client::ConnStatus);
-    write_packet(&mut upstream, &request);
-    loop {
-        let packet = read_packet(&mut upstream);
-        write_packet(&mut probe, &packet);
-        if matches!(server_message(&packet), Server::Connected { .. }) {
-            break;
-        }
-    }
-    drop((probe, upstream));
-    let mut client = bounded(listener.accept().unwrap().0);
+    let (mut child, mut client) = attach_probed(
+        fixture
+            .terminal(SESSION, false, &record)
+            .env("YINZ_SOCKET_DIR", proxy.path())
+            .arg("--headless"),
+        &listener,
+        |request| {
+            let mut upstream = server(&fixture);
+            write_packet(&mut upstream, request);
+            let mut reply = Vec::new();
+            loop {
+                let packet = read_packet(&mut upstream);
+                let answered = matches!(server_message(&packet), Server::Connected { .. });
+                reply.push(packet);
+                if answered {
+                    return reply;
+                }
+            }
+        },
+    );
     let mut upstream = server(&fixture);
     let (mut state, generation) = exchange(&mut client, &mut upstream, true);
     let mut held = Vec::new();
@@ -478,7 +477,7 @@ pub(super) fn refusal() {
             }
             write_packet(&mut upstream, &ack);
             for (&id, (_, path)) in covered {
-                while_running(&mut child, "consuming ACK unlink", BUDGET, || {
+                while_running(child.child(), "consuming ACK unlink", BUDGET, || {
                     (!path.exists()).then_some(())
                 });
                 assert_eq!(
@@ -699,26 +698,76 @@ fn scripted_attachment(
     capture: &Path,
     duration: &str,
 ) -> (GuardedChild, UnixStream) {
-    let child = GuardedChild::spawn(
+    attach_scripted(
         fixture
             .terminal(session, false, capture)
             .env("YINZ_SOCKET_DIR", proxy)
             .args(["--headless", "--duration-secs", duration]),
-    );
-    (child, accept_scripted_attachment(listener))
+        listener,
+    )
 }
 
-pub(super) fn accept_scripted_attachment(listener: &UnixListener) -> UnixStream {
-    let mut probe = accept_scripted(listener);
-    assert_eq!(client_message(&read_packet(&mut probe)), Client::ConnStatus);
-    write_packet(&mut probe, &advertisement(Some(1)));
-    drop(probe);
-    let mut peer = accept_scripted(listener);
+/// Start a client of a session that `listener` plays, up to its attach request.
+pub(super) fn attach_scripted(
+    command: &mut Command,
+    listener: &UnixListener,
+) -> (GuardedChild, UnixStream) {
+    let (child, mut peer) = attach_probed(command, listener, |_| vec![advertisement(Some(1))]);
     assert!(matches!(
         client_message(&read_packet(&mut peer)),
         Client::AttachClient { .. }
     ));
-    peer
+    (child, peer)
+}
+
+/// Start a client, answer the separate probe it discovers its session with, and accept its
+/// attachment. A client whose answer came after its liveness deadline is started again.
+fn attach_probed(
+    command: &mut Command,
+    listener: &UnixListener,
+    mut answer: impl FnMut(&[u8]) -> Vec<Vec<u8>>,
+) -> (GuardedChild, UnixStream) {
+    let deadline = wait_deadline();
+    with_every_server_responding(deadline, || {
+        let mut child = GuardedChild::spawn(command);
+        let mut probe = accept_scripted(listener);
+        let request = read_packet(&mut probe);
+        assert_eq!(client_message(&request), Client::ConnStatus);
+        for packet in answer(&request) {
+            // The client closes a probe it gave up on. Its exit below says so.
+            let _ = probe.write_all(&(packet.len() as u32).to_le_bytes());
+            let _ = probe.write_all(&packet);
+        }
+        drop(probe);
+        listener.set_nonblocking(true).unwrap();
+        let attached = try_while_running(
+            child.child(),
+            "the client's attachment",
+            deadline.saturating_duration_since(Instant::now()),
+            || match listener.accept() {
+                Ok((stream, _)) => Some(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+                Err(error) => panic!("accept the client's attachment: {error}"),
+            },
+        );
+        listener.set_nonblocking(false).unwrap();
+        match attached {
+            Ok(stream) => {
+                // macOS passes the listener's mode on.
+                stream.set_nonblocking(false).unwrap();
+                Ok((child, bounded(stream)))
+            },
+            Err(status) => {
+                let output = child.wait_with_output().unwrap();
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert!(
+                    missed_server(&stderr),
+                    "native client exited with {status} before attaching: {stderr}"
+                );
+                Err(stderr)
+            },
+        }
+    })
 }
 
 /// What one native frame carried for chunked portable delivery. Construction asserts
@@ -1818,9 +1867,6 @@ fn attachment_generation_graphical_keybinding_keeps_source_until_promotion() {
             },
         );
     }
-    // Opening a window refuses a session that is too busy to answer, such as one held up by a
-    // slow disk after the detach above. Actions wait for it.
-    fixture.action("source", &["list-panes"]);
     let mut driver = Command::new(std::env::current_exe().unwrap());
     fixture.fixture.inherit(&mut driver);
     let output = driver
