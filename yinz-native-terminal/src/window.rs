@@ -1772,6 +1772,8 @@ struct ConnectionGeometry {
     reported: Option<Geometry>,
     /// The top-row cutout last sent on this connection; the server starts with none.
     cutout: Option<yinz_types::data::CutoutColumns>,
+    /// Whether this connection was told about a cutout, or that there is none.
+    cutout_reported: bool,
 }
 
 impl ConnectionGeometry {
@@ -1783,6 +1785,7 @@ impl ConnectionGeometry {
             received_frame: false,
             reported: None,
             cutout: None,
+            cutout_reported: false,
         }
     }
 
@@ -3267,7 +3270,12 @@ impl App {
     /// window between outputs of one size and scale sends no resize.
     fn follow_notch_band(&mut self) -> Result<()> {
         if self.notch_band() == self.published_band {
-            return Ok(());
+            // The output can also turn out to have no notch.
+            return if self.connection_geometry.cutout_reported {
+                Ok(())
+            } else {
+                self.sync_cutout()
+            };
         }
         self.refresh_geometry()
     }
@@ -3351,7 +3359,8 @@ impl App {
     }
     /// Tells the session which top-row columns the notch hides, once it has
     /// rendered and when the answer changes. Servers that did not select
-    /// `DISPLAY_CUTOUT` are never told.
+    /// `DISPLAY_CUTOUT` are never told. One that lays its tab bar out over several rows is told
+    /// even that there is none: it keeps the bar's height for a new client until it knows.
     fn sync_cutout(&mut self) -> Result<()> {
         if !self.connection_geometry.received_frame
             || !self
@@ -3360,13 +3369,34 @@ impl App {
         {
             return Ok(());
         }
-        let columns = self.top_row_cutout();
-        if self.connection_geometry.cutout == columns {
+        if !self.cutout_report_due() {
             return Ok(());
         }
+        let columns = self.top_row_cutout();
         self.send(ClientToServerMsg::TopRowCutout { columns })?;
         self.connection_geometry.cutout = columns;
+        self.connection_geometry.cutout_reported = true;
         Ok(())
+    }
+
+    fn cutout_report_due(&self) -> bool {
+        let columns = self.top_row_cutout();
+        if columns.is_some() || self.connection_geometry.cutout_reported {
+            return self.connection_geometry.cutout != columns;
+        }
+        self.state
+            .negotiated(yinz_types::render_negotiation::DISPLAY_CUTOUT_ROWS)
+            && !self.notch_undecided()
+    }
+
+    fn notch_undecided(&self) -> bool {
+        self.surfaces.as_ref().is_some_and(|surfaces| {
+            notch::undecided(
+                self.settings.notch_mode_enabled(),
+                surfaces.window.fullscreen().is_some(),
+                surfaces.window.current_monitor().is_some(),
+            )
+        })
     }
 
     /// The top-row columns the notch covers in the current window, if notch mode is active.

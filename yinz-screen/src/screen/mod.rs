@@ -796,6 +796,9 @@ struct ScreenCore {
     grid_surfaces: HashMap<ClientId, mouse::GridSurfaces>,
     native_render_clients: HashMap<ClientId, yinz_terminal::output::NativeRenderState>,
     client_presentations: HashMap<ClientId, (TabId, crate::output::Presentation)>,
+    /// Clients that may still report a display cutout, and until when that is waited for. See
+    /// `Screen::await_cutout`.
+    cutouts_awaited: HashMap<ClientId, Instant>,
     /// Shells with a request for compact text, or still sized by one nobody replaced.
     shell_density: HashMap<PaneId, shell_density::ShellDensity>,
     /// The last session minimum, used to create tabs when no client contributes a size at all:
@@ -1603,6 +1606,7 @@ impl Screen {
                 grid_surfaces: HashMap::new(),
                 native_render_clients: HashMap::new(),
                 client_presentations: HashMap::new(),
+                cutouts_awaited: HashMap::new(),
                 shell_density: HashMap::new(),
                 last_surface_size: client_attributes.size,
                 unowned_strip_fill: HashMap::new(),
@@ -2116,6 +2120,9 @@ impl Screen {
         );
         for (client_id, mode_info) in &self.core.mode_info {
             tab.change_mode_info(mode_info.clone(), *client_id);
+        }
+        for client_id in self.core.cutouts_awaited.keys() {
+            tab.set_cutout_awaited(*client_id, true);
         }
         for dimmed_client_id in &self.nested.dimmed_clients {
             tab.set_client_dimmed(*dimmed_client_id, true);

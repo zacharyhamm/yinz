@@ -193,6 +193,7 @@ pub fn screen_thread_main(
             }
             screen.expire_notification_requests(Instant::now())?;
             screen.expire_sync_output(Instant::now())?;
+            screen.expire_cutout_waits(Instant::now())?;
         }
         let deadline = if !screen.migration_blocks_normal_work() {
             [
@@ -201,6 +202,7 @@ pub fn screen_thread_main(
                     .agent_control_deadline_at(std::time::Instant::now()),
                 screen.notices.notification_deadline(),
                 screen.sync_output_deadline(),
+                screen.cutout_deadline(),
             ]
             .into_iter()
             .flatten()

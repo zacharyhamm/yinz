@@ -202,9 +202,10 @@ pub enum ClientToServerMsg {
     /// The text size this window wants for the pane it has focused.
     PaneTextSize(yinz_types::structured_render::PaneTextSize),
     /// The top-row columns a native window's display cutout hides, or `None`
-    /// once it no longer covers any. Sent only to servers that select
+    /// if it covers none. Sent only to servers that select
     /// `render_negotiation::DISPLAY_CUTOUT`, and with more than one row only to
-    /// those that also select `DISPLAY_CUTOUT_ROWS`.
+    /// those that also select `DISPLAY_CUTOUT_ROWS`. Those are told `None` as a first
+    /// report too: they keep a new client's tab bar at its height until one arrives.
     TopRowCutout {
         columns: Option<yinz_types::data::CutoutColumns>,
     },
