@@ -22,13 +22,19 @@ pub const SYSTEM_DEFAULT_DATA_DIR_PREFIX: &str = system_default_data_dir();
 /// build must not change this number unless its wire contract actually changes.
 pub const CLIENT_SERVER_CONTRACT_VERSION: usize = 1;
 
-/// Version of the SSH bootstrap: the `remote-session` and `remote-sessions` command lines and
-/// their JSON replies. It is separate from the client/server contract, which stays put across
+/// Version of the SSH bootstrap: the `remote-session`, `remote-sessions` and `remote-relay` command
+/// lines and their JSON replies. It is separate from the client/server contract, which stays put across
 /// additive IPC changes and so cannot tell a remote whose bootstrap predates these flags from a
 /// current one.
 ///
 /// Bump it whenever either side would misread the other's bootstrap: a new required flag, a
 /// changed reply, or changed startup semantics.
+///
+/// `remote-relay` was added at version 3 without a bump, because nothing that existed changed. So a
+/// remote at version 3 may lack it, and then answers `unrecognized subcommand`.
+/// `bootstrap_failure` in `yinz-client/src/remote_sessions.rs` takes that answer as proof that the
+/// remote has no bootstrap version, which is not true for this command. A client that runs
+/// `remote-relay` must take it to mean that the host has no relay, not that it is incompatible.
 pub const REMOTE_BOOTSTRAP_VERSION: usize = 3;
 
 /// Maximum protobuf frame length, excluding its four-byte length prefix. `yinz_ipc` re-exports

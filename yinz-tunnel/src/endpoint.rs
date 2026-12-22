@@ -1,11 +1,15 @@
 //! Constructors for the two pinned endpoints and the settings they share.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{SocketAddr, UdpSocket},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use quinn::{
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
-    Endpoint, TransportConfig,
+    Endpoint, EndpointConfig, TokioRuntime, TransportConfig,
 };
 use rustls::{
     client::Resumption,
@@ -51,7 +55,17 @@ pub fn server(
     identity: Identity,
     client_fingerprint: Fingerprint,
 ) -> anyhow::Result<Endpoint> {
-    server_endpoint(bind, server_tls(identity, client_fingerprint)?)
+    server_on(bind_server(bind)?, identity, client_fingerprint)
+}
+
+/// Like [`server`], on a socket that is already bound. A caller that tries several addresses can
+/// then do so before it has an [`Identity`], which building an endpoint consumes.
+pub fn server_on(
+    socket: UdpSocket,
+    identity: Identity,
+    client_fingerprint: Fingerprint,
+) -> anyhow::Result<Endpoint> {
+    server_endpoint(socket, server_tls(identity, client_fingerprint)?)
 }
 
 /// Binds an endpoint whose connections accept only the server whose certificate has
@@ -118,9 +132,18 @@ pub(crate) fn client_tls(
     Ok(tls)
 }
 
-fn server_endpoint(bind: SocketAddr, tls: rustls::ServerConfig) -> anyhow::Result<Endpoint> {
-    Endpoint::server(server_config(tls, transport()?)?, bind)
-        .with_context(|| format!("Failed to bind the tunnel server to {bind}"))
+fn bind_server(bind: SocketAddr) -> anyhow::Result<UdpSocket> {
+    UdpSocket::bind(bind).with_context(|| format!("Failed to bind the tunnel server to {bind}"))
+}
+
+fn server_endpoint(socket: UdpSocket, tls: rustls::ServerConfig) -> anyhow::Result<Endpoint> {
+    Endpoint::new(
+        EndpointConfig::default(),
+        Some(server_config(tls, transport()?)?),
+        socket,
+        Arc::new(TokioRuntime),
+    )
+    .context("Failed to start the tunnel server on its socket")
 }
 
 fn client_endpoint(bind: SocketAddr, tls: rustls::ClientConfig) -> anyhow::Result<Endpoint> {
@@ -179,4 +202,4 @@ pub(crate) fn transport() -> anyhow::Result<TransportConfig> {
 
 #[cfg(test)]
 #[path = "unit/endpoint.rs"]
-mod tests;
+pub(crate) mod tests;

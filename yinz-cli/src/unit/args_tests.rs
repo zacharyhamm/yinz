@@ -893,6 +893,47 @@ fn remote_bootstrap_names_are_optional_only_for_new_sessions() {
 }
 
 #[test]
+fn remote_relay_requires_every_version_the_fingerprint_and_a_name() {
+    let complete = [
+        "yinz",
+        "remote-relay",
+        "--client-version",
+        "test",
+        "--contract-version",
+        "1",
+        "--bootstrap-version",
+        "3",
+        "--client-fingerprint",
+        "not checked here",
+        "--",
+        "saved session",
+    ];
+    let Some(Command::RemoteRelay {
+        client_version,
+        contract_version,
+        bootstrap_version,
+        client_fingerprint,
+        detached,
+        session_name,
+    }) = try_parse_cli(complete).unwrap().command
+    else {
+        panic!("expected the remote relay");
+    };
+    assert_eq!(client_version, "test");
+    assert_eq!((contract_version, bootstrap_version), (1, 3));
+    assert_eq!(client_fingerprint, "not checked here");
+    assert!(!detached);
+    assert_eq!(session_name, "saved session");
+
+    for option in (2..10).step_by(2) {
+        let mut args = complete.to_vec();
+        args.drain(option..option + 2);
+        assert!(try_parse_cli(&args).is_err(), "{args:?}");
+    }
+    assert!(try_parse_cli(&complete[..10]).is_err());
+}
+
+#[test]
 fn a_remote_tunnel_takes_a_numeric_relay_address_a_fingerprint_and_a_socket() {
     let parse = |relay: &str| {
         try_parse_cli([

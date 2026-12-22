@@ -424,24 +424,26 @@ fn tunnel_builds_only_the_aws_lc_rs_crypto_provider() {
     let sh = Shell::new().unwrap();
     let _dir = sh.push_dir(crate::project_root());
     let cargo = crate::cargo().unwrap();
-    let root = "yinz-tunnel";
     let format = "{p}";
     for triple in [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
         "aarch64-apple-darwin",
     ] {
-        let tree = cmd!(
-            sh,
-            "{cargo} tree --locked -p {root} --edges normal,build --target {triple} --prefix none --format {format} --color never"
-        )
-        .read()
-        .unwrap();
-        assert!(
-            tree.lines().any(|line| line.starts_with("aws-lc-rs ")),
-            "{triple}"
-        );
-        validate_resolved_graph(root, &tree, &format!("{triple} graph"), &["ring"]).unwrap();
+        // The root package is the shipped binary, whose other dependencies must not add ring either.
+        for root in ["yinz-tunnel", "yinz"] {
+            let tree = cmd!(
+                sh,
+                "{cargo} tree --locked -p {root} --edges normal,build --target {triple} --prefix none --format {format} --color never"
+            )
+            .read()
+            .unwrap();
+            assert!(
+                tree.lines().any(|line| line.starts_with("aws-lc-rs ")),
+                "{root} on {triple}"
+            );
+            validate_resolved_graph(root, &tree, &format!("{triple} graph"), &["ring"]).unwrap();
+        }
     }
 }
 

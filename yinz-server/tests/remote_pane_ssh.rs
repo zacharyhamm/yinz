@@ -829,6 +829,77 @@ fn the_broker_outlives_the_ssh_that_started_it() {
     );
 }
 
+/// The relay is started by an ssh that must return although the relay runs on, on the address that
+/// this ssh reached. Nobody connects to it here, so it also has to end by itself.
+#[test]
+#[ignore]
+fn the_quic_relay_outlives_the_ssh_that_started_it_and_ends_without_a_client() {
+    use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            remote_exec(&["yinz", "delete-session", "--force", &self.0]);
+        }
+    }
+    let over_ssh = |command: &str| {
+        let output = Command::new("ssh")
+            .args(["-o", "BatchMode=yes", HOST, command])
+            .stdin(Stdio::null())
+            .output()
+            .expect("failed to run ssh");
+        assert!(output.status.success(), "{command}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    test_env();
+    proxy_set_enabled(true);
+    let name = format!("remote-relay-{}", std::process::id());
+    let _cleanup = Cleanup(name.clone());
+    let created = remote_exec(&["yinz", "attach", "--create-background", &name]);
+    assert!(!created.contains("Error:"), "{created}");
+
+    // Unique, so that it also finds the relay's process.
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let fingerprint = format!("{:064x}", started.as_nanos());
+    let output = over_ssh(&format!(
+        "yinz remote-relay --client-version {VERSION} \
+         --contract-version {CLIENT_SERVER_CONTRACT_VERSION} \
+         --bootstrap-version {REMOTE_BOOTSTRAP_VERSION} \
+         --client-fingerprint {fingerprint} -- {name}"
+    ));
+    assert_eq!(output.lines().count(), 1, "{output}");
+    let endpoint: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let port = endpoint["port"].as_u64().unwrap();
+    assert!((60000..=61000).contains(&port), "{output}");
+    assert_eq!(endpoint["fingerprint"].as_str().unwrap().len(), 64);
+
+    let relay = remote_pids(&fingerprint);
+    assert_eq!(relay.len(), 1, "expected one relay, got {relay:?}");
+    let parent = remote_sh(&format!("ps -o ppid= -p {}", relay[0]));
+    assert_eq!(parent.trim(), "1", "the relay was not reparented");
+
+    let connection = over_ssh("echo $SSH_CONNECTION");
+    let address: std::net::Ipv4Addr = connection
+        .split_whitespace()
+        .nth(2)
+        .and_then(|address| address.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected SSH_CONNECTION: {connection}"));
+    // The kernel prints the address as a number in its own byte order.
+    let listening = format!("{:08X}:{port:04X}", u32::from_le_bytes(address.octets()));
+    let sockets = remote_exec(&["cat", "/proc/net/udp"]);
+    assert!(sockets.contains(&listening), "no {listening} in {sockets}");
+
+    // 30 s without a client, and some time for a busy container.
+    wait_within("the relay to end", Duration::from_secs(60), || {
+        remote_pids(&fingerprint).is_empty()
+    });
+    assert!(!remote_exec(&["cat", "/proc/net/udp"]).contains(&listening));
+    let panes = remote_exec(&["yinz", "--session", &name, "action", "list-panes", "--json"]);
+    let panes: serde_json::Value = serde_json::from_str(&panes).unwrap();
+    assert!(!panes.as_array().unwrap().is_empty());
+}
+
 /// One forward per host, shared by every pane on it. ssh opens a channel per
 /// connection, so multiplexing costs nothing and needs no multiplexer.
 #[test]

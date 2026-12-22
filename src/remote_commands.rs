@@ -111,6 +111,7 @@ fn route(command: Option<&Command>) -> Route {
             | Command::RemoteCommand { .. }
             | Command::RemoteSessions { .. }
             | Command::RemoteSession { .. }
+            | Command::RemoteRelay { .. }
             | Command::RemoteTunnel { .. }
             | Command::Bubblewrap(_)
             | Command::Skills(_)

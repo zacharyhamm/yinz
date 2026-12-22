@@ -148,7 +148,7 @@ session or replay a request after a connection failure.
 
 Install compatible Yinz versions, including the builtin plugins, on both machines. The Yinz version, client/server contract version, and remote bootstrap version must match. The remote installation must be available on the SSH command's `PATH`.
 
-The remote bootstrap version covers the `yinz remote-session`, `yinz remote-sessions`, and `yinz remote-command` commands that SSH runs, and their JSON replies. It changes independently of the client/server contract, which stays the same across additive IPC changes. A remote that predates bootstrap versioning rejects the `--bootstrap-version` flag before it starts anything. Yinz reports that rejection as a compatibility mismatch rather than a command-line error.
+The remote bootstrap version covers the `yinz remote-session`, `yinz remote-sessions`, `yinz remote-command`, and `yinz remote-relay` commands that SSH runs, and their JSON replies. It changes independently of the client/server contract, which stays the same across additive IPC changes. A remote that predates bootstrap versioning rejects the `--bootstrap-version` flag before it starts anything. Yinz reports that rejection as a compatibility mismatch rather than a command-line error.
 
 Use OpenSSH on both machines. The SSH server must allow Unix-socket forwarding (`AllowStreamLocalForwarding yes`). macOS and Linux can serve either role. Windows is not supported.
 
@@ -191,6 +191,34 @@ a prompt promptly after a Ctrl-C; see
   zlib level compresses about 36-40 MB/s of such pixels, estimated with Python's zlib
   rather than through SSH. That is slower than sending them only on links above roughly
   300 Mbit/s, where a 100 MiB image takes about 3 s longer.
+
+### QUIC relay
+
+`yinz remote-relay` is a hidden command for a future QUIC transport. Its counterpart on the
+local host is `yinz remote-tunnel`, also hidden, which connects to a relay and serves a
+private Unix socket. Nothing launches either command yet: connections use SSH, and
+`remote_transport "quic"` still has no effect.
+
+`yinz remote-relay` is meant to be run over SSH. It checks compatibility, finds the
+session, starts a detached relay process on the remote host, prints the relay's UDP port
+and certificate fingerprint as one JSON line, and exits. The relay accepts one client,
+identified by the certificate fingerprint given on the command line, and connects each of
+its QUIC streams to the session's socket.
+
+- **Ports.** The relay uses the first free UDP port from 60000 to 61000. A firewall in
+  front of the remote host must allow that range. Mosh uses the same range, and the two
+  can run side by side because busy ports are skipped.
+- **Address.** It listens on the address where the SSH connection arrived
+  (`SSH_CONNECTION`). If that is unavailable, it listens on all addresses.
+- **Exit.** The relay exits when its client closes the connection, after 10 minutes
+  without contact, or after 30 seconds if no client connects. It first gives the session
+  up to 10 seconds to read input that has already arrived. The session keeps running.
+
+`yinz remote-relay` was added without a new bootstrap version, so a host whose bootstrap
+version matches can predate it. Such a host answers `unrecognized subcommand`. For this
+command that means only that the relay is missing. The client that will use the relay must
+distinguish it from a host without bootstrap versioning, for which the other commands'
+clients take the same answer.
 
 ## Configuration and session switching
 

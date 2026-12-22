@@ -3,12 +3,13 @@
 use clap::Parser;
 use interprocess::local_socket::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use yinz_cli::args::{CliArgs, Sessions};
 use yinz_cli::session_picker::{Destination, Outcome, PickerRow};
 use yinz_cli::setup::Setup;
 use yinz_client::os_input_output::{connect_with_deadline, get_client_os_input};
+use yinz_client::remote_failure::{BootstrapCategory, BootstrapError};
 use yinz_client::remote_sessions::{
     check_versions, connect, connect_new, discover, no_sessions_error, probe, select_discovered,
     session_choice_error, validate_name, Discovered, Endpoint, StartupCancellation,
@@ -52,7 +53,6 @@ pub(crate) fn bootstrap(
     terminal_window_size: Option<&str>,
     opts: &CliArgs,
 ) -> Result<()> {
-    use yinz_client::remote_failure::{BootstrapCategory, BootstrapError};
     check_versions(client_version, contract, bootstrap).map_err(|diagnostic| BootstrapError {
         category: BootstrapCategory::Compatibility,
         diagnostic,
@@ -75,11 +75,7 @@ pub(crate) fn bootstrap(
         .unwrap_or(Size { rows: 24, cols: 80 });
     yinz_runtime::logging::configure_logger(paths);
     paths.create_config_and_cache_folders();
-    yinz_runtime::shared::ensure_secure_dir(paths.socket_dir())?;
-    let sock_dir = paths
-        .socket_dir()
-        .canonicalize()
-        .context("resolve remote socket directory")?;
+    let sock_dir = remote_socket_dir(paths)?;
     let requested = name;
     let mut attempts = 0;
     // `_creation` is held through creation and the final probe, so a concurrent creator sees
@@ -152,35 +148,8 @@ pub(crate) fn bootstrap(
             client_termios,
             terminal_window_size,
         )?,
-        SessionProbe::Absent => {
-            return Err(BootstrapError {
-                category: BootstrapCategory::SessionMissing,
-                diagnostic: anyhow!(
-                    "remote session {:?} does not exist; use --create to create or resurrect it",
-                    name.as_str()
-                ),
-            }
-            .into())
-        },
-        SessionProbe::Unresponsive => {
-            return Err(BootstrapError {
-                category: BootstrapCategory::Unresponsive,
-                diagnostic: anyhow!(
-                    "remote session {:?} is unresponsive; refusing to replace it",
-                    name.as_str()
-                ),
-            }
-            .into())
-        },
-        SessionProbe::Denied => {
-            return Err(BootstrapError {
-                category: BootstrapCategory::Permission,
-                diagnostic: anyhow!(
-                    "permission denied probing remote session {:?}",
-                    name.as_str()
-                ),
-            }
-            .into())
+        SessionProbe::Absent | SessionProbe::Unresponsive | SessionProbe::Denied => {
+            return Err(unavailable_session(&name, status).into())
         },
     }
     probe(&socket).context("remote session is not ready")?;
@@ -201,6 +170,40 @@ pub(crate) fn bootstrap(
     );
     println!("{json}");
     Ok(())
+}
+
+/// This host's socket directory, created if it is missing, checked and resolved.
+pub(crate) fn remote_socket_dir(paths: &yinz_runtime::RuntimePaths) -> Result<PathBuf> {
+    yinz_runtime::shared::ensure_secure_dir(paths.socket_dir())?;
+    paths
+        .socket_dir()
+        .canonicalize()
+        .context("resolve remote socket directory")
+}
+
+/// Why a session that did not answer as [`SessionProbe::Alive`] cannot be used.
+pub(crate) fn unavailable_session(name: &SessionName, status: SessionProbe) -> BootstrapError {
+    let name = name.as_str();
+    let (category, diagnostic) = match status {
+        SessionProbe::Absent => (
+            BootstrapCategory::SessionMissing,
+            anyhow!(
+                "remote session {name:?} does not exist; use --create to create or resurrect it"
+            ),
+        ),
+        SessionProbe::Denied => (
+            BootstrapCategory::Permission,
+            anyhow!("permission denied probing remote session {name:?}"),
+        ),
+        SessionProbe::Unresponsive | SessionProbe::Alive => (
+            BootstrapCategory::Unresponsive,
+            anyhow!("remote session {name:?} is unresponsive; refusing to replace it"),
+        ),
+    };
+    BootstrapError {
+        category,
+        diagnostic,
+    }
 }
 
 fn wait_until_ready(socket: &Path) -> Result<()> {

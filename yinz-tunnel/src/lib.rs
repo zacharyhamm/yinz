@@ -1,15 +1,23 @@
-//! Mutually pinned QUIC endpoints for the remote relay and the local helper, and the helper itself.
+//! Mutually pinned QUIC endpoints, the remote relay in front of a session's Unix socket and the local
+//! helper that connects to it.
 //!
 //! Each side generates a one-time [`Identity`], learns the other's [`Fingerprint`] over a channel
 //! it already trusts, and builds its endpoint with [`server`] or [`client`]. Each endpoint accepts
 //! only a peer that presents the pinned certificate and proves it holds the private key. 0-RTT and
 //! session resumption are off, and the number of concurrent streams is limited.
 //!
+//! # The relay
+//!
+//! On the remote host, [`bind`] finds a port and [`serve`] takes one client and gives each of its
+//! streams a connection of its own to the session, through [`bridge`]. The hidden command
+//! `yinz remote-relay`, which is meant to be run over SSH, starts it as a detached process and prints
+//! its port and fingerprint. [`serve`] says when it ends and what its client has to do.
+//!
 //! # The helper
 //!
 //! [`run_helper`] is the client's side, in the place of `ssh -L`: it connects to a relay and serves
 //! a Unix socket that only its user can reach. The hidden command `yinz remote-tunnel` runs it as a
-//! child process. Nothing launches that command yet, and the relay's side is not part of this crate.
+//! child process. Nothing launches either command yet.
 //!
 //! Each connection to the socket is one bidirectional stream of raw bytes. Ending one direction
 //! finishes it on the other side, and a failure resets the stream. The client has to write first,
@@ -138,16 +146,25 @@
 //!
 //! Before the binary linked this crate, the stripped release `yinz` was built on Linux x86_64
 //! without it and with a temporary call to both constructors: 125,276,360 and 129,245,264 bytes, an
-//! increase of 3,968,904 (3.2%). The helper adds a little more, which has not been measured.
+//! increase of 3,968,904 (3.2%). The relay and the helper add a little more, which has not been
+//! measured.
 //!
 //! # Platforms
 //!
 //! Built and tested on Linux x86_64 only. For Linux aarch64 and macOS aarch64, only the dependency
 //! graph has been resolved, which does not show that the crate builds there. Release CI builds the
 //! `yinz` binary, and so this crate, for both, but runs none of its tests there. Before relying on
-//! macOS, run `cargo x test -- -p yinz-tunnel` and `cargo x test -- -p yinz --test remote_tunnel` on
-//! a Mac. The outage tests that give the client a new IP address run on Linux only.
+//! macOS, run `cargo x test -- -p yinz-tunnel`, `cargo x test -- -p yinz --test remote_tunnel` and
+//! `cargo x test -- -p yinz --test session_recreation -E 'test(/^remote_relay_process::/)'` on a Mac.
+//! The outage tests that give the client a new IP address run on Linux only. [`bridge`] describes an
+//! assumption about Unix sockets that has been verified on Linux only.
+//!
+//! Source updates (`cargo x source-build <target>` and "Update Yinz from local main") compile the
+//! binary with cargo-zigbuild, so they now compile the C and assembly sources of aws-lc-sys with
+//! Zig. That has not been tried, because no Zig toolchain was available. If it fails, source updates
+//! do not work until it is fixed.
 
+mod bridge;
 mod endpoint;
 mod helper;
 mod identity;
@@ -155,9 +172,12 @@ mod identity;
 #[path = "unit/proxy.rs"]
 mod proxy;
 mod recovery;
+mod relay;
 
+pub use bridge::bridge;
 pub use endpoint::{
-    client, server, MAX_BIDIRECTIONAL_STREAMS, MAX_UNIDIRECTIONAL_STREAMS, SERVER_NAME,
+    client, server, server_on, MAX_BIDIRECTIONAL_STREAMS, MAX_UNIDIRECTIONAL_STREAMS, SERVER_NAME,
 };
 pub use helper::{run_helper, HelperStatus};
 pub use identity::{Fingerprint, Identity};
+pub use relay::{bind, serve, Exit, SESSION_UNAVAILABLE};

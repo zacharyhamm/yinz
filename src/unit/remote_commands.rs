@@ -36,6 +36,17 @@ fn remote_is_global_and_routes_each_live_command_family() {
                 (vec!["web", "status"], Route::Local),
                 (
                     vec![
+                        "remote-relay",
+                        "--client-version=test",
+                        "--contract-version=1",
+                        "--bootstrap-version=3",
+                        "--client-fingerprint=test",
+                        "work",
+                    ],
+                    Route::Local,
+                ),
+                (
+                    vec![
                         "remote-tunnel",
                         "--relay",
                         "192.0.2.1:4433",

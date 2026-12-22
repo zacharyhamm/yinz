@@ -105,8 +105,8 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     // Low-churn identities and shared key, coordinate, geometry and value types: no workspace
     // crates.
     ("yinz-core", &[]),
-    // The QUIC endpoints and the local helper: no workspace crates, so whatever runs the local
-    // helper and the remote relay can link them.
+    // The QUIC endpoints, the remote relay and the local helper: no workspace crates, so whatever runs
+    // either end can link them.
     ("yinz-tunnel", &[]),
     // The agent contracts (hooks, control, launch, providers, tracking, tool capture, program
     // status): above the core identities, below yinz-types, and free of layout or plugin

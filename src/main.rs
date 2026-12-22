@@ -14,6 +14,7 @@ mod native_remote;
 mod portable_skills;
 mod recovery;
 mod remote_commands;
+mod remote_relay;
 mod remote_session;
 mod remote_tunnel;
 mod session_menu;
@@ -441,6 +442,33 @@ fn main() {
             terminal_window_size.as_deref(),
             &opts,
         );
+        if let Err(error) = result {
+            yinz_client::remote_failure::report_bootstrap_error(&error);
+            remote_commands::exit(1);
+        }
+        return;
+    }
+    if let Some(Command::RemoteRelay {
+        client_version,
+        contract_version,
+        bootstrap_version,
+        client_fingerprint,
+        detached,
+        session_name,
+    }) = &opts.command
+    {
+        let request = remote_relay::Request {
+            client_version,
+            contract_version: *contract_version,
+            bootstrap_version: *bootstrap_version,
+            client_fingerprint,
+            session_name,
+        };
+        let result = if *detached {
+            remote_relay::serve(paths, &request)
+        } else {
+            remote_relay::launch(paths, &request)
+        };
         if let Err(error) = result {
             yinz_client::remote_failure::report_bootstrap_error(&error);
             remote_commands::exit(1);

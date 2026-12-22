@@ -612,6 +612,24 @@ pub enum Command {
         #[clap(required_unless_present = "new")]
         session_name: Option<String>,
     },
+    /// Internal QUIC relay to one session, started over SSH.
+    #[clap(hide = true)]
+    RemoteRelay {
+        #[clap(long)]
+        client_version: String,
+        #[clap(long)]
+        contract_version: usize,
+        #[clap(long)]
+        bootstrap_version: usize,
+        /// The only client certificate the relay accepts. Parsed after the version check, so that a
+        /// future format is reported as a mismatch.
+        #[clap(long)]
+        client_fingerprint: String,
+        /// Set by the command when it starts itself again as the relay process.
+        #[clap(long, hide = true)]
+        detached: bool,
+        session_name: String,
+    },
     /// Internal local end of a QUIC tunnel: connects to a relay and serves a private socket.
     ///
     /// The first line of stdin is the client's identity. The tunnel ends when stdin does.

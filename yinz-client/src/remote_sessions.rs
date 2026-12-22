@@ -70,6 +70,16 @@ pub struct Endpoint {
     pub bootstrap_version: usize,
 }
 
+/// The JSON reply of `yinz remote-relay`: where the relay for a session listens, on the host that
+/// SSH reached, and how to recognize it.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayEndpoint {
+    /// UDP.
+    pub port: u16,
+    /// SHA-256 of the relay's certificate, as 64 hex digits.
+    pub fingerprint: String,
+}
+
 fn versions(version: &str, contract: usize, bootstrap: usize) -> String {
     let bootstrap = match bootstrap {
         0 => "no remote bootstrap version".to_owned(),

@@ -12,6 +12,7 @@ workspace = true
 # neither should bring the other's dependencies.
 [dependencies]
 anyhow = { workspace = true }
+log = { workspace = true }
 quinn = { workspace = true }
 quinn-proto = { workspace = true }
 rcgen = { workspace = true }

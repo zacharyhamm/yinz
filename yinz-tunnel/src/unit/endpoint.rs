@@ -16,11 +16,11 @@ use std::{
     time::Duration,
 };
 
-const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+pub(crate) const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 const PAYLOAD_LEN: usize = 70_000;
 
 /// Fails the test if `future` hangs. No test depends on how long anything takes.
-async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+pub(crate) async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(60), future)
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
@@ -32,7 +32,7 @@ async fn is_pending<F: Future>(mut future: Pin<&mut F>) -> bool {
 }
 
 /// Both sides of one connection attempt, driven together.
-async fn connect(
+pub(crate) async fn connect(
     server: &Endpoint,
     client: &Endpoint,
 ) -> (
@@ -184,7 +184,7 @@ async fn pinned_server_certificate_with_another_key_fails_the_handshake() {
     let forged = presenting(vec![server_id.certificate.clone()], &other.key);
     let mut tls = server_tls(server_id, client_pin).unwrap();
     tls.cert_resolver = Arc::new(forged);
-    let server = server_endpoint(LOOPBACK, tls).unwrap();
+    let server = server_endpoint(bind_server(LOOPBACK).unwrap(), tls).unwrap();
     let client = client(LOOPBACK, client_id, server_pin).unwrap();
     assert_server_refused(&server, &client, AlertDescription::DecryptError).await;
 }
@@ -211,7 +211,7 @@ async fn pinned_certificate_with_an_intermediate_fails_the_handshake() {
     let presented = presenting(chain, &server_id.key);
     let mut tls = server_tls(server_id, client_pin).unwrap();
     tls.cert_resolver = Arc::new(presented);
-    let server = server_endpoint(LOOPBACK, tls).unwrap();
+    let server = server_endpoint(bind_server(LOOPBACK).unwrap(), tls).unwrap();
     let client = client(LOOPBACK, client_id, server_pin).unwrap();
     assert_server_refused(&server, &client, AlertDescription::AccessDenied).await;
 }
@@ -304,7 +304,7 @@ async fn second_connection_cannot_use_0rtt() {
             tls.send_tls13_tickets = 2;
             tls.session_storage = ServerSessionMemoryCache::new(8);
         }
-        let server = server_endpoint(LOOPBACK, tls).unwrap();
+        let server = server_endpoint(bind_server(LOOPBACK).unwrap(), tls).unwrap();
         let mut tls = client_tls(client_id, server_pin).unwrap();
         if client_allows {
             tls.enable_early_data = true;
@@ -370,7 +370,7 @@ async fn second_connection_repeats_the_full_handshake() {
             tls.send_tls13_tickets = 2;
             tls.session_storage = ServerSessionMemoryCache::new(8);
         }
-        let server = server_endpoint(LOOPBACK, tls).unwrap();
+        let server = server_endpoint(bind_server(LOOPBACK).unwrap(), tls).unwrap();
         let mut tls = client_tls(client_id, server_pin).unwrap();
         if client_allows {
             tls.resumption = Resumption::store(Arc::new(ClientSessionMemoryCache::new(8)));

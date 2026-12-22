@@ -21,6 +21,8 @@ mod agent_launch_transaction;
 #[path = "restored_agent_adoption.rs"]
 mod restored_agent_adoption;
 
+#[path = "remote_relay_process.rs"]
+mod remote_relay_process;
 #[path = "remote_startup.rs"]
 mod remote_startup;
 #[path = "session_update_real.rs"]
