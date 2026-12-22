@@ -3082,6 +3082,9 @@ impl Tab {
     fn resize_whole_tab_locally(&mut self, new_screen_size: Size) -> Result<()> {
         let id = self.id;
         let err_context = move || format!("failed to resize whole tab (id {id})");
+        // At the same size only the tab bar's rows can have changed. That must not move the focus
+        // to the pane the layout names.
+        let preserve_focus = self.size == new_screen_size;
         self.size = new_screen_size;
         // If a tiled pane is fullscreen, exit fullscreen first so that *all*
         // tiled panes (including the currently hidden ones) participate in the
@@ -3123,14 +3126,14 @@ impl Tab {
             // we do this only for floating panes, because the constraint system takes care of the
             // tiled panes
             self.swap_layouts.set_is_floating_damaged();
-            let _ = self.relayout_floating_panes(false);
+            let _ = self.relayout_floating_panes_with_focus(false, preserve_focus);
         }
         if self.auto_layout
             && !self.swap_layouts.is_tiled_damaged()
             && fullscreen_pane_to_restore.is_none()
         {
             self.swap_layouts.set_is_tiled_damaged();
-            let _ = self.relayout_tiled_panes(false);
+            let _ = self.relayout_tiled_panes_with_focus(false, preserve_focus);
         }
         // The screen's ResizeCache flushes once chrome and pane geometry have both settled.
         let rows = self.tab_bar_rows();

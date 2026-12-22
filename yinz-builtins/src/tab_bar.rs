@@ -970,7 +970,17 @@ impl TabBar {
             right: cols - gap.end,
         };
         let active_tile = |budget| (strip.tile)(strip.active, budget);
-        let shortest = active_tile(SHORTEST_NAME).room();
+        // Over several rows, a name above its flags can take less room than a shorter one beside
+        // them.
+        let most = if strip.height > 1 {
+            strip.name_cap
+        } else {
+            SHORTEST_NAME
+        };
+        let shortest = (SHORTEST_NAME..=most)
+            .map(|budget| active_tile(budget).room())
+            .min()
+            .unwrap_or(0);
         let marker = sides.least_beside(shortest, whole);
         let button_room = self.button(strip, strip.count).room();
         let on_right = whole.right >= button_room;

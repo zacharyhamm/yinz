@@ -345,6 +345,166 @@ fn tab_bar_height_follows_the_rows_of_a_viewers_cutout() {
     }
 }
 
+/// The bar's height changes without a new size, so it must leave the focus where it is, even if the
+/// layout names a pane to focus. A new tab gets the height before its first frame.
+#[test]
+fn tab_bar_height_changes_for_a_cutout_keep_the_focused_pane() {
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+    let (sender, _receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    let _server = screen_wired_to_server(&mut screen);
+    let cutout = |rows| {
+        Some(yinz_types::data::CutoutColumns {
+            start: 30,
+            end: 50,
+            rows,
+        })
+    };
+    let second = |index: u32| PaneId::Terminal(TerminalId::new(index * 10 + 2));
+    let open = |screen: &mut Screen, index: u32| {
+        let run = RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("tab-bar")),
+            ..Default::default()
+        });
+        let layout = TiledPaneLayout {
+            children: vec![
+                TiledPaneLayout {
+                    run: Some(Run::Plugin(run.clone())),
+                    split_size: Some(yinz_types::geometry::SplitSize::Fixed(1)),
+                    borderless: Some(true),
+                    ..Default::default()
+                },
+                TiledPaneLayout {
+                    focus: Some(true),
+                    ..Default::default()
+                },
+                TiledPaneLayout::default(),
+            ],
+            ..Default::default()
+        };
+        let id = TabId::new(index as usize);
+        screen
+            .new_tab(id, (vec![], vec![]), None, Some(CLIENT))
+            .unwrap();
+        let terminals = [1, 2].map(|pane| (TerminalId::new(index * 10 + pane), None));
+        screen
+            .apply_layout(
+                layout,
+                vec![],
+                terminals.to_vec(),
+                vec![],
+                HashMap::from([(run, vec![PluginId::new(index)])]),
+                id,
+                true,
+                CLIENT,
+                None,
+            )
+            .unwrap();
+        let tab = screen.core.tabs.get_mut(&id).unwrap();
+        tab.set_pane_selectable(PaneId::Plugin(PluginId::new(index)), false);
+        tab.focus_pane_with_id(second(index), false, false, CLIENT)
+            .unwrap();
+    };
+    let state = |screen: &Screen, index: u32| {
+        let tab = &screen.core.tabs[&TabId::new(index as usize)];
+        let bar = tab.get_pane_with_id(PaneId::Plugin(PluginId::new(index)));
+        let rows = bar.unwrap().position_and_size().rows.as_usize();
+        (rows, tab.get_active_pane_id(CLIENT).unwrap())
+    };
+    open(&mut screen, 1);
+    screen.render_to_clients().unwrap();
+    assert_eq!(state(&screen, 1), (1, second(1)));
+    for rows in [2, 3] {
+        screen.update_top_row_cutout(CLIENT, cutout(rows)).unwrap();
+        screen.render_to_clients().unwrap();
+        assert_eq!(state(&screen, 1), (rows, second(1)));
+    }
+
+    open(&mut screen, 2);
+    assert_eq!(state(&screen, 2), (3, second(2)), "before the first frame");
+    screen.render_to_clients().unwrap();
+    assert_eq!(state(&screen, 2), (3, second(2)));
+
+    // A window that attaches again reports its cutout only after its first frame.
+    screen.remove_client(CLIENT).unwrap();
+    screen.add_client(CLIENT).unwrap();
+    screen
+        .set_client_size(CLIENT, Size { cols: 80, rows: 24 })
+        .unwrap();
+    for (cutout, rows) in [(None, 1), (cutout(3), 3)] {
+        screen.update_top_row_cutout(CLIENT, cutout).unwrap();
+        screen.render_to_clients().unwrap();
+        assert_eq!(state(&screen, 2), (rows, second(2)));
+    }
+}
+
+/// Floating layouts have focus hints of their own.
+#[test]
+fn tab_bar_height_changes_for_a_cutout_keep_the_focused_floating_pane() {
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+    let _server = screen_wired_to_server(&mut screen);
+    let run = RunPluginOrAlias::RunPlugin(RunPlugin {
+        location: RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("tab-bar")),
+        ..Default::default()
+    });
+    let layout = TiledPaneLayout {
+        children: vec![
+            TiledPaneLayout {
+                run: Some(Run::Plugin(run.clone())),
+                split_size: Some(yinz_types::geometry::SplitSize::Fixed(1)),
+                borderless: Some(true),
+                ..Default::default()
+            },
+            TiledPaneLayout::default(),
+        ],
+        ..Default::default()
+    };
+    let hinted = vec![
+        FloatingPaneLayout {
+            focus: Some(true),
+            ..Default::default()
+        },
+        FloatingPaneLayout::default(),
+    ];
+    let id = TabId::new(0);
+    screen
+        .new_tab(id, (vec![], vec![]), None, Some(CLIENT))
+        .unwrap();
+    let floating = [11, 12].map(|pane| (TerminalId::new(pane), None));
+    screen
+        .apply_layout(
+            layout,
+            hinted,
+            vec![(TerminalId::new(1), None)],
+            floating.to_vec(),
+            HashMap::from([(run, vec![PluginId::new(1)])]),
+            id,
+            true,
+            CLIENT,
+            None,
+        )
+        .unwrap();
+    let bar = PaneId::Plugin(PluginId::new(1));
+    let focused = PaneId::Terminal(TerminalId::new(12));
+    let tab = screen.core.tabs.get_mut(&id).unwrap();
+    tab.set_pane_selectable(bar, false);
+    tab.focus_pane_with_id(focused, true, false, CLIENT)
+        .unwrap();
+    for rows in [2, 3] {
+        let cutout = yinz_types::data::CutoutColumns {
+            start: 30,
+            end: 50,
+            rows,
+        };
+        screen.update_top_row_cutout(CLIENT, Some(cutout)).unwrap();
+        screen.render_to_clients().unwrap();
+        let tab = &screen.core.tabs[&id];
+        let height = tab.get_pane_with_id(bar).unwrap().position_and_size().rows;
+        assert_eq!(height.as_usize(), rows);
+        assert_eq!(tab.get_active_pane_id(CLIENT), Some(focused));
+    }
+}
+
 fn grouped_screen() -> Screen {
     let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
     for (id, group) in [(0, 0), (1, 1), (2, 0), (3, 1)] {

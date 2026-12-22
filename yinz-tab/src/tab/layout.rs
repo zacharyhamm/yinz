@@ -163,7 +163,10 @@ impl Tab {
         }
         self.tiled_panes.reapply_pane_frames();
         self.is_pending = false;
-        self.sync_tab_bar_height()?;
+        // The first frame would otherwise lay the tab out again for its viewers' cutouts, after
+        // the buffered instructions and the processes in its panes have seen the first layout.
+        self.sync_cutout_rows()
+            .context("fit a new layout's tab bar to its viewers' cutouts")?;
         self.apply_buffered_instructions().non_fatal();
         self.complete_pending_agent_placements();
         self.refresh_overlay_expansion();
@@ -268,10 +271,24 @@ impl Tab {
         }
     }
     pub(super) fn relayout_floating_panes(&mut self, search_backwards: bool) -> Result<()> {
-        if let Some(layout_candidate) = self
+        self.relayout_floating_panes_with_focus(search_backwards, false)
+    }
+
+    /// `preserve_focus` keeps the focused pane, whatever focus hint the layout has.
+    pub(super) fn relayout_floating_panes_with_focus(
+        &mut self,
+        search_backwards: bool,
+        preserve_focus: bool,
+    ) -> Result<()> {
+        if let Some(mut layout_candidate) = self
             .swap_layouts
             .swap_floating_panes(&self.floating_panes, search_backwards)
         {
+            if preserve_focus {
+                for pane in &mut layout_candidate {
+                    pane.focus = None;
+                }
+            }
             self.layout_applier(None)
                 .apply_floating_panes_layout_to_existing_panes(&layout_candidate)
                 .non_fatal();
@@ -467,7 +484,20 @@ impl Tab {
     }
 
     pub(super) fn relayout_tiled_panes(&mut self, search_backwards: bool) -> Result<()> {
-        let prepared = self.prepare_tiled_swap(None, None, false, search_backwards);
+        self.relayout_tiled_panes_with_focus(search_backwards, false)
+    }
+
+    /// `preserve_focus` keeps every client on its pane, whatever focus hint the layout has. If
+    /// that cannot be, because two clients focus panes of one stack, they share a pane as usual.
+    pub(super) fn relayout_tiled_panes_with_focus(
+        &mut self,
+        search_backwards: bool,
+        preserve_focus: bool,
+    ) -> Result<()> {
+        let mut prepared = self.prepare_tiled_swap(None, None, preserve_focus, search_backwards);
+        if prepared.is_none() && preserve_focus {
+            prepared = self.prepare_tiled_swap(None, None, false, search_backwards);
+        }
         if let Some(candidate) = &prepared
             && self
                 .swap_layouts

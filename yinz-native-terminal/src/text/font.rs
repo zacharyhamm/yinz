@@ -409,8 +409,8 @@ pub struct FontStack {
     shapes: bool,
     metrics: CellMetrics,
     placement: CellPlacement,
-    /// How far ASCII letters and digits reach above and below the baseline, if the regular face
-    /// has outlines for them.
+    /// How far ASCII letters and digits reach above and below the baseline in any style, if the
+    /// primary faces have outlines for them.
     letters: Option<(f32, f32)>,
     context: ScaleContext,
     shaping: ShapeContext,
@@ -530,8 +530,8 @@ impl FontStack {
         );
         stack.metrics = metrics;
         stack.placement = placement;
-        stack.letters = stack.measure_letters();
         stack.styled = stack.requested_styles(options);
+        stack.letters = stack.measure_letters();
         stack.report_unprovided_features(&options.features);
         Ok(stack)
     }
@@ -589,6 +589,9 @@ impl FontStack {
             })
         });
         let style_changed = old_styled != self.styled;
+        if style_changed {
+            self.letters = self.measure_letters();
+        }
         if old_metrics.width != metrics.width || style_changed {
             // Runs include cell-relative offsets; clusters are shaped at natural size.
             self.shaped
@@ -647,15 +650,33 @@ impl FontStack {
         }
     }
 
+    /// Measures every style's face: tab titles are bold, and a bold face can reach higher than
+    /// the regular one.
     fn measure_letters(&mut self) -> Option<(f32, f32)> {
-        let regular = self.primary[0].0;
-        let font = self.faces[regular];
+        let mut faces = [
+            FaceStyle::Regular,
+            FaceStyle::Bold,
+            FaceStyle::Italic,
+            FaceStyle::BoldItalic,
+        ]
+        .map(|style| self.primary_of(style).0)
+        .to_vec();
+        faces.sort_unstable();
+        faces.dedup();
+        faces
+            .into_iter()
+            .filter_map(|index| self.measure_letters_of(index))
+            .reduce(farthest)
+    }
+
+    fn measure_letters_of(&mut self, index: usize) -> Option<(f32, f32)> {
+        let font = self.faces[index];
         let mut scaler = self
             .context
             .builder(font)
             .size(self.size)
             .hint(false)
-            .normalized_coords(self.coords[regular].iter())
+            .normalized_coords(self.coords[index].iter())
             .build();
         let charmap = font.charmap();
         ('0'..='9')
@@ -665,7 +686,7 @@ impl FontStack {
             .map(|outline| outline.bounds())
             .filter(|bounds| !bounds.is_empty())
             .map(|bounds| (bounds.max.y, -bounds.min.y))
-            .reduce(|(above, below), (up, down)| (above.max(up), below.max(down)))
+            .reduce(farthest)
     }
 
     pub fn shapes_runs(&self) -> bool {
@@ -684,6 +705,11 @@ impl FontStack {
             _ => self.primary[style.index()],
         }
     }
+}
+
+/// The larger reach in each direction.
+fn farthest((above, below): (f32, f32), (up, down): (f32, f32)) -> (f32, f32) {
+    (above.max(up), below.max(down))
 }
 
 fn derive_metrics(

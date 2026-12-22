@@ -2119,6 +2119,30 @@ fn cutout_keeps_the_wider_marker_if_only_that_one_fits() {
     assert!(row.contains("+4 →"), "{row}");
 }
 
+/// The active name fits on the narrow side only above its flags, not shortened beside them.
+#[test]
+fn cutout_rows_keep_an_overflow_marker_beside_a_wrapped_name_with_flags() {
+    for (hostname, rows, columns, gap, count) in [
+        ("a-long-hostname", 3, 63, 21..40, 2),
+        ("zeus", 2, 68, 21..45, 6),
+    ] {
+        let mut bar = Bar::on(hostname);
+        bar.mode(&tall_cutout(gap.start, gap.end, rows));
+        let mut tabs: Vec<_> = (0..count)
+            .map(|index| tab(index, "payments worker", index == 0))
+            .collect();
+        tabs[0].is_fullscreen_active = true;
+        tabs[0].has_bell_notification = true;
+        bar.tabs(&tabs);
+        let drawn = bar.render(rows, columns);
+        assert!(bar.drawn(Target::Tab(0)), "{drawn:?}");
+        assert!(
+            (1..count).any(|index| bar.drawn(Target::Tab(index))),
+            "{drawn:?}"
+        );
+    }
+}
+
 /// The new tab is often the last one, after others with long titles.
 #[test]
 fn cutout_does_not_leave_the_right_side_empty_beside_a_short_last_tab() {
