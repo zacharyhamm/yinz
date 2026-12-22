@@ -162,3 +162,85 @@ fn source_retry_keeps_pinned_targets_after_a_client_disconnects() {
         .to_string()
         .contains("unbuilt source target"));
 }
+
+/// Both answers `pin` reads grow with the user's session and with the workspace. Each is one JSON
+/// document, so keeping only its last 64 KiB leaves nothing that parses.
+// `pin` refuses every other platform.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn pinning_reads_project_lists_and_package_metadata_over_64_kib() {
+    const PADDING: usize = 100 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("main");
+    fs::create_dir(&main).unwrap();
+    repository(&main);
+    let description = "d".repeat(PADDING);
+    fs::write(
+        main.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"yinz\"\nversion = \"1.2.3\"\nedition = \"2021\"\n\
+             description = \"{description}\"\n\n[lib]\npath = \"lib.rs\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        main.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"yinz\"\nversion = \"1.2.3\"\n",
+    )
+    .unwrap();
+    fs::write(main.join("lib.rs"), "").unwrap();
+    git(&main, &["add", "."]).unwrap();
+    git(&main, &["commit", "-m", "package"]).unwrap();
+
+    // The live panes come before the projects, as in the real reply.
+    let list = directory.path().join("projects.json");
+    let reply = format!(
+        "{{\"live\":{},\"projects\":{}}}",
+        serde_json::json!({"panes": [{"command": "c".repeat(PADDING)}]}),
+        serde_json::json!([{
+            "name": "yinz",
+            "root": main,
+            "remote": "git@github.com:zacharyhamm/yinz.git",
+        }]),
+    );
+    fs::write(&list, reply).unwrap();
+    let executable = directory.path().join("yinz");
+    yinz_test_support::write_warm_script(
+        &executable,
+        &format!(
+            "case \"$*\" in *'action project-list') cat '{}' ;; *) exit 1 ;; esac",
+            list.display()
+        ),
+    );
+    let store = Store::open_with_source(
+        &directory.path().join("session"),
+        &directory.path().join("data"),
+        &uuid::Uuid::new_v4().to_string(),
+        true,
+    )
+    .unwrap();
+    let inventory = Inventory {
+        session: "session".into(),
+        server_pid: std::process::id(),
+        server_instance: "source".into(),
+        executable,
+        running_version: "1.0.0".into(),
+        running_binary_sha256: None,
+        assets: Default::default(),
+        configuration: serde_json::json!({}),
+        themes: None,
+        clients: vec![],
+    };
+
+    let record = pin(&store, &inventory).unwrap();
+
+    assert_eq!(record.version, "1.2.3");
+    assert_eq!(record.repository, main.canonicalize().unwrap());
+    assert_eq!(
+        record.commit,
+        git(&main, &["rev-parse", "HEAD"]).unwrap().trim()
+    );
+}

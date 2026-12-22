@@ -40,8 +40,10 @@ pub(super) struct BuildRecord {
     pane_closed: bool,
 }
 
+/// Callers parse the whole reply. `project-list`, `list-panes` and `cargo metadata` all pass
+/// 64 KiB in ordinary use, so stdout must not be cut to its tail as `bootstrap_output` does.
 fn output(command: &mut Command) -> Result<Vec<u8>> {
-    let output = yinz_process::ssh::bootstrap_output(command, Duration::from_secs(30), None)
+    let output = yinz_process::ssh::response_output(command, Duration::from_secs(30), None)
         .context("run source-update inspection")?;
     anyhow::ensure!(
         output.status.success(),
