@@ -12,9 +12,9 @@ workspace = true
 agent-proto = { path = "../default-plugins/agent-proto" }
 nucleo-matcher = "0.3.1"
 unicode-width = { workspace = true }
-yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.46" }
+yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.47" }
 yinz-errors = { workspace = true }
-yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.46" }
+yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.47" }
 yinz-tile-markdown = { path = "../yinz-tile-markdown" }
 yinz-types = { workspace = true }
 
