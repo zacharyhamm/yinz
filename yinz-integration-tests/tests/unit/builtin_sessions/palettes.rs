@@ -380,7 +380,16 @@ exec /bin/sh
                 s.text("project");
                 let picker = "Ctrl+Enter: select folder";
                 for key in ["Esc", "Ctrl Enter"] {
-                    s.key("Ctrl f");
+                    // A closed picker leaves the screen before its result reaches the wizard,
+                    // which ignores keys until then. Repeats are harmless: the wizard ignores
+                    // them while a picker is open, and the picker has no Ctrl f binding.
+                    s.until(picker, || {
+                        let open = s.screen().contains(picker);
+                        if !open {
+                            s.key("Ctrl f");
+                        }
+                        open
+                    });
                     s.view(&[picker, &format!("{home}/project")], &[]);
                     s.key(key);
                     s.gone(picker);

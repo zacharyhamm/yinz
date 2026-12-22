@@ -1752,8 +1752,9 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
     let completed = Watched::new(None);
     // Source transfer carries the much larger debug executable through the
     // production bounded request path; this test measures correctness, not speed.
-    // About 1,000 chunks at 200 ms each took 203 seconds on an otherwise idle test run.
-    let worker_timeout = Duration::from_secs(if from_source { 420 } else { 180 });
+    // About 1,000 chunks at 200 ms each took 203 seconds on an otherwise idle test run, and
+    // more than 420 beside a full one.
+    let worker_timeout = Duration::from_secs(if from_source { 600 } else { 180 });
     let status = std::thread::scope(|scope| {
         let completed = &completed;
         let child = &mut child;
