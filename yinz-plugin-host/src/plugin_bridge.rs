@@ -6,8 +6,8 @@ pub use lifecycle::{handle_plugin_crash, LoadingContext};
 
 use super::{PinnedExecutor, PluginId, PluginInstruction};
 use crate::pipes::{
-    apply_pipe_message_to_plugin, pipes_to_block_or_unblock, report_pipe_changes, PendingPipes,
-    PipeOutcomes,
+    apply_pipe_message_to_plugin, pipes_to_block_or_unblock, report_pipe_changes, CallReply,
+    PendingPipes, PipeOutcomes,
 };
 use crate::plugin_loader::PluginLoader;
 use crate::plugin_map::{
@@ -81,6 +81,9 @@ pub(crate) enum EventOrPipeMessage {
     ),
 }
 
+/// How often a plugin that holds a command call is checked for having exited.
+const HELD_CALL_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
 struct AttachmentCache {
     // A rejected staged peer cannot render over its private progress.
     showing_build: bool,
@@ -138,6 +141,8 @@ pub(crate) struct CachedPipeRoute {
     load: u64,
     // Replay narrows even a broadcast to one destination.
     directed: bool,
+    // The client a CLI pipe acts for if replay finds that it is a command call.
+    origin: Option<ClientId>,
 }
 struct PipeDelivery {
     directed: bool,
@@ -264,6 +269,8 @@ pub struct PluginBridge {
     server_session: crate::ServerSession,
     default_shell: Option<TerminalAction>,
     pending_pipes: PendingPipes,
+    /// Instances with a liveness check under way because they hold a command call.
+    call_checks: HashSet<(PluginId, PluginInstanceId)>,
     layout_dir: Option<PathBuf>,
     user_plugin_dir: Option<PathBuf>,
     pub(crate) site_plugin_dir: Option<PathBuf>,
@@ -477,6 +484,7 @@ impl PluginBridge {
             server_session,
             default_shell,
             pending_pipes: Default::default(),
+            call_checks: Default::default(),
             layout_dir,
             user_plugin_dir,
             site_plugin_dir: None,
@@ -1618,6 +1626,7 @@ impl PluginBridge {
             Some(id),
             None,
             Some(actor),
+            None,
             pipe,
             None,
             &mut deliveries,
@@ -1636,6 +1645,9 @@ impl PluginBridge {
     ) -> Result<()> {
         self.pipe_with_origin(messages, shutdown_sender, notification_end, None)
     }
+
+    /// `origin` is the client that caused the messages. For a CLI pipe it also means that the
+    /// message can be a command call.
     pub(crate) fn pipe_with_origin(
         &mut self,
         messages: Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)>,
@@ -1670,11 +1682,13 @@ impl PluginBridge {
                 client = Some(actor);
                 message.payload = Some(actor.to_string());
             }
+            let origin = origin.filter(|_| request.is_some());
             self.admit_pipe(
                 trusted,
                 plugin,
                 None,
                 client,
+                origin,
                 message,
                 request,
                 &mut deliveries,
@@ -1693,6 +1707,7 @@ impl PluginBridge {
         plugin: Option<PluginId>,
         replay: Option<CachedPipeRoute>,
         client: Option<ClientId>,
+        origin: Option<ClientId>,
         message: PipeMessage,
         request: Option<PipeRequestId>,
         deliveries: &mut Vec<PipeDelivery>,
@@ -1741,8 +1756,20 @@ impl PluginBridge {
                 continue;
             }
             admitted = true;
+            let mut message = message.clone();
+            let mut acting = client;
             if let Some(request) = request {
-                self.pending_pipes.processing(request, id, instance_id);
+                // Decided only at live delivery: a cached message waits until loading has
+                // registered the names.
+                if let Some(origin) = origin
+                    && yinz_types::plugin_commands::owner(&message.name) == Some(id)
+                {
+                    let call = self.pending_pipes.processing_call(request, id, instance_id);
+                    message.call = Some(call);
+                    acting = Some(origin).filter(|client| self.client_is_connected(client));
+                } else {
+                    self.pending_pipes.processing(request, id, instance_id);
+                }
             }
             deliveries.push(PipeDelivery {
                 directed,
@@ -1750,7 +1777,7 @@ impl PluginBridge {
                 instance_id,
                 instance,
                 client: if shared {
-                    client.unwrap_or(owner)
+                    acting.unwrap_or(owner)
                 } else {
                     owner
                 },
@@ -1759,7 +1786,7 @@ impl PluginBridge {
                 } else {
                     vec![owner]
                 },
-                message: message.clone(),
+                message,
                 request,
             });
         }
@@ -1791,6 +1818,7 @@ impl PluginBridge {
                             trusted,
                             load: cache.ticket,
                             directed,
+                            origin,
                         },
                     ),
                 ));
@@ -1826,6 +1854,7 @@ impl PluginBridge {
                     load,
                     directed,
                     trusted,
+                    origin,
                 },
             ));
         }
@@ -2825,11 +2854,13 @@ impl PluginBridge {
                     );
                     let mut deliveries = vec![];
                     let load = route.load;
+                    let origin = route.origin;
                     let admitted = self.admit_pipe(
                         route.trusted,
                         Some(plugin_id),
                         Some(route),
                         client,
+                        origin,
                         message,
                         request,
                         &mut deliveries,
@@ -3572,6 +3603,7 @@ impl PluginBridge {
                 map.prune_client_configuration(client);
             }
         }
+        self.call_checks.remove(&(plugin, instance));
         self.pending_pipes.retire(
             plugin,
             instance,
@@ -3582,9 +3614,100 @@ impl PluginBridge {
 
     pub fn update_cli_pipe_state(&mut self, completions: Vec<PipeCompletion>) -> PipeOutcomes {
         for completion in completions {
+            let owner = (completion.plugin_id, completion.instance_id);
             self.pending_pipes.complete(completion);
+            if !self.call_checks.contains(&owner) {
+                self.check_held_call(owner.0, owner.1);
+            }
         }
         self.pending_pipes.take_ready()
+    }
+
+    /// Apply a plugin's answer to a command call. The caller gets the text before its pipe is
+    /// released.
+    pub(crate) fn reply_to_call(
+        &mut self,
+        plugin: PluginId,
+        instance: PluginInstanceId,
+        call: &str,
+        result: Result<String, String>,
+    ) {
+        match self.pending_pipes.reply(plugin, instance, call, result) {
+            CallReply::Output { stream, text } => self
+                .senders
+                .send_to_server(ServerInstruction::CliPipeOutput(stream, text))
+                .context("failed to send a command's reply")
+                .non_fatal(),
+            CallReply::Failed => {},
+            CallReply::Ignored => {
+                let call: String = call.chars().take(64).collect();
+                log::warn!(
+                    "ignored a reply from plugin {plugin} to call {call:?}, which it does not have"
+                );
+            },
+        }
+        self.finish_pipe_requests();
+    }
+
+    /// While an instance holds a command call, look at its process on its own executor thread
+    /// every [`HELD_CALL_CHECK_INTERVAL`]. Nothing else notices a parent that exits between host
+    /// calls. A dead process takes the ordinary crash path, which retires the call. At most one
+    /// check per instance is outstanding: the finished job schedules the next one.
+    pub(crate) fn check_held_call(&mut self, plugin: PluginId, instance_id: PluginInstanceId) {
+        let scheduled = self.pending_pipes.holds_call(plugin, instance_id)
+            && self.plugin_executor.execute_for_plugin_tagged(
+                plugin,
+                "check_held_call",
+                false,
+                move |senders, map, _| {
+                    let instance = map
+                        .lock()
+                        .unwrap()
+                        .pipe_instances()
+                        .into_iter()
+                        .find(|(_, id)| *id == instance_id)
+                        .map(|((_, _, instance, _), _)| instance);
+                    // Retirement of an instance that is gone or unavailable ends the call.
+                    let Some(instance) = instance else {
+                        return;
+                    };
+                    let mut running = instance.lock().unwrap();
+                    if running.is_unavailable() {
+                        return;
+                    }
+                    if let Err(error) = running.check_running() {
+                        // Its host stopped it on purpose; disposal is already on its way.
+                        if running.is_disposed() {
+                            return;
+                        }
+                        running.mark_failed();
+                        let generation = running.generation();
+                        drop(running);
+                        handle_plugin_crash(
+                            plugin,
+                            generation,
+                            Some(instance_id),
+                            format!("{error:#}"),
+                            senders,
+                        );
+                        return;
+                    }
+                    drop(running);
+                    yinz_bus::global_async_runtime::get_tokio_runtime().spawn(async move {
+                        tokio::time::sleep(HELD_CALL_CHECK_INTERVAL).await;
+                        // The session can end while this waits.
+                        let _ = senders.send_to_plugin(PluginInstruction::CheckHeldCall {
+                            plugin_id: plugin,
+                            instance_id,
+                        });
+                    });
+                },
+            );
+        if scheduled {
+            self.call_checks.insert((plugin, instance_id));
+        } else {
+            self.call_checks.remove(&(plugin, instance_id));
+        }
     }
     fn message_is_directed_at_plugin(
         message_pid: Option<PluginId>,

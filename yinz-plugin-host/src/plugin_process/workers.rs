@@ -5,15 +5,6 @@ use crate::background_worker::Message;
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 
-fn check_running(plugin: &PluginProcess) -> Result<()> {
-    RUNTIMES.with_borrow(|runtimes| {
-        runtimes
-            .get(&plugin.generation())
-            .context("missing worker runtime")?
-            .check_running()
-    })
-}
-
 pub(crate) fn run(
     name: &str,
     spec: RunnerSpec,
@@ -54,7 +45,7 @@ pub(crate) fn run(
             }
             // Check elapsed time even on a continuously readable inbox.
             if Instant::now() >= next_probe {
-                check_running(&plugin)?;
+                plugin.check_running()?;
                 next_probe = Instant::now() + Duration::from_millis(100);
             }
             match receiver.recv_timeout(next_probe.saturating_duration_since(Instant::now())) {

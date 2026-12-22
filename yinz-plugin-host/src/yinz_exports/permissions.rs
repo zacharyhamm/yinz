@@ -269,6 +269,8 @@ pub(super) fn command_permission(kind: CommandType) -> Option<PermissionType> {
         CommandType::PostMessageTo | CommandType::PostMessageToPlugin => return None,
         // Names that route other senders' messages to this plugin. It gains no reach of its own.
         CommandType::SetCommands => return None,
+        // It can only answer a call the host handed to this instance.
+        CommandType::ReplyToCall => return None,
         // Listing and watching the assigned host root are part of the baseline capability.
         // Changing that root requires `ChangeHostFolder`, below.
         CommandType::ScanHostFolder | CommandType::WatchFilesystem => return None,

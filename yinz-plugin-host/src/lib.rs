@@ -1498,6 +1498,7 @@ pub fn plugin_thread_main(
                 cwd,
                 skip_cache,
                 cli_client_id,
+                target_client_id,
                 source_pane_id,
             } => {
                 let should_float = floating.unwrap_or(true);
@@ -1618,7 +1619,13 @@ pub fn plugin_thread_main(
                 for (_, _, message) in pipe_messages.iter_mut() {
                     message.pane_id = source_pane_id;
                 }
-                plugin_bridge.pipe_messages(pipe_messages, shutdown_send.clone(), None)?;
+                // The end-of-input message is never a command call.
+                plugin_bridge.pipe_with_origin(
+                    pipe_messages,
+                    shutdown_send.clone(),
+                    None,
+                    (!is_eof).then_some(target_client_id),
+                )?;
             },
             PluginInstruction::CompactToggle {
                 dismiss_only,
@@ -1853,6 +1860,16 @@ pub fn plugin_thread_main(
                 let outcomes = plugin_bridge.update_cli_pipe_state(vec![completion]);
                 plugin_bridge.send_pipe_outcomes(outcomes);
             },
+            PluginInstruction::ReplyToCall {
+                plugin_id,
+                instance_id,
+                call,
+                result,
+            } => plugin_bridge.reply_to_call(plugin_id, instance_id, &call, result),
+            PluginInstruction::CheckHeldCall {
+                plugin_id,
+                instance_id,
+            } => plugin_bridge.check_held_call(plugin_id, instance_id),
             PluginInstruction::ReleasePluginInstancePipes(plugin_id, instance_id) => {
                 plugin_bridge.cancel_permission_requests(plugin_id, Some(instance_id));
                 let outcomes = plugin_bridge.release_plugin_instance_pipes(plugin_id, instance_id);

@@ -234,6 +234,29 @@ fn set_commands(
     yinz_types::plugin_commands::set(commands, generation, env.plugin_id).map_err(|e| anyhow!(e))
 }
 
+/// The longest reply to a command call: half an IPC frame leaves room for its encoding.
+pub(crate) const MAX_CALL_REPLY_BYTES: usize = yinz_ipc::ipc::MAX_IPC_FRAME_LEN / 2;
+
+/// Pass on a reply to a command call. The plugin thread knows which instance has the call, so
+/// the identity comes from the environment and never from the plugin.
+fn reply_to_call(env: &PluginEnv, call: String, result: Result<String, String>) -> Result<()> {
+    let (Ok(text) | Err(text)) = &result;
+    // The caller would never receive a larger one, and would keep waiting for it.
+    anyhow::ensure!(
+        text.len() <= MAX_CALL_REPLY_BYTES,
+        "The reply is {} bytes, over the {MAX_CALL_REPLY_BYTES} byte limit",
+        text.len()
+    );
+    env.senders
+        .send_to_plugin(PluginInstruction::ReplyToCall {
+            plugin_id: env.plugin_id,
+            instance_id: env.instance_id,
+            call,
+            result,
+        })
+        .context("failed to send a command's reply")
+}
+
 /// Run one host command on behalf of a plugin, after checking that the plugin is permitted to.
 ///
 /// This is the complete host capability surface. The runtime decodes a typed command,
@@ -371,6 +394,10 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             },
             PluginCommand::SetCommands(commands) => {
                 set_commands(env, commands).map_err(guest_error)?;
+                return granted(&kind, TypedReply::Unit(()));
+            },
+            PluginCommand::ReplyToCall { call, result } => {
+                reply_to_call(env, call, result).map_err(guest_error)?;
                 return granted(&kind, TypedReply::Unit(()));
             },
             PluginCommand::ResolveProject { directory } => {

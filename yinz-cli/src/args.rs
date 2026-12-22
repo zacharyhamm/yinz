@@ -279,6 +279,13 @@ pub enum Plugins {
         #[clap(long, requires = "running")]
         json: bool,
     },
+    /// Call a command that a running plugin registered, and print its reply.
+    /// `plugins list --running --json` shows the commands. Waits up to 30 seconds.
+    /// Put `--` before a payload that starts with a hyphen.
+    Call {
+        name: String,
+        payload: Option<String>,
+    },
     /// Start a plugin in the background, reusing an existing identity without changing focus.
     Start {
         name: String,

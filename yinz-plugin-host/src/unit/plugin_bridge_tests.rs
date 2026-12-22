@@ -279,6 +279,18 @@ impl TestBridge {
                 PluginInstruction::ReleasePluginInstancePipes(plugin, instance) => {
                     outcomes.extend(self.bridge.release_plugin_instance_pipes(plugin, instance))
                 },
+                PluginInstruction::ReplyToCall {
+                    plugin_id,
+                    instance_id,
+                    call,
+                    result,
+                } => self
+                    .bridge
+                    .reply_to_call(plugin_id, instance_id, &call, result),
+                PluginInstruction::CheckHeldCall {
+                    plugin_id,
+                    instance_id,
+                } => self.bridge.check_held_call(plugin_id, instance_id),
                 _ => {},
             }
         }
@@ -2421,6 +2433,7 @@ fn cli_pipe_after_queued_rekey(outcome: &str, cached: bool) {
                     args: BTreeMap::new(),
                     is_private: true,
                     pane_id: None,
+                    call: None,
                 },
             )],
             shutdown.clone(),

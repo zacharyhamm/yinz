@@ -6,6 +6,7 @@ use yinz_types::internal_ids::{PluginId, TabId};
 
 const FIRST: ClientId = ClientId::new(1);
 const SECOND: ClientId = ClientId::new(2);
+const CLI: ClientId = ClientId::new(9);
 const OWNER: PluginId = PluginId::new(0);
 const OBSERVER: PluginId = PluginId::new(1);
 
@@ -107,12 +108,24 @@ impl Session {
     }
 
     fn cli(&self, pipe: &str, name: &str, plugin: Option<String>) {
+        self.cli_for(FIRST, pipe, name, plugin, false);
+    }
+
+    /// A CLI pipe message that acts for `target`.
+    fn cli_for(
+        &self,
+        target: ClientId,
+        pipe: &str,
+        name: &str,
+        plugin: Option<String>,
+        is_eof: bool,
+    ) {
         self.send(PluginInstruction::CliPipe {
             focus_plugin: false,
             pipe_id: pipe.into(),
             name: name.into(),
-            payload: Some("cli".into()),
-            is_eof: false,
+            payload: (!is_eof).then(|| "cli".into()),
+            is_eof,
             configuration: plugin.as_ref().map(|_| shared()),
             plugin,
             args: None,
@@ -121,7 +134,8 @@ impl Session {
             pane_title: None,
             cwd: None,
             skip_cache: false,
-            cli_client_id: ClientId::new(9),
+            cli_client_id: CLI,
+            target_client_id: target,
             source_pane_id: None,
         });
     }
@@ -285,4 +299,107 @@ fn named_command_routing_leaves_other_messages_unchanged() {
             "{observer:?}"
         );
     }
+}
+
+/// The lines a plugin's peer logged that start with `prefix`.
+fn logged(dir: &Path, prefix: &str) -> Vec<String> {
+    std::fs::read_to_string(dir.join("calls"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix(prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn named_command_call_acts_for_the_client_routing_chose() {
+    let session = Session::new();
+    let by_id = |id: PluginId| Some(format!("plugin_{id}"));
+    // The first client owns the instance. With nobody attached, routing names the CLI connection.
+    let calls = [
+        (SECOND, "by-name", None, SECOND),
+        (SECOND, "by-id", by_id(OWNER), SECOND),
+        (CLI, "detached", by_id(OWNER), FIRST),
+    ];
+    let count = calls.len();
+    for (target, pipe, plugin, actor) in calls {
+        assert_eq!(
+            session.delivered(|s| s.cli_for(target, pipe, "pr.open", plugin, false)),
+            [line("pr.open", true, actor, "cli"), vec![]]
+        );
+    }
+    assert_eq!(logged(&session.owner, "call ").len(), count);
+
+    // None of these is a call, and none acts for the target.
+    assert_eq!(
+        session.delivered(|s| s.cli_for(SECOND, "unknown", "pr.unknown", None, false))[0],
+        line("pr.unknown", false, FIRST, "cli")
+    );
+    assert_eq!(
+        session.delivered(|s| s.cli_for(SECOND, "other", "pr.open", by_id(OBSERVER), false))[1],
+        line("pr.open", true, FIRST, "cli")
+    );
+    assert_eq!(
+        session.delivered(|s| s.cli_for(SECOND, "by-name", "pr.open", None, true))[0],
+        [format!("pr.open private=true actor={FIRST} payload=null")]
+    );
+    session.key(SECOND, "pr.open", None, None);
+    session.message("pr.open", None, None);
+    session.settle();
+    assert_eq!(logged(&session.owner, "call ").len(), count);
+    assert!(logged(&session.observer, "call ").is_empty());
+}
+
+/// Nothing is sent to the provider after it exits, so only the host's own check can notice.
+#[test]
+#[serial(plugin_tests)]
+fn named_command_call_stops_when_the_idle_provider_exits() {
+    let session = Session::new();
+    session.cli("held", "pr.open", None);
+    // The marker is answered after the call's hook returned, so no host call is in flight.
+    session.settle();
+    assert_eq!(logged(&session.owner, "call ").len(), 1);
+    let before = std::fs::read_to_string(session.owner.join("calls")).unwrap();
+    assert!(
+        before.lines().last().unwrap().starts_with("piped marker "),
+        "{before}"
+    );
+    let outcomes = |log: &Vec<ServerInstruction>| -> Vec<String> {
+        log.iter()
+            .filter_map(|i| match i {
+                ServerInstruction::CliPipeError(name, error) if name == "held" => {
+                    Some(error.clone())
+                },
+                ServerInstruction::CliPipeOutput(name, _)
+                | ServerInstruction::UnblockCliPipeInput(name)
+                    if name == "held" =>
+                {
+                    panic!("the held call was released")
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(outcomes(&session.server.lock()).is_empty());
+    let pid: i32 = logged(&session.owner, "pid ")[0].parse().unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    let error = session
+        .server
+        .wait_until("the held call stops", default_timeout(), |log| {
+            outcomes(log).pop()
+        });
+    assert!(
+        error.starts_with("stopped: ") && error.ends_with("the outcome is unknown"),
+        "{error}"
+    );
+    assert_eq!(outcomes(&session.server.lock()).len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(session.owner.join("calls")).unwrap(),
+        before
+    );
 }

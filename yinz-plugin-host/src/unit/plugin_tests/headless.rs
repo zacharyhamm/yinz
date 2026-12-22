@@ -1076,6 +1076,7 @@ impl Path {
                 cwd: None,
                 skip_cache: false,
                 cli_client_id: ClientId::new(5),
+                target_client_id: ClientId::new(5),
                 source_pane_id: None,
             }),
             Path::KeybindPipe => send(PluginInstruction::KeybindPipe {

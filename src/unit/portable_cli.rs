@@ -209,6 +209,7 @@ fn plugins_docs_navigation_and_skill_commands() {
             format!("start {panel}"),
             "list --running --json".to_owned(),
             format!("stop {panel}"),
+            "call pr.open '{}'".to_owned(),
         ]
     );
     let mut commands = 0;
@@ -219,7 +220,7 @@ fn plugins_docs_navigation_and_skill_commands() {
         assert!(out.status.success(), "{line}: {out:?}");
         commands += 1;
     }
-    assert_eq!(commands, 14);
+    assert_eq!(commands, 15);
 }
 
 #[test]

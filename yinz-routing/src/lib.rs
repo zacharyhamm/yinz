@@ -1879,6 +1879,7 @@ pub fn route_action_with_key_origin(
                         pane_title,
                         skip_cache,
                         cli_client_id: cli_client_id.unwrap_or(client_id),
+                        target_client_id: client_id,
                         source_pane_id: pane_id,
                     })
                     .with_context(err_context)?;

@@ -137,3 +137,29 @@ fn removal_is_by_generation() {
     assert_eq!(names(plugin), ["gone.new"]);
     assert!(unregister_owner(141));
 }
+
+#[test]
+fn a_pipe_message_carries_a_call_only_when_it_has_one() {
+    use crate::data::{PipeMessage, PipeSource};
+    let mut message = PipeMessage::new(
+        PipeSource::Cli("pipe".into()),
+        "pr.open",
+        &None,
+        &None,
+        true,
+    );
+    // What a host without calls sends, and what an ordinary message still looks like.
+    let plain = serde_json::to_value(&message).unwrap();
+    assert!(plain.get("call").is_none(), "{plain}");
+    assert_eq!(
+        serde_json::from_value::<PipeMessage>(plain).unwrap(),
+        message
+    );
+    message.call = Some("7".into());
+    let call = serde_json::to_value(&message).unwrap();
+    assert_eq!(call["call"], "7");
+    assert_eq!(
+        serde_json::from_value::<PipeMessage>(call).unwrap(),
+        message
+    );
+}

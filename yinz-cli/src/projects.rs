@@ -2,7 +2,7 @@
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use yinz_types::input::actions::Action;
+use yinz_types::{input::actions::Action, internal_ids::PluginId};
 
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
 #[serde(tag = "op", content = "args", rename_all = "snake_case")]
@@ -50,12 +50,21 @@ impl Projects {
 }
 
 pub fn pipe_action(name: &str, request: Value) -> Action {
+    cli_pipe(name, Some(request.to_string()), None)
+}
+
+/// A call of the command `name`, addressed to the plugin that registered it.
+pub fn call_action(name: &str, payload: Option<String>, owner: PluginId) -> Action {
+    cli_pipe(name, payload, Some(format!("plugin_{owner}")))
+}
+
+fn cli_pipe(name: &str, payload: Option<String>, plugin: Option<String>) -> Action {
     Action::CliPipe {
         focus_plugin: false,
         pipe_id: uuid::Uuid::new_v4().to_string(),
         name: Some(name.into()),
-        payload: Some(request.to_string()),
-        plugin: None,
+        payload,
+        plugin,
         args: None,
         configuration: None,
         launch_new: false,

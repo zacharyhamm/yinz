@@ -25,6 +25,37 @@ struct PendingPipe {
     callbacks: HashSet<Owner>,
     holds: HashSet<Owner>,
     failure: Option<String>,
+    /// The recipient whose reply the caller waits for, until it replies, unblocks or stops.
+    call: Option<Owner>,
+}
+
+/// What a plugin's reply to a command call did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CallReply {
+    /// The text to print on this stream before the pipe is released.
+    Output { stream: String, text: String },
+    /// The failure is recorded as the outcome of the pipe.
+    Failed,
+    /// This instance has no such call: the reply is late, repeated or foreign.
+    Ignored,
+}
+
+/// The outcome of a delivered call whose provider went away without replying.
+fn stopped(reason: &str) -> String {
+    format!("stopped: {reason}; the outcome is unknown")
+}
+
+impl PendingPipe {
+    /// Record why `owner` finished. If it had the call, its caller learns that the provider
+    /// stopped.
+    fn owner_failed(&mut self, owner: Owner, error: &str) {
+        let error = if self.call.take_if(|call| *call == owner).is_some() {
+            stopped(error)
+        } else {
+            error.to_owned()
+        };
+        self.failure.get_or_insert(error);
+    }
 }
 
 impl PendingPipes {
@@ -49,6 +80,61 @@ impl PendingPipes {
         if let Some(pipe) = self.requests.get_mut(&request) {
             pipe.callbacks.insert((plugin, instance));
         }
+    }
+
+    /// Register a delivery that must be answered with a reply, and return the call's ID.
+    pub fn processing_call(
+        &mut self,
+        request: PipeRequestId,
+        plugin: PluginId,
+        instance: PluginInstanceId,
+    ) -> String {
+        self.processing(request, plugin, instance);
+        if let Some(pipe) = self.requests.get_mut(&request) {
+            pipe.call = Some((plugin, instance));
+        }
+        request.to_string()
+    }
+
+    /// Accept a reply only from the instance that still has the call. It ends that instance's
+    /// part in the pipe, so nothing it does later can change the outcome.
+    pub fn reply(
+        &mut self,
+        plugin: PluginId,
+        instance: PluginInstanceId,
+        call: &str,
+        result: Result<String, String>,
+    ) -> CallReply {
+        let owner = (plugin, instance);
+        let Some(pipe) = call
+            .parse::<PipeRequestId>()
+            .ok()
+            .and_then(|request| self.requests.get_mut(&request))
+            .filter(|pipe| pipe.call == Some(owner))
+        else {
+            return CallReply::Ignored;
+        };
+        pipe.call = None;
+        pipe.callbacks.remove(&owner);
+        pipe.holds.remove(&owner);
+        match result {
+            Ok(text) => CallReply::Output {
+                stream: pipe.stream.clone(),
+                text,
+            },
+            Err(reason) => {
+                pipe.failure.get_or_insert(format!("failed: {reason}"));
+                CallReply::Failed
+            },
+        }
+    }
+
+    /// Whether this instance returned from a call's callback and still owes the reply.
+    pub fn holds_call(&self, plugin: PluginId, instance: PluginInstanceId) -> bool {
+        let owner = (plugin, instance);
+        self.requests
+            .values()
+            .any(|pipe| pipe.call == Some(owner) && pipe.holds.contains(&owner))
     }
 
     pub fn cache(&mut self, request: PipeRequestId, plugin: PluginId, load: u64) {
@@ -90,6 +176,8 @@ impl PendingPipes {
                     },
                     PipeStateChange::Unblock => {
                         pipe.holds.remove(&owner);
+                        // The provider ends its call without a reply.
+                        pipe.call.take_if(|call| *call == owner);
                     },
                     _ => {},
                 }
@@ -98,10 +186,18 @@ impl PendingPipes {
         if let Some((request, result)) = completion.callback
             && let Some(pipe) = self.requests.get_mut(&request)
             && pipe.callbacks.remove(&owner)
-            && let Err(error) = result
         {
-            pipe.holds.remove(&owner);
-            pipe.failure.get_or_insert(error);
+            match result {
+                Err(error) => {
+                    pipe.holds.remove(&owner);
+                    pipe.owner_failed(owner, &error);
+                },
+                // The reply can still come from a later event.
+                Ok(()) if pipe.call == Some(owner) => {
+                    pipe.holds.insert(owner);
+                },
+                Ok(()) => {},
+            }
         }
     }
 
@@ -134,18 +230,26 @@ impl PendingPipes {
             let callback = pipe.callbacks.remove(&owner);
             let hold = pipe.holds.remove(&owner);
             if callback || hold {
-                pipe.failure.get_or_insert_with(|| error.to_owned());
+                pipe.owner_failed(owner, error);
             }
         }
     }
 
     pub fn retire_plugin(&mut self, plugin: PluginId, error: &str) {
         for pipe in self.requests.values_mut() {
-            let before = pipe.callbacks.len() + pipe.holds.len();
-            pipe.callbacks.retain(|(id, _)| *id != plugin);
-            pipe.holds.retain(|(id, _)| *id != plugin);
-            if pipe.callbacks.len() + pipe.holds.len() != before {
-                pipe.failure.get_or_insert_with(|| error.to_owned());
+            let retired: HashSet<Owner> = pipe
+                .callbacks
+                .iter()
+                .chain(&pipe.holds)
+                .filter(|(id, _)| *id == plugin)
+                .copied()
+                .collect();
+            pipe.callbacks.retain(|owner| !retired.contains(owner));
+            pipe.holds.retain(|owner| !retired.contains(owner));
+            // The instance with the call comes first, so that the caller learns it stopped.
+            let call = pipe.call.filter(|owner| retired.contains(owner));
+            if let Some(owner) = call.or_else(|| retired.iter().next().copied()) {
+                pipe.owner_failed(owner, error);
             }
         }
     }

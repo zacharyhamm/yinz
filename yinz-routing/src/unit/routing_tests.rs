@@ -189,6 +189,8 @@ fn cli_pipe_eof_requires_a_previous_message_on_the_same_connection() {
                 PluginInstruction::CliPipe {
                     is_eof,
                     focus_plugin: forwarded_focus,
+                    cli_client_id,
+                    target_client_id,
                     ..
                 },
                 _,
@@ -198,6 +200,10 @@ fn cli_pipe_eof_requires_a_previous_message_on_the_same_connection() {
             };
             assert_eq!(is_eof, expected_eof);
             assert_eq!(forwarded_focus, focus_plugin);
+            assert_eq!(
+                (target_client_id, cli_client_id),
+                (ClientId::new(1), ClientId::new(2))
+            );
         }
         assert_eq!(server.try_iter().count(), 2, "associate each pipe once");
     }

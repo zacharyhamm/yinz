@@ -667,6 +667,104 @@ fn named_command_appears_in_the_running_list_until_unload() {
     yinz.quit();
 }
 
+/// Run `yinz plugins call` as a user would, and wait for it.
+fn plugins_call(session: &str, args: &[&str]) -> std::process::Output {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap())
+        .args(["--session", session, "plugins", "call"])
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("{args:?} timed out: {:?}", child.wait_with_output());
+        }
+        std::thread::yield_now();
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// The reply a successful call printed.
+fn call_reply(session: &str, args: &[&str]) -> String {
+    let output = plugins_call(session, args);
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{args:?}: {output:?}"
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// What a failed call printed on stderr.
+fn call_error(session: &str, args: &[&str]) -> String {
+    let output = plugins_call(session, args);
+    assert!(
+        output.status.code() == Some(1) && output.stdout.is_empty(),
+        "{args:?}: {output:?}"
+    );
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// Wait until the peer holds the call that another process is making.
+fn wait_for_held_call(session: &str) {
+    let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+    while call_reply(session, &["pr.open", "held"]) != "true\n" {
+        assert!(Instant::now() < deadline, "the call was not held");
+    }
+}
+
+#[test]
+fn named_command_call_prints_the_reply_or_the_reason() {
+    let dir = plugin_dir();
+    let mut yinz = bare_session("", "layout { pane; }");
+    let session = yinz.session_name().to_owned();
+    let missing = call_error(&session, &["pr.open"]);
+    assert!(missing.starts_with("Error: not_found: "), "{missing}");
+    let (_, owner) = start_named_command(&yinz, dir.path());
+    let answer = format!("pr.open from plugin_{}\n", owner.id);
+    assert_eq!(call_reply(&session, &["pr.open"]), answer);
+    assert_eq!(call_reply(&session, &["pr.open", "{}"]), answer);
+    assert_eq!(
+        call_error(&session, &["pr.open", "fail"]),
+        "Error: failed: no such request\n"
+    );
+    // The peer holds the first call until the second arrives, and answers the second one first.
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| call_reply(&session, &["pr.open", "hold"]));
+        wait_for_held_call(&session);
+        assert_eq!(call_reply(&session, &["pr.open", "release"]), "second\n");
+        assert_eq!(first.join().unwrap(), "first\n");
+    });
+    yinz.quit();
+}
+
+#[test]
+fn named_command_call_reports_a_provider_that_exits_while_idle() {
+    let dir = plugin_dir();
+    let mut yinz = bare_session("", "layout { pane; }");
+    let session = yinz.session_name().to_owned();
+    start_named_command(&yinz, dir.path());
+    let pid = call_reply(&session, &["pr.open", "pid"]);
+    std::thread::scope(|scope| {
+        let held = scope.spawn(|| call_error(&session, &["pr.open", "hold"]));
+        wait_for_held_call(&session);
+        let killed = std::process::Command::new("kill")
+            .args(["-KILL", pid.trim()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        let error = held.join().unwrap();
+        assert!(
+            error.starts_with("Error: stopped: ") && error.ends_with("the outcome is unknown\n"),
+            "{error}"
+        );
+    });
+    yinz.quit();
+}
+
 /// A multipane's owner loads an undeclared plugin into one of its slots. The plugin is never
 /// run, the user is told, and the slot goes away: it must not linger as an empty or exited
 /// member beside the owner.

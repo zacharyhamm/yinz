@@ -719,6 +719,17 @@ impl PluginProcess {
         self.disposed || self.client_cancel.load(Ordering::Acquire)
     }
 
+    /// Observe the process between callbacks without entering guest code. Runtimes are
+    /// thread-local, so only the pinned thread can call this.
+    pub(crate) fn check_running(&self) -> Result<()> {
+        RUNTIMES.with_borrow(|runtimes| {
+            runtimes
+                .get(&self.generation)
+                .context("missing plugin runtime")?
+                .check_running()
+        })
+    }
+
     pub(crate) fn with_runtime<T: Default>(
         &mut self,
         allow_host: bool,

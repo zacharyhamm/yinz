@@ -454,6 +454,7 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         | RegisterDefaultKeybindings
         | PublishProjectLocations
         | SetCommands
+        | ReplyToCall
         | ListClients
         | ChangeHostFolder
         | SetFloatingPanePinned

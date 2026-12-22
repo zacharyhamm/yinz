@@ -54,6 +54,16 @@ Start and reload report scheduling.
 Use `plugins list --running --json` to inspect loading, pending permissions, or
 failure. `plugins log` reports runtime status and labels historical log output.
 
+Call a command that a running plugin registered and print its reply:
+
+```sh
+yinz --session main plugins call pr.open '{}'
+```
+
+`plugins list --running --json` shows the commands. A failed call exits nonzero with the
+reason on stderr. After `stopped` or a timeout the outcome is unknown, so check before
+calling again.
+
 `plugins check --json` emits structured diagnostics even on failure. Always check
 process status.
 Reload discards in-memory state. Verify persisted data and subscriptions when relevant.

@@ -90,6 +90,7 @@ fn message(source: PipeSource, name: &str, payload: Option<String>) -> PipeMessa
         args: BTreeMap::new(),
         is_private: false,
         pane_id: None,
+        call: None,
     }
 }
 

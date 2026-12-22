@@ -2603,6 +2603,11 @@ pub struct PipeMessage {
     /// the variable is as trustworthy as the process that set it.
     #[serde(default)]
     pub pane_id: Option<PaneId>,
+    /// Set when the sender waits for this plugin's reply: a CLI pipe reached the plugin that
+    /// registered its name with [`PluginCommand::SetCommands`]. Answer it with
+    /// [`PluginCommand::ReplyToCall`], from this callback or a later one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
 }
 
 impl PipeMessage {
@@ -2620,6 +2625,7 @@ impl PipeMessage {
             args: args.clone().unwrap_or_default(),
             is_private,
             pane_id: None,
+            call: None,
         }
     }
 }
@@ -3497,6 +3503,13 @@ pub enum PluginCommand {
     /// them. A pipe message without a destination goes only to the plugin that registered its
     /// name. Requires `shared true` and pipe support, and no permission.
     SetCommands(Vec<crate::plugin_commands::CommandInfo>),
+    /// Answer a command call: `call` is the value of [`PipeMessage::call`]. `Ok` is the text the
+    /// caller prints and `Err` is the reason it reports as a failure. Only the instance that
+    /// received the call can answer it, once. The host logs and ignores any other reply.
+    ReplyToCall {
+        call: String,
+        result: Result<String, String>,
+    },
     ValidateProjectMatch(serde_json::Value),
     PublishProjectLocations(serde_json::Value),
     ListClients,

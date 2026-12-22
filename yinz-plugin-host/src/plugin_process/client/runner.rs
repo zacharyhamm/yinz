@@ -139,7 +139,7 @@ pub struct Payload {
 }
 
 impl Client {
-    /// Observe an ordinary worker between callbacks without entering guest code.
+    /// Observe an ordinary runner between callbacks without entering guest code.
     pub fn check_running(&self) -> Result<()> {
         ensure!(!self.0.failed, "expected a live ordinary runner");
         #[cfg(any(target_os = "linux", target_os = "macos"))]

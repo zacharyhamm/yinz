@@ -347,6 +347,8 @@ pub enum PluginInstruction {
         cwd: Option<PathBuf>,
         skip_cache: bool,
         cli_client_id: ClientId,
+        /// The client the action acts for: the CLI connection itself when nobody is attached.
+        target_client_id: ClientId,
         /// The pane the pipe was run in, if the CLI client knew it.
         source_pane_id: Option<PaneId>,
     },
@@ -385,6 +387,19 @@ pub enum PluginInstruction {
         message: MessageToPlugin,
     },
     PipeCompleted(PipeCompletion),
+    /// A plugin instance answers a command call it received.
+    ReplyToCall {
+        plugin_id: PluginId,
+        instance_id: PluginInstanceId,
+        call: String,
+        result: std::result::Result<String, String>,
+    },
+    /// Check that an instance is still running if it holds a command call. See
+    /// `PluginBridge::check_held_call`.
+    CheckHeldCall {
+        plugin_id: PluginId,
+        instance_id: PluginInstanceId,
+    },
     ReleasePluginInstancePipes(PluginId, PluginInstanceId),
     ReplacePluginRunners(yinz_config::config::PluginRunners),
     ConfigWritten(ClientId),

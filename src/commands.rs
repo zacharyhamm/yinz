@@ -1648,6 +1648,10 @@ fn run_plugins(
         result?;
         return Ok(());
     }
+    if let PluginsCli::Call { name, payload } = command {
+        println!("{}", call_plugin_command(paths, opts, &name, payload)?);
+        return Ok(());
+    }
     let update_repositories = matches!(command, PluginsCli::Update { .. });
     let repository_status = matches!(command, PluginsCli::Status { .. });
     match command {
@@ -1846,6 +1850,7 @@ fn run_plugins(
         PluginsCli::Start { .. } | PluginsCli::Reload { .. } | PluginsCli::Stop { .. } => {
             unreachable!("lifecycle commands return above")
         },
+        PluginsCli::Call { .. } => unreachable!("calls return above"),
         PluginsCli::Log {
             name,
             lines,
@@ -1896,6 +1901,43 @@ fn run_plugins(
             Ok(())
         },
     }
+}
+
+/// Call the command `name` on the running plugin that registered it. A session started by an older
+/// Yinz lists no commands, so it has no owner to find.
+fn call_plugin_command(
+    paths: &yinz_runtime::RuntimePaths,
+    opts: &CliArgs,
+    name: &str,
+    payload: Option<String>,
+) -> anyhow::Result<String> {
+    use yinz_client::store_client::{plugin_call, plugin_request};
+
+    let (session, caller) =
+        resolve_session_for_command(paths, opts.session.clone(), "call a plugin command in");
+    let target = yinz_client::session_target::SessionTarget::local(paths, &session);
+    let request = plugin_lifecycle_request(
+        yinz_types::cli::PluginOperation::List,
+        None,
+        None,
+        None,
+        None,
+        caller,
+    )?;
+    let owner = plugin_request(&target, request)?
+        .plugins
+        .into_iter()
+        .find(|plugin| plugin.commands.iter().any(|command| command.name == name))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "not_found: no running plugin in session {session} has registered {name:?}"
+            )
+        })?;
+    plugin_call(
+        &target,
+        yinz_cli::projects::call_action(name, payload, owner.id),
+        caller,
+    )
 }
 
 fn plugin_search_dirs(

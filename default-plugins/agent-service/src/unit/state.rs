@@ -1324,6 +1324,7 @@ fn cli_and_keybind_subscriptions_force_token_free_snapshots() {
             payload: None,
             is_private: false,
             pane_id: None,
+            call: None,
         };
         let (ss, cs) = (state.snapshot_seq, state.counts_seq);
         let messages = state

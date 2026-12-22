@@ -167,6 +167,7 @@ impl Harness {
             cwd: None,
             skip_cache: false,
             cli_client_id: self.client_id,
+            target_client_id: self.client_id,
             source_pane_id: None,
         });
     }

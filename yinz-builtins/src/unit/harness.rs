@@ -117,6 +117,7 @@ fn configured_load_and_cli_pipe() {
         args: BTreeMap::from([("format".into(), "summary".into())]),
         is_private: true,
         pane_id: Some(PaneId::Terminal(TerminalId::new(7))),
+        call: None,
     };
     let piped = test.pipe(actor(2), message.clone()).unwrap();
     assert!(piped.loaded && piped.render_requested);

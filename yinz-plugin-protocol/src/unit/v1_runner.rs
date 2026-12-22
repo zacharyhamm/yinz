@@ -1040,6 +1040,7 @@ fn manifest(
                     }
                 }
                 if mode.starts_with("manifest-commands") {
+                    writeln!(log, "pid {}", std::process::id())?;
                     let reply = callback(named_commands()?, None)?;
                     writeln!(log, "{}", named_commands_outcome(reply))?;
                 }
@@ -1214,6 +1215,26 @@ fn manifest(
                     )?;
                     if delivery.message["name"] == "crash" {
                         return Ok(());
+                    }
+                    if let Some(id) = delivery.message.get("call") {
+                        writeln!(
+                            log,
+                            "call {} {}",
+                            id.as_str().unwrap(),
+                            delivery.message["name"]
+                        )?;
+                    }
+                    // A call stays held unless its payload is an answer. `answer` can answer any
+                    // call from a later message.
+                    let payload = delivery.message["payload"].as_str().unwrap_or_default();
+                    if let Ok(mut answer) = serde_json::from_str::<Json>(payload)
+                        && answer.get("result").is_some()
+                    {
+                        if let Some(id) = delivery.message.get("call") {
+                            answer["call"] = id.clone();
+                        }
+                        let reply = callback(json!({"ReplyToCall":answer}), None)??;
+                        assert_eq!(reply, Json::Null);
                     }
                 }
                 if mode == "manifest-history" {

@@ -353,6 +353,21 @@ fn session_plugin_lifecycle_commands_parse_without_an_agent() {
             json: true
         }))
     ));
+    for (words, wanted) in [
+        (&["plugins", "call", "pr.open"][..], None),
+        (&["plugins", "call", "pr.open", "{}"], Some("{}")),
+        (&["plugins", "call", "pr.open", "--", "-1"], Some("-1")),
+    ] {
+        let Some(Command::Plugins(Plugins::Call { name, payload })) =
+            parse(words, &[]).unwrap().command
+        else {
+            panic!("{words:?}");
+        };
+        assert_eq!((name.as_str(), payload.as_deref()), ("pr.open", wanted));
+    }
+    assert!(parse(&["plugins", "call"], &[]).is_err());
+    // A flag is never taken for the payload.
+    assert!(parse(&["plugins", "call", "pr.open", "--help"], &[]).is_err());
     assert!(matches!(
         parse(
             &["plugins", "reload", "file:///tmp/palette/plugin.kdl"],

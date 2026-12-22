@@ -360,6 +360,7 @@ pub fn unblock_input_plugin_command() {
         cwd: None,
         skip_cache: false,
         cli_client_id: client_id,
+        target_client_id: client_id,
         source_pane_id: None,
     });
     observed!(teardown, server_log.wait("pipe success without screen acknowledgement", |log| {
@@ -438,6 +439,7 @@ pub fn block_input_plugin_command() {
         cwd: None,
         skip_cache: false,
         cli_client_id: client_id,
+        target_client_id: client_id,
         source_pane_id: None,
     });
     observed!(
@@ -531,6 +533,7 @@ pub fn pipe_output_plugin_command() {
         cwd: None,
         skip_cache: false,
         cli_client_id: client_id,
+        target_client_id: client_id,
         source_pane_id: None,
     });
     observed!(
@@ -621,6 +624,7 @@ pub fn pipe_message_to_plugin_plugin_command() {
         cwd: None,
         skip_cache: false,
         cli_client_id: client_id,
+        target_client_id: client_id,
         source_pane_id: None,
     });
     observed!(
@@ -1244,6 +1248,7 @@ pub fn cli_pipe_is_released_when_plugin_panics_while_handling_it() {
         cwd: None,
         skip_cache: false,
         cli_client_id: client_id,
+        target_client_id: client_id,
         source_pane_id: None,
     });
     observed!(teardown, received_server_instructions.described(

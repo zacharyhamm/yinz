@@ -153,9 +153,14 @@ impl<const PANE: bool> Plugin for Recipient<PANE> {
     }
 }
 
-/// Registers `pr.open`. A key takes the client that pressed it to the second tab, and a CLI
-/// pipe is answered with the plugin's ID.
-pub struct NamedCommand;
+/// Registers `pr.open`. A key takes the client that pressed it to the second tab. The payload of
+/// a call selects its answer: `fail` fails, `pid` is the process ID, `hold` waits for a call with
+/// the payload `release`, which is answered first, and `held` says whether one is waiting. Any
+/// other call is answered with the plugin's ID.
+#[derive(Default)]
+pub struct NamedCommand {
+    held: Option<String>,
+}
 impl Plugin for NamedCommand {
     const CAPABILITIES: Capabilities = Recipient::<false>::CAPABILITIES;
     fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
@@ -174,9 +179,32 @@ impl Plugin for NamedCommand {
                 assert_eq!(msg.payload.as_deref(), Some("{}"));
                 h.raw_json(json!({"SwitchTabTo":2})).unwrap();
             },
-            PipeSource::Cli(pipe) if msg.payload.is_some() => {
-                let answer = format!("{} from plugin_{}", msg.name, h.context().plugin.id);
-                h.command(C::CliPipeOutput(pipe, answer)).unwrap();
+            PipeSource::Cli(_) => {
+                let Some(call) = msg.call else {
+                    return false;
+                };
+                let mut reply = |call, result| {
+                    h.command(C::ReplyToCall { call, result }).unwrap();
+                };
+                match msg.payload.as_deref() {
+                    Some("fail") => reply(call, Err("no such request".into())),
+                    Some("pid") => reply(call, Ok(std::process::id().to_string())),
+                    Some("held") => reply(call, Ok(self.held.is_some().to_string())),
+                    Some("hold") => self.held = Some(call),
+                    Some("release") => {
+                        let first = self.held.take().unwrap();
+                        reply(call, Ok("second".into()));
+                        reply(first, Ok("first".into()));
+                    },
+                    _ => {
+                        let id = h.context().plugin.id;
+                        h.command(C::ReplyToCall {
+                            call,
+                            result: Ok(format!("{} from plugin_{id}", msg.name)),
+                        })
+                        .unwrap();
+                    },
+                }
             },
             _ => {},
         }

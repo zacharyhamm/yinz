@@ -89,6 +89,7 @@ fn route(command: Option<&Command>) -> Route {
             | Plugins::Stop { .. }
             | Plugins::Reload { .. }
             | Plugins::Log { .. }
+            | Plugins::Call { .. }
             | Plugins::List { running: true, .. } => Route::Host,
             Plugins::Install { .. }
             | Plugins::Update { .. }

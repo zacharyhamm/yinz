@@ -6135,6 +6135,9 @@
         "ReplacePaneWithExistingPane": {
           "$ref": "#/definitions/ReplyUnit"
         },
+        "ReplyToCall": {
+          "$ref": "#/definitions/ReplyUnit"
+        },
         "ReportPanic": {
           "$ref": "#/definitions/ReplyUnit"
         },
@@ -17835,6 +17838,31 @@
         {
           "additionalProperties": false,
           "properties": {
+            "ReplyToCall": {
+              "additionalProperties": false,
+              "properties": {
+                "call": {
+                  "type": "string"
+                },
+                "result": {
+                  "$ref": "#/definitions/Result_of_string_or_string"
+                }
+              },
+              "required": [
+                "call",
+                "result"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "ReplyToCall"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "ValidateProjectMatch": true
           },
           "required": [
@@ -22281,6 +22309,34 @@
           "properties": {
             "Ok": {
               "$ref": "#/definitions/Value"
+            }
+          },
+          "required": [
+            "Ok"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Err": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Err"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Result_of_string_or_string": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Ok": {
+              "type": "string"
             }
           },
           "required": [

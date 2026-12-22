@@ -57,6 +57,96 @@ fn pipe_request(
     )
 }
 
+/// Call a plugin's named command with a CLI pipe and return the text it replies with. Every error
+/// says whether the plugin failed, stopped, or may still have acted; nothing is retried.
+pub fn plugin_call(
+    session: &impl SessionEndpoint,
+    action: Action,
+    caller: Option<yinz_types::internal_ids::TerminalId>,
+) -> Result<String> {
+    plugin_call_at(
+        &session.socket(),
+        session.name(),
+        Duration::from_secs(30),
+        action,
+        caller,
+    )
+}
+
+fn plugin_call_at(
+    path: &std::path::Path,
+    session: &SessionName,
+    timeout: Duration,
+    action: Action,
+    caller: Option<yinz_types::internal_ids::TerminalId>,
+) -> Result<String> {
+    let Action::CliPipe { ref pipe_id, .. } = action else {
+        return Err(anyhow!("expected a plugin command call"));
+    };
+    let pipe_id = pipe_id.clone();
+    exchange_at(
+        path,
+        session,
+        timeout,
+        ClientToServerMsg::Action {
+            action,
+            terminal_id: caller,
+            client_id: None,
+            is_cli_client: true,
+        },
+        |message| match message {
+            ServerToClientMsg::CliPipeOutput { pipe_name, output } if pipe_name == pipe_id => {
+                Some(Ok(output))
+            },
+            ServerToClientMsg::UnblockCliPipeInput { pipe_name } if pipe_name == pipe_id => {
+                Some(Err(anyhow!("the command gave no reply")))
+            },
+            _ => None,
+        },
+    )
+    .map_err(|error| match error.downcast_ref::<ExchangeError>() {
+        // The plugin host labels every outcome of a delivered call.
+        Some(ExchangeError::Server(text))
+            if text.starts_with("failed: ") || text.starts_with("stopped: ") =>
+        {
+            error
+        },
+        // The provider was listed, but went away before the host could deliver the call.
+        Some(ExchangeError::Server(text)) => {
+            anyhow!("stopped: {text}; the outcome is unknown")
+        },
+        Some(ExchangeError::NoReply(_)) => anyhow!(
+            "no reply within {} seconds; the outcome is unknown",
+            timeout.as_secs_f32()
+        ),
+        Some(ExchangeError::Lost(_)) => {
+            anyhow!("lost the connection to session {session}; the outcome is unknown")
+        },
+        None => error,
+    })
+}
+
+/// Why a request that was sent has no usable reply.
+#[derive(Debug)]
+enum ExchangeError {
+    /// The session reported an error for the request.
+    Server(String),
+    /// The deadline passed.
+    NoReply(SessionName),
+    /// The session exited, disconnected or sent something unreadable.
+    Lost(String),
+}
+
+impl std::fmt::Display for ExchangeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Server(text) | Self::Lost(text) => formatter.write_str(text),
+            Self::NoReply(session) => write!(formatter, "no reply from session {session} before the deadline; check required background plugins. The request was not retried; read the stored data before repeating a mutation"),
+        }
+    }
+}
+impl std::error::Error for ExchangeError {}
+
 /// A server rejection, distinct from an unavailable connection or a timed-out reply.
 #[derive(Debug)]
 pub struct PluginRequestRejected(pub String);
@@ -124,22 +214,22 @@ pub fn data_request(
     )
 }
 
-pub(crate) fn exchange(
+pub(crate) fn exchange<T>(
     session: &impl SessionEndpoint,
     timeout: Duration,
     message: ClientToServerMsg,
-    decode: impl FnMut(ServerToClientMsg) -> Option<Result<serde_json::Value>>,
-) -> Result<serde_json::Value> {
+    decode: impl FnMut(ServerToClientMsg) -> Option<Result<T>>,
+) -> Result<T> {
     exchange_at(&session.socket(), session.name(), timeout, message, decode)
 }
 
-fn exchange_at(
+fn exchange_at<T>(
     path: &std::path::Path,
     session: &SessionName,
     timeout: Duration,
     message: ClientToServerMsg,
-    mut decode: impl FnMut(ServerToClientMsg) -> Option<Result<serde_json::Value>>,
-) -> Result<serde_json::Value> {
+    mut decode: impl FnMut(ServerToClientMsg) -> Option<Result<T>>,
+) -> Result<T> {
     let socket =
         crate::os_input_output::connect_with_deadline(path, timeout, Duration::from_millis(50))
             .context("cannot connect to selected session")?;
@@ -152,17 +242,17 @@ fn exchange_at(
     let result = (|| loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(missing_reply(session));
+            return Err(ExchangeError::NoReply(session.clone()).into());
         }
         receiver
             .set_recv_timeout(Some(remaining))
             .context("cannot bound service reply wait")?;
         match receiver.recv_server_msg() {
-                IpcRecv::Msg(ServerToClientMsg::LogError { lines }, _) => return Err(anyhow!(lines.join("\n"))),
-                IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => return Err(anyhow!("session exited before the service replied: {exit_reason:?}")),
-                IpcRecv::Idle => return Err(missing_reply(session)),
-                IpcRecv::Eof => return Err(anyhow!("session disconnected before the service replied; check the stored data before repeating a mutation")),
-                IpcRecv::Malformed => return Err(anyhow!("invalid IPC reply from session")),
+                IpcRecv::Msg(ServerToClientMsg::LogError { lines }, _) => return Err(ExchangeError::Server(lines.join("\n")).into()),
+                IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => return Err(ExchangeError::Lost(format!("session exited before the service replied: {exit_reason:?}")).into()),
+                IpcRecv::Idle => return Err(ExchangeError::NoReply(session.clone()).into()),
+                IpcRecv::Eof => return Err(ExchangeError::Lost("session disconnected before the service replied; check the stored data before repeating a mutation".into()).into()),
+                IpcRecv::Malformed => return Err(ExchangeError::Lost("invalid IPC reply from session".into()).into()),
                 IpcRecv::Msg(message, _) => if let Some(result) = decode(message) { return result; },
 
             }
@@ -172,10 +262,6 @@ fn exchange_at(
         .context("disconnecting CLI client")
         .non_fatal();
     result
-}
-
-fn missing_reply(session: &SessionName) -> anyhow::Error {
-    anyhow!("no reply from session {session} before the deadline; check required background plugins. The request was not retried; read the stored data before repeating a mutation")
 }
 
 fn decode_reply(output: &str) -> Result<serde_json::Value> {

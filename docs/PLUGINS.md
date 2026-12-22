@@ -519,6 +519,77 @@ or a crash. A reloaded plugin must register its commands again, normally in `loa
 `yinz plugins list --running --json` shows each plugin's commands in its `commands`
 field. The plain text list does not show them.
 
+### Call a command and read its reply
+
+```sh
+yinz plugins call pr.open '{}'
+```
+
+This sends the payload to the plugin that registered the name, waits for its reply, prints
+the text and a newline, and exits with status 0. The payload is optional. Otherwise it
+prints the reason to stderr and exits with a nonzero status:
+
+| Error | Meaning |
+|---|---|
+| `not_found` | No running plugin has registered the name. A session started by an older Yinz lists no commands. |
+| `failed` | The plugin answered with an error. |
+| `stopped` | The plugin became unavailable, crashed, reloaded or unloaded. The outcome is unknown. |
+| `the command gave no reply` | The plugin released the pipe without answering. |
+| `no reply within 30 seconds` | The outcome is unknown. The plugin is not cancelled and can still finish. |
+
+Yinz never retries a call. The plugin acts for the attached client that last pressed a key,
+as other CLI actions do. With no attached client, it acts for the client that owns its instance.
+
+A message that expects a reply has `call` set. Answer it with `ReplyToCall`, which needs no
+permission:
+
+```rust
+use yinz_plugin_sdk::types::data::{PipeMessage, PluginCommand};
+use yinz_plugin_sdk::types::plugin_commands::CommandInfo;
+use yinz_plugin_sdk::{Capabilities, Host, Plugin};
+
+struct Requests;
+
+impl Plugin for Requests {
+    const CAPABILITIES: Capabilities = Capabilities {
+        pipe: true,
+        ..Capabilities::NONE
+    };
+
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, host: &mut Host<'_>) {
+        let commands = vec![CommandInfo {
+            name: "pr.open".into(),
+            description: "Opens a pull request. Payload: its number".into(),
+        }];
+        if let Err(error) = host.command(PluginCommand::SetCommands(commands)) {
+            eprintln!("cannot register commands: {error}");
+        }
+    }
+
+    fn pipe(&mut self, message: PipeMessage, host: &mut Host<'_>) -> bool {
+        if let Some(call) = message.call {
+            let result = match message.payload.as_deref().map(str::parse::<u32>) {
+                Some(Ok(number)) => Ok(format!("opened #{number}")),
+                _ => Err("the payload must be a number".to_owned()),
+            };
+            if let Err(error) = host.command(PluginCommand::ReplyToCall { call, result }) {
+                eprintln!("cannot reply: {error}");
+            }
+        }
+        false
+    }
+}
+```
+
+The reply can also come from a later event: keep the `call` value, return from `pipe`, and
+send `ReplyToCall` when the work is done. Only the instance that received the call can
+answer it, and only once. Yinz logs and ignores any other reply.
+
+`yinz pipe --name pr.open -- '{}'` is a call too. It prints the reply and waits for it without
+a time limit, so a plugin must answer every message that has `call`. When `yinz pipe` reads
+stdin, each line is a call and the end of input is a message without `call`. Messages from
+keys and from other plugins never have `call`.
+
 ## Answer a permission request
 
 ### Manifest plugins

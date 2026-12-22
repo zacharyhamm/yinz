@@ -1670,6 +1670,12 @@ impl RunningPlugin {
         self.runtime.retire_render(client)
     }
 
+    /// Fails if the plugin's process has exited. Runs no guest code; call it on the instance's
+    /// executor thread.
+    pub(crate) fn check_running(&self) -> Result<()> {
+        self.runtime.check_running()
+    }
+
     pub fn plugin_tick(&mut self) -> Result<bool> {
         self.runtime.tick()
     }

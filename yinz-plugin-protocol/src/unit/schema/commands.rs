@@ -345,3 +345,19 @@ fn palette_action_status_and_resolved_error_are_omitted_unless_set() {
         command(&reply(action(json!({ "resolves": resolves }))), false);
     }
 }
+
+#[test]
+fn reply_to_call_accepts_exactly_one_text_or_reason() {
+    for result in [json!({"Ok":"opened"}), json!({"Err":"no such request"})] {
+        let value = json!({"ReplyToCall":{"call":"7","result":result}});
+        assert_eq!(encode(decode_command(value.clone()).unwrap()), value);
+    }
+    for fields in [
+        json!({"call":"7"}),
+        json!({"call":7,"result":{"Ok":"opened"}}),
+        json!({"call":"7","result":{"Ok":null}}),
+        json!({"call":"7","result":"opened"}),
+    ] {
+        command(&json!({ "ReplyToCall": fields }), false);
+    }
+}

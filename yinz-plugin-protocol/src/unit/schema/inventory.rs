@@ -100,7 +100,7 @@ const GROUPS: &[(&str,&str)] = &[
         PageScrollDownInPaneId:N TogglePaneIdFullscreen:N TogglePaneEmbedOrEjectForPaneId:N
         CloseTabWithIndex:N SwitchTabToId:N GoToTabWithId:N CloseTabWithId:N RenameTabWithId:T
         SetTabProjects:N SetProjectContext:T ReloadPlugin:N LoadNewPlugin:O RebindKeys:O
-        RegisterDefaultKeybindings:N PublishProjectLocations:N SetCommands:N ListClients:U
+        RegisterDefaultKeybindings:N PublishProjectLocations:N SetCommands:N ReplyToCall:O ListClients:U
         ChangeHostFolder:N
         SetFloatingPanePinned:T StackPanes:N ChangeFloatingPanesCoordinates:N
         ChangeOverlayCoordinates:O TogglePaneBorderless:N SetPaneBorderless:T
@@ -156,8 +156,8 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             );
         }
     }
-    ensure!(expected.len() == 288 && models.len() == 57);
-    ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 162);
+    ensure!(expected.len() == 289 && models.len() == 57);
+    ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 163);
     ensure!(
         expected
             .values()
@@ -165,7 +165,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             .count()
             == 29
     );
-    for (form, count) in [("U", 59), ("N", 104), ("T", 56), ("O", 69)] {
+    for (form, count) in [("U", 59), ("N", 104), ("T", 56), ("O", 70)] {
         ensure!(expected.values().filter(|(_, f)| *f == form).count() == count);
     }
     let defs = &document["definitions"];
@@ -184,7 +184,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             "wrong reply {name}"
         );
     }
-    ensure!(kinds.len() == 288 && lookup.len() == 288);
+    ensure!(kinds.len() == 289 && lookup.len() == 289);
     let union = defs["GrantedSuccess"]["anyOf"].as_array().unwrap();
     ensure!(
         union.len() == 57
@@ -240,7 +240,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
         }
     }
     ensure!(
-        seen.len() == 288
+        seen.len() == 289
             && seen == rows(guide, "CommandArgs")
             && seen == rows(guide, "CommandReplies")
     );

@@ -62,7 +62,10 @@ fn requests_are_correlated_and_a_lost_mutation_is_not_retried() {
                 ServerToClientMsg::DataResponse { request_id, result }
                     if request_id == "wanted" =>
                 {
-                    Some(Ok(serde_json::from_str(&result.unwrap()).unwrap()))
+                    Some(Ok(serde_json::from_str::<serde_json::Value>(
+                        &result.unwrap(),
+                    )
+                    .unwrap()))
                 },
                 _ => None,
             },
@@ -74,4 +77,133 @@ fn requests_are_correlated_and_a_lost_mutation_is_not_retried() {
         }
         server.join().unwrap();
     }
+}
+
+/// Call `pr.open` on a listener that answers the pipe with `replies` and then hangs up, or keeps
+/// the connection open until the client leaves.
+fn call(
+    timeout: Duration,
+    hang_up: bool,
+    replies: impl FnOnce(String) -> Vec<ServerToClientMsg> + Send + 'static,
+) -> Result<String, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cli.sock");
+    let listener = ListenerOptions::new()
+        .name(path.as_path().to_fs_name::<GenericFilePath>().unwrap())
+        .create_sync()
+        .unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sender = IpcSenderWithContext::<ServerToClientMsg>::new(listener.accept().unwrap());
+        let mut receiver = sender.get_receiver::<ClientToServerMsg>().unwrap();
+        let IpcRecv::Msg(
+            ClientToServerMsg::Action {
+                action:
+                    Action::CliPipe {
+                        pipe_id,
+                        name,
+                        payload,
+                        plugin,
+                        ..
+                    },
+                is_cli_client: true,
+                ..
+            },
+            _,
+        ) = receiver.recv_client_msg()
+        else {
+            panic!("expected one CLI pipe");
+        };
+        assert_eq!(name.as_deref(), Some("pr.open"));
+        assert_eq!(payload.as_deref(), Some("{}"));
+        assert_eq!(plugin.as_deref(), Some("plugin_7"));
+        for reply in replies(pipe_id) {
+            sender.send_server_msg(reply).unwrap();
+        }
+        if !hang_up {
+            receiver
+                .set_recv_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            assert!(
+                matches!(
+                    receiver.recv_client_msg(),
+                    IpcRecv::Msg(ClientToServerMsg::ClientExited, _)
+                ),
+                "a call is never repeated"
+            );
+        }
+    });
+    let result = plugin_call_at(
+        &path,
+        &SessionName::new("fixture"),
+        timeout,
+        Action::CliPipe {
+            focus_plugin: false,
+            pipe_id: "wanted".into(),
+            name: Some("pr.open".into()),
+            payload: Some("{}".into()),
+            plugin: Some("plugin_7".into()),
+            args: None,
+            configuration: None,
+            launch_new: false,
+            skip_cache: false,
+            floating: None,
+            in_place: None,
+            cwd: None,
+            pane_title: None,
+        },
+        None,
+    )
+    .map_err(|error| format!("{error:#}"));
+    server.join().unwrap();
+    result
+}
+
+#[test]
+fn a_plugin_call_returns_its_own_text_or_says_what_is_known() {
+    let long = Duration::from_secs(30);
+    let output = |pipe_name: &str, output: &str| ServerToClientMsg::CliPipeOutput {
+        pipe_name: pipe_name.into(),
+        output: output.into(),
+    };
+    let unblock = |pipe_name: &str| ServerToClientMsg::UnblockCliPipeInput {
+        pipe_name: pipe_name.into(),
+    };
+    assert_eq!(
+        call(long, false, move |id| vec![
+            output("other", "not mine"),
+            unblock("other"),
+            output(&id, "opened\n#7"),
+            unblock(&id),
+        ]),
+        Ok("opened\n#7".into())
+    );
+    assert_eq!(
+        call(long, false, move |id| vec![unblock(&id)]),
+        Err("the command gave no reply".into())
+    );
+    for (reported, shown) in [
+        ("failed: no such request", "failed: no such request"),
+        (
+            "stopped: gone; the outcome is unknown",
+            "stopped: gone; the outcome is unknown",
+        ),
+        (
+            "Plugin destination is invalid or missing: plugin_7",
+            "stopped: Plugin destination is invalid or missing: plugin_7; the outcome is unknown",
+        ),
+    ] {
+        assert_eq!(
+            call(long, false, move |_| vec![ServerToClientMsg::LogError {
+                lines: vec![reported.into()]
+            }]),
+            Err(shown.into())
+        );
+    }
+    let lost = call(long, true, |_| vec![]).unwrap_err();
+    assert!(
+        lost.contains("lost the connection") && lost.ends_with("the outcome is unknown"),
+        "{lost}"
+    );
+    let late = call(Duration::from_millis(100), false, |_| vec![]).unwrap_err();
+    assert_eq!(late, "no reply within 0.1 seconds; the outcome is unknown");
 }

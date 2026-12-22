@@ -483,6 +483,7 @@ fn sdk_reply_model_selection_and_bare_values() {
         RunCommandInPane,
         PublishProjectLocations,
         SetCommands,
+        ReplyToCall,
         TestPlugin,
     ] {
         typed(command, Value::Null, TypedReply::Unit(()));
