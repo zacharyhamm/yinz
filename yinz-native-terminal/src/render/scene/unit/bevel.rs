@@ -276,7 +276,7 @@ fn a_scene_draws_edges_only_if_asked_and_where_its_rows_are_placed() {
     let flat = build(&state, &mut cache);
     assert_eq!(scene.flatten(), flat);
 
-    scene.set_buttons(Some(vec![]));
+    scene.set_buttons(true, vec![]);
     refresh(&mut scene, &state, &mut cache);
     let bevelled = scene.flatten();
     assert_eq!(bevelled.glyphs, flat.glyphs);
@@ -295,7 +295,7 @@ fn a_scene_draws_edges_only_if_asked_and_where_its_rows_are_placed() {
     } = metrics();
     let colors = shades(FACE);
     let cropped = row_places(0..1, 10, (height - 4, 2), 10..6 + height as i32, (0, 0));
-    scene.set_buttons(Some(cropped));
+    scene.set_buttons(true, cropped);
     refresh(&mut scene, &state, &mut cache);
     assert!(!scene.rebuilt_everything());
     assert_eq!(scene.rebuilt_rows(), [0]);
@@ -306,7 +306,7 @@ fn a_scene_draws_edges_only_if_asked_and_where_its_rows_are_placed() {
 
     // Edges beyond the cells are not the row's to draw, because it is drawn in the grid too.
     let stretched = row_places(0..1, 10, (height, 0), 4..height as i32 + 20, (3, 3));
-    scene.set_buttons(Some(stretched));
+    scene.set_buttons(true, stretched);
     refresh(&mut scene, &state, &mut cache);
     let right = (5 * width - stroke) as i32;
     assert_same(
@@ -314,7 +314,7 @@ fn a_scene_draws_edges_only_if_asked_and_where_its_rows_are_placed() {
         vec![rect(right, 0, stroke, height, colors.1)],
     );
 
-    scene.set_buttons(None);
+    scene.set_buttons(false, vec![]);
     refresh(&mut scene, &state, &mut cache);
     assert_eq!(scene.flatten(), flat);
 }
@@ -326,7 +326,7 @@ fn a_changed_row_updates_the_bottom_edge_above_it() {
         painter.styled(1, 0, "ab", face(RAISED));
     });
     let mut scene = RetainedScene::new();
-    scene.set_buttons(Some(vec![]));
+    scene.set_buttons(true, vec![]);
     refresh(&mut scene, &state, &mut cache);
     Painter::apply(&mut state, |painter| {
         painter.styled(2, 0, "cd", face(JOINED));
@@ -335,7 +335,7 @@ fn a_changed_row_updates_the_bottom_edge_above_it() {
     refresh(&mut scene, &state, &mut cache);
     assert_eq!(scene.rebuilt_rows(), [1, 2]);
     let mut whole = RetainedScene::new();
-    whole.set_buttons(Some(vec![]));
+    whole.set_buttons(true, vec![]);
     refresh(&mut whole, &state, &mut cache);
     assert_eq!(scene.flatten(), whole.flatten());
 

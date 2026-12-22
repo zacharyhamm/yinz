@@ -3588,6 +3588,7 @@ impl App {
                 left,
                 target.0.saturating_sub(left.saturating_add(grid_width)),
             ),
+            true,
         )
     }
 
@@ -3601,7 +3602,7 @@ impl App {
         let size = self.state.size();
         let grid_width = self.cache.metrics().width.saturating_mul(size.cols as u32);
         let left = origin.0.max(0) as u32;
-        crate::render::scene::row_places(
+        let places = crate::render::scene::row_places(
             0..(band.rows as usize).min(size.rows),
             band.origin.1 - origin.1,
             (band.pitch, band.crop),
@@ -3610,7 +3611,8 @@ impl App {
                 left,
                 target.0.saturating_sub(left.saturating_add(grid_width)) as i32,
             ),
-        )
+        );
+        crate::render::scene::centred(places, (band.pitch, band.crop))
     }
 
     /// Where the rows are whose colours reach beyond their cells: notch mode's, and those that
@@ -4558,8 +4560,8 @@ impl App {
                 .padding_layout()
                 .band_origin(origin, self.cache.metrics());
             let depth = self.settings.button_depth_enabled();
-            let places = depth.then(|| self.button_places(band, size, origin));
-            self.retained.set_buttons(places);
+            let places = self.button_places(band, size, origin);
+            self.retained.set_buttons(depth, places);
             let measured = self.measured_metrics();
             let panes =
                 self.refresh_pane_surfaces(preedit.as_ref(), size, origin, band, Instant::now());

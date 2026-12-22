@@ -1233,6 +1233,7 @@ fn notch_band_continues_the_first_row_across_the_band() {
         metrics.height,
         -3..h,
         (5, 7),
+        false,
     );
     let red = color::test_helpers::indexed(1);
     assert_eq!(
@@ -1266,6 +1267,7 @@ fn notch_band_continues_the_first_row_across_the_band() {
         metrics.height,
         -3..2 * h,
         (5, 7),
+        false,
     );
     let blue = color::test_helpers::indexed(4);
     let boundary = first_row + h;
@@ -1291,6 +1293,7 @@ fn notch_band_continues_the_first_row_across_the_band() {
         pitch as u32,
         top..bottom,
         (5, 7),
+        false,
     );
     let boundary = first_row + pitch;
     assert_eq!(painted(&rects, 0, top - 1), None, "above the window");
@@ -1751,6 +1754,8 @@ fn nothing_spreads_past_the_last_column_or_into_a_neighbour_with_text() {
                     continuation: false,
                     complex: false,
                     unit_end: col + 1,
+                    down: 0,
+                    moved: None,
                 }
             })
             .collect();

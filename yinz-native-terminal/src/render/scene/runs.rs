@@ -42,6 +42,7 @@ pub(super) fn run_key(
         style: entry.paint.style,
         region,
         font,
+        down: entry.down,
     })
 }
 

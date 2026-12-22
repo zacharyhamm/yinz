@@ -5,7 +5,7 @@
 //! of the frame's rows, whose edges would cut through the bar's letters.
 use crate::render::renderer::Band;
 use crate::render::scene::{
-    band_rects, cut_out, row_places, HeldOut, PixelRect, Rect, RowPlace, Transparency,
+    band_rects, centred, cut_out, row_places, HeldOut, PixelRect, Rect, RowPlace, Transparency,
 };
 use crate::text::font::{CellMetrics, TextSpan};
 use std::ops::Range;
@@ -45,6 +45,8 @@ pub(crate) struct BarPart {
     pub crop: u32,
     /// The window's pixels this part paints, with the padding that continues its colours.
     pub span: Range<i32>,
+    /// Whether it is beside a notch, where buttons can take several rows.
+    in_band: bool,
     pub regions: Vec<PixelRect>,
 }
 
@@ -134,6 +136,7 @@ impl BarPlace<'_> {
             pitch,
             crop: self.text.top.saturating_sub(above).min(cell - pitch),
             span,
+            in_band: in_band.is_some(),
             regions,
         })
     }
@@ -207,6 +210,7 @@ impl BarRows {
                     part.pitch,
                     part.span.clone(),
                     (left, window_width.saturating_sub(left + cells)),
+                    part.in_band,
                 )
             })
             .collect()
@@ -222,7 +226,7 @@ impl BarRows {
                 let left = part.regions.iter().map(|region| region.left).min();
                 let right = part.regions.iter().map(|region| region.right).max();
                 let right = right.map_or(self.right, |right| right.max(self.right));
-                row_places(
+                let places = row_places(
                     part.rows.clone(),
                     part.first,
                     (part.pitch, part.crop),
@@ -231,7 +235,12 @@ impl BarRows {
                         (self.left - left.unwrap_or(self.left)).max(0) as u32,
                         (right - end).max(1 - compact.width as i32),
                     ),
-                )
+                );
+                if part.in_band {
+                    centred(places, (part.pitch, part.crop))
+                } else {
+                    places
+                }
             })
             .collect()
     }

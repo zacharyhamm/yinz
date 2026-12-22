@@ -5,6 +5,7 @@ use crate::render::renderer::VERTICES_PER_QUAD;
 use crate::render::renderer::WHOLE_BUFFER_DIVISOR;
 use crate::render::scene::RowScene;
 use glow::HasContext;
+use std::ops::Range;
 
 pub(super) struct Slot {
     pub(super) offset: usize,
@@ -184,15 +185,24 @@ pub(super) fn upload_whole(gl: &glow::Context, pass: &Pass, buffer: &mut RowVert
     }
 }
 
+/// Draws these rows, as far as there are any.
 pub(super) unsafe fn draw_rows(
     gl: &glow::Context,
     pass: &Pass,
     buffer: &RowVertices,
+    rows: Range<usize>,
     viewport: (f32, f32),
     origin: (f32, f32),
 ) {
+    // The slots follow each other, and what a row leaves of its slot draws nothing.
+    let vertex = |row: usize| match buffer.slots.get(row) {
+        Some(slot) => (slot.offset / buffer.stride_floats) as i32,
+        None => buffer.vertices(),
+    };
+    let first = vertex(rows.start);
+    let count = vertex(rows.end) - first;
     unsafe {
-        if buffer.data.is_empty() {
+        if count <= 0 {
             return;
         }
         gl.use_program(Some(pass.program));
@@ -200,6 +210,6 @@ pub(super) unsafe fn draw_rows(
         gl.uniform_2_f32(pass.origin.as_ref(), origin.0, origin.1);
         gl.bind_vertex_array(Some(pass.vertex_array));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(pass.buffer));
-        gl.draw_arrays(glow::TRIANGLES, 0, buffer.vertices());
+        gl.draw_arrays(glow::TRIANGLES, first, count);
     }
 }

@@ -283,7 +283,9 @@ left side in order and continue on the right. With several rows, every tab
 button takes all of them. Titles stay on one line while they all fit. Otherwise
 the longest ones wrap, between words where possible, and a title is shortened
 only when it does not fit on all the rows. Free columns go to wrapped titles
-first. On each side that has tabs they then widen to fill it. Tabs, groups and
+first. On each side that has tabs they then widen to fill it. Titles are centred
+in their buttons in both directions. The window moves them between rows for that, as
+with one line on two rows, and the text beside the buttons moves along. Tabs, groups and
 the new-tab button have no arrows in the band, and alternate their background
 colours instead. With one row, a tab's name can
 be shortened so that it fits beside the notch. The new-tab button and the
@@ -1090,7 +1092,8 @@ a selected button, which looks pressed in. Pane titles are always raised. The
 shades come from each button's own color, by the rules of Tk's 3D borders. Where a
 button ends in an arrow, the arrow stays and that side gets no edge. A tab that
 takes several rows beside a notch is one button, and the edges follow the rows
-where the window spaces or crops them. `false` draws buttons flat. A reload that
+where the window spaces or crops them. `false` draws buttons flat; titles beside a
+notch are still centred. A reload that
 changes the setting rebuilds rows only, without font or geometry work. The mark is
 three bits of a cell's attributes, needs no negotiated feature, and is ignored by
 older windows. ANSI clients never receive it.

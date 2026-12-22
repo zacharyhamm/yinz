@@ -3697,7 +3697,7 @@ fn title_drawn(
     .rows();
     let bevelled = (0..bar.size().rows).any(|row| crate::render::scene::has_buttons(bar, row));
     let places = bevelled.then(|| rows.places(bar.size().cols, compact));
-    cells.set_buttons(places.clone());
+    cells.set_buttons(bevelled, places.clone().unwrap_or_default());
     cells.refresh(inputs(bar), &mut scene.compact);
     let mut fill = rows.fill(bar, &paints, compact, scene.transparency, 768);
     fill.extend(crate::render::scene::placed_edges(
@@ -3799,6 +3799,229 @@ fn tall_tab_is_one_button_beside_a_notch_and_without_one() {
     });
 }
 
+/// The pixel rows that have a colour in a picture, and how many pixels of it each has.
+fn rows_of_colour(picture: &[u8], colour: impl Fn([u8; 3]) -> bool) -> Vec<(u32, usize)> {
+    let width = 768;
+    (0..384)
+        .map(|y| {
+            let row = (0..width).filter(|x| {
+                let [r, g, b, _] = baseline_offset_atlas_retry_pixel(picture, *x, y);
+                colour([r, g, b])
+            });
+            (y, row.count())
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect()
+}
+
+/// At every font size, a title is as far from the top of its button as from the bottom and has
+/// every pixel it has on a row of its own, whether the window crops the rows or not.
+#[test]
+fn titles_beside_a_notch_are_in_the_middle_of_their_buttons() {
+    use crate::render::scene::{
+        band_rects, centred, has_buttons, placed_edges, row_places, BlinkPhase, CursorOptions,
+        SceneInputs, Transparency,
+    };
+    use crate::testing::painter::Painter;
+    use yinz_types::structured_render::{ButtonCell, WireColor};
+    const FACE: [u8; 3] = [0, 0, 120];
+    const MARKER: [u8; 3] = [0, 250, 0];
+    let painted = |rows: usize, line: usize| {
+        Painter::state(rows, 14, |painter| {
+            for row in 0..rows {
+                let text = if row == line { " HEH  " } else { "      " };
+                painter.styled(row, 1, text, |cell| {
+                    cell.fg = WireColor::Rgb(250, 0, 0).pack();
+                    cell.bg = WireColor::Rgb(FACE[0], FACE[1], FACE[2]).pack();
+                    cell.attrs |= ButtonCell {
+                        joined: row > 0,
+                        ..Default::default()
+                    }
+                    .attrs();
+                });
+                // Another client's marker.
+                if row == line {
+                    painter.styled(row, 5, " ", |cell| {
+                        cell.bg = WireColor::Rgb(MARKER[0], MARKER[1], MARKER[2]).pack();
+                        cell.attrs |= ButtonCell {
+                            joined: row > 0,
+                            ..Default::default()
+                        }
+                        .attrs();
+                    });
+                }
+            }
+        })
+    };
+    with_renderer(|renderer| {
+        for size in [9.0, 11.0, 13.0, 16.0, 19.0] {
+            let mut scene = CompactPaneScene::sized(size);
+            let metrics = scene.normal.metrics();
+            let text = scene.normal.text_span();
+            let paints = crate::emulation::color::Paints::default();
+            let mut draw = |state: &crate::emulation::terminal::TerminalState,
+                            band: Option<Band>| {
+                let rows = state.size().rows;
+                assert!((0..rows).all(|row| has_buttons(state, row)));
+                // Without a band the letters stay where the font has them.
+                let centre = band.is_some();
+                let band = band.unwrap_or(Band {
+                    origin: (0, 0),
+                    height: rows as u32 * metrics.height,
+                    rows: rows as u32,
+                    cell: metrics.height,
+                    pitch: metrics.height,
+                    crop: 0,
+                });
+                let origin = (0, band.height as i32 - (band.rows * band.cell) as i32);
+                let first = band.origin.1 - origin.1;
+                let span = -origin.1..band.height as i32 - origin.1;
+                let crop = (band.pitch, band.crop);
+                let mut places = row_places(0..rows, first, crop, span.clone(), (0, 0));
+                if centre {
+                    places = centred(places, crop);
+                }
+                let mut margins = band_rects(
+                    state,
+                    &paints,
+                    metrics,
+                    Transparency::default(),
+                    0..rows,
+                    first,
+                    band.pitch,
+                    span,
+                    (0, 0),
+                    true,
+                );
+                margins.extend(placed_edges(state, &paints, metrics, &places));
+                let mut retained = RetainedScene::new();
+                retained.set_buttons(true, places);
+                retained.refresh(
+                    SceneInputs {
+                        state,
+                        phase: BlinkPhase::On,
+                        paints: &paints,
+                        cursor: CursorOptions::default(),
+                        hovered_link: None,
+                        preedit: None,
+                    },
+                    &mut scene.normal,
+                );
+                renderer.draw_retained(
+                    &retained,
+                    scene.normal.atlases(),
+                    (768, 384),
+                    Frame {
+                        origin,
+                        band: Some(band),
+                        margins: &margins,
+                        ..Default::default()
+                    },
+                );
+                read_framebuffer(renderer)
+            };
+            // The light edge of this face has a red of 127.
+            let ink = |picture: &[u8]| rows_of_colour(picture, |[r, _, _]| r > 140);
+            let marker = |picture: &[u8]| rows_of_colour(picture, |pixel| pixel == MARKER);
+            let counts =
+                |rows: &[(u32, usize)]| rows.iter().map(|(_, count)| *count).collect::<Vec<_>>();
+            let alone = draw(&painted(1, 0), None);
+            let (letters, block) = (ink(&alone), marker(&alone));
+            assert!(!letters.is_empty() && !block.is_empty());
+            let tight = text.height + 1;
+            for (rows, pitch, extra) in (1..=4)
+                .flat_map(|rows| [metrics.height, tight].map(|pitch| (rows, pitch)))
+                .flat_map(|(rows, pitch)| [0, 3, 6].map(move |extra| (rows, pitch, extra)))
+            {
+                let height = rows as u32 * pitch + extra;
+                let above = (pitch - text.height) / 2;
+                let band = Band {
+                    origin: (0, (extra / 2) as i32),
+                    height,
+                    rows: rows as u32,
+                    cell: metrics.height,
+                    pitch,
+                    crop: text.top.saturating_sub(above).min(metrics.height - pitch),
+                };
+                let picture = draw(&painted(rows, (rows - 1) / 2), Some(band));
+                let shown = ink(&picture);
+                let what = format!("{size} points, {band:?}");
+                assert_eq!(counts(&shown), counts(&letters), "{what}");
+                // The letters of a font need not fill the span measured for all of them.
+                let inset_top = letters[0].0 as i32 - text.top as i32;
+                let inset_bottom =
+                    (text.top + text.height) as i32 - 1 - letters.last().unwrap().0 as i32;
+                let top = shown[0].0 as i32 - inset_top;
+                let bottom = height as i32 - 1 - shown.last().unwrap().0 as i32 - inset_bottom;
+                assert!((top - bottom).abs() <= 1, "{what}: {top} and {bottom}");
+                // The marker is still a solid block around the same letters.
+                let block = marker(&picture);
+                let (start, end) = (block[0].0, block.last().unwrap().0);
+                assert_eq!(block.len() as u32, end - start + 1, "{what}");
+                // The button's edges are drawn over it.
+                let (upper, lower) = (metrics.stroke, height - 1 - metrics.stroke);
+                assert!(start <= shown[0].0.max(upper), "{what}");
+                assert!(end >= shown.last().unwrap().0.min(lower), "{what}");
+                assert!(block.len() as u32 <= pitch, "{what}");
+            }
+        }
+    });
+}
+
+/// The bar's own compact rows centre a title too.
+#[test]
+fn compact_titles_beside_a_notch_are_in_the_middle_of_their_buttons() {
+    use crate::testing::painter::Painter;
+    use yinz_types::structured_render::{ButtonCell, WireColor};
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::sized(crate::text::font::FontOptions::default().size);
+        let (normal, compact) = (scene.normal.metrics(), scene.compact.metrics());
+        let text = scene.compact.text_span();
+        let cols = (14 * normal.width / compact.width) as usize;
+        for count in 2..=4 {
+            let bar = Painter::state(count, cols, |painter| {
+                for row in 0..count {
+                    let text = if row == (count - 1) / 2 {
+                        " HEH "
+                    } else {
+                        "     "
+                    };
+                    painter.styled(row, 2, text, |cell| {
+                        cell.fg = WireColor::Rgb(250, 0, 0).pack();
+                        cell.bg = WireColor::Rgb(0, 0, 120).pack();
+                        cell.attrs |= ButtonCell {
+                            joined: row > 0,
+                            ..Default::default()
+                        }
+                        .attrs();
+                    });
+                }
+            });
+            for pitch in [compact.height, text.height + 1] {
+                let height = count as u32 * pitch;
+                let band = Band {
+                    origin: (0, 0),
+                    height,
+                    rows: 2,
+                    cell: normal.height,
+                    pitch: (height / 2).min(normal.height),
+                    crop: 0,
+                };
+                let (picture, rows) =
+                    tab_bar_drawn(renderer, &mut scene, &bar, 2, Some(band), false);
+                assert_eq!(rows.parts[0].pitch, pitch);
+                let shown = rows_of_colour(&picture, |[r, g, _]| r > 140 && g < 60);
+                let (top, last) = (shown[0].0, shown.last().unwrap().0);
+                let bottom = height - 1 - last;
+                assert!(
+                    top.abs_diff(bottom) <= 2,
+                    "{count} rows: {top} and {bottom}"
+                );
+            }
+        }
+    });
+}
+
 /// Buttons in a frame row of a notch band reach the band's top and bottom, and none of their edges
 /// show in the rows below it.
 #[test]
@@ -3840,10 +4063,11 @@ fn notch_band_button_edges_stay_in_the_band() {
             band.pitch,
             span,
             (0, 0),
+            false,
         );
         margins.extend(placed_edges(&state, &paints, metrics, &places));
         let mut retained = RetainedScene::new();
-        retained.set_buttons(Some(places));
+        retained.set_buttons(true, places);
         retained.refresh(
             SceneInputs {
                 state: &state,
@@ -3890,6 +4114,67 @@ fn notch_band_button_edges_stay_in_the_band() {
                 assert_eq!(pixel(right, y), expected[1], "right at {y}");
             }
         }
+    });
+}
+
+/// A character as high as its cell reaches out of the row once its title moves. That part is cut off
+/// in the band, and must not show at the top of the grid instead.
+#[test]
+fn a_title_moved_beside_a_notch_does_not_show_below_the_band() {
+    use crate::render::scene::{centred, row_places, BlinkPhase, CursorOptions, SceneInputs};
+    use crate::testing::painter::Painter;
+    use yinz_types::structured_render::{ButtonCell, WireColor};
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::sized(crate::text::font::FontOptions::default().size);
+        let metrics = scene.normal.metrics();
+        let state = Painter::state(3, 8, |painter| {
+            painter.styled(0, 2, " \u{2588} ", |cell| {
+                cell.fg = WireColor::Rgb(250, 0, 0).pack();
+                cell.bg = WireColor::Rgb(0, 0, 120).pack();
+                cell.attrs |= ButtonCell::default().attrs();
+            });
+        });
+        // All the space left over is below the row.
+        let band = Band {
+            origin: (0, 0),
+            height: metrics.height + 12,
+            rows: 1,
+            cell: metrics.height,
+            pitch: metrics.height,
+            crop: 0,
+        };
+        let origin = (0, 12);
+        let crop = (band.pitch, band.crop);
+        let span = -origin.1..band.height as i32 - origin.1;
+        let places = centred(row_places(0..1, -origin.1, crop, span, (0, 0)), crop);
+        let mut retained = RetainedScene::new();
+        retained.set_buttons(false, places);
+        retained.refresh(
+            SceneInputs {
+                state: &state,
+                phase: BlinkPhase::On,
+                paints: &crate::emulation::color::Paints::default(),
+                cursor: CursorOptions::default(),
+                hovered_link: None,
+                preedit: None,
+            },
+            &mut scene.normal,
+        );
+        renderer.draw_retained(
+            &retained,
+            scene.normal.atlases(),
+            (768, 384),
+            Frame {
+                origin,
+                band: Some(band),
+                ..Default::default()
+            },
+        );
+        let picture = read_framebuffer(renderer);
+        let shown = rows_of_colour(&picture, |[r, _, _]| r > 140);
+        let (first, last) = (shown[0].0, shown.last().unwrap().0);
+        assert!(first > 0, "the title did not move");
+        assert_eq!(last, metrics.height - 1);
     });
 }
 

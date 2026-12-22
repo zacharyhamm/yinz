@@ -173,8 +173,11 @@ enum Shown {
 /// A tab, group or marker between its two arrows.
 struct Tile {
     left: Line,
-    /// A line for each text row, all equally wide.
-    body: Block,
+    /// A line for each text row. They are centered in `width` only when the tile is drawn: padding
+    /// them more than once would add up the odd columns on one side.
+    lines: Vec<Line>,
+    /// The columns between the arrows.
+    width: usize,
     right: Line,
     background: PaletteColor,
     name: Shown,
@@ -186,26 +189,30 @@ struct Tile {
 
 impl Tile {
     fn cols(&self) -> usize {
-        self.left.cols + self.body.cols() + self.right.cols
+        self.left.cols + self.width + self.right.cols
     }
 
     fn room(&self) -> usize {
+        let lines = self.lines.iter();
+        let len = lines.map(|line| line.len + self.width - line.cols).max();
         self.cols()
-            .max(self.left.len + self.body.len() + self.right.len)
+            .max(self.left.len + len.unwrap_or(0) + self.right.len)
     }
 
     /// The lines as they are drawn. Everything before the right arrow is the button's face.
     fn block(self) -> Block {
         let Self {
             left,
-            body,
+            lines,
+            width,
             right,
+            background,
             pressed,
             ..
         } = self;
-        let lines = body.0.into_iter().enumerate().map(|(row, body)| {
+        let lines = lines.into_iter().enumerate().map(|(row, body)| {
             let mut line = left.clone();
-            line.add(body);
+            line.add(center(body, width, background));
             line.ansi = mark_button(&line.ansi, pressed, row > 0);
             line.add(right.clone());
             line
@@ -219,14 +226,21 @@ impl Tile {
         }
         let (background, pressed) = (self.background, self.pressed);
         let Self {
-            left, body, right, ..
+            left,
+            lines,
+            width,
+            right,
+            ..
         } = self;
-        let lines = body.0.into_iter().map(|body| {
-            let mut line = left.clone();
-            line.add(body);
-            line.add(right.clone());
-            line.clip(cols)
-        });
+        let lines: Vec<_> = lines
+            .into_iter()
+            .map(|body| {
+                let mut line = left.clone();
+                line.add(center(body, width, background));
+                line.add(right.clone());
+                line.clip(cols)
+            })
+            .collect();
         Self {
             left: Line::default(),
             right: Line::default(),
@@ -234,37 +248,34 @@ impl Tile {
             name: Shown::Short,
             cut: true,
             pressed,
-            body: center(lines.collect(), background),
+            width: widest(&lines),
+            lines,
         }
     }
 
     /// Centers the label in this many more columns.
     fn widen(&mut self, columns: usize) {
-        if columns == 0 || self.cut {
-            return;
-        }
-        for line in &mut self.body.0 {
-            pad(line, columns, self.background);
+        if !self.cut {
+            self.width += columns;
         }
     }
 }
 
-/// Centers a line in this many more columns.
-fn pad(line: &mut Line, columns: usize, background: PaletteColor) {
+fn widest(lines: &[Line]) -> usize {
+    lines.iter().map(|line| line.cols).max().unwrap_or(0)
+}
+
+/// Centers a line in this many columns.
+fn center(line: Line, width: usize, background: PaletteColor) -> Line {
+    let columns = width.saturating_sub(line.cols);
+    if columns == 0 {
+        return line;
+    }
     let blank = |count| paint(&" ".repeat(count), Some(background), background, "");
     let mut padded = blank(columns / 2);
-    padded.add(std::mem::take(line));
+    padded.add(line);
     padded.add(blank(columns - columns / 2));
-    *line = padded;
-}
-
-/// Makes the lines as wide as the widest one.
-fn center(mut lines: Vec<Line>, background: PaletteColor) -> Block {
-    let cols = lines.iter().map(|line| line.cols).max().unwrap_or(0);
-    for line in lines.iter_mut().filter(|line| line.cols < cols) {
-        pad(line, cols - line.cols, background);
-    }
-    Block(lines)
+    padded
 }
 
 /// The room for tiles on each side of a cutout. A row without one has only a left side.
@@ -358,7 +369,7 @@ impl Strip<'_> {
             return most;
         }
         // The body has a blank on both sides, and each line break can drop another one.
-        let name = widest.body.cols().saturating_sub(self.height + 1);
+        let name = widest.width.saturating_sub(self.height + 1);
         (name.div_ceil(self.height).clamp(MIN_NAME_BUDGET, most)..most)
             .find(|budget| {
                 let shown = (self.tile)(index, *budget).name;
@@ -881,6 +892,14 @@ impl TabBar {
             }
             let mut cursor = 0;
             for part in &row.parts {
+                // A native window can show a single line between two rows, so it takes all of them.
+                if let Some(target) = part.target {
+                    frame.regions.push(Region {
+                        row: row.index + line,
+                        columns: part.start..part.start + part.block.cols(),
+                        target,
+                    });
+                }
                 let shown = match part.block.0.as_slice() {
                     [only] => (line == middle).then_some(only),
                     lines => lines.get(line),
@@ -895,13 +914,6 @@ impl TabBar {
                 }
                 frame.output.push_str(&shown.ansi);
                 cursor = part.start + shown.cols;
-                if let Some(target) = part.target {
-                    frame.regions.push(Region {
-                        row: row.index + line,
-                        columns: part.start..cursor,
-                        target,
-                    });
-                }
             }
             frame.output.push_str(&self.fill().ansi);
         }
@@ -1374,7 +1386,7 @@ impl TabBar {
             colors.background
         };
         let label = self.label(" + ", colors.base, background);
-        let body = self.body(vec![label], strip.height, background);
+        let body = self.body(vec![label], strip.height);
         self.tile(body, Shown::OneLine, background, strip.flat, false)
             .block()
     }
@@ -1575,7 +1587,7 @@ impl TabBar {
         let label = self.label(&format!(" {name} "), palette.base, background);
         Tile {
             pressed: selected && !dim,
-            ..self.tile(label.into(), Shown::OneLine, background, flat, false)
+            ..self.tile(vec![label], Shown::OneLine, background, flat, false)
         }
     }
 
@@ -1643,7 +1655,7 @@ impl TabBar {
             }
             last.add(label("]"));
         }
-        let body = self.body(lines, height, background);
+        let body = self.body(lines, height);
         Tile {
             pressed: tab.active && !dim,
             ..self.tile(body, shown, background, flat, below_groups && index == 0)
@@ -1660,20 +1672,17 @@ impl TabBar {
             colors.background
         };
         let label = self.label(&marker_label(hidden, left), colors.base, background);
-        let body = self.body(vec![label], strip.height, background);
+        let body = self.body(vec![label], strip.height);
         self.tile(body, Shown::OneLine, background, strip.flat, false)
     }
 
     /// Centers a tile's lines in its strip's text rows. A line that cannot be in the middle goes
-    /// above it.
-    fn body(&self, lines: Vec<Line>, height: usize, background: PaletteColor) -> Block {
+    /// above it. A native window then moves it down to the middle.
+    fn body(&self, lines: Vec<Line>, height: usize) -> Vec<Line> {
         let above = middle(lines.len(), height);
         let below = height.saturating_sub(above + lines.len());
         let blank = |count| std::iter::repeat_n(Line::default(), count);
-        center(
-            blank(above).chain(lines).chain(blank(below)).collect(),
-            background,
-        )
+        blank(above).chain(lines).chain(blank(below)).collect()
     }
 
     fn label(&self, text: &str, foreground: PaletteColor, background: PaletteColor) -> Line {
@@ -1685,7 +1694,7 @@ impl TabBar {
     /// above it hides its first arrow.
     fn tile(
         &self,
-        body: Block,
+        lines: Vec<Line>,
         name: Shown,
         background: PaletteColor,
         flat: bool,
@@ -1696,7 +1705,8 @@ impl TabBar {
         let left = if joined { background } else { outer };
         Tile {
             left: paint(arrow, Some(left), background, ""),
-            body,
+            width: widest(&lines),
+            lines,
             right: paint(arrow, Some(background), outer, ""),
             background,
             name,

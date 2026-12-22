@@ -98,6 +98,8 @@ fn uniform_cells(count: usize, character: char) -> Vec<RowCell> {
             continuation: false,
             complex: false,
             unit_end: 0,
+            down: 0,
+            moved: None,
         })
         .collect()
 }

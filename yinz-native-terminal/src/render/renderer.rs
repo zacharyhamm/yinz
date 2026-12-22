@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Range;
 
 use anyhow::{anyhow, Result};
 use glow::HasContext;
@@ -361,7 +362,9 @@ impl Renderer {
                         self.gl
                             .scissor(0, target_height - bottom, target.0 as i32, bottom - top);
                         let (x, y) = (band.origin.0, band.grid_y(row));
+                        // A centred title reaches into the next row, which draws that part itself.
                         self.draw_grid(
+                            row as usize..(row + rows) as usize,
                             layer,
                             frame.trail,
                             &atlases,
@@ -373,7 +376,16 @@ impl Renderer {
                     }
                     self.gl
                         .scissor(0, 0, target.0 as i32, target_height - band_bottom);
-                    self.draw_grid(layer, frame.trail, &atlases, viewport, origin);
+                    // Without the band's rows: what a centred title moves out of the last one
+                    // would show at the top of the grid.
+                    self.draw_grid(
+                        band.rows as usize..usize::MAX,
+                        layer,
+                        frame.trail,
+                        &atlases,
+                        viewport,
+                        origin,
+                    );
                     self.gl.disable(glow::SCISSOR_TEST);
                     self.draw_panes(
                         frame.panes,
@@ -383,7 +395,14 @@ impl Renderer {
                     );
                 },
                 None => {
-                    self.draw_grid(layer, frame.trail, &atlases, viewport, origin);
+                    self.draw_grid(
+                        0..usize::MAX,
+                        layer,
+                        frame.trail,
+                        &atlases,
+                        viewport,
+                        origin,
+                    );
                     self.draw_panes(frame.panes, viewport, frame.origin, (0, target.1 as i32));
                 },
             }
@@ -402,10 +421,11 @@ impl Renderer {
         }
     }
 
-    /// Draws the grid's rows, the scroll layer, images and the cursor trail with
-    /// the grid at `origin`.
+    /// Draws these rows of the grid, the scroll layer, images and the cursor trail with the grid
+    /// at `origin`.
     unsafe fn draw_grid(
         &mut self,
+        rows: Range<usize>,
         layer: Option<&crate::render::scroll_animation::ScrollLayer>,
         trail: Option<&crate::render::cursor_trail::TrailMesh>,
         atlases: &Atlases<'_>,
@@ -423,7 +443,14 @@ impl Renderer {
                     ImageDepth::BelowBackground,
                 );
             }
-            draw_rows(&self.gl, &self.solid, &self.solid_rows, viewport, origin);
+            draw_rows(
+                &self.gl,
+                &self.solid,
+                &self.solid_rows,
+                rows.clone(),
+                viewport,
+                origin,
+            );
             if let Some(layer) = layer {
                 self.layer_vertices.clear();
                 push_solid_vertices(&mut self.layer_vertices, &layer.rects);
@@ -455,7 +482,14 @@ impl Renderer {
             }
             self.gl
                 .bind_texture(glow::TEXTURE_2D, Some(self.mask_atlas.texture));
-            draw_rows(&self.gl, &self.glyph, &self.glyph_rows, viewport, origin);
+            draw_rows(
+                &self.gl,
+                &self.glyph,
+                &self.glyph_rows,
+                rows.clone(),
+                viewport,
+                origin,
+            );
             if let Some(layer) = layer {
                 self.layer_vertices.clear();
                 push_glyph_vertices(&mut self.layer_vertices, &layer.glyphs, atlases.mask);
@@ -470,7 +504,14 @@ impl Renderer {
             }
             self.gl
                 .bind_texture(glow::TEXTURE_2D, Some(self.color_atlas.texture));
-            draw_rows(&self.gl, &self.color, &self.color_rows, viewport, origin);
+            draw_rows(
+                &self.gl,
+                &self.color,
+                &self.color_rows,
+                rows.clone(),
+                viewport,
+                origin,
+            );
             if let Some(layer) = layer {
                 self.layer_vertices.clear();
                 push_glyph_vertices(&mut self.layer_vertices, &layer.color_glyphs, atlases.color);

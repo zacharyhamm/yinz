@@ -2,6 +2,7 @@
 use crate::emulation::color::{Paints, Srgb};
 use crate::emulation::screen_buffer::TermSize;
 use crate::emulation::terminal::TerminalState;
+use crate::render::scene::centering::face_of;
 use crate::render::scene::{paint_of, row_span, Margins, Rect, RowContext, RowScene};
 use crate::text::font::CellMetrics;
 use std::ops::Range;
@@ -21,6 +22,17 @@ pub struct RowPlace {
     pub left: u32,
     /// The pixels after the last cell, or how much of that cell is cut off, as a negative number.
     pub right: i32,
+    /// The pixels that show the row's own cells, if the text of its buttons is centred in them.
+    pub slot: Option<Range<i32>>,
+}
+
+/// Centres the text of the buttons in rows that [`row_places`] placed with this pitch and crop.
+pub fn centred(mut places: Vec<RowPlace>, (pitch, crop): (u32, u32)) -> Vec<RowPlace> {
+    for place in &mut places {
+        let top = place.cell + crop as i32;
+        place.slot = Some(top..top + pitch as i32);
+    }
+    places
 }
 
 /// The places of rows drawn `pitch` apart from `first_row`, each without the `crop` pixels at the
@@ -39,6 +51,7 @@ pub fn row_places(
             span: row_span(&rows, row, first_row, pitch as i32, &span),
             left,
             right,
+            slot: None,
         })
         .collect()
 }
@@ -94,7 +107,7 @@ pub(super) fn shades(face: Srgb) -> (Srgb, Srgb) {
 
 /// Whether a cell shows an arrow. A tab that joins the group above it hides its first arrow in its
 /// own colour, which leaves that side without an end.
-fn is_arrow(state: &TerminalState, row: usize, col: usize) -> bool {
+pub(super) fn is_arrow(state: &TerminalState, row: usize, col: usize) -> bool {
     let cell = state.screen().cell(row, col);
     let hidden = cell.fg == cell.bg && WireColor::unpack(cell.fg) != WireColor::Default;
     matches!(cell.character(), '\u{e0b0}'..='\u{e0b3}') && !hidden
@@ -200,9 +213,10 @@ pub(super) fn push_row_edges(
     cells: &[RowCell],
     row: usize,
 ) {
-    let Some(places) = context.buttons else {
+    if !context.button_edges {
         return;
-    };
+    }
+    let places = context.places;
     let origin = (row as u32 * context.metrics.height) as i32;
     let (span, around) = match places.iter().find(|place| place.row == row) {
         Some(place) => (
@@ -256,8 +270,13 @@ pub fn placed_edges(
             place.span.clone(),
             (place.left, place.right),
             |col| {
-                let cell = state.screen().cell(place.row, col);
-                let occupancy = state.occupancy(place.row, col);
+                // What a centred title has in another colour moves with it.
+                let (row, col) = match place.slot {
+                    Some(_) => face_of(state, place.row, col),
+                    None => (place.row, col),
+                };
+                let cell = state.screen().cell(row, col);
+                let occupancy = state.occupancy(row, col);
                 Some(paint_of(cell, occupancy, paints, None).background)
             },
         );

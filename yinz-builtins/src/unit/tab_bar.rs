@@ -2305,6 +2305,66 @@ fn title(bar: &Bar, rows: &[String], index: usize) -> Vec<String> {
         .collect()
 }
 
+/// Lines are centered in the widest one and that one in its button, which must not add up two odd
+/// columns on the same side.
+#[test]
+fn cutout_titles_are_centered_to_the_column() {
+    let names = [
+        "a",
+        "two words",
+        "review the pull request",
+        "zsh",
+        "one two three",
+    ];
+    let mut wrapped = false;
+    for (columns, height, count) in (40..150)
+        .flat_map(|columns| (1..5).map(move |height| (columns, height)))
+        .flat_map(|(columns, height)| (1..=names.len()).map(move |count| (columns, height, count)))
+    {
+        let mut bar = Bar::new();
+        let gap = columns / 2 - 8;
+        bar.mode(&tall_cutout(gap, gap + 16, height));
+        let tabs: Vec<_> = (0..count)
+            .map(|index| tab(index, names[index], index == 0))
+            .collect();
+        bar.tabs(&tabs);
+        let rows = bar.render(height, columns);
+        for region in bar.regions() {
+            let Range { start, end } = region.columns;
+            let face: String = rows[region.row].chars().take(end).skip(start).collect();
+            let text = face.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let left = face.len() - face.trim_start().len();
+            let right = face.len() - face.trim_end().len();
+            assert!(left.abs_diff(right) <= 1, "{columns}x{height}: {face:?}");
+            wrapped |= text == "pull request";
+        }
+    }
+    assert!(wrapped);
+}
+
+/// The window moves the breadcrumb down to the middle with the titles, so its lower half can be in
+/// the row below the one that has its text.
+#[test]
+fn cutout_breadcrumb_is_clickable_in_every_row() {
+    for height in 1..5 {
+        let mut bar = Bar::new();
+        let mut info = nested(mode(true));
+        info.top_cutout = tall_cutout(60, 76, height).top_cutout;
+        bar.mode(&info);
+        bar.tabs(&[tab(0, "main", true)]);
+        let rows = bar.render(height, 140);
+        let column = bar.at(Target::HostSession).1.start + 1;
+        let shown = rows.iter().filter(|row| row.contains("(parent"));
+        assert_eq!(shown.count(), 1);
+        for row in 0..height {
+            bar.click((row, column), PluginCommand::FocusHostSession);
+        }
+    }
+}
+
 #[test]
 fn cutout_rows_wrap_only_the_titles_that_need_it() {
     let mut bar = Bar::new();

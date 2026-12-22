@@ -349,7 +349,7 @@ impl App {
             scene.set_contrast(contrast);
             let places = places.iter_mut().find(|(at, _)| *at == id);
             let places = places.map(|(_, places)| std::mem::take(places));
-            scene.set_buttons(depth.then(|| places.unwrap_or_default()));
+            scene.set_buttons(depth, places.unwrap_or_default());
             scene.set_selection(
                 self.scaled
                     .selection

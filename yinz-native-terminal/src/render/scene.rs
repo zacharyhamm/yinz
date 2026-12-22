@@ -17,10 +17,11 @@ use crate::input::composition::Preedit;
 use crate::input::links::LinkRun;
 use crate::render::atlas::{AtlasEntry, GlyphCache};
 use crate::render::cursor_trail::CursorSnapshot;
-use crate::text::font::{CellMetrics, FaceStyle, FontId};
+use crate::text::font::{CellMetrics, FaceStyle, FontId, TextSpan};
 use yinz_types::input::native_terminal::OpacityMode;
 
 mod bevel;
+mod centering;
 mod decorations;
 mod glyphs;
 mod images;
@@ -28,6 +29,7 @@ mod margins;
 mod runs;
 mod units;
 
+use centering::{face_of, same_background, Centering};
 use decorations::{push_cursor, push_decorations, push_hollow_cursor, Underline};
 pub(crate) use decorations::{refresh_underlines, UnderlineSpan};
 use glyphs::{push_glyphs, spill_room};
@@ -35,7 +37,7 @@ use runs::{next_run, push_run, run_key, ShapedRun};
 use units::{mark_units, push_unit, UnitCols};
 
 pub(crate) use bevel::has_buttons;
-pub use bevel::{margin_places, placed_edges, row_places, RowPlace};
+pub use bevel::{centred, margin_places, placed_edges, row_places, RowPlace};
 pub use images::{image_area, images_of, resident_images};
 pub(crate) use margins::cut_out;
 use margins::row_span;
@@ -520,6 +522,8 @@ pub(crate) fn push_overlay_glyph(
         continuation: false,
         complex: false,
         unit_end: 0,
+        down: 0,
+        moved: None,
     };
     push_glyphs(scene, cache, &cell, origin, cache.metrics(), 0);
 }
@@ -539,6 +543,7 @@ struct RunKey {
     style: FaceStyle,
     region: usize,
     font: FontId,
+    down: i32,
 }
 
 struct Run {
@@ -575,6 +580,11 @@ struct RowCell {
     continuation: bool,
     complex: bool,
     unit_end: usize,
+    /// How far below its row the cell shows its text, or above it if negative.
+    down: i32,
+    /// The color that moves with the text, such as a client's marker or a selection. The cell
+    /// itself then has that of the button's face.
+    moved: Option<Srgb>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -908,14 +918,29 @@ pub struct RowContext<'a> {
     held_out: &'a [HeldOut],
     only: Option<&'a HeldOut>,
     selection: Option<&'a Selection>,
-    /// Whether buttons get edges, and the rows whose colours cover more or less than their cells.
-    buttons: Option<&'a [RowPlace]>,
+    /// Whether buttons get edges.
+    button_edges: bool,
+    /// The rows whose colours cover more or less than their cells.
+    places: &'a [RowPlace],
+    centering: Centering,
 }
 
 impl<'a> RowContext<'a> {
-    pub fn with_buttons(mut self, buttons: Option<&'a [RowPlace]>) -> Self {
-        self.buttons = buttons;
+    pub fn with_buttons(mut self, edges: bool, places: &'a [RowPlace]) -> Self {
+        self.button_edges = edges;
+        self.places = places;
         self
+    }
+
+    /// Moves the text of buttons to their middle in the rows that have a [`RowPlace::slot`].
+    pub(crate) fn center_buttons(&mut self, text: TextSpan) {
+        self.centering = Centering::of(self.state, self.places, text);
+    }
+
+    /// Where a row that centres its text is, and the pixels that show it.
+    fn centred_place(&self, row: usize) -> Option<(&'a RowPlace, &'a std::ops::Range<i32>)> {
+        let mut places = self.places.iter();
+        places.find_map(|place| Some((place, place.slot.as_ref().filter(|_| place.row == row)?)))
     }
 
     pub fn with_held_out(mut self, held_out: &'a [HeldOut]) -> Self {
@@ -1030,7 +1055,9 @@ impl<'a> RowContext<'a> {
             held_out: &[],
             only: None,
             selection: None,
-            buttons: None,
+            button_edges: false,
+            places: &[],
+            centering: Centering::default(),
         }
     }
 
@@ -1090,6 +1117,8 @@ impl<'a> RowContext<'a> {
 #[derive(Default)]
 pub struct RowScratch {
     row_paints: Vec<RowCell>,
+    /// The cells of a row beside it, whose text reaches into it.
+    beside: Vec<RowCell>,
     run_keys: Vec<Option<RunKey>>,
     shaped: Vec<bool>,
     text: String,
@@ -1122,16 +1151,70 @@ pub(crate) fn build_row_with_underlines(
         return;
     }
 
-    let RowScratch {
-        row_paints,
-        run_keys,
-        shaped,
-        text,
-        unit_text,
-    } = scratch;
-    let (state, paints, metrics) = (context.state, context.paints, context.metrics);
-    let origin_y = (row as u32 * metrics.height) as i32;
+    let mut cells = std::mem::take(&mut scratch.row_paints);
+    collect_cells(context, row, &mut cells);
+    let origin_y = (row as u32 * context.metrics.height) as i32;
+    push_cells(
+        context,
+        cache,
+        (row, row, origin_y),
+        &cells,
+        scratch,
+        out,
+        underlines.as_deref_mut(),
+    );
+    push_text_beside(context, cache, row, scratch, out, underlines);
+    bevel::push_row_edges(out, context, &cells, row);
+    scratch.row_paints = cells;
+}
 
+/// Draws the text of the rows above and below that is centred between them and this one. Rows
+/// closer together than cells are drawn one by one, each cut to its own pixels, so each needs its
+/// part of the glyphs. Whole rows are drawn together: all backgrounds, then all glyphs. There the
+/// glyphs are not repeated, because their edges would blend twice.
+fn push_text_beside(
+    context: &RowContext<'_>,
+    cache: &mut GlyphCache,
+    row: usize,
+    scratch: &mut RowScratch,
+    out: &mut RowScene,
+    mut underlines: Option<&mut Vec<UnderlineSpan>>,
+) {
+    let Some((place, slot)) = context.centred_place(row) else {
+        return;
+    };
+    let height = context.metrics.height as i32;
+    let whole = slot.end - slot.start == height;
+    for source in [row.checked_sub(1), Some(row + 1)].into_iter().flatten() {
+        let Some((beside, _)) = context
+            .centred_place(source)
+            .filter(|_| source < context.size.rows && context.centering.moves_row(source))
+        else {
+            continue;
+        };
+        let origin_y = row as i32 * height + beside.cell - place.cell;
+        let (glyphs, color_glyphs) = (out.glyphs.len(), out.color_glyphs.len());
+        let mut cells = std::mem::take(&mut scratch.beside);
+        collect_cells(context, source, &mut cells);
+        push_cells(
+            context,
+            cache,
+            (source, row, origin_y),
+            &cells,
+            scratch,
+            out,
+            underlines.as_deref_mut(),
+        );
+        scratch.beside = cells;
+        if whole {
+            out.glyphs.truncate(glyphs);
+            out.color_glyphs.truncate(color_glyphs);
+        }
+    }
+}
+
+fn collect_cells(context: &RowContext<'_>, row: usize, row_paints: &mut Vec<RowCell>) {
+    let (state, paints) = (context.state, context.paints);
     row_paints.clear();
     for col in 0..context.size.cols {
         let composed = context
@@ -1172,12 +1255,26 @@ pub(crate) fn build_row_with_underlines(
         if selected && !inverted_by_cursor {
             std::mem::swap(&mut paint.foreground, &mut paint.background);
         }
-        let explicit_background = inverted_by_cursor
-            || selected
-            || cell.has(ATTR_REVERSE)
-            || !shows_window_background(cell, paints);
+        let is_explicit =
+            |cell: WireCell| cell.has(ATTR_REVERSE) || !shows_window_background(cell, paints);
+        let mut explicit_background = inverted_by_cursor || selected || is_explicit(cell);
         if context.transparent_background && paint.hidden && !explicit_background {
             paint.draw_glyph = false;
+        }
+
+        let down = context.centering.at(row, col);
+        let mut moved = None;
+        if down != 0 {
+            let (face_row, face_col) = face_of(state, row, col);
+            let face = state.screen().cell(face_row, face_col);
+            // Text under a selection or cursor has the color of the face, so it needs the
+            // highlight behind it.
+            if inverted_by_cursor || selected || !same_background(cell, face) {
+                let occupancy = state.occupancy(face_row, face_col);
+                let color = paint_of(face, occupancy, paints, None).background;
+                moved = Some(std::mem::replace(&mut paint.background, color));
+                explicit_background = is_explicit(face);
+            }
         }
 
         row_paints.push(RowCell {
@@ -1193,23 +1290,48 @@ pub(crate) fn build_row_with_underlines(
             continuation: occupancy != Occupancy::WideTail && cell.is_group_continuation(),
             complex: false,
             unit_end: 0,
+            down,
+            moved,
         });
     }
     mark_units(row_paints);
+}
+
+/// Draws the cells of the row `source` into the scene of the row `target`, in which they start at
+/// `origin_y`. Of another row than its own, that is only the text that moves.
+fn push_cells(
+    context: &RowContext<'_>,
+    cache: &mut GlyphCache,
+    (source, target, origin_y): (usize, usize, i32),
+    row_paints: &[RowCell],
+    scratch: &mut RowScratch,
+    out: &mut RowScene,
+    mut underlines: Option<&mut Vec<UnderlineSpan>>,
+) {
+    let RowScratch {
+        run_keys,
+        shaped,
+        text,
+        unit_text,
+        ..
+    } = scratch;
+    let (state, paints, metrics) = (context.state, context.paints, context.metrics);
+    let (row, own) = (source, source == target);
 
     shaped.clear();
     shaped.resize(context.size.cols, false);
     if context.shaping {
         run_keys.clear();
         for (col, paint) in row_paints.iter().enumerate().take(context.size.cols) {
-            run_keys.push(run_key(
+            let key = run_key(
                 cache,
                 paint,
                 state.geometry(),
                 row,
                 col,
                 context.cursor_breaks_runs,
-            ));
+            );
+            run_keys.push(key.filter(|key| own || key.down != 0));
         }
         let mut run = Run {
             start: 0,
@@ -1225,6 +1347,7 @@ pub(crate) fn build_row_with_underlines(
                 run: &run,
                 glyphs: &glyphs,
             };
+            let origin_y = origin_y + key.down;
             push_run(
                 out, cache, shaped_run, row_paints, origin_y, metrics, shaped,
             );
@@ -1244,9 +1367,11 @@ pub(crate) fn build_row_with_underlines(
             held,
             complex,
             unit_end,
+            down,
+            moved,
             ..
         } = row_paints[col];
-        if held {
+        if held || (!own && down == 0) {
             continue;
         }
 
@@ -1256,9 +1381,12 @@ pub(crate) fn build_row_with_underlines(
         } else {
             paint.background != context.clear
         };
-        let inkless = context.transparent_background && paint.hidden && !explicit_background;
+        let inkless = context.transparent_background
+            && paint.hidden
+            && !explicit_background
+            && moved.is_none();
 
-        if fills {
+        if fills && own {
             out.rects.push(Rect {
                 x: origin_x,
                 y: origin_y,
@@ -1266,6 +1394,12 @@ pub(crate) fn build_row_with_underlines(
                 height: metrics.height,
                 color: paint.background,
             });
+        }
+
+        // The cell's box stays where it is, and what it shows moves.
+        let (cell_y, origin_y) = (origin_y, origin_y + down);
+        if let Some(color) = moved {
+            push_moved(out, context, (row, target), (origin_x, origin_y), color);
         }
 
         if paint.draw_glyph && !shaped[col] {
@@ -1295,7 +1429,10 @@ pub(crate) fn build_row_with_underlines(
             out,
             context,
             cell,
-            &paint,
+            &CellPaint {
+                background: moved.unwrap_or(paint.background),
+                ..paint
+            },
             (origin_x, origin_y),
             inkless,
             underlines.as_deref_mut(),
@@ -1310,26 +1447,52 @@ pub(crate) fn build_row_with_underlines(
             .push(out, context, underlines.as_deref_mut());
         }
 
-        if on_cursor && context.cursor_hollow {
+        if own && on_cursor && context.cursor_hollow {
             push_hollow_cursor(
                 out,
                 origin_x,
-                origin_y,
+                cell_y,
                 metrics,
                 paints.cursor_over(paint.foreground),
             );
-        } else if on_cursor && !inverted_by_cursor {
+        } else if own && on_cursor && !inverted_by_cursor {
             push_cursor(
                 out,
                 context.cursor_shape,
                 origin_x,
-                origin_y,
+                cell_y,
                 metrics,
                 paints.beam_cursor(),
             );
         }
     }
-    bevel::push_row_edges(out, context, row_paints, row);
+}
+
+/// Draws the color of a cell that moves with its text, as far as it is in the row `target`.
+fn push_moved(
+    out: &mut RowScene,
+    context: &RowContext<'_>,
+    (source, target): (usize, usize),
+    (origin_x, origin_y): (i32, i32),
+    color: Srgb,
+) {
+    let metrics = context.metrics;
+    let Some((place, slot)) = context.centred_place(source) else {
+        return;
+    };
+    let top = origin_y + slot.start - place.cell;
+    let row_top = (target as u32 * metrics.height) as i32;
+    let bottom = (top + slot.end - slot.start).min(row_top + metrics.height as i32);
+    let top = top.max(row_top);
+    if top < bottom {
+        out.rects.push(Rect {
+            x: origin_x,
+            y: top,
+            width: metrics.width,
+            height: (bottom - top) as u32,
+            color,
+        });
+    }
 }
 
 /// Whether a cell's background stands for the window's own default background,

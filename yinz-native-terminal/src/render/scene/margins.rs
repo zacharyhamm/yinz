@@ -2,6 +2,7 @@ use crate::emulation::color::{Contrast, Paints, Srgb};
 use crate::emulation::pane_surface::HORIZONTAL_LINE;
 use crate::emulation::screen_buffer::Occupancy;
 use crate::emulation::terminal::TerminalState;
+use crate::render::scene::centering::face_of;
 use crate::render::scene::paint_of;
 use crate::render::scene::shows_window_background;
 use crate::render::scene::PixelRect;
@@ -68,7 +69,9 @@ pub(super) fn row_span(
 /// together than cells; `left` and `right` extend it to the window edges. The
 /// renderer draws the rows `rows` themselves over this fill, `pitch` apart from
 /// `first_row` relative to the origin. The first one's colours continue up to
-/// the top of the band and the last one's down to its bottom.
+/// the top of the band and the last one's down to its bottom. If the rows' text is
+/// `centred`, buttons continue in the colour of their face, because what they have in
+/// another one moves.
 #[expect(
     clippy::too_many_arguments,
     reason = "one caller passes a frame's geometry"
@@ -83,6 +86,7 @@ pub fn band_rects(
     pitch: u32,
     span: Range<i32>,
     (left, right): (u32, u32),
+    centred: bool,
 ) -> Vec<Rect> {
     let size = state.size();
     let rows = rows.start..rows.end.min(size.rows);
@@ -92,7 +96,12 @@ pub fn band_rects(
     let (width, pitch) = (metrics.width as i32, pitch as i32);
     let mut rects: Vec<Rect> = Vec::new();
     let mut push = |(row, col): (usize, usize), x: i32, w: u32| {
-        let Some(color) = edge_fill(state, paints, transparency, row, col) else {
+        let (face_row, face_col) = if centred {
+            face_of(state, row, col)
+        } else {
+            (row, col)
+        };
+        let Some(color) = edge_fill(state, paints, transparency, face_row, face_col) else {
             return;
         };
         let Range {

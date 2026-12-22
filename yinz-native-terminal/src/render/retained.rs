@@ -40,7 +40,8 @@ pub struct RetainedScene {
     held: Vec<HeldOut>,
     held_changed: bool,
     selection: Option<Selection>,
-    buttons: Option<Vec<RowPlace>>,
+    button_edges: bool,
+    places: Vec<RowPlace>,
     generation: u64,
     scratch: RowScratch,
     rebuilt_everything: bool,
@@ -77,7 +78,8 @@ impl RetainedScene {
             held: Vec::new(),
             held_changed: false,
             selection: None,
-            buttons: None,
+            button_edges: false,
+            places: Vec::new(),
             generation: 0,
             scratch: RowScratch::default(),
             rebuilt_everything: true,
@@ -168,25 +170,25 @@ impl RetainedScene {
     }
 
     /// Sets whether buttons get edges, and where the rows are that the window places itself.
-    pub fn set_buttons(&mut self, buttons: Option<Vec<RowPlace>>) {
-        if buttons == self.buttons {
+    pub fn set_buttons(&mut self, edges: bool, places: Vec<RowPlace>) {
+        if edges != self.button_edges {
+            self.button_edges = edges;
+            self.everything = true;
+        }
+        if places == self.places {
             return;
         }
-        match (&self.buttons, &buttons) {
-            (Some(before), Some(after)) => {
-                let rows: Vec<usize> = before
-                    .iter()
-                    .filter(|place| !after.contains(place))
-                    .chain(after.iter().filter(|place| !before.contains(place)))
-                    .map(|place| place.row)
-                    .collect();
-                for row in rows {
-                    self.mark_row(row);
-                }
-            },
-            _ => self.everything = true,
+        let (before, after) = (&self.places, &places);
+        let rows: Vec<usize> = before
+            .iter()
+            .filter(|place| !after.contains(place))
+            .chain(after.iter().filter(|place| !before.contains(place)))
+            .map(|place| place.row)
+            .collect();
+        for row in rows {
+            self.mark_row(row);
         }
-        self.buttons = buttons;
+        self.places = places;
     }
 
     pub fn resident_images(&self) -> &[ImageKey] {
@@ -292,12 +294,12 @@ impl RetainedScene {
 
     fn refresh_once(&mut self, inputs: SceneInputs<'_>, cache: &mut GlyphCache) {
         let state = inputs.state;
-        let context = RowContext::new(inputs, cache)
+        let mut context = RowContext::new(inputs, cache)
             .with_transparency(self.transparency)
             .with_contrast(&self.contrast)
             .with_held_out(&self.held)
             .with_selection(self.selection.as_ref())
-            .with_buttons(self.buttons.as_deref());
+            .with_buttons(self.button_edges, &self.places);
         let (width, height) = (context.width(), context.height());
         if self.generation != cache.generation()
             || self.rows.len() != context.size.rows
@@ -337,13 +339,27 @@ impl RetainedScene {
             self.held_changed = false;
         }
 
-        if self.buttons.is_some() && !self.everything {
+        if self.button_edges && !self.everything {
             // Whether a button has a bottom edge depends on the row below it.
             for row in 1..self.rows.len() {
                 if self.dirty[row] && !self.dirty[row - 1] && scene::has_buttons(state, row - 1) {
                     self.dirty[row - 1] = true;
                 }
             }
+        }
+        // Where a title goes depends on every row of its button. This comes after every other
+        // reason to rebuild a row, or a title would be rebuilt where the session has it.
+        let centred = || {
+            let centred = self.places.iter().filter(|place| place.slot.is_some());
+            centred.map(|place| place.row)
+        };
+        if self.everything || centred().any(|row| self.dirty.get(row) == Some(&true)) {
+            for row in centred() {
+                if let Some(dirty) = self.dirty.get_mut(row) {
+                    *dirty = true;
+                }
+            }
+            context.center_buttons(cache.text_span());
         }
 
         self.rebuilt_rows.clear();
