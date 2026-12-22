@@ -340,6 +340,7 @@ impl Screen {
             }
             if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
                 tab.sync_top_cutouts(client, presentation.offset())
+                    .map(|resized| self.core.cutout_resize_pending |= resized)
                     .context("fit a tab to its viewer's display cutout")
                     .non_fatal();
             }
@@ -349,6 +350,9 @@ impl Screen {
     /// Readies a tab for clients that just came to it. Its plugins learn now, rather than from the
     /// first frame, what size and cutout they have there, so that they draw once.
     pub(super) fn ready_tab_for_viewers(&mut self, tab_id: TabId) {
+        self.sync_tab_bar_rows()
+            .context("settle group rows before sizing viewer grids")
+            .non_fatal();
         self.sync_presentations();
         let inputs = self.pane_grid_inputs();
         let viewers = self.viewers_of(tab_id);
@@ -448,6 +452,11 @@ impl Screen {
         self.reflow_all_tabs().context(err_context).non_fatal();
         let permission_modals = self.prepare_permission_modal_render();
         self.sync_presentations();
+        if self.core.cutout_resize_pending {
+            self.report_pane_state()
+                .context("publish pane sizes after fitting display cutouts")
+                .non_fatal();
+        }
         let surface = self.surface_size();
         if trace_attach {
             log::info!(

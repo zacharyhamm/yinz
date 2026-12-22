@@ -2611,6 +2611,39 @@ fn plugins_receive_the_top_row_cutout_in_their_own_columns() {
         plugins.iter().map(|plugin| (*plugin, None)).collect()
     );
 
+    // One row above the tab, then several above this plugin, leave one covered row.
+    let tab = screen.get_active_tab_mut(CLIENT_1).unwrap();
+    let (plugin, x, y) = plugins
+        .into_iter()
+        .find_map(|plugin| {
+            let pane = tab.get_pane_with_id(PaneId::Plugin(plugin))?;
+            (pane.get_content_y() > 0).then_some((
+                plugin,
+                pane.get_content_x(),
+                pane.get_content_y(),
+            ))
+        })
+        .unwrap();
+    tab.sync_top_cutouts(CLIENT_1, (0, 1)).unwrap();
+    screen
+        .update_top_row_cutout(
+            CLIENT_1,
+            Some(CutoutColumns {
+                start: x,
+                end: x + 1,
+                rows: y + 2,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        received(&capture)[&plugin],
+        Some(CutoutColumns {
+            start: 0,
+            end: 1,
+            rows: 1
+        })
+    );
+
     // A late report for a client that is not attached leaves no `ModeInfo` behind for a
     // later client that reuses its id.
     let departed = ClientId::new(42);

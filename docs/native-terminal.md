@@ -292,11 +292,14 @@ band of one row the tab row is below it and is laid out as usual, with arrows.
 
 Other content in the band's rows is simply hidden behind the notch, such as a
 terminal pane that covers the tab bar or a layout without the builtin tab bar on
-top. Other clients that view the same tab see the taller tab bar too.
-The tab bar's [compact rows](#text-size-of-one-pane) are spaced and centred by their own
-height, and no letter of theirs is cut either. How many rows the band holds still follows
-from the normal text, which the rest of the grid uses. The band
-shows its rows' colours whatever `padding_color` says. Vertical
+top. If the tab is centred vertically, only the rows that still overlap the notch
+count towards the bar's height. Clients sharing the tab see the tallest bar any
+of them needs.
+
+The tab bar's [compact rows](#text-size-of-one-pane) are spaced and centred by
+their own height. The window checks that both normal and compact letters fit
+when deciding how many grid rows to place beside the notch. The band shows its
+rows' colours whatever `padding_color` says. Vertical
 `padding_balance` does not apply below the band, and `padding_top` gives way to
 it. Leaving fullscreen restores the normal layout.
 `notch_mode` takes one plain boolean and defaults to `false`. Sessions from before

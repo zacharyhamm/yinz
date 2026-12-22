@@ -984,6 +984,19 @@ impl TabBar {
         let marker = sides.least_beside(shortest, whole);
         let button_room = self.button(strip, strip.count).room();
         let on_right = whole.right >= button_room;
+        // Two tiles can straddle the gap where their single marker cannot fit.
+        let all = std::cell::OnceCell::new();
+        let spare_with_all = |spaces: Spaces| {
+            if strip.count > spaces.left + spaces.right {
+                return None;
+            }
+            let widths = all.get_or_init(|| {
+                (0..strip.count)
+                    .map(|index| (strip.tile)(index, strip.name_cap).room())
+                    .collect::<Vec<_>>()
+            });
+            spaces.spare(on_right, widths)
+        };
         // The names in front can waste room beside the cutout, or leave too little on both sides.
         // At first, names that go past it must leave room for the button.
         let both = whole.left + whole.right;
@@ -1007,13 +1020,13 @@ impl TabBar {
                 left: gap.start.saturating_sub(row.cols),
                 right: cols.checked_sub(row.cols.max(gap.end))?,
             };
-            let fits = if with_button && row.cols > gap.start {
-                spaces
-                    .reserve(on_right, button_room)?
-                    .hold(&sides.around(active, None))
+            let (available, beside) = if with_button && row.cols > gap.start {
+                (spaces.reserve(on_right, button_room)?, None)
             } else {
-                spaces.hold(&sides.around(active, Some(marker)))
+                (spaces, Some(marker))
             };
+            let fits = available.hold(&sides.around(active, beside))
+                || spare_with_all(available).is_some();
             fits.then_some((row, spaces))
         })
         .unwrap_or_else(|| (Row::new(strip), whole));
@@ -1024,17 +1037,28 @@ impl TabBar {
         let beside_controls = [button_room + indicator_width, button_room]
             .into_iter()
             .filter_map(|width| spaces.reserve(on_right, width))
-            .find(|spaces| spaces.hold(&sides.around(usual, None)))
-            .unwrap_or(spaces);
+            .find(|spaces| spaces.hold(&sides.around(usual, None)));
         // A name that can wrap needs only its narrowest whole form for now.
         let budget = if strip.height > 1 {
             strip.least_budget(strip.active, strip.name_cap)
         } else {
             strip.name_cap
         };
-        let active = fit(&active_tile, budget, beside_controls, sides, marker);
-
-        let spare = spaces.spare(on_right, &sides.around(active.room(), None));
+        let (active, spare) = if beside_controls.is_none()
+            && let Some(spare) = spare_with_all(spaces)
+        {
+            (active_tile(strip.name_cap), Some(spare))
+        } else {
+            let active = fit(
+                &active_tile,
+                budget,
+                beside_controls.unwrap_or(spaces),
+                sides,
+                marker,
+            );
+            let spare = spaces.spare(on_right, &sides.around(active.room(), None));
+            (active, spare)
+        };
         let status = spare.and_then(|spare| {
             let widest = |room| {
                 self.hint(room)
@@ -1367,6 +1391,15 @@ impl TabBar {
         let active = strip.active;
         let room = tiles[active].room();
         if !spaces.hold(&sides.around(room, None)) {
+            if tiles.len() <= spaces.left + spaces.right
+                && spaces.hold(&tiles.iter().map(Tile::room).collect::<Vec<_>>())
+            {
+                return Visible {
+                    tiles: 0..tiles.len(),
+                    left_marker: false,
+                    right_marker: false,
+                };
+            }
             let marker = sides.one_marker(room, spaces);
             return Visible {
                 tiles: active..active + 1,
@@ -1397,24 +1430,38 @@ impl TabBar {
             let before = self.marker_width(strip, start, true);
             let after = self.marker_width(strip, tiles.len() - end, false);
             let fits = |before, shown: Range<usize>, after| {
+                if shown.len() > spaces.left + spaces.right {
+                    return false;
+                }
                 let shown = tiles[shown].iter().map(Tile::room);
                 let widths: Vec<_> = [before].into_iter().chain(shown).chain([after]).collect();
                 spaces.hold(&widths)
             };
-            // A side's marker goes away with its last hidden tile.
-            let left_fits = grow_left
-                && start > 0
-                && fits(if start == 1 { 0 } else { before }, start - 1..end, after);
-            let last = end + 1 == tiles.len();
-            let right_fits = grow_right
-                && end < tiles.len()
-                && fits(before, start..end + 1, if last { 0 } else { after });
-            if left_fits && (left <= right || !right_fits) {
-                start -= 1;
-                left += tiles[start].room();
-            } else if right_fits {
-                right += tiles[end].room();
-                end += 1;
+            // The last few tiles together can be narrower than one tile and the marker.
+            let mut next_start = start;
+            if grow_left && start > 0 {
+                let marker = self.marker_width(strip, start - 1, true);
+                if fits(marker, start - 1..end, after) {
+                    next_start -= 1;
+                } else if fits(0, 0..end, after) {
+                    next_start = 0;
+                }
+            }
+            let mut next_end = end;
+            if grow_right && end < tiles.len() {
+                let marker = self.marker_width(strip, tiles.len() - end - 1, false);
+                if fits(before, start..end + 1, marker) {
+                    next_end += 1;
+                } else if fits(before, start..tiles.len(), 0) {
+                    next_end = tiles.len();
+                }
+            }
+            if next_start < start && (left <= right || next_end == end) {
+                left += room(&tiles[next_start..start]);
+                start = next_start;
+            } else if next_end > end {
+                right += room(&tiles[end..next_end]);
+                end = next_end;
             } else {
                 return Visible {
                     left_marker: start > 0,

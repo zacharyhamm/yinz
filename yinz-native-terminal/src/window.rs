@@ -3017,7 +3017,7 @@ impl App {
             requested,
             replacement,
         );
-        if fonts_replaced {
+        if fonts_replaced || self.zoom != zoom || self.scale != scale {
             self.forget_compact_glyphs();
         }
         if self.cache.metrics() != previous_metrics {
@@ -3452,8 +3452,16 @@ impl App {
         let notch = self
             .detected_notch
             .geometry(&self.settings, self.scale, pixel_ratio)?;
+        let compact = !self.connection_geometry.received_frame
+            || self
+                .state
+                .negotiated(yinz_types::render_negotiation::COMPACT_TAB_BAR);
         Some(notch::NotchBand {
             notch,
+            compact: compact
+                .then(|| self.compact_glyphs())
+                .flatten()
+                .map(|cache| (cache.metrics().height, cache.text_span().height)),
             window_width: size.width,
             // Until its first frame a session is taken to be a current one, so that the usual
             // attach does not resize it twice.

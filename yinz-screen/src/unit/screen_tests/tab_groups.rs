@@ -5,7 +5,12 @@ use yinz_types::{input::actions::Action, tab_bar::TabGroupInfo};
 
 const CLIENT: ClientId = ClientId::new(1);
 
-fn tab_with_bar(screen: &mut Screen, index: u32, height: usize, alias: bool) -> TiledPaneLayout {
+pub(super) fn tab_with_bar(
+    screen: &mut Screen,
+    index: u32,
+    height: usize,
+    alias: bool,
+) -> TiledPaneLayout {
     let plugin = RunPlugin {
         location: RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("tab-bar")),
         ..Default::default()
@@ -325,6 +330,17 @@ fn tab_bar_height_follows_the_rows_of_a_viewers_cutout() {
         screen.update_top_row_cutout(other, None).unwrap();
         screen.render_to_clients().unwrap();
         assert_eq!(bar_rows(&screen), usual.max(2));
+        screen.update_top_row_cutout(CLIENT, cutout(3)).unwrap();
+        screen
+            .set_client_size(other, Size { cols: 80, rows: 22 })
+            .unwrap();
+        screen.render_to_clients().unwrap();
+        assert_eq!(bar_rows(&screen), usual.max(2));
+        assert_eq!(
+            screen.core.tabs[&TabId::new(0)].plugin_top_cutout(PluginId::new(1), CLIENT),
+            cutout(2)
+        );
+        screen.update_top_row_cutout(CLIENT, cutout(2)).unwrap();
         let shorter = Size { cols: 80, rows: 18 };
         screen.set_client_size(other, shorter).unwrap();
         screen.render_to_clients().unwrap();
@@ -344,6 +360,73 @@ fn tab_bar_height_follows_the_rows_of_a_viewers_cutout() {
         screen.render_to_clients().unwrap();
         assert_bar_height(&screen, 0, usual);
     }
+}
+
+#[test]
+fn cutout_resize_publishes_panes_and_refreshes_the_terminal_subscription() {
+    let (mut screen, messages) =
+        create_new_screen_with_message_capture(Size { cols: 80, rows: 24 });
+    let (sender, plugins) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    let _server = screen_wired_to_server(&mut screen);
+    tab_with_bar(&mut screen, 0, 1, false);
+    screen
+        .update_top_row_cutout(
+            CLIENT,
+            Some(yinz_types::data::CutoutColumns {
+                start: 30,
+                end: 50,
+                rows: 3,
+            }),
+        )
+        .unwrap();
+    screen.render_to_clients().unwrap();
+    // Growing the viewport brings two rows of scrollback back into view.
+    screen
+        .handle_pty_bytes(
+            TerminalId::new(1),
+            b"line\r\n".repeat(24),
+            &mut Default::default(),
+        )
+        .unwrap();
+    let subscriber = ClientId::new(100);
+    screen.subscribe_to_pane_renders(
+        subscriber,
+        vec![PaneId::Terminal(TerminalId::new(1))],
+        None,
+        false,
+    );
+    screen.core.cli_event_subscribers_present = true;
+    let updates = || {
+        plugins
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                PluginInstruction::Update(events) => Some(events),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|(_, _, event)| match event {
+                Event::PaneUpdate(manifest) => Some(manifest),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    updates();
+    assert!(!screen.subscriber_snapshots_pending());
+    screen.update_top_row_cutout(CLIENT, None).unwrap();
+    screen.render_to_clients().unwrap();
+    assert_bar_height(&screen, 0, 1);
+    let manifests = updates();
+    assert_eq!(manifests.len(), 1);
+    let panes = &manifests[0].panes[&TabPosition::new(0)];
+    assert!(panes.iter().any(|p| p.geometry.outer.rows.get() == 23));
+    assert!(matches!(
+        messages.lock().unwrap()[&subscriber].last(),
+        Some(ServerToClientMsg::PaneRenderUpdate { is_initial: false, viewport, .. })
+            if viewport.len() == 23
+    ));
+    screen.render_to_clients().unwrap();
+    assert!(updates().is_empty());
 }
 
 /// The bar's height changes without a new size, so it must leave the focus where it is, even if the
@@ -542,7 +625,11 @@ fn a_tab_seen_for_the_first_time_is_ready_before_its_first_frame() {
     };
     let awaited = |screen: &Screen| {
         let blocker = &screen.core.render_blocker;
-        blocker.blocking_plugins.keys().copied().collect::<Vec<_>>()
+        blocker
+            .blocking_plugins
+            .keys()
+            .map(|&(plugin, _)| plugin)
+            .collect::<Vec<_>>()
     };
     for index in 0..2 {
         tab_with_bar(&mut screen, index, 1, false);
@@ -603,6 +690,72 @@ fn a_tab_seen_for_the_first_time_is_ready_before_its_first_frame() {
         go_to(&mut screen, index);
         assert!(awaited(&screen).is_empty(), "{index}");
     }
+}
+
+#[test]
+fn mirrored_viewers_wait_for_their_own_first_plugin_frame() {
+    let other = ClientId::new(2);
+    let plugin = PluginId::new(1);
+    for (first, second) in [(CLIENT, other), (other, CLIENT)] {
+        let size = Size { cols: 80, rows: 24 };
+        let mut screen = create_new_screen(size, false, false);
+        let (sender, _plugins) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+        tab_with_bar(&mut screen, 0, 1, false);
+        new_tab(&mut screen, 2, TabId::new(1));
+        screen.add_client(other).unwrap();
+        screen.set_client_size(other, size).unwrap();
+        screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+        assert_eq!(screen.core.render_blocker.blocking_plugins.len(), 2);
+        for viewer in [first, second] {
+            let frame = PluginRenderAsset::new(plugin, viewer, b"tabs".to_vec());
+            screen.handle_plugin_render_assets(vec![frame]).unwrap();
+            let waits = &screen.core.render_blocker.blocking_plugins;
+            assert!(!waits.contains_key(&(plugin, viewer)));
+            assert_eq!(waits.contains_key(&(plugin, second)), viewer == first);
+        }
+    }
+}
+
+#[test]
+fn blank_plugin_first_frame_wait_expires_once_per_viewer() {
+    use std::time::Duration;
+    let size = Size { cols: 80, rows: 24 };
+    let mut screen = create_new_screen(size, false, false);
+    let (sender, _plugins) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    tab_with_bar(&mut screen, 0, 1, false);
+    new_tab(&mut screen, 2, TabId::new(1));
+    let plugin = PluginId::new(1);
+    let visit = |screen: &mut Screen| {
+        screen.go_to_tab(TabNumber::new(2), CLIENT).unwrap();
+        screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+    };
+    visit(&mut screen);
+    let start = screen.core.render_blocker.blocking_plugins[&(plugin, CLIENT)];
+    let blank = PluginRenderAsset::new(plugin, CLIENT, vec![]);
+    screen.handle_plugin_render_assets(vec![blank]).unwrap();
+    visit(&mut screen);
+    let blocker = &mut screen.core.render_blocker;
+    assert!(!blocker.can_render_at(start + Duration::from_millis(99)));
+    assert!(blocker.can_render_at(start + Duration::from_millis(100)));
+    visit(&mut screen);
+    assert!(screen.core.render_blocker.blocking_plugins.is_empty());
+
+    let other = ClientId::new(2);
+    screen.add_client(other).unwrap();
+    screen.set_client_size(other, size).unwrap();
+    visit(&mut screen);
+    assert_eq!(screen.core.render_blocker.blocking_plugins.len(), 1);
+    screen.remove_client(CLIENT).unwrap();
+    assert!(screen.core.render_blocker.expired.is_empty());
+    assert!(screen
+        .core
+        .render_blocker
+        .blocking_plugins
+        .contains_key(&(plugin, other)));
+    screen.close_tab_by_id(TabId::new(0)).unwrap();
+    assert!(screen.core.render_blocker.blocking_plugins.is_empty());
 }
 
 /// Floating layouts have focus hints of their own.

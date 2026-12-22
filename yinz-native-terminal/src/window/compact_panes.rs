@@ -10,8 +10,8 @@ use yinz_types::structured_render::{PaneMetrics, PaneMouse, PaneTextSize};
 
 #[derive(Default)]
 pub(super) struct CompactPanes {
-    /// Glyphs at the compact size, made when a pane first needs them, with their options.
-    cache: Option<(FontOptions, GlyphCache)>,
+    /// The notch needs the compact text span before the first pane arrives.
+    cache: std::cell::OnceCell<GlyphCache>,
     /// One scene per surface, keyed by the surface's id.
     scenes: Vec<(u64, RetainedScene)>,
     /// The surface a local selection was made in, and that selection. The window has one local
@@ -107,13 +107,13 @@ impl App {
 
     /// Glyphs made with the previous fonts no longer apply, whatever their options say.
     pub(super) fn forget_compact_glyphs(&mut self) {
-        self.compact.cache = None;
+        self.compact.cache.take();
         self.compact.scenes.clear();
     }
 
     /// When glyphs that did not fit the compact atlas may be tried again.
     pub(super) fn compact_retry_at(&self) -> Option<Instant> {
-        self.compact.cache.as_ref()?.1.retry_at()
+        self.compact.cache.get()?.retry_at()
     }
 
     fn surface(&self, id: u64) -> Option<&PaneSurface> {
@@ -261,14 +261,16 @@ impl App {
                 ))
             })
             .collect();
-        if let Some((_, cache)) = &mut self.compact.cache {
+        if let Some(cache) = self.compact.cache.get_mut() {
             RetainedScene::refresh_shared(&mut scenes, cache, now);
         }
         areas.into_iter().map(|(id, _, held)| (id, held)).collect()
     }
 
-    /// Whether the compact glyph cache exists and matches the window's current fonts.
-    fn prepare_compact_glyphs(&mut self) -> bool {
+    pub(super) fn compact_glyphs(&self) -> Option<&GlyphCache> {
+        if let Some(cache) = self.compact.cache.get() {
+            return Some(cache);
+        }
         let options = FontOptions {
             size: compact_raster_size(&self.settings, self.zoom, self.scale).clamp(
                 crate::text::font::MIN_FONT_SIZE,
@@ -276,25 +278,22 @@ impl App {
             ),
             ..self.active_fonts.clone()
         };
-        if self
-            .compact
-            .cache
-            .as_ref()
-            .is_none_or(|(made, _)| *made != options)
-        {
-            self.forget_compact_glyphs();
-            match crate::text::font::FontStack::build(&options) {
-                Ok(fonts) => self.compact.cache = Some((options, GlyphCache::new(fonts))),
-                Err(error) => log::error!("compact pane fonts are unavailable: {error:#}"),
-            }
-        }
-        // The server sized the grids for these cells.
+        let fonts = match crate::text::font::FontStack::build(&options) {
+            Ok(fonts) => fonts,
+            Err(error) => {
+                log::error!("compact pane fonts are unavailable: {error:#}");
+                return None;
+            },
+        };
+        Some(self.compact.cache.get_or_init(|| GlyphCache::new(fonts)))
+    }
+
+    /// Whether the compact glyph cache matches the cells used to size the grids.
+    fn prepare_compact_glyphs(&mut self) -> bool {
         let expected = self.measured_metrics().compact;
         let usable = self
-            .compact
-            .cache
-            .as_ref()
-            .is_some_and(|(_, cache)| wire_size(cache.metrics()) == expected);
+            .compact_glyphs()
+            .is_some_and(|cache| wire_size(cache.metrics()) == expected);
         if !usable {
             // Without usable glyphs the panes' outer cells are the only thing to draw.
             self.state.drop_pane_surfaces();
@@ -314,7 +313,7 @@ impl App {
         origin: (i32, i32),
         band: Option<Band>,
     ) -> Option<PanePass<'_>> {
-        let (_, cache) = self.compact.cache.as_ref()?;
+        let cache = self.compact.cache.get()?;
         let (normal, compact) = (self.cache.metrics(), cache.metrics());
         let layers: Vec<_> = areas
             .iter()
@@ -376,7 +375,7 @@ impl App {
         origin: (i32, i32),
         band: Option<Band>,
     ) -> Option<BarRows> {
-        let (_, cache) = self.compact.cache.as_ref().filter(|_| surface.bar())?;
+        let cache = self.compact.cache.get().filter(|_| surface.bar())?;
         let normal = self.cache.metrics();
         let grid = self.state.size();
         Some(
@@ -430,7 +429,7 @@ impl App {
         let (_, held) = self.surface_area(surface)?;
         let normal = self.cache.metrics();
         let area = held.content.pixels(normal);
-        let compact = self.compact.cache.as_ref()?.1.metrics();
+        let compact = self.compact.cache.get()?.metrics();
         let (row, col) = surface.state().cursor_position();
         let place = (
             area.left + (col as u32 * compact.width) as i32,

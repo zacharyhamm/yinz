@@ -1251,6 +1251,38 @@ fn compact_tab_bar_is_the_default_in_windows_that_place_its_rows() {
     assert!(!other.is_compact(PLUGIN));
 }
 
+#[test]
+fn compact_tab_bar_in_a_new_tab_includes_the_group_row_before_rendering() {
+    let mut scene = builtin_scene("yinz:tab-bar", caps::COMPACT_TAB_BAR);
+    let screen = &mut scene.screen;
+    new_tab(screen, 2, TabId::new(1));
+    screen.start_tab_group(1, TabId::new(1), None);
+    super::super::tab_groups::tab_with_bar(screen, 2, 2, false);
+    let plugin = PluginId::new(3);
+    let pane = screen.core.tabs[&TabId::new(2)]
+        .get_pane_with_id(PaneId::Plugin(plugin))
+        .unwrap();
+    assert_eq!(pane.get_content_rows(), 2);
+    assert_eq!(pane.client_grid_size(NATIVE), Some((160, 4)));
+    screen
+        .core
+        .render_blocker
+        .register_blocking_plugin(plugin, NATIVE);
+    for (height, waits) in [(2, true), (4, false)] {
+        let mut frame = PluginRenderAsset::new(plugin, NATIVE, b"tabs".to_vec());
+        frame.client_size = Some((160, height));
+        screen.handle_plugin_render_assets(vec![frame]).unwrap();
+        assert_eq!(
+            screen
+                .core
+                .render_blocker
+                .blocking_plugins
+                .contains_key(&(plugin, NATIVE)),
+            waits
+        );
+    }
+}
+
 /// The bar gets its compact size with the switch, not from the first frame, which would show it
 /// blank: only then can the plugin draw what fits. Frames wait for that and not for less.
 #[test]
@@ -1272,7 +1304,10 @@ fn compact_tab_bar_has_its_size_before_a_tab_is_first_shown() {
         let frame = scene.frame(NATIVE, 'a', frame_size);
         scene.receive(vec![frame]);
         let blocker = &scene.screen.core.render_blocker;
-        assert_eq!(blocker.blocking_plugins.contains_key(&PLUGIN), waits);
+        assert_eq!(
+            blocker.blocking_plugins.contains_key(&(PLUGIN, NATIVE)),
+            waits
+        );
     }
 }
 
