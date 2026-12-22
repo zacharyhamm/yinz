@@ -267,15 +267,21 @@ means a host without bootstrap versioning, which is a compatibility mismatch.
 #### Which transport is active
 
 The window does not show its transport. With `remote_transport "quic"`, each attach adds one of these
-lines to the client log, `$TMPDIR/yinz-<UID>/yinz-log/yinz.log` on the window's machine:
+lines to the client log, `$TMPDIR/yinz-<UID>/yinz-log/yinz.log` on the window's machine (`/tmp` when
+`TMPDIR` is unset):
 
 ```text
 Attached to HOST through a QUIC tunnel to ADDRESS:PORT
 Attaching to HOST through SSH forwarding instead of the QUIC tunnel: REASON
 ```
 
-With `remote_transport "ssh"` there is neither line. While a window uses the tunnel, its machine has a
-process with the argument `remote-tunnel`, and the host has a detached one with `remote-relay`. On Linux:
+With `remote_transport "ssh"` there is neither line. But a missing line does not prove that a window uses
+SSH. All your Yinz processes on the machine share this log. At 16 MiB it moves to `yinz.log.old.0` in the
+same directory, which replaces the previous one. An older line can therefore be in that file, or gone.
+
+For a window that has been open for a long time, check the processes instead. While a window uses the
+tunnel, its machine has a process with the argument `remote-tunnel`, whose `--relay` argument shows the
+host's address. The host has a detached process with `remote-relay`. On Linux:
 
 ```sh
 pgrep -af remote-tunnel                          # on the window's machine
