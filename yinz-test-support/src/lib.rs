@@ -337,6 +337,18 @@ pub fn copy_executable(source: &Path, destination: &Path) {
     assert!(status.success(), "the executable copy failed");
 }
 
+/// Give a fixture its own name for an executable that the test run retains and nobody changes, such
+/// as the plugin runners. The fixture may rename or remove it, but must not write to it.
+///
+/// The runners take about 50 MB each, and a test can stage a dozen. With copies, a full run wrote so
+/// much that fixtures waited on a busy disk until their tests timed out.
+pub fn link_executable(source: &Path, destination: &Path) {
+    // The fixture can be on another filesystem.
+    if std::fs::hard_link(source, destination).is_err() {
+        copy_executable(source, destination);
+    }
+}
+
 /// Resolve version-manager shims before a fixture isolates HOME.
 pub fn python_executable() -> String {
     let python = std::process::Command::new("python3")
@@ -393,7 +405,7 @@ pub fn stage_sdk_peer(root: &Path, mode: &str, declarations: &str) -> std::path:
     let dir = root.join(mode);
     std::fs::create_dir(&dir).unwrap();
     let binary = std::env::var_os("YINZ_TEST_SDK_RUNNER").expect("run via cargo x");
-    copy_executable(Path::new(&binary), &dir.join("peer"));
+    link_executable(Path::new(&binary), &dir.join("peer"));
     std::fs::write(
         dir.join("plugin.kdl"),
         format!("runner \"exec\"\ncommand \"./peer\" \"{mode}\"\n{declarations}\n"),

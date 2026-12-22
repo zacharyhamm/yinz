@@ -136,3 +136,22 @@ fn deadline_does_not_treat_a_panic_as_expiry() {
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"predicate"));
     assert_eq!(value.wait_until("recovered", SHORT, |v| Some(*v)), 17);
 }
+
+#[test]
+fn linked_executables_share_the_file_and_survive_removal_of_another_name() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = std::env::temp_dir().join(format!("yz-linked-executable-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let [source, first, second] = ["source", "first", "second"].map(|name| dir.join(name));
+    crate::write_script(&source, "#!/bin/sh\nexit 0\n");
+    crate::link_executable(&source, &first);
+    crate::link_executable(&source, &second);
+    let inode = |path: &std::path::Path| path.metadata().unwrap().ino();
+    assert_eq!(inode(&source), inode(&first));
+    std::fs::remove_file(&first).unwrap();
+    assert!(std::process::Command::new(&second)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

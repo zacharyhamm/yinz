@@ -16,11 +16,8 @@ use yinz_test_support::Watched;
 fn fixture(mode: &str, pane: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    fs::copy(
-        std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
-        root.join("peer"),
-    )
-    .unwrap();
+    let runner = std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap();
+    yinz_test_support::link_executable(Path::new(&runner), &root.join("peer"));
     write(&root, mode, pane);
     (dir, root)
 }
