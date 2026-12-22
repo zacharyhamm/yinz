@@ -461,14 +461,10 @@ impl Screen {
         {
             return Ok(());
         }
-        let Some(pane) = self
-            .get_active_tab(client)
-            .ok()
-            .and_then(|tab| {
-                tab.get_active_pane_id(client)
-                    .filter(|id| tab.get_tiled_pane_ids().contains(id))
-            })
-        else {
+        let Some(pane) = self.get_active_tab(client).ok().and_then(|tab| {
+            tab.get_active_pane_id(client)
+                .filter(|id| tab.get_tiled_pane_ids().contains(id))
+        }) else {
             return Ok(());
         };
         let choice = match choice {

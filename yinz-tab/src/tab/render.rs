@@ -923,13 +923,15 @@ impl Tab {
     /// - the pane shows its own content to the client, not the guest session modal or the message
     ///   of a loading pane tab, which exist in the frame alone;
     /// - its content holds no images;
-    /// - no display cutout covers its top row, because cutouts are measured in frame columns;
+    /// - for a plugin, no display cutout covers its top row, because it is told the hidden columns
+    ///   of the frame;
     /// - the client's window shows all of its content;
     /// - the window's grids fit the wire's cell budget, counted in pane order.
     ///
     /// A client that went to another tab keeps the compact grids it left here while the rest
     /// holds, so that it finds them drawn when it returns. No pane becomes compact for it
-    /// meanwhile, and whether its window shows all of a pane is decided when it is back.
+    /// meanwhile, and whether its window shows all of a pane is decided when it is back. A shell's
+    /// shared size is not kept with them: `Screen::reconcile_shell_density` gives it to viewers.
     ///
     /// Tells the plugin host about every change, and returns the clients for which one can end
     /// a mouse gesture. A pane that a client left behind holds none of its gestures.

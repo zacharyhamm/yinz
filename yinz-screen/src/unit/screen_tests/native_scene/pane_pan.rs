@@ -104,6 +104,28 @@ impl Rig {
         self.settle();
     }
 
+    fn go_to(&mut self, client: ClientId, tab: TabId) {
+        self.run(ScreenInstruction::GoToTab {
+            tab: TabTarget::Id(tab),
+            client: Some(client),
+            completion: None,
+        });
+        assert_eq!(self.screen.core.active_tab_ids[&client], tab);
+    }
+
+    /// Brings `client` back to the shell's tab and delivers only the next frame.
+    fn return_home(&mut self, client: ClientId) {
+        self.sent.clear();
+        self.process(ScreenInstruction::GoToTab {
+            tab: TabTarget::Id(HOME),
+            client: Some(client),
+            completion: None,
+        });
+        self.screen.render_to_clients().unwrap();
+        self.deliver();
+        assert!(self.sent.contains(&client), "{:?}", self.sent);
+    }
+
     fn process(&mut self, instruction: ScreenInstruction) {
         assert!(
             process_instruction(&mut self.screen, &mut self.state, instruction)
@@ -520,13 +542,8 @@ fn leaving_and_closing_forget_a_view_and_switching_tabs_keeps_it() {
     rig.attach(ANSI);
     rig.pan(ANSI, Direction::Right);
     rig.assert_sees(ANSI, (19, 0), FRAME);
-    for tab in [ELSEWHERE, HOME] {
-        rig.run(ScreenInstruction::GoToTab {
-            tab: TabTarget::Id(tab),
-            client: Some(ANSI),
-            completion: None,
-        });
-    }
+    rig.go_to(ANSI, ELSEWHERE);
+    rig.go_to(ANSI, HOME);
     rig.assert_sees(ANSI, (19, 0), FRAME);
     rig.run(ScreenInstruction::RemoveClient(ANSI));
     assert_eq!(rig.pane(SHELL).client_view(ANSI).unwrap().frame, (0, 0));
@@ -540,6 +557,88 @@ fn leaving_and_closing_forget_a_view_and_switching_tabs_keeps_it() {
     rig.focus(ANSI, NEIGHBOUR);
     rig.pan(ANSI, Direction::Right);
     assert_eq!(rig.pane(NEIGHBOUR).client_view(ANSI), None);
+}
+
+/// The viewer keeps its own grid while it is away, but the shell's size belongs to whoever is
+/// looking at it.
+#[test]
+fn a_viewer_that_returns_to_the_shell_it_sized_first_sees_all_of_it() {
+    for shared in [false, true] {
+        let mut rig = Rig::compact();
+        if shared {
+            rig.attach(ANSI);
+        }
+        rig.go_to(NATIVE, ELSEWHERE);
+        let size = if shared { FRAME } else { GRID };
+        assert_eq!(rig.pane(SHELL).logical_size(), size);
+        assert_eq!(rig.pane(SHELL).client_grid_size(NATIVE), Some(GRID));
+        rig.fill();
+        rig.output("\x1b[1;30Hnews\x1b[H");
+        let mut expected = pattern((0, 0), size);
+        expected[0].replace_range(29..33, "news");
+        if shared {
+            assert_eq!(rig.frame(ANSI), expected);
+        }
+
+        rig.resized.clear();
+        rig.return_home(NATIVE);
+        assert_eq!(rig.pane(SHELL).logical_size(), GRID);
+        let first = rig.own(NATIVE).unwrap();
+        assert_eq!(first.len(), GRID.1);
+        if shared {
+            // The taller grid also shows rows from the scrollback above these.
+            let shown: Vec<_> = first.iter().map(|row| row.trim_end()).collect();
+            assert!(
+                shown.windows(FRAME.1).any(|rows| rows == expected),
+                "{shown:#?}"
+            );
+        } else {
+            assert_eq!(first, expected);
+        }
+        rig.settle();
+        assert_eq!(rig.own(NATIVE).unwrap(), first);
+        // Only taking the size back resizes the process.
+        assert_eq!(rig.resized, if shared { vec![SHELL] } else { vec![] });
+        rig.fill();
+        rig.assert_sees(NATIVE, (0, 0), GRID);
+    }
+}
+
+#[test]
+fn a_panned_grid_is_whole_and_in_place_in_the_first_frame_after_its_viewer_returns() {
+    let mut rig = Rig::compact();
+    rig.attach(ANSI);
+    rig.attach_window(SECOND_NATIVE, LARGER);
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Compact);
+    rig.pan(SECOND_NATIVE, Direction::Right);
+    rig.pan(SECOND_NATIVE, Direction::Down);
+    let offset = (26, 13);
+    rig.assert_sees(SECOND_NATIVE, offset, LARGER_GRID);
+    let view = rig.pane(SHELL).client_view(SECOND_NATIVE);
+
+    // The shell prints and moves its cursor meanwhile.
+    rig.go_to(SECOND_NATIVE, ELSEWHERE);
+    rig.output("\x1b[14;30Hnews\x1b[H");
+    rig.return_home(SECOND_NATIVE);
+    let mut expected = pattern(offset, LARGER_GRID);
+    expected[0].replace_range(3..7, "news");
+    assert_eq!(rig.own(SECOND_NATIVE), Some(expected));
+    assert_eq!(rig.pane(SHELL).client_view(SECOND_NATIVE), view);
+
+    // A shell that is too small for the view for a while does not move it.
+    rig.go_to(SECOND_NATIVE, ELSEWHERE);
+    rig.go_to(NATIVE, ELSEWHERE);
+    assert_eq!(rig.pane(SHELL).logical_size(), FRAME);
+    rig.go_to(NATIVE, HOME);
+    assert_eq!(rig.pane(SHELL).logical_size(), GRID);
+    rig.fill();
+    rig.return_home(SECOND_NATIVE);
+    rig.assert_sees(SECOND_NATIVE, offset, LARGER_GRID);
+    assert_eq!(rig.pane(SHELL).client_view(SECOND_NATIVE), view);
+
+    // It is still held.
+    rig.cursor_to((77, 39));
+    rig.assert_sees(SECOND_NATIVE, offset, LARGER_GRID);
 }
 
 /// Watchers keep a departed client as their source, and its id can be given out again.

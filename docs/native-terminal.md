@@ -1642,7 +1642,7 @@ known. Shells start with normal text.
 **Choosing.** `PaneTextSize` (Normal, Compact or Reset) applies to the pane the
 client has focused when the server reaches the message, in order with its keys and
 clicks. The server ignores it while the command palette or a permission modal has
-the keyboard, for floating and overlay panes, and for unsupported panes. The choice
+the keyboard, and for floating and overlay panes. The choice
 is kept per attachment and pane until the pane closes, the client resets it, or
 the attachment ends. Reset returns to the plugin's default. The window keeps no copy.
 
@@ -1659,16 +1659,15 @@ its content rectangle otherwise:
   to another tab;
 - the client agreed to pane grids, reported measurements whose compact cell
   is smaller than its normal one, and has a known window size;
-- the pane supports it, and the client chose Compact, or made no choice and it is the
-  plugin's default;
+- the client chose Compact, or made no choice and it is the plugin's default;
 - the pane is tiled and its content is drawn (not suppressed, behind a fullscreen
   neighbour, a collapsed stack member or an inactive pane tab);
 - the pane shows its own content to that client, not the guest session modal or the
   message of a pane tab that is loading;
 - its content has no Kitty, placeholder or Sixel images. In a shell only images in
   view count, not those in the scrollback;
-- it is not under the display cutout of the window, whose hidden columns are
-  measured in normal cells;
+- a plugin pane is not under the display cutout of the window, whose hidden columns
+  the plugin is told in normal cells. Shells are not told, so this does not apply;
 - the window shows all of its content;
 - the window's grids fit the 524288 cell budget, in pane order.
 
@@ -1678,6 +1677,10 @@ client. Switching tabs changes nothing: the pane keeps its compact grid, and the
 goes on drawing at that size, so the first frame after the client returns is complete.
 Meanwhile the size follows the pane's layout. Whether the window shows all of the
 pane is decided again on return.
+
+For a shell this keeps only the client's own grid and its view, with the pan offset. It
+does not keep the shell's size, which passes to the viewers who stay. If nobody stays,
+or on return the client takes the size back, its first frame has the whole grid.
 
 **Plugin sizes.** The tab sends `PluginInstruction::ResizeClient` when a client's grid
 changes, and once with no size when it ends. The host renders each client at its own
@@ -1691,9 +1694,9 @@ too. A shared plugin is drawn again for them at the normal size.
 **The frame.** The frame always has complete cells for the pane: the part of the
 compact grid that fits, without splitting a wide character. For a shell it is the
 part of the client's view around the cursor. For a plugin pane it is the top left
-part. Watchers of the client see this part and cannot pan. The frame's cursor is hidden when the pane's
-cursor is outside that part, and the pane's entry has the cursor in either case. A
-change confined to rows or columns outside it still sends a frame.
+part. Watchers of the client see this part and cannot pan. The frame's cursor is hidden
+when the pane's cursor is outside that part, and the pane's entry has the cursor in
+either case. A change confined to rows or columns outside it still sends a frame.
 
 **Drawing.** The window draws the frame without the cells a compact grid replaces,
 then each grid from its own glyph cache, in paint order. A scissor keeps a grid

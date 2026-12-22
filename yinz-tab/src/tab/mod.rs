@@ -1566,7 +1566,8 @@ impl Tab {
             .unwrap_or_else(|| self.default_mode_info.clone());
         self.connected_clients.remove(&client_id);
         // The client can come back, and must not see a normal-size frame in a compact grid until
-        // the plugin has answered. So its panes keep their grids, and the plugin their size.
+        // the plugin has answered. So its panes keep their grids, and the plugin their size. A
+        // shell's own grid stays with the client's view of it, whatever size others give the shell.
         let compact: HashSet<_> = self
             .get_all_pane_ids()
             .into_iter()
