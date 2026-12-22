@@ -22,6 +22,38 @@ fn assert_no_cursor_reports(instructions: impl Iterator<Item = PluginInstruction
     }
 }
 
+/// Query a pane. The reply follows every instruction sent before it, with its reports.
+fn pane_info(
+    to_screen: &SenderWithContext<ScreenInstruction>,
+    pane_id: PaneId,
+) -> Option<yinz_types::data::PaneInfo> {
+    let (tx, rx) = crossbeam::channel::bounded(1);
+    to_screen
+        .send(ScreenInstruction::GetPaneInfo {
+            pane_id,
+            response_channel: tx,
+        })
+        .unwrap();
+    rx.recv_timeout(yinz_test_support::default_timeout())
+        .unwrap()
+}
+
+/// Discard everything the initial layout reports. Its first frame publishes the derived tab names,
+/// and the background jobs thread requests that frame, so a query sent after the layout can be
+/// answered first. Wait for the frame, then for its handler to finish reporting.
+fn discard_startup_reports(
+    mock: &MockScreen,
+    size: Size,
+    server_log: &Watched<Vec<ServerInstruction>>,
+    plugin_rx: &Receiver<(PluginInstruction, ErrorContext)>,
+) {
+    wait_for_render_after(server_log, size, 0, "the initial layout", |_, frame| {
+        frame.contains("Pane #1")
+    });
+    assert!(pane_info(&mock.to_screen, PaneId::Terminal(TerminalId::new(0))).is_some());
+    plugin_rx.try_iter().for_each(drop);
+}
+
 #[test]
 fn queued_plugin_output_follows_the_retained_source_through_disconnects() {
     let size = Size { cols: 80, rows: 10 };
@@ -93,15 +125,7 @@ fn queued_plugin_output_follows_the_retained_source_through_disconnects() {
         })));
         // Creation requeues pending events. The reply guarantees they are in the queue
         // before the rename, so its visible title marks a frame after their replay.
-        let (tx, rx) = crossbeam::channel::bounded(1);
-        send(ScreenInstruction::GetPaneInfo {
-            pane_id: PaneId::Plugin(PLUGIN_2),
-            response_channel: tx,
-        });
-        assert!(rx
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap()
-            .is_some());
+        assert!(pane_info(&mock.to_screen, PaneId::Plugin(PLUGIN_2)).is_some());
         send(ScreenInstruction::RenamePane {
             target: PaneTarget::PaneUnreported(PaneId::Plugin(PLUGIN_2)),
             name: b"ready-after-placement".to_vec(),
@@ -143,22 +167,12 @@ fn plugin_cursor_show_move_and_hide_render_without_session_reports() {
     let client_id = mock.main_client_id;
     let plugin_rx = mock.plugin_receiver.take().unwrap();
     let server_rx = mock.server_receiver.take().unwrap();
+    let received = Watched::new(vec![]);
+    let server_thread = log_actions_in_thread!(received, ServerInstruction::KillSession, server_rx);
     let screen_thread = mock.run(None, vec![]);
     let to_screen = mock.to_screen.clone();
-    // The reply is a FIFO barrier for every preceding screen handler and its reports.
-    let barrier = || {
-        let (tx, rx) = crossbeam::channel::bounded(1);
-        to_screen
-            .send(ScreenInstruction::GetPaneInfo {
-                pane_id: PaneId::Plugin(PLUGIN_2),
-                response_channel: tx,
-            })
-            .unwrap();
-        rx.recv_timeout(yinz_test_support::default_timeout())
-            .unwrap()
-    };
-    assert!(barrier().is_none());
-    plugin_rx.try_iter().for_each(drop);
+    let barrier = || pane_info(&to_screen, PaneId::Plugin(PLUGIN_2));
+    discard_startup_reports(&mock, size, &received, &plugin_rx);
 
     // A cursor sent during load stays buffered until the screen places the plugin.
     mock.to_screen
@@ -180,8 +194,6 @@ fn plugin_cursor_show_move_and_hide_render_without_session_reports() {
         }]))
         .unwrap();
 
-    let received = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread!(received, ServerInstruction::KillSession, server_rx);
     wait_for_render_after(
         &received,
         size,
@@ -301,24 +313,18 @@ fn early_plugin_output_survives_layout_and_replayed_cursor_renders_without_sessi
 
 #[test]
 fn a_background_plugin_subscribing_after_layout_receives_current_panes_and_tabs() {
-    let mut mock = MockScreen::new(Size { cols: 80, rows: 10 });
+    let size = Size { cols: 80, rows: 10 };
+    let mut mock = MockScreen::new(size);
     let plugin = crate::PluginId::new(99);
     let client = mock.main_client_id;
     let receiver = mock.plugin_receiver.take().unwrap();
+    let server_rx = mock.server_receiver.take().unwrap();
+    let server_log = Watched::new(vec![]);
+    let server_thread =
+        log_actions_in_thread!(server_log, ServerInstruction::KillSession, server_rx);
     let screen_thread = mock.run(None, vec![]);
-    // The reply follows all layout reports, so the subscription arrives in a quiet session.
-    let (tx, rx) = crossbeam::channel::bounded(1);
-    mock.to_screen
-        .send(ScreenInstruction::GetPaneInfo {
-            pane_id: PaneId::Terminal(TerminalId::new(0)),
-            response_channel: tx,
-        })
-        .unwrap();
-    assert!(rx
-        .recv_timeout(yinz_test_support::default_timeout())
-        .unwrap()
-        .is_some());
-    receiver.try_iter().for_each(drop);
+    // The subscription must arrive in a quiet session, where no startup report can answer it.
+    discard_startup_reports(&mock, size, &server_log, &receiver);
     let received = Watched::new(vec![]);
     let plugin_thread = log_actions_in_thread!(received, PluginInstruction::Exit, receiver);
     mock.to_screen
@@ -356,7 +362,7 @@ fn a_background_plugin_subscribing_after_layout_receives_current_panes_and_tabs(
             (panes && tabs).then_some(())
         },
     );
-    mock.teardown(vec![screen_thread, plugin_thread]);
+    mock.teardown(vec![screen_thread, plugin_thread, server_thread]);
 }
 
 #[test]
