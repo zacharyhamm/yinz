@@ -112,7 +112,9 @@ fn bind_on(address: IpAddr, ports: RangeInclusive<u16>) -> io::Result<Option<Udp
 /// - A stream reaches the relay only once the client has sent bytes on it.
 /// - Before it closes the connection, the client must wait until its finished streams have been
 ///   acknowledged ([`SendStream::stopped`] returns `None`). Closing a QUIC connection discards data
-///   that has not been delivered.
+///   that has not been delivered. Quinn can even hold back the close behind such data and then give
+///   up on it, and the relay stays until its idle timeout. [`run_helper`](crate::run_helper) prevents
+///   that.
 /// - An acknowledgement means that the relay has the bytes, not that the session has them. After the
 ///   connection ends, the relay has up to 10 s to write them; a session that does not read them in
 ///   that time loses them, and the relay logs it. A client that needs proof keeps the connection open

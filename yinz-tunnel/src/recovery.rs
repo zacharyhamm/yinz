@@ -9,16 +9,24 @@
 //! nothing was sent for [`PROBE_SPACING`], it reports an unlimited window, so the next wake can send
 //! one datagram. Usually that wake is the keep-alive timer, which each of these datagrams restarts.
 //!
-//! The exception has two side effects:
+//! That exception has two side effects:
 //!
 //! - It bypasses congestion control by one datagram per wake once ACKs have been missing for
 //!   500 ms. On links below 128 kbit/s, a full queue alone can delay ACKs that long, and the extra
 //!   datagrams make the queue longer.
 //! - `cwnd` in Quinn's path statistics can read `u64::MAX` during a stall.
+//!
+//! A full window also blocks the close of a connection that has data queued. Quinn gives up on the
+//! close after three probe timeouts, which on a short path is before a stall opens the window. The
+//! peer would then keep the connection for its idle timeout. [`Closing`] therefore opens the window
+//! for good. Quinn sends no more data once a connection is closed, so only the close uses it.
 
 use std::{
     any::Any,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -43,10 +51,36 @@ const STALLED: Duration = KEEP_ALIVE_INTERVAL;
 /// Quinn delays an ACK, so that the ACK timer finds the window open and a withheld ACK can leave.
 const PROBE_SPACING: Duration = Duration::from_millis(20);
 
+/// Tells the controllers of an endpoint that its connections are about to be closed. Clones share
+/// the state.
+#[derive(Clone, Default)]
+pub(crate) struct Closing(Arc<AtomicBool>);
+
+impl Closing {
+    /// Opens the window of every connection for good. Call it right before closing them all.
+    pub(crate) fn begin(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn has_begun(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Builds a [`ProbingCubic`] for each new path.
 #[derive(Default)]
 pub(crate) struct ProbingCubicConfig {
     cubic: Arc<CubicConfig>,
+    closing: Closing,
+}
+
+impl ProbingCubicConfig {
+    pub(crate) fn new(closing: Closing) -> Self {
+        Self {
+            closing,
+            ..Self::default()
+        }
+    }
 }
 
 impl ControllerFactory for ProbingCubicConfig {
@@ -55,6 +89,7 @@ impl ControllerFactory for ProbingCubicConfig {
             cubic: self.cubic.clone().build(now, current_mtu),
             last_ack: now,
             last_sent: None,
+            closing: self.closing.clone(),
         })
     }
 }
@@ -64,6 +99,7 @@ struct ProbingCubic {
     /// When an ACK last confirmed a packet, or when the path was created.
     last_ack: Instant,
     last_sent: Option<Instant>,
+    closing: Closing,
 }
 
 impl ProbingCubic {
@@ -123,7 +159,7 @@ impl Controller for ProbingCubic {
     }
 
     fn window(&self) -> u64 {
-        if self.may_probe() {
+        if self.closing.has_begun() || self.may_probe() {
             u64::MAX
         } else {
             self.cubic.window()
@@ -141,6 +177,7 @@ impl Controller for ProbingCubic {
             cubic: self.cubic.clone_box(),
             last_ack: self.last_ack,
             last_sent: self.last_sent,
+            closing: self.closing.clone(),
         })
     }
 

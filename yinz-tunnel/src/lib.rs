@@ -33,7 +33,8 @@
 //! - The first line of stdin is [`Identity::to_secret_line`]. The parent generates the identity,
 //!   because the relay needs its fingerprint before the helper starts. The tunnel ends when stdin
 //!   does, and also on SIGTERM, SIGINT and SIGHUP. It then removes the socket, closes the
-//!   connection, so that the relay learns of it, and exits with 0.
+//!   connection, so that the relay learns of it, and exits with 0. Input that the relay has not
+//!   received by then is lost.
 //! - SIGKILL allows no cleanup. The relay then notices only at its idle timeout, so close stdin
 //!   first and give the helper a moment. It needs up to 1 s.
 //! - Stdout has one line for each [`HelperStatus`]: `ready`, `contact-lost` after 3 s without a

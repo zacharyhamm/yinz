@@ -538,6 +538,35 @@ async fn connections_beyond_the_stream_limit_wait_for_a_free_stream() {
     helper.stop().await;
 }
 
+/// A cut leaves the congestion window full, with input waiting behind it, and the helper stops as
+/// soon as the path is back. Quinn holds back the close along with the input. It also gives up on the
+/// close after a few round trips, before the window would open because of missing ACKs. The relay
+/// would then keep the connection for its idle timeout, which is longer than `within` allows.
+#[tokio::test(start_paused = true)]
+async fn stopping_with_queued_input_still_closes_the_connection() {
+    // Before the handshake, whose round trips decide when Quinn gives up.
+    let _ticker = ticker();
+    let (_relay, connection, helper, proxy) = ready_through(Shape::lossless(10)).await;
+    let (mut local, _send, _recv) = helper.open(&connection, b"?").await;
+    proxy.cut();
+    within(
+        "the helper to take the input",
+        local.write_all(&bytes(9, INPUT_LIMIT)),
+    )
+    .await
+    .unwrap();
+    // The length of the cut is what the test is about: long enough for pacing to fill the window, and
+    // well short of the 500 ms without an ACK after which the window opens by itself.
+    sleep(Duration::from_millis(100)).await;
+    proxy.restore(0);
+    helper.stop().await;
+    let closed = within("the close", connection.closed()).await;
+    assert!(
+        matches!(closed, ConnectionError::ApplicationClosed(_)),
+        "{closed:?}"
+    );
+}
+
 // The input buffer.
 
 /// Takes nothing until it is opened.
@@ -646,7 +675,8 @@ async fn cut_for(rtt_ms: u64, cut: Duration) -> (Instant, Instant, Statuses) {
     let relay = pins.relay();
     let proxy = Proxy::new(relay.local_addr().unwrap(), Shape::lossless(rtt_ms), 0);
     let _ticker = ticker();
-    let endpoint = client(LOOPBACK, pins.helper.take().unwrap(), pins.relay_pin).unwrap();
+    let identity = pins.helper.take().unwrap();
+    let (endpoint, closing) = closable_client(LOOPBACK, identity, pins.relay_pin).unwrap();
     let (connection, accepted) = tokio::join!(connect(&endpoint, proxy.address()), accept(&relay));
     let connection = connection.unwrap();
 
@@ -707,7 +737,7 @@ async fn cut_for(rtt_ms: u64, cut: Duration) -> (Instant, Instant, Statuses) {
         () = arrivals => unreachable!(),
     };
     served.unwrap();
-    close(&endpoint, CLOSE_LIMIT).await;
+    close(&endpoint, &closing, CLOSE_LIMIT).await;
     let all = statuses.borrow().clone();
     (last, returned, all)
 }

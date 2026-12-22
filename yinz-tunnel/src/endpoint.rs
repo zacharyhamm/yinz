@@ -20,7 +20,7 @@ use rustls::{
 
 use crate::{
     identity::{Fingerprint, Identity, PinnedPeer},
-    recovery::{ProbingCubicConfig, KEEP_ALIVE_INTERVAL},
+    recovery::{Closing, ProbingCubicConfig, KEEP_ALIVE_INTERVAL},
 };
 
 /// The server name to pass to [`Endpoint::connect`]. TLS needs one, but neither side checks it:
@@ -80,12 +80,30 @@ pub fn server_on(
 ///
 /// Bind to a wildcard address. A socket bound to one interface's address cannot follow the host to
 /// another network.
+///
+/// Before closing a connection, wait until the server has acknowledged what was written. While data
+/// waits for the congestion window Quinn also holds back the close, and it may give up before the
+/// close has left. The server would then keep the connection for its idle timeout.
+/// [`run_helper`](crate::run_helper) is not affected.
 pub fn client(
     bind: SocketAddr,
     identity: Identity,
     server_fingerprint: Fingerprint,
 ) -> anyhow::Result<Endpoint> {
     client_endpoint(bind, client_tls(identity, server_fingerprint)?)
+}
+
+/// Like [`client`], for a caller that closes connections while data may still be queued. It calls
+/// [`Closing::begin`] first.
+pub(crate) fn closable_client(
+    bind: SocketAddr,
+    identity: Identity,
+    server_fingerprint: Fingerprint,
+) -> anyhow::Result<(Endpoint, Closing)> {
+    let closing = Closing::default();
+    let tls = client_tls(identity, server_fingerprint)?;
+    let endpoint = client_endpoint_with(bind, tls, ProbingCubicConfig::new(closing.clone()))?;
+    Ok((endpoint, closing))
 }
 
 /// Named explicitly so that no process-wide default provider can replace it.
@@ -147,7 +165,17 @@ fn server_endpoint(socket: UdpSocket, tls: rustls::ServerConfig) -> anyhow::Resu
 }
 
 fn client_endpoint(bind: SocketAddr, tls: rustls::ClientConfig) -> anyhow::Result<Endpoint> {
-    let config = client_config(tls, transport()?)?;
+    client_endpoint_with(bind, tls, ProbingCubicConfig::default())
+}
+
+fn client_endpoint_with(
+    bind: SocketAddr,
+    tls: rustls::ClientConfig,
+    controller: ProbingCubicConfig,
+) -> anyhow::Result<Endpoint> {
+    let mut transport = transport()?;
+    transport.congestion_controller_factory(Arc::new(controller));
+    let config = client_config(tls, transport)?;
     let mut endpoint = Endpoint::client(bind)
         .with_context(|| format!("Failed to bind the tunnel client to {bind}"))?;
     endpoint.set_default_client_config(config);

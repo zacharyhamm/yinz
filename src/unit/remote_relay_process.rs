@@ -209,50 +209,93 @@ fn the_relay_outlives_its_launcher_and_leaves_nothing_behind() {
 }
 
 /// Both ends of the tunnel as their own processes, which nothing in Yinz starts together yet.
+struct Tunnel {
+    fingerprint: String,
+    socket: PathBuf,
+    helper: std::process::Child,
+    /// The helper ends with it, so a test that fails leaves neither process behind.
+    stdin: std::process::ChildStdin,
+}
+
+impl Tunnel {
+    fn start(session: &Session) -> Self {
+        let identity = Identity::generate().unwrap();
+        let fingerprint = identity.fingerprint().to_string();
+        let output = session.remote_relay(&fingerprint, NAME).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let endpoint: RelayEndpoint = serde_json::from_slice(&output.stdout).unwrap();
+
+        let socket = session.0.path().join("tunnel/t.sock");
+        let mut helper = session
+            .command()
+            .args(["remote-tunnel", "--relay"])
+            .arg(format!("127.0.0.1:{}", endpoint.port))
+            .args(["--relay-fingerprint", &endpoint.fingerprint, "--socket"])
+            .arg(&socket)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = helper.stdin.take().unwrap();
+        writeln!(stdin, "{}", identity.to_secret_line()).unwrap();
+        let mut status = String::new();
+        let mut stdout = BufReader::new(helper.stdout.take().unwrap());
+        // Ends at the latest when the helper gives up on the relay.
+        stdout.read_line(&mut status).unwrap();
+        if status != "ready\n" {
+            drop(stdin);
+            panic!("{status:?}: {:?}", helper.wait_with_output().unwrap());
+        }
+        Self {
+            fingerprint,
+            socket,
+            helper,
+            stdin,
+        }
+    }
+
+    /// Ends the helper's stdin. The relay must then exit far sooner than its idle timeout, which
+    /// shows that the helper told it that the connection is over.
+    fn stop(self) {
+        drop(self.stdin);
+        let output = self.helper.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert!(!self.socket.exists());
+        wait_for("the relay to exit", || relays(&self.fingerprint).is_empty());
+    }
+}
+
 #[test]
 fn the_real_helper_reaches_the_session_through_the_real_relay() {
     let session = Session::new();
     session.success(&["attach", "--create-background", NAME]);
     session.wait_for_panes(false);
-    let identity = Identity::generate().unwrap();
-    let fingerprint = identity.fingerprint().to_string();
-    let output = session.remote_relay(&fingerprint, NAME).output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let endpoint: RelayEndpoint = serde_json::from_slice(&output.stdout).unwrap();
-
-    let socket = session.0.path().join("tunnel/t.sock");
-    let mut helper = session
-        .command()
-        .args(["remote-tunnel", "--relay"])
-        .arg(format!("127.0.0.1:{}", endpoint.port))
-        .args(["--relay-fingerprint", &endpoint.fingerprint, "--socket"])
-        .arg(&socket)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // The helper ends with its stdin, so a test that fails here leaves neither process behind.
-    let mut stdin = helper.stdin.take().unwrap();
-    writeln!(stdin, "{}", identity.to_secret_line()).unwrap();
-    let mut status = String::new();
-    let mut stdout = BufReader::new(helper.stdout.take().unwrap());
-    // Ends at the latest when the helper gives up on the relay.
-    stdout.read_line(&mut status).unwrap();
-    if status != "ready\n" {
-        drop(stdin);
-        panic!("{status:?}: {:?}", helper.wait_with_output().unwrap());
-    }
+    let tunnel = Tunnel::start(&session);
 
     // Both are open before either is used.
-    let streams = [(); 2].map(|()| UnixStream::connect(&socket).unwrap());
+    let streams = [(); 2].map(|()| UnixStream::connect(&tunnel.socket).unwrap());
     streams.into_iter().for_each(assert_session_answers);
 
-    drop(stdin);
-    let output = helper.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    assert!(!socket.exists());
-    // Far sooner than its idle timeout, so the helper told it that the connection is over.
-    wait_for("the relay to exit", || relays(&fingerprint).is_empty());
+    tunnel.stop();
+    assert!(session.list_panes().is_some(), "the session is gone");
+}
+
+/// The helper is stopped while it still has far more input than the congestion window lets out.
+#[test]
+fn a_helper_that_is_stopped_with_queued_input_ends_the_relay() {
+    let session = Session::new();
+    session.success(&["attach", "--create-background", NAME]);
+    session.wait_for_panes(false);
+    let tunnel = Tunnel::start(&session);
+
+    // A frame that announces more than is sent, so the session goes on reading and never replies.
+    let mut input = vec![0; 900_000];
+    input[..4].copy_from_slice(&4_000_000u32.to_le_bytes());
+    let mut stream = UnixStream::connect(&tunnel.socket).unwrap();
+    stream.write_all(&input).unwrap();
+    drop(stream);
+
+    tunnel.stop();
     assert!(session.list_panes().is_some(), "the session is gone");
 }
 

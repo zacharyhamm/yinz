@@ -25,7 +25,7 @@ use tokio::{
     time::{interval_at, sleep, timeout, Instant, MissedTickBehavior},
 };
 
-use crate::{client, Fingerprint, Identity, SERVER_NAME};
+use crate::{endpoint::closable_client, recovery::Closing, Fingerprint, Identity, SERVER_NAME};
 
 /// How long the relay may take to complete a connection and accept this client's certificate.
 ///
@@ -97,7 +97,8 @@ pub async fn run_helper(
         SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
         SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     };
-    let endpoint = client(SocketAddr::new(wildcard, 0), identity, relay_fingerprint)?;
+    let (endpoint, closing) =
+        closable_client(SocketAddr::new(wildcard, 0), identity, relay_fingerprint)?;
     let mut stop = pin!(stop);
 
     let connected = tokio::select! {
@@ -108,14 +109,14 @@ pub async fn run_helper(
     let connection = match connected {
         Ok(Some(connection)) => connection,
         ended => {
-            close(&endpoint, ABANDON_LIMIT).await;
+            close(&endpoint, &closing, ABANDON_LIMIT).await;
             return ended.map(drop);
         },
     };
     // Outlives the close below: aborting a task drops its stream, which would finish it.
     let mut forwards = JoinSet::new();
     let served = serve(&connection, &mut forwards, socket, stop, &mut report).await;
-    close(&endpoint, CLOSE_LIMIT).await;
+    close(&endpoint, &closing, CLOSE_LIMIT).await;
     served.with_context(|| format!("The tunnel to the relay at {relay} failed"))
 }
 
@@ -140,8 +141,10 @@ async fn serve(
     Err(anyhow!(lost).context("Lost the connection"))
 }
 
-/// Closes every connection of `endpoint`.
-async fn close(endpoint: &Endpoint, limit: Duration) {
+/// Closes every connection of `endpoint`. Input that is still queued is lost, but it does not hold
+/// back the close.
+async fn close(endpoint: &Endpoint, closing: &Closing, limit: Duration) {
+    closing.begin();
     endpoint.close(NO_CODE, b"");
     // Only the limit can fail, and the relay's own idle timeout covers a close that never arrived.
     let _ = timeout(limit, endpoint.wait_idle()).await;

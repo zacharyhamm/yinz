@@ -1030,6 +1030,21 @@ async fn each_datagram_closes_the_window_for_the_probe_spacing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn closing_opens_the_window_of_every_path_for_good() {
+    let closing = Closing::default();
+    let config = Arc::new(ProbingCubicConfig::new(closing.clone()));
+    let mut before = config.clone().build(TokioRuntime.now(), MTU);
+    let clone = before.clone_box();
+    assert_eq!(before.window(), cubic_window());
+    closing.begin();
+    before.on_sent(TokioRuntime.now(), MTU.into(), 0);
+    let after = config.build(TokioRuntime.now(), MTU);
+    for controller in [before, clone, after] {
+        assert_eq!(controller.window(), u64::MAX);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_clone_keeps_the_stall_state() {
     let mut controller = controller();
     time::advance(STALLED).await;
