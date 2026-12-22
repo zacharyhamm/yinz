@@ -39,7 +39,7 @@ fn edge_fill(
 /// the padding colour mode. `span` is the band's top and bottom relative to the
 /// grid origin, which can be above the window when the band's rows are closer
 /// together than cells; `left` and `right` extend it to the window edges. The
-/// renderer draws the `rows` rows themselves over this fill, `pitch` apart from
+/// renderer draws the rows `rows` themselves over this fill, `pitch` apart from
 /// `first_row` relative to the origin. The first one's colours continue up to
 /// the top of the band and the last one's down to its bottom.
 #[expect(
@@ -51,15 +51,15 @@ pub fn band_rects(
     paints: &Paints,
     metrics: CellMetrics,
     transparency: Transparency,
-    rows: usize,
+    rows: std::ops::Range<usize>,
     first_row: i32,
     pitch: u32,
     span: std::ops::Range<i32>,
     (left, right): (u32, u32),
 ) -> Vec<Rect> {
     let size = state.size();
-    let rows = rows.min(size.rows);
-    if rows == 0 || size.cols == 0 {
+    let rows = rows.start..rows.end.min(size.rows);
+    if rows.is_empty() || size.cols == 0 {
         return Vec::new();
     }
     let (width, pitch) = (metrics.width as i32, pitch as i32);
@@ -68,14 +68,16 @@ pub fn band_rects(
         let Some(color) = edge_fill(state, paints, transparency, row, col) else {
             return;
         };
-        let y = match row {
-            0 => span.start,
-            row => first_row + row as i32 * pitch,
+        let slot = (row - rows.start) as i32;
+        let y = if slot == 0 {
+            span.start
+        } else {
+            first_row + slot * pitch
         };
-        let bottom = if row + 1 == rows {
+        let bottom = if row + 1 == rows.end {
             span.end
         } else {
-            first_row + (row as i32 + 1) * pitch
+            first_row + (slot + 1) * pitch
         };
         let height = (bottom - y).max(0) as u32;
         if w == 0 || height == 0 {
@@ -98,7 +100,7 @@ pub fn band_rects(
         });
     };
     let last_col = size.cols - 1;
-    for row in 0..rows {
+    for row in rows.clone() {
         push((row, 0), -(left as i32), left);
         for col in 0..size.cols {
             push((row, col), col as i32 * width, metrics.width);

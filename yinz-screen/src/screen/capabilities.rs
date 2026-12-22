@@ -4,7 +4,7 @@ use crate::panes::kitty_graphics::KittyHostSupport;
 use crate::panes::terminal_character::AnsiCode;
 use crate::panes::PaneId;
 use crate::ClientId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use yinz_bus::plugins::PluginInstruction;
 use yinz_ipc::ipc::PixelDimensions;
 use yinz_runtime::errors::prelude::*;
@@ -494,6 +494,8 @@ impl Screen {
     /// A client that is missing here gets the normal grid in every pane.
     pub(super) fn pane_grid_inputs(&self) -> HashMap<ClientId, PaneGridInputs> {
         let defaults = self.core.default_compact_panes();
+        let tab_bars = self.core.tab_bars();
+        let tab_bar_size_is_set = self.core.tab_bar_size_is_set();
         self.core
             .native_render_clients
             .iter()
@@ -501,6 +503,10 @@ impl Screen {
                 state.compact_density()?;
                 let size = *self.core.client_sizes.get(client)?;
                 let presentation = self.core.client_presentations.get(client).map(|(_, p)| *p);
+                let tab_bars = match state.agreement.features & caps::COMPACT_TAB_BAR {
+                    0 => HashSet::new(),
+                    _ => tab_bars.clone(),
+                };
                 Some((
                     *client,
                     PaneGridInputs {
@@ -511,10 +517,12 @@ impl Screen {
                             .chain(
                                 defaults
                                     .iter()
+                                    .chain(tab_bars.iter().filter(|_| !tab_bar_size_is_set))
                                     .copied()
                                     .filter(|pane| state.text_size(*pane).is_none()),
                             )
                             .collect(),
+                        tab_bars,
                     },
                 ))
             })

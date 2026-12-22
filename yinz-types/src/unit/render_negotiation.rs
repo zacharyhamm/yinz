@@ -246,3 +246,27 @@ fn pane_grid_requires_explicit_v4_geometry() {
     offer.features = PANE_GRIDS;
     assert_eq!(offer.select(None).unwrap().features, 0);
 }
+
+#[test]
+fn compact_tab_bar_requires_pane_grids_and_is_optional() {
+    let mut offer = Offer::reader(None);
+    offer.features |= COMPACT_TAB_BAR;
+    assert_eq!(offer.select(None).unwrap().features & COMPACT_TAB_BAR, 0);
+    let older_window = {
+        let mut offer = Offer::reader(None);
+        offer.features |= PANE_GRIDS;
+        offer
+    };
+    offer.features |= PANE_GRIDS;
+    let selected = offer.select(None).unwrap();
+    let both = PANE_GRIDS | COMPACT_TAB_BAR;
+    assert_eq!(selected.features & both, both);
+    assert!(offer.accepts(&selected, None));
+    assert!(!older_window.accepts(&selected, None));
+    // An older server leaves it out.
+    let older = offer
+        .intersect(&[4], READABLE & !COMPACT_TAB_BAR, None, true)
+        .unwrap();
+    assert_eq!(older.features & both, PANE_GRIDS);
+    assert!(offer.accepts(&older, None));
+}

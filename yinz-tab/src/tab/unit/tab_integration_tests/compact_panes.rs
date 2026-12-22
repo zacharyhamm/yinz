@@ -42,6 +42,7 @@ fn inputs(size: Size) -> PaneGridInputs {
         },
         clip: native_clip(size, None),
         compact: HashSet::from([PANE]),
+        tab_bars: HashSet::new(),
     }
 }
 
@@ -669,4 +670,106 @@ fn compact_pane_under_a_notch_is_normal() {
     tab.change_mode_info(ModeInfo::default(), CLIENT);
     pass(&mut tab, SIZE, None);
     assert_compact(&tab);
+}
+
+/// The builtin tab bar lays its tabs out around a notch in its own cells, if the window places
+/// its rows there.
+#[test]
+fn compact_tab_bar_under_a_notch_is_told_the_cutout_in_its_own_cells() {
+    use yinz_types::data::{CutoutColumns, Event};
+    use yinz_types::geometry::SplitSize;
+    use yinz_types::input::layout::Run;
+    const DENSITY: PaneMetrics = PaneMetrics {
+        epoch: 1,
+        revision: 1,
+        normal: (10, 20),
+        compact: (8, 16),
+    };
+    let (mut tab, receiver) = create_new_tab_with_plugin_receiver(SIZE, ModeInfo::default());
+    let bar = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+        "yinz:tab-bar",
+        &None,
+        None,
+        None,
+    )
+    .unwrap();
+    let layout = TiledPaneLayout {
+        children: vec![
+            TiledPaneLayout {
+                split_size: Some(SplitSize::Fixed(1)),
+                borderless: Some(true),
+                run: Some(Run::Plugin(bar.clone())),
+                ..Default::default()
+            },
+            TiledPaneLayout::default(),
+        ],
+        ..Default::default()
+    };
+    tab.override_layout(
+        layout,
+        vec![],
+        None,
+        None,
+        vec![],
+        vec![],
+        HashMap::from([(bar, vec![PLUGIN])]),
+        true,
+        true,
+        CLIENT,
+        None,
+    )
+    .unwrap();
+    let draw = |tab: &mut Tab, places_rows: bool| {
+        let mut inputs = inputs(SIZE);
+        inputs.metrics = DENSITY;
+        if places_rows {
+            inputs.tab_bars.insert(PANE);
+        }
+        let mut output = Output::default();
+        output.set_pane_grid_inputs(HashMap::from([(CLIENT, inputs)]), true);
+        tab.sync_top_cutouts(CLIENT, (0, 0)).unwrap();
+        tab.set_force_render();
+        tab.render(&mut output, None).unwrap();
+    };
+    let told = || {
+        let updates = receiver.try_iter().filter_map(|(instruction, _)| {
+            let PluginInstruction::Update(updates) = instruction else {
+                return None;
+            };
+            Some(updates)
+        });
+        let cutouts = updates.flatten().filter_map(|(plugin, _, event)| {
+            let Event::ModeUpdate(mode) = event else {
+                return None;
+            };
+            (plugin == Some(PLUGIN)).then_some(mode.top_cutout)
+        });
+        cutouts.collect::<Vec<_>>()
+    };
+    draw(&mut tab, true);
+    assert_eq!(grid_size(&tab, CLIENT), Some((100, 1)));
+    told();
+
+    let cutout = |start, end, rows| CutoutColumns { start, end, rows };
+    let mode_info = ModeInfo {
+        top_cutout: Some(cutout(33, 47, 2)),
+        ..Default::default()
+    };
+    tab.change_mode_info(mode_info, CLIENT);
+    draw(&mut tab, true);
+    assert_eq!(content_size(&tab), (80, 2));
+    assert_eq!(grid_size(&tab, CLIENT), Some((100, 2)));
+    // 33 * 10 / 8 = 41.25 and 47 * 10 / 8 = 58.75.
+    let own = Some(cutout(41, 59, 2));
+    assert_eq!(tab.plugin_top_cutout(PLUGIN, CLIENT), own);
+    assert_eq!(told().last(), Some(&own));
+    draw(&mut tab, true);
+    assert_eq!(told(), [], "it is told once");
+
+    // A window that does not place the rows keeps the bar in the frame's cells there.
+    draw(&mut tab, false);
+    assert_eq!(grid_size(&tab, CLIENT), None);
+    assert_eq!(told().last(), Some(&Some(cutout(33, 47, 2))));
+    draw(&mut tab, true);
+    assert_eq!(told().last(), Some(&own));
 }

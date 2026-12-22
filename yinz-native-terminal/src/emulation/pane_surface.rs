@@ -41,6 +41,11 @@ impl PaneSurface {
         self.binding.header
     }
 
+    /// Whether this is the tab bar, whose rows the window places itself.
+    pub(crate) fn bar(&self) -> bool {
+        self.binding.bar
+    }
+
     pub(crate) fn state(&self) -> &TerminalState {
         &self.state
     }

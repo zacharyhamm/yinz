@@ -291,7 +291,10 @@ band of one row the tab row is below it and is laid out as usual, with arrows.
 
 Other content in the band's rows is simply hidden behind the notch, such as a
 terminal pane that covers the tab bar or a layout without the builtin tab bar on
-top. Other clients that view the same tab see the taller tab bar too. The band
+top. Other clients that view the same tab see the taller tab bar too.
+The tab bar's [compact rows](#text-size-of-one-pane) are spaced and centred by their own
+height, and no letter of theirs is cut either. How many rows the band holds still follows
+from the normal text, which the rest of the grid uses. The band
 shows its rows' colours whatever `padding_color` says. Vertical
 `padding_balance` does not apply below the band, and `padding_top` gives way to
 it. Leaving fullscreen restores the normal layout.
@@ -1140,6 +1143,15 @@ plugin_text_sizes {
 See [default text size](PLUGINS.md#default-text-size) for what an entry can name. Shells
 have no default and start with normal text.
 
+The builtin tab bar is compact without an entry. It keeps its height, with its rows centred
+in it, and all of that height takes clicks. For normal text there:
+
+```kdl
+plugin_text_sizes {
+    tab-bar "normal"
+}
+```
+
 **Precedence.** The window's own choice for the pane comes first, then the plugin's
 default, then normal text. A choice belongs to one window and one pane. It lasts until
 you reset it, the pane closes or the window detaches, and it is not saved.
@@ -1183,7 +1195,8 @@ window chose.
   pan a shell that a newer window made compact, if the server has this feature.
 - Floating and overlay panes.
 - A pane that shows an image. In a shell only images in view count.
-- A plugin pane under the display cutout of a window in notch mode.
+- A plugin pane under the display cutout of a window in notch mode, except the builtin tab
+  bar.
 - A pane too small for whole compact cells, or a font size at which compact and normal
   cells come out the same.
 - Panes beyond the limit of 524288 compact cells in one window.
@@ -1715,6 +1728,7 @@ already has in the same epoch. An entry also has these fields:
 | --- | --- |
 | Flag 1 | The grid has compact cells |
 | Flag 2 | This client can choose the pane's text size |
+| Flag 4 | The compact builtin tab bar, whose rows the window places. Only with flag 1, and only for windows that agreed to `COMPACT_TAB_BAR` (1024) |
 | Header rows | Rows at the top of the pane's content (a subtitle or pane tab bar) that belong to the frame. The grid starts below them |
 
 A decoder rejects unknown flags, a popup with either flag, and a grid whose
@@ -1746,7 +1760,8 @@ also sizes the shell for every viewer, as described under
 [shared geometry and input](#shared-geometry-and-input).
 
 **Defaults.** [`plugin_text_sizes`](PLUGINS.md#default-text-size) sets the size a
-plugin's panes start with. The screen matches entries by the identity the plugin host
+plugin's panes start with. Without an entry the builtin tab bar is compact in windows that
+agreed to `COMPACT_TAB_BAR`, and other plugins are normal. The screen matches entries by the identity the plugin host
 gives the plugin, so a pane becomes compact once that and the plugin directories are
 known. Shells start with normal text.
 
@@ -1777,8 +1792,11 @@ its content rectangle otherwise:
   message of a pane tab that is loading;
 - its content has no Kitty, placeholder or Sixel images. In a shell only images in
   view count, not those in the scrollback;
-- a plugin pane is not under the display cutout of the window, whose hidden columns
-  the plugin is told in normal cells. Shells are not told, so this does not apply;
+- a plugin pane is not under the display cutout of the window, where the frame's rows can
+  be closer together than cells are high. This does not apply to shells. The builtin tab
+  bar can be compact there if the window agreed to `COMPACT_TAB_BAR` and no compact row
+  would cross the edge of the cutout's rows (`CellDensity::band_split`). It is then told
+  the hidden columns and rows in compact cells;
 - the window shows all of its content;
 - the window's grids fit the 524288 cell budget, in pane order.
 
@@ -1813,13 +1831,16 @@ either case. A change confined to rows or columns outside it still sends a frame
 then each grid from its own glyph cache, in paint order. A scissor keeps a grid
 inside the pane's content, below its header rows and outside every popup and pane
 above it. Popups do not end a compact grid. Remaining pixels at the right and
-bottom edge are padding in the edge cells' background. When a grid goes away or the
+bottom edge are padding in the edge cells' background. The tab bar's rows (flag 4) are instead
+centred in the pane's height, and in a notch band they are spaced by their own height
+(`render/bar_rows.rs`). The bar's colours fill what is left around them. When a grid goes away or the
 window's cell measurements change, its cells, selection and cursor go with it and
 the frame's cells show until the next grid arrives.
 
 **Input.** The pointer, links, local selection and copy use the cells that are
 drawn: the compact grid inside it, the frame's cells for headers, borders and
-popups. A local selection stays in the grid it started in and survives frames that
+popups. Over the tab bar the window sends the position that the drawn row has in a grid
+without gaps, so the server needs no knowledge of where the rows are. A local selection stays in the grid it started in and survives frames that
 do not end that grid, such as a toast's.
 
 #### Shared geometry and input

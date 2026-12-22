@@ -1033,7 +1033,8 @@ interface ModeInfo {
   pane_frame_style: PaneFrameStyle | null; session_dimmed: boolean | null; session_ancestry: string[]; host_fullscreen: boolean | null;
   nested_ascend_keys: KeyWithModifier[]; session_ascended: boolean | null; nested_descend_keys: KeyWithModifier[];
   // Columns of this pane's top `rows` rows behind the rendering client's display cutout (a camera
-  // notch), in the pane's own columns. Present only for a pane in the screen's top row.
+  // notch), in the cells the pane has for that client: compact ones where its text is compact.
+  // Present only for a pane in the screen's top row.
   top_cutout?: {start: Integer; end: Integer; rows: Integer};
 }
 

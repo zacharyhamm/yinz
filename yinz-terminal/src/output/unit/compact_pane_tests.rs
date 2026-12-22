@@ -87,6 +87,7 @@ impl Scene {
             metrics: self.state().pane_metrics(),
             clip: native_clip(self.size, self.presentation),
             compact: self.compact.clone(),
+            tab_bars: HashSet::new(),
         };
         let sizes = self
             .panes

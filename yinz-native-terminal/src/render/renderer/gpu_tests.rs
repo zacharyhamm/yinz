@@ -3230,10 +3230,17 @@ impl CompactPaneScene {
     const CONTENT: (u32, u32, u32, u32) = (5, 1, 7, 4);
 
     fn new() -> Self {
+        Self::sized(crate::text::font::FontOptions::default().size)
+    }
+
+    fn sized(size: f32) -> Self {
         use crate::testing::painter::Painter;
         use crate::text::font::FontOptions;
         use yinz_types::structured_render::{GeometryRecord, PaneRect};
-        let options = FontOptions::default();
+        let options = FontOptions {
+            size,
+            ..FontOptions::default()
+        };
         let base = Painter::state(6, 14, |p| {
             for row in 0..6 {
                 p.text(row, 0, "MMMMMMMMMMMMMM");
@@ -3337,6 +3344,7 @@ impl CompactPaneScene {
                     ),
                     origin: (left as i32, top as i32),
                     regions: held.regions(self.normal.metrics()),
+                    bar: None,
                 }],
             }
         });
@@ -3552,6 +3560,7 @@ fn compact_pane_follows_the_first_row_into_a_notch_band() {
                     fill: vec![],
                     origin: (left as i32, 0),
                     regions: held.regions(scene.normal.metrics()),
+                    bar: None,
                 }],
             };
             renderer.draw_retained(
@@ -3605,6 +3614,251 @@ fn compact_pane_follows_the_first_row_into_a_notch_band() {
         }
         for y in 0..row {
             assert_eq!(pixel(&drawn, tight.height + y), pixel(&plain, 2 * row + y));
+        }
+    });
+}
+
+/// A tab bar of text over the first `height` rows of a frame of `M`s, drawn with its own cells.
+/// Returns the picture and where the rows went.
+fn tab_bar_drawn(
+    renderer: &mut Renderer,
+    scene: &mut CompactPaneScene,
+    bar: &crate::emulation::terminal::TerminalState,
+    height: u16,
+    band: Option<Band>,
+    popup: bool,
+) -> (Vec<u8>, BarRows) {
+    use crate::render::bar_rows::BarPlace;
+    use crate::render::scene::{BlinkPhase, CursorOptions, HeldOut, SceneInputs};
+    use yinz_types::structured_render::{PaneRect, PANE_POPUP};
+    let paints = crate::emulation::color::Paints::default();
+    scene.geometry.panes = vec![PaneRect {
+        cols: 14,
+        rows: height,
+        ..Default::default()
+    }];
+    if popup {
+        scene.geometry.panes.push(PaneRect {
+            x: 3,
+            cols: 2,
+            rows: 1,
+            flags: PANE_POPUP,
+            ..Default::default()
+        });
+    }
+    let held = HeldOut::below_header(&scene.geometry, 0, 0).unwrap();
+    let inputs = |state| SceneInputs {
+        state,
+        phase: BlinkPhase::On,
+        paints: &paints,
+        cursor: CursorOptions::default(),
+        hovered_link: None,
+        preedit: None,
+    };
+    let mut retained = RetainedScene::new();
+    retained.set_transparency(scene.transparency);
+    retained.set_held_out(vec![held.clone()]);
+    retained.refresh(inputs(&scene.base), &mut scene.normal);
+    let mut cells = RetainedScene::new();
+    cells.set_transparency(scene.transparency);
+    cells.refresh(inputs(bar), &mut scene.compact);
+    let origin = band.map_or((0, 0), |band| {
+        (0, band.height as i32 - (band.rows * band.cell) as i32)
+    });
+    let compact = scene.compact.metrics();
+    let rows = BarPlace {
+        held: &held,
+        rows: bar.size().rows,
+        normal: scene.normal.metrics(),
+        compact,
+        text: scene.compact.text_span(),
+        grid: (14, 6),
+        window: (768, 384),
+        origin,
+        band,
+        extend: false,
+    }
+    .rows();
+    let pass = PanePass {
+        atlases: scene.compact.atlases(),
+        layers: vec![PaneLayer {
+            rows: cells.rows(),
+            fill: rows.fill(bar, &paints, compact, scene.transparency, 768),
+            origin: (0, 0),
+            regions: vec![],
+            bar: Some(rows.clone()),
+        }],
+    };
+    renderer.draw_retained(
+        &retained,
+        scene.normal.atlases(),
+        (768, 384),
+        Frame {
+            origin,
+            band,
+            panes: Some(&pass),
+            ..Default::default()
+        },
+    );
+    (read_framebuffer(renderer), rows)
+}
+
+/// Bands that hold the bar's rows whole, tightly, and only in part, and no band at all.
+#[test]
+fn tab_bar_rows_are_drawn_whole_in_and_beside_a_notch_band() {
+    use crate::emulation::color::Paints;
+    use crate::render::scene::{BlinkPhase, CursorOptions, SceneInputs};
+    use yinz_types::structured_render::WireColor;
+    // The second size is that of a band with one row.
+    let sizes = [
+        crate::text::font::FontOptions::default().size,
+        29.0 * 96.0 / 72.0,
+    ];
+    for size in sizes {
+        with_renderer(|renderer| {
+            let mut scene = CompactPaneScene::sized(size);
+            let (normal, compact) = (scene.normal.metrics(), scene.compact.metrics());
+            let text = scene.compact.text_span();
+            let cell = normal.height;
+            let band = |height: u32, rows: u32, pitch: u32| Band {
+                origin: (0, ((height - rows * pitch) / 2) as i32),
+                height,
+                rows,
+                cell,
+                pitch,
+                crop: (cell - pitch) / 2,
+            };
+            let cols = (14 * normal.width / compact.width) as usize;
+            for (height, band) in [
+                (1, None),
+                (2, None),
+                (2, Some(band(2 * cell + 5, 2, cell))),
+                (2, Some(band(2 * text.height + 2, 2, text.height + 1))),
+                (2, Some(band(cell + 9, 1, cell))),
+            ] {
+                let count = (u32::from(height) * cell / compact.height) as usize;
+                let bar = crate::testing::painter::Painter::state(count, cols, |p| {
+                    for row in 0..count {
+                        for col in 0..cols {
+                            // The first column shows only the row's colour.
+                            let text = if col == 0 {
+                                " "
+                            } else {
+                                ["g", "T", "8"][(row + col) % 3]
+                            };
+                            p.styled(row, col, text, |cell| {
+                                cell.bg = WireColor::Rgb(0, 40 * (row as u8 + 1), 9).pack();
+                            });
+                        }
+                    }
+                });
+                // The same cells as a frame of their own.
+                let mut plain = RetainedScene::new();
+                plain.refresh(
+                    SceneInputs {
+                        state: &bar,
+                        phase: BlinkPhase::On,
+                        paints: &Paints::default(),
+                        cursor: CursorOptions::default(),
+                        hovered_link: None,
+                        preedit: None,
+                    },
+                    &mut scene.compact,
+                );
+                renderer.draw_retained(
+                    &plain,
+                    scene.compact.atlases(),
+                    (768, 384),
+                    Frame::default(),
+                );
+                let plain = read_framebuffer(renderer);
+                let (drawn, rows) = tab_bar_drawn(renderer, &mut scene, &bar, height, band, false);
+                let pixel = baseline_offset_atlas_retry_pixel;
+                let mut shown = 0;
+                for part in &rows.parts {
+                    assert!(part.crop <= text.top, "{height} {band:?}");
+                    assert!(
+                        part.crop + part.pitch >= text.top + text.height,
+                        "{height} {band:?}: letters are cut"
+                    );
+                    for (slot, row) in part.rows.clone().enumerate() {
+                        shown += 1;
+                        let top = part.first as u32 + slot as u32 * part.pitch;
+                        for y in 0..part.pitch {
+                            for x in 0..cols as u32 * compact.width {
+                                assert_eq!(
+                                    pixel(&drawn, x, top + y),
+                                    pixel(&plain, x, row as u32 * compact.height + part.crop + y),
+                                    "{height} {band:?} row {row} at {x}, {y}"
+                                );
+                            }
+                        }
+                    }
+                }
+                assert_eq!(shown, count);
+                // Between and around the rows are the colours of the nearest one.
+                for part in &rows.parts {
+                    for y in part.regions[0].top..part.regions[0].bottom {
+                        let slot = (y - part.first).div_euclid(part.pitch as i32);
+                        let row =
+                            part.rows.start + slot.clamp(0, part.rows.len() as i32 - 1) as usize;
+                        let expected = [0, 40 * (row as u8 + 1), 9, 255];
+                        assert_eq!(
+                            pixel(&drawn, 0, y as u32),
+                            expected,
+                            "{height} {band:?} {y}"
+                        );
+                    }
+                }
+                // The colours reach the bar's edges, and the frame goes on below.
+                let bottom = match band {
+                    Some(band) => band.height + (u32::from(height) - band.rows) * cell,
+                    None => u32::from(height) * cell,
+                };
+                let last = [0, 40 * count as u8, 9, 255];
+                assert_eq!(pixel(&drawn, 0, 0), [0, 40, 9, 255], "{height} {band:?}");
+                assert_eq!(pixel(&drawn, 0, bottom - 1), last, "{height} {band:?}");
+                assert_ne!(pixel(&drawn, 0, bottom), last, "{height} {band:?}");
+            }
+        });
+    }
+}
+
+#[test]
+fn tab_bar_stays_below_a_popup_and_keeps_a_see_through_background() {
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::new();
+        let (normal, compact) = (scene.normal.metrics(), scene.compact.metrics());
+        let cols = (14 * normal.width / compact.width) as usize;
+        let pixel = baseline_offset_atlas_retry_pixel;
+        let green = compact_pane_filled((cols, 1), |_, _| [0, 200, 0]);
+        let (plain, _) = tab_bar_drawn(renderer, &mut scene, &green, 1, None, false);
+        let (covered, _) = tab_bar_drawn(renderer, &mut scene, &green, 1, None, true);
+        let popup = 3 * normal.width..5 * normal.width;
+        for y in 0..normal.height {
+            for x in 0..14 * normal.width {
+                assert_eq!(pixel(&plain, x, y), [0, 200, 0, 255], "{x}, {y}");
+                if !popup.contains(&x) {
+                    assert_eq!(pixel(&covered, x, y), [0, 200, 0, 255], "{x}, {y}");
+                }
+            }
+        }
+        assert!(popup
+            .clone()
+            .all(|x| pixel(&covered, x, 0) != [0, 200, 0, 255]));
+
+        scene.transparency = crate::render::scene::Transparency {
+            opacity: 0.5,
+            mode: yinz_types::input::native_terminal::OpacityMode::Background,
+        };
+        let blank = crate::testing::painter::Painter::state(1, cols, |_| {});
+        let (blank, _) = tab_bar_drawn(renderer, &mut scene, &blank, 1, None, false);
+        let clear = pixel(&blank, 700, 300);
+        assert_ne!(clear[3], 255);
+        for y in 0..normal.height {
+            for x in 0..14 * normal.width {
+                assert_eq!(pixel(&blank, x, y), clear, "{x}, {y}");
+            }
         }
     });
 }

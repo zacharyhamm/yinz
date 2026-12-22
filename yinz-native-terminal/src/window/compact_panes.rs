@@ -2,6 +2,7 @@
 //! over, local selection in them, and the text size shortcut.
 use super::*;
 use crate::emulation::pane_surface::PaneSurface;
+use crate::render::bar_rows::{BarPlace, BarRows};
 use crate::render::renderer::{PaneLayer, PanePass};
 use crate::render::scene::HeldOut;
 use crate::text::font::CellMetrics;
@@ -304,8 +305,15 @@ impl App {
         usable
     }
 
-    /// The draw pass for refreshed surfaces.
-    pub(super) fn pane_pass(&self, areas: &[(u64, HeldOut)]) -> Option<PanePass<'_>> {
+    /// The draw pass for refreshed surfaces. The window's own surfaces are away for the draw, so
+    /// what is measured from them comes in: the window's size, and the notch `band`.
+    pub(super) fn pane_pass(
+        &self,
+        areas: &[(u64, HeldOut)],
+        window: (u32, u32),
+        origin: (i32, i32),
+        band: Option<Band>,
+    ) -> Option<PanePass<'_>> {
         let (_, cache) = self.compact.cache.as_ref()?;
         let (normal, compact) = (self.cache.metrics(), cache.metrics());
         let layers: Vec<_> = areas
@@ -315,6 +323,21 @@ impl App {
                 let (_, scene) = self.compact.scenes.iter().find(|(at, _)| at == id)?;
                 let area = held.content.pixels(normal);
                 let size = surface.state().size();
+                if let Some(bar) = self.bar_rows(surface, held, window, origin, band) {
+                    return Some(PaneLayer {
+                        rows: scene.rows(),
+                        fill: bar.fill(
+                            surface.state(),
+                            &self.paints,
+                            compact,
+                            self.effective_transparency(),
+                            window.0,
+                        ),
+                        origin: (area.left, area.top),
+                        regions: vec![],
+                        bar: Some(bar),
+                    });
+                }
                 let left_over = |length: i32, cells: usize, cell: u32| {
                     (length.max(0) as u32).saturating_sub(cells as u32 * cell)
                 };
@@ -334,12 +357,70 @@ impl App {
                     ),
                     origin: (area.left, area.top),
                     regions: held.regions(normal),
+                    bar: None,
                 })
             })
             .collect();
         (!layers.is_empty()).then(|| PanePass {
             atlases: cache.atlases(),
             layers,
+        })
+    }
+
+    /// Where this window draws the rows of a tab bar surface.
+    fn bar_rows(
+        &self,
+        surface: &PaneSurface,
+        held: &HeldOut,
+        window: (u32, u32),
+        origin: (i32, i32),
+        band: Option<Band>,
+    ) -> Option<BarRows> {
+        let (_, cache) = self.compact.cache.as_ref().filter(|_| surface.bar())?;
+        let normal = self.cache.metrics();
+        let grid = self.state.size();
+        Some(
+            BarPlace {
+                held,
+                rows: surface.state().size().rows,
+                normal,
+                compact: cache.metrics(),
+                text: cache.text_span(),
+                grid: (grid.cols, grid.rows),
+                window,
+                origin,
+                band,
+                extend: self.settings.padding_color_mode() == PaddingColor::Extend,
+            }
+            .rows(),
+        )
+    }
+
+    /// The y of a pointer over the tab bar as if the bar's rows filled its pane from the top
+    /// without gaps, which is how the session finds a compact cell. `pointer` is relative to a
+    /// grid drawn whole at `origin`. `None` over anything else.
+    pub(super) fn bar_pointer(&self, pointer: (f64, f64), origin: (i32, i32)) -> Option<f64> {
+        let normal = self.cache.metrics();
+        let size = self.state.size();
+        let y = pointer.1 - f64::from(origin.1);
+        if y < 0.0 || y >= size.rows as f64 * f64::from(normal.height) {
+            return None;
+        }
+        let bars = self.state.pane_surfaces().iter();
+        bars.filter(|surface| surface.bar()).find_map(|surface| {
+            let (_, held) = self.surface_area(surface)?;
+            let (row, col) = pointer_cell(pointer, origin, normal, size);
+            if !held.holds(row, col) {
+                return None;
+            }
+            let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
+            let band = self.padding_layout().band_origin(origin, normal);
+            let bar = self.bar_rows(surface, &held, window, origin, band)?;
+            let top = f64::from(origin.1) + f64::from(held.content.pixels(normal).top);
+            let y = top + bar.pixel(self.pointer.1, row)?;
+            // A popup over another row of the bar must not take this one's clicks.
+            let (row, col) = pointer_cell((pointer.0, y), origin, normal, size);
+            held.holds(row, col).then_some(y)
         })
     }
 

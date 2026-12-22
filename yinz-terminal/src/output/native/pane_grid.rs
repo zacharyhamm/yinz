@@ -16,6 +16,9 @@ pub struct PaneGridInputs {
     pub clip: (u16, u16),
     /// Panes this client shows with compact text, where policy allows it.
     pub compact: HashSet<PaneId>,
+    /// The builtin tab bars, if this client's window places their compact rows itself. Only
+    /// then can one be compact under a display cutout.
+    pub tab_bars: HashSet<PaneId>,
 }
 
 impl PaneGridInputs {
@@ -400,6 +403,7 @@ impl GridState {
         seq: u64,
         image_panes: &HashSet<PaneId>,
         changeable: &HashSet<PaneId>,
+        tab_bars: &HashSet<PaneId>,
     ) {
         let old = self.binding.take();
         let Some(g) = geometry.filter(|g| {
@@ -456,6 +460,7 @@ impl GridState {
                     clusters_left -= clusters;
                     entry = PaneGrid {
                         compact: true,
+                        bar: tab_bars.contains(&pane),
                         header,
                         size: grid.size,
                         cursor: self

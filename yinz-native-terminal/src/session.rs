@@ -823,7 +823,7 @@ impl Handshake {
                     .lock()
                     .map_err(|_| anyhow!("native IPC sender lock poisoned"))?;
                 if !matches!(self, Self::Opening) && tx.tagged_viewer() {
-                    offer.features |= caps::PANE_GRIDS;
+                    offer.features |= caps::PANE_GRIDS | caps::COMPACT_TAB_BAR;
                 }
                 tx.send_client_msg_until(
                     ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer.clone())),

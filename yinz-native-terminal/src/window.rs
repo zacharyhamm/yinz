@@ -3530,7 +3530,7 @@ impl App {
             &self.paints,
             metrics,
             self.effective_transparency(),
-            band.rows as usize,
+            0..band.rows as usize,
             band.origin.1 - origin.1,
             band.pitch,
             -origin.1..band.height as i32 - origin.1,
@@ -3593,11 +3593,13 @@ impl App {
             None => (layout.margins.left as i32, layout.margins.top as i32),
         }
     }
-    /// The pointer relative to a grid drawn whole at `origin`; see [`PaddingLayout::grid_y`].
+    /// The pointer relative to a grid drawn whole at `origin`; see [`PaddingLayout::grid_y`]
+    /// and [`App::bar_pointer`].
     fn grid_pointer(&self, origin: (i32, i32)) -> (f64, f64) {
         let (x, y) = self.pointer;
         let metrics = self.cache.metrics();
-        (x, self.padding_layout().grid_y(y, origin, metrics))
+        let pointer = (x, self.padding_layout().grid_y(y, origin, metrics));
+        (x, self.bar_pointer(pointer, origin).unwrap_or(pointer.1))
     }
     fn cell_at(&self, window: (u32, u32)) -> (usize, usize) {
         let origin = self.content_origin(window);
@@ -4455,7 +4457,11 @@ impl App {
         let pane_cursor = self.pane_cursor_area();
         // The pass borrows the window's state, so the surfaces leave it for the draw.
         let mut surfaces = self.surfaces.take();
-        let pane_pass = self.pane_pass(&panes);
+        let pane_pass = self.pane_pass(&panes, size, origin, band);
+        let bars = pane_pass.iter().flat_map(|pass| &pass.layers);
+        for bar in bars.filter_map(|layer| layer.bar.as_ref()) {
+            bar.cut_out_of(&mut margins, origin);
+        }
         if let Some(surfaces) = &mut surfaces {
             surfaces.renderer.draw_retained(
                 &self.retained,
