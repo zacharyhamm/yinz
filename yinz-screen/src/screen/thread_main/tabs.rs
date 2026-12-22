@@ -74,6 +74,10 @@ pub(super) fn open_initial_tabs(
             }
         }
         screen.report_layout_error(err.to_string(), client_id, &mut None);
+        if origin == InitialTabOrigin::Startup {
+            // The session goes on with the tabs it has, and no others are coming.
+            initial_tabs_settled(screen);
+        }
         return Ok(());
     }
     if origin == InitialTabOrigin::Startup {
@@ -103,14 +107,19 @@ pub(super) fn open_initial_tabs(
     }
     if origin == InitialTabOrigin::Startup {
         // The plugin queue now holds the tabs, so a plugin request sent from here on follows them.
-        screen
-            .core
-            .bus
-            .senders
-            .initial_tabs_pending
-            .store(false, std::sync::atomic::Ordering::Release);
+        initial_tabs_settled(screen);
     }
     Ok(())
+}
+
+/// Lets plugin requests through: startup will not open any more tabs.
+fn initial_tabs_settled(screen: &Screen) {
+    screen
+        .core
+        .bus
+        .senders
+        .initial_tabs_pending
+        .store(false, std::sync::atomic::Ordering::Release);
 }
 
 pub(super) fn go_to_tab(

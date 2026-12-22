@@ -1377,6 +1377,60 @@ fn startup_rejects_inherited_metadata_before_opening_any_tabs() {
     assert!(pending.load(std::sync::atomic::Ordering::Acquire));
 }
 
+/// Another client's tab can open before the initial ones and keep the session running.
+#[test]
+fn a_rejected_startup_layout_does_not_hold_plugin_requests_in_a_session_that_goes_on() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use std::sync::atomic::Ordering;
+    use yinz_bus::screen::{InitialTab, InitialTabOrigin};
+    for origin in [InitialTabOrigin::PluginImport, InitialTabOrigin::Startup] {
+        let mut screen = create_fixed_size_screen();
+        new_tab(&mut screen, 1, TabId::new(0));
+        let floating = FloatingPaneLayout {
+            metadata: [("x".into(), "a".repeat(48 * 1024).into())].into(),
+            ..Default::default()
+        };
+        screen.core.default_layout.template = Some((Default::default(), vec![floating; 48]));
+        let (tx, rx) = channels::unbounded();
+        screen.core.bus.senders.to_server = Some(SenderWithContext::new(tx));
+        let pending = screen.core.bus.senders.initial_tabs_pending.clone();
+        pending.store(true, Ordering::Release);
+        let tab = InitialTab {
+            name: None,
+            tiled: Some(Default::default()),
+            floating: vec![],
+            completion: None,
+        };
+        assert!(process_instruction(
+            &mut screen,
+            &mut EventLoopState::default(),
+            ScreenInstruction::OpenInitialTabs {
+                origin,
+                cwd: None,
+                default_shell: None,
+                tabs: vec![tab.clone(), tab],
+                swap_tiled: vec![],
+                swap_floating: vec![],
+                focused: TabPosition::new(0),
+                client_id: ClientId::new(1),
+            },
+        )
+        .unwrap()
+        .is_continue());
+        assert_eq!(screen.core.tabs.len(), 1);
+        let sent: Vec<_> = rx.try_iter().map(|(instruction, _)| instruction).collect();
+        assert!(sent.iter().any(|op| matches!(op, ServerInstruction::LogError(lines, ..) if lines.iter().any(|line| line.contains("4 MiB")))));
+        assert!(!sent
+            .iter()
+            .any(|op| matches!(op, ServerInstruction::OpeningLayoutFailed { .. })));
+        // Only startup's own tabs settle the wait.
+        assert_eq!(
+            pending.load(Ordering::Acquire),
+            origin == InitialTabOrigin::PluginImport
+        );
+    }
+}
+
 #[test]
 fn initial_tabs_stay_pending_until_the_plugin_queue_holds_all_of_them() {
     use crate::screen::thread_main::{process_instruction, EventLoopState};

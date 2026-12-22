@@ -37,7 +37,13 @@ mod settled_session;
 struct Session(real_fixture::RealFixture);
 impl Session {
     fn new() -> Self {
-        let root = real_fixture::RealFixture::new("ysr-");
+        Self::in_fixture(real_fixture::RealFixture::new("ysr-"))
+    }
+    /// For tests with a product deadline that startup's disk syncs could use up.
+    fn in_memory() -> Self {
+        Self::in_fixture(real_fixture::RealFixture::in_memory("ysr-"))
+    }
+    fn in_fixture(root: real_fixture::RealFixture) -> Self {
         for dir in ["home", "config", "data", "cache", "tmp", "runtime"] {
             fs::create_dir(root.path().join(dir)).unwrap();
         }
@@ -386,7 +392,7 @@ fn plugin_requests_during_startup_see_the_plugins_of_the_initial_layout() {
     let timeout = yinz_test_support::default_timeout();
     // How far startup has got when the request is answered varies, so ask several sessions.
     for _ in 0..4 {
-        let session = Session::new();
+        let session = Session::in_memory();
         let mut creator = session
             .command()
             .args([
