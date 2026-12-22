@@ -105,7 +105,7 @@ rand = { workspace = true }
 regex = { workspace = true }
 vte = { workspace = true }
 # The agent_report test starts reporters in their own session and finds the socket directory by uid.
-nix = { workspace = true, features = ["process", "signal", "user"] }
+nix = { workspace = true, features = ["fs", "process", "signal", "user"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The source-update desktop acceptance types into the native window with XTEST and reads its

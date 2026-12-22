@@ -25,7 +25,7 @@ struct NativeFixture {
 
 impl NativeFixture {
     fn new() -> Self {
-        let fixture = real_fixture::RealFixture::new("native-");
+        let fixture = real_fixture::RealFixture::in_memory("native-");
         let path = fixture.path();
         let config = path.join("config.kdl");
         let config_dir = path.join("config-dir");
@@ -1684,7 +1684,7 @@ fn underline_metrics_saved_reconfigure_keeps_the_session_responsive_after_fifo_r
 
     // Drop the reader after the fixture so a regressed server can finish opening the lock.
     let lock_reader = RefCell::new(None);
-    let fixture = real_fixture::RealFixture::new("underline-");
+    let fixture = real_fixture::RealFixture::in_memory("underline-");
     let root = fixture.path();
     for directory in ["home", "tmp", "config.d"] {
         fs::create_dir(root.join(directory)).unwrap();

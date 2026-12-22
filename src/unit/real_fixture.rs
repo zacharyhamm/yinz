@@ -14,6 +14,9 @@
 //! A debug executable is hundreds of megabytes and update fixtures hold several copies of it;
 //! on a shared tmpfs, concurrent fixtures exhausted memory-backed `/tmp` (ENOSPC). The guard
 //! removes the storage tree together with the others, and retains it on failure.
+//!
+//! Fixtures whose clients must open a session within a product deadline are small and live in
+//! memory instead, see [`RealFixture::in_memory`].
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions, TryLockError},
@@ -44,32 +47,50 @@ pub(super) struct RealFixture {
 
 impl RealFixture {
     pub(super) fn new(prefix: &str) -> Self {
-        Self::create(prefix, None, false).expect("create owned real-server fixture")
+        Self::create(prefix, None, Path::new("/tmp"), false)
+            .expect("create owned real-server fixture")
+    }
+
+    /// Like [`Self::new`], with the tree and its sockets in memory where the host allows it.
+    ///
+    /// A new server syncs its host identity and recovery record, and creates other files, before
+    /// it answers the client that started it. On a disk that other work keeps busy those writes
+    /// can take longer than the product's 10 s opening deadline. In memory they never wait for
+    /// the disk. Only for fixtures without large files; a retained tree also stays in memory.
+    pub(super) fn in_memory(prefix: &str) -> Self {
+        let Some(memory) = memory_dir() else {
+            return Self::new(prefix);
+        };
+        Self::create(prefix, Some(&registry_in(memory)), memory, false)
+            .expect("create owned real-server fixture")
     }
 
     /// Like [`Self::new`], with a disk-backed [`Self::storage`] tree for large executables.
     pub(super) fn with_storage(prefix: &str) -> Self {
-        Self::create(prefix, None, true).expect("create owned real-server fixture")
+        Self::create(prefix, None, Path::new("/tmp"), true)
+            .expect("create owned real-server fixture")
     }
 
     pub(super) fn new_in(prefix: &str, parent: &Path) -> Self {
-        Self::create(
-            prefix,
-            Some(&parent.join(format!("yz-fixtures-{}", nix::unistd::Uid::current()))),
-            false,
-        )
-        .expect("create owned real-server fixture")
+        Self::create(prefix, Some(&registry_in(parent)), Path::new("/tmp"), false)
+            .expect("create owned real-server fixture")
     }
 
-    fn create(prefix: &str, parent: Option<&Path>, storage: bool) -> Result<Self> {
+    fn create(
+        prefix: &str,
+        parent: Option<&Path>,
+        sockets_in: &Path,
+        storage: bool,
+    ) -> Result<Self> {
         // Siblings of TestRun, not children: nextest may finish while an interrupted test's
         // guard is still cleaning up. Honor the managed location without letting TestRun
         // remove a live fixture. /tmp remains the short fallback for direct cargo test.
         let parent = parent.map(Path::to_path_buf).unwrap_or_else(|| {
-            std::env::var_os(yinz_runtime::owned_dir::TEST_CACHE_ROOT_ENV)
-                .and_then(|path| PathBuf::from(path).parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join(format!("yz-fixtures-{}", nix::unistd::Uid::current()))
+            registry_in(
+                &std::env::var_os(yinz_runtime::owned_dir::TEST_CACHE_ROOT_ENV)
+                    .and_then(|path| PathBuf::from(path).parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| PathBuf::from("/tmp")),
+            )
         });
         yinz_runtime::shared::ensure_secure_dir(&parent).context("secure fixture registry")?;
         let root = tempfile::Builder::new()
@@ -80,7 +101,7 @@ impl RealFixture {
         // Unix endpoints need short paths even when managed storage is on a long mount path.
         let sockets = tempfile::Builder::new()
             .prefix("yf-")
-            .tempdir_in("/tmp")
+            .tempdir_in(sockets_in)
             .context("create short fixture socket namespace")?;
         let socket_path = sockets
             .path()
@@ -217,6 +238,35 @@ impl RealFixture {
         anyhow::ensure!(status.success(), "fixture guard failed: {status}");
         Ok(())
     }
+}
+
+/// Where every fixture of this user under `parent` is created.
+fn registry_in(parent: &Path) -> PathBuf {
+    parent.join(format!("yz-fixtures-{}", nix::unistd::Uid::current()))
+}
+
+/// The host's memory-backed directory, if fixtures can run their scripts from it and it has room
+/// for many of them. Containers often provide only 64 MiB. macOS has none.
+fn memory_dir() -> Option<&'static Path> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::{
+            statfs::{statfs, TMPFS_MAGIC},
+            statvfs::FsFlags,
+        };
+        const ROOM: u64 = 4 << 30;
+        let memory = Path::new("/dev/shm");
+        let stat = statfs(memory).ok()?;
+        let available = stat
+            .blocks_available()
+            .saturating_mul(stat.block_size().try_into().ok()?);
+        (stat.filesystem_type() == TMPFS_MAGIC
+            && !stat.flags().contains(FsFlags::ST_NOEXEC)
+            && available >= ROOM)
+            .then_some(memory)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// A private disk-backed directory under this worktree's own `target/` for large executable
@@ -744,6 +794,23 @@ fn diagnostic_socket_symlink_cannot_redirect_cleanup() {
         fs::read_to_string(unrelated.path().join("keep")).unwrap(),
         "unrelated fixture"
     );
+}
+
+/// Everything a server writes while a client waits for it to open must stay off the disk.
+#[test]
+fn in_memory_fixture_keeps_its_tree_and_sockets_together_and_removes_both() {
+    let fixture = RealFixture::in_memory("yim-");
+    let root = fixture.path().to_owned();
+    let sockets = fixture.socket_dir().to_owned();
+    if let Some(memory) = memory_dir() {
+        let device = fs::metadata(memory).unwrap().dev();
+        for path in [&root, &sockets] {
+            assert_eq!(fs::metadata(path).unwrap().dev(), device, "{path:?}");
+        }
+    }
+    drop(fixture);
+    assert!(!root.exists());
+    assert!(!sockets.exists());
 }
 
 #[test]
