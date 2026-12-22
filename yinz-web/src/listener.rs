@@ -1,6 +1,6 @@
 //! Desired-state listener generations. Listener release precedes filesystem cleanup/drain.
 use crate::{
-    auth::password::{read_state, PasswordState},
+    auth::password::{is_lock_timeout, read_state, PasswordState},
     listener_file::OwnedRecord,
     service::{self, State},
     WebStatus,
@@ -165,32 +165,46 @@ pub(crate) async fn run(
         status.send_replace(WebStatus::Serving { addr });
         state.backend.activate();
         let mut connections = JoinSet::new();
+        // At most one, beside the loop: it can wait seconds for the web lock, and connections must
+        // still be accepted meanwhile.
+        let mut refreshes = JoinSet::new();
         let mut interval = tokio::time::interval(poll);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
+                Some(refreshed) = refreshes.join_next(), if !refreshes.is_empty() => match refreshed {
+                    Ok((name, application, Ok(()))) => {
+                        current_name = name;
+                        current_application = application;
+                    },
+                    // The published record is still ours, only out of date. The next check finds
+                    // the same difference and tries again.
+                    Ok((_, _, Err(error))) if is_lock_timeout(&error) => {
+                        log::warn!("web listener record refresh delayed: {error:#}");
+                    },
+                    Ok((_, _, Err(error))) => {
+                        log::warn!("cannot refresh web listener record: {error:#}");
+                        break;
+                    },
+                    Err(error) => {
+                        log::warn!("cannot refresh web listener record: {error}");
+                        break;
+                    },
+                },
                 _ = interval.tick() => {
                     let is_ready = tokio::select! { biased; _ = cancel.cancelled() => break, value = ready(&state, &mut password_warning) => value };
                     if state.backend.quiesced() || !is_ready { break; }
                     state.backend.activate();
                     let name = state.backend.session_name();
                     let application = state.backend.application();
-                    if current_name != name || current_application != application {
-                        current_application = application.clone();
-                        current_name = name.clone();
+                    if refreshes.is_empty() && (current_name != name || current_application != application) {
                         let record = record.clone();
-                        let mut refresh = tokio::task::spawn_blocking(move || record.refresh_application(name, application));
-                        let result = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                drains.spawn(async move { let _ = refresh.await; });
-                                break;
-                            },
-                            result = &mut refresh => result
-                        };
-                        if !matches!(result, Ok(Ok(()))) { log::warn!("cannot refresh web listener record"); break; }
+                        refreshes.spawn_blocking(move || {
+                            let result = record.refresh_application(name.clone(), application.clone());
+                            (name, application, result)
+                        });
                     }
                 },
                 Some(_) = connections.join_next(), if !connections.is_empty() => {},
@@ -273,6 +287,8 @@ pub(crate) async fn run(
                 .await
                 .context("join web listener cleanup")
                 .non_fatal();
+            // An unfinished refresh shares the record and removes it when it ends.
+            while refreshes.join_next().await.is_some() {}
         });
     }
     while drains.join_next().await.is_some() {}

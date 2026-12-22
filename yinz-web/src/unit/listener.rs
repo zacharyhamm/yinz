@@ -769,6 +769,85 @@ async fn rename_during_activation_refreshes_initial_record() {
     assert_no_records(temp.path());
 }
 
+/// Waits for the serving loop's next checks of its state, each of which activates the backend.
+async fn checks(server: &WebServer, backend: &Fake, count: usize) {
+    let wanted = backend.activations.load(Ordering::SeqCst) + count;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        while backend.activations.load(Ordering::SeqCst) < wanted {
+            tick.tick().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the listener stopped its checks: {:?}", server.status()));
+}
+
+/// Another process, or a login whose disk sync is slow, can hold the web lock past its deadline.
+#[tokio::test]
+async fn a_record_refresh_that_cannot_lock_keeps_serving_and_is_retried() {
+    const HEALTH: &[u8] = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let (temp, backend) = fixture();
+    let mut config = settings(temp.path());
+    // The keep-alive connection stays idle while a refresh waits for the lock.
+    config.header_timeout = Duration::from_secs(60);
+    let server = WebServer::start(config, backend.clone(), &tokio::runtime::Handle::current());
+    let addr = serving(&server).await;
+    let original = wait_for_record(temp.path(), addr, backend.session_name(), None).await;
+    let mut keepalive = TcpStream::connect(addr).await.unwrap();
+    keepalive.write_all(HEALTH).await.unwrap();
+    assert!(read_reply(&mut keepalive).await.contains("200 OK"));
+
+    let web = temp.path().join("web");
+    let lock = crate::auth::password::lock(&web).unwrap();
+    *backend.name.write().unwrap() = "renamed".into();
+    // The first check can have read the old name. The second starts the refresh.
+    checks(&server, &backend, 2).await;
+    // Started after the refresh, so the refresh has given up as well once this has.
+    let refused = tokio::task::spawn_blocking(move || crate::auth::password::lock(&web))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(is_lock_timeout(&refused), "{refused:#}");
+    checks(&server, &backend, 2).await;
+    assert_eq!(server.status(), WebStatus::Serving { addr });
+    keepalive.write_all(HEALTH).await.unwrap();
+    assert!(read_reply(&mut keepalive).await.contains("200 OK"));
+    assert!(get(addr, "/healthz").await.contains("200 OK"));
+
+    drop(lock);
+    wait_for_record(temp.path(), addr, "renamed".into(), Some(original.instance)).await;
+    stop(&server).await;
+    assert_no_records(temp.path());
+}
+
+#[tokio::test]
+async fn a_lost_listener_record_is_replaced_by_a_new_generation() {
+    let (temp, backend) = fixture();
+    let server = WebServer::start(
+        settings(temp.path()),
+        backend.clone(),
+        &tokio::runtime::Handle::current(),
+    );
+    let addr = serving(&server).await;
+    let original = wait_for_record(temp.path(), addr, backend.session_name(), None).await;
+    for entry in std::fs::read_dir(temp.path().join("web/listeners")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    *backend.name.write().unwrap() = "renamed".into();
+    let status = state(
+        &server,
+        |s| matches!(s, WebStatus::Serving { addr: new } if *new != addr),
+    )
+    .await;
+    let WebStatus::Serving { addr } = status else {
+        unreachable!()
+    };
+    let replacement = wait_for_record(temp.path(), addr, "renamed".into(), None).await;
+    assert_ne!(replacement.instance, original.instance);
+    stop(&server).await;
+    assert_no_records(temp.path());
+}
+
 async fn api(
     addr: SocketAddr,
     method: &str,

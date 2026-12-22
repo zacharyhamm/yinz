@@ -445,6 +445,47 @@ fn plugin_requests_during_startup_see_the_plugins_of_the_initial_layout() {
     }
 }
 
+/// Startup rejects this layout after `--create-background` has been told that the session runs, so
+/// the creator usually leaves first and the session then goes on without tabs.
+#[test]
+fn a_background_session_whose_layout_was_rejected_still_accepts_plugin_requests() {
+    // Every tab inherits the template's metadata: 10 * 8 * 56 KiB is over the 4 MiB limit.
+    let pane = format!(
+        "   pane metadata=r#\"{{\"x\":\"{}\"}}\"#\n",
+        "a".repeat(56 * 1024)
+    );
+    let layout = format!(
+        "layout {{\n new_tab_template {{\n  pane\n  floating_panes {{\n{}  }}\n }}\n{}}}\n",
+        pane.repeat(8),
+        " tab\n".repeat(10)
+    );
+    let list = ["--session", NAME, "plugins", "list", "--running", "--json"];
+    for _ in 0..20 {
+        let session = Session::in_memory();
+        let path = session.0.path().join("layout.kdl");
+        fs::write(&path, &layout).unwrap();
+        session.success(&[
+            "--layout",
+            path.to_str().unwrap(),
+            "attach",
+            "--create-background",
+            NAME,
+        ]);
+        let listed = session.run(&list);
+        let Some(panes) = session.list_panes() else {
+            // The rejection reached the server before the creator had left and ended the session.
+            continue;
+        };
+        assert_eq!(panes, serde_json::json!([]), "the layout was not rejected");
+        assert!(listed.status.success());
+        session.success(&["--session", NAME, "action", "new-tab"]);
+        session.success(&list);
+        session.success(&["kill-session", NAME]);
+        return;
+    }
+    panic!("no session outlived its rejected layout");
+}
+
 /// `--create-background` exits once the server accepts the session, however far its plugins have
 /// got. One that leaves only after they are running must not take them with it.
 #[test]

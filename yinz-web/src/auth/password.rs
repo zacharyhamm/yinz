@@ -94,6 +94,13 @@ pub(crate) fn lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Whether `error` only means that another holder kept `lock` waiting past its deadline.
+pub(crate) fn is_lock_timeout(error: &anyError) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+}
+
 pub(crate) fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(dir).context("create private temporary file")?;
     temp.as_file()

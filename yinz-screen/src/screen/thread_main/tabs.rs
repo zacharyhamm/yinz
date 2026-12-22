@@ -57,7 +57,7 @@ pub(super) fn open_initial_tabs(
             && screen.core.tabs.is_empty()
             && !screen.core.opening_layout_landed
         {
-            return screen
+            let reported = screen
                 .core
                 .bus
                 .senders
@@ -66,6 +66,9 @@ pub(super) fn open_initial_tabs(
                     cause: err.to_string(),
                 })
                 .context("report rejected opening layout");
+            // The server ignores the report if the client has left, and the session goes on.
+            initial_tabs_settled(screen);
+            return reported;
         }
         for tab in &mut tabs {
             if let Some(completion) = tab.completion.as_mut() {

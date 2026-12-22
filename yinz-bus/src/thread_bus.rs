@@ -68,8 +68,8 @@ pub struct ThreadSenders {
     pub session_update_quiesced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set while a published session has not opened its initial tabs. The screen clears it once
     /// their `NewTab`s are on the plugin queue, so a request queued after that finds the plugins
-    /// of the initial layout registered. It also clears it if it rejects the initial layout but
-    /// the session goes on with another tab. It stays set if that rejection ends the session.
+    /// of the initial layout registered. It also clears it if it rejects the initial layout: the
+    /// session can go on, and startup opens no more tabs.
     pub initial_tabs_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set once a released source hands its agent reports to the replacement. The router
     /// holds this lock while it checks the flag and enqueues a report, so every report it

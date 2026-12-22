@@ -1373,8 +1373,8 @@ fn startup_rejects_inherited_metadata_before_opening_any_tabs() {
     .is_continue());
     assert!(screen.core.tabs.is_empty());
     assert!(rx.try_iter().any(|(op, _)| matches!(op, ServerInstruction::OpeningLayoutFailed { client_id, cause } if client_id == client && cause.contains("4 MiB"))));
-    // No plugin of this layout will load, so plugin requests must not be let through.
-    assert!(pending.load(std::sync::atomic::Ordering::Acquire));
+    // A background session outlives this if its creator has left, and must accept plugin requests.
+    assert!(!pending.load(std::sync::atomic::Ordering::Acquire));
 }
 
 /// Another client's tab can open before the initial ones and keep the session running.
