@@ -132,3 +132,21 @@ fn v1_retained_worker_is_a_private_copy() {
     drop(run);
     assert!(!main.exists());
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_directory_is_private_and_removed_with_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    assert!(!is_roomy_tmpfs(Path::new("/proc")));
+    assert!(!is_roomy_tmpfs(Path::new("/dev/shm/no-such-directory")));
+    let Some(memory) = memory_dir().unwrap() else {
+        assert!(!is_roomy_tmpfs(Path::new("/dev/shm")));
+        return;
+    };
+    let path = memory.path().to_path_buf();
+    assert!(path.starts_with("/dev/shm"));
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    std::fs::write(path.join("left-by-a-killed-test"), "x").unwrap();
+    drop(memory);
+    assert!(!path.exists());
+}

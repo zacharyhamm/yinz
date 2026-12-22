@@ -155,3 +155,12 @@ fn linked_executables_share_the_file_and_survive_removal_of_another_name() {
         .success());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn synced_fixtures_use_the_runs_memory_directory_or_the_ordinary_one() {
+    assert_eq!(
+        synced_fixture_parent_from(Some("/dev/shm/run".into())),
+        Path::new("/dev/shm/run")
+    );
+    assert_eq!(synced_fixture_parent_from(None), std::env::temp_dir());
+}

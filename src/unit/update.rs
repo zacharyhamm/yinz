@@ -392,7 +392,7 @@ struct StandaloneInstallation {
 }
 impl StandaloneInstallation {
     fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
         let source = directory.path().join("source");
         fs::create_dir_all(source.join("plugins/builtins")).unwrap();
         fs::write(source.join("plugins/builtins/test.scm"), b"new plugin").unwrap();

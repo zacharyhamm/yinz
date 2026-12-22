@@ -41,7 +41,7 @@ fn state() -> serde_json::Value {
 }
 
 fn record_with(executables: Executables) -> (tempfile::TempDir, BoundRecord) {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let record =
         BoundRecord::create_in(root.path(), operation(), client(), executables, &state()).unwrap();
     (root, record)

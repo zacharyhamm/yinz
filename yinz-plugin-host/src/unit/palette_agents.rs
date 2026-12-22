@@ -100,7 +100,8 @@ fn live_agent_labels_use_panel_project_and_checkout_metadata() {
 }
 
 fn repository() -> (tempfile::TempDir, DataAccess) {
-    let temp = tempfile::tempdir().unwrap();
+    // Opening and filling each database syncs it several times.
+    let temp = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let fixture_git = |args: &[&str]| {
         // Ignore inherited config sources, including config-defined hooks that do not use hooksPath.
         let output = process::Command::new("git")
@@ -626,7 +627,8 @@ fn web_agent_launch_offers_the_primary_worktree_with_separate_git_metadata() {
 
     let (repo, data) = repository();
     let primary = repo.path().canonicalize().unwrap();
-    let external = tempfile::tempdir().unwrap();
+    // Git moves the metadata with a rename, so both directories must be on one filesystem.
+    let external = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let parent = external.path().canonicalize().unwrap();
     let metadata = parent.join("metadata");
     let linked = parent.join("linked");

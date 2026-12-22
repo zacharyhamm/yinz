@@ -140,7 +140,7 @@ fn tracking_visible_threads_prune_only_on_authoritative_closure_and_can_be_resum
 
 #[test]
 fn tracking_completed_reviews_do_not_accumulate_or_authorize_replayed_outcomes() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let registration = registration(root.path(), "aaaaaaaaaaaa");
     let mut conversations = loaded_conversations(&registration, &["selected"]);
     for id in 0..1000 {

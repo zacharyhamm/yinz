@@ -9,7 +9,7 @@ struct Installation {
 
 impl Installation {
     fn new(existing_builtins: bool) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
         let source = directory.path().join("release");
         fs::create_dir_all(source.join("plugins/builtins/web/static/vendor")).unwrap();
         fs::write(source.join("yinz"), b"new binary").unwrap();

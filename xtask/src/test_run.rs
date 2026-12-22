@@ -7,6 +7,53 @@ use std::{
 
 pub struct TestRun(Arc<OwnedDir>);
 
+/// Free memory a host must offer before fixtures go there. Containers often provide 64 MiB.
+#[cfg(target_os = "linux")]
+const MEMORY_ROOM: u64 = 4 << 30;
+
+/// A private directory in memory for small fixtures that sync many files, or `None` where the
+/// host has no suitable one. It is leased and reclaimed like the run directory, so a killed test
+/// leaves nothing in memory. Tests reach it through `yinz_test_support::synced_fixture_parent`.
+pub fn memory_dir() -> anyhow::Result<Option<Arc<OwnedDir>>> {
+    #[cfg(target_os = "linux")]
+    {
+        let shared = Path::new("/dev/shm");
+        if !is_roomy_tmpfs(shared) {
+            return Ok(None);
+        }
+        // SAFETY: geteuid has no preconditions.
+        let parent = shared.join(format!("yz-runs-{}", unsafe { libc::geteuid() }));
+        let root = OwnedDir::new(&parent).context("failed to create the in-memory directory")?;
+        root.inherit_lock()
+            .context("failed to pass the in-memory directory's lease to child processes")?;
+        Ok(Some(root))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(None)
+}
+
+/// Whether `path` is a tmpfs with [`MEMORY_ROOM`] free that programs can be run from.
+#[cfg(target_os = "linux")]
+fn is_roomy_tmpfs(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut kind = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    let mut space = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path is NUL-terminated and each buffer holds the structure its call fills.
+    if unsafe { libc::statfs(path.as_ptr(), kind.as_mut_ptr()) } != 0
+        || unsafe { libc::statvfs(path.as_ptr(), space.as_mut_ptr()) } != 0
+    {
+        return false;
+    }
+    // SAFETY: both calls succeeded, so both buffers are filled.
+    let (kind, space) = unsafe { (kind.assume_init(), space.assume_init()) };
+    kind.f_type == libc::TMPFS_MAGIC
+        && space.f_flag & libc::ST_NOEXEC == 0
+        && space.f_bavail.saturating_mul(space.f_frsize) >= MEMORY_ROOM
+}
+
 /// Call in the serial test driver: fixtures and child servers must start with private directories.
 pub fn private_creation_mask() {
     // SAFETY: umask has no memory preconditions; the CLI sets it before launching test processes.

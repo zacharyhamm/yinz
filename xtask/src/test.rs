@@ -15,6 +15,10 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     let run = crate::test_run::TestRun::new()?;
     let _cache_root = sh.push_env(crate::owned_dir::TEST_CACHE_ROOT_ENV, run.path());
     let _tmpdir = sh.push_env("TMPDIR", run.temp_dir());
+    let memory = crate::test_run::memory_dir()?;
+    let _memory = memory
+        .as_ref()
+        .map(|memory| sh.push_env(yinz_test_support::MEMORY_DIR_ENV_VAR, memory.path()));
     let _socket_root = sh.push_env("YINZ_SOCKET_DIR", run.path().join("sockets"));
     let err_context = "failed to run task 'test'";
 

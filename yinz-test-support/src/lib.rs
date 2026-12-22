@@ -137,6 +137,25 @@ pub fn sandbox_fixture_parent_for(temp_dir: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// Environment variable naming the test run's memory-backed directory, which `cargo x test` owns.
+pub const MEMORY_DIR_ENV_VAR: &str = "YINZ_TEST_MEMORY_DIR";
+
+/// Where a test creates a small fixture whose files the code under test syncs many times.
+///
+/// Every sync waits for the disk. On a disk that other builds and tests keep busy one can take
+/// hundreds of milliseconds, so a test that makes 150 of them in sequence outlasts nextest's 60 s
+/// limit without being stuck. `cargo x test` therefore offers a directory in memory where the
+/// host has one, and removes it even if a test is killed. Otherwise this is the ordinary
+/// temporary directory. Not for large files, nor for repositories that a Bubblewrap agent
+/// environment must accept ([`sandbox_fixture_parent`]).
+pub fn synced_fixture_parent() -> PathBuf {
+    synced_fixture_parent_from(std::env::var_os(MEMORY_DIR_ENV_VAR))
+}
+
+fn synced_fixture_parent_from(memory: Option<std::ffi::OsString>) -> PathBuf {
+    memory.map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
 /// Shared state a test can block on until it satisfies a predicate.
 ///
 /// Clone it to share the same underlying state; every clone observes the same value and any

@@ -141,6 +141,9 @@ first attempt.
   `wait_for_settled_render` in `yinz-screen/src/unit/screen_tests/mod.rs`.
   Count renders only when the test controls a batch with a fixed count, and
   explain why scheduling cannot change it in a comment.
+- Create small fixtures that sync many files (databases, update journals) in
+  `yinz_test_support::synced_fixture_parent()`. It is in memory where the host allows it.
+  On a busy disk, 150 syncs in sequence can outlast the 60-second limit.
 - Use `yinz_test_support::write_warm_script` for executable stubs. The first
   execution can take seconds on macOS. Give tests ample time unless timing is
   the behavior under test. Do not convert existing sleeps in bulk.
