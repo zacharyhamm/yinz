@@ -56,33 +56,31 @@ impl Peer {
         Self { receiver, sender }
     }
     fn prepare_update(&mut self, operation: &str) -> SessionMigrationInventory {
-        use yinz_types::session_migration::MigrationPreparation;
-        let prepared = yinz_test_support::Watched::new(None);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(30);
-                loop {
-                    let progress: MigrationPreparation = serde_json::from_value(
-                        self.request(operation, UpdateCommand::PrepareUpdate)
-                            .unwrap(),
-                    )
-                    .unwrap();
-                    if let MigrationPreparation::Ready(inventory) = progress {
-                        *prepared.lock() = Some(inventory);
-                        return;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "preparation did not drain: {progress:?}"
-                    );
-                }
-            });
-            prepared.wait_until(
-                "session preparation to drain pending activity",
-                Duration::from_secs(35),
-                |state| state.clone(),
-            )
-        })
+        settled_session::prepare_update(
+            Instant::now() + Duration::from_secs(30),
+            |command| self.request(operation, command).unwrap(),
+            |_| {},
+        )
+    }
+    /// Wait until the session has no startup, restart or layout pending. Call this before the
+    /// first transfer request after creating the session or opening a pane.
+    pub(super) fn settle(&mut self) {
+        let operation = uuid::Uuid::new_v4().to_string();
+        settled_session::settle(
+            Instant::now() + Duration::from_secs(30),
+            |command| self.request(&operation, command).unwrap(),
+            |_| {},
+        );
+    }
+    /// `PrepareMigration` on a settled session. The command itself never waits: it refuses while
+    /// anything is pending.
+    fn prepare_migration(&mut self, operation: &str) -> SessionMigrationInventory {
+        self.settle();
+        serde_json::from_value(
+            self.request(operation, UpdateCommand::PrepareMigration)
+                .unwrap(),
+        )
+        .unwrap()
     }
     fn request(
         &mut self,
@@ -560,12 +558,7 @@ fn migration_with_web(rollback: bool, web: bool) {
             "usable-after-rollback\n",
         ]);
         assert_terminal_output(&session, pane, "usable-after-rollback");
-        let restored: SessionMigrationInventory = serde_json::from_value(
-            source
-                .request(&operation, UpdateCommand::PrepareMigration)
-                .unwrap(),
-        )
-        .unwrap();
+        let restored: SessionMigrationInventory = source.prepare_migration(&operation);
         assert_eq!(restored.tabs.len(), 2);
         let destination_pid = destination
             .request(&operation, UpdateCommand::Inventory)
@@ -609,12 +602,7 @@ fn migration_with_web(rollback: bool, web: bool) {
         bindings.assert_preserved(&session);
         assert_alive(&pids);
         assert_terminal_output(&session, mapping.panes[0].1, "ordered-update-tail");
-        let after: SessionMigrationInventory = serde_json::from_value(
-            destination
-                .request(&operation, UpdateCommand::PrepareMigration)
-                .unwrap(),
-        )
-        .unwrap();
+        let after: SessionMigrationInventory = destination.prepare_migration(&operation);
         assert_eq!(
             after
                 .tabs
@@ -648,6 +636,7 @@ fn live_update_retries_partial_source_readoption_after_transient_supervisor_fail
     let (session, pids) = setup();
     let operation = uuid::Uuid::new_v4().to_string();
     let mut source = Peer::connect(&session.socket());
+    source.settle();
     let path = session.0.path().join("snapshot.json");
     source
         .request(
@@ -683,12 +672,7 @@ fn live_update_retries_partial_source_readoption_after_transient_supervisor_fail
         .request(&operation, UpdateCommand::FinishMigration)
         .unwrap();
     assert_alive(&pids);
-    let restored: SessionMigrationInventory = serde_json::from_value(
-        source
-            .request(&operation, UpdateCommand::PrepareMigration)
-            .unwrap(),
-    )
-    .unwrap();
+    let restored: SessionMigrationInventory = source.prepare_migration(&operation);
     assert_eq!(restored.tabs.len(), 2);
 }
 
@@ -722,12 +706,7 @@ fn live_update_preserves_sparse_terminal_identities_and_next_allocation() {
             .unwrap(),
     )
     .unwrap();
-    let before: SessionMigrationInventory = serde_json::from_value(
-        source
-            .request(&operation, UpdateCommand::PrepareMigration)
-            .unwrap(),
-    )
-    .unwrap();
+    let before: SessionMigrationInventory = source.prepare_migration(&operation);
     let panes: Vec<_> = before
         .tabs
         .iter()
@@ -790,12 +769,7 @@ fn live_update_preserves_sparse_terminal_identities_and_next_allocation() {
         .unwrap();
     assert_alive(&pids[1..]);
     session.success(&["--session", NAME, "run", "--", "/bin/cat"]);
-    let after: SessionMigrationInventory = serde_json::from_value(
-        destination
-            .request(&operation, UpdateCommand::PrepareMigration)
-            .unwrap(),
-    )
-    .unwrap();
+    let after: SessionMigrationInventory = destination.prepare_migration(&operation);
     assert!(after
         .tabs
         .iter()
@@ -838,6 +812,7 @@ fn retired_source_duplicate_update_returns_the_original_active_operation() {
         .unwrap();
     coordinator.lock().unwrap();
     let mut source = Peer::connect(&session.socket());
+    source.settle();
     let snapshot = directory.join("snapshot.json");
     source
         .request(
@@ -1160,9 +1135,7 @@ fn live_update_preserves_layout_defaults_for_new_tabs() {
             .unwrap(),
     )
     .unwrap();
-    source
-        .request(&operation, UpdateCommand::PrepareMigration)
-        .unwrap();
+    source.prepare_migration(&operation);
     let snapshot = session.0.path().join("layout-snapshot.json");
     source
         .request(
@@ -1285,9 +1258,7 @@ fn live_update_carries_theme_directory_themes_to_the_replacement() {
     );
     fs::remove_file(&theme_file).unwrap();
 
-    source
-        .request(&operation, UpdateCommand::PrepareMigration)
-        .unwrap();
+    source.prepare_migration(&operation);
     let snapshot = session.0.path().join("theme-snapshot.json");
     source
         .request(

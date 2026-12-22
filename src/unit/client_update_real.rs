@@ -60,6 +60,9 @@ mod plugin_recovery;
 #[path = "real_fixture.rs"]
 mod real_fixture;
 
+#[path = "settled_session.rs"]
+mod settled_session;
+
 #[cfg(target_os = "linux")]
 #[path = "sequential_update_ssh.rs"]
 mod sequential_ssh;
@@ -1998,6 +2001,113 @@ fn source_fixture_release(fixture: &Fixture, operation: &str) -> crate::update::
         tag_name: yinz_runtime::consts::VERSION.into(),
         assets: vec![],
     }
+}
+
+/// A loaded machine can take a while to finish a pane's startup, and a transfer requested before
+/// then is refused. Here a wrapper in place of the server's executable holds one supervisor back
+/// until the wait has seen the pending work, so the refusal and the wait do not depend on timing.
+/// Only two requests pass before the release, well inside the 5 s a supervisor has to answer.
+#[test]
+fn settling_waits_for_a_held_terminal_startup_that_a_direct_request_refuses() {
+    use yinz_types::{
+        input::actions::Action, internal_ids::TabId, session_migration::PreparationWork,
+    };
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.root.path().join("config.kdl"),
+        "detachable_panes true\nload_plugins clear-defaults=true\n",
+    )
+    .unwrap();
+    fixture.start();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut peer = Peer::connect(&fixture.socket());
+    settled_session::settle(
+        Instant::now() + TIMEOUT,
+        |command| peer.request(&operation, command).unwrap(),
+        |_| {},
+    );
+
+    let release = fixture.root.path().join("release-startup");
+    nix::unistd::mkfifo(
+        &release,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    // Holding both ends keeps the wrapper's open and the write below from blocking.
+    let mut gate = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&release)
+        .unwrap();
+    let held = fixture.root.path().join("startup-held");
+    let executable = fixture.binary.with_file_name("yinz-behind-wrapper");
+    fs::rename(&fixture.binary, &executable).unwrap();
+    yinz_test_support::write_warm_script(
+        &fixture.binary,
+        &format!(
+            ": > '{}'\nIFS= read -r release < '{}'\nexec '{}' \"$@\"",
+            held.display(),
+            release.display(),
+            executable.display()
+        ),
+    );
+    // Routing this action may itself wait for the pane, so it has a connection of its own.
+    let mut opener = Peer::connect(&fixture.socket());
+    opener
+        .sender
+        .send_client_msg(ClientToServerMsg::Action {
+            action: Action::NewTiledPane {
+                direction: None,
+                command: None,
+                pane_name: None,
+                near_current_pane: false,
+                no_focus: true,
+                borderless: None,
+                tab_id: Some(TabId::new(0)),
+            },
+            terminal_id: None,
+            client_id: None,
+            is_cli_client: true,
+        })
+        .unwrap();
+    let started = Instant::now();
+    while !held.exists() {
+        assert!(started.elapsed() < TIMEOUT, "no supervisor was started");
+        // The wrapper has no other way to report; poll without spinning.
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+
+    let refused = peer
+        .request(&operation, SessionCommand::PrepareMigration)
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        "terminal startup, restart, or tab adoption is still pending; retry once it finishes"
+    );
+    let mut reported = Vec::new();
+    settled_session::settle(
+        Instant::now() + TIMEOUT,
+        |command| peer.request(&operation, command).unwrap(),
+        |work| {
+            if reported.is_empty() {
+                gate.write_all(b"continue\n").unwrap();
+            }
+            reported.push(work.to_vec());
+        },
+    );
+    assert_eq!(
+        reported.first(),
+        Some(&vec![PreparationWork::TerminalPlacement]),
+        "{reported:?}"
+    );
+    let inventory: yinz_types::session_migration::SessionMigrationInventory =
+        serde_json::from_value(
+            peer.request(&operation, SessionCommand::PrepareMigration)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(inventory.tabs[0].panes.len(), 2, "{inventory:?}");
+    fs::rename(&executable, &fixture.binary).unwrap();
 }
 
 #[test]

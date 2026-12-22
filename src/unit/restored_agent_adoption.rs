@@ -99,6 +99,13 @@ fn production_observer_after_claude_adoption() {
         peer.receiver.recv_server_msg_until(deadline),
         IpcRecv::Msg(ServerToClientMsg::AgentReportAccepted { .. }, _)
     ));
+    // The pane's command can run before its startup is recorded, and the destination's layout may
+    // still be starting. Either could refuse the transfer. These connections are separate, so
+    // the report's connection sees nothing but its own replies.
+    let destination = session.socket().with_file_name("observer-dest");
+    for socket in [session.socket(), destination] {
+        super::session_update_real::Peer::connect(&socket).settle();
+    }
     session.success(&[
         "--session",
         NAME,

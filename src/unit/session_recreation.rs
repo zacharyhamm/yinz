@@ -29,6 +29,9 @@ mod session_update_real;
 #[path = "real_fixture.rs"]
 mod real_fixture;
 
+#[path = "settled_session.rs"]
+mod settled_session;
+
 struct Session(real_fixture::RealFixture);
 impl Session {
     fn new() -> Self {

@@ -46,6 +46,13 @@ fn cold_recovery_worker() {
         route: Route::Server,
         state: "prepared".into(),
     });
+    // Only the first pane's output has been seen; the second may still be starting.
+    let settling = uuid::Uuid::new_v4().to_string();
+    settled_session::settle(
+        Instant::now() + TIMEOUT,
+        |command| source.request(&settling, command).unwrap(),
+        |_| {},
+    );
     store.journal.migration = Some(
         serde_json::from_value(
             source
@@ -169,16 +176,21 @@ fn cold_recovery(uncertain_adoption: bool) {
     fixture.start();
     let initial = Attached::start(&fixture);
     initial.wait_for("READY-first");
-    let pids: Vec<i32> = ["first-input.pid", "second-input.pid"]
-        .iter()
-        .map(|name| {
-            fs::read_to_string(fixture.root.path().join(name))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap()
-        })
-        .collect();
+    // The second pane is in a hidden tab, so its script can still be on its way to writing this
+    // file, which has no notification to wait on.
+    let started = Instant::now();
+    let pids = ["first-input.pid", "second-input.pid"].map(|name| loop {
+        let written = fs::read_to_string(fixture.root.path().join(name));
+        if let Some(pid) = written
+            .as_ref()
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+        {
+            break pid;
+        }
+        assert!(started.elapsed() < TIMEOUT, "{name}: {written:?}");
+        std::thread::park_timeout(Duration::from_millis(10));
+    });
     let operation = uuid::Uuid::new_v4().to_string();
     let old_inode = fs::metadata(&fixture.binary).unwrap().ino();
     fixture.prepare(&operation);
