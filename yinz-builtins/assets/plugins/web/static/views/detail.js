@@ -34,6 +34,8 @@ import { Inspector, InspectorSkip, InspectorToggle } from './inspector.js';
 
 const KIND_LABELS = { prompt: 'You', message: 'Agent', result: 'Result', plan: 'Plan', question: 'Question', step: 'Step', summary: 'Summary', tool_call: 'Tool call', tool_result: 'Tool result', tools: 'Tools' };
 const PEER_HANDOFF_MS = 10000;
+// An answer card showing less than this many pixels counts as out of view.
+const ANSWER_EDGE = 48;
 
 // Keyed by live identity and run. Capture the link before ServerHtml replaces
 // its descendants, and restore it only if the refreshed header has one match.
@@ -119,7 +121,8 @@ function QuestionForm({ group, draft, changeDraft, submit, stale }) {
     if (!busy && !done && !stale) submit(draft);
   }
   if (done) return html`<p role="status">Answer submitted.</p>`;
-  return html`<form class="question-form timeline-item" onSubmit=${send}>
+  return html`<form class="question-form timeline-item" onSubmit=${send} tabindex="-1" data-answer-card
+    aria-label="Question from the agent">
     ${group.questions.map((q, i) => {
       const answer = answers[i];
       const type = q.multiple ? 'checkbox' : 'radio';
@@ -147,13 +150,26 @@ function escapeBidiControls(text) {
   return (text ?? '').replace(/\p{Bidi_Control}/gu, ch => '\\u' + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0'));
 }
 
-function PermissionCard({ permission, draft, submit, stale }) {
+/** The shell command inside a tool permission's JSON preview, or null. */
+function permissionCommand(permission) {
+  try {
+    const command = JSON.parse(permission.input_preview)?.command;
+    return typeof command === 'string' && command.trim() ? command : null;
+  } catch {
+    return null; // A long preview is truncated, so it is no longer JSON.
+  }
+}
+
+function PermissionCard({ permission, draft, submit, stale, desktop }) {
   const plan = permission.kind === 'plan';
+  // The command leads on desktop. The full arguments always follow it.
+  const command = desktop && !plan ? permissionCommand(permission) : null;
   const busy = draft.phase === 'sending';
   stale ||= draft.phase === 'checking';
   if (draft.phase === 'submitted') return html`<p role="status">Decision submitted.</p>`;
-  return html`<section class="permission-card timeline-item" aria-labelledby="permission-heading">
+  return html`<section class="permission-card timeline-item" aria-labelledby="permission-heading" tabindex="-1" data-answer-card>
     <h3 id="permission-heading">${plan ? 'Review Claude’s plan' : `Allow Claude to use ${escapeBidiControls(permission.name)}?`}</h3>
+    ${command ? html`<code class="permission-command">${escapeBidiControls(command)}</code>` : null}
     <pre>${escapeBidiControls(plan ? permission.plan : permission.input_preview)}</pre>
     ${stale || busy ? html`<p role="status">${busy ? 'Submitting…' : 'Checking whether this request is still open…'}</p>` : null}
     <div class="permission-actions">
@@ -198,16 +214,20 @@ function TimelineItem({ item, onTools, onEvent, active = false, blocked = false 
  * the first visible item is kept in place (prepends, group splits, reader close)
  * and a "New messages" control appears.
  */
-function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false }) {
+function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, desktop = false, answerFocus = null }) {
   const group = live?.pending_question;
   const permission = live?.pending_permission;
   const ref = useRef(null);
   const [fresh, setFresh] = useState(false);
+  const [answerHidden, setAnswerHidden] = useState(false);
   const lastKey = useRef(memory.lastKey);
   const capture = useCallback((el) => {
     memory.atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
     if (memory.atBottom) setFresh(false);
     const top = el.scrollTop;
+    const card = el.querySelector('[data-answer-card]');
+    setAnswerHidden(!!card && (card.offsetTop > top + el.clientHeight - ANSWER_EDGE
+      || card.offsetTop + card.offsetHeight < top + ANSWER_EDGE));
     memory.anchor = null;
     for (const node of el.querySelectorAll('[data-key]')) {
       if (node.offsetTop + node.offsetHeight > top) {
@@ -233,7 +253,9 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
     lastKey.current = last;
     memory.lastKey = last;
   }, [items]);
-  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}|${!!onRespondInTerminal}|${pendingPrompt(live)?.token || ''}`, beforeResize);
+  // The draft mounts the answer card one render after its prompt arrives, so its
+  // key, not the prompt's token, tells a pinned timeline that it grew.
+  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}|${!!onRespondInTerminal}|${draft?.key || ''}`, beforeResize);
   // Replace the matching tail preview while the provider request owns the form.
   const preview = group?.questions.map(q => [q.header !== q.question && q.header, q.question,
     ...q.options.map(option => '- ' + option.label)].filter(Boolean).join('\n')).join('\n\n');
@@ -247,6 +269,31 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
     memory.atBottom = true;
     setFresh(false);
   };
+  // Bring the card into view and focus it as a whole: no answer is preselected.
+  const toAnswer = () => {
+    const el = ref.current;
+    const card = el?.querySelector('[data-answer-card]');
+    if (!card) return;
+    const bottom = card.offsetTop + card.offsetHeight + 8 - el.clientHeight;
+    el.scrollTop = Math.min(card.offsetTop - 8, bottom);
+    card.focus({ preventScroll: true });
+  };
+  // Term's Answer in Timeline lands here once this Timeline has mounted.
+  useLayoutEffect(() => {
+    if (!answerFocus?.current) return;
+    answerFocus.current = false;
+    toAnswer();
+  });
+  // Scrolling to the card or answering elsewhere removes Needs your answer. Its
+  // focus moves to the card, or to the selected view once nothing is waiting.
+  // A submitted answer removes the card before the next poll closes the prompt.
+  const answerButton = desktop && answerHidden && !!draft && draft.phase !== 'submitted';
+  const answerButtonHadFocus = document.activeElement?.id === 'timeline-answer';
+  useLayoutEffect(() => {
+    if (answerButton || !answerButtonHadFocus || document.activeElement !== document.body) return;
+    (ref.current?.querySelector('[data-answer-card]')
+      ?? document.querySelector('.detail-header [role="tab"][aria-selected="true"]'))?.focus({ preventScroll: true });
+  }, [answerButton]);
   return html`<div class="timeline-wrap">
     <div class="timeline-scroll" ref=${ref} onScroll=${measure} id="timeline" aria-live="off">
       ${earlier ? html`<div class="timeline-earlier"><button type="button" class="button" id="timeline-earlier" disabled=${loadingEarlier}
@@ -257,7 +304,7 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
         active=${readsItem(activeReader, item)} blocked=${readerBlocked} />`)}
       ${form}
       ${permission && draft ? html`<${PermissionCard} key=${draft.key} permission=${permission.permission}
-        draft=${draft} submit=${submit} stale=${stale || live.question_unavailable} />` : null}
+        draft=${draft} submit=${submit} stale=${stale || live.question_unavailable} desktop=${desktop} />` : null}
       ${onRespondInTerminal ? html`<div class="timeline-response">
         <button type="button" class="button" onClick=${onRespondInTerminal}>Respond in terminal</button>
       </div>` : null}
@@ -265,7 +312,8 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
         <span class="timeline-spinner" aria-hidden="true"></span>Waiting for agent…
       ` : null}</div>
     </div>
-    ${fresh ? html`<button type="button" class="new-messages" id="timeline-new" onClick=${toBottom}>↓ New messages</button>` : null}
+    ${answerButton ? html`<button type="button" class="new-messages new-messages-answer" id="timeline-answer" onClick=${toAnswer}>Needs your answer</button>`
+    : fresh ? html`<button type="button" class="new-messages" id="timeline-new" onClick=${toBottom}>↓ New messages</button>` : null}
   </div>`;
 }
 
@@ -696,7 +744,7 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null, reportBusy, onEditStart }) {
+export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null, reportBusy, onEditStart, waiting = 0, listJump = null }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   const overflowButton = useRef(null);
@@ -713,6 +761,12 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     // A Timeline opened from a section replaced the control that opened it.
     const fromSection = !implicit && route.navigation?.from === 'section' && !focusedNavigations.has(route.navigation);
     if (fromSection) focusedNavigations.add(route.navigation);
+    // A desktop Next keeps focus on the card it opened, for its quick keys.
+    const jump = listJump?.current;
+    if (!implicit && jump && (jump.hash === window.location.hash || jump.entry === route.entry)) {
+      listJump.current = { entry: route.entry };
+      return;
+    }
     if (!implicit && (fromSection || document.activeElement?.closest('.agent-card'))) pane.current.focus({ preventScroll: true });
   }, [implicit]);
   const scoped = isPeerDetail(route.id);
@@ -1385,8 +1439,10 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     : scoped ? 'Peer agent' : route.id;
   const title = paneTitle(live, name);
   useEffect(() => {
-    if (!implicit) document.title = `${title} · ${env.config.title}`;
-  }, [title, implicit]);
+    // The desktop window keeps its attention count while an agent is open.
+    const count = tier === 'desktop' && waiting > 0 ? `(${waiting}) ` : '';
+    if (!implicit) document.title = `${count}${title} · ${env.config.title}`;
+  }, [title, implicit, tier, waiting]);
 
   // Return through history when the entry behind this one is the app's; otherwise
   // replace this entry with the list rather than adding one.
@@ -1530,6 +1586,22 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     if (terminal) terminal.focus();
     else setTab('term');
   }
+  // A waiting agent opens on Term, but its web answer controls are in Timeline.
+  const answerFocus = useRef(false);
+  const answerable = tier === 'desktop' && centerTab === 'term' && !!group && questionDraft?.phase !== 'submitted';
+  const answerText = !answerable ? null : !live.pending_permission ? 'The agent has a question for you.'
+    : group.permission.kind === 'plan' ? 'Claude’s plan is ready for review.'
+    : `Claude asks to use ${escapeBidiControls(group.permission.name)}.`;
+  const answerHadFocus = document.activeElement?.id === 'answer-in-timeline';
+  useLayoutEffect(() => {
+    if (!answerable && answerHadFocus && document.activeElement === document.body) {
+      document.getElementById(`tab-${centerTab}`)?.focus({ preventScroll: true });
+    }
+  }, [answerable]);
+  function answerInTimeline() {
+    answerFocus.current = true;
+    setTab('timeline');
+  }
   const rejectionOf = (task) => taskRejection?.task === task ? taskRejection : null;
   const taskTitle = (task) => {
     if (task.type === 'move') return 'Move agent';
@@ -1635,6 +1707,10 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
         actions=${html`<button type="button" class="link-button" onClick=${refreshTarget}>Retry</button>`}>${freshnessText(lookup, now)}<//>` : null}
       ${usesList && !listRow ? html`<${Banner} id="banner-no-run" tone="info">${listRows ? 'This agent is not running.' : 'Looking for this agent…'}<//>` : null}
     </div>
+    ${answerable ? html`<div class="answer-bar" id="answer-bar">
+      <span class="answer-bar-text" role="status">${answerText}</span>
+      <button type="button" class="button" id="answer-in-timeline" onClick=${answerInTimeline}>Answer in Timeline</button>
+    </div>` : null}
     <div class=${cx('detail-body', stale && 'is-stale')}>
       <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`}
         class=${cx('panel', centerTab === 'split' && 'panel-split')} ref=${centerPanel}>
@@ -1642,7 +1718,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
           earlier=${store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
           onRespondInTerminal=${needsTerminal ? respondInTerminal : null}
           onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)}
-          activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked} />` : null}
+          activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked}
+          desktop=${tier === 'desktop'} answerFocus=${answerFocus} />` : null}
         ${termShown ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
           target=${currentRef} onTargetGone=${onTargetGone} onAllKeys=${inspector ? () => openInspectorTab('keys') : null}
           allKeysShown=${keysShown} allKeysBlocked=${tabsBlocked} />`
@@ -1654,7 +1731,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       ${!scoped ? html`<${StaleSubmissions} env=${env} agentId=${route.id} current=${currentRef} canPrompt=${actions && !!live.can_prompt} />` : null}
       <${Composer} env=${env} live=${live} target=${currentRef} enabled=${actions}
         onTargetChanged=${(state) => state === 'incompatible' ? onTargetGone() : refreshTarget()}
-        inspectorPrompts=${inspectorPrompts} onPromptsSheet=${setPromptsSheet} />
+        desktop=${tier === 'desktop'} inspectorPrompts=${inspectorPrompts} onPromptsSheet=${setPromptsSheet} />
     </footer>` : null}
     ${((route.bind && !scoped && !live) || scopedRecovery) ? html`<${StaleSubmissions} env=${env}
       agentId=${route.id} scoped=${recoverScoped} dock=${true} />` : null}

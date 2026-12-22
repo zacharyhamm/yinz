@@ -961,8 +961,8 @@ async function noHorizontalOverflow(page, where) {
   check(r.sw <= r.cw && r.bw <= r.cw, `${where}: horizontal overflow (scrollWidth ${r.sw}/${r.bw} > clientWidth ${r.cw})`);
 }
 
-async function touchTargets(page, where, scope = 'html') {
-  const bad = await page.evaluate((scope) => {
+async function touchTargets(page, where, scope = 'html', min = 44) {
+  const bad = await page.evaluate(({ scope, min }) => {
     const out = [];
     const name = (el) => el.id ? `#${el.id}` : `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}${el.dataset.key ? `[${el.dataset.key}]` : ''}`;
     for (const el of document.querySelector(scope).querySelectorAll('button, a.button, [role=tab], input[type=checkbox]')) {
@@ -973,14 +973,14 @@ async function touchTargets(page, where, scope = 'html') {
         const label = el.closest('label') || (el.id && document.querySelector(`label[for="${el.id}"]`));
         if (label) r = label.getBoundingClientRect();
       }
-      if (r.height < 44 || r.width < 44) out.push(`${name(el)} ${Math.round(r.width)}x${Math.round(r.height)}`);
+      if (r.height < min || r.width < min) out.push(`${name(el)} ${Math.round(r.width)}x${Math.round(r.height)}`);
     }
     for (const card of document.querySelectorAll('li.agent-card')) {
       const h = card.getBoundingClientRect().height;
       if (h < 56) out.push(`agent card ${card.dataset.agentId} height ${Math.round(h)}`);
     }
     return out;
-  }, scope);
+  }, { scope, min });
   check(!bad.length, `${where}: touch targets too small: ${bad.join(', ')}`);
 }
 
@@ -2581,7 +2581,9 @@ async function workbenchResizeCardFocus(open) {
     await until('Next focuses the waiting card at the bottom of the viewport', () => card.evaluate((el) =>
       el === document.activeElement && Math.abs(el.getBoundingClientRect().bottom - window.innerHeight) <= 1));
   }
-  await activateNext();
+  // A desktop Next would open the agent, and a phone shows no list beside it.
+  await card.focus();
+  await until('the waiting card is focused and visible', () => focusedListCardVisible(card));
   await page.setViewportSize({ width: 1099, height: 720 });
   await page.locator('.split-view #list-header').waitFor();
   await until('the focused card stays visible in split', () => focusedListCardVisible(card));
@@ -5986,13 +5988,14 @@ async function workbenchCommands(open, coarse) {
   await workbenchGeometry(page, 1280, false, { confirm: true });
   await page.getByRole('button', { name: 'Cancel' }).click();
   const next = page.locator('#list-next-waiting');
-  for (const target of [first, second, local]) {
+  // The preview already shows the first waiting agent.
+  for (const target of [second, local, first]) {
     await next.focus();
     await page.keyboard.press('Enter');
     const card = page.locator(`${cardSelector(target.id)} .agent-open-area`);
     await until(`global Next reveals ${target.id}`, () => focusedListCardVisible(card));
+    await expectSelection(page, target, 'term');
   }
-  check(hashOf(page) === groupRoute(fx.session, 0), 'global Next did not switch to the local group');
   await switchGroup(page, 'reviews', 4);
   await page.setViewportSize({ width: 1100, height: 720 });
   await pauseClock(context, page);
@@ -6012,9 +6015,10 @@ async function workbenchCommands(open, coarse) {
     check(await activeId(page) === id, `keyboard focus did not advance to ${id}`);
   }
   await page.keyboard.press('Enter');
-  const nextCard = page.locator(`${cardSelector(first.id)} .agent-open-area`);
+  const nextCard = page.locator(`${cardSelector(second.id)} .agent-open-area`);
   await until('Next exposes the focused waiting card beneath the status disclosure', () => focusedListCardVisible(nextCard, true));
-  check(!await exists(page, '#workbench-metadata') && hashOf(page) === groupRoute('reviews', 4),
+  await expectSelection(page, second, 'term');
+  check(!await exists(page, '#workbench-metadata') && await page.getAttribute('.list-page', 'data-list-group') === JSON.stringify(['reviews', 4]),
     'same-group Next left the status disclosure open or changed the group');
   await domClick(page, '#logout-all');
   await workbenchGeometry(page, 1100, false, { confirm: true });
@@ -6614,13 +6618,13 @@ async function workbenchSiri(open) {
   await page.keyboard.press('Escape');
   await until('one Escape cancelled the Move task', async () => !await exists(page, '#task-move') && await activeId(page) === 'toolbar-move');
   await setInspector(page, false);
-  // The Siri popover covers the right of the center tablist (Term and Split);
-  // show Term first, then click a point of the Timeline tab it leaves uncovered.
-  await page.click('#tab-term');
-  await page.locator('#panel-term').waitFor();
+  // The Siri popover covers the left of the center tablist; show Timeline first,
+  // then click a point of the Term tab it leaves uncovered.
+  await page.click('#tab-timeline');
+  await page.locator('#panel-timeline').waitFor();
   await siri.click();
   const uncovered = await page.evaluate(() => {
-    const tab = document.getElementById('tab-timeline');
+    const tab = document.getElementById('tab-term');
     const box = tab.getBoundingClientRect();
     const y = box.top + box.height / 2;
     for (let x = box.left + 6; x < box.right - 6; x += 4) {
@@ -6628,10 +6632,10 @@ async function workbenchSiri(open) {
     }
     return null;
   });
-  check(uncovered, 'the Siri popover covers the whole Timeline tab');
-  await page.click('#tab-timeline', { position: uncovered });
-  await until('outside click closes Siri and opens the clicked detail tab', async () => !await panel.count() && await exists(page, '#panel-timeline'));
-  check(await activeId(page) === 'tab-timeline', 'Siri dismissal stole the outside click focus');
+  check(uncovered, 'the Siri popover covers the whole Term tab');
+  await page.click('#tab-term', { position: uncovered });
+  await until('outside click closes Siri and opens the clicked detail tab', async () => !await panel.count() && await exists(page, '#panel-term'));
+  check(await activeId(page) === 'tab-term', 'Siri dismissal stole the outside click focus');
   await siri.click();
   await page.setViewportSize({ width: 719, height: 720 });
   await page.locator('#detail-back').waitFor();
@@ -7457,7 +7461,8 @@ async function tabGroupsPanelCap(open) {
   const cards = Array.from({ length: 20 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle', { tab_group: home }));
   const others = Array.from({ length: 29 }, (_, i) =>
     row(fx, `live:dev:${60 + i}`, i % 3 ? 'idle' : 'waiting', { tab_group: { id: i + 1, name: `Group ${i + 1}` } }));
-  fx.rows = [waiting, ...cards, ...others];
+  // An idle preview, so Next starts at the group's own waiting agent.
+  fx.rows = [cards[0], waiting, ...cards.slice(1), ...others];
   await openList(page);
   check(await page.locator('#tab-groups-panel .group-link').count() === 30, 'the panel did not list every group');
   const g = await panelLayout(page);
@@ -7812,10 +7817,10 @@ async function composerReachable(page, where) {
   }), `${where}: the composer cannot be scrolled into view`);
 }
 
-async function toolbarFit(page, where) {
+async function toolbarFit(page, where, min = 44) {
   await noHorizontalOverflow(page, where);
   await noClippedControls(page, where);
-  await touchTargets(page, where, '.action-bar');
+  await touchTargets(page, where, '.action-bar', min);
   await headerClear(page, where);
 }
 
@@ -8312,7 +8317,9 @@ async function actionToolbarFits(open, enlarged = false) {
     await until('toolbar at the new size', () => exists(page, '.action-toolbar'));
     await nextFrame(page);
     const where = `${width}x${height}${enlarged ? ' enlarged text' : ''}`;
-    await toolbarFit(page, where);
+    // The desktop header is compact with a mouse.
+    const min = width >= 1100 ? 32 : 44;
+    await toolbarFit(page, where, min);
     const rows = await toolbarRows(page);
     if (!enlarged && width === 1024) check(rows === 1, `${where}: the idle toolbar has ${rows} rows, not one`);
     if (!enlarged && width === 720) check(rows === 2, `${where}: the idle toolbar has ${rows} rows, not two`);
@@ -8322,19 +8329,19 @@ async function actionToolbarFits(open, enlarged = false) {
     await page.click('#toolbar-interrupt');
     await page.locator('#toolbar-interrupt-confirm').waitFor();
     await nextFrame(page);
-    await toolbarFit(page, `${where} armed`);
+    await toolbarFit(page, `${where} armed`, min);
     await page.click('#toolbar-interrupt-cancel');
     await page.click('#toolbar-fork');
     await page.locator('#toolbar-fork-strip [data-provider]').first().waitFor();
     await nextFrame(page);
-    await toolbarFit(page, `${where} Fork strip`);
+    await toolbarFit(page, `${where} Fork strip`, min);
     await page.click('#toolbar-fork-cancel');
     fx.fail.set('/api/agent/launch-choices', { mode: 'reply', times: 1, status: 503,
       body: { error: { code: 'unavailable', message: 'Provider choices are unavailable while the server restarts.' } } });
     await page.click('#toolbar-fork');
     await page.locator('#toolbar-fork-retry').waitFor();
     await nextFrame(page);
-    await toolbarFit(page, `${where} Fork error`);
+    await toolbarFit(page, `${where} Fork error`, min);
     await page.click('#toolbar-fork-cancel');
   }
   if (!enlarged) {
@@ -8856,7 +8863,7 @@ async function rightInspectorDrawer(open) {
     check(await activeId(page) === 'inspector-skip', `${at}: Tab from the toggle did not reach Go to inspector`);
     check(await page.locator('#inspector-skip').evaluate((el) => {
       const r = el.getBoundingClientRect();
-      return r.width >= 44 && r.height >= 44 && el.textContent === 'Go to inspector';
+      return r.width >= 44 && r.height >= 32 && el.textContent === 'Go to inspector';
     }), `${at}: Go to inspector is not a visible control while focused`);
     await step(`${at} Go to inspector`);
     await noClippedControls(page, `${at} Go to inspector`);
@@ -11392,6 +11399,524 @@ async function desktopWorkbenchSmoke(open) {
   }
 }
 
+// ---------------------------------------------------------------------------------------
+// Desktop experience: selection and command colors, Next, waiting agents, the reading
+// column and answering (1100 px and wider).
+
+const cardLink = (page, id) => page.locator(`${cardSelector(id)} .agent-open-area`);
+const styleOf = (page, sel, ...names) => page.evaluate(([s, names]) => {
+  const cs = getComputedStyle(document.querySelector(s));
+  return names.map((name) => cs[name]);
+}, [sel, names]);
+const ACCENT = 'rgb(57, 255, 20)';
+const WAITING = 'rgb(251, 191, 36)';
+
+async function desktopUxColors(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const other = { tab_group: { id: 1, name: 'Other' } };
+  fx.rows = [row(fx, AGENT_ID, 'waiting'), row(fx, 'live:dev:8', 'busy'), row(fx, 'live:dev:9', 'idle', other)];
+  await openList(page);
+  await expectSelection(page, fx.rows[0], 'term');
+  await expectInspector(page, true);
+  for (const sel of ['#tab-term', '#list-filter-all', '#tab-groups-panel .group-link[aria-current="page"]', '#inspector-toggle', '#inspector-tab-info']) {
+    check((await styleOf(page, sel, 'backgroundColor'))[0] !== ACCENT, `${sel}: selection uses the primary action's solid accent`);
+  }
+  check((await styleOf(page, '#start-agent', 'backgroundColor'))[0] === ACCENT, 'Start agent lost its primary color');
+  check((await styleOf(page, '#toolbar-close', 'backgroundColor'))[0] === 'rgba(0, 0, 0, 0)', 'Close is a solid block before its confirmation');
+
+  const box = (sel) => page.locator(sel).first().evaluate((el) => JSON.stringify(el.getBoundingClientRect()));
+  for (const [sel, painted] of [
+    [`${cardSelector('live:dev:8')} .agent-open-area`, cardSelector('live:dev:8')],
+    ['#tab-timeline'], [`${cardSelector(AGENT_ID)} .quick-key`], ['#tab-groups-panel .group-link:not([aria-current])'],
+    ['#list-refresh'], ['#toolbar-close'],
+  ]) {
+    const target = painted ?? sel;
+    await page.mouse.move(640, 799);
+    const [before] = await styleOf(page, target, 'backgroundColor');
+    const [geometry, border] = [await box(target), (await styleOf(page, target, 'borderLeftColor'))[0]];
+    await page.hover(sel);
+    check((await styleOf(page, target, 'backgroundColor'))[0] !== before, `${target}: no pointer feedback`);
+    check(await box(target) === geometry, `${target}: hover moved or resized the control`);
+    if (painted) check((await styleOf(page, target, 'borderLeftColor'))[0] === border, 'hover hid the card state color');
+  }
+  await page.mouse.move(640, 799);
+
+  // The everyday commands sit above the list, the account commands at the far right.
+  const edges = await page.evaluate(() => {
+    const rect = (sel) => document.querySelector(sel).getBoundingClientRect();
+    return { next: rect('#list-next-waiting').left, list: rect('.list-page').right, all: rect('#logout-all').right, bar: rect('#workbench-bar').right };
+  });
+  check(edges.next < edges.list && edges.bar - edges.all < 24, `command bar groups: ${JSON.stringify(edges)}`);
+  const start = await box('#start-agent');
+  await page.focus('#logout-all');
+  await page.keyboard.press('Enter');
+  await page.locator('.workbench-confirm').waitFor();
+  check(await box('#start-agent') === start, 'the log-out confirmation moved the everyday commands');
+  await page.keyboard.press('Escape');
+
+  await cardLink(page, 'live:dev:8').focus();
+  await page.keyboard.press('Enter');
+  await until('Enter on a card focuses the detail', () => page.evaluate(() => document.activeElement?.matches('.detail-page')));
+  const [offset, width] = await styleOf(page, '.detail-page', 'outlineOffset', 'outlineWidth');
+  check(offset === '-3px' && width === '3px', `the detail focus ring would be clipped: ${width} at ${offset}`);
+  await detailContrast(page, 'desktop colors');
+  await detailContrast(page, 'desktop inspector colors', '#detail-inspector');
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await nextFrame(page);
+  await desktopCheck(page, '1100px command bar');
+}
+
+async function desktopUxNext(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const home = { tab_group: { id: 0, name: 'Home' } };
+  const busy = row(fx, 'live:dev:8', 'busy', home);
+  const first = row(fx, AGENT_ID, 'waiting', home);
+  const second = row(fx, 'live:dev:10', 'waiting', home);
+  const elsewhere = row(fx, 'live:dev:11', 'waiting', { tab_group: { id: 1, name: 'Elsewhere' } });
+  fx.rows = [busy, first, second, elsewhere];
+  await openList(page);
+  await expectSelection(page, busy, 'timeline');
+  const opens = async (agent, what) => {
+    await expectSelection(page, agent, 'term');
+    check(hashOf(page).startsWith(`#/a/${encodeURIComponent(agent.id)}`), `${what}: the agent was not opened`);
+    await until(`${what}: focus on the opened card`, () => focusedListCardVisible(cardLink(page, agent.id)));
+  };
+  // A mouse press, whose focus alone draws nothing.
+  await page.click('#list-next-waiting');
+  await opens(first, 'first Next');
+  check((await page.title()).startsWith('(3) ['), `an open agent hid the attention count: ${await page.title()}`);
+  await page.fill('#composer-input', 'Draft for the first agent');
+  await page.click('#list-next-waiting');
+  await opens(second, 'second Next');
+  check(await valueOf(page, '#composer-input') === '', 'the draft followed Next to another agent');
+  await page.click(`${cardSelector(second.id)} .card-waiting-next`);
+  await opens(elsewhere, 'Next from a card into another group');
+  await page.click('#list-next-waiting');
+  await opens(first, 'Next wraps');
+  check(await valueOf(page, '#composer-input') === 'Draft for the first agent', 'Next lost a draft');
+
+  // Opening a card directly still moves focus to the agent.
+  await cardLink(page, second.id).focus();
+  await page.keyboard.press('Enter');
+  await until('a card opened directly focuses its detail', () => page.evaluate(() => document.activeElement?.matches('.detail-page')));
+  // The agent after this card is the one on screen, but others still wait.
+  await page.click(`${cardSelector(first.id)} .card-waiting-next`);
+  await opens(second, 'Next from a card to the open agent');
+  check(!(await textOf(page, '.toast-stack')).includes('No other waiting agent'), 'Next denied that other agents wait');
+
+  fx.rows = [busy, { ...first, state: 'busy' }, second, { ...elsewhere, state: 'idle' }];
+  await refreshFixture(page, fx, '/api/agents');
+  const length = await page.evaluate(() => history.length);
+  await page.click('#list-next-waiting');
+  await textUntil(page, '.toast-stack', 'No other waiting agent to open.', 'Next on the only waiting agent');
+  check(await page.evaluate(() => history.length) === length, 'Next on the open agent added a history entry');
+  // A stored run of the only waiting agent is not that live agent.
+  await page.evaluate((id) => { location.hash = `#/a/${encodeURIComponent(id)}?run=run-7&tab=timeline&bind=0`; }, second.id);
+  await until('a stored run is open', () => page.evaluate(() => location.hash.includes('bind=0')));
+  await page.click('#list-next-waiting');
+  await until('Next opens the live agent from its stored run', () => page.evaluate(() => !location.hash.includes('bind=0')));
+  // Nor is an earlier run of a peer without live controls its current run.
+  const peer = row(fx, 'live:new-peer:7', 'waiting', { session: 'new-peer', tab_group_session: 'new-peer', current_session: false });
+  fx.rows = [busy, peer];
+  await refreshFixture(page, fx, '/api/agents');
+  await page.click('#list-next-waiting');
+  await until('Next opens the stored peer', () => hashOf(page).startsWith(`#/a/${encodeURIComponent(peer.id)}?run=run-7&`));
+  await page.click('#details-previous');
+  await until('the peer shows an earlier run', () => hashOf(page).includes('run=run-6'));
+  await page.click('#list-next-waiting');
+  await until('Next returns to the current run', () => hashOf(page).includes('run=run-7'));
+  // An agent whose run is recorded after Next opened it keeps the focus on its card.
+  fx.rows = [busy, { ...first, run: null }, second];
+  await refreshFixture(page, fx, '/api/agents');
+  await page.click('#list-next-waiting');
+  await until('Next opens an agent without a run', () => page.evaluate((id) =>
+    location.hash.startsWith(`#/a/${encodeURIComponent(id)}`) && !location.hash.includes('run='), first.id));
+  await until('focus on the card of the agent without a run', () => focusedListCardVisible(cardLink(page, first.id)));
+  fx.rows = [busy, first, second];
+  await refreshFixture(page, fx, '/api/agents');
+  await until('the recorded run joins the URL', () => page.evaluate(() => location.hash.includes('run=')));
+  await nextFrame(page);
+  check(await isFocused(cardLink(page, first.id)), 'the recorded run moved the focus off the opened card');
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await until('the split title has no count', async () => (await page.title()).startsWith('['));
+}
+
+async function desktopUxNextReopensPeer(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const peer = { ...peerDetailRows(fx).published, run: 'peer-retained' };
+  const others = Array.from({ length: 14 }, (_, i) => row(fx, `live:new-peer:${20 + i}`, 'busy', {
+    session: peer.session, current_session: false, tab_group: peer.tab_group,
+    detail_id: `peer-detail:v1:${(i + 16).toString(16).repeat(32)}`,
+  }));
+  fx.rows = [peer, ...others];
+  await openList(page);
+  await page.click('#list-next-waiting');
+  await until('Next opens the peer', () => page.evaluate(() => location.hash.startsWith('#/a/')));
+  await until('the peer is verified', () => page.locator('#composer-input').isEnabled());
+  const opened = hashOf(page);
+
+  fx.fail.set('/api/agent/keys', { mode: 'reply', times: 1, status: 409, body: { error: { code: 'target_changed' } } });
+  await page.locator(`${cardSelector(peer.id)} .quick-key`).first().click();
+  await textUntil(page, '.detail-page .banners', 'The peer could not be verified', 'the peer is rejected');
+  await idle(page);
+  const length = await page.evaluate(() => history.length);
+  await page.click('#list-next-waiting');
+  await until('Next verifies the rejected peer again', () => page.locator('#composer-input').isEnabled());
+  check(hashOf(page) === opened && await page.evaluate(() => history.length) === length, 'reopening the peer on screen navigated');
+  check(await isFocused(cardLink(page, peer.id)), 'Next left the card of the reopened peer');
+
+  // Reopening it from its card moves the focus to the agent, also after Next.
+  fx.fail.set('/api/agent/keys', { mode: 'reply', times: 1, status: 409, body: { error: { code: 'target_changed' } } });
+  await page.locator(`${cardSelector(peer.id)} .quick-key`).first().click();
+  await textUntil(page, '.detail-page .banners', 'The peer could not be verified', 'the peer is rejected again');
+  await idle(page);
+  await cardLink(page, peer.id).focus();
+  await page.keyboard.press('Enter');
+  await until('the card verifies the rejected peer again', () => page.locator('#composer-input').isEnabled());
+  check(await page.evaluate(() => document.activeElement?.matches('.detail-page')), 'reopening from the card kept the focus on it');
+
+  // Next stayed at the same URL, so this is the first navigation after it. The card is
+  // in the middle of a list scrolled past the peer: revealing the peer would move it.
+  const other = cardLink(page, others[7].id);
+  const listTop = () => page.evaluate(() => document.querySelector('.list-page').scrollTop);
+  await other.evaluate((el) => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+  await nextFrame(page);
+  const top = await listTop();
+  check(await cardLink(page, peer.id).evaluate((el) =>
+    el.getBoundingClientRect().bottom < el.closest('.list-page').getBoundingClientRect().top), 'the peer is still in view');
+  await other.click();
+  await until('another card opens', async () => hashOf(page) !== opened && await other.getAttribute('aria-current') === 'page');
+  await until('the opened agent takes the focus', () => page.evaluate(() => document.activeElement?.matches('.detail-page')));
+  await nextFrame(page);
+  check(await listTop() === top, `the list jumped to the reopened peer: ${top} to ${await listTop()}`);
+}
+
+async function desktopUxSteadyCards(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const group = (id, name) => ({ tab_group: { id, name } });
+  const rows = [AGENT_ID, 'live:dev:8', 'live:dev:9'].map((id) => row(fx, id, 'waiting', group(0, 'Home')));
+  const other = row(fx, 'live:dev:20', 'idle', group(1, 'Other'));
+  const added = row(fx, 'live:dev:30', 'waiting', group(0, 'Home'));
+  const [a, b, c] = rows;
+  const order = async (...agents) => JSON.stringify(await shownCards(page)) === JSON.stringify(agents.map((r) => r.id));
+  fx.rows = [a, b, c, other];
+  await openList(page);
+  check(await order(a, b, c), 'unexpected starting order');
+  const conversation = (r, id) => ({ ...r, ref: { ...r.ref, session_id: id } });
+  const key = await page.locator(`${cardSelector(b.id)} .quick-key`).first().boundingBox();
+  const at = [key.x + key.width / 2, key.y + key.height / 2];
+  const under = () => page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest('.agent-card')?.dataset.agentId, at);
+  await page.mouse.move(at[0] - 2, at[1]);
+  await page.mouse.move(...at);
+  fx.rows = [added, c, row(fx, a.id, 'waiting', { ...group(0, 'Home'), title: 'Renamed while held' }), b, other];
+  await refreshFixture(page, fx, '/api/agents');
+  await textUntil(page, cardSelector(a.id), 'Renamed while held', 'held cards still update');
+  check(await under() === b.id && await order(a, b, c, added), `a poll moved cards under the pointer: ${await shownCards(page)}`);
+  // A new conversation changes the agent's binding, not its place.
+  fx.rows = [added, c, conversation(a, 'conv-2'), b, other];
+  await refreshFixture(page, fx, '/api/agents');
+  check(await under() === b.id && await order(a, b, c, added), `a new conversation moved cards under the pointer: ${await shownCards(page)}`);
+  await cardLink(page, c.id).focus();
+  await page.mouse.move(700, 400);
+  await until('the server order returns when the pointer leaves', () => order(added, c, a, b));
+  check(await isFocused(cardLink(page, c.id)), 'ending the hold dropped focus from the moved card');
+
+  // Waiting agents in other groups neither appear nor vanish under the pointer.
+  const waiting = (n) => ({ ...other, id: `live:dev:${n}`, ref: { ...other.ref, id: `live:dev:${n}` }, state: 'waiting' });
+  await page.mouse.move(at[0] - 2, at[1]);
+  await page.mouse.move(...at);
+  const held = await under();
+  fx.rows = [added, c, a, b, waiting(20)];
+  await refreshFixture(page, fx, '/api/agents');
+  check(!await exists(page, '#waiting-elsewhere') && await under() === held, 'a waiting agent elsewhere shifted the cards under the pointer');
+  await page.mouse.move(700, 400);
+  await until('it joins when the pointer leaves', () => exists(page, 'a.waiting-row'));
+  await page.mouse.move(at[0] - 2, at[1]);
+  await page.mouse.move(...at);
+  const kept = await under();
+  fx.rows = [added, c, a, b, conversation(waiting(20), 'conv-2')];
+  await refreshFixture(page, fx, '/api/agents');
+  check(await exists(page, 'a.waiting-row') && !await exists(page, '.waiting-row-gone'), 'a new conversation marked a waiting agent as answered');
+  fx.rows = [added, c, a, b, other];
+  await refreshFixture(page, fx, '/api/agents');
+  await textUntil(page, '#waiting-elsewhere', 'No longer waiting', 'an answered agent leaves its row');
+  check(!await exists(page, 'a.waiting-row') && await under() === kept, 'an answered agent elsewhere shifted the cards under the pointer');
+  await page.mouse.move(700, 400);
+  await until('the empty list leaves with the pointer', async () => !await exists(page, '#waiting-elsewhere'));
+
+  // Keyboard focus alone never holds the order, and another group is not held.
+  await page.mouse.move(...at);
+  await switchGroup(page, 'browser-check', 1);
+  await switchGroup(page, 'browser-check', 0);
+  fx.rows = [a, b, c, other];
+  await refreshFixture(page, fx, '/api/agents');
+  await until('focus does not hold the order', () => order(a, b, c));
+}
+
+async function desktopUxElsewhere(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const now = Date.now();
+  const at = (n, state, minutes, gid, extra = {}) => row(fx, `live:dev:${n}`, state, {
+    tab_group: { id: gid, name: gid ? `Group ${gid}` : 'Home' }, last_hook_at_ms: now - minutes * 60000, ...extra });
+  const idle = at(8, 'idle', 1, 0);
+  const waits = [at(20, 'waiting', 5, 1, { title: `Newest ${XSS(9)}` }), at(21, 'waiting', 180, 2), at(22, 'waiting', 60, 1),
+    at(23, 'waiting', 40, 2), at(24, 'waiting', 30, 1), at(25, 'waiting', 20, 2)];
+  const closed = at(26, 'waiting', 500, 2, { ref: null, selectable: false, detail_id: null, run: null, current_session: false });
+  fx.rows = [idle, ...waits, closed];
+  await openList(page);
+  const titles = () => page.locator('.waiting-row .waiting-row-title').allTextContents();
+  const numbers = async () => (await titles()).map((text) => /^\[(\d+)\]/.exec(text)[1]).join();
+  await until('four longest waits', async () => await numbers() === '21,22,23,24');
+  check((await textOf(page, '.waiting-row')).includes('Group 2') && await textOf(page, '.waiting-row-age') === '3h',
+    `row details: ${await textOf(page, '.waiting-row')}`);
+  await page.click('#waiting-more');
+  check(await numbers() === '21,22,23,24,25,20' && await page.getAttribute('#waiting-more', 'aria-expanded') === 'true', 'Show more did not list every agent');
+  await noInjection(page);
+  check(await page.locator('.list-page nav').count() === 1, 'the waiting list added a navigation landmark');
+  await page.click('#list-filter-waiting');
+  check(await exists(page, '#list-filter-empty') && await numbers() === '21,22,23,24,25,20', 'the filter hid agents in other groups');
+  await page.click('#list-filter-all');
+
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await nextFrame(page);
+  await desktopCheck(page, 'waiting agents at 1100px');
+  await page.setViewportSize({ width: 1280, height: 800 });
+  // A new report sorts the focused row lower; it keeps the focus. The mouse holds no rows.
+  await page.mouse.move(700, 400);
+  const fresh = { ...waits[1], last_hook_at_ms: now - 50 * 60000 };
+  await page.locator('.waiting-row').first().focus();
+  fx.rows = [idle, waits[0], fresh, ...waits.slice(2), closed];
+  await refreshFixture(page, fx, '/api/agents');
+  await until('the new report reorders the list', async () => await numbers() === '22,21,23,24,25,20');
+  check(await isFocused(page.locator('.waiting-row').nth(1)), 'reordering the waiting list dropped focus');
+  fx.rows = [idle, ...waits, closed];
+  await refreshFixture(page, fx, '/api/agents');
+  await until('the first order returns', async () => (await numbers()).startsWith('21,22'));
+  await page.locator('.waiting-row').nth(1).focus();
+  // A new run changes the link's address, not the agent.
+  fx.rows = [idle, ...waits.map((r) => r === waits[2] ? { ...r, run: 'run-later' } : r), closed];
+  await refreshFixture(page, fx, '/api/agents');
+  await until('the row links to the new run', async () => (await page.locator('.waiting-row').nth(1).getAttribute('href')).includes('run-later'));
+  check(await isFocused(page.locator('.waiting-row').nth(1)), 'a new run dropped focus from the waiting row');
+  fx.rows = [idle, ...waits.filter((r) => r !== waits[2]), closed];
+  await refreshFixture(page, fx, '/api/agents');
+  await until('an answered row returns focus to the list', async () => await activeId(page) === 'main');
+
+  await page.locator('.waiting-row').first().click();
+  await expectSelection(page, waits[1], 'term');
+  await until('the opened agent takes focus in its group', () => focusedListCardVisible(cardLink(page, waits[1].id)));
+  check(!(await numbers()).includes('21') && (await numbers()).startsWith('24'), 'the shown group is still listed as another group');
+  await page.locator('.waiting-row').first().focus();
+  for (const width of [1024, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    if (width === 1024) await until('leaving desktop keeps focus in the list', async () => await activeId(page) === 'main');
+    await until(`no waiting list at ${width}px`, async () => !await exists(page, '#waiting-elsewhere'));
+  }
+}
+
+async function desktopUxWaitingAge(open, coarse) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 }, hasTouch: coarse });
+  const aged = row(fx, AGENT_ID, 'waiting', { last_hook_at_ms: Date.now() - 300000 });
+  const unknown = row(fx, 'live:dev:9', 'waiting');
+  fx.rows = [aged, unknown, row(fx, 'live:dev:10', 'idle', { last_hook_at_ms: Date.now() - 300000 })];
+  await openList(page);
+  check(await textOf(page, `${cardSelector(aged.id)} .badge-age`) === '5m', 'the waiting age is missing');
+  check((await cardLink(page, aged.id).getAttribute('aria-label')).includes('waiting about 5 minutes'), 'the card name omits the waiting age');
+  check(await page.locator('.badge-age').count() === 1, 'an unknown or idle age was shown');
+  const rows = await page.evaluate((sel) => ['.card-actions', '.card-waiting-next'].map((part) => {
+    const r = document.querySelector(`${sel} ${part}`).getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom };
+  }), cardSelector(aged.id));
+  check(rows[1].top < rows[0].bottom && rows[0].top < rows[1].bottom, `Next waiting agent still has its own row: ${JSON.stringify(rows)}`);
+  await cardLink(page, aged.id).focus();
+  await page.keyboard.press('Tab');
+  check(await page.evaluate(() => document.activeElement.matches('.card-waiting-next')), 'Tab order no longer follows the card');
+  // One session: its name is not repeated on screen, but stays in the group's name.
+  const session = await page.locator('#tab-groups-panel .section-session').first().boundingBox();
+  check(session.width <= 1 && (await textOf(page, '#agent-group-title')).includes('Session browser-check'), 'the single session line');
+  if (coarse) await touchTargets(page, 'coarse waiting cards', '.list-main');
+  await desktopCheck(page, 'waiting cards');
+}
+
+async function desktopUxHeader(open) {
+  const { page } = await open({ viewport: { width: 1440, height: 900 } });
+  await openDetail(page);
+  for (const [width, height, most] of [[1100, 720, 80], [1280, 800, 112], [1440, 900, 80], [1920, 1080, 80]]) {
+    const where = `compact header ${width}px`;
+    await page.setViewportSize({ width, height });
+    await nextFrame(page);
+    const got = await page.evaluate(() => {
+      const rect = (sel) => document.querySelector(sel).getBoundingClientRect();
+      return { header: rect('#detail-header').height, focus: rect('#toolbar-focus').height, tab: rect('#tab-term').height,
+        shared: rect('#toolbar-focus').top < rect('#tab-term').bottom && rect('#tab-term').top < rect('#toolbar-focus').bottom };
+    });
+    check(got.header <= most && got.focus === 32 && got.tab === 32, `${where}: ${JSON.stringify(got)}`);
+    if (width !== 1280) check(got.shared, `${where}: the toolbar and tabs do not share a row`);
+    await toolbarFit(page, where, 32);
+    const slot = await page.locator('#toolbar-interrupt').boundingBox();
+    await page.click('#toolbar-interrupt');
+    await page.locator('#toolbar-interrupt-cancel').waitFor();
+    const cancel = await page.locator('#toolbar-interrupt-cancel').boundingBox();
+    check(['x', 'y', 'width', 'height'].every((k) => Math.abs(slot[k] - cancel[k]) < 1), `${where}: Cancel does not cover Interrupt's box`);
+    await toolbarFit(page, `${where} armed`, 32);
+    await page.click('#toolbar-interrupt-cancel');
+  }
+  await setInspector(page, false);
+  await selectSplit(page, 'Split at 1920px');
+  const dock = await page.evaluate(() => ['#panel-split', '#composer'].map((sel) => document.querySelector(sel).getBoundingClientRect().width));
+  check(dock[0] - dock[1] < 24, `the prompt box does not span Split: ${dock}`);
+  await page.click('#tab-timeline');
+  await page.locator('#panel-timeline').waitFor();
+  await nextFrame(page);
+  const column = await page.evaluate(() => {
+    const rect = (sel) => document.querySelector(sel).getBoundingClientRect();
+    return { widest: Math.max(...[...document.querySelectorAll('#timeline .event')].map((el) => el.getBoundingClientRect().width)),
+      scroll: rect('#timeline').right, pane: rect('.detail-page').right,
+      left: rect('#timeline .event.kind-message').left - rect('#composer').left };
+  });
+  check(column.widest <= 760 && Math.abs(column.scroll - column.pane) < 1 && Math.abs(column.left) < 12, `reading column: ${JSON.stringify(column)}`);
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await nextFrame(page);
+  await toolbarFit(page, 'split keeps full-size controls');
+}
+
+async function desktopUxTypography(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await openDetail(page);
+  const measure = () => page.evaluate(() => {
+    // The app inserts server HTML; this fixture stands in for rendered Markdown.
+    const body = [...document.querySelectorAll('#timeline .event-body')].at(-1);
+    body.innerHTML = '<div class="markdown"><h1>Title</h1><p>One</p><p>Two <code>x</code></p><ul><li>a</li><li>b</li></ul></div>';
+    const [, one, two] = body.firstChild.children;
+    const cs = (sel) => getComputedStyle(body.querySelector(sel));
+    return { gap: two.getBoundingClientRect().top - one.getBoundingClientRect().bottom, h1: parseFloat(cs('h1').fontSize),
+      top: parseFloat(cs('h1').marginTop), code: cs('code').backgroundColor };
+  });
+  const wide = await measure();
+  check(Math.abs(wide.gap - 10) < 0.5 && wide.h1 === 18 && wide.top === 0 && wide.code !== 'rgba(0, 0, 0, 0)', `desktop Markdown: ${JSON.stringify(wide)}`);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await nextFrame(page);
+  const phone = await measure();
+  check(phone.gap < 1 && phone.h1 > 18 && phone.code === 'rgba(0, 0, 0, 0)', `phone Markdown changed: ${JSON.stringify(phone)}`);
+  check(!fx.problems.length, 'fixture problems');
+}
+
+const permissionPrompt = (token, input) => ({ token, permission: { kind: 'tool', name: 'Bash', input_preview: input } });
+
+async function desktopUxDecision(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  fx.live = { run: 'run-7', ref: { ...REF7, kind: 'claude' }, state: 'busy' };
+  await openDetail(page);
+  await until('timeline pinned', async () => (await scrollState(page)).atBottom);
+  const preview = JSON.stringify({ command: `cargo test \u202E&& git push`, description: 'Run tests' }, null, 2);
+  const inView = () => page.evaluate(() => {
+    const box = document.getElementById('timeline').getBoundingClientRect();
+    const allow = [...document.querySelectorAll('.permission-card button')].at(-1).getBoundingClientRect();
+    return allow.top >= box.top && allow.bottom <= box.bottom;
+  });
+  fx.live = { ...fx.live, state: 'waiting', pending_permission: permissionPrompt('one', preview) };
+  await fixturePoll(page, fx);
+  await page.locator('.permission-card').waitFor();
+  check((await scrollState(page)).bottomGap <= 1 && await inView(), 'a new permission arrived below the pinned timeline');
+  check(await textOf(page, '.permission-command') === 'cargo test \\u202E&& git push', 'the command is missing or unescaped');
+  check(await textOf(page, '.permission-card pre') === preview.replace('\u202E', '\\u202E'), 'the full arguments changed');
+  check((await styleOf(page, '.permission-card', 'borderTopColor'))[0] === WAITING, 'the card lacks the attention color');
+  await detailContrast(page, 'permission card');
+  await desktopCheck(page, 'permission card');
+
+  delete fx.live.pending_permission;
+  await fixturePoll(page, fx);
+  await page.evaluate(() => { document.getElementById('timeline').scrollTop = 0; });
+  await nextFrame(page);
+  await page.focus('#composer-input');
+  // A preview the server truncated is not JSON: only the preview itself is shown.
+  fx.live = { ...fx.live, pending_permission: permissionPrompt('two', '{ "command": "cargo te…') };
+  await fixturePoll(page, fx);
+  await page.locator('#timeline-answer').waitFor();
+  check((await scrollState(page)).top === 0 && await activeId(page) === 'composer-input', 'an arriving prompt moved the reader');
+  check(!await exists(page, '.permission-command') && await exists(page, '.permission-card pre'), 'a truncated preview was parsed');
+  await page.focus('#timeline-answer');
+  await page.evaluate(() => { const el = document.getElementById('timeline'); el.scrollTop = el.scrollHeight; });
+  await until('scrolling to the card hands it the focus', () => page.evaluate(() => document.activeElement.matches('.permission-card')));
+  await page.evaluate(() => { document.getElementById('timeline').scrollTop = 0; });
+  await page.locator('#timeline-answer').waitFor();
+  await page.click('#timeline-answer');
+  await until('Needs your answer reveals and focuses the card', async () => !await exists(page, '#timeline-answer') && await inView()
+    && await page.evaluate(() => document.activeElement.matches('.permission-card')));
+
+  // The reader scrolls away while the decision is sent. The submitted answer replaces
+  // the card before any poll closes the prompt, so the history that follows is held.
+  const answer = '/api/agent/question/answer';
+  await idle(page);
+  await holdResponse(page, answer);
+  await page.locator('.permission-card').getByRole('button', { name: 'Allow once' }).click();
+  await waitForHeldResponse(page);
+  await page.evaluate(() => { document.getElementById('timeline').scrollTop = 0; });
+  await page.focus('#timeline-answer');
+  fx.fail.set('/api/history', { mode: 'hold', times: Infinity });
+  await releaseResponse(page);
+  await until('the submitted decision replaces the card', () => page.evaluate(() =>
+    document.getElementById('timeline').textContent.includes('Decision submitted.')));
+  await nextFrame(page);
+  check((await scrollState(page)).top === 0, 'the submitted decision moved the reader');
+  check(!await exists(page, '#timeline-answer'), 'Needs your answer outlived the submitted decision');
+  check(await activeId(page) === 'tab-timeline', 'the removed Needs your answer dropped the focus');
+  check(fx.count(answer) === 1, 'the decision was not sent once');
+}
+
+async function desktopUxAnswerFromTerm(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  fx.live = { run: 'run-7', ref: { ...REF7, kind: 'claude' }, pending_permission: permissionPrompt('one', '{}') };
+  await openApp(page, detailHash('run-7', 'term'));
+  await textUntil(page, '#answer-bar', 'Claude asks to use Bash.', 'Term names the waiting tool');
+  await terminalFits(page);
+  await desktopCheck(page, 'answer bar');
+  await setInspector(page, false);
+  await selectSplit(page, 'Split shows the card itself');
+  check(!await exists(page, '#answer-bar') && await exists(page, '.permission-card'), 'Split repeats the answer bar');
+  await page.click('#tab-term');
+  await page.click('#answer-in-timeline');
+  await until('the bar opens and focuses the card', () => page.evaluate(() =>
+    !!document.getElementById('panel-timeline') && document.activeElement.matches('.permission-card')));
+  check(!await exists(page, '#answer-bar'), 'the bar stayed over Timeline');
+
+  await page.click('#tab-term');
+  await page.focus('#answer-in-timeline');
+  delete fx.live.pending_permission;
+  await fixturePoll(page, fx);
+  await until('a closed prompt removes the bar and keeps focus', async () => !await exists(page, '#answer-bar') && await activeId(page) === 'tab-term');
+  fx.live.pending_question = { token: 'q', questions: [{ id: 'a', question: 'Which?', multiple: false, custom: false, options: [{ label: 'One' }] }] };
+  await fixturePoll(page, fx);
+  await textUntil(page, '#answer-bar', 'The agent has a question for you.', 'Term announces a question');
+  await page.click('#answer-in-timeline');
+  await until('the question form takes the focus by name', () => page.evaluate(() => document.activeElement.matches('.question-form')
+    && document.activeElement.getAttribute('aria-label') === 'Question from the agent'));
+  await page.click('#tab-term');
+  await page.locator('#answer-bar').waitFor();
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await until('no answer bar below desktop', async () => !await exists(page, '#answer-bar'));
+  check(fx.count('/api/agent/question/answer') === 0 && fx.count('/api/agent/keys') === 0, 'pointing at the answer sent one');
+}
+
+async function desktopUxComposer(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const second = row(fx, 'live:dev:8', 'idle');
+  fx.rows = [row(fx, AGENT_ID, 'waiting'), second];
+  await openDetail(page);
+  const placeholder = () => page.getAttribute('#composer-input', 'placeholder');
+  check(await placeholder() === 'Message [7] · Enter sends', `composer guidance: ${await placeholder()}`);
+  check(await page.getByLabel('Prompt', { exact: true }).count() === 1, 'the prompt box lost its label');
+  await cardLink(page, second.id).click();
+  await until('the guidance names the newly opened agent', async () => await placeholder() === 'Message [8] · Enter sends');
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await page.click('#toolbar-keys');
+  const heights = await page.locator('#inspector-panel-keys .quick-key').evaluateAll((keys) => keys.map((key) => key.getBoundingClientRect().height));
+  check(heights.length === 19 && new Set(heights).size === 1, `a key label wrapped: ${heights}`);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await until('phones keep an empty prompt box', async () => !await placeholder());
+}
+
 async function main() {
   browser = await firefox.launch({ headless: true });
   console.log(`yinz web browser checks: Firefox ${browser.version()} via Playwright (PLAYWRIGHT_BROWSERS_PATH set), server ${ORIGIN}`);
@@ -11546,6 +12071,18 @@ async function main() {
   await scenario('desktop workbench: stored and unavailable agents fall back from Split and Term', desktopSplitFallbacks);
   await scenario('desktop workbench: Ctrl+Enter and Cmd+Enter send at 1280x800', desktopComposerChord);
   await scenario('desktop workbench: workbench smoke with zero clipped controls at 1280x800 and 1440x900', desktopWorkbenchSmoke);
+  await scenario('desktop ux: selection, hover and command colors', desktopUxColors);
+  await scenario('desktop ux: Next opens waiting agents', desktopUxNext);
+  await scenario('desktop ux: Next reopens a rejected peer', desktopUxNextReopensPeer);
+  await scenario('desktop ux: cards hold still under the pointer', desktopUxSteadyCards);
+  await scenario('desktop ux: waiting agents in other groups', desktopUxElsewhere);
+  await scenario('desktop ux: waiting age and compact cards', (open) => desktopUxWaitingAge(open, false));
+  await scenario('desktop ux: waiting age and compact cards with coarse targets', (open) => desktopUxWaitingAge(open, true));
+  await scenario('desktop ux: compact header and reading column', desktopUxHeader);
+  await scenario('desktop ux: message typography', desktopUxTypography);
+  await scenario('desktop ux: decision card arrives in view', desktopUxDecision);
+  await scenario('desktop ux: Term points to the web answer', desktopUxAnswerFromTerm);
+  await scenario('desktop ux: composer guidance and key labels', desktopUxComposer);
   await scenario('Agents scoped peer retry through cache loss', scopedPeerRetry);
   await scenario('Agents scoped draft recovery after first lookup failure', scopedPeerInitialLookupFailure);
   await scenario('Agents scoped draft recovery discards each text independently', scopedPeerDiscards);

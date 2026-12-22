@@ -840,3 +840,24 @@ test('history entry markers: first load, new entries, traversals and foreign sta
   assert.deepEqual(entryState({ other: 1 }, 2).state, { other: 1, yinzIndex: 3, yinzBack: true });
   assert.deepEqual(entryState('x', null).state, { yinzIndex: 0, yinzBack: false });
 });
+
+test('waiting age uses the server clock and only adds time since the response', async () => {
+  const { waitingAge } = await import(staticUrl('api.js'));
+  const MIN = 60000;
+  const server = 1_000_000_000_000;
+  // The device clock runs a day behind; only its elapsed 0 ms counts.
+  const device = server - 1440 * MIN;
+  const label = (age) => waitingAge({ last_hook_at_ms: server - age }, server, device, device)?.label ?? null;
+  assert.deepEqual([0, MIN - 1, MIN, 59 * MIN, 60 * MIN, 47 * 60 * MIN, 48 * 60 * MIN].map(label),
+    ['<1m', '<1m', '1m', '59m', '1h', '47h', '2d']);
+  // A report newer than the response is not a negative age.
+  assert.equal(label(-5 * MIN), '<1m');
+  assert.equal(label(30 * 1440 * MIN), '30d');
+  assert.equal(label(30 * 1440 * MIN + 1), null);
+  assert.equal(waitingAge({ last_hook_at_ms: server - 4 * MIN }, server, device, device + MIN).label, '5m');
+  assert.equal(waitingAge({ last_hook_at_ms: server - MIN }, server, device, device).spoken, 'waiting about 1 minute');
+  assert.equal(waitingAge({ last_hook_at_ms: server - 120 * MIN }, server, device, device).spoken, 'waiting about 2 hours');
+  for (const at of [null, undefined, '5', NaN]) assert.equal(waitingAge({ last_hook_at_ms: at }, server, device, device), null);
+  assert.equal(waitingAge({ last_hook_at_ms: server }, undefined, device, device), null);
+  assert.equal(waitingAge(null, server, device, device), null);
+});

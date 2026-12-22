@@ -204,7 +204,7 @@ function AgentPages({ route, env }) {
       // StartSheet itself restores focus inside its Start task across the tier change.
       if (active?.closest('#inspector-toggle, #detail-inspector') && !active.closest('#task-start')) {
         pendingFocus.current = { id: 'inspector-toggle' };
-      } else if (active?.closest('#detail-back, #workbench-bar, #list-header, #tab-groups-panel, #list-filter, #sheet-menu, #sheet-siri, #sheet-logout-all')
+      } else if (active?.closest('#detail-back, #workbench-bar, #list-header, #tab-groups-panel, #list-filter, #waiting-elsewhere, #sheet-menu, #sheet-siri, #sheet-logout-all')
         || (hideList && active?.closest('.list-page'))) {
         pendingFocus.current = { id: active.id };
       }
@@ -252,6 +252,14 @@ function AgentPages({ route, env }) {
   const agents = useMemo(() => data ? data.agents.filter((a) => a && typeof a.id === 'string') : [], [data]);
   const groups = useMemo(() => groupAgents(agents), [agents]);
   const session = data?.session;
+  const waiting = Number.isInteger(data?.counts?.waiting) ? data.counts.waiting : agents.filter((a) => a.state === 'waiting').length;
+  // The detail URL a desktop Next is opening ({ hash }), then the entry it opened
+  // ({ entry }). Focus stays on that agent's card, so DetailView does not take it, even
+  // if a run recorded later remounts it. Child effects run before this one clears it.
+  const listJump = useRef(null);
+  useLayoutEffect(() => {
+    if (listJump.current?.entry !== entry) listJump.current = null;
+  }, [entry]);
   const previousGroup = useRef(null);
   const preview = useRef(null);
   let currentRow = explicit ? detailCardRow(agents, route, session) : null;
@@ -441,7 +449,7 @@ function AgentPages({ route, env }) {
     desktop && ((inspectorOpen && detail) || startPanel) && 'inspector-open')}>
     ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} agentsRequestId=${agentsRequestId} setWaitingForLaunch=${setListWait}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
-      desktop=${desktop} resizePosition=${position?.route === route ? position : null} consumeResizePosition=${consumeResizePosition}
+      desktop=${desktop} waiting=${waiting} listJump=${listJump} resizePosition=${position?.route === route ? position : null} consumeResizePosition=${consumeResizePosition}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer}
       launch=${launchWait} endLaunch=${() => setLauncher((value) => value?.launch === launchWait ? null : value)}
       start=${start} startActive=${startPanel} />`}
@@ -450,7 +458,7 @@ function AgentPages({ route, env }) {
       groupKey=${wide ? selected?.key : detailGroupKey}
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
-      refreshAgents=${refresh} agentsRequestId=${agentsRequestId} inspector=${inspectorProps}
+      refreshAgents=${refresh} agentsRequestId=${agentsRequestId} inspector=${inspectorProps} waiting=${waiting} listJump=${listJump}
       reportBusy=${setDetailBusy} onEditStart=${editStart} />`}
     ${startSheet}
   </div>`;

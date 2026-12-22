@@ -234,6 +234,21 @@ animation frame during inspector open and close transitions and fails if any
 sample lays Split out beside the open inspector. It does not cover live window
 resizes, whose room measurement arrives through a ResizeObserver; those steps
 assert only the settled layout.
+The twelve `desktop ux:` scenarios (`YINZ_WEB_BROWSER_FILTER='desktop ux: '` with
+`YINZ_WEB_BROWSER_EXPECT=12`) cover the 1100px and wider design. They check that
+only primary commands use the solid accent and that hover changes colors without
+moving anything; that **Next** opens waiting agents in turn, keeps focus on their
+cards, keeps drafts and keeps the page title's count; that **Next** reopening a
+rejected peer leaves the following card click alone; that cards hold their order
+under the mouse but not under keyboard focus; the **Needs you in other groups** list's
+order, limit, filter independence and focus; waiting ages and one-row card actions
+with fine and coarse pointers; the compact header at 1100, 1280, 1440 and 1920px,
+with Cancel exactly over Interrupt, and the reading column; Markdown spacing on
+desktop and phones; a permission card arriving in view, its command and complete
+escaped arguments, a truncated preview and **Needs your answer**, which goes once the
+decision is submitted; Term's **Answer in
+Timeline** bar; and the prompt box's guidance. At 1100px and wider the `action toolbar
+fits` scenarios accept 32px targets with a mouse, and 44px elsewhere.
 These budgets exclude actual safe-area insets and warning/submission panels.
 The runner verifies media emulation again after native login/navigation.
 

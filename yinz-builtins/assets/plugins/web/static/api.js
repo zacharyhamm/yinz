@@ -771,6 +771,26 @@ export function ageText(updatedAt, nowMs) {
   return `${Math.round(m / 60)}h ago`;
 }
 
+const MAX_WAITING_AGE_MS = 30 * 24 * 3600 * 1000;
+
+/**
+ * How long ago a waiting row's agent last reported, as { label, spoken }, or null
+ * when unknown. The server's clock dates the report and this browser's clock only
+ * adds the time since the response, so a skewed device clock cannot distort it.
+ */
+export function waitingAge(row, serverNowMs, updatedAt, nowMs) {
+  const reported = row?.last_hook_at_ms;
+  if (!Number.isFinite(reported) || !Number.isFinite(serverNowMs)) return null;
+  const elapsed = Number.isFinite(updatedAt) ? Math.max(0, nowMs - updatedAt) : 0;
+  const age = Math.max(0, serverNowMs - reported + elapsed);
+  if (age > MAX_WAITING_AGE_MS) return null;
+  const minutes = Math.floor(age / 60000);
+  if (minutes < 1) return { label: '<1m', spoken: 'waiting less than a minute' };
+  const [count, unit, name] = minutes < 60 ? [minutes, 'm', 'minute']
+    : minutes < 48 * 60 ? [Math.floor(minutes / 60), 'h', 'hour'] : [Math.floor(minutes / 1440), 'd', 'day'];
+  return { label: `${count}${unit}`, spoken: `waiting about ${count} ${name}${count === 1 ? '' : 's'}` };
+}
+
 export function freshnessText(state, nowMs) {
   if (!state) return '';
   const age = `updated ${ageText(state.updatedAt, nowMs)}`;

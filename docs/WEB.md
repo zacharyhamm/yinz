@@ -395,7 +395,11 @@ plugin configuration or secrets.
   whitespace, their headings preserve the original spelling and show an
   ordinal such as **1 of 2**. Sections appear in the order their first
   agent appears in the list returned by the hooks,
-  and cards in each section keep their relative order. A card without usable
+  and cards in each section keep their relative order. At 1100 CSS pixels and
+  wider, cards also keep their order while the mouse is over the list, so a
+  refresh does not swap another agent under the pointer: new agents join at the
+  end, and the current order returns when the pointer leaves or has been still
+  for 30 seconds. A card without usable
   group information appears under **Tab group unavailable** for its session.
   If the owning session is also missing, the heading says **Owning session unknown**.
   Stored membership still applies when `tab_groups` is off in the terminal.
@@ -409,8 +413,12 @@ plugin configuration or secrets.
   an Open link in displayed order, wrapping back to the first. When multiple
   waiting cards are reachable, press Tab from a card's main Open link to reach
   its **Next waiting agent** button. Enter on the focused Open link opens the card.
-  Task titles use the theme's accent color and
-  replies use the main text color. Default reply previews retain up to 160 Unicode
+  At 1100 CSS pixels and wider, the count also opens that agent, starting after
+  the one on screen when it is waiting. A card's **Next waiting agent** opens the
+  one after that card. Both leave focus on the opened agent's card.
+  Task titles use the theme's accent color, or a bright neutral at 1100 CSS pixels
+  and wider, where solid accent marks only primary commands. Replies use the
+  main text color. Default reply previews retain up to 160 Unicode
   characters, with an ellipsis for locally or upstream truncated text, and display
   at most three lines. Blank replies take no space. Open the agent's timeline and
   message reader for longer content. Badges mark peer sessions, the
@@ -434,6 +442,11 @@ plugin configuration or secrets.
   the proposed plan with **Approve plan in Manual mode** and **Keep planning**.
   The terminal picker stays available. These controls use the same local pane
   and hook setup described above.
+- At 1100 CSS pixels and wider, a permission for a shell command shows the command
+  above the complete arguments. If a permission, plan or question is scrolled out
+  of view, Timeline shows a **Needs your answer** button that reveals it. While one
+  is open, **Term** names it in a bar with **Answer in Timeline**. Neither button
+  sends anything to the agent.
 - At 720 CSS pixels and wider, the current group stays on the left while
   **Timeline** and **Term** (and, at 1100 CSS pixels and wider, **Split**) open
   on the right. **Inspector**, the panel icon at
@@ -480,10 +493,13 @@ plugin configuration or secrets.
 - At 1100 CSS pixels and wider, the command bar stays in view as you scroll
   either pane. It shows the configured title, serving Yinz session and Agents
   freshness. Select the Agents status to read the full title, serving session
-  and connection details when the bar is compact. Use **Refresh** or **Next** for
-  the waiting-agent sequence. The command bar has no **Switch group**: a
+  and connection details when the bar is compact. When there is room, the status,
+  **Refresh**, **Next** and **+ Start agent** sit at the left, above the agents,
+  and Push, Siri and the log-out commands at the right. **Next** opens the next
+  waiting agent, and the page title keeps the attention count while an agent is open. The command bar has no **Switch group**: a
   **Tab Groups** panel above the cards lists every session's groups, with the
-  same labels as the phone picker, each group's agent count and an amber
+  same labels as the phone picker (the session line is only in accessible names
+  when every group belongs to the serving session), each group's agent count and an amber
   **! N** badge for its waiting agents. The badge counts every waiting agent,
   including ones without live controls. One click opens a group. The panel
   stays pinned while its height, which is capped at about a third of the pane,
@@ -492,6 +508,13 @@ plugin configuration or secrets.
   current group's cards. It survives refreshes and group changes until reload,
   and it never changes the preview, the page title, the attention count or
   **Next**. Cards are more compact, with smaller quick keys for mouse pointers.
+  Above the group, **Needs you in other groups** lists the waiting agents the
+  current group does not show, longest wait first: four, then **Show more**.
+  Select one to open it. While the mouse is over the list, these rows also stay
+  in place: an agent that stops waiting shows **No longer waiting**, and new ones
+  join when the pointer leaves. The filter does not affect this list, and it omits agents
+  without live controls. Waiting agents show an approximate age such as **5m**, the
+  time since the agent last reported.
   **Log out** signs out this device. To revoke every sign-in, choose **Log out all**,
   then **Yes** next to **Revoke all?**.
 - **Plugin sections** (`#/s/<id>` and `#/s/<id>/<path>`) appear only when a
@@ -583,7 +606,8 @@ plugin configuration or secrets.
 - **Agent detail** (`#/a/<id>?run=<run>&tab=timeline|term|split|details`): a compact
   title and labelled live state, **Back** on phones, **Agent information** (ⓘ)
   on phones or **Inspector** (the panel icon) at 720px and wider, live
-  actions (**More actions** on phones, the action toolbar at 720px and wider)
+  actions (**More actions** on phones, the action toolbar at 720px and wider;
+  at 1100px and wider with a mouse it is compact and shares a row with the tabs when they fit)
   and the tabs: Timeline, Term and Details on phones, Timeline and Term from
   720 to 1099px, and Timeline, Term and Split at 1100px and wider.
   Agent information starts collapsed on phones. Open it for the command
@@ -615,7 +639,8 @@ plugin configuration or secrets.
   agent does. While a live link is still looking for its agent, Term shows
   "Looking for the live agent…".
   - **Timeline** keeps the newest message at the bottom unless you scroll up,
-    in which case a **New messages** button appears. **Load earlier** follows
+    in which case a **New messages** button appears. In wide windows, messages
+    and the prompt box keep to a centered column of readable width. **Load earlier** follows
     the native `earlier` navigation. Tapping a message opens its reader; tool
     groups open the tools reader, which pages through older records. Below
     720px the readers are sheets. At 720px and wider they open in the
@@ -684,7 +709,8 @@ plugin configuration or secrets.
   Inspector's **Prompts** tab. Both have a live filter. Choosing a prompt adds it
   to the end of the draft on its own line and moves focus to the prompt box.
   The column stays open for further choices; the drawer closes. Press **Enter**
-  to send the draft or **Shift+Enter** to insert a newline. **Ctrl+Enter** or
+  to send the draft or **Shift+Enter** to insert a newline. At 1100 CSS pixels and
+  wider, the empty prompt box names the agent's pane. **Ctrl+Enter** or
   **Cmd+Enter** also sends, with the same checks; in Term they go to the pane. Prompting is hidden
   when no live agent is bound and disabled with the native reason when
   `can_prompt` is false. You can send to a working agent: the message goes to its

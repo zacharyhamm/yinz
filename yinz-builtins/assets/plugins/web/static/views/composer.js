@@ -121,7 +121,7 @@ export function StaleSubmissions({ env, agentId, current, canPrompt, scoped = fa
  * `blocked` shows it unavailable while a busy inspector task holds the column.
  * `onPromptsSheet` reports whether the phone sheet is mounted.
  */
-export function Composer({ env, live, target, enabled, onTargetChanged, inspectorPrompts = null, onPromptsSheet }) {
+export function Composer({ env, live, target, enabled, onTargetChanged, desktop = false, inspectorPrompts = null, onPromptsSheet }) {
   useSubmissions(env);
   const [prompts, setPrompts] = useState(false);
   // The drawer closes on an outside pointerdown, before ☰'s click runs. A
@@ -180,6 +180,9 @@ export function Composer({ env, live, target, enabled, onTargetChanged, inspecto
   const sendProblem = target ? env.submissions.sendProblem(target, { canPrompt: canPrompt && enabled, reason }) : 'No live agent.';
   const sendDisabled = blocked || !!sendProblem;
   const promptsSheet = prompts && !blocked;
+  // Name the recipient where a prompt could be typed for the wrong agent.
+  const guidance = desktop && !blocked
+    ? `Message ${live?.pane?.trim() ? `[${live.pane}]` : 'this agent'} · Enter sends` : null;
   useLayoutEffect(() => {
     if (!promptsSheet) return undefined;
     onPromptsSheet?.(true);
@@ -240,10 +243,12 @@ export function Composer({ env, live, target, enabled, onTargetChanged, inspecto
       <label class="visually-hidden" for="composer-input">Prompt</label>
       <textarea id="composer-input" class="composer-input" rows=${rowsFor(draft)} value=${draft} disabled=${blocked}
         autocomplete="off" autocapitalize="sentences" spellcheck="true"
+        placeholder=${guidance} aria-describedby=${guidance ? 'composer-keys' : null}
         onKeyDown=${onKeyDown} onInput=${(e) => target && env.submissions.setDraft(target, e.currentTarget.value)}></textarea>
       <button type="button" class=${cx('button', 'button-primary', 'composer-send')} id="composer-send"
-        disabled=${sendDisabled} title=${sendProblem || 'Send'} onClick=${send}>Send</button>
+        disabled=${sendDisabled} title=${sendProblem || (desktop ? 'Send (Enter)' : 'Send')} onClick=${send}>Send</button>
     </div>
+    ${guidance ? html`<span class="visually-hidden" id="composer-keys">Enter sends. Shift+Enter adds a line.</span>` : null}
     ${promptsSheet ? html`<${PromptsSheet} env=${env} onPick=${pick} onClose=${() => setPrompts(false)} />` : null}
   </div>`;
 }

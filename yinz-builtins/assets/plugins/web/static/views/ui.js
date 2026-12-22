@@ -122,11 +122,13 @@ export function StateBadge({ row }) {
 }
 
 /** Labelled indicators; colour is never the only signal. Hook-supplied
- * `row.badges` are rendered server-side by the `agent-row` hook into row.html. */
-export function RowBadges({ row, showState = true, peerSession = row?.session }) {
+ * `row.badges` are rendered server-side by the `agent-row` hook into row.html.
+ * `age` is a waitingAge(); the card link's name carries its spoken form. */
+export function RowBadges({ row, showState = true, peerSession = row?.session, age = null }) {
   if (!row || (!showState && !row.focused && row.current_session !== false && !row.host && !row.bubblewrap)) return null;
   return html`<span class="badges">
     ${showState ? html`<${StateBadge} row=${row} />` : null}
+    ${age ? html`<span class="badge badge-age" title="Time since the agent last reported">${age.label}</span>` : null}
     ${row.focused ? html`<span class="badge badge-focused" title="Focused on the desktop"><span aria-hidden="true">⌖</span> focused</span>` : null}
     ${row.current_session === false ? html`<span class="badge badge-peer">session ${String(peerSession || '')}</span>` : null}
     ${row.host ? html`<span class="badge badge-host">@${String(row.host)}</span>` : null}

@@ -17,7 +17,9 @@
   --bg: #0a0a0a;
   --surface: #1a1a1a;
   --surface-2: #252525;
+  --hover: #323232;
   --text: #d1d5db;
+  --text-strong: #f3f4f6;
   --muted: #a6acb6;
   --border: #62676f;
   --accent: #39ff14;
@@ -769,10 +771,53 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .desktop-workbench > .list-page .list-main .agent-reply { font-size: 13px; line-height: 1.35; }
 .desktop-workbench > .list-page .list-main .badge { font-size: 12px; padding: 1px 5px; }
 .desktop-workbench > .list-page .card-actions { gap: 3px; padding: 0 8px 3px; }
+/* A waiting card's quick keys and its Next waiting agent link share one row while
+   they fit. DOM and Tab order keep the link right after the card's main link. */
+.desktop-workbench > .list-page .agent-card { display: flex; flex-wrap: wrap; align-items: center; }
+.desktop-workbench > .list-page .card-main { flex: 1 0 100%; min-width: 0; max-width: 100%; }
+.desktop-workbench > .list-page .card-actions { order: 1; flex: 1 1 auto; }
+.desktop-workbench > .list-page .card-waiting-next {
+  order: 2; margin: 0 4px 3px auto; font-size: 13px; color: var(--muted);
+}
 .desktop-workbench > .list-page .quick-keys { gap: 4px; }
 @media (pointer: fine) {
   .desktop-workbench > .list-page :is(.quick-key, .agent-open) { min-width: 32px; min-height: 32px; padding: 0 8px; }
   .desktop-workbench > .list-page .list-filter-button { min-width: 0; min-height: 28px; padding: 0 8px; }
+  .desktop-workbench > .list-page .card-waiting-next { min-height: 32px; }
+  .group-panel .group-links { gap: 2px; }
+  .group-panel .group-link { min-height: 30px; }
+}
+/* With one serving session the session line repeats on every group, so it stays
+   only in accessible names. */
+.single-session :is(.group-link, .section-heading) { position: relative; }
+.single-session .group-link { align-content: center; }
+.single-session .section-session {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
+
+/* Waiting agents in the groups the list does not show, longest wait first. */
+.waiting-elsewhere { margin: 8px 0 12px; }
+.waiting-elsewhere-title { padding: 2px 4px; font-size: 13px; font-weight: 700; color: var(--waiting); }
+.waiting-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.waiting-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 8px;
+  min-height: var(--tap); padding: 2px 8px;
+  background: var(--surface); border: 1px solid var(--border); border-left: 5px solid var(--waiting);
+  color: var(--text-strong); font-size: 14px; text-decoration: none;
+  scroll-margin-top: calc(var(--list-sticky-height, 0px) + 4px);
+}
+.waiting-row:focus-visible { outline-offset: -3px; }
+.waiting-row-gone { color: var(--muted); border-left-color: var(--border); }
+.waiting-row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.waiting-row-group {
+  max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--muted);
+}
+.waiting-row-age { font-size: 12px; color: var(--waiting); }
+.waiting-more { font-size: 13px; }
+@media (pointer: fine) {
+  .waiting-row, .waiting-more { min-height: 32px; }
 }
 .desktop-workbench.inspector-open {
   grid-template-columns: clamp(300px, 33.333%, 420px) minmax(0, 1fr) clamp(280px, 25%, 360px);
@@ -993,3 +1038,155 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   overflow: hidden; text-overflow: ellipsis;
 }
 .workbench-sections > .button:focus-visible { outline-offset: -3px; }
+
+/* Desktop look (1100 px and wider). Solid accent means "act": primary buttons only.
+   The selected view, filter, group and inspector state get a neutral fill with an
+   accent edge, so they do not compete with amber attention signals. */
+.desktop-workbench .segmented { background: transparent; }
+.desktop-workbench :is(.segment-active, .list-filter-button[aria-pressed="true"]) {
+  background: var(--surface-2); color: var(--text); border-color: var(--border);
+  box-shadow: inset 0 -2px var(--accent);
+}
+.desktop-workbench .group-link[aria-current="page"] {
+  background: var(--surface-2); color: var(--text); border-color: var(--border);
+  box-shadow: inset 3px 0 var(--accent);
+}
+.desktop-workbench .group-link[aria-current="page"] :is(.section-session, .section-count) { color: var(--muted); }
+.desktop-workbench #inspector-toggle[aria-expanded="true"] {
+  background: transparent; color: var(--accent); border-color: var(--accent);
+}
+/* Close only opens a confirmation. The confirmation's own button is solid red. */
+.desktop-workbench #toolbar-close {
+  background: transparent; color: var(--danger); border-color: var(--border); font-weight: 400;
+}
+.desktop-workbench #toolbar-close[aria-expanded="true"] { background: var(--danger-bg); border-color: var(--danger); }
+/* Bright titles keep agent names above their reply text. */
+.desktop-workbench > .list-page .list-main .agent-title { color: var(--text-strong); font-weight: 700; }
+/* The page and its scrollports sit against clipping edges, so their focus ring is drawn inside. */
+.desktop-workbench :is(.detail-page, #timeline, .inspector-panel):focus-visible { outline-offset: -3px; }
+
+.workbench-bar #list-next-waiting { background: var(--waiting-bg); border-color: var(--waiting); }
+/* With room to spare, the everyday commands sit at the left, above the agents they
+   act on, and the rarely used device and account commands recede at the right. */
+@container (inline-size >= 150ch) {
+  /* When the bar is full, the scrolling sections give way first, then the title. */
+  .workbench-bar > .workbench-title { margin-inline-end: 10px; }
+  .workbench-bar > .workbench-title, .workbench-bar:has(> .workbench-confirm) > .workbench-title { flex: 0 1000 auto; }
+  .workbench-bar:has(> .workbench-confirm) > .workbench-session { flex: 0 1 auto; }
+  .workbench-bar:has(> .workbench-sections) > .workbench-title { max-width: 18ch; }
+  .workbench-bar > .workbench-sections { flex-shrink: 1000000; }
+  .workbench-disclosure:has(> #workbench-push) { margin-inline-start: auto; }
+  .workbench-bar > .button, .workbench-disclosure > .button { padding-inline: 8px; }
+  .workbench-bar > :is(.button, .badge, .workbench-disclosure) { margin-inline-end: 4px; }
+  /* :where() keeps these below the hover rules. */
+  .workbench-bar :where(#workbench-connection, #list-refresh, #workbench-push, #workbench-siri, #logout, #logout-all) {
+    background: transparent; border-color: transparent;
+  }
+}
+
+/* Pointer feedback changes only colors, never size, so nothing moves under the pointer. */
+@media (hover: hover) and (pointer: fine) {
+  :is(.desktop-workbench, .workbench-bar) :is(.button:not(.button-primary, .button-danger), .icon-button,
+    .segment:not(.segment-active), .quick-key, .prompt-item, .list-filter-button[aria-pressed="false"],
+    .tools-group):not(:disabled, [aria-disabled="true"], [aria-busy="true"], [aria-current="page"]):hover {
+    background: var(--hover); border-color: var(--muted);
+  }
+  :is(.desktop-workbench, .workbench-bar) :is(.button:not(.button-primary, .button-danger), .icon-button,
+    .segment:not(.segment-active), .quick-key, .prompt-item, .list-filter-button[aria-pressed="false"],
+    .tools-group):not(:disabled, [aria-disabled="true"], [aria-busy="true"], [aria-current="page"]):active {
+    background: var(--border); color: #fff;
+  }
+  :is(.desktop-workbench, .workbench-bar) :is(.button-primary, .button-danger, .new-messages, #list-next-waiting):not(:disabled, [aria-disabled="true"]):hover {
+    filter: brightness(1.12);
+  }
+  :is(.desktop-workbench, .workbench-bar) :is(.button-primary, .button-danger, .new-messages, #list-next-waiting):not(:disabled, [aria-disabled="true"]):active {
+    filter: brightness(0.9);
+  }
+  .desktop-workbench #inspector-toggle[aria-expanded="true"]:not([aria-disabled="true"]):hover { background: var(--hover); }
+  .desktop-workbench #toolbar-close:not([aria-disabled="true"]):hover { background: var(--danger-bg); border-color: var(--danger); }
+  .desktop-workbench .link-button:not(:disabled, [aria-disabled="true"]):hover { color: var(--text-strong); }
+  /* The left border keeps carrying the agent's state. */
+  .desktop-workbench .agent-card:has(> .agent-open-area:hover), .desktop-workbench a.waiting-row:hover {
+    background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--muted);
+  }
+  .desktop-workbench .question-choice:hover { background: var(--hover); }
+}
+
+/* Compact agent header with a mouse: the action toolbar and the view tabs share one
+   row while they fit, and wrap when they do not. Touch keeps full-size targets. */
+@media (pointer: fine) {
+  .desktop-workbench .detail-header {
+    --tap: 32px; --header-min: 0px;
+    flex: none; flex-flow: row wrap; align-items: center; column-gap: 12px; padding-block: 2px 4px;
+  }
+  .desktop-workbench .detail-summary { flex: 1 1 100%; min-width: 0; max-width: 100%; }
+  .desktop-workbench .action-bar { flex: 0 1 auto; padding: 0; }
+  .desktop-workbench .detail-header .button { font-size: 14px; padding: 2px 8px; }
+  /* As tall as the toolbar, so Interrupt does not shift when arming it wraps the tabs. */
+  .desktop-workbench .detail-header .segmented { flex: 1 1 174px; max-width: 330px; margin-inline-start: auto; padding: 0; }
+  .desktop-workbench .detail-header .segment { padding: 0 6px; font-size: 14px; }
+  .desktop-workbench .inspector-bar:not(.inspector-task-head) { --tap: 32px; }
+}
+
+/* Reading column: messages and the prompt box share one centered measure, while the
+   scrollbar stays at the pane's edge. Narrow panes, Term and Split use their full width. */
+.desktop-workbench .detail-page .timeline-scroll { gap: 10px; padding-inline: max(8px, calc((100% - 110ch) / 2)); }
+.desktop-workbench .detail-page .event { padding: 8px 12px; }
+.desktop-workbench .detail-page:has(#panel-timeline) .composer-dock > .composer { width: 100%; max-width: 110ch; margin-inline: auto; }
+
+/* Markdown rhythm in the timeline and the inspector's Reader. */
+.desktop-workbench .markdown > * + * { margin-block: 10px 0; }
+.desktop-workbench .markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin-block: 16px 0; font-size: 16px; font-weight: 700; line-height: 1.35;
+}
+.desktop-workbench .markdown :is(h1, h2) { font-size: 18px; }
+.desktop-workbench .markdown > :first-child { margin-top: 0; }
+.desktop-workbench .markdown :is(ul, ol) { padding-inline-start: 3ch; }
+.desktop-workbench .markdown li + li { margin-top: 4px; }
+.desktop-workbench .markdown :not(pre) > code { padding: 1px 4px; background: var(--surface-2); }
+.desktop-workbench .markdown blockquote {
+  margin-inline: 0; padding-inline-start: 12px; border-inline-start: 2px solid var(--border);
+}
+.desktop-workbench .markdown hr { border: 0; border-top: 1px solid var(--border); }
+
+/* What the agent is waiting for: a permission, plan or question, in the attention color. */
+.desktop-workbench :is(.permission-card, .question-form) {
+  align-self: stretch; flex: none; padding: 12px;
+  background: var(--surface); border: 1px solid var(--waiting); border-inline-start-width: 5px;
+}
+.desktop-workbench .permission-card { display: grid; gap: 10px; }
+.permission-command {
+  display: block; padding: 8px; background: var(--bg); color: var(--text-strong);
+  font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.desktop-workbench .permission-card pre { margin: 0; padding: 8px; background: var(--surface-2); }
+.desktop-workbench .question-choice { margin-top: 6px; padding: 8px 10px; border: 1px solid var(--border); }
+.desktop-workbench .question-choice:has(input:checked) { border-color: var(--accent); background: var(--surface-2); }
+.desktop-workbench .question-custom { margin-top: 8px; }
+.desktop-workbench .question-custom input {
+  width: 100%; min-height: var(--tap); padding: 6px 10px; font: inherit;
+  color: var(--text); background: var(--surface-2); border: 1px solid var(--border);
+}
+.new-messages-answer { background: var(--waiting); color: var(--bg); }
+/* Term's pointer to the web answer controls, which live in Timeline. */
+.answer-bar {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 4px 8px;
+  background: var(--waiting-bg); border-bottom: 1px solid var(--waiting); color: var(--waiting);
+}
+.answer-bar-text { flex: 1 1 24ch; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+.answer-bar .button { padding: 2px 10px; font-size: 14px; color: var(--text); }
+@media (pointer: fine) {
+  .answer-bar .button { min-height: 32px; }
+}
+.desktop-workbench .composer-input::placeholder {
+  color: var(--muted); opacity: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.desktop-workbench .keys-pad .key-grid .quick-key { padding-inline: 4px; white-space: nowrap; }
+
+/* Forced colors drop fills and shadows, so selection needs an outline. */
+@media (forced-colors: active) {
+  .desktop-workbench :is(.segment-active, .list-filter-button[aria-pressed="true"], .group-link[aria-current="page"]):not(:focus-visible) {
+    outline: 2px solid Highlight; outline-offset: -2px;
+  }
+  .desktop-workbench .question-choice:has(input:checked) { border-color: Highlight; }
+}
