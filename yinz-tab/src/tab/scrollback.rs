@@ -328,7 +328,8 @@ impl Tab {
     pub fn scroll_active_terminal_up_page(&mut self, client_id: ClientId) {
         if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
             // prevent overflow when row == 0
-            let scroll_rows = active_pane.rows().max(1).saturating_sub(1);
+            let rows = active_pane.rows().max(1).saturating_sub(1);
+            let scroll_rows = page_rows(&**active_pane, rows, Some(client_id));
             scroll_up(&mut **active_pane, scroll_rows, Some(client_id));
         }
     }
@@ -336,7 +337,8 @@ impl Tab {
     pub fn scroll_terminal_page_up(&mut self, terminal_pane_id: TerminalId) {
         if let Some(terminal_pane) = self.get_pane_with_id_mut(PaneId::Terminal(terminal_pane_id)) {
             // prevent overflow when row == 0
-            let scroll_rows = terminal_pane.rows().max(1).saturating_sub(1);
+            let rows = terminal_pane.rows().max(1).saturating_sub(1);
+            let scroll_rows = page_rows(&**terminal_pane, rows, None);
             scroll_up(&mut **terminal_pane, scroll_rows, None);
         }
     }
@@ -346,7 +348,11 @@ impl Tab {
             || format!("failed to scroll down one page in active pane for client {client_id}");
 
         if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
-            let scroll_rows = active_pane.get_content_rows();
+            let scroll_rows = page_rows(
+                &**active_pane,
+                active_pane.get_content_rows(),
+                Some(client_id),
+            );
             if let Some(raw_fd) = scroll_down(&mut **active_pane, scroll_rows, Some(client_id)) {
                 self.process_pending_vte_events(raw_fd)
                     .with_context(err_context)?;
@@ -357,7 +363,7 @@ impl Tab {
 
     pub fn scroll_terminal_page_down(&mut self, terminal_pane_id: TerminalId) {
         if let Some(terminal_pane) = self.get_pane_with_id_mut(PaneId::Terminal(terminal_pane_id)) {
-            let scroll_rows = terminal_pane.get_content_rows();
+            let scroll_rows = page_rows(&**terminal_pane, terminal_pane.get_content_rows(), None);
             if let Some(raw_fd) = scroll_down(&mut **terminal_pane, scroll_rows, None) {
                 self.process_pending_vte_events(raw_fd).non_fatal()
             }
@@ -367,7 +373,8 @@ impl Tab {
     pub fn scroll_active_terminal_up_half_page(&mut self, client_id: ClientId) {
         if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
             // prevent overflow when row == 0
-            let scroll_rows = (active_pane.rows().max(1).saturating_sub(1)) / 2;
+            let rows = active_pane.rows().max(1).saturating_sub(1);
+            let scroll_rows = page_rows(&**active_pane, rows, Some(client_id)) / 2;
             scroll_up(&mut **active_pane, scroll_rows, Some(client_id));
         }
     }
@@ -377,7 +384,8 @@ impl Tab {
             || format!("failed to scroll down half a page in active pane for client {client_id}");
 
         if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
-            let scroll_rows = (active_pane.rows().max(1) - 1) / 2;
+            let rows = active_pane.rows().max(1) - 1;
+            let scroll_rows = page_rows(&**active_pane, rows, Some(client_id)) / 2;
             if let Some(raw_fd) = scroll_down(&mut **active_pane, scroll_rows, Some(client_id)) {
                 self.process_pending_vte_events(raw_fd)
                     .with_context(err_context)?;
@@ -493,13 +501,14 @@ impl Tab {
     }
     pub fn page_scroll_up_by_pane_id(&mut self, pane_id: PaneId) {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
-            let scroll_rows = pane.rows().max(1).saturating_sub(1);
+            let rows = pane.rows().max(1).saturating_sub(1);
+            let scroll_rows = page_rows(&**pane, rows, None);
             scroll_up(&mut **pane, scroll_rows, None);
         }
     }
     pub fn page_scroll_down_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
-            let scroll_rows = pane.get_content_rows();
+            let scroll_rows = page_rows(&**pane, pane.get_content_rows(), None);
             if let Some(raw_fd) = scroll_down(&mut **pane, scroll_rows, None) {
                 self.process_pending_vte_events(raw_fd)?;
             }
@@ -508,18 +517,33 @@ impl Tab {
     }
     pub fn half_page_scroll_up_by_pane_id(&mut self, pane_id: PaneId) {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
-            let scroll_rows = (pane.rows().max(1).saturating_sub(1)) / 2;
+            let rows = pane.rows().max(1).saturating_sub(1);
+            let scroll_rows = page_rows(&**pane, rows, None) / 2;
             scroll_up(&mut **pane, scroll_rows, None);
         }
     }
     pub fn half_page_scroll_down_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
-            let scroll_rows = (pane.rows().max(1).saturating_sub(1)) / 2;
+            let rows = pane.rows().max(1).saturating_sub(1);
+            let scroll_rows = page_rows(&**pane, rows, None) / 2;
             if let Some(raw_fd) = scroll_down(&mut **pane, scroll_rows, None) {
                 self.process_pending_vte_events(raw_fd)?;
             }
         }
         Ok(())
+    }
+}
+
+/// A page of `rows`, or fewer where larger text leaves the grid with less than its pane has. A
+/// longer page would pass over rows nobody saw.
+fn page_rows(pane: &dyn Pane, rows: usize, client: Option<ClientId>) -> usize {
+    let own = client.and_then(|client| pane.client_grid_size(client));
+    let grid = own.map_or(usize::MAX, |(_, rows)| rows);
+    let shown = grid.min(pane.logical_size().1);
+    if shown < pane.get_content_rows() {
+        rows.min(shown)
+    } else {
+        rows
     }
 }
 

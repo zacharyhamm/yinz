@@ -345,3 +345,32 @@ fn a_selection_released_below_an_enlarged_shell_ends_with_its_last_row() {
     // Beside the grid the row is the pointer's, and all of it is selected.
     assert_eq!(select((2, 0), (columns + 3, 1)), from(2, 9));
 }
+
+/// A page is what the enlarged shell shows, not what its pane has room for.
+#[test]
+fn a_page_of_an_enlarged_shell_passes_over_no_row() {
+    let (mut tab, _writes) = shell(&[]);
+    tab.set_pane_density(SHELL, Some(ENLARGED)).unwrap();
+    let rows = VIEW.1 / 2;
+    let lines: Vec<_> = (0..40).map(|line| format!("line {line}")).collect();
+    print(&mut tab, &lines.join("\r\n"));
+    let mut shown_after = |scroll: &dyn Fn(&mut Tab)| {
+        scroll(&mut tab);
+        let shown = pass(&mut tab, None);
+        shown[..rows]
+            .iter()
+            .map(|row| row.trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown_after(&|_| ()), lines[35..]);
+    let up = |tab: &mut Tab| tab.scroll_active_terminal_up_page(CLIENT);
+    assert_eq!(shown_after(&up), lines[30..35]);
+    let up = |tab: &mut Tab| tab.page_scroll_up_by_pane_id(SHELL);
+    assert_eq!(shown_after(&up), lines[25..30]);
+    let up = |tab: &mut Tab| tab.scroll_active_terminal_up_half_page(CLIENT);
+    assert_eq!(shown_after(&up), lines[23..28]);
+    let down = |tab: &mut Tab| tab.scroll_active_terminal_down_page(CLIENT).unwrap();
+    assert_eq!(shown_after(&down), lines[28..33]);
+    let down = |tab: &mut Tab| tab.half_page_scroll_down_by_pane_id(SHELL).unwrap();
+    assert_eq!(shown_after(&down), lines[30..35]);
+}
