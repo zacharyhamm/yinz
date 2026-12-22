@@ -268,31 +268,35 @@ Deno.test("implementation prompts allow a rebase only for recorded main conflict
       }],
     },
   );
-  const logAccess = { issueName: "issue-test-1", controlDir: "/control dir" };
-  const prompt = (
-    role: Parameters<typeof taskPrompt>[0],
-    lastFailure?: string,
-    extras: Parameters<typeof taskPrompt>[8] = { logAccess },
-  ) =>
+  const bytes = new Uint8Array();
+  const files = assignmentManifest(
+    "/private",
+    new Map([
+      ["target", bytes],
+      ["snapshot", bytes],
+      ["packet", bytes],
+      ["template", bytes],
+      ["schema", bytes],
+      ["verificationLogs", bytes],
+    ]),
+  );
+  const prompt = (role: Parameters<typeof taskPrompt>[0]) =>
     taskPrompt(
       role,
-      { ...state, lastFailure },
+      state,
       "/fixture",
       "/standards",
       "Submission",
       undefined,
       undefined,
       undefined,
-      extras,
+      { files },
     );
   const access =
-    `Read each log named in lastFailure (read-only; this is not the evidence interface) with: env -u SWAMP_SERVE_URL -u SWAMP_SERVER_URL -u SWAMP_REPO_DIR -u SWAMP_WORKFLOWS_DIR swamp data query 'modelName == "issue-test-1" && name == "<log>"' --select content --repo-dir '/control dir'`;
-  const failed =
-    "Verification b6da10b0-c980-4b82-b920-640238095f1a failed at " +
-    `${"a".repeat(40)} (plan version 1): baseline lint (exit 101; log: ` +
-    "baseline-log-b6da10b0-c980-4b82-b920-640238095f1a-lint)";
-  const implement = prompt("implement", failed);
+    "Read the failed verification logs for lastFailure in /private/verification.log";
+  const implement = prompt("implement");
   assert(implement.includes(access), implement);
+  assert(!implement.includes("swamp data query"), implement);
   assert(
     implement.includes(
       "Do not rebase, except when lastFailure records conflicts with local main, or a failed baseline check that local main (refs/heads/main) already fixes: then rebase this branch onto local main",
@@ -305,25 +309,13 @@ Deno.test("implementation prompts allow a rebase only for recorded main conflict
   );
   assert(!implement.includes("Do not rebase, merge"), "Old rebase wording");
   assert(
-    prompt("implement_review_fixes", "x (exit 2; log: check-log-id-x)")
-      .includes(access),
+    prompt("implement_review_fixes").includes(access),
     "Repair implementer reads check logs",
   );
-  for (
-    const [role, lastFailure, extras] of [
-      ["implement", undefined, { logAccess }],
-      ["implement", "Merge attempt a failed: exit 101; log: /repo/ci.log", {
-        logAccess,
-      }],
-      ["implement", failed, {}],
-      ["review_code", failed, { logAccess }],
-    ] as const
-  ) {
-    assert(
-      !prompt(role, lastFailure, extras).includes("Read each log named"),
-      `${role} ${lastFailure} must not explain log access`,
-    );
-  }
+  assert(
+    !prompt("review_code").includes(access),
+    "Reviewers do not receive repair instructions",
+  );
 });
 
 Deno.test("review evaluation sources retain the byte identities used by live reviewers", async () => {

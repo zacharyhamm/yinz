@@ -534,8 +534,10 @@ provider defaults; no automatic permission bypass is selected.
 Codex, Muse and AGY require current, fully wired hooks. Check them on the
 worker host with `yinz hooks status --agent KIND`. AGY preflight includes
 `--project-dir WORKTREE` so it checks the worker's project hooks. Install missing
-hooks explicitly. Reinstall AGY hooks generated before v17 for status-line
-completion tracking. Fresh Muse and AGY workers need a visible composer and bind
+hooks explicitly. AGY requires a current `status-command` line as well as all
+five events. Reinstall scripts older than v18 using the intended Yinz binary
+so the status command and lifecycle hooks share its absolute path.
+Fresh Muse and AGY workers need a visible composer and bind
 their conversation on the first acknowledged prompt. Resolve workspace trust
 and permission dialogs deliberately.
 
@@ -547,9 +549,18 @@ needs Python 3 and access to the temporary assignment directory. If AGY asks
 permission to run the helper, resume the same task after approval. Both submission
 and `--status` wait up to 10 minutes for the controller to reconnect. On timeout,
 retry after recovery. Only assignments without a bundled helper fall back to
-running Swamp directly. Check Git access separately for
-implementation tasks. A linked worktree can have its Git metadata outside
-[AGY's terminal sandbox](https://antigravity.google/docs/sandbox/?tab=cli).
+running Swamp directly.
+
+New AGY implementation, repair, code review and UX review workers receive a
+separate Git check in the same pane before the assignment. The controller
+compares the reported HEAD and branch with its own inspection. Implementation
+and repair also check that temporary files can be created in the worktree's
+Git directory and the shared metadata, objects and branch directories.
+If the check fails, the controller withholds the assignment. In a linked
+worktree, run `git rev-parse --absolute-git-dir --git-common-dir` on the host
+to locate metadata outside [AGY's terminal sandbox](https://antigravity.google/docs/sandbox/?tab=cli).
+Check access for the worker and resume the task to retry the failed check.
+A permission dialog or interrupted observation resumes the original submission.
 
 The controller saves the task before dispatch; the reusable behavior saves launch
 intent before spawn and unique submission ID before prompt. Unresolved tasks
@@ -974,10 +985,11 @@ New plan, worktree adoption, technical or UX review, repair, refresh or rollback
 verification for an unchanged commit. Failed runs block and are not automatically
 rerun by `drive`, and drive never runs `repair` itself. `repair` with no reason
 copies the recorded failure items (probe conflicts, failed baseline and plan
-checks with their log names) into `lastFailure`; the implementation worker's
-prompt tells it how to read those logs and, for probe conflicts or a failed
-baseline check that local `main` already fixes, permits a rebase onto local
-`main`. Environment-only explicit reruns and repair procedures are in
+checks with their log names) into `lastFailure`. The controller copies the failed
+checks' logs into the private assignment directory so the worker can read them
+without querying Swamp or accessing the control checkout. For probe conflicts
+or a failed baseline check that local `main` already fixes, the prompt permits
+a rebase onto local `main`. Environment-only explicit reruns and repair procedures are in
 the recovery reference. Every run remains in event history. The launcher prints
 the checklist (probe line, baseline lines, plan lines) on stderr and JSON on
 stdout, exiting 2 on failure.
@@ -1154,6 +1166,7 @@ sandbox can read them without access to the Git directory or another checkout.
 | `packet.json` | The deterministic review/repair packet; its SHA-256 equals `continuity.packetDigest`. |
 | `evidence-template.json` | Role evidence with every required identity pre-filled (plan steps, prior-finding obligations, selected findings, blocking findings). A delta code review's steps carry its base review's conformance. An unedited template fails validation. |
 | `evidence-schema.json` | The role's JSON Schema. |
+| `verification.log` | Repair assignments with failed checks. Contains the baseline and plan check logs named in `lastFailure`, each labeled with its resource name and byte count. |
 | `baseline.json`, `feature.diff`, `delta.diff` | Captured continuity endpoints and the decoded diffs, when present. Referenced diffs are read from the issue's `review-diff-<sha256>` files and must match the recorded digest and length. |
 | `manifest.json` | Path, size and SHA-256 of every file. |
 | `submit_evidence.py` | AGY only. A read-only copy of the control checkout's helper, verified against the manifest. |

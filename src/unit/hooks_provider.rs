@@ -83,9 +83,13 @@ fn agy_hooks_status_checks_the_worker_project_from_another_directory() {
         "{status}"
     );
     assert!(!status.contains("missing:"), "{status}");
+    assert!(status.contains("--agy-status (current)"), "{status}");
     let script = root.join(".gemini/yinz/yinz-hook.sh");
     let current = std::fs::read_to_string(&script).unwrap();
-    std::fs::write(&script, current.replace("yinz-hook v17 ", "yinz-hook v16 ")).unwrap();
+    std::fs::write(&script, current.replace("--agy-status", "--unsupported")).unwrap();
+    let broken = run("status");
+    assert!(broken.contains("missing: AGY --agy-status"), "{broken}");
+    std::fs::write(&script, current.replace("yinz-hook v18 ", "yinz-hook v17 ")).unwrap();
     let stale = run("status");
     assert!(stale.contains("older than this yinz"), "{stale}");
     assert!(stale.contains("missing: current executable AGY hook commands"));
@@ -107,6 +111,31 @@ fn agy_hooks_status_checks_the_worker_project_from_another_directory() {
     )
     .unwrap();
     assert!(run("status").contains("missing: current executable AGY hook commands"));
+}
+
+#[test]
+fn agy_status_command_uses_the_installed_reporter_even_with_a_stale_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("worker home");
+    std::fs::create_dir(&home).unwrap();
+    success(hooks(&home, &["install", "--agent", "agy"]));
+    yinz_test_support::write_warm_script(&home.join("yinz"), "exit 99");
+    let settings = yinz_agent_runtime::launch::agy_status_settings();
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(settings["statusLine"]["command"].as_str().unwrap())
+        .env("HOME", &home)
+        .env("PATH", &home)
+        .env_remove("YINZ_PANE_REF")
+        .env_remove("YINZ_REMOTE_PANE_TOKEN");
+    assert!(success(command.output().unwrap()).is_empty());
+    let failed = command
+        .env("YINZ_PANE_REF", "abcdef012345")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("AGY --agy-status failed"));
 }
 
 #[test]

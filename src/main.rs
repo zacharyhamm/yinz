@@ -225,8 +225,10 @@ fn main() {
             paths.socket_dir(),
             std::env::var(PANE_TOKEN_ENV).ok(),
             std::env::var("YINZ_PANE_REF").ok(),
-        ) {
-            agy::report_status(&paths, route, agent_hooks::agy_hooks_ready).non_fatal();
+        ) && let Err(error) = agy::report_status(&paths, route, agent_hooks::agy_hooks_ready)
+        {
+            eprintln!("AGY --agy-status failed: {error:#}");
+            std::process::exit(1);
         }
         return;
     }

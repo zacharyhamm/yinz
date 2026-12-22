@@ -3964,16 +3964,18 @@ Deno.test("repair of a failed verification hands its logs to the implementation 
     durationMs: 50,
     worktreeUnchanged: true,
   });
-  await h.drive.execute({ agent: options }, h.context);
+  await h.drive.execute({ agent: { ...options, kind: "agy" } }, h.context);
   equal(result(h).decision, "blocked");
   const implementPrompts = () =>
     h.writes.filter((w) =>
       w.spec === "agent-task" && w.value.role === "implement"
     ).map((w) => AgentTaskSchema.parse(w.value));
   const first = implementPrompts().at(-1)!;
-  assert(!first.prompt.includes("Read each log named in lastFailure"));
+  assert(!first.assignmentFiles?.files.verificationLogs);
   const failed = await loadState(h.context);
   const verification = failed.verification!;
+  const name = verification.baseline![0].log!;
+  h.files.set(name, new TextEncoder().encode("lint failed on worker source"));
   // No reason is needed: the recorded failure becomes lastFailure.
   await saveState(h.context, "repair", transition(failed, "repair", {}));
   const repaired = await loadState(h.context);
@@ -3990,12 +3992,16 @@ Deno.test("repair of a failed verification hands its logs to the implementation 
     workerMaterial(h, task).includes(repaired.lastFailure!),
     "lastFailure in the bound packet",
   );
+  const log = task.assignmentFiles!.files.verificationLogs!;
+  equal(task.config.kind, "agy");
+  assert(log.path.endsWith("/verification.log"));
   assert(
     task.prompt.includes(
-      `Read each log named in lastFailure (read-only; this is not the evidence interface) with: env -u SWAMP_SERVE_URL -u SWAMP_SERVER_URL -u SWAMP_REPO_DIR -u SWAMP_WORKFLOWS_DIR swamp data query 'modelName == "issue-default-85" && name == "<log>"' --select content --repo-dir '/repo/control'`,
+      `Read the failed verification logs for lastFailure in ${log.path}`,
     ),
-    task.prompt,
   );
+  assert(!task.prompt.includes("swamp data query"));
+  assert(!task.prompt.includes("lint failed on worker source"));
   const rounds = h.resources.get("rounds") as {
     records: {
       assignmentId: string;
@@ -7062,6 +7068,29 @@ Deno.test("interrupted submission fencing preserves parent state and resumes bef
   equal(h.calls.length, 1);
 });
 
+Deno.test("AGY requests Git access for implementation and independent review only as needed", async () => {
+  for (const role of ["implement", "review_code"] as const) {
+    const h = harness(
+      implementing(),
+      role === "implement" ? { summary: "Implemented", commit: head } : {
+        planVersion: 1,
+        commit: head,
+        steps: [{ id: "fix", status: "implemented" }],
+        findings: [],
+      },
+    );
+    await h.methods.run_agent.execute(
+      { ...options, kind: "agy", role },
+      h.context,
+    );
+    equal(taskView(h.resources).config.gitPreflight, {
+      head,
+      branch: "issue-85",
+      writable: role === "implement",
+    });
+  }
+});
+
 Deno.test("every provider completes lifecycle work through the same typed Swamp receipt", async () => {
   for (const kind of ["claude", "codex", "muse", "pi", "agy"] as const) {
     const h = harness();
@@ -7072,6 +7101,7 @@ Deno.test("every provider completes lifecycle work through the same typed Swamp 
     );
     const task = AgentTaskSchema.parse(h.resources.get("agent-task"));
     equal(task.config.kind, kind);
+    equal(task.config.gitPreflight, undefined);
     const files = task.assignmentFiles!;
     if (kind === "agy") {
       assert(!files.directory.startsWith("/repo/.git/"));

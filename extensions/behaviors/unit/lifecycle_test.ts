@@ -1028,6 +1028,15 @@ Deno.test("verification failure items list conflicts, baseline and plan failures
     verificationFailureItems(failed, (log) => `query ${log}`)[2],
     `docs (exit 2; log: query check-log-${id}-docs)`,
   );
+  failed.checks[1].bootstrapLog = "/control/docs.log";
+  equal(
+    verificationFailureItems(failed, (log) => `query ${log}`)[2],
+    "docs (exit 2; log: /control/docs.log)",
+  );
+  equal(
+    verificationFailureItems(failed)[2],
+    `docs (exit 2; log: check-log-${id}-docs)`,
+  );
   assert(
     describeVerificationFailure(failed).startsWith(
       `Verification ${id} failed at ${head} (plan version 1): rebase conflicts`,

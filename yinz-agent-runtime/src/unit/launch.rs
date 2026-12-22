@@ -819,7 +819,7 @@ fn a_sandboxed_run_resumes_in_its_bubblewrap_environment() {
 
 #[test]
 fn agy_launch_spec_translation() {
-    let status = r#"{"statusLine":{"command":"yinz --agy-status","stack_with_default":true}}"#;
+    let status = r#"{"statusLine":{"command":"\"$HOME/.gemini/yinz/yinz-hook.sh\" --agy-status","stack_with_default":true}}"#;
     assert_eq!(normalize_kind("agy"), "agy");
     assert_eq!(normalize_kind("antigravity"), "agy");
     assert_eq!(binary_for("agy"), "agy");

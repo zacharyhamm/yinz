@@ -3,6 +3,7 @@
  * reads for its task. The prompt binds their manifest, including any helper
  * delivered to a sandboxed worker.
  */
+import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { z } from "npm:zod@4.6.7";
@@ -24,7 +25,13 @@ import {
   SubmitRoleSchemas,
 } from "./issue_evidence.ts";
 import { isInlineBaseline } from "./review_continuity.ts";
-import { baselineBytes, decodeDiff, type DiffStore } from "./review_diffs.ts";
+import {
+  baselineBytes,
+  decodeDiff,
+  type DiffContext,
+  type DiffStore,
+  ISSUE_BEHAVIOR_TYPE,
+} from "./review_diffs.ts";
 
 const Digest = z.string().regex(/^[0-9a-f]{64}$/);
 const File = z.object({
@@ -42,6 +49,7 @@ export const AssignmentFilesSchema = z.object({
     template: File,
     schema: File,
     helper: File.optional(),
+    verificationLogs: File.optional(),
     baseline: File.optional(),
     featureDiff: File.optional(),
     delta: File.optional(),
@@ -56,6 +64,7 @@ export const FILE_NAMES = {
   template: "evidence-template.json",
   schema: "evidence-schema.json",
   helper: "submit_evidence.py",
+  verificationLogs: "verification.log",
   baseline: "baseline.json",
   featureDiff: "feature.diff",
   delta: "delta.diff",
@@ -80,6 +89,43 @@ function sha256(bytes: Uint8Array) {
 }
 function pretty(value: unknown) {
   return encoder.encode(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+type LogSource = Pick<DiffContext, "modelId" | "dataRepository">;
+
+/** Repair clears verification. Resolve only check resources in this issue, never paths from failure text. */
+export async function verificationLogBytes(
+  task: Pick<AssignmentSource, "role" | "before">,
+  context: LogSource,
+): Promise<Uint8Array | undefined> {
+  if (task.role !== "implement" && task.role !== "implement_review_fixes") {
+    return;
+  }
+  const failure = task.before.lastFailure ?? "";
+  const names = new Set(
+    failure.matchAll(
+      /; log: ((?:check|baseline)-log-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-[a-z0-9][a-z0-9_-]{0,47})\)/g,
+    ).map((match) => match[1]),
+  );
+  const parts: Uint8Array[] = [];
+  for (const name of names) {
+    const bytes = await context.dataRepository.getContent(
+      ISSUE_BEHAVIOR_TYPE,
+      context.modelId,
+      name,
+    );
+    if (!bytes) {
+      throw new Error(
+        `Missing verification log ${name} in the issue's Swamp data`,
+      );
+    }
+    parts.push(
+      encoder.encode(`=== ${name} (${bytes.length} bytes) ===\n`),
+      bytes,
+      encoder.encode("\n"),
+    );
+  }
+  if (parts.length) return Buffer.concat(parts);
 }
 
 type Baseline = NonNullable<
@@ -448,6 +494,7 @@ async function publishFile(
 export async function publishAssignmentFiles(
   task: { assignmentFiles: AssignmentFiles } & AssignmentSource,
   diffs?: DiffStore,
+  logs?: LogSource,
 ): Promise<void> {
   const files = AssignmentFilesSchema.parse(task.assignmentFiles);
   const directory = files.directory;
@@ -481,6 +528,9 @@ export async function publishAssignmentFiles(
     await publishFile(directory, info.uid, name, file, async () => {
       if (key === "helper") {
         return await Deno.readFile(evidenceHelper(task.submission.controlDir));
+      }
+      if (key === "verificationLogs") {
+        return logs && await verificationLogBytes(task, logs);
       }
       const baseline = task.continuity?.baseline;
       contents ??= assignmentFileContents(

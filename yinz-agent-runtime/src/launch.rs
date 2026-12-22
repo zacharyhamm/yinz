@@ -490,7 +490,10 @@ fn claude_question_only_settings() -> serde_json::Value {
 }
 
 pub fn agy_status_settings() -> serde_json::Value {
-    serde_json::json!({"statusLine":{"command":"yinz --agy-status","stack_with_default":true}})
+    serde_json::json!({"statusLine":{
+        "command": r#""$HOME/.gemini/yinz/yinz-hook.sh" --agy-status"#,
+        "stack_with_default": true
+    }})
 }
 
 fn is_hook_settings(settings: serde_json::Value) -> bool {

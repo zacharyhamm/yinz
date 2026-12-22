@@ -23,6 +23,13 @@ struct Subagent {
 }
 
 impl Status {
+    fn hook(self, name: &str) -> AgentHook {
+        let mut hook = AgentHook::new(name);
+        hook.envelope.session_id = Some(self.conversation_id);
+        hook.envelope.cwd = HookField::Set(self.cwd);
+        hook
+    }
+
     fn idle(&self) -> bool {
         self.agent_state == "idle"
             && self.pending_input_count == 0
@@ -64,26 +71,13 @@ pub fn report_status(
         std::io::stdin().take(yinz_types::agent::NATIVE_HOOK_MAX_BYTES as u64),
     )
     .map_err(|_| anyhow!("invalid AGY status"))?;
-    if !status.idle() && !status.tool_confirmation_pending {
-        return Ok(());
-    }
     let Some(id) = agent_ancestor("agy") else {
         return Ok(());
     };
     let marker = marker_path(paths.tmp_dir(), "agy", id);
-    if let Some(hook) = update(&marker, status, hooks_ready)? {
-        let sent = send(&route, "agy", &hook, &ObserverPaths::new(paths));
-        if sent.is_err() && hook.hook_event_name() == "SessionStart" {
-            let _lock = lock_marker(&marker)?;
-            if !marker.try_exists().context("check AGY conversation")? {
-                std::fs::remove_file(marker.with_extension("status"))
-                    .context("release undelivered AGY startup")
-                    .non_fatal();
-            }
-        }
-        sent?;
-    }
-    Ok(())
+    apply_status(&marker, status, hooks_ready, |hook| {
+        send(&route, "agy", &hook, &ObserverPaths::new(paths))
+    })
 }
 
 pub(super) fn has_status_settings(args: &[std::ffi::OsString]) -> bool {
@@ -121,46 +115,73 @@ pub(super) fn claim_status(marker: &Path) -> Result<bool> {
     }
 }
 
-fn update(
+fn apply_status(
     marker: &Path,
     status: Status,
     hooks_ready: impl FnOnce() -> Result<bool>,
-) -> Result<Option<AgentHook>> {
+    deliver: impl FnOnce(AgentHook) -> Result<()>,
+) -> Result<()> {
     let _lock = lock_marker(marker)?;
     let file = marker.with_extension("status");
-    let mut hook = if !marker.try_exists().context("check AGY conversation")? {
+    if !marker.try_exists().context("check AGY conversation")? {
         if !status.idle() || !hooks_ready()? {
-            return Ok(None);
+            return Ok(());
         }
         // Editing the composer can refresh the status line while the guarded
         // prompt is being prepared. A second SessionStart cancels delivery.
         if !claim_status(marker)? {
-            return Ok(None);
+            return Ok(());
         }
-        let mut hook = AgentHook::new("SessionStart");
+        let mut hook = status.hook("SessionStart");
         hook.envelope.source = HookField::Set("startup".into());
         hook.agy_mut().hooks_ready = HookField::Set(true);
-        hook
-    } else {
-        let Some(identity) = current_prompt(marker, &status.conversation_id)? else {
-            return Ok(None);
-        };
-        if !status.tool_confirmation_pending {
-            if status.idle()
-                && std::fs::read_to_string(&file).context("read AGY status")?
-                    == format!("stopped {identity}")
-            {
-                write_marker(&file, "agy", &format!("idle {identity}"))?;
-            }
-            return Ok(None);
-        }
-        let mut hook = AgentHook::new("PermissionRequest");
-        hook.notification_mut().permission_mode = HookField::Set("manual".into());
-        hook
+        return deliver(hook).inspect_err(|_| {
+            std::fs::remove_file(&file)
+                .context("release undelivered AGY startup")
+                .non_fatal();
+        });
+    }
+    let Some(identity) = current_prompt(marker, &status.conversation_id)? else {
+        return Ok(());
     };
-    hook.envelope.session_id = Some(status.conversation_id);
-    hook.envelope.cwd = HookField::Set(status.cwd);
-    Ok(Some(hook))
+    let previous = std::fs::read_to_string(&file).context("read AGY status")?;
+    let state = previous
+        .split_once(' ')
+        .filter(|(_, prompt)| *prompt == identity)
+        .map_or("working", |(state, _)| state);
+    let idle = status.idle();
+    let record = |state| write_marker(&file, "agy", &format!("{state} {identity}"));
+    // Keep the Stop boundary across permission waits. Only commit a permission
+    // transition after delivery so a later callback can retry a failed report.
+    match state {
+        "failed" => Ok(()),
+        "pending" | "pending-stopped" => {
+            if status.tool_confirmation_pending || (status.agent_state != "working" && !idle) {
+                return Ok(());
+            }
+            deliver(status.hook("ElicitationResult"))?;
+            match state {
+                "pending" => record("working"),
+                _ if idle => record("idle"),
+                _ => record("stopped"),
+            }
+        },
+        _ if status.tool_confirmation_pending => {
+            if state == "idle" {
+                record("stopped")?;
+            }
+            let mut hook = status.hook("PermissionRequest");
+            hook.notification_mut().permission_mode = HookField::Set("manual".into());
+            deliver(hook)?;
+            match state {
+                "stopped" | "idle" => record("pending-stopped"),
+                _ => record("pending"),
+            }
+        },
+        "idle" if !idle => record("stopped"),
+        "stopped" if idle => record("idle"),
+        _ => Ok(()),
+    }
 }
 
 fn current_prompt(marker: &Path, session: &str) -> Result<Option<String>> {

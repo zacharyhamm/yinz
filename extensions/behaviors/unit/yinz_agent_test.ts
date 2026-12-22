@@ -88,6 +88,8 @@ const hooks = {
     "Codex:\nscript: /hooks/script (current)\nuser: /hooks/config - 12 of 12 events wired\n",
   stderr: "",
 };
+const agyStatus = "status-command: /worker/yinz --agy-status (current)\n";
+const agyHooks = { ...hooks, stdout: hooks.stdout + agyStatus };
 type Reply = Record<string, unknown> | Record<string, unknown>[] | Error;
 
 function harness(replies: Reply[], overrides: Record<string, unknown> = {}) {
@@ -899,7 +901,7 @@ Deno.test("empty optional workflow settings do not override provider defaults or
 Deno.test("Muse and AGY first submissions bind their conversations, while other providers require one", async () => {
   for (const kind of ["muse", "agy"]) {
     const h = harness([
-      hooks,
+      kind === "agy" ? agyHooks : hooks,
       spawned,
       ready("", kind),
       completed({ agents: [agent(`${kind}-1`, kind)] }),
@@ -923,7 +925,7 @@ Deno.test("an acknowledged AGY permission wait pins the first conversation for r
     agents: [agent("agy-1", "agy")],
   });
   const h = harness([
-    hooks,
+    agyHooks,
     spawned,
     ready("", "agy"),
     { ...reply, outcome: "needs_input" },
@@ -945,7 +947,7 @@ Deno.test("first acknowledged Muse and AGY observations guard recovery by conver
     const agents = [agent(`${kind}-1`, kind)];
     for (const outcome of ["interrupted", "status_unavailable"]) {
       const h = harness([
-        hooks,
+        kind === "agy" ? agyHooks : hooks,
         spawned,
         ready("", kind),
         inputInterrupted({ agents, outcome }),
@@ -978,7 +980,7 @@ Deno.test("first acknowledged Muse and AGY observations guard recovery by conver
       ]
     ) {
       const h = harness([
-        hooks,
+        kind === "agy" ? agyHooks : hooks,
         spawned,
         ready("", kind),
         inputInterrupted({ agents, ...patch }),
@@ -993,13 +995,167 @@ Deno.test("first acknowledged Muse and AGY observations guard recovery by conver
   }
 });
 
+Deno.test("AGY requires a verified status command even with complete hook wiring", async () => {
+  const h = harness([hooks], { kind: "agy" });
+  await rejects(
+    () => runAgent({ prompt: "Fix it" }, h.context, h.dependencies),
+    "--agy-status",
+  );
+  equal(h.records.get("state")?.outcome, "hooks_unavailable");
+  equal(h.calls.length, 1);
+  const broken = harness(
+    [agyHooks, spawned, { outcome: "status_unavailable" }],
+    { kind: "agy" },
+  );
+  await rejects(
+    () => runAgent({ prompt: "Fix it" }, broken.context, broken.dependencies),
+    "--agy-status",
+  );
+  assert(!broken.calls.some((c) => c.args.includes("prompt")));
+});
+
+Deno.test("AGY withholds Git work on sandbox errors, incomplete checks or the wrong checkout", async () => {
+  const head = "a".repeat(40);
+  for (
+    const message of [
+      "fatal: not a git repository: /repo/.git/worktrees/issue",
+      "PermissionError: [Errno 13] Permission denied",
+      `${head}\nissue`,
+      `${head}\nmain\ngit-ok`,
+      `${"b".repeat(40)}\nissue\ngit-ok`,
+    ]
+  ) {
+    const h = harness([
+      agyHooks,
+      spawned,
+      ready("", "agy"),
+      completed({ agents: [agent("agy-1", "agy")], message }),
+    ], {
+      kind: "agy",
+      gitPreflight: { head, branch: "issue", writable: true },
+    });
+    await rejects(
+      () => runAgent({ prompt: "Implement it" }, h.context, h.dependencies),
+      "read/write sandbox access",
+    );
+    equal(h.records.get("state")?.outcome, "git_unavailable");
+    assert(String(h.records.get("state")?.lastError).includes(message));
+    assert(h.calls[3].stdin?.includes("git rev-parse --verify HEAD"));
+    assert(h.calls[3].stdin?.includes("TemporaryFile"));
+    assert(!h.calls.some((c) => c.stdin?.includes("Implement it")));
+    assert(!h.records.has("result"));
+  }
+});
+
+Deno.test("AGY can retry a blocked Git check against a linked worktree without changing HEAD", async () => {
+  await withArtifacts(async (root) => {
+    const git = async (...args: string[]) => {
+      const result = await new Deno.Command("git", { args, cwd: root })
+        .output();
+      assert(result.success, new TextDecoder().decode(result.stderr));
+      return new TextDecoder().decode(result.stdout).trim();
+    };
+    await git("init", "--initial-branch=main");
+    await git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "base",
+    );
+    const head = await git("rev-parse", "HEAD");
+    await git("worktree", "add", "-b", "issue", "linked tree");
+    const agents = [agent("agy-1", "agy")];
+    const h = harness([
+      agyHooks,
+      spawned,
+      ready("", "agy"),
+      completed({ agents, message: "Permission denied" }),
+    ], {
+      kind: "agy",
+      gitPreflight: { head, branch: "issue", writable: true },
+    });
+    await rejects(
+      () => runAgent({ prompt: "Implement it" }, h.context, h.dependencies),
+      "Assignment withheld",
+    );
+    const command = h.calls[3].stdin!.split("\n").slice(1).join("\n");
+    const probe = await new Deno.Command("/bin/sh", {
+      cwd: `${root}/linked tree`,
+      args: ["-c", command],
+    }).output();
+    assert(probe.success, new TextDecoder().decode(probe.stderr));
+    equal(await git("-C", "linked tree", "rev-parse", "HEAD"), head);
+    equal(await git("-C", "linked tree", "status", "--porcelain"), "");
+    let id = 1;
+    h.dependencies.id = () => `submission-${++id}`;
+    h.replies.push(
+      ready("agy-1", "agy"),
+      completed({
+        agents,
+        submission_id: "submission-2",
+        message: new TextDecoder().decode(probe.stdout),
+      }),
+      ready("agy-1", "agy"),
+      completed({ agents, submission_id: "submission-3" }),
+    );
+    await resumeAgent(h.context, h.dependencies);
+    equal(h.calls[5].stdin, h.calls[3].stdin);
+    equal(h.calls[7].stdin, "Implement it");
+    equal(h.records.get("result")?.submissionId, "submission-3");
+  });
+});
+
+Deno.test("AGY resumes the Git probe before dispatching a separate assignment in the same pane", async () => {
+  const head = "a".repeat(40);
+  const agents = [agent("agy-1", "agy")];
+  const h = harness([
+    agyHooks,
+    spawned,
+    ready("", "agy"),
+    completed({
+      agents,
+      outcome: "needs_input",
+      acknowledged: true,
+      turn_id: "probe",
+    }),
+    completed({ agents, turn_id: "probe", message: `${head}\nissue\ngit-ok` }),
+    ready("agy-1", "agy"),
+    completed({ agents, submission_id: "assignment", turn_id: "review" }),
+  ], { kind: "agy", gitPreflight: { head, branch: "issue", writable: false } });
+  await rejects(
+    () => runAgent({ prompt: "Review it" }, h.context, h.dependencies),
+    "needs_input",
+  );
+  h.dependencies.id = () => "assignment";
+  await resumeAgent(h.context, h.dependencies);
+  const prompts = h.calls.filter((c) => c.args.includes("prompt"));
+  equal(prompts.length, 2);
+  assert(!prompts[0].stdin?.includes("TemporaryFile"));
+  assert(!prompts[0].stdin?.includes(head));
+  equal(prompts[1].stdin, "Review it");
+  equal(prompts[1].args.slice(-3), ["--conversation", "agy-1", "--json"]);
+  equal(h.records.get("state")?.gitProbe, {
+    submissionId: "submission-1",
+    passed: true,
+  });
+  equal(h.records.get("result")?.submissionId, "assignment");
+  equal(h.records.get("result")?.turnId, "review");
+});
+
 Deno.test("AGY preflight checks project hooks while user-only providers omit the project", async () => {
   for (const kind of ["agy", "codex", "muse"]) {
     const h = harness([
       {
         ...hooks,
         stdout:
-          `${kind}:\nscript: /hooks/script (current)\nproject: /work/issue/.agents/hooks.json - 12 of 12 events wired\n`,
+          `${kind}:\nscript: /hooks/script (current)\nproject: /work/issue/.agents/hooks.json - 12 of 12 events wired\n` +
+          (kind === "agy" ? agyStatus : ""),
       },
       spawned,
       ready("conversation-1", kind),

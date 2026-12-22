@@ -58,8 +58,8 @@ fn pi_extension(yinz: &Path) -> String {
 /// A missed bump is silent and total: `status` calls the old script current, and every event
 /// on a machine installed before the change goes nowhere.
 const SCRIPT_VERSION: u32 = 16;
-// Older AGY scripts can pin a reporter that never records status-line Stop markers.
-const AGY_SCRIPT_VERSION: u32 = 17;
+// v18 routes the status command through the same pinned reporter as lifecycle hooks.
+const AGY_SCRIPT_VERSION: u32 = 18;
 
 fn current_script(agent: HookAgent, text: &str) -> bool {
     if agent == HookAgent::Agy {
@@ -333,7 +333,13 @@ YINZ_BIN='{yinz}'
 # broadcasts the event itself to the plugins: the pane reports its own busy/waiting/idle
 # state instead of being guessed at from its screen.
 #
-# Two rules this file keeps, both of which matter:
+# The status command passes stdin and failures directly to AGY.
+YINZ_BIN='{yinz}'
+if [ "$1" = --agy-status ]; then
+    exec "$YINZ_BIN" --agy-status
+fi
+#
+# Two rules for lifecycle hooks:
 #   - it writes JSON decisions on stdout as expected by Antigravity.
 #   - it always exits 0. A hook that fails must not interfere with the agent it is
 #     only reporting on.
@@ -361,9 +367,6 @@ finish() {{
 # asking session's, on a machine that has no such session. Neither set: not a yinz pane at all,
 # but Antigravity still requires valid JSON output.
 [ -n "${token_env}" ] || [ -n "$YINZ_PANE_REF" ] || finish "$1"
-
-YINZ_BIN='{yinz}'
-[ -x "$YINZ_BIN" ] || YINZ_BIN=yinz
 
 feed() {{
     case "$1" in
@@ -1387,10 +1390,25 @@ fn status(files: &Files) -> Result<()> {
             "launch:  `yinz agent muse -- [muse arguments]` (automatic for Yinz agent launches)"
         ))?;
     }
-    if files.agent == HookAgent::Agy && wired_anywhere > 0 && !agy_wired(files)? {
-        status_line(format_args!(
-            "missing: current executable AGY hook commands. Check settings and reinstall the hooks."
-        ))?;
+    if files.agent == HookAgent::Agy {
+        let binary = std::env::current_exe().context("resolve AGY status reporter")?;
+        if read_generated(&files.script)? != Some(script(HookAgent::Agy, &binary)) {
+            status_line(format_args!(
+                "missing: AGY --agy-status command pinned to {}. Run `yinz hooks install --agent agy` with this binary.",
+                binary.display()
+            ))?;
+        } else if agy_wired(files)? {
+            status_line(format_args!(
+                "status-command: {} --agy-status (current)",
+                binary.display()
+            ))?;
+            return Ok(());
+        }
+        if wired_anywhere > 0 {
+            status_line(format_args!(
+                "missing: current executable AGY hook commands. Check settings and reinstall the hooks."
+            ))?;
+        }
     }
     Ok(())
 }

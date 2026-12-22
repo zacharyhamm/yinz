@@ -140,7 +140,7 @@ impl super::AgentController {
         let identical = || {
             self.identical_unconfirmed(pane, observation).map(|old| PromptGate::Reject {
                 outcome: AgentOutcome::Rejected,
-                message: format!("earlier submission {old} with the same text was never confirmed, so its late acceptance could not be told apart from this prompt; change the text, wait for it with agent wait {pane} --submission {old}, or discard it in the web app"),
+                message: format!("earlier submission {old} with the same text was never confirmed. Wait for it with yinz agent wait {pane} {}. Changing the text could start overlapping work.", super::cli_option("submission", &old)),
                 unconfirmed: Some(old),
             })
         };

@@ -42,6 +42,7 @@ FILE_NAMES = {
     "template": "evidence-template.json",
     "schema": "evidence-schema.json",
     "helper": "submit_evidence.py",
+    "verificationLogs": "verification.log",
     "baseline": "baseline.json",
     "featureDiff": "feature.diff",
     "delta": "delta.diff",

@@ -7,6 +7,7 @@ import {
   evidenceTemplate,
   FILE_NAMES,
   publishAssignmentFiles,
+  verificationLogBytes,
 } from "../_lib/assignment_files.ts";
 import {
   assignmentCore,
@@ -714,6 +715,58 @@ Deno.test("missing plan templates regenerate with the saved contract after rollb
       await Deno.readTextFile(assignmentFiles.files.template.path),
       decode(original),
     );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("repair logs are issue-scoped, private and regenerated only from matching bytes", async () => {
+  const check = `check-log-${id}-unit`;
+  const baseline = `baseline-log-${id}-lint`;
+  const state = implementing();
+  state.lastFailure =
+    `Fix this; log: /private/do-not-read)\n\nVerification ${id} failed at ${head} (plan version 1): baseline lint (exit 2; log: ${baseline}); unit (exit 1; log: ${check})`;
+  const { task } = source(state, "implement");
+  const stored = new Map([
+    [baseline, new TextEncoder().encode("lint error")],
+    [check, new TextEncoder().encode("unit failure")],
+  ]);
+  const logs = {
+    modelId: "parent",
+    dataRepository: {
+      getContent(type: string, model: string, name: string) {
+        equal([type, model], ["@yinz/issue-lifecycle", "parent"]);
+        return Promise.resolve(stored.get(name) ?? null);
+      },
+    },
+  };
+  equal(
+    await verificationLogBytes({ ...task, role: "review_code" }, logs),
+    undefined,
+  );
+  const bytes = await verificationLogBytes(task, logs);
+  assert(bytes);
+  equal(
+    decode(bytes),
+    `=== ${baseline} (10 bytes) ===\nlint error\n=== ${check} (12 bytes) ===\nunit failure\n`,
+  );
+  const contents = assignmentFileContents(task);
+  contents.set("verificationLogs", bytes);
+  const root = await Deno.makeTempDir();
+  try {
+    const assignmentFiles = assignmentManifest(join(root, id), contents);
+    const path = assignmentFiles.files.verificationLogs!.path;
+    const publish = () =>
+      publishAssignmentFiles({ ...task, assignmentFiles }, undefined, logs);
+    await publish();
+    equal((await Deno.stat(path)).mode! & 0o777, 0o400);
+    equal(await Deno.readTextFile(path), decode(bytes));
+    stored.delete(check);
+    await publish();
+    await Deno.remove(path);
+    await rejects(publish, `Missing verification log ${check}`);
+    stored.set(check, new TextEncoder().encode("changed"));
+    await rejects(publish, "cannot be reproduced");
   } finally {
     await Deno.remove(root, { recursive: true });
   }

@@ -549,7 +549,7 @@ export function probeConflictPaths(probe: RebaseProbe): string {
  */
 export function verificationFailureItems(
   verification: Verification,
-  logRef: (log: string) => string = (log) => log,
+  logRef?: (log: string) => string,
 ): string[] {
   const item = (
     label: string,
@@ -558,7 +558,7 @@ export function verificationFailureItems(
     `${label} (${
       check.skipped ??
         `${checkOutcome(check)}; log: ${
-          check.bootstrapLog ?? logRef(check.log!)
+          logRef ? check.bootstrapLog ?? logRef(check.log!) : check.log!
         }`
     })`;
   const probe = verification.rebaseProbe;

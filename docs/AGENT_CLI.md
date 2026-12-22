@@ -135,7 +135,11 @@ From another directory, check both user and project wiring with
 
 Managed AGY launches use `--no-server` and session-only `--settings` for a
 [status line command](https://antigravity.google/docs/cli/statusline/).
-Keep the current `yinz` on AGY's `PATH`. With AGY CLI 1.6.1, Yinz checks the
+The status command and lifecycle hooks use the same executable pinned by
+`yinz hooks install --agent agy`. Reinstall hooks from the intended binary
+after upgrading from a script older than v18 or moving the binary. Check for
+`status-command: … --agy-status (current)` in the hook status output.
+With AGY CLI 1.6.1, Yinz checks the
 submitted prompt in the transcript and waits for a final answer and an idle
 status after the last [Stop hook](https://antigravity.google/docs/hooks/?tab=cli).
 A Stop handler can continue a turn. Queued input, pending tools, active tasks
@@ -874,7 +878,11 @@ work.
 
 The default deadline is 30 seconds. `prompt --wait` defaults to 10 minutes.
 `--timeout` accepts durations from `1ms` to `24h` and includes acceptance time.
-Timeout does not cancel work already submitted or prove that the work failed.
+After a prompt timeout, first run the command in the reply to retrieve the
+original submission's outcome. It takes the form
+`yinz --session SESSION agent wait TARGET --submission ID --conversation CONVERSATION`
+and omits `--conversation` when unpinned. A timeout does not cancel work.
+Sending another prompt, even with different text, risks overlapping work.
 An unacknowledged timeout means acceptance is uncertain. An acknowledged timeout
 means the turn was accepted, but Yinz did not observe completion before the deadline.
 Failure and interruption messages retain the provider's message when available.
@@ -907,8 +915,8 @@ newer prompt. It no longer blocks the agent indefinitely:
 - **Identical text** is refused, because its acceptance could not be told apart.
   Text submitted to a working agent is exempt: agents take it up in order, so the
   oldest matching submission owns each acknowledgement.
-  The refusal names the earlier submission in `unconfirmed_submission`. Change the
-  text, wait for it with `agent wait TARGET --submission ID`, or discard it.
+  The refusal names the earlier submission in `unconfirmed_submission`. Wait for
+  it with `agent wait TARGET --submission ID` before deciding whether to retry.
 - **Settling releases it.** Once a report arrives after the claim's last write,
   no input follows that report, and the agent then stays idle with no background
   work for three seconds, the claim is released. Its result becomes `interrupted`

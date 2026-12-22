@@ -116,6 +116,8 @@ class SubmitEvidenceTests(unittest.TestCase):
         if agy:
             files[HELPER.name] = HELPER.read_bytes()
             keys[HELPER.name] = "helper"
+            files["verification.log"] = b"failed check output"
+            keys["verification.log"] = "verificationLogs"
         manifest = {"version": 1, "directory": str(self.task_dir), "files": {}}
         for name, data in files.items():
             path = self.task_dir / name
@@ -301,6 +303,16 @@ class SubmitEvidenceTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         result, _ = self.helper(str(self.evidence_file))
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tampered_verification_log_sends_nothing(self):
+        self.write_assignment(agy=True)
+        log = self.task_dir / "verification.log"
+        log.chmod(0o600)
+        log.write_bytes(b"changed")
+        result, output = self.helper(str(self.evidence_file))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("verification.log differs", output["error"])
+        self.assertEqual(self.calls(), [])
 
     def test_tampered_assignment_file_sends_nothing(self):
         packet = self.task_dir / "packet.json"

@@ -2634,11 +2634,12 @@ fn timeout_keeps_the_claim_until_the_original_submission_is_resolved() {
         .agent_control_deadline_at(std::time::Instant::now())
         .is_none());
 
-    assert!(timeout
-        .message
-        .as_deref()
-        .unwrap()
-        .contains("different text can be sent now"));
+    let message = timeout.message.as_deref().unwrap();
+    assert!(message.starts_with(&format!(
+        "Run `yinz --session {} agent wait terminal_7 --submission {} --conversation conversation` first.",
+        screen.core.session_name, timeout.submission_id.as_deref().unwrap()
+    )), "{message}");
+    assert!(message.contains("could overlap"));
 
     screen.agent_control_with_clear(prompt(true), ClientId::new(2), &writes);
     let refused = replies(&messages, ClientId::new(2)).remove(0);
@@ -2652,6 +2653,14 @@ fn timeout_keeps_the_claim_until_the_original_submission_is_resolved() {
     assert!(
         replies(&messages, CLIENT).is_empty(),
         "the timed-out caller is detached"
+    );
+    screen.agent_control(
+        wait_submission(timeout.submission_id.as_deref().unwrap()),
+        CLIENT,
+    );
+    assert_eq!(
+        replies(&messages, CLIENT).remove(0).outcome,
+        AgentOutcome::Completed
     );
 
     screen.agent_control_with_clear(prompt(true), ClientId::new(2), &writes);
@@ -5427,9 +5436,14 @@ fn timeout_and_input_interruption_explain_acceptance_and_conditional_recovery() 
             let retrieval = format!(
                 "agent wait terminal_7 --submission {submission} --conversation conversation"
             );
-            assert_eq!(message.contains(&retrieval), acknowledged, "{message}");
+            let retrievable = acknowledged || !interrupted;
+            assert_eq!(message.contains(&retrieval), retrievable, "{message}");
+            if !interrupted {
+                assert!(message.starts_with("Run `yinz "), "{message}");
+                assert!(message.contains("could overlap"), "{message}");
+            }
             assert!(
-                message.contains(if acknowledged {
+                message.contains(if retrievable {
                     "Only if that wait cannot resolve the turn and the same live conversation has stopped"
                 } else {
                     "Only if the same live conversation has stopped and unresolved input remains"
@@ -6519,6 +6533,33 @@ fn muse_first_enter_requires_the_composer_to_keep_focus() {
             }
         }
     }
+}
+
+#[test]
+fn agy_permission_release_allows_waiting_for_the_same_submission() {
+    let (mut screen, messages, writes) = setup("agy");
+    report_kind(&mut screen, "agy", hook("SessionStart"));
+    screen.agent_control_with_clear(identified_prompt("work", true), CLIENT, &writes);
+    finish_paste(&writes);
+    report_kind(&mut screen, "agy", hook("UserPromptSubmit"));
+    let status_hook =
+        |name: &str| flat_hook(json!({"hook_event_name": name, "session_id": "conversation"}));
+    report_kind(&mut screen, "agy", status_hook("PermissionRequest"));
+    assert_eq!(
+        replies(&messages, CLIENT)[0].outcome,
+        AgentOutcome::NeedsInput
+    );
+
+    // The user approved in the pane, and the tool is still waiting for the controller.
+    report_kind(&mut screen, "agy", status_hook("ElicitationResult"));
+    assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Busy);
+    screen.agent_control(wait_submission("work"), CLIENT);
+    assert!(replies(&messages, CLIENT).is_empty());
+    report_kind(&mut screen, "agy", hook("Stop"));
+    assert_eq!(
+        replies(&messages, CLIENT)[0].outcome,
+        AgentOutcome::Completed
+    );
 }
 
 #[test]

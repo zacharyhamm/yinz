@@ -45,6 +45,20 @@ use yinz_types::internal_ids::ClientId;
 use yinz_types::keys::{BareKey, KeyWithModifier};
 use yinz_types::pane_id::PaneId;
 
+fn cli_option(name: &str, value: &str) -> String {
+    let separator = if value.starts_with('-') { "=" } else { " " };
+    let value = if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    };
+    format!("--{name}{separator}{value}")
+}
+
 #[derive(Clone, Debug)]
 pub enum Reply {
     Client(ClientId),
@@ -554,6 +568,9 @@ impl AgentController {
                         message.push(' ');
                     }
                     message.push_str(explanation);
+                    if outcome == AgentOutcome::TimedOut {
+                        message.push_str(" Sending another prompt, even with different text, could overlap with the original work.");
+                    }
                     // A claim whose write is still in flight is not yet unconfirmed; a failed
                     // write's completion is already closed and settles on the next pass.
                     // An unconfirmed reset keeps blocking every prompt, so it gets no such hint.
@@ -570,48 +587,46 @@ impl AgentController {
                                 | AgentOutcome::StatusUnavailable
                         )
                     {
-                        message.push_str(" A prompt with different text can be sent now; the same text is refused until this submission resolves, the agent settles past it, or it is discarded.");
-                    }
-                    let conversation = pending.conversation.as_deref().unwrap_or_default();
-                    let conversation = if !conversation.is_empty()
-                        && conversation.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-                        }) {
-                        conversation.to_owned()
-                    } else {
-                        format!("'{}'", conversation.replace('\'', "'\\''"))
-                    };
-                    // Pane input ends a prompt's own observation, but the accepted turn
-                    // can keep running. A submission wait ignores input and reports the
-                    // provider's actual outcome, so it precedes any recovery.
-                    let retrievable = prompt.acknowledged()
-                        && !pending.resolved
-                        && matches!(
-                            outcome,
-                            AgentOutcome::Interrupted
-                                | AgentOutcome::TimedOut
-                                | AgentOutcome::StatusUnavailable
+                        message.push_str(
+                            " Identical text is refused while this submission remains unconfirmed.",
                         );
+                    }
+                    let conversation = cli_option(
+                        "conversation",
+                        pending.conversation.as_deref().unwrap_or_default(),
+                    );
+                    // A late acknowledgement can still resolve the original submission.
+                    let retrievable = !pending.resolved
+                        && (outcome == AgentOutcome::TimedOut
+                            || (prompt.acknowledged()
+                                && matches!(
+                                    outcome,
+                                    AgentOutcome::Interrupted | AgentOutcome::StatusUnavailable
+                                )));
                     if let Some(submission) =
                         pending.submission_id.as_deref().filter(|_| retrievable)
                     {
-                        let lead = if explanation.contains("may still be running") {
-                            " Retrieve"
-                        } else {
-                            " The turn may still be running; retrieve"
-                        };
                         // An empty wait pin never matches; an unpinned turn wait omits it.
                         let pin = if pending
                             .conversation
                             .as_deref()
                             .is_some_and(|c| !c.is_empty())
                         {
-                            format!(" --conversation {conversation}")
+                            format!(" {conversation}")
                         } else {
                             String::new()
                         };
-                        message.push_str(&format!("{lead} its outcome with agent wait {} --submission {submission}{pin}. Pane input does not end that wait.",
-                            pending.pane));
+                        let wait = format!(
+                            "yinz {} agent wait {} {}{pin}",
+                            cli_option("session", host.session_name()),
+                            pending.pane,
+                            cli_option("submission", submission)
+                        );
+                        if outcome == AgentOutcome::TimedOut {
+                            message.insert_str(0, &format!("Run `{wait}` first. "));
+                        } else {
+                            message.push_str(&format!(" The turn may still be running. Retrieve its outcome with `{wait}`. Pane input does not end that wait."));
+                        }
                     }
                     let unresolved = response.agents.first().is_some_and(|status| {
                         status.prompt_supported
@@ -626,7 +641,7 @@ impl AgentController {
                         } else {
                             "Only if the same live conversation has stopped and unresolved input remains"
                         };
-                        message.push_str(&format!(" Inspect with agent read {}. {condition}, clear its draft and use agent recover {} --conversation {conversation} --confirm-empty. Add --interrupted if it stopped without reporting idle.",
+                        message.push_str(&format!(" Inspect with agent read {}. {condition}, clear its draft and use agent recover {} {conversation} --confirm-empty. Add --interrupted if it stopped without reporting idle.",
                             pending.pane, pending.pane));
                     }
                     response.message = Some(message);

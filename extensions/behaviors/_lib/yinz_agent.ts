@@ -70,6 +70,11 @@ export const AgentConfigSchema = z.object({
   model: z.string().trim().optional(),
   effort: z.string().trim().optional(),
   permissionMode: z.string().trim().optional(),
+  gitPreflight: z.object({
+    head: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
+    branch: Text,
+    writable: z.boolean(),
+  }).strict().optional(),
   paneMetadata: PaneMetadataSchema.optional(),
   startupTimeoutSeconds: z.number().int().min(1).max(3600).default(120),
   timeoutSeconds: z.number().int().min(1).max(86400).default(600),
@@ -239,6 +244,8 @@ export const AgentStateSchema = z.object({
   tabId: z.number().int().optional(),
   conversationId: Text.optional(),
   submissionId: Text.optional(),
+  gitProbe: z.object({ submissionId: Text, passed: z.boolean() }).strict()
+    .optional(),
   promptArtifact: z.object({
     submissionId: Text,
     promptDigest: z.string().regex(/^[a-f0-9]{64}$/),
@@ -778,11 +785,34 @@ export async function publishPromptArtifact(
   }
 }
 
+// A host-side Git check cannot establish access inside AGY's terminal sandbox.
+function gitProbePrompt(writable: boolean): string {
+  const checks = [
+    "head=$(git rev-parse --verify HEAD)",
+    "branch=$(git symbolic-ref --short HEAD)",
+    "git cat-file -e 'HEAD^{commit}'",
+  ];
+  if (writable) {
+    checks.push(
+      `python3 -I -c 'import subprocess, tempfile
+for arg in ("--git-dir", "--git-common-dir", "--git-path objects", "--git-path refs/heads"):
+    path = subprocess.check_output(["git", "rev-parse", *arg.split()], text=True).strip()
+    with tempfile.TemporaryFile(dir=path): pass'`,
+    );
+  }
+  checks.push(`printf '%s\\n' "$head" "$branch" git-ok`);
+  return `Git access preflight only. Run the following command exactly once in the foreground in the current worktree using your normal sandboxed terminal. Do not change Git state, edit files, bypass permissions or start work. On success return only the three stdout lines verbatim without Markdown. On failure stop and return the error.
+${checks.join(" && ")}`;
+}
+
 async function deliveryPrompt(
   state: AgentState,
   submissionId: string,
   dependencies: Dependencies,
 ): Promise<string> {
+  if (state.config.gitPreflight && !state.gitProbe?.passed) {
+    return gitProbePrompt(state.config.gitPreflight.writable);
+  }
   const prompt = state.continuation?.prompt ?? state.prompt;
   if (new TextEncoder().encode(prompt).length <= MAX_PROMPT_BYTES) {
     return prompt;
@@ -956,6 +986,31 @@ async function finish(
       "Completion lacks a pane, bound conversation or submission",
     );
   }
+  const git = state.config.gitPreflight;
+  if (git && !state.gitProbe?.passed) {
+    const passed = state.message?.split(/\s+/).join(" ") ===
+      `${git.head} ${git.branch} git-ok`;
+    state.gitProbe = { submissionId: state.submissionId, passed };
+    state.phase = "spawned";
+    delete state.submissionId;
+    delete state.turnId;
+    delete state.retainedSubmission;
+    if (!passed) {
+      state.outcome = "git_unavailable";
+      throw new Error([
+        `AGY Git preflight failed in ${state.config.cwd}. Assignment withheld.`,
+        `Check git rev-parse --verify HEAD and branch ${git.branch} at ${git.head} inside the worker.`,
+        `Check ${
+          git.writable ? "read/write" : "read"
+        } sandbox access to the worktree and its common Git directory (git rev-parse --git-common-dir on the host), then resume.`,
+        `Worker reported: ${state.message?.slice(0, 1000) || "no output"}`,
+      ].join(" "));
+    }
+    delete state.message;
+    delete state.outcome;
+    await save(context, state, dependencies);
+    return submit(context, state, dependencies);
+  }
   const result = AgentResultSchema.parse({
     session: state.config.session,
     kind: state.config.kind,
@@ -1126,7 +1181,11 @@ async function submit(
   );
   if (value.outcome !== "ok") {
     throw new ObservationError(
-      `Agent startup is not ready: ${value.outcome}`,
+      `Agent startup is not ready: ${value.outcome}` +
+        (state.config.kind === "agy" &&
+            ["status_unavailable", "timed_out"].includes(value.outcome)
+          ? ". Check the AGY --agy-status command in the worker pane and run yinz hooks status --agent agy on the worker host"
+          : ""),
       value.outcome,
     );
   }
@@ -1294,6 +1353,16 @@ async function launch(
       context.signal,
     );
     state.rawResponse = hooks.stdout || hooks.stderr;
+    if (
+      state.config.kind === "agy" &&
+      !/^status-command:\s+.+ --agy-status \(current\)$/m.test(hooks.stdout)
+    ) {
+      state.outcome = "hooks_unavailable";
+      throw new Error(
+        "AGY --agy-status command unavailable. Check yinz hooks status --agent agy and reinstall hooks with the worker's current Yinz binary. " +
+          state.rawResponse,
+      );
+    }
     if (hooks.code !== 0 || !hooksReady(hooks.stdout)) {
       state.outcome = "hooks_unavailable";
       throw new Error(
