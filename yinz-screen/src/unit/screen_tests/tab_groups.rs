@@ -322,6 +322,7 @@ fn tab_bar_height_follows_the_rows_of_a_viewers_cutout() {
         let other = ClientId::new(2);
         screen.add_client(other).unwrap();
         screen.set_client_size(other, size).unwrap();
+        screen.update_top_row_cutout(other, None).unwrap();
         screen.render_to_clients().unwrap();
         assert_eq!(bar_rows(&screen), usual.max(2));
         let shorter = Size { cols: 80, rows: 18 };
@@ -425,7 +426,7 @@ fn tab_bar_height_changes_for_a_cutout_keep_the_focused_pane() {
     screen.render_to_clients().unwrap();
     assert_eq!(state(&screen, 2), (3, second(2)));
 
-    // A window that attaches again reports its cutout only after its first frame.
+    // A window that attaches again, and turns out to have no cutout, then has one.
     screen.remove_client(CLIENT).unwrap();
     screen.add_client(CLIENT).unwrap();
     screen
@@ -436,6 +437,91 @@ fn tab_bar_height_changes_for_a_cutout_keep_the_focused_pane() {
         screen.render_to_clients().unwrap();
         assert_eq!(state(&screen, 2), (rows, second(2)));
     }
+}
+
+/// A window reports its cutout only after its first frame. The bar keeps its rows until then, so that
+/// programs are not resized twice, but not for a client that has no cutout to report.
+#[test]
+fn attaching_again_beside_a_cutout_resizes_no_program() {
+    use yinz_types::render_negotiation::{Offer, Request, DISPLAY_CUTOUT_ROWS};
+    let size = Size { cols: 80, rows: 24 };
+    let cutout = Some(yinz_types::data::CutoutColumns {
+        start: 30,
+        end: 50,
+        rows: 3,
+    });
+    let mut screen = create_non_mirrored_screen(size);
+    let (sender, _receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    let (sender, ptys): ChannelWithContext<PtyWriteInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(sender));
+    let _server = screen_wired_to_server(&mut screen);
+    tab_with_bar(&mut screen, 0, 1, false);
+    screen.update_top_row_cutout(CLIENT, cutout).unwrap();
+    screen.render_to_clients().unwrap();
+    assert_bar_height(&screen, 0, 3);
+    let resized = || {
+        std::iter::from_fn(|| ptys.try_recv().ok())
+            .filter_map(|(instruction, _)| match instruction {
+                PtyWriteInstruction::ResizePty(_, _, rows, ..) => Some(usize::from(rows)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(resized().last(), Some(&21));
+
+    let attach = |screen: &mut Screen, client: ClientId| {
+        screen.add_client(client).unwrap();
+        screen.set_client_size(client, size).unwrap();
+        screen.render_to_clients().unwrap();
+        assert_bar_height(screen, 0, 3);
+    };
+    let mut client = CLIENT;
+    for id in 2..6 {
+        screen.remove_client(client).unwrap();
+        client = ClientId::new(id);
+        attach(&mut screen, client);
+        assert!(resized().iter().all(|rows| *rows == 21), "{id}");
+        assert!(screen.cutout_deadline().is_some());
+        match id {
+            2 => screen.update_top_row_cutout(client, cutout).unwrap(),
+            3 => screen.update_top_row_cutout(client, None).unwrap(),
+            4 => {
+                let mut offer = Offer::reader(None);
+                offer.features &= !DISPLAY_CUTOUT_ROWS;
+                screen
+                    .negotiate_render(client, Request::Offer(offer))
+                    .unwrap();
+            },
+            _ => {
+                let now = std::time::Instant::now();
+                screen.expire_cutout_waits(now).unwrap();
+                assert!(screen.cutout_deadline().is_some(), "too early");
+                screen
+                    .expire_cutout_waits(now + std::time::Duration::from_secs(2))
+                    .unwrap();
+            },
+        }
+        assert!(screen.cutout_deadline().is_none(), "{id}");
+        screen.render_to_clients().unwrap();
+        let (height, programs) = if id == 2 { (3, 21) } else { (1, 23) };
+        assert_bar_height(&screen, 0, height);
+        // The layout's steps are batched, so a program sees only the last size.
+        assert!(
+            resized().last().is_none_or(|rows| *rows == programs),
+            "{id}"
+        );
+        screen.update_top_row_cutout(client, cutout).unwrap();
+        screen.render_to_clients().unwrap();
+        resized();
+    }
+
+    // A session without a cutout has nothing to wait for.
+    screen.update_top_row_cutout(client, None).unwrap();
+    screen.render_to_clients().unwrap();
+    screen.remove_client(client).unwrap();
+    screen.add_client(CLIENT).unwrap();
+    assert!(screen.cutout_deadline().is_none());
 }
 
 /// Floating layouts have focus hints of their own.

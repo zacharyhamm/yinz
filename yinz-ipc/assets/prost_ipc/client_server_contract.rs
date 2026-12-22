@@ -3999,7 +3999,7 @@ pub struct TerminalPixelDimensionsMsg {
     pub pixel_dimensions: ::core::option::Option<PixelDimensions>,
 }
 /// The top-row columns a native window's display cutout (a camera notch)
-/// hides. Absent columns clear an earlier report.
+/// hides. Absent columns clear an earlier report, or say there is no cutout.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TopRowCutoutMsg {

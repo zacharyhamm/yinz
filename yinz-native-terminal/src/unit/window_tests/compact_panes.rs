@@ -636,3 +636,47 @@ fn compact_tab_bar_takes_the_pointer_over_its_whole_height() {
         left_button(&mut fixture.app, ElementState::Released);
     }
 }
+
+/// A session keeps a new client's tab bar at its height until the window says whether it has a
+/// cutout, so it hears that there is none, once. Older sessions hear only about cutouts.
+#[test]
+fn the_first_cutout_report_is_sent_even_without_a_cutout() {
+    for features in [0, caps::DISPLAY_CUTOUT_ROWS] {
+        let mut fixture = Fixture::new();
+        let mut offer = caps::Offer::reader(None);
+        offer.features = offer.features & !caps::DISPLAY_CUTOUT_ROWS | features;
+        let agreement = offer.select(None).unwrap();
+        fixture.app.state.negotiate(agreement, None);
+        fixture.app.connection_geometry.cutout_reported = false;
+        sent(&mut fixture);
+        let mut reports = 0;
+        for _ in 0..3 {
+            fixture.app.sync_cutout().unwrap();
+            fixture.app.follow_notch_band().unwrap();
+            for message in sent(&mut fixture) {
+                if let ClientToServerMsg::TopRowCutout { columns } = message {
+                    assert_eq!(columns, None);
+                    reports += 1;
+                }
+            }
+        }
+        assert_eq!(reports, usize::from(features != 0));
+    }
+}
+
+/// Before a fullscreen window knows its output, it cannot say that it has no notch.
+#[test]
+fn a_window_that_may_have_a_notch_does_not_report_that_it_has_none() {
+    for (enabled, fullscreen, output, undecided) in [
+        (true, true, false, true),
+        (true, true, true, false),
+        (true, false, false, false),
+        (false, true, false, false),
+    ] {
+        assert_eq!(
+            notch::undecided(enabled, fullscreen, output),
+            undecided,
+            "{enabled} {fullscreen} {output}"
+        );
+    }
+}

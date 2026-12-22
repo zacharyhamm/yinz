@@ -5,6 +5,7 @@ use crate::panes::terminal_character::AnsiCode;
 use crate::panes::PaneId;
 use crate::ClientId;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use yinz_bus::plugins::PluginInstruction;
 use yinz_ipc::ipc::PixelDimensions;
 use yinz_runtime::errors::prelude::*;
@@ -15,6 +16,9 @@ use yinz_types::internal_ids::PluginId;
 use yinz_types::pane_size::SizeInPixels;
 use yinz_types::render_negotiation as caps;
 use yinz_types::structured_render::PaneTextSize;
+
+/// How long an attached client has to report its display cutout.
+const CUTOUT_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl Screen {
     /// Returns whether the character cell size changed, so the caller can re-apply
@@ -247,6 +251,55 @@ impl Screen {
         }
     }
 
+    /// A native window reports its cutout only after its first frame. Until then its tab bar keeps
+    /// the rows it has, so that attaching again does not shrink the bar and grow it back, which
+    /// resizes every program in the tab twice. The wait ends with the first report, with a
+    /// renegotiation that rules one out, or at the deadline: ANSI clients never report.
+    pub(super) fn await_cutout(&mut self, client_id: ClientId) {
+        if self.core.tabs.values().all(|tab| tab.cutout_rows() == 0) {
+            return;
+        }
+        self.core
+            .cutouts_awaited
+            .insert(client_id, Instant::now() + CUTOUT_REPORT_TIMEOUT);
+        for tab in self.core.tabs.values_mut() {
+            tab.set_cutout_awaited(client_id, true);
+        }
+    }
+
+    /// Returns whether the client's cutout was awaited, in which case the caller must render.
+    pub(super) fn stop_awaiting_cutout(&mut self, client_id: ClientId) -> bool {
+        let awaited = self.core.cutouts_awaited.remove(&client_id).is_some();
+        if awaited {
+            for tab in self.core.tabs.values_mut() {
+                tab.set_cutout_awaited(client_id, false);
+            }
+        }
+        awaited
+    }
+
+    pub(super) fn cutout_deadline(&self) -> Option<Duration> {
+        let deadline = self.core.cutouts_awaited.values().min()?;
+        Some(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    pub(super) fn expire_cutout_waits(&mut self, now: Instant) -> Result<()> {
+        let expired: Vec<_> = self
+            .core
+            .cutouts_awaited
+            .iter()
+            .filter_map(|(client, deadline)| (*deadline <= now).then_some(*client))
+            .collect();
+        for client in &expired {
+            self.stop_awaiting_cutout(*client);
+        }
+        if !expired.is_empty() {
+            self.schedule_render()
+                .context("fit the tab bar to clients that reported no cutout")?;
+        }
+        Ok(())
+    }
+
     /// Records the screen columns of the top rows that `client_id`'s display
     /// cutout hides, in the same per-client `ModeInfo` copies as the kitty
     /// capability above, and re-fans `ModeUpdate`. Each tab hands a plugin only
@@ -262,6 +315,7 @@ impl Screen {
         if !self.connected_clients_contains(&client_id) {
             return Ok(());
         }
+        let awaited = self.stop_awaiting_cutout(client_id);
         let default_for_new = self.core.default_mode_info.clone();
         let mode_info = self
             .core
@@ -269,6 +323,10 @@ impl Screen {
             .entry(client_id)
             .or_insert(default_for_new);
         if mode_info.top_cutout == columns {
+            if awaited {
+                self.schedule_render()
+                    .context("fit the tab bar to a window without a cutout")?;
+            }
             return Ok(());
         }
         mode_info.top_cutout = columns;
@@ -389,6 +447,10 @@ impl Screen {
                 let (root, response) = proven.unzip();
                 match offer.select(response) {
                     Ok(agreement) => {
+                        // The repaint below fits the bar.
+                        if agreement.features & caps::DISPLAY_CUTOUT_ROWS == 0 {
+                            self.stop_awaiting_cutout(client);
+                        }
                         let root = root.filter(|_| agreement.media & caps::SHARED != 0);
                         // Every negotiated viewer gets its own budget, drawn on by shared
                         // staging and by chunked transfer buffers and assembled images.

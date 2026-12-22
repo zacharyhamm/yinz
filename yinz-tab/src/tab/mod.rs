@@ -489,6 +489,8 @@ pub struct Tab {
     tab_group_count: usize,
     /// How many top rows the viewers' display cutouts cross, as of the last frame.
     cutout_rows: usize,
+    /// Clients that may still report a cutout. Until they do, they need the rows the bar has.
+    cutouts_awaited: HashSet<ClientId>,
     pending_vte_events: HashMap<TerminalId, Vec<VteBytes>>,
     /// The pane each client's left-button gesture started in, until that client releases. Keyed
     /// by client so one client's drag can neither move nor end another's. Tests read it through
@@ -766,6 +768,7 @@ impl Tab {
             auto_layout,
             tab_group_count: 1,
             cutout_rows: 0,
+            cutouts_awaited: HashSet::new(),
             pending_vte_events: HashMap::new(),
             connected_clients,
             selecting_with_mouse_in_pane: HashMap::new(),
@@ -1573,6 +1576,7 @@ impl Tab {
         // The entry goes, as `drain_single_client` does: `add_client` supplies a fresh
         // `ModeInfo` on reattach, and one left behind per detach lived as long as the tab.
         self.mode_info.remove(&client_id);
+        self.cutouts_awaited.remove(&client_id);
         self.client_offsets.remove(&client_id);
         self.sent_top_cutouts
             .retain(|(client, _), _| *client != client_id);

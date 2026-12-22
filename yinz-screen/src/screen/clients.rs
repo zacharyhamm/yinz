@@ -101,6 +101,7 @@ impl Screen {
         self.core.retired_native_clients.remove(&client_id);
         self.core.sixel_probe_answers.remove(&client_id);
         self.core.client_presentations.remove(&client_id);
+        self.stop_awaiting_cutout(client_id);
         self.core.client_pixel_dimensions.remove(&client_id);
         self.core.client_cell_pixel_sizes.remove(&client_id);
         for tab in self.core.tabs.values_mut() {
@@ -179,6 +180,7 @@ impl Screen {
         for tab in self.core.tabs.values_mut() {
             tab.forget_client_views(client_id);
         }
+        self.await_cutout(client_id);
         // a reattaching client id inherits a blank terminal, not the fill the last one was sent
         self.core.unowned_strip_fill.remove(&client_id);
         self.notices.forget_paint(client_id);
@@ -393,6 +395,7 @@ impl Screen {
         self.core.retired_native_clients.remove(&client_id);
         self.core.sixel_probe_answers.remove(&client_id);
         self.core.client_presentations.remove(&client_id);
+        self.stop_awaiting_cutout(client_id);
         self.core.client_pixel_dimensions.remove(&client_id);
         self.core.client_cell_pixel_sizes.remove(&client_id);
         self.core.unowned_strip_fill.remove(&client_id);

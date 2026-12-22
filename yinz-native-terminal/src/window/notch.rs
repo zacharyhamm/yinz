@@ -107,6 +107,12 @@ pub(crate) fn builtin_panel(name: Option<&str>) -> bool {
     })
 }
 
+/// Whether a window may turn out to be beside a notch once its output is known, which on Wayland
+/// is only after its first frame.
+pub(crate) fn undecided(enabled: bool, fullscreen: bool, output_known: bool) -> bool {
+    enabled && fullscreen && !output_known
+}
+
 /// The band notch mode reserves at the top of the window, in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NotchBand {

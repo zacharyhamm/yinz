@@ -8554,10 +8554,15 @@ impl RemotePeer {
         }
     }
 
+    /// The window's next message, past the report that it has no display cutout: one follows the
+    /// first frame of every attachment.
     fn recv(&mut self) -> ClientToServerMsg {
-        match self.receiver.recv_client_msg().msg() {
-            Some((message, _)) => message,
-            None => panic!("the window's attachment closed"),
+        loop {
+            match self.receiver.recv_client_msg().msg() {
+                Some((ClientToServerMsg::TopRowCutout { columns: None }, _)) => {},
+                Some((message, _)) => return message,
+                None => panic!("the window's attachment closed"),
+            }
         }
     }
 
