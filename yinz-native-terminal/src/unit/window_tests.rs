@@ -5604,6 +5604,64 @@ fn extended_padding_margins_follow_mode_origin_remainder_and_transparency() {
     assert!(app.padding_margins(exact, (0, 0)).is_empty());
 }
 
+/// Padding that continues a button's colour has the edges, and the cells beside it do not.
+#[test]
+#[cfg(unix)]
+fn extended_padding_has_the_edges_of_the_buttons_beside_it() {
+    use yinz_types::input::native_terminal::PaddingColor;
+    use yinz_types::structured_render::{ButtonCell, WireColor};
+
+    let mut app = switch_app(CliArgs::default());
+    app.settings.padding = Some(6.0);
+    let grid = app.state.size();
+    let metrics = app.cache.metrics();
+    let (grid_w, grid_h) = (
+        (grid.cols as u32 * metrics.width) as i32,
+        (grid.rows as u32 * metrics.height) as i32,
+    );
+    let layout = app.padding_layout();
+    let window = (
+        layout.horizontal() + grid_w as u32,
+        layout.vertical() + grid_h as u32,
+    );
+    let origin = app.content_origin(window);
+    let (left, top) = origin;
+    assert!(left > metrics.stroke as i32 && top > metrics.stroke as i32);
+    crate::testing::painter::Painter::apply(&mut app.state, |p| {
+        p.styled(0, 0, "ab", |cell| {
+            cell.bg = WireColor::Rgb(100, 120, 140).pack();
+            cell.attrs |= ButtonCell::default().attrs();
+        });
+    });
+    let (light, dark) = (Some([177, 187, 197]), Some([60, 72, 84]));
+
+    for mode in [None, Some(PaddingColor::Background)] {
+        app.settings.padding_color = mode;
+        assert!(app.button_margins(None, window, origin).is_empty());
+        assert!(app.button_places(None, window, origin).is_empty());
+    }
+    app.settings.padding_color = Some(PaddingColor::Extend);
+    let rects = app.button_margins(None, window, origin);
+    let (width, height) = (metrics.width as i32, metrics.height as i32);
+    assert_eq!(padding_painted(&rects, width, -top), light);
+    assert_eq!(padding_painted(&rects, -left, height / 2), light);
+    assert_eq!(padding_painted(&rects, 2 * width - 1, -1), dark);
+    assert_eq!(padding_painted(&rects, -1, height - 1), dark);
+    assert_eq!(padding_painted(&rects, width, -1), None);
+    assert_eq!(padding_painted(&rects, -1, height), None);
+    for rect in &rects {
+        let (right, bottom) = (rect.x + rect.width as i32, rect.y + rect.height as i32);
+        assert!(rect.x >= -left && rect.y >= -top, "{rect:?}");
+        assert!(
+            right <= 0 || rect.x >= grid_w || bottom <= 0 || rect.y >= grid_h,
+            "{rect:?} is over the cells"
+        );
+    }
+
+    app.settings.button_depth = Some(false);
+    assert!(app.button_margins(None, window, origin).is_empty());
+}
+
 #[test]
 fn padding_color_reload_keeps_rows_fonts_and_geometry() {
     use yinz_types::input::native_terminal::PaddingColor;

@@ -3603,6 +3603,72 @@ impl App {
         )
     }
 
+    /// Where the rows are whose colours reach beyond their cells: notch mode's, and those that
+    /// [`Self::padding_margins`] continues.
+    fn button_places(
+        &self,
+        band: Option<Band>,
+        target: (u32, u32),
+        origin: (i32, i32),
+    ) -> Vec<crate::render::scene::RowPlace> {
+        let mut places = band.map_or_else(Vec::new, |band| self.band_places(band, target, origin));
+        if self.settings.padding_color_mode() == PaddingColor::Extend {
+            places.extend(crate::render::scene::margin_places(
+                self.state.size(),
+                band.map_or(0, |band| band.rows as usize),
+                self.cache.metrics(),
+                self.grid_margins(target, origin),
+            ));
+        }
+        places
+    }
+
+    /// The button edges around the grid's cells, over the colours that continue there.
+    fn button_margins(
+        &self,
+        band: Option<Band>,
+        target: (u32, u32),
+        origin: (i32, i32),
+    ) -> Vec<crate::render::scene::Rect> {
+        if !self.settings.button_depth_enabled() {
+            return Vec::new();
+        }
+        let (size, metrics) = (self.state.size(), self.cache.metrics());
+        let edges = |places: &[_]| {
+            crate::render::scene::placed_edges(&self.state, &self.paints, metrics, places)
+        };
+        let mut in_band = self.button_places(band, target, origin);
+        let padded = in_band.split_off(band.map_or(0, |band| band.rows as usize).min(size.rows));
+        let mut rects = edges(&padded);
+        // The rows draw the edges over their own cells, unless a pane surface replaces those.
+        let grid = crate::render::scene::PixelRect {
+            left: 0,
+            top: 0,
+            right: (size.cols as u32 * metrics.width) as i32,
+            bottom: (size.rows as u32 * metrics.height) as i32,
+        };
+        crate::render::scene::cut_out(&mut rects, &grid);
+        rects.extend(edges(&in_band));
+        rects
+    }
+
+    /// The space around the drawn grid at `origin`.
+    fn grid_margins(&self, target: (u32, u32), origin: (i32, i32)) -> Margins {
+        let grid = self.state.size();
+        let metrics = self.cache.metrics();
+        let grid_width = metrics.width.saturating_mul(grid.cols as u32);
+        let grid_height = metrics.height.saturating_mul(grid.rows as u32);
+        let (left, top) = (origin.0.max(0) as u32, origin.1.max(0) as u32);
+        // The grid can start above the window in notch mode.
+        let grid_bottom = i64::from(origin.1) + i64::from(grid_height);
+        Margins {
+            left,
+            top,
+            right: target.0.saturating_sub(left.saturating_add(grid_width)),
+            bottom: (i64::from(target.1) - grid_bottom).max(0) as u32,
+        }
+    }
+
     /// Padding fill for one frame, from the drawn grid at `origin` inside a
     /// `target`-sized surface (pinned source `draw.rs`). The right and bottom
     /// margins include the partial-cell remainder and balancing offset.
@@ -3615,24 +3681,13 @@ impl App {
         match self.settings.padding_color_mode() {
             PaddingColor::Background => Vec::new(),
             PaddingColor::Extend => {
-                let grid = self.state.size();
                 let metrics = self.cache.metrics();
-                let grid_width = metrics.width.saturating_mul(grid.cols as u32);
-                let grid_height = metrics.height.saturating_mul(grid.rows as u32);
-                let (left, top) = (origin.0.max(0) as u32, origin.1.max(0) as u32);
-                // The grid can start above the window in notch mode.
-                let grid_bottom = i64::from(origin.1) + i64::from(grid_height);
                 let mut rects = crate::render::scene::padding_rects(
                     &self.state,
                     &self.paints,
                     metrics,
                     self.effective_transparency(),
-                    Margins {
-                        left,
-                        top,
-                        right: target.0.saturating_sub(left.saturating_add(grid_width)),
-                        bottom: (i64::from(target.1) - grid_bottom).max(0) as u32,
-                    },
+                    self.grid_margins(target, origin),
                 );
                 // The band's rows are not where a whole grid has them. `band_fill` colours it.
                 if let Some(band) = self.padding_layout().band_height(metrics) {
@@ -4482,10 +4537,9 @@ impl App {
             let band = self
                 .padding_layout()
                 .band_origin(origin, self.cache.metrics());
-            let places = band.map(|band| self.band_places(band, size, origin));
             let depth = self.settings.button_depth_enabled();
-            self.retained
-                .set_buttons(depth.then(|| places.unwrap_or_default()));
+            let places = depth.then(|| self.button_places(band, size, origin));
+            self.retained.set_buttons(places);
             self.refresh_pane_surfaces(preedit.as_ref(), size, origin, band, Instant::now())
         } else {
             Vec::new()
@@ -4514,15 +4568,8 @@ impl App {
         let mut margins = self.padding_margins(size, origin);
         if let Some(band) = band {
             margins.extend(self.band_fill(band, size, origin));
-            if self.settings.button_depth_enabled() {
-                margins.extend(crate::render::scene::placed_edges(
-                    &self.state,
-                    &self.paints,
-                    self.cache.metrics(),
-                    &self.band_places(band, size, origin),
-                ));
-            }
         }
+        margins.extend(self.button_margins(band, size, origin));
         let splash = self.splash_scene(
             Instant::now(),
             geometry.map(|geometry| geometry.grid),

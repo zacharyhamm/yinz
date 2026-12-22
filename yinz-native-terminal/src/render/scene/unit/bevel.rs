@@ -166,6 +166,64 @@ fn an_arrow_replaces_the_edge_on_its_side() {
 }
 
 #[test]
+fn an_arrow_that_does_not_end_the_button_leaves_the_edge() {
+    let CellMetrics { width, height, .. } = metrics();
+    let (light, dark) = shades(FACE);
+    // A tab below its group hides its first arrow.
+    let hidden = Painter::state(1, 4, |painter| {
+        painter.styled(0, 0, "\u{e0b0}a", |cell| {
+            face(RAISED)(cell);
+            cell.fg = cell.bg;
+        });
+    });
+    let button = frame(0, 0, 2 * width, height, (light, dark));
+    assert_same(edges(&hidden, None), button.to_vec());
+
+    // The arrow of the next button is on that button's face.
+    let touching = Painter::state(1, 6, |painter| {
+        painter.styled(0, 0, "ab", face(PRESSED));
+        painter.styled(0, 2, "\u{e0b0}c", face(NEXT));
+    });
+    let edges = edges(&touching, None);
+    let stroke = metrics().stroke;
+    let between = 2 * width as i32;
+    assert!(edges.contains(&rect(between - stroke as i32, 0, stroke, height, light)));
+    assert!(!edges.contains(&rect(between, 0, stroke, height, light)));
+}
+
+#[test]
+fn only_rows_that_continue_into_margins_are_placed() {
+    let metrics = metrics();
+    let height = metrics.height as i32;
+    let size = TermSize { rows: 4, cols: 3 };
+    let spans = |first, (left, top, right, bottom)| -> Vec<_> {
+        let margins = Margins {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        margin_places(size, first, metrics, margins)
+            .into_iter()
+            .map(|place| {
+                assert_eq!(place.cell, place.row as i32 * height);
+                assert_eq!((place.left, place.right), (left, right));
+                (place.row, place.span)
+            })
+            .collect()
+    };
+    let end = 4 * height;
+    assert_eq!(spans(0, (0, 0, 0, 0)), []);
+    assert_eq!(
+        spans(0, (0, 5, 0, 7)),
+        [(0, -5..height), (3, 3 * height..end + 7)]
+    );
+    assert_eq!(spans(1, (0, 5, 0, 7)), [(3, 3 * height..end + 7)]);
+    assert_eq!(spans(1, (2, 5, 0, 0)).len(), 3);
+    assert_eq!(spans(4, (2, 5, 3, 7)), []);
+}
+
+#[test]
 fn joined_rows_are_one_button_where_the_window_places_them() {
     let CellMetrics {
         width,

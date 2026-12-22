@@ -5,7 +5,7 @@
 //! of the frame's rows, whose edges would cut through the bar's letters.
 use crate::render::renderer::Band;
 use crate::render::scene::{
-    band_rects, row_places, HeldOut, PixelRect, Rect, RowPlace, Transparency,
+    band_rects, cut_out, row_places, HeldOut, PixelRect, Rect, RowPlace, Transparency,
 };
 use crate::text::font::{CellMetrics, TextSpan};
 use std::ops::Range;
@@ -238,30 +238,7 @@ impl BarRows {
                 top: region.top - origin.1,
                 bottom: region.bottom - origin.1,
             };
-            let mut pieces = Vec::new();
-            *rects = rects
-                .iter()
-                .flat_map(|rect| {
-                    pieces.clear();
-                    PixelRect {
-                        left: rect.x,
-                        top: rect.y,
-                        right: rect.x + rect.width as i32,
-                        bottom: rect.y + rect.height as i32,
-                    }
-                    .subtract(&cut, &mut pieces);
-                    pieces
-                        .drain(..)
-                        .map(|piece| Rect {
-                            x: piece.left,
-                            y: piece.top,
-                            width: (piece.right - piece.left) as u32,
-                            height: (piece.bottom - piece.top) as u32,
-                            color: rect.color,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+            cut_out(rects, &cut);
         }
     }
 }

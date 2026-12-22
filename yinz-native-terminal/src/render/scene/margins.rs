@@ -2,6 +2,7 @@ use crate::emulation::color::{Paints, Srgb};
 use crate::emulation::terminal::TerminalState;
 use crate::render::scene::paint_of;
 use crate::render::scene::shows_window_background;
+use crate::render::scene::PixelRect;
 use crate::render::scene::Rect;
 use crate::render::scene::Transparency;
 use crate::text::font::CellMetrics;
@@ -135,6 +136,34 @@ pub fn keep_below(rects: &mut Vec<Rect>, top: i32) {
         rect.height = (bottom - rect.y).max(0) as u32;
         rect.height > 0
     });
+}
+
+/// Takes `cut` out of the rects.
+pub(crate) fn cut_out(rects: &mut Vec<Rect>, cut: &PixelRect) {
+    let mut pieces = Vec::new();
+    *rects = rects
+        .iter()
+        .flat_map(|rect| {
+            pieces.clear();
+            PixelRect {
+                left: rect.x,
+                top: rect.y,
+                right: rect.x + rect.width as i32,
+                bottom: rect.y + rect.height as i32,
+            }
+            .subtract(cut, &mut pieces);
+            pieces
+                .drain(..)
+                .map(|piece| Rect {
+                    x: piece.left,
+                    y: piece.top,
+                    width: (piece.right - piece.left) as u32,
+                    height: (piece.bottom - piece.top) as u32,
+                    color: rect.color,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
 }
 
 /// Paints the window padding around the grid. A caller must pass margins

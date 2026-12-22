@@ -633,6 +633,40 @@ fn compact_pane_layer_covers_the_content_below_its_header() {
     }
 }
 
+/// The colours of the last row and column fill the pixels beyond the last whole compact cell. A
+/// button there ends where its colour does.
+#[test]
+fn compact_pane_button_edges_reach_the_end_of_the_pane() {
+    let mut fixture = Fixture::new();
+    // Three rows of the frame are not a whole number of compact ones.
+    fixture.compact(1);
+    let (cols, rows) = fixture.size();
+    for cell in &mut fixture.grids.panes[PANE].cells[(rows - 1) * cols..] {
+        cell.bg = WireColor::Rgb(100, 120, 140).pack();
+        cell.attrs |= ButtonCell::default().attrs();
+    }
+    fixture.frame();
+    let areas = fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+    let pass = fixture.app.pane_pass(&areas, (0, 0), (0, 0), None).unwrap();
+    let layer = &pass.layers[0];
+    let region = layer.regions[0];
+    let (width, height) = (region.right - region.left, region.bottom - region.top);
+    let compact = fixture.grids.metrics.compact;
+    let cells = (rows as u16 * compact.1).into();
+    assert!(height > cells, "the pane has pixels below its cells");
+    let dark = Some([60, 72, 84]);
+    assert_eq!(padding_painted(&layer.fill, 1, height - 1), dark);
+    assert_eq!(padding_painted(&layer.fill, width - 1, height - 1), dark);
+    assert_eq!(padding_painted(&layer.fill, width - 1, cells - 2), dark);
+    // The row itself has no bottom edge.
+    let bottom = layer.rows[rows - 1].rects.iter().filter(|rect| {
+        rect.color == [60, 72, 84] && rect.width > compact.0.into() && rect.y < cells
+    });
+    assert_eq!(bottom.count(), 0);
+}
+
 #[test]
 fn compact_pane_chord_chooses_a_size_or_zooms() {
     let control = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SHIFT;

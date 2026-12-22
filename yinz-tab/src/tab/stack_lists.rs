@@ -943,7 +943,7 @@ impl Tab {
                         *client_id,
                         *client_mode,
                         session_is_mirrored,
-                        false,
+                        floating,
                         true,
                         true,
                         true,

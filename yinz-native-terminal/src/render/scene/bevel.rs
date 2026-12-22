@@ -1,9 +1,11 @@
 //! The light and dark edges that make the server's marked cells look like buttons.
 use crate::emulation::color::{Paints, Srgb};
+use crate::emulation::screen_buffer::TermSize;
 use crate::emulation::terminal::TerminalState;
-use crate::render::scene::{paint_of, row_span, Rect, RowContext, RowScene};
+use crate::render::scene::{paint_of, row_span, Margins, Rect, RowContext, RowScene};
 use crate::text::font::CellMetrics;
 use std::ops::Range;
+use yinz_types::structured_render::WireColor;
 
 use super::RowCell;
 
@@ -40,6 +42,29 @@ pub fn row_places(
         .collect()
 }
 
+/// The places of a whole grid's rows from `first` on whose colours continue into `margins`, as in
+/// [`super::padding_rects`]. The rows above `first` are placed elsewhere.
+pub fn margin_places(
+    size: TermSize,
+    first: usize,
+    metrics: CellMetrics,
+    margins: Margins,
+) -> Vec<RowPlace> {
+    let y = |row: usize| (row as u32 * metrics.height) as i32;
+    let top = if first == 0 { margins.top as i32 } else { 0 };
+    let mut places = row_places(
+        first..size.rows,
+        y(first),
+        (metrics.height, 0),
+        y(first) - top..y(size.rows) + margins.bottom as i32,
+        (margins.left, margins.right),
+    );
+    places.retain(|place| {
+        (place.left, place.right) != (0, 0) || place.span != (y(place.row)..y(place.row + 1))
+    });
+    places
+}
+
 /// The light and dark shade of a face, by the rules of Tk's 3D borders. Very dark and very light
 /// faces get two lighter or two darker shades, so that both edges stand out from them.
 pub(super) fn shades(face: Srgb) -> (Srgb, Srgb) {
@@ -66,11 +91,12 @@ pub(super) fn shades(face: Srgb) -> (Srgb, Srgb) {
     )
 }
 
+/// Whether a cell shows an arrow. A tab that joins the group above it hides its first arrow in its
+/// own colour, which leaves that side without an end.
 fn is_arrow(state: &TerminalState, row: usize, col: usize) -> bool {
-    matches!(
-        state.screen().cell(row, col).character(),
-        '\u{e0b0}'..='\u{e0b3}'
-    )
+    let cell = state.screen().cell(row, col);
+    let hidden = cell.fg == cell.bg && WireColor::unpack(cell.fg) != WireColor::Default;
+    matches!(cell.character(), '\u{e0b0}'..='\u{e0b3}') && !hidden
 }
 
 /// Whether a row has any cell of a button.
@@ -144,10 +170,12 @@ fn push_edges(
                 color,
             });
         }
-        // An arrow already ends the button on its side.
+        // An arrow already ends the button on its side. One on the face of the next button is that
+        // button's.
+        let next = button(row, Some(col + 1));
         let starts = button(row, col.checked_sub(1)) != Some(mark) && !is_arrow(state, row, col);
-        let ends = button(row, Some(col + 1)) != Some(mark)
-            && !(col + 1 < size.cols && is_arrow(state, row, col + 1));
+        let ends = next != Some(mark)
+            && !(next.is_none() && col + 1 < size.cols && is_arrow(state, row, col + 1));
         for (shown, x, color) in [(starts, from, upper), (ends, to - stroke as i32, lower)] {
             if shown {
                 out.push(Rect {
