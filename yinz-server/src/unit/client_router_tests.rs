@@ -1830,3 +1830,255 @@ fn compact_pane_text_size_is_routed_in_order_under_an_agreement() {
         }
     }
 }
+
+thread_local! {
+    static ON_SESSION_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs what a test left in `ON_SESSION_WAIT`, on the router thread that has just found the
+/// session unpublished and is about to wait for it.
+pub(super) fn session_wait_started() {
+    let hook = ON_SESSION_WAIT.with(|hook| hook.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Routes `messages` from one client on this thread, until the client leaves.
+fn route_messages(
+    session: &Arc<RwLock<Option<SessionMetaData>>>,
+    state: &Arc<RwLock<SessionState>>,
+    os: &CapturingOs,
+    to_server: &SenderWithContext<ServerInstruction>,
+    client_id: ClientId,
+    messages: Vec<ClientToServerMsg>,
+) {
+    use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
+    use yinz_ipc::ipc::IpcSenderWithContext;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("router.sock");
+    let name = || path.as_path().to_fs_name::<GenericFilePath>().unwrap();
+    let listener = ListenerOptions::new().name(name()).create_sync().unwrap();
+    let mut sender =
+        IpcSenderWithContext::<ClientToServerMsg>::new(LocalSocketStream::connect(name()).unwrap());
+    for message in messages
+        .into_iter()
+        .chain([ClientToServerMsg::ClientExited])
+    {
+        sender.send_client_msg(message).unwrap();
+    }
+    route_thread_main(
+        session.clone(),
+        state.clone(),
+        Box::new(os.clone()),
+        to_server.clone(),
+        IpcReceiverWithContext::new(listener.accept().unwrap()),
+        client_id,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+}
+
+fn early_plugin_request() -> ClientToServerMsg {
+    ClientToServerMsg::PluginRequest {
+        request_id: "plugin".into(),
+        request: yinz_types::cli::PluginRequest {
+            operation: yinz_types::cli::PluginOperation::List,
+            target: None,
+            configuration: None,
+            fallback: None,
+            candidates: vec![],
+            caller: None,
+        },
+    }
+}
+
+fn early_data_request() -> ClientToServerMsg {
+    ClientToServerMsg::DataRequest {
+        request_id: "data".into(),
+        request: yinz_types::cli::DataRequest::Apply {
+            namespace: "yinz.test".into(),
+            mutations: vec![],
+        },
+    }
+}
+
+fn sent_to(os: &CapturingOs, client_id: ClientId) -> Vec<ServerToClientMsg> {
+    os.server_to_client_messages
+        .lock()
+        .get(&client_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn requests_received_during_startup_run_once_after_the_session_is_published() {
+    const OTHER: ClientId = ClientId::new(2);
+    for (request, reply) in [
+        (
+            early_plugin_request(),
+            ServerToClientMsg::PluginResponse {
+                request_id: "plugin".into(),
+                result: Ok(yinz_types::cli::PluginResponse { plugins: vec![] }),
+            },
+        ),
+        (
+            early_data_request(),
+            ServerToClientMsg::DataResponse {
+                request_id: "data".into(),
+                result: Ok("answered".into()),
+            },
+        ),
+    ] {
+        let (session, threads) = paused_session();
+        let to_server = threads.to_server.clone();
+        let session_data = Arc::new(RwLock::new(None));
+        let state = Arc::new(RwLock::new(SessionState::new()));
+        let os = CapturingOs::default();
+        let plugins = threads.plugin_receiver.clone();
+        let worker = thread::spawn(move || match plugins.recv().unwrap().0 {
+            PluginInstruction::PluginRequest { reply, .. } => reply
+                .send(Ok(yinz_types::cli::PluginResponse { plugins: vec![] }))
+                .unwrap(),
+            PluginInstruction::DataRequest { reply, .. } => {
+                reply.send(Ok("answered".into())).unwrap()
+            },
+            other => panic!("unexpected plugin instruction {other:?}"),
+        });
+        // Startup stays open until the router has seen it, and ends only here.
+        ON_SESSION_WAIT.with(|hook| {
+            let (session_data, state, os, to_server) = (
+                session_data.clone(),
+                state.clone(),
+                os.clone(),
+                to_server.clone(),
+            );
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(sent_to(&os, CLIENT_1), []);
+                // Another connection is served while this one waits.
+                route_messages(
+                    &session_data,
+                    &state,
+                    &os,
+                    &to_server,
+                    OTHER,
+                    vec![ClientToServerMsg::QuerySessionRun],
+                );
+                assert!(matches!(
+                    sent_to(&os, OTHER).as_slice(),
+                    [
+                        ServerToClientMsg::SessionRun(_),
+                        ServerToClientMsg::UnblockInputThread
+                    ]
+                ));
+                // The waiting router holds neither lock that startup publishes under.
+                let mut data = session_data.try_write().unwrap();
+                assert!(state.try_write().is_ok());
+                *data = Some(session);
+            }));
+        });
+        route_messages(
+            &session_data,
+            &state,
+            &os,
+            &to_server,
+            CLIENT_1,
+            vec![request],
+        );
+        assert_eq!(
+            sent_to(&os, CLIENT_1),
+            [reply, ServerToClientMsg::UnblockInputThread]
+        );
+        worker.join().unwrap();
+        assert!(threads.plugin_receiver.is_empty(), "the request ran twice");
+    }
+}
+
+#[test]
+fn a_request_waiting_for_startup_is_refused_when_the_server_shuts_down() {
+    for (request, refusal) in [
+        (
+            early_plugin_request(),
+            ServerToClientMsg::PluginResponse {
+                request_id: "plugin".into(),
+                result: Err("Session is not ready for plugin requests".into()),
+            },
+        ),
+        (
+            early_data_request(),
+            ServerToClientMsg::DataResponse {
+                request_id: "data".into(),
+                result: Err("Session is not ready for data requests".into()),
+            },
+        ),
+    ] {
+        let shutdown = yinz_runtime::channels::Shutdown::default();
+        let (to_server, _server_receiver) = channels::unbounded();
+        let to_server = shutdown.sender(to_server);
+        let os = CapturingOs::default();
+        ON_SESSION_WAIT.with(|hook| *hook.borrow_mut() = Some(Box::new(move || shutdown.begin())));
+        let started = Instant::now();
+        route_messages(
+            &Arc::new(RwLock::new(None)),
+            &Arc::new(RwLock::new(SessionState::new())),
+            &os,
+            &to_server,
+            CLIENT_1,
+            vec![request],
+        );
+        assert!(
+            started.elapsed() < SESSION_READY_WAIT,
+            "shutdown did not end the wait"
+        );
+        assert!(
+            ON_SESSION_WAIT.with(|hook| hook.borrow().is_none()),
+            "the request was refused without waiting"
+        );
+        assert_eq!(
+            sent_to(&os, CLIENT_1),
+            [refusal, ServerToClientMsg::UnblockInputThread]
+        );
+    }
+}
+
+#[test]
+fn a_request_that_waited_for_startup_still_respects_a_session_update() {
+    for request in [early_plugin_request(), early_data_request()] {
+        let (session, threads) = paused_session();
+        session
+            .senders
+            .session_update_quiesced
+            .store(true, std::sync::atomic::Ordering::Release);
+        let session_data = Arc::new(RwLock::new(None));
+        let os = CapturingOs::default();
+        ON_SESSION_WAIT.with(|hook| {
+            let session_data = session_data.clone();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                *session_data.write().unwrap() = Some(session);
+            }));
+        });
+        route_messages(
+            &session_data,
+            &Arc::new(RwLock::new(SessionState::new())),
+            &os,
+            &threads.to_server,
+            CLIENT_1,
+            vec![request],
+        );
+        let sent = sent_to(&os, CLIENT_1);
+        assert!(
+            match sent.first() {
+                Some(ServerToClientMsg::LogError { lines }) =>
+                    lines[0].contains("retry after it finishes"),
+                Some(ServerToClientMsg::DataResponse {
+                    result: Err(error), ..
+                }) => error.contains("retry after it finishes"),
+                _ => false,
+            },
+            "{sent:?}"
+        );
+        assert!(threads.plugin_receiver.is_empty());
+    }
+}

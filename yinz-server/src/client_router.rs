@@ -40,6 +40,17 @@ const SESSION_READY_WAIT: Duration = Duration::from_secs(10);
 const SESSION_READY_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 fn wait_for_session_to_be_ready(session_data: &Arc<RwLock<Option<SessionMetaData>>>) -> bool {
+    wait_for_session_unless(session_data, || false)
+}
+
+/// Waits until the session is published, `stopped` returns true or [`SESSION_READY_WAIT`] ends.
+/// Holds no lock between polls, so startup can publish and other routers can work meanwhile.
+fn wait_for_session_unless(
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+    stopped: impl Fn() -> bool,
+) -> bool {
+    #[cfg(test)]
+    tests::session_wait_started();
     let deadline = Instant::now() + SESSION_READY_WAIT;
     loop {
         let ready = session_data
@@ -49,7 +60,7 @@ fn wait_for_session_to_be_ready(session_data: &Arc<RwLock<Option<SessionMetaData
         if ready {
             return true;
         }
-        if Instant::now() >= deadline {
+        if stopped() || Instant::now() >= deadline {
             return false;
         }
         thread::sleep(SESSION_READY_POLL_INTERVAL);
@@ -562,13 +573,16 @@ pub(crate) fn route_thread_main(
                         return Ok(true);
                     }
                     let mut should_break = false;
-                    let senders = session_data
-                        .read()
-                        .to_anyhow()
-                        .with_context(err_context)
-                        .to_log()
-                        .ok()
-                        .and_then(|r| r.as_ref().map(|r| r.senders.clone()));
+                    let published_senders = || {
+                        session_data
+                            .read()
+                            .to_anyhow()
+                            .with_context(err_context)
+                            .to_log()
+                            .ok()
+                            .and_then(|r| r.as_ref().map(|r| r.senders.clone()))
+                    };
+                    let senders = published_senders();
 
                     if let ClientToServerMsg::AgentReport(report) = instruction {
                         accept_agent_report(senders.as_ref(), report, |reply| {
@@ -668,6 +682,25 @@ pub(crate) fn route_thread_main(
                         // don't do anything else for watchers
                         return Ok(false);
                     }
+
+                    // Workers run before the session is published, so a client can see the
+                    // session working and send one of these requests too early. Startup never
+                    // waits for a router, so waiting here cannot hold it up. Teardown also
+                    // unpublishes the session, and then there is nothing to wait for. Reports and
+                    // agent control are not included: hooks must not be delayed, and agent
+                    // control requests carry deadlines and report unavailability as an outcome.
+                    let senders = if senders.is_none()
+                        && matches!(
+                            &instruction,
+                            ClientToServerMsg::PluginRequest { .. }
+                                | ClientToServerMsg::DataRequest { .. }
+                        )
+                        && wait_for_session_unless(&session_data, || to_server.is_shutting_down())
+                    {
+                        published_senders()
+                    } else {
+                        senders
+                    };
 
                     if matches!(
                         &instruction,
