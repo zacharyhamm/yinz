@@ -296,6 +296,20 @@ exec {shim} "$@""#,
             .map(|error| error.category)
     }
 
+    /// Whether a headless consumer failed because its forward was killed. It reads the end of the
+    /// stream, unless it still had a frame to acknowledge: that write fails first and is reported.
+    fn lost_connection(error: &anyhow::Error) -> bool {
+        let text = format!("{error:#}");
+        let failed_write = text.contains("send native client message")
+            && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                )
+            });
+        failed_write || text.contains("closed the IPC stream before Exit")
+    }
+
     /// A headless `run_prepared` consumer recording to its own capture.
     struct Consumer {
         handle: Option<JoinHandle<anyhow::Result<()>>>,
@@ -570,10 +584,7 @@ exec {shim} "$@""#,
             0
         );
         let error = consumer_a.finish().unwrap_err();
-        assert!(
-            format!("{error:#}").contains("closed the IPC stream before Exit"),
-            "{error:#}"
-        );
+        assert!(lost_connection(&error), "{error:#}");
         assert!(reaped(pid_a), "A's failed forward was not reaped");
         assert!(!socket_a.exists());
         b_still_attached(&mut consumer_b, 2);
