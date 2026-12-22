@@ -284,6 +284,14 @@ fn render(
 ) {
     screen.render_to_clients().expect("TEST");
     drain(receiver, viewers, ansi);
+    // A viewer that keeps up is never held back.
+    for viewer in viewers {
+        if let Some(seq) = viewer.seq {
+            screen
+                .acknowledge_native_frame(viewer.client, seq)
+                .expect("TEST");
+        }
+    }
 }
 
 fn drain(
@@ -1438,18 +1446,24 @@ fn grid_frame(
 ) -> impl Fn(MouseEvent) -> yinz_types::structured_render::PaneMouse + use<> {
     screen.force_client_repaint(client);
     screen.render_to_clients().unwrap();
-    let (seq, geometry, grids) = rx
-        .try_iter()
-        .filter_map(|(msg, _)| {
-            let ServerInstruction::RenderFrames(frames) = msg else {
-                return None;
-            };
-            let v = decode(frames.get(&client)?).unwrap();
-            Some((v.header().seq, v.geometry()?, v.pane_grids?))
-        })
-        .last()
-        .unwrap();
-    screen.acknowledge_native_frame(client, seq).unwrap();
+    let mut latest = None;
+    for (message, _) in rx.try_iter() {
+        let ServerInstruction::RenderFrames(frames) = message else {
+            continue;
+        };
+        for (recipient, bytes) in frames {
+            let view = decode(&bytes).unwrap();
+            screen
+                .acknowledge_native_frame(recipient, view.header().seq)
+                .unwrap();
+            if recipient == client
+                && let (Some(geometry), Some(grids)) = (view.geometry(), view.pane_grids)
+            {
+                latest = Some((geometry, grids));
+            }
+        }
+    }
+    let (geometry, grids) = latest.unwrap();
     move |event| yinz_types::structured_render::PaneMouse {
         epoch: grids.metrics.epoch,
         revision: grids.metrics.revision,

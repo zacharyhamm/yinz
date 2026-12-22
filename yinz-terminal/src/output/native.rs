@@ -14,6 +14,14 @@ use pane_grid::PaneLocalContent;
 pub(super) use pane_grid::PaneLocalPass;
 pub use pane_grid::{native_clip, PaneGridInputs, PaneHit};
 mod pane_grid;
+pub use withheld::SkippedFrames;
+mod withheld;
+
+/// The size assumed for a client that has not reported one.
+const DEFAULT_CLIENT_SIZE: Size = Size {
+    cols: 120,
+    rows: 40,
+};
 
 /// A client with this many frames it has not acknowledged gets no more until it does.
 pub(super) const MAX_UNACKED_FRAMES: usize = 4;
@@ -129,6 +137,9 @@ pub struct NativeRenderState {
     retained_kitty: HashMap<PaneId, RetainedPaneKitty>,
     /// The popup rects the last frame cut images with, in tab coordinates.
     last_popups: Vec<CellRect>,
+    /// Set while frames withheld from the client leave what it shows out of date. Its next
+    /// frame is one repaint that replaces them all.
+    skipped: Option<SkippedFrames>,
 }
 
 struct RetainedPaneKitty {
@@ -1076,6 +1087,7 @@ impl NativeRenderState {
         self.chunk_frame = None;
         self.deferred_panes.clear();
         self.released_unretained = false;
+        self.skipped = None;
     }
 
     /// The viewer's retained-media budget. Chunked transfer buffers and assembled images
@@ -1441,17 +1453,8 @@ impl Output {
                 self.pane_local.remove(client);
                 continue;
             };
-            let size = sizes.get(client).copied().unwrap_or(Size {
-                cols: 120,
-                rows: 40,
-            });
-            let kitty = state.agreement.features & caps::KITTY != 0
-                && self
-                    .kitty_host_capabilities
-                    .borrow()
-                    .get(client)
-                    .copied()
-                    .unwrap_or(true);
+            let size = sizes.get(client).copied().unwrap_or(DEFAULT_CLIENT_SIZE);
+            let kitty = self.sends_kitty(*client, state);
             let grids = state.agreement.features & caps::PANE_GRIDS != 0;
             let presentation = presentations.get(client).copied();
             let (dx, dy) = presentation.map_or((0, 0), Presentation::offset);
@@ -1476,6 +1479,9 @@ impl Output {
             builder.set_clear(cleared);
             state.size = Some(size);
             state.presentation = presentation;
+            if state.skipped.take().is_some_and(|skipped| skipped.bell) {
+                builder.sideband_mut().push(7);
+            }
             for instructions in [
                 self.pre_vte_instructions.remove(client),
                 self.post_vte_instructions.get(client).cloned(),
@@ -1684,29 +1690,26 @@ impl Output {
                 let mut wire_geometry = GeometryRecord::default();
                 let mut visible_scroll = Vec::new();
                 let mut associations = Vec::new();
-                for (index, pane) in geometry.panes.into_iter().chain(popups).enumerate() {
-                    if let Some(mut rect) = pane.clip_to(cols, rows) {
-                        rect.x += dx as u16;
-                        rect.y += dy as u16;
-                        if let Some(pane_scroll) = scroll.get(index) {
-                            visible_scroll.push(*pane_scroll);
-                            if state.agreement.features & caps::PANE_ASSOCIATIONS != 0
-                                && scroll.len() == pane_count
-                                && rect.selectable()
-                                && !rect.popup()
-                                && let Some(supervisor) = pane_scroll.supervisor
-                                && let PaneId::Terminal(terminal) = pane_scroll.pane
-                                && let Ok(pane) = u16::try_from(wire_geometry.panes.len())
-                            {
-                                associations.push(PaneAssociation {
-                                    pane,
-                                    terminal,
-                                    supervisor,
-                                });
-                            }
+                let panes = geometry.panes.into_iter().chain(popups);
+                for (index, rect) in place_geometry(panes, (cols, rows), (dx, dy)) {
+                    if let Some(pane_scroll) = scroll.get(index) {
+                        visible_scroll.push(*pane_scroll);
+                        if state.agreement.features & caps::PANE_ASSOCIATIONS != 0
+                            && scroll.len() == pane_count
+                            && rect.selectable()
+                            && !rect.popup()
+                            && let Some(supervisor) = pane_scroll.supervisor
+                            && let PaneId::Terminal(terminal) = pane_scroll.pane
+                            && let Ok(pane) = u16::try_from(wire_geometry.panes.len())
+                        {
+                            associations.push(PaneAssociation {
+                                pane,
+                                terminal,
+                                supervisor,
+                            });
                         }
-                        wire_geometry.panes.push(rect);
                     }
+                    wire_geometry.panes.push(rect);
                 }
                 if grids {
                     state.grid.visible = visible_scroll
@@ -1877,6 +1880,42 @@ impl Output {
         }
         frames
     }
+}
+
+impl Output {
+    /// Whether this native client takes Kitty images.
+    fn sends_kitty(&self, client: ClientId, state: &NativeRenderState) -> bool {
+        state.agreement.features & caps::KITTY != 0
+            && self
+                .kitty_host_capabilities
+                .borrow()
+                .get(&client)
+                .copied()
+                .unwrap_or(true)
+    }
+}
+
+/// The panes and popups a client's frame lists, each with its index in `panes`: clipped to the
+/// `clip` columns and rows its window shows, and moved by the presentation offset.
+fn place_geometry(
+    panes: impl Iterator<Item = PaneRect>,
+    (cols, rows): (u16, u16),
+    (dx, dy): (usize, usize),
+) -> impl Iterator<Item = (usize, PaneRect)> {
+    panes.enumerate().filter_map(move |(index, pane)| {
+        let mut rect = pane.clip_to(cols, rows)?;
+        rect.x += dx as u16;
+        rect.y += dy as u16;
+        Some((index, rect))
+    })
+}
+
+/// Whether the store still holds the raster a client was sent, in the variant it was sent as.
+fn raster_is_current(store: &KittyImageStore, key: &HostImageKey, raster_revision: u64) -> bool {
+    store.raster_revision(key.0) == Some(raster_revision)
+        && key
+            .1
+            .is_none_or(|variant| store.scaled_variant(key.0, variant).is_some())
 }
 
 /// A chunk's (row, first column, end column) in chunk space.
@@ -2176,12 +2215,7 @@ fn flatten_kitty_frame(
         // old host IDs before forgetting them and transmitting replacement IDs.
         .filter(|(image_key, record)| {
             host_display_cleared
-                || kitty_image_store.raster_revision(image_key.0) != Some(record.raster_revision)
-                || image_key.1.is_some_and(|variant| {
-                    kitty_image_store
-                        .scaled_variant(image_key.0, variant)
-                        .is_none()
-                })
+                || !raster_is_current(kitty_image_store, image_key, record.raster_revision)
         })
         .map(|(image_key, record)| (*image_key, record.host_image_id))
         .collect();
@@ -2195,12 +2229,7 @@ fn flatten_kitty_frame(
     }
     // A transfer of a replaced raster or a vanished variant can never complete.
     state.abandon_where(false, out, |transfer| {
-        kitty_image_store.raster_revision(transfer.key.0) != Some(transfer.raster_revision)
-            || transfer.key.1.is_some_and(|variant| {
-                kitty_image_store
-                    .scaled_variant(transfer.key.0, variant)
-                    .is_none()
-            })
+        !raster_is_current(kitty_image_store, &transfer.key, transfer.raster_revision)
     });
     if let Some(visible_panes) = visible_panes {
         let mut to_delete: Vec<(KittyChunkKey, u32, u32)> = host_state

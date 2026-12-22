@@ -37,11 +37,7 @@ pub(super) fn dispatch(
         },
         ScreenInstruction::PtyBytes(pid, vte_bytes) => {
             screen.handle_pty_bytes(pid, vte_bytes, &mut state.pending)?;
-            let _ = screen
-                .core
-                .bus
-                .senders
-                .send_to_background_jobs(BackgroundJob::RenderToClients);
+            screen.request_render_pass();
         },
         ScreenInstruction::RemotePaneReady(pid) => {
             if let Some(tab) = screen.tab_containing_pane_mut(PaneId::Terminal(pid)) {

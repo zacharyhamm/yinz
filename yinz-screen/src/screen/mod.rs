@@ -900,6 +900,9 @@ struct ScreenCore {
     deferred_render_tabs: HashSet<TabId>,
     render_writer_ready: OnceCell<yinz_bus::os_input_output::RenderReady>,
     deferred_subscriber_renders: bool,
+    render_request: render::RenderRequest,
+    /// The instant the last pass that composed for all clients sampled animations at.
+    last_composed_at: Option<Instant>,
     /// What each plugin wants said, and decided, when the session is about to end.
     ///
     /// Keyed by plugin id and dropped when that plugin's pane closes, so a plugin that goes away
@@ -1682,6 +1685,8 @@ impl Screen {
                 deferred_render_tabs: HashSet::new(),
                 render_writer_ready: OnceCell::new(),
                 deferred_subscriber_renders: false,
+                render_request: render::RenderRequest::default(),
+                last_composed_at: None,
                 quit_notices: BTreeMap::new(),
                 replacement_tab: None,
                 replacement_pending: false,

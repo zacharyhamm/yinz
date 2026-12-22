@@ -190,7 +190,7 @@ fn short(text: &str) -> String {
     text.chars().take(160).collect()
 }
 
-fn screen_text(state: &TerminalState) -> String {
+pub(super) fn screen_text(state: &TerminalState) -> String {
     let size = state.size();
     (0..size.rows)
         .map(|row| {
@@ -1557,12 +1557,14 @@ fn forwarded_clients_keep_geometry_acks_and_media_apart_while_one_stalls() {
     });
     for relay in [&a, &b] {
         let log = relay.log.lock();
-        for n in 1..=3 {
-            let marker = format!("SENT-{n:03}");
-            let shown = log.showing(0, &marker).unwrap();
-            if n > 1 {
-                assert!(log.showing(0, &format!("SENT-{:03}", n - 1)).unwrap() <= shown);
-            }
+        let shown: Vec<_> = (1..=3)
+            .filter_map(|n| log.showing(0, &format!("SENT-{n:03}")))
+            .collect();
+        assert!(shown.is_sorted(), "{shown:?}");
+        // The first image fills the stalled consumer's window, so what the pane showed between
+        // that frame and the resume reaches it only as the final content.
+        if std::ptr::eq(relay, &a) {
+            assert_eq!(shown.len(), 3, "the unstalled consumer missed a marker");
         }
     }
     a.exit_client();

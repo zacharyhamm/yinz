@@ -23,6 +23,9 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+/// The modal one client sees: its layout and the selected row.
+pub(super) type PermissionModalFrame = (ClientId, ContextMenuLayout, usize);
+
 pub(super) struct PermissionModal {
     request: PluginPermission,
     client: Option<ClientId>,
@@ -300,14 +303,12 @@ impl Screen {
             self.permissions.surface_changed(client, surface);
         }
     }
-    pub(super) fn prepare_permission_modal_render(
-        &mut self,
-    ) -> Vec<(ClientId, ContextMenuLayout, usize)> {
+    pub(super) fn prepare_permission_modal_render(&mut self) -> Vec<PermissionModalFrame> {
         let clients: std::collections::BTreeSet<_> =
             self.permissions.permission_modal_clients().collect();
         let mut frames = Vec::with_capacity(clients.len());
         for client in clients {
-            let Some(surface) = self.command_palette_surface(client) else {
+            let Some(frame) = self.permission_modal_frame(client) else {
                 continue;
             };
             let Some(modal) = self
@@ -318,7 +319,7 @@ impl Screen {
             else {
                 continue;
             };
-            let (layout, selected) = modal.layout_with_selection(surface);
+            let (_, layout, _) = &frame;
             let rect = CellRect {
                 x: layout.x,
                 y: layout.y,
@@ -328,14 +329,25 @@ impl Screen {
             if modal.painted.replace(rect).is_some_and(|old| old != rect) {
                 self.force_render_under_context_menu();
             }
-            frames.push((client, layout, selected));
+            frames.push(frame);
         }
         frames
+    }
+    /// The modal this client sees now, if it has one.
+    pub(super) fn permission_modal_frame(&self, client: ClientId) -> Option<PermissionModalFrame> {
+        let surface = self.command_palette_surface(client)?;
+        let modal = self
+            .permissions
+            .permission_modals
+            .iter()
+            .find(|modal| modal.client == Some(client))?;
+        let (layout, selected) = modal.layout_with_selection(surface);
+        Some((client, layout, selected))
     }
     pub(super) fn render_permission_modals(
         &self,
         output: &mut Output,
-        frames: Vec<(ClientId, ContextMenuLayout, usize)>,
+        frames: Vec<PermissionModalFrame>,
     ) -> Result<()> {
         let previous_stack = output.set_floating_panes_stack(None);
         let result = (|| -> Result<()> {

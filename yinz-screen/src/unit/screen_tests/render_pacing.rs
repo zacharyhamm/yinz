@@ -2014,6 +2014,8 @@ mod native_window {
     use std::time::{Duration, Instant};
     use yinz_types::render_negotiation::{Offer, Request};
 
+    mod held_clients;
+
     const WINDOW_FRAMES: u64 = 4;
     const WINDOW_BYTES: usize = 32 * 1024;
 
@@ -2033,6 +2035,9 @@ mod native_window {
         /// scheduling cannot change how long an ACK took.
         now: Instant,
         round_trip: Duration,
+        pictures: HashMap<ClientId, held_clients::Picture>,
+        /// Clipboard and notification messages, with the clients each was sent to.
+        messages: Vec<(&'static str, Vec<ClientId>)>,
     }
 
     impl Session {
@@ -2044,6 +2049,8 @@ mod native_window {
                 now: Instant::now(),
                 // Slow enough to leave the byte limit at its floor for anything sent here.
                 round_trip: Duration::from_secs(10),
+                pictures: HashMap::new(),
+                messages: vec![],
             }
         }
 
@@ -2110,15 +2117,18 @@ mod native_window {
             self.renders_requested();
         }
 
+        /// Output of the first terminal, with the render request production makes for it.
         fn print(&mut self, bytes: &str) {
-            self.paced
-                .screen
-                .core
-                .tabs
-                .get_mut(&TabId::new(0))
-                .unwrap()
-                .handle_pty_bytes(TerminalId::new(1), bytes.as_bytes().to_vec())
-                .unwrap();
+            self.print_to(TerminalId::new(1), bytes);
+        }
+
+        fn print_to(&mut self, terminal: TerminalId, bytes: &str) {
+            self.renders_requested();
+            self.instruct(ScreenInstruction::PtyBytes(
+                terminal,
+                bytes.as_bytes().to_vec(),
+            ));
+            assert_eq!(self.renders_requested(), 1);
         }
 
         /// Rewrites `rows` whole rows, at 20 bytes a cell.
@@ -2139,6 +2149,7 @@ mod native_window {
                         for (client, bytes) in frames {
                             let viewer = self.viewers.entry(client).or_default();
                             viewer.apply(&bytes);
+                            self.pictures.entry(client).or_default().apply(&bytes);
                             rendered.native.entry(client).or_default().push(Sent {
                                 seq: viewer.seq,
                                 len: bytes.len(),
@@ -2151,6 +2162,12 @@ mod native_window {
                             rendered.ansi.entry(client).or_default().push_str(&bytes);
                         }
                     },
+                    ServerInstruction::ClipboardUpdate(sent) => self
+                        .messages
+                        .push(("clipboard", sent.into_keys().collect())),
+                    ServerInstruction::DesktopNotification(sent) => self
+                        .messages
+                        .push(("notification", sent.into_keys().collect())),
                     _ => {},
                 }
             }
@@ -2347,7 +2364,7 @@ mod native_window {
         // With nothing outstanding, a frame of any size goes.
         session.catch_up(CLIENT);
         session.ack(CLIENT, session.viewers[&CLIENT].seq);
-        session.paced.screen.force_client_repaint(CLIENT);
+        session.paced.screen.request_client_repaint(CLIENT).unwrap();
         assert!(session.render().only(CLIENT).len >= WINDOW_BYTES);
     }
 
@@ -2427,8 +2444,7 @@ mod native_window {
         let mut session = Session::new(true);
         session.paced.screen.add_client(OTHER_CLIENT).unwrap();
         session.negotiate(OTHER_CLIENT);
-        session.catch_up(CLIENT);
-        session.catch_up(OTHER_CLIENT);
+        session.catch_up_all(&[CLIENT, OTHER_CLIENT]);
         let mut last = HashMap::new();
         for n in 0..WINDOW_FRAMES {
             session.print(&format!("\x1b[{};1Hsent-{n}", n + 1));
@@ -2482,7 +2498,7 @@ mod native_window {
     }
 
     #[test]
-    fn a_blocked_native_client_beside_a_ready_ansi_client_still_renders_for_both() {
+    fn a_blocked_native_client_misses_frames_beside_a_ready_ansi_client() {
         let mut session = Session::new(true);
         session.paced.screen.add_client(OTHER_CLIENT).unwrap();
         session.catch_up(CLIENT);
@@ -2490,20 +2506,20 @@ mod native_window {
         for n in 0..6 {
             session.print(&format!("\x1b[1;1Htick-{n}"));
             let rendered = session.render();
-            assert_eq!(rendered.native(CLIENT).len(), 1, "{rendered:?}");
             assert!(rendered.ansi[&OTHER_CLIENT].contains(&n.to_string()));
-            seqs.push(rendered.native(CLIENT)[0].seq);
+            seqs.extend(rendered.native(CLIENT).iter().map(|sent| sent.seq));
         }
+        assert_eq!(seqs.len() as u64, WINDOW_FRAMES);
         // The tab waits once the ANSI client is behind too, and then for either of them.
         session.set_writer(OTHER_CLIENT, 1);
         session.print_deferred("everyone is behind");
-        session.ack(CLIENT, seqs[1]);
-        assert_eq!(session.renders_requested(), 0, "four are outstanding");
-        session.ack(CLIENT, seqs[2]);
+        session.ack(CLIENT, seqs[0]);
         assert_eq!(session.renders_requested(), 1);
         let rendered = session.render();
         assert_eq!(rendered.native(CLIENT).len(), 1, "{rendered:?}");
-        assert!(session.text(CLIENT).contains("everyone is behind"));
+        let text = session.text(CLIENT);
+        assert!(text.contains("tick-5"), "{text}");
+        assert!(text.contains("everyone is behind"), "{text}");
         assert!(rendered.ansi[&OTHER_CLIENT].contains("everyone is behind"));
     }
 
@@ -2571,5 +2587,73 @@ mod native_window {
             assert_eq!(bytes.contains("held-back.scm"), !closed, "{bytes:?}");
             assert!(bytes.contains("under a modal"), "{bytes:?}");
         }
+    }
+
+    impl Session {
+        /// Two native clients on one tab, both caught up.
+        fn pair() -> Self {
+            let mut session = Session::new(true);
+            session.paced.screen.add_client(OTHER_CLIENT).unwrap();
+            session
+                .paced
+                .screen
+                .set_client_size(OTHER_CLIENT, SIZE)
+                .unwrap();
+            session.negotiate(OTHER_CLIENT);
+            session.catch_up_all(&[CLIENT, OTHER_CLIENT]);
+            session
+        }
+
+        /// Renders and acknowledges until no client in `clients` has a frame outstanding.
+        fn catch_up_all(&mut self, clients: &[ClientId]) {
+            for _ in 0..20 {
+                let rendered = self.render();
+                if rendered == Rendered::default() {
+                    self.renders_requested();
+                    return;
+                }
+                for client in clients {
+                    if let Some(last) = rendered.native(*client).last() {
+                        self.ack(*client, last.seq);
+                    }
+                }
+            }
+            panic!("the session never went quiet");
+        }
+
+        /// Renders and lets only the healthy client acknowledge.
+        fn render_healthy(&mut self) -> Rendered {
+            let rendered = self.render();
+            for sent in rendered.native(OTHER_CLIENT) {
+                self.ack(OTHER_CLIENT, sent.seq);
+            }
+            rendered
+        }
+    }
+
+    #[test]
+    fn a_held_client_gets_one_repaint_while_a_healthy_one_gets_every_frame() {
+        let mut session = Session::pair();
+        let mut held = vec![];
+        for n in 0..10 {
+            session.print(&format!("\x1b[{};1Htick-{n}", n + 1));
+            let rendered = session.render_healthy();
+            assert_eq!(rendered.native(OTHER_CLIENT).len(), 1, "{n}: {rendered:?}");
+            held.extend(rendered.native(CLIENT).iter().map(|sent| sent.seq));
+            assert!(session.text(OTHER_CLIENT).contains(&format!("tick-{n}")));
+        }
+        assert_eq!(held.len() as u64, WINDOW_FRAMES);
+        assert_eq!(session.renders_requested(), 0);
+        assert!(!session.text(CLIENT).contains("tick-4"));
+
+        session.ack(CLIENT, *held.last().unwrap());
+        assert_eq!(session.renders_requested(), 1);
+        let recovery = session.render().only(CLIENT);
+        assert!(!recovery.cleared);
+        assert_eq!(recovery.seq, held.last().unwrap() + 1);
+        assert_eq!(session.text(CLIENT), session.text(OTHER_CLIENT));
+        session.ack(CLIENT, recovery.seq);
+        assert_eq!(session.renders_requested(), 0);
+        assert_eq!(session.render(), Rendered::default());
     }
 }

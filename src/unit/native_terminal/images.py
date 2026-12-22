@@ -23,12 +23,12 @@ def sized():
         "HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))
     return rows > 0 and cols > 0 and width == cols * 8 and height == rows * 16
 
-def transmit(n, width, height, params=""):
+def transmit(n, width, height, params="", action="T"):
     rgba = bytes((n % 256, 72, 13, 255)) * (width * height)
     payload = base64.b64encode(zlib.compress(rgba, 1))
     for start in range(0, len(payload), 4096):
         more = int(start + 4096 < len(payload))
-        head = f"a=T,f=32,s={width},v={height},{params}C=1,o=z," if start == 0 else ""
+        head = f"a={action},f=32,s={width},v={height},{params}C=1,o=z," if start == 0 else ""
         sys.stdout.buffer.write(f"\033_G{head}q=2,m={more};".encode() + payload[start:start+4096] + b"\033\\")
     sys.stdout.buffer.flush()
 
@@ -61,6 +61,22 @@ if sys.argv[1] == "replace":
         os.write(1, b"\033[5;1H")
         transmit(n, 2048, 2048, "i=1,x=0,y=0,w=64,h=64,")
         print(f"\033[1;1HREPLACED-{n:03}", flush=True)
+if sys.argv[1].startswith("pool:"):
+    # "pool:COUNTxSIDE" first sends COUNT square rasters without showing them, image N in shade
+    # N. Each show-N then lists the images to place side by side instead of the last ones, and
+    # a marker follows. That is one short write, so a viewer gets it in one frame.
+    count, side = map(int, sys.argv[1][5:].split("x"))
+    for i in range(1, count + 1):
+        transmit(i, side, side, f"i={i},", action="t")
+    n = 0
+    while True:
+        n += 1
+        gate = root / f"show-{n}"
+        wait_for(gate.exists)
+        update = "\033_Ga=d,d=a,q=2;\033\\" + "".join(
+            f"\033[3;{3 * slot + 1}H\033_Ga=p,i={i},x=0,y=0,w=16,h=16,C=1,q=2;\033\\"
+            for slot, i in enumerate(gate.read_text().split()))
+        os.write(1, f"\033[?2026h{update}\033[1;1HSHOWN-{n:03}\033[?2026l".encode())
 if sys.argv[1] == "ticks":
     # Each tick-N prints one short line, which makes a small frame.
     n = 0

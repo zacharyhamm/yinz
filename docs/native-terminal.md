@@ -1963,11 +1963,17 @@ recipients, recipients that did not agree to shifts, and ANSI clients therefore
 watch the same scroll independently. ANSI output does not change: ANSI clients
 always receive every row.
 
-Every attachment receives every frame in order through its bounded writer queue,
-so a shift always applies to the cells the previous frame left. Frames are never
-coalesced; a future coalescing writer must fold shifts into the merged frame or
-send a full repaint. A targeted repaint of one client in the same pass writes its
-rows after the pass's shifts, so they overwrite the moved cells.
+Every frame sent to an attachment reaches it in order through its bounded writer
+queue, so a shift always applies to the cells the previous frame left. Sent frames
+are never coalesced; a future coalescing writer must fold shifts into the merged
+frame or send a full repaint. A viewer whose window is full is skipped instead
+(see [Pacing, budgets and cleanup](#pacing-budgets-and-cleanup)): the server
+drops that viewer's part of the pass before it is encoded and keeps no delta to
+merge. The viewer's state, including its links and images, goes on describing the
+last frame it was sent. It then recovers with one targeted repaint, a delta that
+writes every visible row, or a baseline if a skipped frame cleared or resized the
+display. A targeted repaint of one client carries no shifts, or writes its rows
+after the pass's shifts, so they overwrite the moved cells.
 
 Watchers receive ANSI output. When a watcher replays a render the followed client
 already consumed, a render that moved rows is replayed as every row, because the
@@ -2107,13 +2113,23 @@ Every client is also paced by its writer, which has a bounded send queue of 5000
 messages and 64 MiB of render allocations. A client with a queued frame is
 behind. ANSI clients send no ACKs and are paced by the writer alone.
 
-The screen defers rendering a tab only while every recipient is behind. A slow
-viewer among healthy ones is not waited for, and is sent frames past its window.
-Deferred output is not queued: the ACK that reopens a window, or the writer that
-drains, resumes rendering with one frame of the current content. Stale, duplicate
-and future ACKs reopen nothing. Withdrawing, sealing or detaching ends the
+The screen defers rendering a tab only while every recipient is behind. Deferred
+output is not queued: the ACK that reopens a window, or the writer that drains,
+resumes rendering with one frame of the current content. Stale, duplicate and
+future ACKs reopen nothing. Withdrawing, sealing or detaching ends the
 viewer's window with its stream. ACKs keep this effect while a session migrates
 to another server.
+
+A native viewer with a full window beside healthy ones is not waited for, and is
+sent nothing past its window. Each pass is compared with what it was last sent,
+and if anything differs the viewer is marked out of date. The ACK that reopens
+its window then brings one repaint of what its tab shows now. The repaint is
+composed for that viewer alone: the others get no frame for it, even with a toast
+or a translucent overlay on screen, and still get what they are owed. A viewer
+that missed nothing gets no repaint. Skipped frames lose no controls. A bell
+rings once with the repaint, which also carries the current title and directory.
+Clipboard writes and desktop notifications are separate messages and are sent
+while the viewer is held.
 
 Shared and chunked media are paced by ACKs. Every negotiated viewer has its own
 media budget: at most 32 retained entries and 128 MiB, including any withdrawn
@@ -2145,17 +2161,14 @@ chunks, or that ran out of allowance for them. At most one such frame is
 unacknowledged. Throughput for those transfers is about 8 MiB per round trip.
 A transfer that fits what remains of the frame's allowance is sent whole in
 that frame without waiting, as long as whole transfers in unacknowledged frames
-stay within one more 8 MiB allowance. A program that redraws an image of up to
-8 MiB faster than the round trip therefore sees replacements arrive in the
-frame that deletes the image they replace, without a blank gap, until that
-allowance is spent. Later replacements wait for the ACK of the last chunk
-frame, like a transfer that spans frames, and their position stays empty
-meanwhile. Each lease counts against the viewer's budget until its frame's
-ACK. Unacknowledged chunk bytes therefore stay within two allowances, well
-below the writer's 64 MiB limit, even for a viewer that falls behind other
-viewers of its tab. That second allowance matters only beside such viewers: a
-frame with a whole transfer fills the frame window, so a sole viewer receives
-its replacements one per round trip and sees only the latest. A placement whose transfer
+stay within one more 8 MiB allowance. A replacement of up to 8 MiB therefore
+arrives in the frame that deletes the image it replaces, without a blank gap. A
+frame with a whole transfer also fills the frame window. A program that redraws
+such an image faster than the round trip has its replacements shown one per round
+trip, and the viewer sees only the latest, with or without healthier viewers of
+its tab. Each lease counts against the viewer's budget until its frame's ACK.
+Unacknowledged chunk bytes never exceed two allowances, well below the writer's
+64 MiB limit. A placement whose transfer
 is incomplete is withheld like a deferred one, without a warning, and the ACK
 that opens the window re-renders its pane. A larger replacement leaves its
 position empty until its last chunk arrives. The frame that
@@ -2163,13 +2176,13 @@ carries the last chunk also carries the residency and placement. The server
 keeps its copy of the pixels until the last chunk, then only the lease, which
 accounts for the client's assembly.
 
-A viewer that reads frames but never ACKs, while another viewer of its tab stays
-current, keeps at most its budget and sees later large images deferred. One that
-also stops reading keeps receiving queued frames until its writer limit
-disconnects it. When every viewer of a tab is behind, including a sole viewer
-that stops reading or ACKing, the screen defers rendering that tab. Such a viewer
-receives no more frames, neither reaches the writer limit nor stages more media,
-and keeps what it holds until it resumes or closes. No ACK deadline applies
+A viewer that never ACKs, whether or not it still reads, receives no more frames
+once its window is full. Frames therefore neither take it to the writer limit nor
+stage more media for it, and it keeps what it holds until it resumes or closes.
+Other viewers of its tab stay current. When every viewer of a tab is behind,
+including a sole viewer that stops reading or ACKing, the screen defers rendering
+that tab. Messages outside the window, such as clipboard writes and
+notifications, still count towards the writer limit. No ACK deadline applies
 outside a sealed drain, so a viewer must ACK every frame it applies.
 
 The server classifies each ACK before the screen sees it. A future ACK, above

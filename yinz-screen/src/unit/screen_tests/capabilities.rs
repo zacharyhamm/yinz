@@ -1697,7 +1697,7 @@ fn attachment_generation_superseded_reports_cannot_override_shared_colors() {
 }
 
 /// A zlib-compressed RGBA Kitty upload of a `side`-pixel square, placed at the cursor.
-fn kitty_rgba_upload(id: u32, side: u32, shade: u8) -> Vec<u8> {
+pub(super) fn kitty_rgba_upload(id: u32, side: u32, shade: u8) -> Vec<u8> {
     use base64::Engine;
     use std::io::Write;
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -1892,15 +1892,15 @@ fn render_negotiation_portable_ack_opens_the_window_and_continues_transfers() {
     assert_eq!((usage.entries, usage.bytes), (0, 0));
 }
 
-/// The ACK that opens the chunk window can leave the frame window full, when a healthy viewer of
-/// the tab kept frames coming. The panes it marks then wait for the ACK that reopens the window.
+/// A healthy viewer keeps the tab rendering while a transfer waits for the ACK of the frame that
+/// filled the window. That ACK asks for one repaint, which also continues the transfer.
 #[test]
-fn render_negotiation_transfer_resumes_with_the_ack_that_reopens_the_frame_window() {
+fn render_negotiation_transfer_resumes_with_the_repaint_after_the_window_reopens() {
     use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
     let (mut screen, receiver, high) = portable_viewer_mid_transfer();
     let healthy = ClientId::new(2);
     screen.add_client(healthy).unwrap();
-    let mut last = high;
+    let mut healthy_bytes = String::new();
     for n in 0..5 {
         screen
             .get_active_tab_mut(CLIENT_1)
@@ -1911,10 +1911,20 @@ fn render_negotiation_transfer_resumes_with_the_ack_that_reopens_the_frame_windo
             )
             .unwrap();
         screen.render_to_clients().unwrap();
-        last = drain_transfers(&receiver, CLIENT_1).last.unwrap();
+        for (event, _) in receiver.try_iter() {
+            match event {
+                ServerInstruction::RenderFrames(frames) => assert!(frames.is_empty(), "{n}"),
+                ServerInstruction::Render(Some(mut output)) => {
+                    healthy_bytes.push_str(&output.remove(&healthy).unwrap());
+                },
+                _ => {},
+            }
+        }
+        assert!(
+            healthy_bytes.contains(&format!("tick-{n}")),
+            "the healthy viewer keeps the tab rendering"
+        );
     }
-    assert_eq!(last, high + 5, "the healthy viewer keeps the tab rendering");
-    screen.remove_client(healthy).unwrap();
     let (sender, jobs) = channels::unbounded();
     screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(sender));
     let renders = || {
@@ -1925,16 +1935,10 @@ fn render_negotiation_transfer_resumes_with_the_ack_that_reopens_the_frame_windo
     };
 
     screen.acknowledge_native_frame(CLIENT_1, high).unwrap();
-    assert_eq!(renders(), 1, "the ACK re-renders the waiting pane");
-    screen.render_to_clients().unwrap();
-    assert_eq!(drain_transfers(&receiver, CLIENT_1).last, None);
-    // Four frames are still outstanding.
-    screen.acknowledge_native_frame(CLIENT_1, high + 1).unwrap();
-    assert_eq!(renders(), 0);
-    screen.acknowledge_native_frame(CLIENT_1, last).unwrap();
     assert_eq!(renders(), 1);
     screen.render_to_clients().unwrap();
     let rest = drain_transfers(&receiver, CLIENT_1);
+    assert_eq!(rest.last, Some(high + 1));
     let half = PORTABLE_FRAME_MEDIA_BYTES;
     assert_eq!(rest.chunks, [(1, half as u32, half)]);
     assert_eq!(rest.completed, [1]);

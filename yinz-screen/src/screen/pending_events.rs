@@ -2,7 +2,6 @@
 
 use super::agent_reports::{apply_pane_foreground_command, apply_queued_agent_report};
 use super::{Screen, ScreenInstruction};
-use crate::background_jobs::BackgroundJob;
 use crate::panes::PaneId;
 use crate::ClientId;
 use std::collections::{HashMap, HashSet};
@@ -65,11 +64,7 @@ pub(super) fn replay_pending_pane_event(
             screen
                 .handle_pty_bytes(pid, bytes, pending)
                 .context("failed to replay buffered terminal output")?;
-            let _ = screen
-                .core
-                .bus
-                .senders
-                .send_to_background_jobs(BackgroundJob::RenderToClients);
+            screen.request_render_pass();
         },
         event => screen.core.bus.senders.send_to_screen(event)?,
     }

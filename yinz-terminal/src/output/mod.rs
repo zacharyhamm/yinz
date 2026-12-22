@@ -1,7 +1,8 @@
 mod native;
 pub use native::{
     native_clip, provisional_agreement, serialize_provisional_snapshot, ChosenTextSize,
-    NativePaneScroll, NativeRenderState, PaneGridInputs, PaneHit, Staging, TransferImage,
+    NativePaneScroll, NativeRenderState, PaneGridInputs, PaneHit, SkippedFrames, Staging,
+    TransferImage,
 };
 mod presentation;
 pub use presentation::Presentation;

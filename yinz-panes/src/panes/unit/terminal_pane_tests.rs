@@ -4693,3 +4693,72 @@ fn retired_provider_held_exact_kind() {
     });
     assert!(pane.respawn(Some(command), false).is_some());
 }
+
+/// Rows of the pane's next render for all of its viewers.
+fn rendered_rows(pane: &mut TerminalPane) -> Vec<usize> {
+    let rendered = pane.render(None).unwrap();
+    let mut rows: Vec<_> = rendered
+        .map(|(chunks, ..)| chunks.iter().map(|chunk| chunk.y).collect())
+        .unwrap_or_default();
+    rows.sort_unstable();
+    rows.dedup();
+    rows
+}
+
+/// Render the pane whole for one recovered viewer, as the tab does. `draw` runs with the pane.
+fn recover(pane: &mut TerminalPane, draw: impl FnOnce(&mut TerminalPane)) -> (Vec<usize>, bool) {
+    let shared = pane.shared_render_state();
+    pane.prepare_full_render_for_client(ClientId::new(1));
+    draw(pane);
+    let rows = rendered_rows(pane);
+    (rows, pane.finish_client_recovery(shared))
+}
+
+#[test]
+fn recovering_a_viewer_leaves_the_others_only_what_they_were_owed() {
+    let mut pane = make_terminal_pane_for_bell();
+    pane.handle_pty_bytes(b"one\r\ntwo\r\nthree".to_vec());
+    assert_eq!(rendered_rows(&mut pane).len(), 20);
+    // Nothing owed.
+    let (rows, needs_render) = recover(&mut pane, |_| {});
+    assert_eq!((rows.len(), needs_render), (20, false));
+    assert_eq!(rendered_rows(&mut pane), Vec::<usize>::new());
+    // One changed row, which the recovered viewer has already been shown.
+    pane.handle_pty_bytes(b"\x1b[2;1HTWO".to_vec());
+    let (rows, needs_render) = recover(&mut pane, |_| {});
+    assert_eq!((rows.len(), needs_render), (20, false));
+    let row = pane.get_content_y() + 1;
+    assert_eq!(rendered_rows(&mut pane), [row]);
+}
+
+#[test]
+fn recovering_a_viewer_mid_frame_keeps_the_held_rows_for_the_others() {
+    let mut pane = make_terminal_pane_for_bell();
+    pane.handle_pty_bytes(b"one\r\ntwo\r\nthree".to_vec());
+    rendered_rows(&mut pane);
+    pane.handle_pty_bytes(b"\x1b[?2026h\x1b[2;1HTWO".to_vec());
+    let (_, needs_render) = recover(&mut pane, |_| {});
+    assert!(!needs_render);
+    assert_eq!(rendered_rows(&mut pane), Vec::<usize>::new());
+    pane.handle_pty_bytes(b"\x1b[?2026l".to_vec());
+    let row = pane.get_content_y() + 1;
+    assert_eq!(rendered_rows(&mut pane), [row]);
+}
+
+/// The other viewers still show another user's cursor where it was last drawn for them, so the
+/// record of those cells outlives a recovery that drew it elsewhere.
+#[test]
+fn recovering_a_viewer_remembers_where_the_others_have_a_fake_cursor() {
+    let color = PaletteColor::EightBit(1);
+    let mut pane = make_terminal_pane_for_bell();
+    pane.handle_pty_bytes(b"one\r\ntwo\r\nthree\x1b[1;2H".to_vec());
+    assert!(pane.render_fake_cursor(color, color).is_some());
+    rendered_rows(&mut pane);
+    pane.handle_pty_bytes(b"\x1b[3;4H".to_vec());
+    recover(&mut pane, |pane| {
+        pane.drain_fake_cursors();
+        assert!(pane.render_fake_cursor(color, color).is_some());
+    });
+    let drawn = pane.drain_fake_cursors().unwrap();
+    assert_eq!(drawn, [(0, 1), (2, 3)].into());
+}

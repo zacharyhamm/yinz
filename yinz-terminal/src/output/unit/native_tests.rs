@@ -1514,6 +1514,7 @@ fn native_popups_leave_ansi_output_unchanged() {
 }
 
 mod popup_graphics;
+mod withheld;
 
 mod row_shifts {
     use super::*;
@@ -2363,8 +2364,8 @@ mod frame_window {
         assert!(!sender.is_full());
     }
 
-    /// Beside a healthy viewer a client is sent frames past its window. It reopens only once
-    /// fewer than the limit are outstanding, whatever their size.
+    /// A client may be sent a frame past its window, such as the last one before a handoff. It
+    /// reopens only once fewer than the limit are outstanding, whatever their size.
     #[test]
     fn native_frame_window_stays_exact_past_its_limit() {
         let mut sender = Sender::new();

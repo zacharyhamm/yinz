@@ -3,7 +3,7 @@ mod view;
 use crate::output::{CharacterChunk, KittyImageChunk, SixelImageChunk};
 use crate::pane::{
     AdjustedInput, ClientView, FakeCursorCells, GuestChoiceIndicator, Pane, PaneGeometry,
-    TerminalPaneIo, TerminalPaneOps, TextAroundPosition, TiledGridPane,
+    SharedRenderState, TerminalPaneIo, TerminalPaneOps, TextAroundPosition, TiledGridPane,
 };
 use crate::panes::kitty_graphics::{KittyApcInterceptor, KittyHostSupport, Piece};
 use crate::panes::selection::Selection;
@@ -1541,6 +1541,18 @@ impl TerminalPaneOps for TerminalPane {
     }
     fn fake_cursor_cells(&self, viewer: ClientId, owner: ClientId) -> FakeCursorCells {
         self.cursor_cells_of(viewer, owner)
+    }
+    fn shared_render_state(&self) -> SharedRenderState {
+        SharedRenderState {
+            unrendered: self.grid.unrendered_changes(),
+            fake_cursor_locations: self.fake_cursor_locations.clone(),
+        }
+    }
+    fn finish_client_recovery(&mut self, state: SharedRenderState) -> bool {
+        // The recovered client may have been drawn a cursor the others do not have yet.
+        self.fake_cursor_locations
+            .extend(state.fake_cursor_locations);
+        self.grid.restore_unrendered_changes(state.unrendered)
     }
     fn drain_fake_cursors(&mut self) -> Option<HashSet<(usize, usize)>> {
         if !self.fake_cursor_locations.is_empty() {

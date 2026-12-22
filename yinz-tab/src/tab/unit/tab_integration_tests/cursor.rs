@@ -451,3 +451,82 @@ fn hidden_cursor_memos_settle_and_restore_all_state() {
         );
     }
 }
+
+/// The frame that recovers `client_id` alone, as the screen composes it.
+fn recovery(tab: &mut Tab, client_id: ClientId) -> HashMap<ClientId, String> {
+    let mut output = Output::default();
+    tab.recover_client(&mut output, client_id, false).unwrap();
+    tab.recover_client_cursor(&mut output, client_id);
+    output.serialize().unwrap()
+}
+
+/// A recovery states one client's cursor from scratch. It says nothing to the other client or to
+/// the watchers, so their memos stay as they were.
+#[test]
+fn recovering_a_client_keeps_every_other_cursor_memo() {
+    let (client_id, other) = (ClientId::new(1), ClientId::new(2));
+    let mut tab = create_new_tab(Size { cols: 80, rows: 24 }, ModeInfo::default());
+    tab.add_client(other, None).unwrap();
+    tab.handle_pty_bytes(crate::TerminalId::new(1), b"\x1b[5;5H".to_vec())
+        .unwrap();
+    frame(&mut tab, client_id);
+    watcher_frame(&mut tab, client_id);
+
+    let recovered = recovery(&mut tab, client_id);
+    let bytes = &recovered[&client_id];
+    assert!(
+        bytes.contains(SHOW_CURSOR) && bytes.contains(SHAPE_SUFFIX),
+        "{bytes:?}"
+    );
+    assert!(recovered.get(&other).is_none_or(String::is_empty));
+
+    repaint(&mut tab);
+    for bytes in [
+        frame(&mut tab, other),
+        watcher_frame(&mut tab, client_id),
+        frame(&mut tab, client_id),
+    ] {
+        assert!(!bytes.contains(SHAPE_SUFFIX), "{bytes:?}");
+        repaint(&mut tab);
+    }
+}
+
+/// The memo of the last title is shared by a pane's viewers. A recovery repeats the title to its
+/// client, and a title the others are still owed reaches them afterwards.
+#[test]
+fn recovering_a_client_leaves_an_unsent_title_owed_to_the_others() {
+    let (client_id, other) = (ClientId::new(1), ClientId::new(2));
+    let mut tab = create_new_tab(Size { cols: 80, rows: 24 }, ModeInfo::default());
+    tab.add_client(other, None).unwrap();
+    let title = |tab: &mut Tab, name: &str| {
+        let bytes = format!("\x1b]2;{name}\x1b\\").into_bytes();
+        tab.handle_pty_bytes(crate::TerminalId::new(1), bytes)
+            .unwrap();
+    };
+    let ordinary = |tab: &mut Tab| {
+        let mut output = Output::default();
+        tab.render(&mut output, None).unwrap();
+        let sent = output.serialize().unwrap();
+        sent.into_values().collect::<String>()
+    };
+    // The pane's frame shows the name too, so look for the title sequence.
+    let has_title = |bytes: &str, name: &str| {
+        bytes
+            .split("\x1b]0;")
+            .skip(1)
+            .any(|rest| rest.split('\x07').next().unwrap().contains(name))
+    };
+    title(&mut tab, "old-title");
+    assert!(has_title(&ordinary(&mut tab), "old-title"));
+    // Nothing is owed after a recovery that repeats a known title.
+    let recovered = recovery(&mut tab, client_id);
+    assert!(has_title(&recovered[&client_id], "old-title"));
+    repaint(&mut tab);
+    assert!(!has_title(&ordinary(&mut tab), "old-title"));
+
+    title(&mut tab, "new-title");
+    let recovered = recovery(&mut tab, client_id);
+    assert!(has_title(&recovered[&client_id], "new-title"));
+    assert!(recovered.get(&other).is_none_or(String::is_empty));
+    assert!(has_title(&ordinary(&mut tab), "new-title"));
+}

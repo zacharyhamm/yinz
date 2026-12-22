@@ -84,17 +84,35 @@ pub(super) fn python_executable() -> String {
 }
 
 pub(super) fn start_images(mode: &str) -> NativeFixture {
+    start_images_in(mode, |pane| format!("layout {{ {pane}; }}"))
+}
+
+/// Start the fixture with `count` images of `side` pixels square, for `show` to place. A pane
+/// that shows images is redrawn whole, so it is small here: several such frames fit in a
+/// viewer's frame window.
+fn start_pool(count: usize, side: u32) -> NativeFixture {
+    start_images_in(&format!("pool:{count}x{side}"), |pane| {
+        format!(
+            "layout {{ pane size=8 split_direction=\"vertical\" {{ {}; pane command=\"cat\"; }}; \
+             pane command=\"cat\"; }}",
+            pane.replacen("pane", "pane size=40", 1)
+        )
+    })
+}
+
+/// Start a session whose layout is `layout` of the pane that runs `images.py` in `mode`.
+fn start_images_in(mode: &str, layout: impl FnOnce(&str) -> String) -> NativeFixture {
     let fixture = NativeFixture::new();
     let path = fixture.fixture.path();
     let script = path.join("images.py");
     fs::write(&script, include_str!("images.py")).unwrap();
     fs::write(
         &fixture.layout,
-        format!(
-            "layout {{ pane command={:?} {{ args \"{}\" \"{mode}\"; }}; }}",
+        layout(&format!(
+            "pane command={:?} {{ args \"{}\" \"{mode}\"; }}",
             python_executable(),
             script.display()
-        ),
+        )),
     )
     .unwrap();
     let capture = path.join("create.frames");
@@ -367,8 +385,37 @@ pub(super) fn trigger(fixture: &NativeFixture, name: &str) {
     fs::write(fixture.fixture.path().join(name), []).unwrap();
 }
 
+/// Ask the pool fixture for update `n`: place `images` instead of those it shows, then print
+/// `shown(n)`. The rename makes the request appear whole.
+fn show(fixture: &NativeFixture, n: usize, images: impl IntoIterator<Item = usize>) {
+    let path = fixture.fixture.path();
+    let staging = path.join("show.tmp");
+    let images: Vec<_> = images.into_iter().map(|image| image.to_string()).collect();
+    fs::write(&staging, images.join(" ")).unwrap();
+    fs::rename(staging, path.join(format!("show-{n}"))).unwrap();
+}
+
+fn shown(n: usize) -> String {
+    format!("SHOWN-{n:03}")
+}
+
+/// `show`, then wait for the text viewer to see it.
+fn show_and_wait(
+    fixture: &NativeFixture,
+    text: &mut UnixStream,
+    n: usize,
+    images: impl IntoIterator<Item = usize>,
+) {
+    show(fixture, n, images);
+    wait_text(text, &shown(n));
+}
+
+/// Places nothing.
+const NO_IMAGES: [usize; 0] = [];
+
 pub(super) fn refusal() {
-    let fixture = start_server(32);
+    const IMAGES: usize = 8;
+    let fixture = start_pool(2 * IMAGES, 256);
     let mut text = text_viewer(&fixture);
     // Keeps the tab rendering while native viewers, this text one included, are behind.
     let ansi = AnsiViewer::attach(&fixture);
@@ -401,12 +448,25 @@ pub(super) fn refusal() {
     );
     let mut upstream = server(&fixture);
     let (mut state, generation) = exchange(&mut client, &mut upstream, true);
+    // Forward and acknowledge the work that follows the attachment, so the held frames start
+    // from an open window.
+    show(&fixture, 1, NO_IMAGES);
+    while !shows(&state, &shown(1)) {
+        let packet = read_packet(&mut upstream);
+        write_packet(&mut client, &packet);
+        if let Server::RenderFrame { frame } = server_message(&packet) {
+            let seq = state.apply_frame(&frame).unwrap().seq;
+            forward_ack(&mut client, &mut upstream, seq, &generation);
+        }
+    }
     let mut held = Vec::new();
     let mut leases = std::collections::BTreeMap::new();
     let mut colors = std::collections::HashMap::new();
-    for n in 1..=32 {
-        trigger(&fixture, &format!("image-{n}"));
-        while leases.len() < n {
+    // Two small frames, each holding several leases, leave the window open.
+    for (n, images) in [(2, 1..=IMAGES), (3, IMAGES + 1..=2 * IMAGES)] {
+        let held_images = *images.end();
+        show(&fixture, n, images);
+        while leases.len() < held_images {
             let packet = read_packet(&mut upstream);
             if let Server::RenderFrame { frame } = server_message(&packet) {
                 let view = decode(&frame).unwrap();
@@ -422,8 +482,7 @@ pub(super) fn refusal() {
                         assert_eq!(medium, GraphicsMedium::SharedFile);
                         assert_eq!(byte_len, 256 * 1024);
                         let path = PathBuf::from(String::from_utf8(data).unwrap());
-                        assert!(path.is_file());
-                        colors.insert(id, n as u8);
+                        colors.insert(id, fs::read(&path).unwrap()[0]);
                         leases.insert(id, (view.header().seq, path));
                     }
                 }
@@ -431,8 +490,13 @@ pub(super) fn refusal() {
             held.push(packet);
         }
     }
-    // The 32 held leases fill this viewer's entry budget, so another large image would
-    // only be deferred. Seal instead with a frame that is too large on its own.
+    let mut shades: Vec<_> = colors.values().copied().collect();
+    shades.sort_unstable();
+    assert!(
+        shades.iter().copied().eq(1..=2 * IMAGES as u8),
+        "{shades:?}"
+    );
+    // Seal with a frame that is too large on its own.
     seal_with_oversized_presentation(&mut upstream, &generation);
     let (terminal, reason) = loop {
         let packet = read_packet(&mut upstream);
@@ -450,8 +514,7 @@ pub(super) fn refusal() {
     );
     assert_eq!(upstream.read(&mut [0]).unwrap(), 0, "expected writer EOF");
     assert!(leases.values().all(|(_, path)| path.is_file()));
-    trigger(&fixture, "during");
-    wait_text(&mut text, "DURING-DRAIN");
+    show_and_wait(&fixture, &mut text, 4, NO_IMAGES);
     for packet in held {
         write_packet(&mut client, &packet);
         if let Server::RenderFrame { frame } = server_message(&packet) {
@@ -522,8 +585,7 @@ pub(super) fn refusal() {
     }
     assert_eq!(recorded_paths, leases);
     drop(upstream);
-    trigger(&fixture, "after");
-    wait_text(&mut text, "AFTER-DRAIN");
+    show_and_wait(&fixture, &mut text, 5, NO_IMAGES);
     ansi.finish();
 }
 
@@ -2012,6 +2074,14 @@ enum Event {
     Exit(String),
 }
 
+/// The distinct shades of the images `state` places, in order.
+fn image_shades(state: &TerminalState) -> Vec<u8> {
+    let mut shades = placed_shade(state);
+    shades.sort_unstable();
+    shades.dedup();
+    shades
+}
+
 /// A local viewer that proved a shared directory, read through the production decoder.
 struct SharedViewer {
     stream: UnixStream,
@@ -2132,13 +2202,34 @@ impl SharedViewer {
         })
     }
 
-    /// Frames up to the one showing `marker`.
+    /// Frames up to the one showing `marker`. Each is acknowledged until one names a shared
+    /// file: that frame and those after it stay outstanding, so its files stay leased.
     fn frames_until(&mut self, marker: &str) -> Vec<Seen> {
         let mut frames = Vec::new();
+        let mut leased = false;
         while !self.shows(marker) {
-            frames.push(self.frame());
+            let frame = self.frame();
+            leased |= !frame.shared.is_empty();
+            if !leased {
+                self.ack(frame.seq);
+            }
+            frames.push(frame);
         }
         frames
+    }
+
+    /// The files of the first frame that names any, which is left outstanding. Text written
+    /// after an image can miss its frame, and that frame may fill the window, so waiting for the
+    /// text without an ACK could wait forever.
+    fn next_files(&mut self) -> Vec<PathBuf> {
+        loop {
+            let frame = self.frame();
+            assert_eq!(frame.inline, 0);
+            if !frame.shared.is_empty() {
+                return frame.shared;
+            }
+            self.ack(frame.seq);
+        }
     }
 
     /// A rejected duplicate offer is an ordered screen roundtrip after anything sent
@@ -2164,19 +2255,16 @@ impl SharedViewer {
         }
     }
 
-    fn image_shade(&self) -> Option<u8> {
-        self.state
-            .graphics()
-            .placements()
-            .filter_map(|placement| self.state.graphics().image(placement.image_id))
-            .map(|image| image.pixels[0])
-            .max()
+    fn image_shades(&self) -> Vec<u8> {
+        image_shades(&self.state)
     }
 }
 
 #[test]
 fn native_media_budget_defers_withheld_acks_and_releases_on_resume() {
-    let fixture = start_images("replace");
+    // One image more than the budget holds.
+    let per_viewer = (VIEWER_BYTES / REPLACEMENT_BYTES) as usize;
+    let fixture = start_pool(per_viewer + 1, 2048);
     let mut text = text_viewer(&fixture);
     // Keeps the tab rendering while native viewers, this text one included, are behind.
     let ansi = AnsiViewer::attach(&fixture);
@@ -2184,12 +2272,16 @@ fn native_media_budget_defers_withheld_acks_and_releases_on_resume() {
     let (mut viewer, first) = SharedViewer::attach(&fixture);
     assert!(first.shared.is_empty());
     viewer.ack(first.seq);
+    show(&fixture, 1, NO_IMAGES);
+    viewer.frames_until(&shown(1));
+    // Two small frames hold the whole budget, and the second also has one image too many.
+    let half = per_viewer / 2;
+    let over = half + 1..=per_viewer + 1;
     let mut held = Vec::new();
-    let mut last = first.seq;
-    let per_viewer = (VIEWER_BYTES / REPLACEMENT_BYTES) as usize;
-    for n in 1..=per_viewer + 1 {
-        trigger(&fixture, &format!("replace-{n}"));
-        let frames = viewer.frames_until(&format!("REPLACED-{n:03}"));
+    let mut last = 0;
+    for (n, images) in [(2, 1..=half), (3, over.clone())] {
+        show(&fixture, n, images);
+        let frames = viewer.frames_until(&shown(n));
         for frame in &frames {
             assert_eq!(
                 frame.inline, 0,
@@ -2199,20 +2291,15 @@ fn native_media_budget_defers_withheld_acks_and_releases_on_resume() {
             last = frame.seq;
         }
         let shared: Vec<_> = frames.iter().flat_map(|f| f.shared.clone()).collect();
-        if n <= per_viewer {
-            assert_eq!(shared.len(), 1, "replacement {n}");
-            held.push(shared[0].clone());
-        } else {
-            // Deferred: the frame carried the text but neither residency nor placement.
-            assert!(
-                shared.is_empty(),
-                "replacement {n} staged beyond the budget"
-            );
-            assert_eq!(frames.iter().map(|f| f.placements).sum::<usize>(), 0);
-        }
+        // The refused image is deferred: the frame carried the text and the other images,
+        // but neither its residency nor its placement.
+        assert_eq!(shared.len(), half, "update {n}");
+        assert_eq!(viewer.image_shades().len(), half, "update {n}");
+        held.extend(shared);
     }
-    // The replaced raster was deleted and its successor waits, so no stale image remains.
-    assert_eq!(viewer.image_shade(), None);
+    // The images shown before were taken down, so no stale one remains.
+    let latest: Vec<_> = over.map(|image| image as u8).collect();
+    assert!(viewer.image_shades().iter().all(|s| latest.contains(s)));
     assert_eq!(staged(&fixture).len(), per_viewer);
     assert_eq!(staged(&fixture).values().sum::<u64>(), VIEWER_BYTES);
     // Duplicate, stale, future and foreign-generation ACKs leave every file in place.
@@ -2230,11 +2317,10 @@ fn native_media_budget_defers_withheld_acks_and_releases_on_resume() {
         // Follow-on renders may arrive, but none of them retries the deferred image.
         let frames = viewer.roundtrip();
         assert!(
-            frames
-                .iter()
-                .all(|f| f.shared.is_empty() && f.inline == 0 && f.placements == 0),
+            frames.iter().all(|f| f.shared.is_empty() && f.inline == 0),
             "no retry without a release: {frames:?}"
         );
+        assert_eq!(viewer.image_shades().len(), half);
         assert!(held.iter().all(|path| path.is_file()), "ACK {seq} released");
     }
     assert!(fixture
@@ -2253,42 +2339,53 @@ fn native_media_budget_defers_withheld_acks_and_releases_on_resume() {
     };
     assert_eq!((retried.shared.len(), retried.inline), (1, 0));
     assert!(retried.placements > 0);
-    assert_eq!(viewer.image_shade(), Some(per_viewer as u8 + 1));
+    assert_eq!(viewer.image_shades(), latest);
     viewer.ack(retried.seq);
     wait_until("retried file unlinked", || {
         (!retried.shared[0].exists()).then_some(())
     });
-    replace(&fixture, &mut text, per_viewer + 2);
+    show_and_wait(&fixture, &mut text, 4, 1..=1);
     ansi.finish();
 }
 
 #[test]
 fn native_media_stalled_reader_stays_within_budget() {
-    let fixture = start_images("replace");
+    // One image more than the budget holds.
+    let per_viewer = (VIEWER_BYTES / REPLACEMENT_BYTES) as usize;
+    let fixture = start_pool(per_viewer + 1, 2048);
     let mut text = text_viewer(&fixture);
     let (mut viewer, first) = SharedViewer::attach(&fixture);
     viewer.ack(first.seq);
-    // The viewer stops reading; the text viewer keeps the session rendering.
-    for n in 1..=12 {
-        replace(&fixture, &mut text, n);
-        assert_within_viewer_budget(&fixture);
+    show(&fixture, 1, NO_IMAGES);
+    viewer.frames_until(&shown(1));
+    wait_text(&mut text, &shown(1));
+    // The viewer stops reading; the text viewer keeps the session rendering. Staging stops
+    // exactly at the viewer's budget.
+    show_and_wait(&fixture, &mut text, 2, 1..=per_viewer + 1);
+    let held = staged(&fixture);
+    assert_eq!(held.values().sum::<u64>(), VIEWER_BYTES);
+    // Later replacements stage nothing more, whether or not a frame is still sent.
+    for n in 3..=12 {
+        let image = 1 + n % per_viewer;
+        show_and_wait(&fixture, &mut text, n, image..=image);
+        assert_eq!(staged(&fixture), held, "update {n}");
     }
-    // Staging ran for every render and stopped exactly at the byte budget.
-    assert_eq!(staged(&fixture).values().sum::<u64>(), VIEWER_BYTES);
     drop(viewer);
     wait_until("stalled viewer's files unlinked", || {
         staged(&fixture).is_empty().then_some(())
     });
-    replace(&fixture, &mut text, 13);
+    show_and_wait(&fixture, &mut text, 13, 1..=1);
     assert!(staged(&fixture).is_empty());
 }
 
 #[test]
 fn native_media_cleanup_on_detach_peer_loss_writer_failure_and_withdraw_close() {
-    let fixture = start_images("replace");
+    let fixture = start_pool(2, 2048);
     let mut text = text_viewer(&fixture);
+    // Each update shows the other image, which no viewer holds yet.
+    let image = |n: usize| 1 + n % 2..=1 + n % 2;
     let mut n = 1;
-    replace(&fixture, &mut text, n);
+    show_and_wait(&fixture, &mut text, n, image(n));
     let mut modes = vec!["detach", "peer loss", "withdraw then close"];
     // After the peer shuts its read half, Linux fails the server's next write with EPIPE.
     if cfg!(target_os = "linux") {
@@ -2299,7 +2396,7 @@ fn native_media_cleanup_on_detach_peer_loss_writer_failure_and_withdraw_close() 
         let [path] = first.shared.as_slice() else {
             panic!("{mode}: expected the visible image staged for this viewer")
         };
-        let path = path.clone();
+        let mut path = path.clone();
         match mode {
             "detach" => viewer.send(Client::ClientExited),
             "peer loss" => {},
@@ -2317,9 +2414,26 @@ fn native_media_cleanup_on_detach_peer_loss_writer_failure_and_withdraw_close() 
                 assert!(path.is_file(), "withdrawal released an unconsumed file");
             },
             "writer failure" => {
+                // The opening repaint filled the frame window. Hold a later, small frame
+                // instead, so that the server still writes the next one.
+                viewer.ack(first.seq);
+                wait_until("the acknowledged file unlinked", || {
+                    (!path.exists()).then_some(())
+                });
+                n += 1;
+                show(&fixture, n, image(n));
+                path = loop {
+                    let frame = viewer.frame();
+                    if let Some(path) = frame.shared.first() {
+                        break path.clone();
+                    }
+                    viewer.ack(frame.seq);
+                };
+                wait_text(&mut text, &shown(n));
+                assert!(path.is_file());
                 viewer.stream.shutdown(std::net::Shutdown::Read).unwrap();
                 n += 1;
-                replace(&fixture, &mut text, n);
+                show_and_wait(&fixture, &mut text, n, image(n));
             },
             _ => unreachable!(),
         }
@@ -2328,7 +2442,7 @@ fn native_media_cleanup_on_detach_peer_loss_writer_failure_and_withdraw_close() 
         wait_until(&format!("{mode} unlink"), || (!path.exists()).then_some(()));
         drop(open);
         n += 1;
-        replace(&fixture, &mut text, n);
+        show_and_wait(&fixture, &mut text, n, image(n));
     }
     assert!(staged(&fixture).is_empty());
     assert!(!fixture.log_text().contains("remove staged native media"));
@@ -2375,24 +2489,31 @@ fn native_media_session_exit_unlinks_staged_files() {
 
 #[test]
 fn native_media_reattach_keeps_leases_apart() {
-    let fixture = start_images("replace");
+    let fixture = start_pool(3, 2048);
     let mut text = text_viewer(&fixture);
     // Keeps the tab rendering while native viewers, this text one included, are behind.
     let ansi = AnsiViewer::attach(&fixture);
-    replace(&fixture, &mut text, 1);
     let (mut a, a_first) = SharedViewer::attach(&fixture);
-    let [a1] = a_first.shared.as_slice() else {
-        panic!("expected A's first file")
+    a.ack(a_first.seq);
+    show(&fixture, 1, NO_IMAGES);
+    a.frames_until(&shown(1));
+    // Two small frames hold A's leases and leave its window open for the sealing frame.
+    let mut leased = |n| {
+        show(&fixture, n, n..=n);
+        let frames = a.frames_until(&shown(n));
+        let files: Vec<_> = frames
+            .iter()
+            .flat_map(|f| f.shared.iter().map(|path| (f.seq, path.clone())))
+            .collect();
+        let [file] = files.as_slice() else {
+            panic!("update {n}: expected one file, got {files:?}")
+        };
+        file.clone()
     };
-    let a1 = a1.clone();
-    trigger(&fixture, "replace-2");
-    let frames = a.frames_until("REPLACED-002");
-    let a2: Vec<_> = frames.iter().flat_map(|f| f.shared.clone()).collect();
-    let [a2] = a2.as_slice() else {
-        panic!("expected A's second file")
-    };
-    let a2 = a2.clone();
-    wait_text(&mut text, "REPLACED-002");
+    let (a1_seq, a1) = leased(2);
+    let (a2_seq, a2) = leased(3);
+    assert!(a1_seq < a2_seq);
+    wait_text(&mut text, &shown(3));
     seal_with_oversized_presentation(&mut a.stream, &a.tag.clone());
     let reason = loop {
         if let Event::Exit(reason) = a.next() {
@@ -2432,7 +2553,7 @@ fn native_media_reattach_keeps_leases_apart() {
     assert!(a1.is_file() && a2.is_file());
     // Above A's sealed high mark releases nothing; inside it, exactly the covered file.
     a.ack(high + 1);
-    a.ack(a_first.seq);
+    a.ack(a1_seq);
     wait_until("A's first file unlinked", || (!a1.exists()).then_some(()));
     assert!(
         a2.is_file(),
@@ -2451,7 +2572,7 @@ fn native_media_reattach_keeps_leases_apart() {
     wait_until("B's files unlinked", || {
         b.received.iter().all(|path| !path.exists()).then_some(())
     });
-    replace(&fixture, &mut text, 3);
+    show_and_wait(&fixture, &mut text, 4, 1..=1);
     ansi.finish();
 }
 
@@ -2585,13 +2706,32 @@ impl PortableViewer {
         }
     }
 
-    /// Frames up to the one showing `marker`, without acknowledging any.
+    /// Frames up to the one showing `marker`, each acknowledged.
     fn frames_until(&mut self, marker: &str) -> Vec<Carried> {
         let mut frames = Vec::new();
         while !shows(&self.state, marker) {
-            frames.push(self.frame());
+            let frame = self.frame();
+            self.ack(frame.seq);
+            frames.push(frame);
         }
         frames
+    }
+
+    /// Frames up to the first that carries chunk bytes. That one is left outstanding and fills
+    /// the frame window by itself; those before it are acknowledged.
+    fn frames_until_chunk(&mut self) -> Vec<Carried> {
+        let mut frames = Vec::new();
+        loop {
+            let frame = self.frame();
+            let chunk = !frame.chunks.is_empty();
+            if !chunk {
+                self.ack(frame.seq);
+            }
+            frames.push(frame);
+            if chunk {
+                return frames;
+            }
+        }
     }
 
     /// A rejected duplicate offer is an ordered screen roundtrip after anything sent
@@ -2625,16 +2765,7 @@ impl PortableViewer {
     }
 
     fn image_shades(&self) -> Vec<u8> {
-        let mut shades: Vec<_> = self
-            .state
-            .graphics()
-            .placements()
-            .filter_map(|placement| self.state.graphics().image(placement.image_id))
-            .map(|image| image.pixels[0])
-            .collect();
-        shades.sort_unstable();
-        shades.dedup();
-        shades
+        image_shades(&self.state)
     }
 }
 
@@ -2647,32 +2778,34 @@ fn native_media_portable_withheld_acks_defer_replacement_within_budget() {
     let ansi = AnsiViewer::attach(&fixture);
     let (mut viewer, first) = PortableViewer::attach(&fixture);
     viewer.ack(first.seq);
-    // The first 16 MiB replacement starts; its second half waits for an ACK withheld below.
+    // The first 16 MiB replacement starts; its second half waits for an ACK withheld below,
+    // and the frame with its first half fills the frame window.
     trigger(&fixture, "replace-1");
-    let frames = viewer.frames_until("REPLACED-001");
-    let chunks: Vec<_> = frames.iter().flat_map(|f| f.chunks.clone()).collect();
-    assert_eq!(chunks, [(1, 0, PORTABLE_FRAME_MEDIA_BYTES)]);
-    let mut cancels = Vec::new();
+    let frames = viewer.frames_until_chunk();
+    assert_eq!(
+        frames.last().unwrap().chunks,
+        [(1, 0, PORTABLE_FRAME_MEDIA_BYTES)]
+    );
+    wait_text(&mut text, "REPLACED-001");
     for n in 2..=5 {
-        trigger(&fixture, &format!("replace-{n}"));
-        for frame in viewer.frames_until(&format!("REPLACED-{n:03}")) {
-            assert!(
-                frame.chunks.is_empty() && frame.transfers.is_empty() && frame.inline == 0,
-                "replacement {n} was sent without an ACK: {frame:?}"
-            );
-            cancels.extend(frame.cancels);
-        }
+        replace(&fixture, &mut text, n);
+        let past = viewer.roundtrip();
+        assert!(
+            past.is_empty(),
+            "replacement {n} was sent without an ACK: {past:?}"
+        );
     }
-    // Only the started transfer is cancelled; waiting replacements leave no record.
-    assert_eq!(cancels, [1]);
-    assert!(viewer.image_shades().is_empty());
     assert!(!fixture.log_text().contains("native viewer media budget"));
-    // The releasing ACK resumes the latest replacement under a fresh id.
+    // The releasing ACK resumes with the latest replacement under a fresh id. Only the started
+    // transfer is cancelled; the replacements in between leave no record.
     let frames = viewer.complete();
+    let cancels: Vec<_> = frames.iter().flat_map(|f| f.cancels.clone()).collect();
+    assert_eq!(cancels, [1]);
     let started: Vec<_> = frames.iter().flat_map(Carried::first_chunks).collect();
     assert_eq!(started, [2]);
     assert_eq!(frames.last().unwrap().transfers, [2]);
     assert_eq!(viewer.image_shades(), [5]);
+    assert!(shows(&viewer.state, "REPLACED-005"));
     replace(&fixture, &mut text, 6);
     ansi.finish();
 }
@@ -2753,25 +2886,77 @@ fn native_window_holds_back_a_sole_viewer_until_it_acknowledges() {
     viewer.frames_until(&marker);
 }
 
+/// One viewer reads but withholds its ACKs beside one that acknowledges each frame. The
+/// healthy one sees every line. The other is sent nothing past its window, then one repaint
+/// with the current content, which gives the healthy one no frame.
+#[test]
+fn native_window_skips_a_slow_viewer_beside_a_healthy_one() {
+    const WINDOW_FRAMES: usize = 4;
+    let fixture = start_images("ticks");
+    let _text = text_viewer(&fixture);
+    let (mut healthy, _) = PortableViewer::attach(&fixture);
+    let (mut slow, _) = PortableViewer::attach(&fixture);
+    healthy.ack(healthy.last);
+    slow.ack(slow.last);
+    let mut ticks = 0;
+    let mut tick = |healthy: &mut PortableViewer| {
+        ticks += 1;
+        trigger(&fixture, &format!("tick-{ticks}"));
+        let marker = format!("TICK-{ticks:03}");
+        healthy.frames_until(&marker);
+        marker
+    };
+    // The first line also lets the slow viewer acknowledge the work that follows attaching.
+    let marker = tick(&mut healthy);
+    slow.frames_until(&marker);
+    let mut sent = Vec::new();
+    for _ in 0..WINDOW_FRAMES {
+        tick(&mut healthy);
+        sent.extend(slow.roundtrip());
+    }
+    assert!(
+        (1..=WINDOW_FRAMES).contains(&sent.len()),
+        "sent past the window: {sent:?}"
+    );
+    let mut marker = String::new();
+    for _ in 0..5 {
+        marker = tick(&mut healthy);
+        let past = slow.roundtrip();
+        assert!(past.is_empty(), "sent past a full window: {past:?}");
+    }
+    assert!(!shows(&slow.state, &marker));
+    slow.ack(slow.last);
+    slow.frame();
+    assert!(shows(&slow.state, &marker), "one frame carries everything");
+    slow.ack(slow.last);
+    assert!(slow.roundtrip().is_empty());
+    let extra = healthy.roundtrip();
+    assert!(extra.is_empty(), "the repaint reached another viewer");
+    assert_eq!(
+        forwarded::screen_text(&slow.state),
+        forwarded::screen_text(&healthy.state)
+    );
+}
+
 #[test]
 fn native_media_portable_waiting_transfers_apply_in_order() {
     let fixture = start_images("ordered");
-    let _text = text_viewer(&fixture);
+    let mut text = text_viewer(&fixture);
     // Keeps the tab rendering while native viewers, this text one included, are behind.
     let ansi = AnsiViewer::attach(&fixture);
     let (mut viewer, first) = PortableViewer::attach(&fixture);
     viewer.ack(first.seq);
     trigger(&fixture, "image-1");
-    let frames = viewer.frames_until("SENT-001");
-    let completed: Vec<_> = frames.iter().flat_map(|f| f.transfers.clone()).collect();
-    assert_eq!(completed, [1]);
-    // The chunk frame stays unacknowledged while two more images, each larger than a
-    // frame's allowance, are staged.
+    let frames = viewer.frames_until_chunk();
+    assert_eq!(frames.last().unwrap().transfers, [1]);
+    wait_text(&mut text, "SENT-001");
+    // The chunk frame stays unacknowledged while the pane shows two more images, each larger
+    // than a frame's allowance.
     for n in 2..=3 {
         trigger(&fixture, &format!("image-{n}"));
-        for frame in viewer.frames_until(&format!("SENT-{n:03}")) {
-            assert!(frame.chunks.is_empty(), "{frame:?}");
-        }
+        wait_text(&mut text, &format!("SENT-{n:03}"));
+        let past = viewer.roundtrip();
+        assert!(past.is_empty(), "sent past a full window: {past:?}");
     }
     let mut started = Vec::new();
     while started.len() < 2 {
@@ -2783,6 +2968,7 @@ fn native_media_portable_waiting_transfers_apply_in_order() {
     // accepted every frame.
     assert_eq!(started, [2, 3]);
     assert_eq!(viewer.image_shades(), [1, 2, 3]);
+    assert!(shows(&viewer.state, "SENT-003"));
     ansi.finish();
 }
 
@@ -2965,22 +3151,16 @@ fn native_media_shared_portable_and_ansi_viewers_attach_together() {
     // One replacement reaches each viewer in its own medium. `Carried` refuses any
     // server-local file in the portable stream.
     trigger(&fixture, "replace-1");
-    let files: Vec<_> = local
-        .frames_until("REPLACED-001")
-        .iter()
-        .inspect(|frame| assert_eq!(frame.inline, 0))
-        .flat_map(|frame| frame.shared.clone())
-        .collect();
+    let files = local.next_files();
     let [file] = files.as_slice() else {
         panic!("expected one shared file, got {files:?}")
     };
     let file = file.clone();
-    let chunks: Vec<_> = remote
-        .frames_until("REPLACED-001")
-        .iter()
-        .flat_map(|frame| frame.chunks.clone())
-        .collect();
-    assert_eq!(chunks, [(1, 0, PORTABLE_FRAME_MEDIA_BYTES)]);
+    let frames = remote.frames_until_chunk();
+    assert_eq!(
+        frames.last().unwrap().chunks,
+        [(1, 0, PORTABLE_FRAME_MEDIA_BYTES)]
+    );
     ansi.wait_render("REPLACED-001");
     assert_eq!(
         staged(&fixture).into_keys().collect::<Vec<_>>(),
@@ -2997,49 +3177,39 @@ fn native_media_shared_portable_and_ansi_viewers_attach_together() {
     assert!(file.is_file(), "a remote ACK released a local file");
     local.ack(local.last);
     wait_until("local file unlinked", || (!file.exists()).then_some(()));
-    assert_eq!(local.image_shade(), Some(1));
+    assert_eq!(local.image_shades(), [1]);
     // The remote viewer withholds its ACKs while the local viewer keeps consuming
     // replacements from its own budget.
-    let mut cancels = Vec::new();
     for n in 2..=4 {
-        let marker = format!("REPLACED-{n:03}");
         trigger(&fixture, &format!("replace-{n}"));
-        let files: Vec<_> = local
-            .frames_until(&marker)
-            .iter()
-            .flat_map(|frame| frame.shared.clone())
-            .collect();
+        let files = local.next_files();
         let [file] = files.as_slice() else {
             panic!("replacement {n}: expected one shared file, got {files:?}")
         };
         local.ack(local.last);
         wait_until("local file unlinked", || (!file.exists()).then_some(()));
-        assert_eq!(local.image_shade(), Some(n as u8));
-        let frames = remote.frames_until(&marker);
-        let chunks: Vec<_> = frames.iter().flat_map(|f| f.chunks.clone()).collect();
+        assert_eq!(local.image_shades(), [n as u8]);
         if n == 2 {
-            assert_eq!(chunks, [(2, 0, PORTABLE_FRAME_MEDIA_BYTES)]);
+            let frames = remote.frames_until_chunk();
+            let started = frames.last().unwrap();
+            assert_eq!(started.chunks, [(2, 0, PORTABLE_FRAME_MEDIA_BYTES)]);
+            assert!(started.transfers.is_empty());
         } else {
-            assert!(chunks.is_empty(), "replacement {n} sent without an ACK");
+            let past = remote.roundtrip();
+            assert!(past.is_empty(), "replacement {n} sent without an ACK");
         }
-        assert!(frames.iter().all(|f| f.transfers.is_empty()));
-        cancels.extend(frames.iter().flat_map(|f| f.cancels.clone()));
     }
-    assert_eq!(cancels, [2], "only the started transfer is cancelled");
     // The local viewer now withholds its ACK; the remote viewer resumes with the latest
     // replacement under a fresh id.
     trigger(&fixture, "replace-5");
-    let held: Vec<_> = local
-        .frames_until("REPLACED-005")
-        .iter()
-        .flat_map(|frame| frame.shared.clone())
-        .collect();
+    let held = local.next_files();
     let [held] = held.as_slice() else {
         panic!("expected one held file, got {held:?}")
     };
-    let waiting = remote.frames_until("REPLACED-005");
-    assert!(waiting.iter().all(|f| f.chunks.is_empty()));
+    assert!(remote.roundtrip().is_empty());
     let frames = remote.complete();
+    let cancels: Vec<_> = frames.iter().flat_map(|f| f.cancels.clone()).collect();
+    assert_eq!(cancels, [2], "only the started transfer is cancelled");
     let started: Vec<_> = frames.iter().flat_map(Carried::first_chunks).collect();
     assert_eq!(started, [3]);
     assert_eq!(frames.last().unwrap().transfers, [3]);
@@ -3061,32 +3231,39 @@ fn native_media_portable_stalled_reader_replacing_large_images_resumes_in_order(
     let mut text = text_viewer(&fixture);
     let (mut viewer, first) = PortableViewer::attach(&fixture);
     viewer.ack(first.seq);
-    // The viewer stops reading. The text viewer keeps the tab rendering, so the stalled
-    // viewer's frames back up in its socket and writer queue.
-    for n in 1..=12 {
+    replace(&fixture, &mut text, 1);
+    assert_eq!(viewer.complete().last().unwrap().transfers, [1]);
+    viewer.ack(viewer.last);
+    let read = viewer.last;
+    // The viewer stops reading. The text viewer keeps the tab rendering.
+    for n in 2..=12 {
         replace(&fixture, &mut text, n);
     }
-    // On resuming, the production reader applies every queued frame in order.
-    let frames = viewer.frames_until("REPLACED-012");
+    // On resuming, the production reader applies in order the few frames the window let
+    // through. The last of them holds the opening chunk of the first replacement.
+    let frames = viewer.roundtrip();
     let seqs: Vec<_> = frames.iter().map(|f| f.seq).collect();
-    assert_eq!(seqs.first(), Some(&(first.seq + 1)));
+    assert_eq!(seqs.first(), Some(&(read + 1)));
     assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
-    // Only the first replacement's opening chunk was sent before an ACK; it was
-    // cancelled and every later replacement waited without a record.
-    let chunks: Vec<_> = frames.iter().flat_map(|f| f.chunks.clone()).collect();
-    assert_eq!(chunks, [(1, 0, PORTABLE_FRAME_MEDIA_BYTES)]);
-    let cancels: Vec<_> = frames.iter().flat_map(|f| f.cancels.clone()).collect();
-    assert_eq!(cancels, [1]);
+    assert!(seqs.len() <= 4, "sent past a full window: {seqs:?}");
+    assert_eq!(
+        frames.last().unwrap().chunks,
+        [(2, 0, PORTABLE_FRAME_MEDIA_BYTES)]
+    );
     assert!(frames
         .iter()
-        .all(|f| f.transfers.is_empty() && f.inline == 0));
+        .all(|f| f.transfers.is_empty() && f.inline == 0 && f.cancels.is_empty()));
     assert!(viewer.image_shades().is_empty());
-    // Its ACK resumes only the latest replacement.
+    assert!(!shows(&viewer.state, "REPLACED-012"));
+    // Its ACK brings one repaint, which cancels that transfer and resumes only the latest
+    // replacement.
     let frames = viewer.complete();
+    assert_eq!(frames[0].cancels, [2]);
     let started: Vec<_> = frames.iter().flat_map(Carried::first_chunks).collect();
-    assert_eq!(started, [2]);
-    assert_eq!(frames.last().unwrap().transfers, [2]);
+    assert_eq!(started, [3]);
+    assert_eq!(frames.last().unwrap().transfers, [3]);
     assert_eq!(viewer.image_shades(), [12]);
+    assert!(shows(&viewer.state, "REPLACED-012"));
     replace(&fixture, &mut text, 13);
 }
 

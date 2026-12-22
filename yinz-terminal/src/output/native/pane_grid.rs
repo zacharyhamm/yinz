@@ -354,7 +354,7 @@ impl GridState {
         }
     }
     /// Whether this pass changes a pane grid without writing any of its rows.
-    fn differs(&self, pass: &PaneLocalPass) -> bool {
+    pub(super) fn differs(&self, pass: &PaneLocalPass) -> bool {
         self.cursor != pass.cursor
             || self.panes.len() != pass.sizes.len()
             || pass

@@ -4,7 +4,7 @@
 
 use crate::output::{CharacterChunk, KittyImageChunk, SixelImageChunk};
 use crate::pane_tabs::PaneTabsTransfer;
-use crate::panes::grid::PendingNotification;
+use crate::panes::grid::{PendingNotification, UnrenderedChanges};
 use crate::panes::kitty_graphics::KittyHostSupport;
 use crate::panes::nested_session_modal::GuestModalShortcuts;
 use crate::panes::{FloatingPanes, PaneId, TiledPanes};
@@ -83,6 +83,14 @@ pub type RenderedPane = (
     Vec<SixelImageChunk>,
     Vec<KittyImageChunk>,
 );
+
+/// What rendering a terminal pane consumes on behalf of every viewer. See
+/// [`TerminalPaneOps::shared_render_state`].
+pub struct SharedRenderState {
+    pub(crate) unrendered: UnrenderedChanges,
+    /// Where the other viewers were last drawn another user's cursor.
+    pub(crate) fake_cursor_locations: HashSet<(usize, usize)>,
+}
 
 /// Terminal replies, host queries, and output side effects.
 pub trait TerminalPaneIo {
@@ -491,6 +499,12 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     /// Remember again the drained fake cursors whose rows no render has sent yet. Call it before
     /// a render that only some clients get, which would use those rows up for the others.
     fn keep_unsent_fake_cursors(&mut self);
+    /// The state a render shares between viewers, taken before a render that recovers only one
+    /// of them. Give it back with `finish_client_recovery`.
+    fn shared_render_state(&self) -> SharedRenderState;
+    /// Leave what the other viewers have and are owed as it was before the recovery. Returns
+    /// true if the pane now needs a render for all of them.
+    fn finish_client_recovery(&mut self, state: SharedRenderState) -> bool;
     fn web_terminal_frame(
         &mut self,
         after: Option<&str>,

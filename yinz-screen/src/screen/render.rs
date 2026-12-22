@@ -1,6 +1,7 @@
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
 
+use super::permission_modal::PermissionModalFrame;
 use super::Screen;
 use crate::background_jobs::BackgroundJob;
 use crate::output::Output;
@@ -16,6 +17,26 @@ use yinz_types::pane_size::Viewport;
 /// At least this many queued frames makes a client count as behind.
 /// Readiness notifications re-enter the render debouncer.
 const MAX_QUEUED_RENDERS: usize = 1;
+
+/// Why the next render pass runs, which decides how much of the session it composes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RenderRequest {
+    /// Nothing asked since the last pass that answered a request.
+    #[default]
+    Unrequested,
+    /// Something changed.
+    Ordinary,
+    /// A recipient may have caught up and nothing else changed. The pass resumes the tabs an
+    /// earlier one deferred, if any can go, and recovers the clients whose frames were
+    /// withheld. It stays set until something changes, because the debouncer can deliver a
+    /// second pass for one burst of ACKs.
+    Scoped,
+}
+
+/// Whether what this client shows is out of date and its window has room for the repaint.
+fn client_can_recover(state: &NativeRenderState) -> bool {
+    state.skipped_frames().is_some() && !state.window_is_full()
+}
 
 impl Screen {
     pub(super) fn request_client_repaint(&mut self, client: ClientId) -> Result<()> {
@@ -119,12 +140,19 @@ impl Screen {
 
         self.report_pane_tabs()?;
 
+        self.request_render_pass();
+        Ok(())
+    }
+
+    /// Ask for a pass because something changed. Only this and `resume_deferred_render` may send
+    /// the job: a pass that does not know about a change can leave it out.
+    pub(super) fn request_render_pass(&mut self) {
+        self.core.render_request = RenderRequest::Ordinary;
         let _ = self
             .core
             .bus
             .senders
             .send_to_background_jobs(BackgroundJob::RenderToClients);
-        Ok(())
     }
 
     /// Whether the client must catch up before it is sent another frame: a native client with a
@@ -252,10 +280,21 @@ impl Screen {
         &self.core.deferred_render_tabs
     }
 
-    /// Request a render if the last pass deferred one. Called when a recipient may have caught
-    /// up: its writer drained, its ACK reopened its window, or it left.
-    pub(super) fn resume_deferred_render(&self) {
-        if !self.core.deferred_render_tabs.is_empty() || self.core.deferred_subscriber_renders {
+    /// Request a render if the last pass deferred one, or if a client whose frames were withheld
+    /// can take one again. Called when a recipient may have caught up: its writer drained, its
+    /// ACK reopened its window, or it left.
+    pub(super) fn resume_deferred_render(&mut self) {
+        if !self.core.deferred_render_tabs.is_empty()
+            || self.core.deferred_subscriber_renders
+            || self
+                .core
+                .native_render_clients
+                .values()
+                .any(client_can_recover)
+        {
+            if self.core.render_request == RenderRequest::Unrequested {
+                self.core.render_request = RenderRequest::Scoped;
+            }
             self.core
                 .bus
                 .senders
@@ -278,11 +317,35 @@ impl Screen {
             log::info!("attach trace: render frame setup begin");
         }
 
+        let scoped = self.core.render_request == RenderRequest::Scoped;
+        if self.core.render_request == RenderRequest::Ordinary {
+            self.core.render_request = RenderRequest::Unrequested;
+        }
+        let was_deferred = self.core.deferred_render_tabs.clone();
+        let subscribers_were_deferred = self.core.deferred_subscriber_renders;
         self.deferred_tabs();
+        if scoped
+            && was_deferred.is_subset(&self.core.deferred_render_tabs)
+            && !(subscribers_were_deferred && !self.core.deferred_subscriber_renders)
+        {
+            // Nothing that waited can go, so only the clients that caught up need a frame.
+            // Overlays are sampled when the other viewers last were: this pass neither moves
+            // them nor records where they are.
+            let now = self
+                .core
+                .last_composed_at
+                .unwrap_or_else(|| self.frame_now());
+            self.recover_clients(now).context(err_context)?;
+            self.core.deferred_render_tabs = was_deferred;
+            return Ok(());
+        }
+        let clock_was_running = self.core.animation_clock.is_some();
+        let mut overlays_receded = false;
         // One instant for the whole frame. Every animation is *sampled* here rather than advanced
         // on the clock tick, so there is no skew between "advance" and "paint" and every frame -
         // whoever scheduled it - moves the animation to where the wall clock says it should be.
         let now = self.frame_now();
+        self.core.last_composed_at = Some(now);
         self.reap_settled_notifications(now);
         self.notices
             .notification_return_retry_until
@@ -398,29 +461,10 @@ impl Screen {
             if trace_attach {
                 log::info!("attach trace: render regular-client pane rendering begin");
             }
-            let mut output = Output::new(
-                self.core.sixel_image_store.clone(),
-                self.core.character_cell_size.clone(),
-                self.core.styled_underlines,
-                self.core.osc8_hyperlinks,
-                self.core.kitty_image_store.clone(),
-                self.core.kitty_host_capabilities.clone(),
-                self.core.client_kitty_host_state.clone(),
-                self.core.sixel_host_capabilities.clone(),
-                self.core.synchronized_output_capabilities.clone(),
-            );
+            let mut output = self.empty_output();
             output.set_pane_grid_inputs(pane_grid_inputs.clone(), true);
             // Pane text for plugins is read only while one subscribes to it.
             output.set_collect_pane_render_report(self.core.plugin_pane_render_report_wanted);
-
-            output.set_input_overlay_clients(
-                self.palette
-                    .command_palettes
-                    .keys()
-                    .copied()
-                    .filter(|client| self.palette.palette_owns_input(*client))
-                    .chain(self.permissions.permission_modal_clients()),
-            );
 
             output.pane_change_client = self.core.followed_client_id.filter(|_| has_watchers);
 
@@ -431,6 +475,7 @@ impl Screen {
             // removed. Narrowed to the panes actually overlapping the damage, and empty on every
             // frame where the toasts only grew, so an arriving toast costs nothing.
             for (tab_id, damage) in self.prepare_notification_damage(now, surface) {
+                overlays_receded = true;
                 if let Some(tab_id) = tab_id
                     && let Some(tab) = self.core.tabs.get_mut(&tab_id)
                 {
@@ -438,65 +483,7 @@ impl Screen {
                 }
             }
 
-            let session_surface = Viewport {
-                x: 0,
-                y: 0,
-                cols: surface.cols,
-                rows: surface.rows,
-            };
-
-            // Wanted twice below - once for the menu geometry, once when the overlays paint - and
-            // on almost every frame there is neither a toast nor a menu, so it is not worth
-            // walking the client list to find out.
-            let has_overlays = !self.notices.notifications.is_empty()
-                || !self.notices.notification_browsers.is_empty()
-                || !self.notices.notification_return_retry_until.is_empty()
-                || !self.notices.build_notices.is_empty()
-                || !self.menus.context_menus.is_empty();
-            let regular_client_ids: Vec<ClientId> = if has_overlays {
-                self.core
-                    .connected_clients
-                    .borrow()
-                    .iter()
-                    .filter(|client_id| !self.core.watcher_clients.contains_key(client_id))
-                    .copied()
-                    .collect()
-            } else {
-                vec![]
-            };
-            let client_surfaces: Vec<_> = regular_client_ids
-                .iter()
-                .map(|client| {
-                    let viewport = self.client_surface(*client).unwrap_or(session_surface);
-                    (*client, viewport)
-                })
-                .collect();
-
-            // Set before pane rendering so fake cursors also respect this client's toast geometry.
-            output.set_notification_rects(
-                client_surfaces
-                    .iter()
-                    .map(|(client, viewport)| {
-                        (
-                            *client,
-                            self.notification_occlusion_rects(*viewport, now, *client),
-                        )
-                    })
-                    .collect(),
-            );
-
-            // ...and the same for the menus, which are drawn above even the toasts. Per client,
-            // because a menu belongs to the client that opened it.
-            output.set_context_menu_rects(if self.menus.context_menus.is_empty() {
-                HashMap::new()
-            } else {
-                client_surfaces
-                    .iter()
-                    .filter_map(|(client, viewport)| {
-                        self.menus.context_menu_cell_rect(*client, *viewport)
-                    })
-                    .collect()
-            });
+            let overlay_surfaces = self.set_overlay_geometry(&mut output, now);
 
             // Only the panes here: the cursor is placed further down, once the toasts have painted
             // too. Whether a tab lives is not decided here - `Screen::settle_tabs` closes an
@@ -538,16 +525,9 @@ impl Screen {
             }
 
             // notifications paint over the panes, so they're emitted once every tab has rendered
-            if has_overlays {
-                for (client, viewport) in &client_surfaces {
-                    if !self.palette.palette_owns_input(*client) {
-                        self.render_notifications(&mut output, *viewport, *client, now)
-                            .context(err_context)?;
-                    }
-                    // Menus paint above the toasts in this client's tab geometry.
-                    self.render_context_menu(&mut output, *viewport, *client)
-                        .context(err_context)?;
-                }
+            for (client, viewport) in &overlay_surfaces {
+                self.render_passive_overlays(&mut output, *viewport, *client, now)
+                    .context(err_context)?;
             }
 
             // The cursor goes after the toasts, not inside each tab's render. `render_cursor` only
@@ -576,15 +556,6 @@ impl Screen {
                         && !self.active_tab_is_deferred(*client_id)
                 })
                 .collect();
-            self.render_command_palettes(&mut output, palette_clients.iter().copied(), false)
-                .context(err_context)?;
-
-            for client in &palette_clients {
-                let viewport = self.client_surface(*client).unwrap_or(session_surface);
-                self.render_notifications(&mut output, viewport, *client, now)
-                    .context(err_context)?;
-            }
-
             // The modal's cursor instruction would likewise send a held-back native client a
             // frame every pass, past its window. The modal paints with the tab once it resumes.
             let permission_modals = permission_modals
@@ -594,8 +565,8 @@ impl Screen {
                         && self.active_tab_is_deferred(*client))
                 })
                 .collect();
-            self.render_permission_modals(&mut output, permission_modals)
-                .context("render permission modal")?;
+            self.render_input_overlays(&mut output, &palette_clients, permission_modals, now)
+                .context(err_context)?;
 
             let pane_render_report = output.drain_pane_render_report();
 
@@ -681,37 +652,22 @@ impl Screen {
                 );
             }
 
-            let mut has_osc7_update = false;
-            for (client_id, tab_index) in &self.core.active_tab_ids {
-                if self.core.watcher_clients.contains_key(client_id)
-                    || self.core.deferred_render_tabs.contains(tab_index)
-                {
-                    continue;
-                }
-                if let Some(tab) = self.core.tabs.get(tab_index) {
-                    output.set_kitty_visible_panes(*client_id, tab.kitty_visible_pane_ids());
+            let withheld = self.withhold_behind_clients(&mut output);
 
-                    let current_osc7 = tab
-                        .get_active_pane(*client_id)
-                        .and_then(|pane| pane.terminal()?.osc7_payload());
-                    let last = self
-                        .core
-                        .last_forwarded_osc7
-                        .get(client_id)
-                        .and_then(|uri| uri.as_deref());
-                    if current_osc7 != last {
-                        if let Some(uri) = current_osc7 {
-                            output.add_post_vte_instruction_to_client(
-                                *client_id,
-                                &format!("\x1b]7;{}\x1b\\", uri),
-                            );
-                            has_osc7_update = true;
-                        }
-                        self.core
-                            .last_forwarded_osc7
-                            .insert(*client_id, current_osc7.map(str::to_owned));
-                    }
-                }
+            let mut has_osc7_update = false;
+            let clients: Vec<_> = self
+                .core
+                .active_tab_ids
+                .iter()
+                .filter(|(client, tab)| {
+                    !self.core.watcher_clients.contains_key(client)
+                        && !self.core.deferred_render_tabs.contains(tab)
+                        && !withheld.contains(client)
+                })
+                .map(|(client, _)| *client)
+                .collect();
+            for client in clients {
+                has_osc7_update |= self.forward_osc7(&mut output, client);
             }
 
             // A pane grid's cursor or size can change without any row to make the output dirty.
@@ -724,76 +680,15 @@ impl Screen {
                 if trace_attach {
                     log::info!("attach trace: render output serialization begin");
                 }
-                let grids: Vec<_> = self
+                let native: Vec<_> = self
                     .core
                     .native_render_clients
-                    .iter()
-                    .filter_map(|(&client, state)| {
-                        (state.agreement.features & yinz_types::render_negotiation::PANE_GRIDS != 0)
-                            .then_some(client)
-                    })
+                    .keys()
+                    .copied()
+                    .filter(|client| !withheld.contains(client))
                     .collect();
-                for &client in &grids {
-                    let surfaces = self.grid_surfaces(client, now);
-                    if self
-                        .core
-                        .grid_surfaces
-                        .insert(client, surfaces)
-                        .is_some_and(|old| old != self.core.grid_surfaces[&client])
-                        && let Some(state) = self.core.native_render_clients.get_mut(&client)
-                    {
-                        state.revoke_grid();
-                    }
-                }
-                for (client, render) in &self.core.native_render_clients {
-                    if let Some(tab) = self
-                        .core
-                        .active_tab_ids
-                        .get(client)
-                        .and_then(|tab| self.core.tabs.get(tab))
-                    {
-                        let (geometry, scroll) = tab.native_geometry_with_scroll(
-                            *client,
-                            render.agreement.features
-                                & yinz_types::render_negotiation::PANE_ASSOCIATIONS
-                                != 0,
-                        );
-                        output.set_changeable_panes(
-                            *client,
-                            geometry
-                                .panes
-                                .iter()
-                                .zip(&scroll)
-                                .filter(|(rect, _)| !rect.floating())
-                                .map(|(_, entry)| entry.pane)
-                                .collect(),
-                        );
-                        output.set_native_geometry(*client, geometry, scroll);
-                    }
-                }
-                let presentations = self
-                    .core
-                    .client_presentations
-                    .iter()
-                    .map(|(client, (_, presentation))| (*client, *presentation))
-                    .collect();
-                let native_frames = output.serialize_native(
-                    &mut self.core.native_render_clients,
-                    &self.core.client_sizes,
-                    &presentations,
-                );
-                for client in grids {
-                    if !self.core.native_render_clients[&client].grid_bound() {
-                        self.interrupt_grid_gesture(client);
-                    }
-                }
-                if !native_frames.is_empty() {
-                    self.core
-                        .bus
-                        .senders
-                        .send_to_server(ServerInstruction::RenderFrames(native_frames))
-                        .context(err_context)?;
-                }
+                self.send_native_frames(&mut output, &native, now)
+                    .context(err_context)?;
                 let mut serialized_output = output.serialize().context(err_context)?;
                 for (client, bytes) in &mut serialized_output {
                     if let Some((_, presentation)) = self.core.client_presentations.get(client) {
@@ -878,17 +773,7 @@ impl Screen {
                 (self.core.followed_client_id, watched_tab_id)
         {
             // Create fresh output for watchers
-            let mut watcher_output = Output::new(
-                self.core.sixel_image_store.clone(),
-                self.core.character_cell_size.clone(),
-                self.core.styled_underlines,
-                self.core.osc8_hyperlinks,
-                self.core.kitty_image_store.clone(),
-                self.core.kitty_host_capabilities.clone(),
-                self.core.client_kitty_host_state.clone(),
-                self.core.sixel_host_capabilities.clone(),
-                self.core.synchronized_output_capabilities.clone(),
-            );
+            let mut watcher_output = self.empty_output();
             watcher_output.set_pane_grid_inputs(pane_grid_inputs, false);
 
             // This frame carries the followed client's id but goes to the watchers' terminals,
@@ -1032,10 +917,369 @@ impl Screen {
             );
         }
 
+        self.recover_clients(now).context(err_context)?;
+        // Two idle tabs that each wait for a viewer would otherwise resume each other forever.
+        // A tab whose overlays may have just settled does still have something to paint.
+        if scoped && !clock_was_running && !overlays_receded {
+            self.core
+                .deferred_render_tabs
+                .retain(|tab| was_deferred.contains(tab));
+        }
+
         // Release the clock only after the settled borders have been painted.
         self.sync_animation_clock(now)?;
         Ok(())
     }
+
+    fn empty_output(&self) -> Output {
+        Output::new(
+            self.core.sixel_image_store.clone(),
+            self.core.character_cell_size.clone(),
+            self.core.styled_underlines,
+            self.core.osc8_hyperlinks,
+            self.core.kitty_image_store.clone(),
+            self.core.kitty_host_capabilities.clone(),
+            self.core.client_kitty_host_state.clone(),
+            self.core.sixel_host_capabilities.clone(),
+            self.core.synchronized_output_capabilities.clone(),
+        )
+    }
+
+    /// Tell a regular output, before any pane renders, which cells the overlays will cover.
+    /// Returns the viewport of each client that can have toasts or a menu.
+    fn set_overlay_geometry(
+        &self,
+        output: &mut Output,
+        now: std::time::Instant,
+    ) -> Vec<(ClientId, Viewport)> {
+        output.set_input_overlay_clients(
+            self.palette
+                .command_palettes
+                .keys()
+                .copied()
+                .filter(|client| self.palette.palette_owns_input(*client))
+                .chain(self.permissions.permission_modal_clients()),
+        );
+        // On almost every frame there is neither a toast nor a menu, so it is not worth walking
+        // the client list to find out.
+        if self.notices.notifications.is_empty()
+            && self.notices.notification_browsers.is_empty()
+            && self.notices.notification_return_retry_until.is_empty()
+            && self.notices.build_notices.is_empty()
+            && self.menus.context_menus.is_empty()
+        {
+            return vec![];
+        }
+        let surfaces: Vec<_> = self
+            .core
+            .connected_clients
+            .borrow()
+            .iter()
+            .filter(|client| !self.core.watcher_clients.contains_key(client))
+            .map(|client| (*client, self.overlay_viewport(*client)))
+            .collect();
+        // Set before pane rendering so fake cursors also respect this client's toast geometry.
+        output.set_notification_rects(
+            surfaces
+                .iter()
+                .map(|(client, viewport)| {
+                    (
+                        *client,
+                        self.notification_occlusion_rects(*viewport, now, *client),
+                    )
+                })
+                .collect(),
+        );
+        // ...and the same for the menus, which are drawn above even the toasts. Per client,
+        // because a menu belongs to the client that opened it.
+        output.set_context_menu_rects(
+            surfaces
+                .iter()
+                .filter_map(|(client, viewport)| {
+                    self.menus.context_menu_cell_rect(*client, *viewport)
+                })
+                .collect(),
+        );
+        surfaces
+    }
+
+    /// Where a client's toasts and menus are laid out: its tab, or the session without one.
+    fn overlay_viewport(&self, client: ClientId) -> Viewport {
+        self.client_surface(client).unwrap_or_else(|| {
+            let surface = self.surface_size();
+            Viewport {
+                x: 0,
+                y: 0,
+                cols: surface.cols,
+                rows: surface.rows,
+            }
+        })
+    }
+
+    /// The overlays a client's cursor is placed after.
+    fn render_passive_overlays(
+        &self,
+        output: &mut Output,
+        viewport: Viewport,
+        client: ClientId,
+        now: std::time::Instant,
+    ) -> Result<()> {
+        if !self.palette.palette_owns_input(client) {
+            self.render_notifications(output, viewport, client, now)?;
+        }
+        // Menus paint above the toasts in this client's tab geometry.
+        self.render_context_menu(output, viewport, client)
+    }
+
+    /// The overlays that place the cursor themselves, with the toasts above a palette.
+    fn render_input_overlays(
+        &mut self,
+        output: &mut Output,
+        palette_clients: &[ClientId],
+        permission_modals: Vec<PermissionModalFrame>,
+        now: std::time::Instant,
+    ) -> Result<()> {
+        self.render_command_palettes(output, palette_clients.iter().copied(), false)?;
+        for client in palette_clients {
+            let viewport = self.overlay_viewport(*client);
+            self.render_notifications(output, viewport, *client, now)?;
+        }
+        self.render_permission_modals(output, permission_modals)
+            .context("render permission modal")
+    }
+
+    /// The directory a client's host should be told about, if it differs from the last one.
+    fn unforwarded_osc7(&self, client: ClientId) -> Option<Option<&str>> {
+        let current = self
+            .get_active_tab(client)
+            .ok()?
+            .get_active_pane(client)
+            .and_then(|pane| pane.terminal()?.osc7_payload());
+        let last = self
+            .core
+            .last_forwarded_osc7
+            .get(&client)
+            .and_then(|uri| uri.as_deref());
+        (current != last).then_some(current)
+    }
+
+    /// Give the output what it needs to know about the client's tab besides its panes' contents,
+    /// and forward a changed directory. Returns whether there was one to forward.
+    fn forward_osc7(&mut self, output: &mut Output, client: ClientId) -> bool {
+        if let Ok(tab) = self.get_active_tab(client) {
+            output.set_kitty_visible_panes(client, tab.kitty_visible_pane_ids());
+        }
+        let Some(uri) = self
+            .unforwarded_osc7(client)
+            .map(|uri| uri.map(str::to_owned))
+        else {
+            return false;
+        };
+        if let Some(uri) = &uri {
+            output.add_post_vte_instruction_to_client(client, &format!("\x1b]7;{uri}\x1b\\"));
+        }
+        let forwarded = uri.is_some();
+        self.core.last_forwarded_osc7.insert(client, uri);
+        forwarded
+    }
+
+    fn set_native_geometry(&self, output: &mut Output, client: ClientId) {
+        let Some(render) = self.core.native_render_clients.get(&client) else {
+            return;
+        };
+        let Some(tab) = self
+            .core
+            .active_tab_ids
+            .get(&client)
+            .and_then(|tab| self.core.tabs.get(tab))
+        else {
+            return;
+        };
+        let (geometry, scroll) = tab.native_geometry_with_scroll(
+            client,
+            render.agreement.features & yinz_types::render_negotiation::PANE_ASSOCIATIONS != 0,
+        );
+        output.set_changeable_panes(
+            client,
+            geometry
+                .panes
+                .iter()
+                .zip(&scroll)
+                .filter(|(rect, _)| !rect.floating())
+                .map(|(_, entry)| entry.pane)
+                .collect(),
+        );
+        output.set_native_geometry(client, geometry, scroll);
+    }
+
+    /// Take the native clients that cannot have a frame of this pass out of it: those with a
+    /// full window, and those that missed an earlier frame and need a repaint instead of a
+    /// delta. Each remembers whether what it shows is now out of date. Their tab was composed
+    /// for the viewers that keep up, so they do not hold those back.
+    fn withhold_behind_clients(&mut self, output: &mut Output) -> HashSet<ClientId> {
+        let behind: HashSet<_> = self
+            .core
+            .native_render_clients
+            .iter()
+            .filter(|(client, state)| {
+                !self.core.watcher_clients.contains_key(client)
+                    && (state.window_is_full() || state.skipped_frames().is_some())
+            })
+            .map(|(client, _)| *client)
+            .collect();
+        for &client in &behind {
+            let mut changed = false;
+            if !self.active_tab_is_deferred(client)
+                && let Ok(tab) = self.get_active_tab(client)
+            {
+                output.set_kitty_visible_panes(client, tab.kitty_visible_pane_ids());
+                self.set_native_geometry(output, client);
+                changed = self.unforwarded_osc7(client).is_some();
+            }
+            let size = self.core.client_sizes.get(&client).copied();
+            let presentation = self.core.client_presentations.get(&client).map(|(_, p)| *p);
+            if let Some(state) = self.core.native_render_clients.get_mut(&client) {
+                output.withhold_client(client, state, size, presentation, changed);
+            }
+        }
+        behind
+    }
+
+    /// Serialize and send what the output holds for these native clients.
+    fn send_native_frames(
+        &mut self,
+        output: &mut Output,
+        clients: &[ClientId],
+        now: std::time::Instant,
+    ) -> Result<()> {
+        let grids: Vec<_> = clients
+            .iter()
+            .copied()
+            .filter(|client| {
+                self.core
+                    .native_render_clients
+                    .get(client)
+                    .is_some_and(|state| {
+                        state.agreement.features & yinz_types::render_negotiation::PANE_GRIDS != 0
+                    })
+            })
+            .collect();
+        for &client in &grids {
+            let surfaces = self.grid_surfaces(client, now);
+            if self
+                .core
+                .grid_surfaces
+                .insert(client, surfaces)
+                .is_some_and(|old| old != self.core.grid_surfaces[&client])
+                && let Some(state) = self.core.native_render_clients.get_mut(&client)
+            {
+                state.revoke_grid();
+            }
+        }
+        for client in clients {
+            self.set_native_geometry(output, *client);
+        }
+        let presentations = self
+            .core
+            .client_presentations
+            .iter()
+            .map(|(client, (_, presentation))| (*client, *presentation))
+            .collect();
+        let frames = output.serialize_native(
+            &mut self.core.native_render_clients,
+            &self.core.client_sizes,
+            &presentations,
+        );
+        for client in grids {
+            if !self.core.native_render_clients[&client].grid_bound() {
+                self.interrupt_grid_gesture(client);
+            }
+        }
+        if !frames.is_empty() {
+            self.core
+                .bus
+                .senders
+                .send_to_server(ServerInstruction::RenderFrames(frames))
+                .context("send native frames")?;
+        }
+        Ok(())
+    }
+
+    /// Repaint every client that missed frames and can take one again.
+    fn recover_clients(&mut self, now: std::time::Instant) -> Result<()> {
+        let mut clients: Vec<_> = self
+            .core
+            .native_render_clients
+            .iter()
+            .filter(|(client, state)| {
+                client_can_recover(state) && !self.active_tab_is_deferred(**client)
+            })
+            .map(|(client, _)| *client)
+            .collect();
+        clients.sort_unstable();
+        for client in clients {
+            self.recover_client(client, now)
+                .with_context(|| format!("repaint client {client} after withheld frames"))?;
+        }
+        Ok(())
+    }
+
+    /// Send one client a frame with everything its tab and overlays show now. Nobody else is
+    /// sent anything, and what they have and are owed does not change.
+    ///
+    /// An ordinary pass has already brought layout and overlays up to date and rung the bells;
+    /// this one repeats none of that.
+    fn recover_client(&mut self, client: ClientId, now: std::time::Instant) -> Result<()> {
+        let Some(skipped) = self
+            .core
+            .native_render_clients
+            .get(&client)
+            .and_then(NativeRenderState::skipped_frames)
+        else {
+            return Ok(());
+        };
+        let Some(tab_id) = self.core.active_tab_ids.get(&client).copied() else {
+            return Ok(());
+        };
+        let mut output = self.empty_output();
+        // Every client's inputs, not only this one's: composing a tab sizes the pane grids of
+        // all its viewers from them.
+        output.set_pane_grid_inputs(self.pane_grid_inputs(), true);
+        let overlay_surfaces = self.set_overlay_geometry(&mut output, now);
+        let needs_render = match self.core.tabs.get_mut(&tab_id) {
+            // A tab that is still loading is painted when it is ready, like for everybody else.
+            Some(tab) if tab.should_retain_tab() || !tab.is_pending() => {
+                tab.recover_client(&mut output, client, skipped.cleared)?
+            },
+            _ => return Ok(()),
+        };
+        for resized in output.take_resized_pane_grids() {
+            self.interrupt_grid_gesture(resized);
+        }
+        if let Some((_, viewport)) = overlay_surfaces.iter().find(|(id, _)| *id == client) {
+            self.render_passive_overlays(&mut output, *viewport, client, now)?;
+        }
+        if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
+            tab.recover_client_cursor(&mut output, client);
+        }
+        let palette_client = self.palette.palette_owns_input(client).then_some(client);
+        let permission_modal = self.permission_modal_frame(client);
+        self.render_input_overlays(
+            &mut output,
+            palette_client.as_slice(),
+            permission_modal.into_iter().collect(),
+            now,
+        )?;
+        self.core.last_forwarded_osc7.remove(&client);
+        self.forward_osc7(&mut output, client);
+        self.send_native_frames(&mut output, &[client], now)?;
+        if needs_render {
+            self.render()
+                .context("render panes whose synchronized output lapsed")?;
+        }
+        Ok(())
+    }
+
     /// Serialize and account only for frames that contain the followed client's stream.
     pub(super) fn render_watcher_output(
         &mut self,

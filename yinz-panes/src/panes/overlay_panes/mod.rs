@@ -992,6 +992,11 @@ impl OverlayPanes {
             self.defocus_pane(client_id);
         }
     }
+    /// Exchange the window title this layer last sent, which it remembers for all clients
+    /// together. A recovery of one client puts it back.
+    pub fn replace_window_title(&mut self, title: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.window_title, title)
+    }
     pub fn forget_client(&mut self, client_id: ClientId) {
         self.active_panes.forget_client(&client_id);
         self.modal_return

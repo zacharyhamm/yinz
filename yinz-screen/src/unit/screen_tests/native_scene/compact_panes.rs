@@ -51,6 +51,8 @@ struct Scene {
     receiver: channels::Receiver<(ServerInstruction, ErrorContext)>,
     to_plugins: channels::Receiver<(PluginInstruction, ErrorContext)>,
     windows: Vec<Window>,
+    /// Clients that apply frames without acknowledging them.
+    silent: Vec<ClientId>,
     ansi: Option<AnsiView>,
 }
 
@@ -72,6 +74,7 @@ impl Scene {
             receiver,
             to_plugins,
             windows: vec![Window::new(NATIVE)],
+            silent: vec![],
             ansi: None,
         };
         scene.screen.force_client_repaint(NATIVE);
@@ -207,7 +210,9 @@ impl Scene {
                             window.apply(bytes);
                             frames += usize::from(index == 0);
                             let seq = window.viewer.seq.unwrap();
-                            self.screen.acknowledge_native_frame(client, seq).unwrap();
+                            if !self.silent.contains(&client) {
+                                self.screen.acknowledge_native_frame(client, seq).unwrap();
+                            }
                         }
                     }
                 },
@@ -460,6 +465,105 @@ fn compact_pane_leaves_a_second_attachment_alone() {
     assert_eq!(scene.grid_size(SECOND_NATIVE), None);
 }
 
+/// Grid sizes come from the inputs of one pass. A repaint for one viewer alone still has the
+/// other viewer's, so that one keeps its grid and is sent nothing.
+#[test]
+fn compact_pane_keeps_each_viewers_grid_when_a_slow_one_recovers() {
+    let clients = [NATIVE, SECOND_NATIVE];
+    for slow in [0, 1] {
+        let healthy = 1 - slow;
+        let mut scene = Scene::compact();
+        scene.screen.add_client(SECOND_NATIVE).unwrap();
+        enable_grid(&mut scene.screen, SECOND_NATIVE);
+        scene.windows.push(Window::new(SECOND_NATIVE));
+        scene.screen.force_client_repaint(SECOND_NATIVE);
+        scene.settle();
+        scene.accept_metrics(1, COMPACT);
+        scene
+            .screen
+            .choose_pane_text_size(SECOND_NATIVE, PaneTextSize::Compact)
+            .unwrap();
+        scene.settle();
+        let (cols, rows) = scene.content_size();
+        let fill = |scene: &mut Scene, letter: char| {
+            for client in clients {
+                assert_eq!(scene.grid_size(client), Some((cols * 2, rows * 2)));
+                scene.fill(client, letter);
+            }
+            scene.settle();
+        };
+        let shows = |scene: &mut Scene, window: usize| {
+            let (_, grid) = scene.entry(window);
+            assert!(grid.compact);
+            assert_eq!(grid.size, (cols as u16 * 2, rows as u16 * 2));
+            grid.cells[0].character()
+        };
+        let seq = |scene: &Scene, window: usize| scene.windows[window].viewer.seq.unwrap();
+        fill(&mut scene, 'b');
+        scene.silent = vec![clients[slow]];
+        while !scene.screen.native_window_is_full(clients[slow]) {
+            fill(&mut scene, 'h');
+        }
+        let mut held_at = seq(&scene, slow);
+        type Change = fn(&mut Scene, ClientId);
+        let cases: [(&str, Change); 3] = [
+            ("cells", |scene, client| {
+                scene.fill(client, 'c');
+            }),
+            ("cursor", |scene, client| {
+                let (cols, rows) = scene.content_size();
+                let at = Some((2 * cols - 3, 2 * rows - 2));
+                scene.screen.show_plugin_cursor(PLUGIN, client, at);
+            }),
+            ("size", |scene, client| {
+                let normal = PaneTextSize::Normal;
+                scene.screen.choose_pane_text_size(client, normal).unwrap();
+            }),
+        ];
+        for (name, change) in cases {
+            scene.sizes_sent(clients[healthy]);
+            change(&mut scene, clients[slow]);
+            if name == "cells" {
+                change(&mut scene, clients[healthy]);
+            }
+            scene.screen.render().unwrap();
+            scene.settle();
+            let state = &scene.screen.core.native_render_clients[&clients[slow]];
+            assert!(state.skipped_frames().is_some(), "{name}");
+            assert_eq!(seq(&scene, slow), held_at, "{name}");
+            let healthy_at = seq(&scene, healthy);
+
+            scene
+                .screen
+                .acknowledge_native_frame(clients[slow], held_at)
+                .unwrap();
+            scene.settle();
+            assert_eq!(seq(&scene, slow), held_at + 1, "{name}: one repaint");
+            assert_eq!(seq(&scene, healthy), healthy_at, "{name}");
+            assert_eq!(scene.sizes_sent(clients[healthy]), [], "{name}");
+            assert_eq!(shows(&mut scene, healthy), 'c', "{name}");
+            let (_, grid) = scene.entry(slow);
+            match name {
+                "cells" => assert_eq!(shows(&mut scene, slow), 'c'),
+                "cursor" => {
+                    let cursor = grid.cursor.unwrap();
+                    let at = (usize::from(cursor.x), usize::from(cursor.y));
+                    assert_eq!(at, (2 * cols - 3, 2 * rows - 2));
+                },
+                _ => assert!(!grid.has_grid() && !grid.compact),
+            }
+            // The repaint alone fills the window, unless it had no cells to repeat.
+            held_at = seq(&scene, slow);
+            while !scene.screen.native_window_is_full(clients[slow]) {
+                scene.fill(clients[slow], 'c');
+                scene.screen.render().unwrap();
+                scene.settle();
+                held_at = seq(&scene, slow);
+            }
+        }
+    }
+}
+
 #[test]
 fn compact_pane_reset_and_normal_return_to_the_frame() {
     for choice in [PaneTextSize::Reset, PaneTextSize::Normal] {
@@ -707,6 +811,7 @@ fn compact_pane_clipped_by_a_refused_reflow_returns_when_it_fits() {
             receiver,
             to_plugins,
             windows: vec![Window::new(NATIVE)],
+            silent: vec![],
             ansi: None,
         };
         scene.screen.force_client_repaint(NATIVE);
@@ -1104,6 +1209,7 @@ fn plugin_default_matches_a_builtin_by_its_resolved_location() {
         receiver,
         to_plugins,
         windows: vec![Window::new(NATIVE)],
+        silent: vec![],
         ansi: None,
     };
     scene.screen.force_client_repaint(NATIVE);

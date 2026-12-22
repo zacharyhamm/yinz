@@ -758,6 +758,15 @@ impl Drop for ProvisionalText {
     }
 }
 
+/// See [`Grid::unrendered_changes`].
+pub struct UnrenderedChanges {
+    output_buffer: OutputBuffer,
+    overpainted_rows: Vec<usize>,
+    should_render: bool,
+    repaint_completed_text: bool,
+    locked: bool,
+}
+
 pub struct Grid {
     lines_above: VecDeque<Row>,
     pub(crate) viewport: VecDeque<Row>,
@@ -1304,6 +1313,31 @@ impl Grid {
     }
     pub fn restore_rendered_lines(&mut self, rendered: crate::output::RenderedLines) {
         self.output_buffer.restore_rendered_lines(rendered);
+    }
+    /// What the next render owes every viewer, for a render that only one of them will see.
+    pub fn unrendered_changes(&self) -> UnrenderedChanges {
+        UnrenderedChanges {
+            output_buffer: self.output_buffer.clone(),
+            overpainted_rows: self.overpainted_rows.clone(),
+            should_render: self.should_render,
+            repaint_completed_text: self.repaint_completed_text,
+            locked: self.render_lock_deadline.is_some(),
+        }
+    }
+    /// Owe every viewer `changes` again, with no output in between. Returns true if a
+    /// synchronized-output lock lapsed meanwhile: only one viewer saw what it held back, so the
+    /// grid is marked for a full render, which the caller has to request.
+    pub fn restore_unrendered_changes(&mut self, changes: UnrenderedChanges) -> bool {
+        if changes.locked && self.render_lock_deadline.is_none() {
+            self.render_full_viewport();
+            self.should_render = true;
+            return true;
+        }
+        self.output_buffer = changes.output_buffer;
+        self.overpainted_rows = changes.overpainted_rows;
+        self.should_render = changes.should_render;
+        self.repaint_completed_text = changes.repaint_completed_text;
+        false
     }
     /// How far the viewport is scrolled back into the scrollback, and the epoch that offset
     /// belongs to; `None` on the alternate screen, which has no scrollback.

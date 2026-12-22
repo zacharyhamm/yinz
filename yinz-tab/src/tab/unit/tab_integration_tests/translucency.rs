@@ -476,3 +476,34 @@ fn translucent_overlay_beyond_original_fullscreen_bounds_retains_idle_text() {
         }
     }
 }
+
+/// A recovery composes both layers for its client, and new output under the overlay that it has
+/// already shown is still drawn for everyone by the next render.
+#[test]
+fn recovering_a_client_composes_the_translucent_overlay_and_keeps_changes_owed() {
+    let (client, other) = (ClientId::new(1), ClientId::new(2));
+    let mut tab =
+        create_new_tab_without_pane_frames(Size { cols: 60, rows: 20 }, ModeInfo::default());
+    tab.add_client(other, None).unwrap();
+    paint(&mut tab, 1, 'a');
+    add_translucent_overlay(&mut tab, 2, 5);
+    tab.handle_pty_bytes(TerminalId::new(2), b"\x1b[?25lLABEL".to_vec())
+        .unwrap();
+    let mut history = String::new();
+    assert!(frame(&mut tab, &mut history).contains("LABELaaaaa"));
+
+    paint(&mut tab, 1, 'b');
+    let mut output = Output::default();
+    let needs_render = tab.recover_client(&mut output, client, true).unwrap();
+    tab.recover_client_cursor(&mut output, client);
+    assert!(!needs_render);
+    let sent = output.serialize().unwrap();
+    assert!(sent.get(&other).is_none_or(String::is_empty));
+    let recovered = take_snapshot(&sent[&client], 20, 60, Palette::default());
+    assert!(recovered.contains("LABELbbbbb"), "{recovered}");
+    assert!(!recovered.contains('a'), "{recovered}");
+
+    let updated = frame(&mut tab, &mut history);
+    assert!(updated.contains("LABELbbbbb"), "{updated}");
+    assert!(!updated.contains("aaaa"), "{updated}");
+}

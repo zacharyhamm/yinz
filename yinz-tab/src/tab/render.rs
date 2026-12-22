@@ -22,6 +22,26 @@ use yinz_types::internal_ids::PluginId;
 use yinz_types::pane_size::PaneGeom;
 use yinz_types::structured_render::PaneRect;
 
+/// The frames a cursor pass places cursors in.
+#[derive(Clone, Copy)]
+enum CursorStream {
+    /// Each connected client's own frame.
+    AllClients,
+    /// One client's own frame, composed alone.
+    Client(ClientId),
+    /// The watchers' frame, built from the panes of the client they follow.
+    Watchers(ClientId),
+}
+
+impl CursorStream {
+    fn only_client(self) -> Option<ClientId> {
+        match self {
+            CursorStream::AllClients => None,
+            CursorStream::Client(client) | CursorStream::Watchers(client) => Some(client),
+        }
+    }
+}
+
 impl Tab {
     /// Draw this tab: its tiled panes and chrome, then the floating layer and the overlays above
     /// it, then the cursor.
@@ -287,6 +307,59 @@ impl Tab {
         }
         output.finish_translucent_composition();
         Ok(())
+    }
+
+    /// Draw everything `client_id` sees of this tab except the cursor, for a frame that only it
+    /// is sent, and leave what the other viewers have and are owed as it was. Finish the frame
+    /// with `recover_client_cursor`. The tab's layout is not brought up to date; a render for
+    /// all clients does that.
+    ///
+    /// Returns whether a pane now needs a render for all clients, because its synchronized
+    /// output lapsed during this one.
+    pub fn recover_client(
+        &mut self,
+        output: &mut Output,
+        client_id: ClientId,
+        clear_display: bool,
+    ) -> Result<bool> {
+        let titles = [
+            self.tiled_panes.replace_window_title(None),
+            self.floating_panes.replace_window_title(None),
+            self.overlay_panes.replace_window_title(None),
+        ];
+        let damage = std::mem::take(&mut self.pending_render_damage);
+        let shared: Vec<_> = self
+            .kitty_visible_pane_ids()
+            .into_iter()
+            .filter_map(|id| Some((id, self.get_terminal(id)?.shared_render_state())))
+            .collect();
+        output.pane_pass = PanePass::OneClient;
+        self.prepare_full_render_for_client(client_id);
+        if clear_display {
+            output.add_pre_vte_instruction_to_client(client_id, "\u{1b}[m\u{1b}[2J");
+            output.mark_host_display_cleared_for_client(client_id);
+        }
+        let rendered = self.render_layers(output, Some(client_id));
+        let mut needs_render = false;
+        for (id, state) in shared {
+            if let Some(pane) = self.get_terminal_mut(id) {
+                needs_render |= pane.finish_client_recovery(state);
+            }
+        }
+        self.pending_render_damage = damage;
+        let [tiled, floating, overlay] = titles;
+        self.tiled_panes.replace_window_title(tiled);
+        self.floating_panes.replace_window_title(floating);
+        self.overlay_panes.replace_window_title(overlay);
+        rendered.map(|()| needs_render)
+    }
+
+    /// Place the cursor of a frame `recover_client` drew, stated from scratch.
+    pub fn recover_client_cursor(&mut self, output: &mut Output, client_id: ClientId) {
+        // The watchers' stream has its own entry, which stays true.
+        self.host_cursor_state
+            .remove(&CursorMemoKey::Client(client_id));
+        self.render_cursor_to(output, CursorStream::Client(client_id));
     }
 
     pub fn request_client_repaint(&mut self, client_id: ClientId, clear_display: bool) {
@@ -665,7 +738,14 @@ impl Tab {
         output: &mut Output,
         client_id_override: Option<ClientId>,
     ) {
-        let clients_in_this_frame = self.clients_in_frame(client_id_override);
+        self.render_cursor_to(
+            output,
+            client_id_override.map_or(CursorStream::AllClients, CursorStream::Watchers),
+        );
+    }
+
+    fn render_cursor_to(&mut self, output: &mut Output, stream: CursorStream) {
+        let clients_in_this_frame = self.clients_in_frame(stream.only_client());
         if clients_in_this_frame.is_empty() {
             return;
         }
@@ -674,7 +754,7 @@ impl Tab {
         if output.has_rendered_assets() {
             output.hide_cursor_for_clients(clients_in_this_frame.iter().copied());
         }
-        self.render_cursor(output, client_id_override);
+        self.render_cursor(output, stream);
     }
 
     pub(super) fn same_worktree_panes(
@@ -763,18 +843,14 @@ impl Tab {
         })
     }
 
-    pub(super) fn render_cursor(
-        &mut self,
-        output: &mut Output,
-        client_id_override: Option<ClientId>,
-    ) {
-        for client_id in self.clients_in_frame(client_id_override) {
-            if client_id_override.is_none() {
-                self.submit_pane_grid_cursor(output, client_id);
-            }
-            let memo_key = match client_id_override {
-                Some(_) => CursorMemoKey::Watchers(client_id),
-                None => CursorMemoKey::Client(client_id),
+    fn render_cursor(&mut self, output: &mut Output, stream: CursorStream) {
+        for client_id in self.clients_in_frame(stream.only_client()) {
+            let memo_key = match stream {
+                CursorStream::Watchers(_) => CursorMemoKey::Watchers(client_id),
+                CursorStream::AllClients | CursorStream::Client(_) => {
+                    self.submit_pane_grid_cursor(output, client_id);
+                    CursorMemoKey::Client(client_id)
+                },
             };
             // Whatever this frame already painted moved the host's cursor away from where we last
             // put it, so it has to be told again - but only about the parts that actually changed.
