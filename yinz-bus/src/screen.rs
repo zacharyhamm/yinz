@@ -348,6 +348,8 @@ pub enum ScreenInstruction {
     CopyLastCommandOutput(ClientId, Option<NotificationEnd>),
     MoveTextSelection(Direction, ClientId, Option<NotificationEnd>),
     SwapTextSelectionEnds(ClientId, Option<NotificationEnd>),
+    PanPane(Direction, ClientId, Option<NotificationEnd>),
+    FollowPaneCursor(ClientId, Option<NotificationEnd>),
     MoveNotificationSelection(Direction, ClientId, Option<NotificationEnd>),
     ActivateNotification(ClientId, Option<NotificationEnd>),
     ActivateLastNotification(ClientId, Option<NotificationEnd>),
@@ -460,13 +462,6 @@ pub enum ScreenInstruction {
     TerminalPixelDimensions(ClientId, PixelDimensions),
     PaneMetrics(ClientId, yinz_types::structured_render::PaneMetrics),
     PaneMouse(ClientId, yinz_types::structured_render::PaneMouse),
-    /// One viewer asks to size a shell by its compact cell, or stops asking. Nothing in
-    /// production sends this yet: smaller viewers cannot pan a grid larger than its frame.
-    SetPaneCompact {
-        client_id: ClientId,
-        pane_id: PaneId,
-        compact: bool,
-    },
     /// The text size a native window wants for the pane it has focused.
     PaneTextSize(ClientId, yinz_types::structured_render::PaneTextSize),
     /// The first-row columns the client's display cutout hides, if any.

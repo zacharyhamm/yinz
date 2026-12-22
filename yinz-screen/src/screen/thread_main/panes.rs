@@ -209,6 +209,32 @@ pub(super) fn move_pane_left(screen: &mut Screen, client_id: ClientId) -> Result
     Ok(())
 }
 
+pub(super) fn pan_pane(
+    screen: &mut Screen,
+    direction: Direction,
+    client_id: ClientId,
+) -> Result<()> {
+    let mut moved = false;
+    active_tab_and_connected_client_id!(screen, client_id, |tab: &mut Tab, client_id: ClientId| {
+        moved = tab.pan_active_pane(direction, client_id)
+    });
+    if moved {
+        screen.render()?;
+    }
+    Ok(())
+}
+
+pub(super) fn follow_pane_cursor(screen: &mut Screen, client_id: ClientId) -> Result<()> {
+    let mut moved = false;
+    active_tab_and_connected_client_id!(screen, client_id, |tab: &mut Tab, client_id: ClientId| {
+        moved = tab.follow_cursor_in_active_pane(client_id)
+    });
+    if moved {
+        screen.render()?;
+    }
+    Ok(())
+}
+
 pub(super) fn move_text_selection(
     screen: &mut Screen,
     direction: Direction,

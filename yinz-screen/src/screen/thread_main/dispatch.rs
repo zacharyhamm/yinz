@@ -864,6 +864,12 @@ pub(super) fn dispatch(
         ScreenInstruction::MoveTextSelection(direction, client_id, _completion_tx) => {
             panes::move_text_selection(screen, direction, client_id)?
         },
+        ScreenInstruction::PanPane(direction, client_id, _completion_tx) => {
+            panes::pan_pane(screen, direction, client_id)?
+        },
+        ScreenInstruction::FollowPaneCursor(client_id, _completion_tx) => {
+            panes::follow_pane_cursor(screen, client_id)?
+        },
         ScreenInstruction::SwapTextSelectionEnds(client_id, _completion_tx) => {
             layout::swap_text_selection_ends(screen, client_id)?
         },
@@ -1107,11 +1113,6 @@ pub(super) fn dispatch(
             }
         },
         ScreenInstruction::PaneMouse(client, m) => screen.pane_mouse(client, m),
-        ScreenInstruction::SetPaneCompact {
-            client_id,
-            pane_id,
-            compact,
-        } => screen.set_pane_compact(client_id, pane_id, compact),
         ScreenInstruction::PaneTextSize(client, choice) => {
             screen.choose_pane_text_size(client, choice)?;
         },

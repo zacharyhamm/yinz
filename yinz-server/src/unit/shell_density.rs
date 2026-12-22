@@ -6,12 +6,9 @@ use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, PixelDimensions};
 use yinz_test_support::Watched;
 use yinz_types::{
     data::LayoutInfo,
-    internal_ids::TerminalId,
-    pane_id::PaneId,
     pane_size::{Size, SizeInPixels},
     render_negotiation::{self as caps, Decision, Offer, Request},
-    session_update::Command,
-    structured_render::{decode, PaneMetrics},
+    structured_render::{decode, PaneMetrics, PaneTextSize},
 };
 
 const WAIT: Duration = Duration::from_secs(45);
@@ -91,7 +88,7 @@ fn shell_density_reaches_the_kernel_window_size_and_is_restored() {
     let script = root.join("pane");
     yinz_test_support::write_warm_script(
         &script,
-        "#!/bin/sh\necho \"$YINZ_PANE_ID $(tty)\" > \"$0.tty\"\nwhile read -r line; do :; done\n",
+        "#!/bin/sh\ntty > \"$0.tty\"\nwhile read -r line; do :; done\n",
     );
     // The shell can start after the last resize, so its report has to wake the test itself.
     let started = Watched::new(None::<String>);
@@ -120,17 +117,8 @@ fn shell_density_reaches_the_kernel_window_size_and_is_restored() {
         })
     };
     let cleanup = Endpoints(vec![endpoint.clone()]);
-    let TestServerView {
-        session, owners, ..
-    } = view.recv_timeout(WAIT).unwrap();
+    let _view = view.recv_timeout(WAIT).unwrap();
     let mut peer = Peer::wait_for_listener(&endpoint);
-    let identity = peer.request(&uuid::Uuid::new_v4().to_string(), Command::Identity);
-    // Screen admits reports from this attachment only, not from any holder of its number.
-    let client_id = owners
-        .resolve_client(ClientId::new(
-            u32::try_from(identity["requesting_client"].as_u64().unwrap()).unwrap(),
-        ))
-        .unwrap();
     peer.send(ClientToServerMsg::FirstClientConnected {
         cli_assets: CliAssets {
             config_file_path: Some(config),
@@ -147,8 +135,7 @@ fn shell_density_reaches_the_kernel_window_size_and_is_restored() {
     measure(&mut peer);
 
     let started = started.wait_until("the shell to name its terminal", WAIT, Clone::clone);
-    let (id, tty) = started.trim().split_once(' ').unwrap();
-    let pane_id = PaneId::Terminal(TerminalId::new(id.parse().unwrap()));
+    let tty = started.trim();
     let tty = fs::File::open(tty).unwrap();
     let window = || {
         let mut size = libc::winsize {
@@ -177,18 +164,11 @@ fn shell_density_reaches_the_kernel_window_size_and_is_restored() {
     );
     assert_ne!(normal, compact);
 
-    let senders = session.read().unwrap().as_ref().unwrap().senders.clone();
-    for (on, expected) in [
-        (true, in_cells(compact, COMPACT)),
-        (false, in_cells(normal, NORMAL)),
+    for (choice, expected) in [
+        (PaneTextSize::Compact, in_cells(compact, COMPACT)),
+        (PaneTextSize::Reset, in_cells(normal, NORMAL)),
     ] {
-        senders
-            .send_to_screen(ScreenInstruction::SetPaneCompact {
-                client_id,
-                pane_id,
-                compact: on,
-            })
-            .unwrap();
+        peer.send(ClientToServerMsg::PaneTextSize(choice));
         resizes.wait_until_described(
             "the shell's kernel window size",
             WAIT,

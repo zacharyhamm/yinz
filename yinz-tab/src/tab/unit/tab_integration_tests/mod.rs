@@ -1252,6 +1252,7 @@ mod native_shifts;
 mod osc99;
 mod pane_content;
 mod pane_creation;
+mod pane_pan;
 mod pane_tabs;
 mod rendering;
 mod stack_list_headers;

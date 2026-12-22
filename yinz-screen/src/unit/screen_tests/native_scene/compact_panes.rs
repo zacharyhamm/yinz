@@ -13,13 +13,13 @@ const CELL: (u16, u16) = (8, 16);
 const COMPACT: (u16, u16) = (4, 8);
 
 /// What a window keeps: the frame, and each pane's grid under it.
-struct Window {
-    viewer: Viewer,
-    grids: PaneGrids,
+pub(super) struct Window {
+    pub(super) viewer: Viewer,
+    pub(super) grids: PaneGrids,
 }
 
 impl Window {
-    fn new(client: ClientId) -> Self {
+    pub(super) fn new(client: ClientId) -> Self {
         Window {
             viewer: Viewer::new(client),
             grids: PaneGrids {
@@ -29,7 +29,7 @@ impl Window {
         }
     }
 
-    fn apply(&mut self, bytes: &[u8]) {
+    pub(super) fn apply(&mut self, bytes: &[u8]) {
         self.viewer.apply(bytes);
         let Some(mut next) = decode(bytes).unwrap().pane_grids else {
             return;
@@ -384,29 +384,40 @@ impl Scene {
     }
 }
 
-/// A shell's compact size is shared by every viewer, so its grid never travels as one viewer's
-/// own, and sizing it leaves a plugin pane's grid beside it alone.
+/// Compact text in a shell sizes its shared grid and gives the viewer a grid of its own for it.
+/// Neither touches the plugin pane's grid beside it.
 #[test]
 fn compact_pane_and_a_shell_sized_by_the_same_viewer_stay_independent() {
     let mut scene = Scene::compact();
     let shell = PaneId::Terminal(TerminalId::new(1));
-    for compact in [true, false] {
-        scene.screen.set_pane_compact(NATIVE, shell, compact);
+    let choose = |scene: &mut Scene, pane, choice| {
+        scene
+            .tab()
+            .focus_pane_with_id(pane, false, false, NATIVE)
+            .unwrap();
+        scene.choose(choice);
         scene.screen.reconcile_shell_density().unwrap();
         scene.settle();
+    };
+    for compact in [true, false] {
+        let choice = match compact {
+            true => PaneTextSize::Compact,
+            false => PaneTextSize::Reset,
+        };
+        choose(&mut scene, shell, choice);
         let pane = scene.tab().get_pane_with_id(shell).unwrap();
         let (cols, rows) = (pane.get_content_columns(), pane.get_content_rows());
         let scale = if compact { 2 } else { 1 };
         assert_eq!(pane.logical_size(), (cols * scale, rows * scale));
-        assert_eq!(pane.client_grid_size(NATIVE), None);
+        let own = compact.then_some((cols * 2, rows * 2));
+        assert_eq!(pane.client_grid_size(NATIVE), own);
         let grids = &scene.windows[0].grids.panes;
-        assert_eq!(grids.iter().filter(|grid| grid.has_grid()).count(), 1);
+        let shown = grids.iter().filter(|grid| grid.has_grid()).count();
+        assert_eq!(shown, 1 + usize::from(compact));
         scene.assert_compact('a');
     }
-    scene.screen.set_pane_compact(NATIVE, shell, true);
-    scene.screen.reconcile_shell_density().unwrap();
-    scene.choose(PaneTextSize::Reset);
-    scene.settle();
+    choose(&mut scene, shell, PaneTextSize::Compact);
+    choose(&mut scene, PANE, PaneTextSize::Reset);
     scene.assert_normal();
     let pane = scene.tab().get_pane_with_id(shell).unwrap();
     assert_eq!(pane.logical_size().0, pane.get_content_columns() * 2);
@@ -869,11 +880,14 @@ fn compact_pane_choice_is_refused_where_it_cannot_apply() {
     assert_eq!(chosen(&scene), 0);
     scene.screen.toggle_command_palette(NATIVE);
 
+    // A tiled shell is not refused.
     scene
         .tab()
         .focus_pane_with_id(terminal(1), false, false, NATIVE)
         .unwrap();
     scene.choose(PaneTextSize::Compact);
+    assert_eq!(chosen(&scene), 1);
+    scene.choose(PaneTextSize::Reset);
     assert_eq!(chosen(&scene), 0);
 
     let floating = PaneId::Plugin(PluginId::new(8));

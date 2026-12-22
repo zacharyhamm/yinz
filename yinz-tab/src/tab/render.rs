@@ -5,6 +5,7 @@ use super::{pane_tabs, CursorMemoKey, HostCursorState, Tab};
 use crate::output::CharacterChunk;
 use crate::output::Output;
 use crate::output::PaneGridInputs;
+use crate::output::PanePass;
 use crate::panes::PaneId;
 use crate::panes::EMPTY_TERMINAL_CHARACTER;
 use crate::ui::damage::overlay_damage;
@@ -209,6 +210,12 @@ impl Tab {
         output: &mut Output,
         client_id_override: Option<ClientId>,
     ) -> Result<()> {
+        // Watchers of an attached client see what its own pass drew. Once it has left, the
+        // watchers' pass is the only one that draws its panes.
+        output.pane_pass = match client_id_override {
+            Some(client) if self.has_connected_client(&client) => PanePass::Replay,
+            _ => PanePass::Everyone,
+        };
         self.sync_tab_bar_height()?;
         let transfers: Vec<_> = self
             .get_all_pane_ids()
@@ -353,7 +360,9 @@ impl Tab {
                 output.add_pre_vte_instruction_to_client(client_id, "\u{1b}[m\u{1b}[2J");
                 output.mark_host_display_cleared_for_client(client_id);
             }
+            let pass = std::mem::replace(&mut output.pane_pass, PanePass::OneClient);
             let rendered = self.render_layers(output, Some(client_id));
+            output.pane_pass = pass;
             for (id, replay) in saved_replay {
                 if let Some(pane) = self.get_pane_with_id_mut(id) {
                     pane.restore_rendered_lines(replay);
@@ -911,6 +920,8 @@ impl Tab {
     ///   measurements and a known size;
     /// - the pane is compact for the client, by its choice or the plugin's default;
     /// - the pane is tiled and its contents are drawn;
+    /// - the pane shows its own content to the client, not the guest session modal or the message
+    ///   of a loading pane tab, which exist in the frame alone;
     /// - its content holds no images;
     /// - no display cutout covers its top row, because cutouts are measured in frame columns;
     /// - the client's window shows all of its content;
@@ -1002,7 +1013,7 @@ impl Tab {
             })
             .filter_map(|(rect, entry)| {
                 let pane = self.tiled_panes.get_pane(entry.pane)?;
-                if pane.client_grid_has_images(client) {
+                if pane.client_sees_frame_only(client) || pane.client_grid_has_images(client) {
                     return None;
                 }
                 if let PaneId::Plugin(plugin_id) = entry.pane
@@ -1041,6 +1052,17 @@ impl Tab {
                 })
                 .collect();
             output.set_pane_grid_sizes(*client, sizes);
+        }
+        if output.pane_pass != PanePass::Replay {
+            // A view that moves is repainted by this pass, for its own client alone. The
+            // watchers' pass must not move one: the client would never see the new part.
+            for id in self.get_all_pane_ids() {
+                if let Some(pane) = self.get_pane_with_id_mut(id) {
+                    for client in drawn {
+                        pane.refresh_client_view(*client);
+                    }
+                }
+            }
         }
     }
 

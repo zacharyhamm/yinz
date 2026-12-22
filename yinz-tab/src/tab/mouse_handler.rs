@@ -625,11 +625,49 @@ impl Tab {
 
 pub struct MouseHandler;
 
-fn content_position(local: Option<(PaneId, Position)>, id: PaneId, outer: Position) -> Position {
+/// The cell of `pane`'s grid that a pointer at `outer` is on for `client`. `local` is the
+/// pointer's cell in a pane's own compact grid, with that pane.
+fn content_position(
+    local: Option<(PaneId, Position)>,
+    pane: &dyn Pane,
+    client: ClientId,
+    outer: &Position,
+) -> Position {
+    let (position, in_own_grid) = view_position(local, pane, outer);
+    pane.grid_position(client, position, in_own_grid)
+}
+
+/// The pointer's cell in what the client sees of `pane`, and whether that is its own grid.
+fn view_position(
+    local: Option<(PaneId, Position)>,
+    pane: &dyn Pane,
+    outer: &Position,
+) -> (Position, bool) {
     match local {
-        Some((target, position)) if target == id => position,
-        _ => outer,
+        Some((target, position)) if target == pane.pid() => (position, true),
+        _ => (pane.relative_position(outer), false),
     }
+}
+
+/// The position to report to the program in `pane`, if it can have one. The blanks beside a grid
+/// smaller than the client's view have no cell: a press there is not the program's, while a
+/// `gesture` that began on a cell goes on and ends on the last one.
+fn reported_position(
+    pane: &dyn Pane,
+    client: ClientId,
+    mut position: Position,
+    gesture: bool,
+) -> Option<Position> {
+    if !pane.is_past_grid(client, &position) {
+        return Some(position);
+    }
+    if !gesture {
+        return None;
+    }
+    let (columns, rows) = pane.logical_size();
+    position.change_column(position.column().min(columns.saturating_sub(1)));
+    position.change_line(position.line().min(rows.saturating_sub(1) as isize));
+    Some(position)
 }
 impl MouseHandler {
     pub fn handle_mouse_event(
@@ -642,7 +680,8 @@ impl MouseHandler {
         if let Some(effect) = Self::intercept_guest_modal_mouse_event(tab, event, client_id)? {
             return Ok(effect);
         }
-        let context = Self::gather_mouse_event_context(tab, event, client_id, passthrough_pane_id)?;
+        let context =
+            Self::gather_mouse_event_context(tab, event, client_id, local, passthrough_pane_id)?;
         let action = Self::determine_mouse_action(event, &context)?;
         if context.capture_held_by_other_client
             && matches!(
@@ -714,6 +753,7 @@ impl MouseHandler {
         tab: &mut Tab,
         event: &MouseEvent,
         client_id: ClientId,
+        local: Option<(PaneId, Position)>,
         passthrough_pane_id: Option<PaneId>,
     ) -> Result<MouseEventContext> {
         let err_context = || format!("failed to gather context for event {event:?}");
@@ -732,6 +772,7 @@ impl MouseHandler {
                 active_pane_id,
                 event,
                 client_id,
+                local,
             )
         });
 
@@ -795,6 +836,7 @@ impl MouseHandler {
         active_pane_id: Option<PaneId>,
         event: &MouseEvent,
         client_id: ClientId,
+        local: Option<(PaneId, Position)>,
     ) -> Option<ClickedPaneDetails> {
         let is_floating = tab.floating_panes.panes_contain(&pane_id);
         let is_overlay = tab.pane_is_overlay(pane_id);
@@ -830,7 +872,7 @@ impl MouseHandler {
             None
         };
         let terminal_wants_mouse = if Some(pane_id) == active_pane_id {
-            let relative_position = pane.relative_position(position);
+            let relative_position = content_position(local, &**pane, client_id, position);
             pane.terminal()
                 .and_then(|term| term.mouse_left_click(&relative_position, false))
                 .is_some()
@@ -1116,7 +1158,8 @@ impl MouseHandler {
         match action {
             MouseAction::GroupToggle(pane_id) => {
                 if let Some(pane) = tab.get_pane_with_id_mut(pane_id) {
-                    let relative_position = pane.relative_position(&event.position);
+                    let relative_position =
+                        content_position(local, &**pane, client_id, &event.position);
                     if let Some((hit_plugin_id, pattern, matched_string, context)) = pane
                         .terminal()
                         .and_then(|term| term.plugin_highlight_at(&relative_position))
@@ -1193,8 +1236,10 @@ impl MouseHandler {
                 let pane = tab
                     .get_pane_with_id_mut(pane_id)
                     .ok_or_else(|| anyhow!("Failed to find pane {pane_id:?}"))?;
-                let relative_position =
-                    content_position(local, pane_id, pane.relative_position(&position));
+                let relative_position = content_position(local, &**pane, client_id, &position);
+                if pane.is_past_grid(client_id, &relative_position) {
+                    return Ok(MouseEffect::default());
+                }
 
                 let mut leave_clipboard_message = false;
                 pane.set_selection_options(osc133_command_selection, &word_separators);
@@ -1222,11 +1267,8 @@ impl MouseHandler {
                     && let Some(pane_with_selection) =
                         tab.get_pane_with_id_mut(pane_id_with_selection)
                 {
-                    let relative_position = content_position(
-                        local,
-                        pane_id_with_selection,
-                        pane_with_selection.relative_position(&position),
-                    );
+                    let relative_position =
+                        content_position(local, &**pane_with_selection, client_id, &position);
                     pane_with_selection.update_selection(&relative_position, client_id);
                     send_plugin_mouse(
                         &**pane_with_selection,
@@ -1397,7 +1439,7 @@ impl MouseHandler {
         // Both coordinate systems are kept: the absolute one anchors the menu, the pane-relative
         // one is what a plugin reasoning about pane content wants. Neither derives from the other
         // once the context has left here. A pane with its own grid reports that grid's cell.
-        let relative_position = content_position(local, pane_id, pane.relative_position(&position));
+        let relative_position = content_position(local, pane, client_id, &position);
         let text_around = pane
             .terminal()
             .and_then(|term| term.text_around_position(&relative_position))
@@ -1471,11 +1513,8 @@ impl MouseHandler {
         let osc133_command_selection = tab.osc133_command_selection;
         let word_separators = tab.word_separators.clone();
         if let Some(pane_at_position) = Self::unselectable_pane_at_position(tab, &position) {
-            let relative_position = content_position(
-                local,
-                pane_at_position.pid(),
-                pane_at_position.relative_position(&position),
-            );
+            let relative_position =
+                content_position(local, &**pane_at_position, client_id, &position);
             pane_at_position.set_selection_options(osc133_command_selection, &word_separators);
             pane_at_position.start_selection(&relative_position, client_id);
             send_plugin_mouse(
@@ -1533,11 +1572,8 @@ impl MouseHandler {
         let osc133_command_selection = tab.osc133_command_selection;
         let word_separators = tab.word_separators.clone();
         if let Some(pane_at_position) = Self::unselectable_pane_at_position(tab, &position) {
-            let relative_position = content_position(
-                local,
-                pane_at_position.pid(),
-                pane_at_position.relative_position(&position),
-            );
+            let relative_position =
+                content_position(local, &**pane_at_position, client_id, &position);
             pane_at_position.set_selection_options(osc133_command_selection, &word_separators);
             pane_at_position.start_selection(&relative_position, client_id);
             send_plugin_mouse(
@@ -1563,16 +1599,13 @@ impl MouseHandler {
             .is_some_and(|term| term.terminal_emulator_wants_mouse());
 
         if terminal_wants_mouse {
-            let relative_position = content_position(
-                local,
-                pane.pid(),
-                pane.relative_position(&click_event.position),
-            );
+            let relative_position = content_position(local, pane, client_id, &click_event.position);
             let mut event_for_pane = click_event;
             event_for_pane.position = relative_position;
-            if let Some(mouse_event) = pane
-                .terminal()
-                .and_then(|term| term.mouse_event(&event_for_pane, client_id))
+            if !pane.is_past_grid(client_id, &relative_position)
+                && let Some(mouse_event) = pane
+                    .terminal()
+                    .and_then(|term| term.mouse_event(&event_for_pane, client_id))
                 && !pane.position_is_on_frame(&click_event.position)
             {
                 Self::write_terminal_mouse(
@@ -1586,8 +1619,10 @@ impl MouseHandler {
             }
         } else {
             if let Some(pane) = tab.get_pane_with_id_mut(active_pane_id) {
-                let relative_position =
-                    content_position(local, pane.pid(), pane.relative_position(&position));
+                let relative_position = content_position(local, &**pane, client_id, &position);
+                if pane.is_past_grid(client_id, &relative_position) {
+                    return Ok(MouseEffect::state_changed());
+                }
                 pane.set_selection_options(osc133_command_selection, &word_separators);
                 pane.start_selection(&relative_position, client_id);
                 send_plugin_mouse(
@@ -1622,11 +1657,8 @@ impl MouseHandler {
             .remove(&client_id)
             .and_then(|p_id| tab.get_pane_with_id_mut(p_id))
         {
-            let mut relative_position = content_position(
-                local,
-                pane_with_selection.pid(),
-                pane_with_selection.relative_position(&position),
-            );
+            let (mut relative_position, in_own_grid) =
+                view_position(local, &**pane_with_selection, &position);
 
             let (columns, rows) = pane_with_selection
                 .client_grid_size(client_id)
@@ -1639,10 +1671,18 @@ impl MouseHandler {
             relative_position.change_column((relative_position.column()).min(columns));
 
             relative_position.change_line((relative_position.line()).max(0).min(rows as isize));
+            let relative_position =
+                pane_with_selection.grid_position(client_id, relative_position, in_own_grid);
 
             if let Some(mouse_event) = pane_with_selection
                 .terminal()
-                .and_then(|term| term.mouse_left_click_release(&relative_position))
+                .zip(reported_position(
+                    &**pane_with_selection,
+                    client_id,
+                    relative_position,
+                    true,
+                ))
+                .and_then(|(term, position)| term.mouse_left_click_release(&position))
             {
                 let pane_id = pane_with_selection.pid();
                 tab.clear_search(client_id);
@@ -1650,11 +1690,8 @@ impl MouseHandler {
                 Self::write_to_pane(tab, mouse_event.into_bytes(), pane_id, client_id)
                     .with_context(err_context)?;
             } else {
-                let relative_position = content_position(
-                    local,
-                    pane_with_selection.pid(),
-                    pane_with_selection.relative_position(&position),
-                );
+                let relative_position =
+                    content_position(local, &**pane_with_selection, client_id, &position);
                 pane_with_selection.end_selection(&relative_position, client_id);
                 send_plugin_mouse(
                     &**pane_with_selection,
@@ -1858,7 +1895,7 @@ impl MouseHandler {
         });
         let plugin_id = plugin.map(|pane| pane.pid());
         if let (Some(pane), Some(position)) = (plugin, position) {
-            let relative = content_position(local, pane.pid(), pane.relative_position(&position));
+            let relative = content_position(local, pane, client_id, &position);
             send_plugin_mouse(
                 pane,
                 Mouse::Hover(relative.line(), relative.column()),
@@ -1942,10 +1979,9 @@ impl MouseHandler {
             let pane = tab
                 .get_pane_with_id(pane_id)
                 .ok_or_else(|| anyhow!("Failed to find pane {pane_id:?}"))?;
-            let relative_position =
-                content_position(local, pane_id, pane.relative_position(&event.position));
-            let mut event_for_pane = event;
-            event_for_pane.position = relative_position;
+            let relative_position = content_position(local, pane, client_id, &event.position);
+            let gesture = tab.grid_gesture_pane(client_id, &event) == Some(pane_id);
+            let reported = reported_position(pane, client_id, relative_position, gesture);
             // Off its content a plugin hears only motion, so its hover can follow the pointer
             // out. Anything else there is on a frame, not outside the content: its own frame
             // (a right press may already have toggled a floating plugin's pin), or a multipane
@@ -1975,9 +2011,11 @@ impl MouseHandler {
                     plugin.send_mouse(mouse, Some(client_id)).non_fatal();
                 }
             }
-            if let Some(mouse_event) = pane
-                .terminal()
-                .and_then(|term| term.mouse_event(&event_for_pane, client_id))
+            if let Some(position) = reported
+                && let event_for_pane = (MouseEvent { position, ..event })
+                && let Some(mouse_event) = pane
+                    .terminal()
+                    .and_then(|term| term.mouse_event(&event_for_pane, client_id))
                 && !on_frame
             {
                 Self::write_terminal_mouse(tab, pane_id, client_id, event_for_pane, mouse_event)
@@ -1992,8 +2030,7 @@ impl MouseHandler {
                     .terminal()
                     .is_some_and(|term| term.terminal_emulator_wants_mouse())
             {
-                let relative =
-                    content_position(local, pane_id, pane.relative_position(&event.position));
+                let relative = content_position(local, &**pane, client_id, &event.position);
                 if pane
                     .terminal_mut()
                     .is_some_and(|term| term.set_hover_position(Some(relative)))
@@ -2578,8 +2615,7 @@ impl MouseHandler {
             // the pane under the cursor has already been resolved, overlays and all - write to it
             // by id rather than resolving the position a second time
             let pane_id = pane.pid();
-            let relative_position =
-                content_position(local, pane.pid(), pane.relative_position(point));
+            let relative_position = content_position(local, &**pane, client_id, point);
             if pane.plugin_control().is_some() {
                 return tab.send_plugin_scroll(
                     pane_id,
@@ -2588,10 +2624,13 @@ impl MouseHandler {
                     client_id,
                 );
             }
+            let past_grid = pane.is_past_grid(client_id, &relative_position);
             let terminal = pane
                 .terminal_mut()
                 .context("wheel target has no terminal")?;
-            if let Some(mouse_event) = terminal.mouse_scroll_up(&relative_position) {
+            if past_grid && terminal.terminal_emulator_wants_mouse() {
+                // The program under the pointer has no cell there to scroll.
+            } else if let Some(mouse_event) = terminal.mouse_scroll_up(&relative_position) {
                 Self::write_to_pane(tab, mouse_event.into_bytes(), pane_id, client_id)
                     .with_context(err_context)?;
             } else if terminal.is_alternate_mode_active() {
@@ -2629,8 +2668,7 @@ impl MouseHandler {
 
         if let Some(pane) = Self::get_pane_at(tab, point, false).with_context(err_context)? {
             let pane_id = pane.pid();
-            let relative_position =
-                content_position(local, pane.pid(), pane.relative_position(point));
+            let relative_position = content_position(local, &**pane, client_id, point);
             if pane.plugin_control().is_some() {
                 return tab.send_plugin_scroll(
                     pane_id,
@@ -2639,10 +2677,13 @@ impl MouseHandler {
                     client_id,
                 );
             }
+            let past_grid = pane.is_past_grid(client_id, &relative_position);
             let terminal = pane
                 .terminal_mut()
                 .context("wheel target has no terminal")?;
-            if let Some(mouse_event) = terminal.mouse_scroll_down(&relative_position) {
+            if past_grid && terminal.terminal_emulator_wants_mouse() {
+                // The program under the pointer has no cell there to scroll.
+            } else if let Some(mouse_event) = terminal.mouse_scroll_down(&relative_position) {
                 Self::write_to_pane(tab, mouse_event.into_bytes(), pane_id, client_id)
                     .with_context(err_context)?;
             } else if terminal.is_alternate_mode_active() {
@@ -2684,10 +2725,13 @@ impl MouseHandler {
         let err_context =
             || format!("failed to jump to prompt in pane {pane_id:?} for client {client_id}");
 
+        let gesture = tab.grid_gesture_pane(client_id, event) == Some(pane_id);
         let report_for_pane = tab.get_pane_with_id(pane_id).and_then(|pane| {
-            let mut event_for_pane = *event;
-            event_for_pane.position =
-                content_position(local, pane.pid(), pane.relative_position(&event.position));
+            let position = content_position(local, pane, client_id, &event.position);
+            let event_for_pane = MouseEvent {
+                position: reported_position(pane, client_id, position, gesture)?,
+                ..*event
+            };
             pane.terminal()
                 .and_then(|term| term.mouse_event(&event_for_pane, client_id))
         });

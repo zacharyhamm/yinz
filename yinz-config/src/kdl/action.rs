@@ -93,6 +93,16 @@ pub fn new_from_string(
             })?;
             Ok(Action::MoveTextSelection { direction })
         },
+        "PanPane" => {
+            let direction = Direction::from_str(string.as_str()).map_err(|_| {
+                ConfigError::new_kdl_error(
+                    format!("Invalid direction: '{}'", string),
+                    action_node.span().offset(),
+                    action_node.span().len(),
+                )
+            })?;
+            Ok(Action::PanPane { direction })
+        },
         "MoveNotificationSelection" => {
             let direction = Direction::from_str(string.as_str()).map_err(|_| {
                 ConfigError::new_kdl_error(
@@ -549,6 +559,8 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
             Ok(child("MoveTextSelection", direction_name(*direction)))
         },
         Action::SwapTextSelectionEnds => Ok(KdlNode::new("SwapTextSelectionEnds")),
+        Action::PanPane { direction } => Ok(child("PanPane", direction_name(*direction))),
+        Action::FollowPaneCursor => Ok(KdlNode::new("FollowPaneCursor")),
         Action::MoveNotificationSelection { direction } => Ok(child(
             "MoveNotificationSelection",
             direction_name(*direction),
@@ -1212,6 +1224,7 @@ pub(crate) fn from_kdl_with(
         | "SwitchFocus"
         | "ScrollUp"
         | "SwapTextSelectionEnds"
+        | "FollowPaneCursor"
         | "ActivateNotification"
         | "ActivateLastNotification"
         | "ReturnFromNotification"
@@ -1382,6 +1395,9 @@ pub(crate) fn from_kdl_with(
             parse_kdl_action_char_or_string_arguments!(action_name, action_arguments, kdl_action)
         },
         "MoveTextSelection" => {
+            parse_kdl_action_char_or_string_arguments!(action_name, action_arguments, kdl_action)
+        },
+        "PanPane" => {
             parse_kdl_action_char_or_string_arguments!(action_name, action_arguments, kdl_action)
         },
         "MoveNotificationSelection" => {

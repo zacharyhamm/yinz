@@ -1,0 +1,812 @@
+//! One shell that several clients see through windows onto its grid. Every step goes through
+//! `process_instruction`, and is compared with the cells each client then has.
+use super::compact_panes::Window;
+use super::*;
+use crate::screen::thread_main::{process_instruction, EventLoopState};
+use yinz_types::geometry::Direction;
+use yinz_types::internal_ids::TabNumber;
+use yinz_types::keys::{BareKey, KeyWithModifier};
+use yinz_types::structured_render::{PaneGrid, PaneMetrics, PaneMouse, PaneTextSize};
+
+const SHELL: PaneId = PaneId::Terminal(TerminalId::new(1));
+const NEIGHBOUR: PaneId = PaneId::Terminal(TerminalId::new(2));
+const HOME: TabId = TabId::new(0);
+const ELSEWHERE: TabId = TabId::new(1);
+const KITTY: ClientId = ClientId::new(4);
+const WATCHER: ClientId = ClientId::new(9);
+const CELL: (u16, u16) = (8, 16);
+/// Cells of half the width and height, and of three quarters.
+const HALF: (u16, u16) = (4, 8);
+const LARGER: (u16, u16) = (6, 12);
+/// The shell's content rect, and its grid once `NATIVE` has compact text.
+const FRAME: (usize, usize) = (39, 20);
+const GRID: (usize, usize) = (78, 40);
+/// The own grid of a viewer whose compact cell is `LARGER`.
+const LARGER_GRID: (usize, usize) = (52, 26);
+
+/// The letter in each cell of the test pattern. Neighbouring cells differ in both directions.
+fn letter(x: usize, y: usize) -> char {
+    char::from(b'a' + ((x + 7 * y) % 26) as u8)
+}
+
+fn pattern((x, y): (usize, usize), (cols, rows): (usize, usize)) -> Vec<String> {
+    (y..y + rows)
+        .map(|y| (x..x + cols).map(|x| letter(x, y)).collect())
+        .collect()
+}
+
+struct Rig {
+    screen: Screen,
+    state: EventLoopState,
+    frames: channels::Receiver<(ServerInstruction, ErrorContext)>,
+    writes: channels::Receiver<(PtyWriteInstruction, ErrorContext)>,
+    own: channels::Receiver<(ScreenInstruction, ErrorContext)>,
+    windows: Vec<Window>,
+    terminals: Vec<AnsiView>,
+    /// Clients that were sent cells since the last instruction began. A frame can also carry
+    /// nothing but its cursor.
+    sent: Vec<ClientId>,
+    /// Panes whose process was resized since `resized` was last cleared.
+    resized: Vec<PaneId>,
+    /// What was written to the shell's process.
+    input: String,
+}
+
+impl Rig {
+    /// Two shells side by side in the tab `NATIVE` views, and one more tab.
+    fn new() -> Self {
+        let mut screen = create_non_mirrored_screen(SIZE);
+        let frames = screen_wired_to_server(&mut screen);
+        let (tx, writes) = channels::unbounded();
+        screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+        let (tx, own) = channels::unbounded();
+        screen.core.bus.senders.to_screen = Some(SenderWithContext::new(tx));
+        screen.nested.nested_session_handling =
+            yinz_types::input::options::NestedSessionHandling::Ask;
+        new_tab(&mut screen, 9, ELSEWHERE);
+        apply_test_layout(&mut screen, side_by_side(), 2);
+        let mut rig = Rig {
+            screen,
+            state: EventLoopState::default(),
+            frames,
+            writes,
+            own,
+            windows: vec![],
+            terminals: vec![],
+            sent: vec![],
+            resized: vec![],
+            input: String::new(),
+        };
+        rig.negotiate(NATIVE, HALF);
+        rig.focus(NATIVE, SHELL);
+        rig.resized.clear();
+        rig
+    }
+
+    /// The same with compact text for `NATIVE` and the grid full of the pattern.
+    fn compact() -> Self {
+        let mut rig = Rig::new();
+        rig.text_size(NATIVE, PaneTextSize::Compact);
+        rig.fill();
+        assert_eq!(rig.resized, [SHELL]);
+        assert_eq!(rig.pane(SHELL).logical_size(), GRID);
+        rig.assert_sees(NATIVE, (0, 0), GRID);
+        rig.resized.clear();
+        rig
+    }
+
+    fn run(&mut self, instruction: ScreenInstruction) {
+        self.sent.clear();
+        self.process(instruction);
+        while let Ok((instruction, _)) = self.own.try_recv() {
+            self.process(instruction);
+        }
+        self.settle();
+    }
+
+    fn process(&mut self, instruction: ScreenInstruction) {
+        assert!(
+            process_instruction(&mut self.screen, &mut self.state, instruction)
+                .unwrap()
+                .is_continue()
+        );
+    }
+
+    /// Renders until nobody is sent anything more.
+    fn settle(&mut self) {
+        for _ in 0..8 {
+            self.screen.render_to_clients().unwrap();
+            if !self.deliver() {
+                break;
+            }
+        }
+        for (write, _) in self.writes.try_iter() {
+            match write {
+                PtyWriteInstruction::ResizePty(id, ..) => {
+                    let id = PaneId::Terminal(id);
+                    if !self.resized.contains(&id) {
+                        self.resized.push(id);
+                    }
+                },
+                PtyWriteInstruction::Write(bytes, id, _) if PaneId::Terminal(id) == SHELL => {
+                    self.input.push_str(&String::from_utf8(bytes).unwrap())
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn deliver(&mut self) -> bool {
+        let mut delivered = false;
+        while let Ok((instruction, _)) = self.frames.try_recv() {
+            match instruction {
+                ServerInstruction::RenderFrames(sent) => {
+                    for window in &mut self.windows {
+                        let client = window.viewer.client;
+                        if let Some(bytes) = sent.get(&client) {
+                            window.apply(bytes);
+                            delivered = true;
+                            let frame = decode(bytes).unwrap();
+                            let grids = frame.pane_grids.as_ref();
+                            if frame.rows().next().is_some()
+                                || grids.is_some_and(|grids| {
+                                    grids.panes.iter().any(|grid| !grid.cells.is_empty())
+                                })
+                            {
+                                self.sent.push(client);
+                            }
+                            let seq = window.viewer.seq.unwrap();
+                            self.screen.acknowledge_native_frame(client, seq).unwrap();
+                        }
+                    }
+                },
+                ServerInstruction::Render(Some(mut sent)) => {
+                    for view in &mut self.terminals {
+                        if let Some(output) = sent.remove(&view.client)
+                            && !output.is_empty()
+                        {
+                            take_snapshot_and_cursor_coordinates(&output, &mut view.grid);
+                            delivered = true;
+                            // Every run of cells starts by resetting the style.
+                            if output.contains("\x1b[m") {
+                                self.sent.push(view.client);
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        delivered
+    }
+
+    fn report_cell(&mut self, client: ClientId) {
+        self.run(ScreenInstruction::TerminalPixelDimensions(
+            client,
+            grid_dimensions(CELL.0.into()),
+        ));
+    }
+
+    fn add(&mut self, client: ClientId) {
+        let home = self.screen.core.tabs[&HOME].position();
+        self.run(ScreenInstruction::AddClient(
+            client,
+            SIZE,
+            Some(TabNumber::try_from(home).unwrap()),
+            None,
+            None,
+        ));
+        assert_eq!(self.screen.core.active_tab_ids[&client], HOME);
+    }
+
+    /// Attaches an ordinary terminal and focuses the shell.
+    fn attach(&mut self, client: ClientId) {
+        self.terminals.push(AnsiView::new(client, SIZE));
+        self.add(client);
+        self.report_cell(client);
+        self.focus(client, SHELL);
+    }
+
+    /// Attaches a window with its own compact cell and focuses the shell.
+    fn attach_window(&mut self, client: ClientId, compact: (u16, u16)) {
+        self.add(client);
+        self.negotiate(client, compact);
+        self.focus(client, SHELL);
+    }
+
+    fn negotiate(&mut self, client: ClientId, compact: (u16, u16)) {
+        self.windows.push(Window::new(client));
+        let index = self.windows.len() - 1;
+        self.report_cell(client);
+        let mut offer = Offer::reader(None);
+        offer.features |= caps::PANE_GRIDS;
+        self.run(ScreenInstruction::NativeRenderRequest(
+            client,
+            Request::Offer(offer),
+        ));
+        let last = self.windows[index].grids.metrics;
+        self.run(ScreenInstruction::PaneMetrics(
+            client,
+            PaneMetrics {
+                epoch: last.epoch,
+                revision: last.revision + 1,
+                normal: CELL,
+                compact,
+            },
+        ));
+        assert_eq!(self.windows[index].grids.metrics.compact, compact);
+    }
+
+    fn watch(&mut self) {
+        assert_eq!(self.screen.core.followed_client_id, Some(NATIVE));
+        self.terminals.push(AnsiView::new(WATCHER, SIZE));
+        self.run(ScreenInstruction::AddWatcherClient(WATCHER, SIZE));
+    }
+
+    fn focus(&mut self, client: ClientId, pane: PaneId) {
+        self.run(ScreenInstruction::FocusPaneWithId(
+            pane, false, false, client, None,
+        ));
+        assert_eq!(self.screen.get_active_pane_id(&client), Some(pane));
+    }
+
+    fn text_size(&mut self, client: ClientId, choice: PaneTextSize) {
+        self.run(ScreenInstruction::PaneTextSize(client, choice));
+    }
+
+    fn pan(&mut self, client: ClientId, direction: Direction) {
+        self.run(ScreenInstruction::PanPane(direction, client, None));
+    }
+
+    fn follow(&mut self, client: ClientId) {
+        self.run(ScreenInstruction::FollowPaneCursor(client, None));
+    }
+
+    fn output(&mut self, bytes: &str) {
+        self.sent.clear();
+        self.screen
+            .tab_containing_pane_mut(SHELL)
+            .unwrap()
+            .handle_pty_bytes(TerminalId::new(1), bytes.as_bytes().to_vec())
+            .unwrap();
+        self.settle();
+    }
+
+    /// Writes the pattern in every cell and leaves the cursor in the first.
+    fn fill(&mut self) {
+        let (cols, rows) = self.pane(SHELL).logical_size();
+        let lines: String = pattern((0, 0), (cols, rows))
+            .iter()
+            .enumerate()
+            .map(|(y, line)| format!("\x1b[{};1H{line}", y + 1))
+            .collect();
+        self.output(&format!("\x1b[?7l\x1b[2J{lines}\x1b[H"));
+    }
+
+    fn cursor_to(&mut self, (x, y): (usize, usize)) {
+        self.output(&format!("\x1b[{};{}H", y + 1, x + 1));
+    }
+
+    fn pane(&mut self, pane: PaneId) -> &mut dyn crate::tab::Pane {
+        self.screen
+            .tab_containing_pane_mut(pane)
+            .unwrap()
+            .get_pane_with_id_mut(pane)
+            .unwrap()
+            .as_mut()
+    }
+
+    /// Where the shell's content starts on every client's screen.
+    fn origin(&mut self) -> (usize, usize) {
+        let pane = self.pane(SHELL);
+        assert_eq!((pane.get_content_columns(), pane.get_content_rows()), FRAME);
+        (pane.get_content_x(), pane.get_content_y())
+    }
+
+    /// The shell as `client`'s frame shows it.
+    fn frame(&mut self, client: ClientId) -> Vec<String> {
+        let (x, y) = self.origin();
+        let rows: Vec<String> = match self.windows.iter().find(|w| w.viewer.client == client) {
+            Some(window) => window.viewer.rows(),
+            None => {
+                let view = self.terminals.iter().find(|view| view.client == client);
+                view.unwrap().rows()
+            },
+        };
+        (y..y + FRAME.1)
+            .map(|y| {
+                let row = rows[y].chars().chain(std::iter::repeat(' '));
+                row.skip(x).take(FRAME.0).collect()
+            })
+            .collect()
+    }
+
+    fn entry(&mut self, client: ClientId) -> (PaneRect, PaneGrid) {
+        let pane = self.pane(SHELL);
+        let at = (pane.x() as u16, pane.y() as u16);
+        let window = self.windows.iter().find(|w| w.viewer.client == client);
+        let window = window.unwrap();
+        let index = window
+            .viewer
+            .geometry()
+            .iter()
+            .position(|rect| (rect.x, rect.y) == at && !rect.popup())
+            .unwrap();
+        (
+            window.viewer.geometry()[index],
+            window.grids.panes[index].clone(),
+        )
+    }
+
+    /// The shell as `client`'s own compact grid shows it, if it has one.
+    fn own(&mut self, client: ClientId) -> Option<Vec<String>> {
+        let (_, grid) = self.entry(client);
+        let cols = usize::from(grid.size.0);
+        grid.has_grid().then(|| {
+            assert!(!grid.cells.is_empty(), "a grid is sent once it is complete");
+            grid.cells
+                .chunks(cols)
+                .map(|row| {
+                    let mut skip = 0;
+                    row.iter()
+                        .filter(|cell| {
+                            let shown = skip == 0;
+                            skip = if shown {
+                                cell.width.saturating_sub(1)
+                            } else {
+                                skip - 1
+                            };
+                            shown
+                        })
+                        .map(|cell| cell.text(&grid.clusters))
+                        .collect()
+                })
+                .collect()
+        })
+    }
+
+    /// `client` sees `size` cells of the pattern from `offset`, in its own grid if it has one.
+    #[track_caller]
+    fn assert_sees(&mut self, client: ClientId, offset: (usize, usize), size: (usize, usize)) {
+        let has_window = self.windows.iter().any(|w| w.viewer.client == client);
+        let shown = if has_window { self.own(client) } else { None };
+        let shown = shown.unwrap_or_else(|| self.frame(client));
+        assert_eq!(shown, pattern(offset, size), "{client:?}");
+    }
+
+    /// The cursor's cell in the shell's part of a client's frame.
+    fn frame_cursor(&mut self, client: ClientId) -> Option<(usize, usize)> {
+        let origin = self.origin();
+        let cursor = match self.windows.iter().find(|w| w.viewer.client == client) {
+            Some(window) => window.viewer.cursor,
+            None => {
+                let view = self.terminals.iter().find(|view| view.client == client);
+                let cursor = view.unwrap().grid.cursor_coordinates();
+                cursor.and_then(|(x, y, visible)| visible.then_some((x, y)))
+            },
+        };
+        cursor.map(|(x, y)| (x - origin.0, y - origin.1))
+    }
+
+    fn mouse(
+        &mut self,
+        client: ClientId,
+        (x, y): (usize, usize),
+        event: fn(Position) -> MouseEvent,
+    ) {
+        let origin = self.origin();
+        let has_window = self.windows.iter().any(|w| w.viewer.client == client);
+        if !has_window {
+            let at = Position::new((origin.1 + y) as i32, (origin.0 + x) as u16);
+            self.run(ScreenInstruction::MouseEvent(event(at), client, None));
+            return;
+        }
+        let window = self.windows.iter().find(|w| w.viewer.client == client);
+        let window = window.unwrap();
+        let metrics = window.grids.metrics;
+        let compact = self.entry(client).1.has_grid();
+        let cell = if compact { metrics.compact } else { CELL };
+        let (px, py) = (x as u16 * cell.0, y as u16 * cell.1);
+        let (column, line) = (origin.0 as u16 + px / CELL.0, origin.1 as u16 + py / CELL.1);
+        let window = self.windows.iter().find(|w| w.viewer.client == client);
+        let window = window.unwrap();
+        let geometry = window.viewer.geometry.clone().unwrap();
+        let mouse = PaneMouse {
+            epoch: metrics.epoch,
+            revision: metrics.revision,
+            token: window.grids.target(&geometry, column, line),
+            dx: px % CELL.0,
+            dy: py % CELL.1,
+            event: event(Position::new(line.into(), column)),
+        };
+        self.run(ScreenInstruction::PaneMouse(client, mouse));
+    }
+
+    fn key(&mut self, client: ClientId, key: BareKey, bytes: &[u8]) {
+        self.run(ScreenInstruction::WriteCharacter(
+            Some(KeyWithModifier::new(key)),
+            bytes.to_vec(),
+            false,
+            client,
+            None,
+        ));
+    }
+
+    fn announce(&mut self) {
+        self.run(ScreenInstruction::NestedSessionMessageFromPane {
+            pane_id: SHELL,
+            message: guest_announce_message(),
+        });
+    }
+}
+
+#[test]
+fn every_kind_of_client_pans_its_own_view_alone() {
+    let mut rig = Rig::compact();
+    rig.attach(ANSI);
+    rig.attach(KITTY);
+    rig.run(ScreenInstruction::SetKittyGraphicsSupport {
+        client_id: KITTY,
+        supported: true,
+    });
+    rig.attach_window(SECOND_NATIVE, LARGER);
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Compact);
+    let own = LARGER_GRID;
+    // The first viewer to choose compact text keeps the size.
+    assert_eq!(rig.pane(SHELL).logical_size(), GRID);
+    rig.resized.clear();
+    let scroll = rig.pane(SHELL).viewport_scroll_state();
+
+    let mut offsets = BTreeMap::from([
+        (ANSI, ((0, 0), FRAME)),
+        (KITTY, ((0, 0), FRAME)),
+        (SECOND_NATIVE, ((0, 0), own)),
+        (NATIVE, ((0, 0), GRID)),
+    ]);
+    for client in [ANSI, KITTY, SECOND_NATIVE] {
+        let size = offsets[&client].1;
+        let step = (size.0 / 2, size.1 / 2);
+        let last = (GRID.0 - size.0, GRID.1 - size.1);
+        let mut at = (0, 0);
+        for direction in [
+            Direction::Right,
+            Direction::Right,
+            Direction::Down,
+            Direction::Down,
+            Direction::Left,
+            Direction::Up,
+        ] {
+            let before = at;
+            match direction {
+                Direction::Right => at.0 = (at.0 + step.0).min(last.0),
+                Direction::Down => at.1 = (at.1 + step.1).min(last.1),
+                Direction::Left => at.0 = at.0.saturating_sub(step.0),
+                Direction::Up => at.1 = at.1.saturating_sub(step.1),
+            }
+            rig.pan(client, direction);
+            assert_eq!(rig.sent.is_empty(), at == before);
+            assert!(
+                rig.sent.iter().all(|sent| *sent == client),
+                "{:?}",
+                rig.sent
+            );
+            offsets.get_mut(&client).unwrap().0 = at;
+            for (client, (offset, size)) in offsets.clone() {
+                rig.assert_sees(client, offset, size);
+            }
+        }
+    }
+    // The size's owner sees everything already.
+    rig.pan(NATIVE, Direction::Right);
+    assert_eq!(rig.sent, []);
+    assert_eq!(rig.resized, []);
+    assert_eq!(rig.input, "");
+    assert_eq!(rig.pane(SHELL).viewport_scroll_state(), scroll);
+
+    // Held views stay while the cursor moves, and come back to it on request.
+    rig.cursor_to((77, 39));
+    rig.assert_sees(ANSI, offsets[&ANSI].0, FRAME);
+    assert_eq!(rig.frame_cursor(ANSI), None);
+    rig.follow(ANSI);
+    rig.assert_sees(ANSI, (39, 20), FRAME);
+    assert_eq!(rig.frame_cursor(ANSI), Some((38, 19)));
+    rig.follow(SECOND_NATIVE);
+    rig.assert_sees(SECOND_NATIVE, (26, 14), own);
+}
+
+#[test]
+fn leaving_and_closing_forget_a_view_and_switching_tabs_keeps_it() {
+    let mut rig = Rig::compact();
+    rig.attach(ANSI);
+    rig.pan(ANSI, Direction::Right);
+    rig.assert_sees(ANSI, (19, 0), FRAME);
+    for tab in [ELSEWHERE, HOME] {
+        rig.run(ScreenInstruction::GoToTab {
+            tab: TabTarget::Id(tab),
+            client: Some(ANSI),
+            completion: None,
+        });
+    }
+    rig.assert_sees(ANSI, (19, 0), FRAME);
+    rig.run(ScreenInstruction::RemoveClient(ANSI));
+    assert_eq!(rig.pane(SHELL).client_view(ANSI).unwrap().frame, (0, 0));
+    // The next client with this id starts on the cursor.
+    rig.terminals.clear();
+    rig.attach(ANSI);
+    rig.assert_sees(ANSI, (0, 0), FRAME);
+    rig.run(ScreenInstruction::ClosePane(SHELL, None, None, None));
+    assert!(rig.screen.tab_containing_pane(SHELL).is_none());
+    // A pane that takes its place has nothing to pan.
+    rig.focus(ANSI, NEIGHBOUR);
+    rig.pan(ANSI, Direction::Right);
+    assert_eq!(rig.pane(NEIGHBOUR).client_view(ANSI), None);
+}
+
+/// Watchers keep a departed client as their source, and its id can be given out again.
+#[test]
+fn a_reused_id_that_watchers_followed_starts_fresh() {
+    let mut rig = Rig::compact();
+    rig.text_size(NATIVE, PaneTextSize::Reset);
+    rig.attach_window(SECOND_NATIVE, HALF);
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Compact);
+    rig.fill();
+    rig.pan(NATIVE, Direction::Right);
+    rig.watch();
+    rig.assert_sees(WATCHER, (19, 0), FRAME);
+    rig.run(ScreenInstruction::RemoveClient(NATIVE));
+    rig.windows.retain(|window| window.viewer.client != NATIVE);
+    rig.attach(NATIVE);
+    rig.assert_sees(NATIVE, (0, 0), FRAME);
+}
+
+#[test]
+fn a_watcher_sees_the_cursor_of_the_viewer_that_sized_the_shell() {
+    let mut rig = Rig::compact();
+    rig.watch();
+    rig.assert_sees(WATCHER, (0, 0), FRAME);
+    let last = (GRID.0 - 1, GRID.1 - 1);
+    let corner = (GRID.0 - FRAME.0, GRID.1 - FRAME.1);
+    let see = |rig: &mut Rig, cursor: (usize, usize), offset: (usize, usize)| {
+        rig.cursor_to(cursor);
+        rig.assert_sees(NATIVE, (0, 0), GRID);
+        for client in [NATIVE, WATCHER] {
+            assert_eq!(rig.frame(client), pattern(offset, FRAME), "{client:?}");
+            let shown = (cursor.0 - offset.0, cursor.1 - offset.1);
+            assert_eq!(rig.frame_cursor(client), Some(shown), "{client:?}");
+        }
+    };
+    see(&mut rig, last, corner);
+    see(&mut rig, (0, last.1), (0, corner.1));
+    see(&mut rig, (0, 0), (0, 0));
+    see(&mut rig, last, corner);
+    // Once that viewer detaches, the watcher's own pass is what draws the shell.
+    rig.run(ScreenInstruction::RemoveClient(NATIVE));
+    rig.windows.clear();
+    assert_eq!(rig.pane(SHELL).logical_size(), GRID);
+    rig.assert_sees(WATCHER, corner, FRAME);
+    rig.cursor_to((0, 0));
+    rig.assert_sees(WATCHER, (0, 0), FRAME);
+    assert_eq!(rig.frame_cursor(WATCHER), Some((0, 0)));
+}
+
+#[test]
+fn a_watcher_sees_what_the_client_it_follows_panned_to() {
+    let mut rig = Rig::new();
+    rig.attach_window(SECOND_NATIVE, HALF);
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Compact);
+    rig.fill();
+    rig.watch();
+    rig.resized.clear();
+    for (direction, offset) in [
+        (Direction::Right, (19, 0)),
+        (Direction::Down, (19, 10)),
+        (Direction::Right, (38, 10)),
+    ] {
+        rig.pan(NATIVE, direction);
+        assert!(!rig.sent.contains(&SECOND_NATIVE));
+        rig.assert_sees(NATIVE, offset, FRAME);
+        rig.assert_sees(WATCHER, offset, FRAME);
+        assert_eq!(rig.frame_cursor(WATCHER), None);
+    }
+    rig.output("\x1b[11;40HX");
+    assert_eq!(rig.frame(WATCHER), rig.frame(NATIVE));
+    assert!(rig.frame(WATCHER)[0].starts_with(&format!("{}X", letter(38, 10))));
+    assert_eq!(rig.resized, []);
+}
+
+#[test]
+fn a_pan_during_synchronized_output_reaches_only_its_client() {
+    let mut rig = Rig::compact();
+    rig.attach(ANSI);
+    rig.output("\x1b[?2026h\x1b[2J\x1b[H");
+    rig.pan(ANSI, Direction::Right);
+    assert_eq!(rig.sent, [ANSI]);
+    rig.assert_sees(ANSI, (19, 0), FRAME);
+    rig.assert_sees(NATIVE, (0, 0), GRID);
+    rig.output("\x1b[1;20Hdone\x1b[?2026l");
+    assert!(rig.frame(ANSI)[0].starts_with("done  "));
+    assert!(rig.frame(ANSI)[1].trim().is_empty());
+}
+
+/// Another client's cursor shows in the frame and in a viewer's own grid. The two show different
+/// parts of the shell, so it can be in the grid alone.
+#[test]
+fn another_clients_cursor_shows_in_a_viewers_own_grid() {
+    let mut rig = Rig::compact();
+    rig.attach(ANSI);
+    rig.focus(NATIVE, NEIGHBOUR);
+    let marked = |rig: &mut Rig, client: ClientId, cols: usize| {
+        let plain = rig.entry(client).1.cells;
+        let base = plain[cols * 20 + 10].bg;
+        plain
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| cell.bg != base)
+            .map(|(index, _)| (index % cols, index / cols))
+            .collect::<Vec<_>>()
+    };
+    let framed = |rig: &mut Rig| {
+        let (x, y) = rig.origin();
+        let viewer = &rig.windows[0].viewer;
+        let at = |cx: usize, cy: usize| &viewer.cells[(y + cy) * viewer.cols + x + cx];
+        let base = at(20, 9).bg;
+        (0..FRAME.1)
+            .flat_map(|cy| (0..FRAME.0).map(move |cx| (cx, cy)))
+            .filter(|(cx, cy)| at(*cx, *cy).bg != base)
+            .collect::<Vec<_>>()
+    };
+    for cursor in [(3, 2), (60, 30), (77, 39), (0, 0)] {
+        rig.cursor_to(cursor);
+        assert_eq!(marked(&mut rig, NATIVE, GRID.0), [cursor]);
+        let view = rig.pane(SHELL).client_view(NATIVE).unwrap().frame;
+        let shown = (cursor.0 - view.0, cursor.1 - view.1);
+        assert_eq!(framed(&mut rig), [shown]);
+    }
+    // A grid held away from the cursor does not show it until it follows again.
+    rig.attach_window(SECOND_NATIVE, LARGER);
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Compact);
+    rig.pan(SECOND_NATIVE, Direction::Right);
+    let view = rig.pane(SHELL).client_view(SECOND_NATIVE).unwrap();
+    assert_eq!(view.own.unwrap().offset, (26, 0));
+    rig.assert_sees(SECOND_NATIVE, (26, 0), LARGER_GRID);
+    rig.follow(SECOND_NATIVE);
+    rig.pan(SECOND_NATIVE, Direction::Right);
+    rig.focus(SECOND_NATIVE, NEIGHBOUR);
+    rig.cursor_to((3, 2));
+    assert_eq!(marked(&mut rig, SECOND_NATIVE, LARGER_GRID.0), []);
+    rig.cursor_to((30, 2));
+    assert_eq!(marked(&mut rig, SECOND_NATIVE, LARGER_GRID.0), [(4, 2)]);
+    rig.cursor_to((3, 2));
+    assert_eq!(marked(&mut rig, SECOND_NATIVE, LARGER_GRID.0), []);
+}
+
+#[test]
+fn a_press_reports_the_cell_the_panned_client_sees() {
+    let mut rig = Rig::compact();
+    rig.attach(ANSI);
+    rig.attach_window(SECOND_NATIVE, LARGER);
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Compact);
+    rig.output("\x1b[?1000h\x1b[?1006h");
+    rig.pan(ANSI, Direction::Down);
+    rig.pan(SECOND_NATIVE, Direction::Right);
+    for (client, cell, reported) in [
+        (NATIVE, (77, 39), (78, 40)),
+        (ANSI, (4, 3), (5, 14)),
+        (SECOND_NATIVE, (51, 25), (78, 26)),
+    ] {
+        rig.input.clear();
+        rig.mouse(client, cell, MouseEvent::new_left_press_event);
+        rig.mouse(client, cell, MouseEvent::new_left_release_event);
+        let (x, y) = reported;
+        let expected = format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
+        assert_eq!(rig.input, expected, "{client:?}");
+    }
+}
+
+/// A viewer that is the size's owner, holds a panned view of a smaller own grid, and shares the
+/// shell with an ordinary client.
+fn guest_rig() -> Rig {
+    let mut rig = Rig::new();
+    rig.attach_window(SECOND_NATIVE, HALF);
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Compact);
+    rig.fill();
+    // Smaller compact cells than the owner's would show the whole grid, so use larger ones.
+    rig.attach_window(KITTY, LARGER);
+    rig.text_size(KITTY, PaneTextSize::Compact);
+    rig.pan(KITTY, Direction::Right);
+    rig.assert_sees(KITTY, (26, 0), LARGER_GRID);
+    rig.attach(ANSI);
+    rig.screen.set_followed_client(KITTY).unwrap();
+    rig.terminals.push(AnsiView::new(WATCHER, SIZE));
+    rig.run(ScreenInstruction::AddWatcherClient(WATCHER, SIZE));
+    rig.resized.clear();
+    rig
+}
+
+/// The modal is on `client`'s screen and nothing hides it.
+fn assert_modal(rig: &mut Rig, client: ClientId) -> usize {
+    let frame = rig.frame(client);
+    let text = frame.join("\n");
+    assert!(
+        text.contains("Nested Yinz session detected"),
+        "{client:?}: {text}"
+    );
+    frame
+        .iter()
+        .rposition(|row| row.contains("2. Control this session"))
+        .unwrap_or_else(|| panic!("no option to descend: {text}"))
+}
+
+#[test]
+fn the_guest_modal_replaces_an_own_grid_until_it_is_answered() {
+    for click in [false, true] {
+        let mut rig = guest_rig();
+        rig.announce();
+        let row = assert_modal(&mut rig, KITTY);
+        assert_eq!(rig.own(KITTY), None);
+        assert_eq!(rig.own(SECOND_NATIVE), None);
+        assert_eq!(assert_modal(&mut rig, WATCHER), row);
+        assert_eq!(rig.frame(WATCHER), rig.frame(KITTY));
+
+        let before = rig.pane(SHELL).client_view(KITTY);
+        let frame = rig.frame(KITTY);
+        rig.pan(KITTY, Direction::Right);
+        rig.follow(KITTY);
+        assert_eq!(rig.pane(SHELL).client_view(KITTY), before);
+        assert_eq!(rig.frame(KITTY), frame);
+
+        // A client that has answered gets the shell and what it prints.
+        rig.key(ANSI, BareKey::Down, b"\x1b[B");
+        rig.key(ANSI, BareKey::Enter, b"\r");
+        rig.assert_sees(ANSI, (0, 0), FRAME);
+        rig.output("\x1b[1;30Hnews\x1b[H");
+        assert!(rig.frame(ANSI)[0].contains("news"));
+        assert_modal(&mut rig, KITTY);
+        // Every pass draws the modal again, but only where it shows.
+        rig.pan(KITTY, Direction::Right);
+        assert!(!rig.sent.contains(&ANSI), "{:?}", rig.sent);
+        assert_eq!(rig.pane(SHELL).client_view(KITTY), before);
+
+        if click {
+            for event in [
+                MouseEvent::new_left_press_event as fn(Position) -> _,
+                MouseEvent::new_left_release_event,
+            ] {
+                rig.mouse(KITTY, (FRAME.0 / 2, row), event);
+            }
+        } else {
+            rig.key(KITTY, BareKey::Down, b"\x1b[B");
+            assert_modal(&mut rig, KITTY);
+            rig.key(KITTY, BareKey::Enter, b"\r");
+        }
+        assert!(!rig.pane(SHELL).client_sees_frame_only(KITTY));
+        let mut expected = pattern((26, 0), LARGER_GRID);
+        expected[0].replace_range(3..7, "news");
+        assert_eq!(rig.own(KITTY), Some(expected), "click: {click}");
+        assert_eq!(rig.frame(WATCHER), rig.frame(KITTY));
+        // The size's owner has not answered yet.
+        assert_modal(&mut rig, SECOND_NATIVE);
+        assert_eq!(rig.pane(SHELL).logical_size(), GRID);
+        assert_eq!(rig.resized, []);
+    }
+}
+
+#[test]
+fn a_guest_that_ends_gives_every_grid_back() {
+    let mut rig = guest_rig();
+    rig.announce();
+    assert_modal(&mut rig, KITTY);
+    rig.output("\x1b[1;30Hnews\x1b[H");
+    rig.run(ScreenInstruction::NestedSessionMessageFromPane {
+        pane_id: SHELL,
+        message: yinz_ipc::nested_session::NestedSessionMessage::Bye,
+    });
+    let mut expected = pattern((26, 0), LARGER_GRID);
+    expected[0].replace_range(3..7, "news");
+    assert_eq!(rig.own(KITTY), Some(expected));
+    let mut expected = pattern((0, 0), GRID);
+    expected[0].replace_range(29..33, "news");
+    assert_eq!(rig.own(SECOND_NATIVE), Some(expected));
+    assert_eq!(rig.frame(WATCHER), rig.frame(KITTY));
+    assert_eq!(rig.resized, []);
+}

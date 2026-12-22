@@ -44,6 +44,22 @@ passes in the same tick, over the same set of tabs (`Screen::deferred_tabs`):
    each watcher. Cursor state is the one cache that already has a watcher key:
    `CursorMemoKey::{Client(id), Watchers(followed)}` in `yinz-tab/src/tab/mod.rs`.
 
+### Views of a shell larger than its pane
+
+Another viewer's compact cell can make a shell's grid larger than the pane. The
+pane then renders the whole grid once, and `pane_contents_and_ui.rs` crops that
+output for each client to the client's own view (`Pane::client_view`).
+
+- Views settle before a regular pass draws (`Pane::refresh_client_view`), so the
+  crop and the cursor agree.
+- Changed lines are enough while a view stays where it was last painted. When it
+  moved, or the client last saw something else there such as the guest modal
+  (`Pane::client_view_is_stale`), that client alone gets the whole view again.
+- The watcher pass reuses the followed client's view (`PanePass::Replay`). It
+  neither moves the view nor records it as painted. A watcher sees the part in the
+  followed client's frame, which for a client with its own compact grid is the part
+  around the cursor.
+
 When the followed client has departed and watchers remain, there is no regular
 pass for it. The sets stay empty and the watcher pass is the only consumer of
 the diffs.

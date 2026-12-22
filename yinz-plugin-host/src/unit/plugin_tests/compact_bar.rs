@@ -987,8 +987,8 @@ fn rust_compact_tooltip_shipped_shortcuts() {
         (InputMode::Pane, (11, 72)),
         (InputMode::Tab, (11, 43)),
         (InputMode::Resize, (5, 57)),
-        (InputMode::Scroll, (7, 72)),
-        (InputMode::Search, (9, 58)),
+        (InputMode::Scroll, (9, 72)),
+        (InputMode::Search, (11, 58)),
         (InputMode::Session, (5, 29)),
     ] {
         let mut mode = compact_shipped(input_mode);

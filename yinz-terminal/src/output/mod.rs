@@ -1069,6 +1069,8 @@ pub struct Output {
     collect_pane_render_report: bool,
     /// Record consumed output only for the client the watchers follow.
     pub pane_change_client: Option<ClientId>,
+    /// Who the pass that draws into this output is for.
+    pub pane_pass: PanePass,
     pub rendered_pane_contents: HashSet<PaneId>,
     pub rendered_pane_frames: HashSet<PaneId>,
     pub rendered_pane_boundaries: bool,
@@ -2380,6 +2382,19 @@ impl FloatingPanesStack {
     }
 }
 
+/// Who one pass over a tab's panes draws for. Panes keep what each client was last shown, and
+/// only a pass that reaches those clients may change it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanePass {
+    /// Every client of the tab.
+    #[default]
+    Everyone,
+    /// One client again, after the pass for everyone.
+    OneClient,
+    /// Watchers, who see what an attached client's own pass just drew.
+    Replay,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CharacterChunk {
     pub terminal_characters: Vec<TerminalCharacter>,
@@ -2459,6 +2474,28 @@ impl CharacterChunk {
             shift.x -= x;
             shift.top -= y;
         }
+    }
+    /// Move the chunk left and up after a crop to a panned view. Its highlights shrink to this
+    /// row's columns first: a selection can end left of the view on another row, where the
+    /// moved position would not exist.
+    fn pan_back(&mut self, x: usize, y: usize) {
+        let row = self.y;
+        let end = self.x + self.width();
+        self.x -= x;
+        self.y -= y;
+        self.selection_and_colors.retain_mut(|highlight| {
+            let Some(columns) = highlight.selection.columns_in_row(row, end) else {
+                return false;
+            };
+            for (position, column) in [
+                (&mut highlight.selection.start, columns.start),
+                (&mut highlight.selection.end, columns.end),
+            ] {
+                position.change_line((row - y) as isize);
+                position.change_column(column.saturating_sub(x));
+            }
+            columns.end > x
+        });
     }
     pub fn add_selection_and_colors(
         &mut self,
@@ -3018,7 +3055,8 @@ impl OutputBuffer {
 }
 
 /// Keep only what lies inside `bounds`, for a pane whose grid is larger than its visible
-/// rectangle. `cell` is the size viewers draw images with; without it none can be placed.
+/// rectangle. A glyph cut by the left or right edge leaves blanks with its background. `cell`
+/// is the size viewers draw images with; without it none can be placed.
 pub fn crop_to_rect(
     text: &mut Vec<CharacterChunk>,
     sixel: &mut Vec<SixelImageChunk>,
@@ -3028,13 +3066,19 @@ pub fn crop_to_rect(
 ) {
     let right = bounds.x + bounds.cols;
     text.retain_mut(|chunk| {
-        if chunk.y >= bounds.y + bounds.rows || chunk.x >= right {
+        if chunk.y < bounds.y || chunk.y >= bounds.y + bounds.rows || chunk.x >= right {
+            return false;
+        }
+        if chunk.x < bounds.x && chunk.x + chunk.width() <= bounds.x {
             return false;
         }
         // The rows that scroll in come from below the edge, where a viewer has nothing to move.
         chunk.row_shift = None;
         if chunk.x + chunk.width() > right {
             chunk.crop_columns(right);
+        }
+        if chunk.x < bounds.x {
+            chunk.crop_columns_before(bounds.x);
         }
         true
     });
@@ -3046,6 +3090,75 @@ pub fn crop_to_rect(
         .into_iter()
         .filter_map(|chunk| native::clip_kitty(chunk, bounds, cell?))
         .collect();
+}
+
+/// Show `bounds` the part of a larger grid that starts `offset` cells into it. The grid was
+/// rendered with its first cell at the top left of `bounds`.
+pub fn pan_to_rect(
+    text: &mut Vec<CharacterChunk>,
+    sixel: &mut Vec<SixelImageChunk>,
+    kitty: &mut Vec<KittyImageChunk>,
+    bounds: CellRect,
+    (dx, dy): (usize, usize),
+    cell: Option<SizeInPixels>,
+) {
+    let shown = CellRect {
+        x: bounds.x + dx,
+        y: bounds.y + dy,
+        ..bounds
+    };
+    crop_to_rect(text, sixel, kitty, shown, cell);
+    if (dx, dy) == (0, 0) {
+        return;
+    }
+    for chunk in text {
+        chunk.pan_back(dx, dy);
+    }
+    for chunk in sixel {
+        chunk.cell_x -= dx;
+        chunk.cell_y -= dy;
+    }
+    for chunk in kitty {
+        chunk.cell_x -= dx;
+        chunk.cell_y -= dy;
+    }
+}
+
+/// Fill `bounds` with blanks wherever it extends past a `cols` by `rows` grid drawn at its top
+/// left: beside every row that `text` holds and, when `below`, on the rows under the grid.
+pub fn pad_to_rect(
+    text: &mut Vec<CharacterChunk>,
+    bounds: CellRect,
+    (cols, rows): (usize, usize),
+    below: bool,
+) {
+    // The blanks take the pane's own default colors from its rows.
+    let Some(mut blank) = text.first().cloned() else {
+        return;
+    };
+    blank.row_shift = None;
+    blank.selection_and_colors.clear();
+    blank.terminal_characters.clear();
+    let blank = |x: usize, y: usize, width: usize| CharacterChunk {
+        terminal_characters: vec![EMPTY_TERMINAL_CHARACTER; width],
+        x,
+        y,
+        ..blank.clone()
+    };
+    let mut padding = Vec::new();
+    if bounds.cols > cols {
+        let mut lines: Vec<_> = text.iter().map(|chunk| chunk.y).collect();
+        lines.dedup();
+        for y in lines {
+            padding.push(blank(bounds.x + cols, y, bounds.cols - cols));
+        }
+    }
+    if below {
+        for y in rows..bounds.rows {
+            padding.push(blank(bounds.x, bounds.y + y, bounds.cols));
+        }
+    }
+    text.extend(padding);
 }
 
 #[cfg(test)]

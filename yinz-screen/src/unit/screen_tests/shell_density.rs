@@ -5,7 +5,7 @@ use crate::host_query::HostQuery;
 use crate::screen::thread_main::{process_instruction, EventLoopState};
 use yinz_types::internal_ids::TabId;
 use yinz_types::render_negotiation::{self as caps, Offer, Request};
-use yinz_types::structured_render::{decode, PaneMetrics};
+use yinz_types::structured_render::{decode, PaneMetrics, PaneTextSize};
 
 const FIRST: ClientId = ClientId::new(1);
 const SECOND: ClientId = ClientId::new(2);
@@ -181,12 +181,19 @@ impl Rig {
         self.measure(client, compact);
     }
 
-    fn compact(&mut self, client_id: ClientId, compact: bool) -> Vec<PaneId> {
-        self.run(ScreenInstruction::SetPaneCompact {
-            client_id,
-            pane_id: SHELL,
-            compact,
-        })
+    /// Focuses the shell and chooses its text size, as a window's shortcut does.
+    fn compact(&mut self, client: ClientId, compact: bool) -> Vec<PaneId> {
+        self.run(ScreenInstruction::FocusPaneWithId(
+            SHELL, false, false, client, None,
+        ));
+        assert_eq!(self.screen.get_active_pane_id(&client), Some(SHELL));
+        self.run(ScreenInstruction::PaneTextSize(
+            client,
+            match compact {
+                true => PaneTextSize::Compact,
+                false => PaneTextSize::Reset,
+            },
+        ))
     }
 
     fn go_to(&mut self, client: ClientId, tab: TabId) {
@@ -370,22 +377,29 @@ fn a_shell_keeps_its_size_while_nobody_is_attached() {
 #[test]
 fn a_request_waits_until_its_viewer_can_be_sized_for() {
     let mut rig = Rig::new();
+    // Without compact grids there is no choice to record.
     assert_eq!(rig.compact(FIRST, true), []);
+    assert!(rig.screen.core.shell_density.is_empty());
     rig.negotiate(FIRST);
+    assert_eq!(rig.compact(FIRST, true), []);
     rig.assert_sized(SHELL, NORMAL);
     assert_eq!(rig.measure(FIRST, SIXTEEN), [SHELL]);
     rig.assert_sized(SHELL, SIXTEEN);
-    // Plugins and panes that do not exist are not sized this way.
-    for pane_id in [
-        PaneId::Plugin(yinz_types::internal_ids::PluginId::new(1)),
-        PaneId::Terminal(TerminalId::new(77)),
-    ] {
-        rig.run(ScreenInstruction::SetPaneCompact {
-            client_id: FIRST,
-            pane_id,
-            compact: true,
+}
+
+#[test]
+fn a_floating_shell_keeps_the_request_but_not_the_size() {
+    let mut rig = Rig::new();
+    rig.viewer(FIRST, SIXTEEN);
+    rig.compact(FIRST, true);
+    for (floats, cell) in [(true, NORMAL), (false, SIXTEEN)] {
+        rig.run(ScreenInstruction::TogglePaneEmbedOrFloating {
+            target: PaneTarget::Focused(FIRST),
+            completion: None,
         });
-        assert!(!rig.screen.core.shell_density.contains_key(&pane_id));
+        let tab = rig.screen.tab_containing_pane(SHELL).unwrap();
+        assert_eq!(tab.pane_floats(SHELL), floats);
+        rig.assert_sized(SHELL, cell);
     }
 }
 

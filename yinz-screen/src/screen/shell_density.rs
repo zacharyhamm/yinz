@@ -19,7 +19,12 @@ pub(super) struct ShellDensity {
 impl Screen {
     /// Record or withdraw a viewer's request. [`Self::reconcile_shell_density`] acts on it once
     /// the instruction has settled.
-    pub(super) fn set_pane_compact(&mut self, client_id: ClientId, pane_id: PaneId, compact: bool) {
+    pub(super) fn request_shell_density(
+        &mut self,
+        client_id: ClientId,
+        pane_id: PaneId,
+        compact: bool,
+    ) {
         if !compact {
             if let Some(entry) = self.core.shell_density.get_mut(&pane_id) {
                 entry.requests.retain(|client| *client != client_id);
@@ -79,6 +84,10 @@ impl Screen {
                 });
             entry.applied = entry.owner.as_ref().and_then(density_of);
             if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
+                // Only a tiled pane can show a compact grid. The request waits for its return.
+                if tab.pane_floats(pane_id) {
+                    entry.applied = None;
+                }
                 match tab.set_pane_density(pane_id, entry.applied) {
                     Ok(resized) => changed |= resized,
                     Err(error) => {

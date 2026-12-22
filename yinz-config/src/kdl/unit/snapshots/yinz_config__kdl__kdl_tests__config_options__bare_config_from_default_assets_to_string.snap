@@ -240,6 +240,10 @@ keybinds clear-defaults=true {
         bind "down" { ScrollDown; }
         bind "up" { ScrollUp; }
         bind "right" { PageScrollDown; }
+        bind "'" { PanPane "down"; }
+        bind "," { PanPane "left"; }
+        bind "." { PanPane "right"; }
+        bind ";" { PanPane "up"; }
         bind "[" { ScrollToPreviousPrompt; }
         bind "]" { ScrollToNextPrompt; }
         bind "Ctrl b" { PageScrollUp; }
@@ -253,6 +257,7 @@ keybinds clear-defaults=true {
         bind "m" { SelectCommandAtScrollPosition; }
         bind "Ctrl s" { SwitchToMode "normal"; }
         bind "u" { HalfPageScrollUp; }
+        bind "v" { FollowPaneCursor; }
     }
     entersearch {
         bind "Ctrl c" { SwitchToMode "scroll"; }

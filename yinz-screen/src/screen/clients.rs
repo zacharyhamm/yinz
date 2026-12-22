@@ -176,6 +176,9 @@ impl Screen {
         };
 
         self.core.active_tab_ids.insert(client_id, tab_index);
+        for tab in self.core.tabs.values_mut() {
+            tab.forget_client_views(client_id);
+        }
         // a reattaching client id inherits a blank terminal, not the fill the last one was sent
         self.core.unowned_strip_fill.remove(&client_id);
         self.notices.forget_paint(client_id);

@@ -354,6 +354,8 @@ message Action {
     bool current_tab_group_info = 188;
     ReturnFromNotificationAction return_from_notification = 190;
     string close_pane_by_ref = 191;
+    PanPaneAction pan_pane = 192;
+    FollowPaneCursorAction follow_pane_cursor = 193;
   }
 }
 
@@ -387,6 +389,10 @@ message MoveTextSelectionAction {
   Direction direction = 1;
 }
 message SwapTextSelectionEndsAction {}
+message PanPaneAction {
+  Direction direction = 1;
+}
+message FollowPaneCursorAction {}
 message MoveNotificationSelectionAction {
   Direction direction = 1;
 }

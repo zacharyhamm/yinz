@@ -369,6 +369,33 @@ fn compact_shortcuts_normalize_exact_base_switch_sequences() {
 }
 
 #[test]
+fn compact_shortcuts_list_the_pan_keys_only_where_they_are_bound() {
+    let pan = |direction| vec![Action::PanPane { direction }];
+    for input_mode in [InputMode::Scroll, InputMode::Search] {
+        let scroll = ('j', vec![Action::ScrollDown]);
+        let bound = bindings(
+            input_mode,
+            &[
+                scroll.clone(),
+                (',', pan(Direction::Left)),
+                ('.', pan(Direction::Right)),
+                (';', pan(Direction::Up)),
+                ('\'', pan(Direction::Down)),
+                ('v', vec![Action::FollowPaneCursor]),
+            ],
+        );
+        let unbound = rows(&bindings(input_mode, &[scroll]));
+        let mut expected = unbound.clone();
+        expected.extend([
+            "<,>/<.>/<;>/<'> Pan pane".into(),
+            "<v> Follow cursor".into(),
+        ]);
+        assert_eq!(rows(&bound), expected);
+        assert!(!unbound.is_empty());
+    }
+}
+
+#[test]
 fn compact_tooltip_sizes_literals_and_tiny_viewports() {
     let action = vec![Action::SwitchToMode {
         input_mode: InputMode::Pane,

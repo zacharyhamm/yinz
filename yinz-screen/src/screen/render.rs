@@ -764,9 +764,7 @@ impl Screen {
                                 .panes
                                 .iter()
                                 .zip(&scroll)
-                                .filter(|(rect, entry)| {
-                                    !rect.floating() && self.supports_text_size(entry.pane)
-                                })
+                                .filter(|(rect, _)| !rect.floating())
                                 .map(|(_, entry)| entry.pane)
                                 .collect(),
                         );

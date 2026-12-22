@@ -12,8 +12,9 @@ use std::{
     rc::Rc,
 };
 use yinz_terminal::{
-    output::{HostKittyState, Output},
+    output::{pan_to_rect, HostKittyState, Output},
     panes::{terminal_character::AnsiCode, TerminalCharacter},
+    ui::damage::CellRect,
 };
 use yinz_types::{
     internal_ids::{ClientId, TerminalId},
@@ -23,7 +24,7 @@ use yinz_types::{
 
 const CLIENT: ClientId = ClientId::new(1);
 
-fn geom(x: usize, y: usize, cols: usize, rows: usize) -> PaneGeom {
+pub(super) fn geom(x: usize, y: usize, cols: usize, rows: usize) -> PaneGeom {
     PaneGeom {
         x,
         y,
@@ -33,8 +34,8 @@ fn geom(x: usize, y: usize, cols: usize, rows: usize) -> PaneGeom {
     }
 }
 
-struct Surface {
-    panes: Vec<TerminalPane>,
+pub(super) struct Surface {
+    pub(super) panes: Vec<TerminalPane>,
     sixel: Rc<RefCell<SixelImageStore>>,
     kitty: Rc<RefCell<KittyImageStore>>,
     links: Rc<RefCell<LinkHandler>>,
@@ -43,7 +44,7 @@ struct Surface {
 }
 
 impl Surface {
-    fn new(geometries: &[PaneGeom]) -> Self {
+    pub(super) fn new(geometries: &[PaneGeom]) -> Self {
         let mut surface = Self {
             panes: vec![],
             sixel: Rc::new(RefCell::new(SixelImageStore::default())),
@@ -80,25 +81,43 @@ impl Surface {
         surface
     }
 
-    fn frame(&mut self, full: bool, graphics: bool) -> String {
+    pub(super) fn output(&self, clients: &[ClientId], graphics: bool) -> Output {
         let mut output = Output::new(
             self.sixel.clone(),
             self.cell.clone(),
             true,
             true,
             self.kitty.clone(),
-            Rc::new(RefCell::new(HashMap::from([(CLIENT, graphics)]))),
+            Rc::new(RefCell::new(
+                clients.iter().map(|client| (*client, graphics)).collect(),
+            )),
             self.host_state.clone(),
             Rc::new(RefCell::new(HashMap::new())),
             Rc::new(RefCell::new(HashMap::new())),
         );
-        output.add_clients(&HashSet::from([CLIENT]), self.links.clone(), None);
+        output.add_clients(&clients.iter().copied().collect(), self.links.clone(), None);
+        output
+    }
+
+    fn frame(&mut self, full: bool, graphics: bool) -> String {
+        let mut output = self.output(&[CLIENT], graphics);
         for pane in &mut self.panes {
             if full {
                 pane.render_full_viewport();
                 pane.set_should_render(true);
             }
-            if let Some((text, raw, sixel, kitty)) = pane.render(Some(CLIENT)).unwrap() {
+            if let Some((mut text, raw, mut sixel, mut kitty)) = pane.render(Some(CLIENT)).unwrap()
+            {
+                if let Some(view) = pane.client_view(CLIENT) {
+                    let bounds = CellRect {
+                        x: pane.get_content_x(),
+                        y: pane.get_content_y(),
+                        cols: view.frame_size.0,
+                        rows: view.frame_size.1,
+                    };
+                    let cell = *self.cell.borrow();
+                    pan_to_rect(&mut text, &mut sixel, &mut kitty, bounds, view.frame, cell);
+                }
                 output
                     .add_character_chunks_to_client(CLIENT, text, None)
                     .unwrap();
@@ -120,7 +139,7 @@ impl Surface {
     }
 }
 
-fn cells(pane: &mut TerminalPane) -> Vec<Vec<TerminalCharacter>> {
+pub(super) fn cells(pane: &mut TerminalPane) -> Vec<Vec<TerminalCharacter>> {
     pane.grid.render_full_viewport();
     pane.grid
         .read_changes(0, 0)
@@ -911,11 +930,7 @@ fn density_output_and_cursor_stay_inside_the_visible_rectangle() {
             .map(|row| row.iter().map(|c| c.character).collect::<String>())
             .collect()
     };
-    let cursors = |pane: &TerminalPane| {
-        let shown = pane.cursor_coordinates().is_some();
-        assert_eq!(Pane::cursor_coordinates(pane, None).is_some(), shown);
-        shown
-    };
+    let cursors = |pane: &TerminalPane| Pane::cursor_coordinates(pane, Some(CLIENT)).is_some();
     // Twelve columns and six rows behind a window of six by three.
     for y in 1..=6 {
         let line = format!("\x1b[{y};1H{y}bcdefghijkl");
@@ -944,6 +959,7 @@ fn density_output_and_cursor_stay_inside_the_visible_rectangle() {
     for (position, shown) in [("3;6", true), ("3;7", false), ("4;6", false)] {
         surface.panes[0].handle_pty_bytes(format!("\x1b[{position}H").into_bytes());
         assert_eq!(cursors(&surface.panes[0]), shown, "{position}");
+        assert!(Pane::cursor_coordinates(&surface.panes[0], None).is_some());
     }
 
     // An image reaching past both edges is cut to the pane, in the viewers' cells.

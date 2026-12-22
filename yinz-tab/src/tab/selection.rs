@@ -295,17 +295,32 @@ impl Tab {
         passthrough_pane_id: Option<PaneId>,
         local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
+        let mut released = None;
         if let Some(button) = MouseButton::transition(event) {
-            // Host Alt gestures consume releases before terminal dispatch.
-            if event.event_type == MouseEventType::Release
-                && event.alt
-                && passthrough_pane_id.is_none()
-            {
+            if event.event_type != MouseEventType::Release {
+                self.terminal_mouse_presses.remove(&(client_id, button));
+            } else if event.alt && passthrough_pane_id.is_none() {
+                // Host Alt gestures consume releases before terminal dispatch.
                 self.release_terminal_mouse(client_id, button)?;
             } else {
-                self.terminal_mouse_presses.remove(&(client_id, button));
+                released = Some(button);
             }
         }
+        let result = self.dispatch_grid_mouse(event, client_id, passthrough_pane_id, local);
+        // The press is known until its release has been reported.
+        if let Some(button) = released {
+            self.terminal_mouse_presses.remove(&(client_id, button));
+        }
+        result
+    }
+
+    fn dispatch_grid_mouse(
+        &mut self,
+        event: &MouseEvent,
+        client_id: ClientId,
+        passthrough_pane_id: Option<PaneId>,
+        local: Option<(PaneId, Position)>,
+    ) -> Result<MouseEffect> {
         // A drag belongs to the pane it started in, across a pane-tab bar as across a toast.
         // The bar would otherwise take its motion and release, and the release with it would
         // leave the drag open.

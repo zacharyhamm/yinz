@@ -787,6 +787,10 @@ pub fn action_of_kind(tc: &hegel::TestCase, kind: ActionKind) -> Action {
             direction: directions(tc),
         },
         ActionKind::SwapTextSelectionEnds => Action::SwapTextSelectionEnds,
+        ActionKind::PanPane => Action::PanPane {
+            direction: directions(tc),
+        },
+        ActionKind::FollowPaneCursor => Action::FollowPaneCursor,
         ActionKind::MoveNotificationSelection => Action::MoveNotificationSelection {
             direction: directions(tc),
         },

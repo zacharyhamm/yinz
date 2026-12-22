@@ -312,9 +312,6 @@ impl ScreenInstruction {
             | I::TerminalPixelDimensions(client, _)
             | I::PaneMetrics(client, _)
             | I::PaneMouse(client, _)
-            | I::SetPaneCompact {
-                client_id: client, ..
-            }
             | I::PaneTextSize(client, _)
             | I::TopRowCutout(client, _)
             | I::TerminalBackgroundColor(client, _)
@@ -481,6 +478,8 @@ impl ScreenInstruction {
             | I::CopyLastCommandOutput(..)
             | I::MoveTextSelection(..)
             | I::SwapTextSelectionEnds(..)
+            | I::PanPane(..)
+            | I::FollowPaneCursor(..)
             | I::MoveNotificationSelection(..)
             | I::ActivateNotification(..)
             | I::ActivateLastNotification(..)

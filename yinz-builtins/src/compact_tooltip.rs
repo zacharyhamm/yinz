@@ -109,6 +109,8 @@ impl<'a> BindingAction<'a> {
             } => "New pane",
             NewPane { .. } => "Split right/down",
             Search { .. } => "Search",
+            PanPane { .. } => "Pan pane",
+            FollowPaneCursor => "Follow cursor",
             MovePaneToPreviousTabGroup | MovePaneToNextTabGroup => "Move pane to adjacent group",
             BreakPaneLeft | BreakPaneRight => "Break pane to adjacent tab",
             GoToPreviousTab | GoToNextTab => "Move tab focus",
@@ -311,6 +313,8 @@ fn predicates(mode: InputMode) -> Vec<Predicate> {
             P::Kind(Kind::PageScrollUp),
             P::Mode(EnterSearch),
             P::Kind(Kind::EditScrollback),
+            P::Kind(Kind::PanPane),
+            P::Kind(Kind::FollowPaneCursor),
         ],
         Search => vec![
             P::Mode(EnterSearch),
@@ -326,6 +330,8 @@ fn predicates(mode: InputMode) -> Vec<Predicate> {
             P::SearchOption(SearchOption::CaseSensitivity),
             P::SearchOption(SearchOption::Wrap),
             P::SearchOption(SearchOption::WholeWord),
+            P::Kind(Kind::PanPane),
+            P::Kind(Kind::FollowPaneCursor),
         ],
         Select => directed(Kind::MoveTextSelection)
             .into_iter()

@@ -87,6 +87,7 @@ macro_rules! parse_kdl_action_arguments {
                 "EditScrollback" => Ok(Action::EditScrollback { ansi: false }),
                 "ScrollUp" => Ok(Action::ScrollUp),
                 "SwapTextSelectionEnds" => Ok(Action::SwapTextSelectionEnds),
+                "FollowPaneCursor" => Ok(Action::FollowPaneCursor),
                 "ActivateNotification" => Ok(Action::ActivateNotification),
                 "ActivateLastNotification" => Ok(Action::ActivateLastNotification),
                 "ReturnFromNotification" => Ok(Action::ReturnFromNotification),

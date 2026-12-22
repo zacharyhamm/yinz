@@ -1563,8 +1563,7 @@ The last compact cell had visible mask coverage and mapped back to itself.
 The neighboring text and divider stayed fixed. Returning to scale 1 restored
 the original pixels and hits. The feasibility tests use synthetic pane grids.
 The section on compact panes below describes how a pane's own grid is sent, drawn
-and hit. A shell can be sized by a compact cell in the server. Showing that grid
-to a viewer, and panning it, remain separate work.
+and hit, and how viewers with less room pan across a shell sized by a compact cell.
 
 Keep frames, dividers and overlays in base cells. Bound effective raster
 sizes to 4–512 px. Use `derive_metrics`, which rounds the M advance and
@@ -1630,15 +1629,15 @@ row and column the pointer projects to, which can be outside the grid.
 #### Compact panes (#928)
 
 A window can show one pane with smaller text while its frame, the other panes and
-every other client stay as they are. Plugin panes support this: the plugin renders
-each viewer at that viewer's own size (#925). A shell, whose grid every viewer
-shares, needs pan first (#923). Its entry has no flag 2, and the shortcut below zooms
-the window.
+every other client stay as they are. Every tiled pane supports this. A plugin renders
+each viewer at that viewer's own size (#925). A shell's grid is shared, so the choice
+also sizes the shell for every viewer, as described under
+[shared geometry and input](#shared-geometry-and-input).
 
 **Defaults.** [`plugin_text_sizes`](PLUGINS.md#default-text-size) sets the size a
 plugin's panes start with. The screen matches entries by the identity the plugin host
 gives the plugin, so a pane becomes compact once that and the plugin directories are
-known.
+known. Shells start with normal text.
 
 **Choosing.** `PaneTextSize` (Normal, Compact or Reset) applies to the pane the
 client has focused when the server reaches the message, in order with its keys and
@@ -1664,6 +1663,8 @@ its content rectangle otherwise:
   plugin's default;
 - the pane is tiled and its content is drawn (not suppressed, behind a fullscreen
   neighbour, a collapsed stack member or an inactive pane tab);
+- the pane shows its own content to that client, not the guest session modal or the
+  message of a pane tab that is loading;
 - its content has no Kitty, placeholder or Sixel images;
 - it is not under the display cutout of the window, whose hidden columns are
   measured in normal cells;
@@ -1686,9 +1687,10 @@ resize can leave in flight, and states the size again.
 part of an unshared plugin's last compact frame, because the plugin's instance leaves
 too. A shared plugin is drawn again for them at the normal size.
 
-**The frame.** The frame always has complete cells for the pane: the top left part
-of the compact grid that fits, without splitting a wide character. Other clients,
-watchers and ANSI output use only this. The frame's cursor is hidden when the pane's
+**The frame.** The frame always has complete cells for the pane: the part of the
+compact grid that fits, without splitting a wide character. For a shell it is the
+part of the client's view around the cursor. For a plugin pane it is the top left
+part. Watchers of the client see this part and cannot pan. The frame's cursor is hidden when the pane's
 cursor is outside that part, and the pane's entry has the cursor in either case. A
 change confined to rows or columns outside it still sends a frame.
 
@@ -1707,11 +1709,8 @@ do not end that grid, such as a toast's.
 
 #### Shared geometry and input
 
-Resize ownership (#922) is implemented in the server but disabled: no client,
-key or command sends its internal request, `ScreenInstruction::SetPaneCompact`.
-Keep it that way until smaller viewers can pan. The #923 decisions agree with
-the Yinz Agenda proposal as supplied on 2026-12-21 and describe future
-behavior.
+One viewer's compact cell can make a shell's grid larger than the pane. Every
+viewer shares that grid, and each sees its own part of it.
 
 - **Resize ownership (#922).** A terminal pane keeps its frame and sizes its
   emulator grid, PTY grid and PTY pixels together from one viewer's compact
@@ -1721,33 +1720,45 @@ behavior.
   - A request counts while its viewer is attached, interactive and viewing the
     pane's tab, has negotiated `PANE_GRIDS`, and has measured a compact cell
     smaller than its normal one. The earliest such request owns the size and
-    keeps it. Focus, repeated requests and other viewers' pixel reports cannot
+    keeps it. A shell has ordinary sizing while it floats. Focus, repeated requests and other viewers' pixel reports cannot
     take it.
   - When the owner resets, detaches, withdraws or changes tabs, the earliest
     remaining request takes over, otherwise ordinary sizing returns. A detached
     viewer's requests are forgotten. The last size stays while nobody views
     the tab. Each server instruction gives the process one final size.
-  - Every viewer gets the same output, cropped at the frame's top-left along
-    with its images. A cursor outside the frame is hidden. The server
-    answers CSI 14t and 16t for a compact pane itself, from its PTY pixels.
+  - Every viewer gets the same output, cropped to its own view along with its
+    images. The server answers CSI 14t and 16t for a compact pane itself, from its PTY pixels.
   - Widening the window by one base column still sends `TerminalResize`. The
     server reflows the tab using per-axis minima across its interactive viewers.
-- **Pan and cursor (#923).** Render the live grid once and crop per
-  recipient before composition, including ANSI, Yinz inside Kitty and
-  native viewers at different densities. For each attachment and pane,
-  clamp each offset to zero through `max(0, logical - visible)` on that
-  axis, including after resize. Follow the cursor by default. Manual pan
-  in any of four directions holds until follow resumes. Hide an offscreen
-  cursor. Repaint on pan even without PTY output, leaving scrollback, PTY
-  size and other viewers unchanged. Clear offsets on detach or pane removal.
-- **Input (#923).** Give overlays first refusal. Subtract the displayed
-  content origin, reject frames and padding, divide by local cell size
-  with floor rounding, then add the pan offsets. Use that mapping for
-  mouse, drag selection and copy, preserving wide glyph boundaries. In
-  the 96 PPI example at 1×, an 80 × 24 view of 106 × 30 panned to column
-  26, row 6 hides a cursor at (0, 0). Local (79, 23) reaches (105, 29),
-  zero based. A click at the exclusive right edge has no cell. Resuming
-  follow brings the cursor back into view.
+- **Pan and cursor (#923).** The shared grid is rendered once and cropped for each
+  recipient: ANSI clients, Yinz inside Kitty and native windows with different
+  compact cells.
+  - Each attachment has one view of each shell. Its offset stays between zero and
+    `max(0, logical - visible)` on each axis, also after a resize.
+  - The view follows the cursor by default, moving no further than it must.
+    `PanPane "Left"`, `"Right"`, `"Up"` or `"Down"` moves it by half a view and
+    holds it there. `FollowPaneCursor` returns it to the cursor. A cursor outside
+    the view is hidden.
+  - In Scroll and Search modes `,` and `.` pan left and right, `;` and `'` pan up
+    and down, and `v` follows the cursor. The keys act on the focused shell and do
+    nothing where the whole grid is in view.
+  - A pan repaints the pane for that viewer alone. It needs no output from the
+    program and leaves the scrollback, the PTY size and other viewers unchanged.
+  - A view lasts across tab switches and ends with the attachment or the pane. It
+    is not saved.
+  - A viewer whose own compact grid is larger than the shared one sees blanks at
+    the right and bottom.
+  - A wide character cut by the edge of the view shows as a blank. Images are cut
+    at the same cell.
+  - A floating shell pans too, if its grid is larger than its frame.
+- **Input (#923).** Overlays have first refusal. The pointer's cell in the view plus
+  the view's offset is the cell in the shared grid, for mouse reports, selection,
+  copy, links and the context menu. In the 96 PPI example at 1×, an 80 × 24 view of
+  106 × 30 panned to column 26, row 6 hides a cursor at (0, 0). Local (79, 23)
+  reaches (105, 29), zero based. A click at the exclusive right edge has no cell.
+  A press on blanks beside the shared grid does nothing. A drag that began on a
+  cell and is released there ends on the last cell. Copying a wide character that
+  the edge cuts takes all of it.
 
 ### Graphics composition
 
@@ -1755,7 +1766,7 @@ Kitty placements and Sixel slices follow the scene the client sees. When a pane
 moves or resizes, its images arrive at the new anchors and the old ones are
 taken down. A hidden pane's placements are retired and come back when it shows
 again. Its Sixel cells are painted over by whatever covers them. The server
-crops each chunk to its source pane's full content rectangle using the cell
+crops each chunk to the recipient's view of its source pane using the cell
 size that produced the chunk. It omits empty crops and anchors outside the
 recipient's grid. Anchors share the client's presentation offset. The viewer
 uses its own cell size for the final crop to the visible pane rectangle.

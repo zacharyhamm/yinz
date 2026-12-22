@@ -197,6 +197,30 @@ impl Selection {
         start.line.get() <= row && end.line.get() >= row
     }
 
+    /// The columns [`Self::contains`] accepts on `row`, cut at `end`. `None` when there are none.
+    pub(crate) fn columns_in_row(&self, row: usize, end: usize) -> Option<Range<usize>> {
+        if !self.contains_row(row) {
+            return None;
+        }
+        let row = row as isize;
+        let Selection {
+            start: first,
+            end: last,
+            ..
+        } = self.sorted();
+        let from = if first.line.get() == row {
+            first.column.get()
+        } else {
+            0
+        };
+        let to = if last.line.get() == row {
+            last.column.get().min(end)
+        } else {
+            end
+        };
+        (from < to).then_some(from..to)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.start == self.end
     }

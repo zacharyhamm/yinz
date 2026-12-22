@@ -1583,6 +1583,76 @@ fn preset_rebind_moves_and_clears_secondary_shortcuts_and_notification_guards() 
     }
 }
 
+/// The pan keys are bare, as is every letter of a family whose modifier is cleared.
+#[test]
+fn preset_rebind_secondary_changes_leave_the_pan_keys_alone() {
+    let pan = [
+        (
+            ",",
+            Action::PanPane {
+                direction: Direction::Left,
+            },
+        ),
+        (
+            ".",
+            Action::PanPane {
+                direction: Direction::Right,
+            },
+        ),
+        (
+            ";",
+            Action::PanPane {
+                direction: Direction::Up,
+            },
+        ),
+        (
+            "'",
+            Action::PanPane {
+                direction: Direction::Down,
+            },
+        ),
+        ("v", Action::FollowPaneCursor),
+    ];
+    let secondaries = [
+        None,
+        Some(Ctrl),
+        Some(Alt),
+        Some(KeyModifier::Shift),
+        Some(Super),
+    ];
+    let mut applied = 0;
+    for from in secondaries {
+        for to in secondaries.into_iter().filter(|to| *to != from) {
+            let mut config = parsed_preset(Preset::Default, from.as_slice());
+            let mut draft = RebindDraft::default();
+            open_preset(&mut draft, &config, Preset::Default, from.as_slice());
+            for modifier in from.into_iter().chain(to) {
+                draft.toggle_modifier(ModifierField::Secondary, modifier);
+            }
+            match plan(&draft, &config.keybinds) {
+                Ok(_) => {
+                    replay(&mut draft, &mut config);
+                    applied += 1;
+                },
+                Err(conflict) => {
+                    let conflict = format!("{conflict:?}");
+                    assert!(
+                        !conflict.contains("PanPane") && !conflict.contains("FollowPaneCursor"),
+                        "{from:?} to {to:?}: {conflict}"
+                    );
+                },
+            }
+            for mode in [InputMode::Scroll, InputMode::Search] {
+                for (chord, action) in &pan {
+                    assert_binding(&config.keybinds, mode, chord, Some(action.clone()));
+                }
+            }
+        }
+    }
+    // The rest move onto the primary's Ctrl keys or the Shift keys of Resize.
+    assert_eq!(applied, 12);
+}
+
 #[test]
 fn preset_rebind_restores_notification_only_secondary_after_clear() {
     let mut config = parsed_preset(Preset::UnlockFirst, &[Alt]);

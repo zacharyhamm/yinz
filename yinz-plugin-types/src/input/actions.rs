@@ -238,6 +238,14 @@ pub enum Action {
     /// Swap the anchor and the moving end of the active text selection, so that subsequent
     /// `MoveTextSelection`s move what used to be the anchor.
     SwapTextSelectionEnds,
+    /// Move this client's view of the focused pane by half of what it shows, when another
+    /// client's text size makes the pane's grid larger than this client can see at once. The
+    /// view stays there until `FollowPaneCursor`.
+    PanPane {
+        direction: Direction,
+    },
+    /// Let this client's view of the focused pane follow the cursor again.
+    FollowPaneCursor,
     /// Move the selection in the notification browser (`Notifications` mode). Only `Up` and
     /// `Down` move it; `Left` and `Right` are accepted and do nothing.
     MoveNotificationSelection {

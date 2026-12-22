@@ -646,6 +646,23 @@ pub fn route_action_with_key_origin(
                 ))
                 .with_context(err_context)?;
         },
+        Action::PanPane { direction } => {
+            senders
+                .send_to_screen(ScreenInstruction::PanPane(
+                    direction,
+                    client_id,
+                    Some(NotificationEnd::new(completion_tx)),
+                ))
+                .with_context(err_context)?;
+        },
+        Action::FollowPaneCursor => {
+            senders
+                .send_to_screen(ScreenInstruction::FollowPaneCursor(
+                    client_id,
+                    Some(NotificationEnd::new(completion_tx)),
+                ))
+                .with_context(err_context)?;
+        },
         Action::MoveNotificationSelection { direction } => {
             senders
                 .send_to_screen(ScreenInstruction::MoveNotificationSelection(

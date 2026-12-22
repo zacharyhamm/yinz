@@ -526,6 +526,31 @@
         {
           "additionalProperties": false,
           "properties": {
+            "PanPane": {
+              "additionalProperties": false,
+              "properties": {
+                "direction": {
+                  "$ref": "#/definitions/Direction"
+                }
+              },
+              "required": [
+                "direction"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "PanPane"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "FollowPaneCursor",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "MoveNotificationSelection": {
               "additionalProperties": false,
               "properties": {
@@ -22864,6 +22889,31 @@
         },
         {
           "const": "SwapTextSelectionEnds",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "PanPane": {
+              "additionalProperties": false,
+              "properties": {
+                "direction": {
+                  "$ref": "#/definitions/Direction"
+                }
+              },
+              "required": [
+                "direction"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "PanPane"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "FollowPaneCursor",
           "type": "string"
         },
         {

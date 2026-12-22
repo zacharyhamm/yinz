@@ -36,9 +36,14 @@ pub(super) fn legacy_preset(source: &str) -> String {
             "",
         );
     }
+    // They also predate tab groups and panning a pane.
     let mut source = source
         .split_inclusive('\n')
-        .filter(|line| !line.contains("TabGroup"))
+        .filter(|line| {
+            !["TabGroup", "PanPane", "FollowPaneCursor"]
+                .iter()
+                .any(|action| line.contains(action))
+        })
         .collect::<String>()
         .replace("GoToTabInGroup", "GoToTab");
     // The recordings bound duplicate-agent with `LaunchOrFocusPlugin`; see

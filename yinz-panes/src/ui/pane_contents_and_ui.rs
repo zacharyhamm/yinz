@@ -1,6 +1,6 @@
-use crate::output::{crop_to_rect, CharacterChunk, Output};
-use crate::pane::{Pane, RenderedPane};
-use crate::panes::terminal_character::AnsiCode;
+use crate::output::{crop_to_rect, pad_to_rect, pan_to_rect, CharacterChunk, Output, PanePass};
+use crate::pane::{ClientView, Pane, RenderedPane};
+use crate::panes::terminal_character::{AnsiCode, EMPTY_TERMINAL_CHARACTER};
 use crate::panes::PaneId;
 use crate::ui::boundaries::Boundaries;
 use crate::ui::damage::CellRect;
@@ -149,57 +149,61 @@ impl<'a> PaneContentsAndUi<'a> {
     ) -> Result<()> {
         let err_context = "failed to render pane contents to multiple clients";
 
-        // here we drop the fake cursors so that their lines will be updated
-        // and we can clear them from the UI below
-        drop(
-            self.pane
-                .terminal_mut()
-                .and_then(|term| term.drain_fake_cursors()),
-        );
-
         let clients: Vec<ClientId> = clients.collect();
-        if let Some(rendered) = self.pane.render(None).context(err_context)? {
-            if self
+        // A replay shows what the client's own pass drew, so it neither moves nor records views.
+        let replay = self.output.pane_pass == PanePass::Replay;
+        let mut stale: Vec<ClientId> = clients
+            .iter()
+            .copied()
+            .filter(|client| !replay && self.pane.client_view_is_stale(*client))
+            .collect();
+        // With no damage in the shared grid, only the clients whose view changed are drawn.
+        // Draining the fake cursors would damage their rows for everyone, so they stay for the
+        // next ordinary render to clear.
+        let only_views_changed = !stale.is_empty() && !self.pane.should_render();
+        let drawn = if only_views_changed {
+            stale.clone()
+        } else {
+            clients.clone()
+        };
+        if !only_views_changed {
+            self.drain_fake_cursors();
+            // When everyone needs the whole grid, the one full render below is enough.
+            if stale.len() < clients.len()
+                && let Some(rendered) = self.pane.render(None).context(err_context)?
+            {
+                let whole = self.covers_grid(&rendered);
+                let recipients: Vec<_> = clients
+                    .iter()
+                    .copied()
+                    .filter(|client| whole || !stale.contains(client))
+                    .collect();
+                self.add_grid_contents(rendered, &recipients, whole, &stale)
+                    .context(err_context)?;
+                if whole {
+                    stale.clear();
+                }
+            }
+        }
+        if !stale.is_empty() {
+            // Watchers replay the last render of the client they follow, so its rows must not be
+            // replaced by a render that client did not get.
+            let kept_replay = self
                 .output
                 .pane_change_client
-                .is_some_and(|client| clients.contains(&client))
-                && rendered_anything(&rendered)
-            {
-                self.output.rendered_pane_contents.insert(self.pane.pid());
+                .filter(|followed| !stale.contains(followed))
+                .and_then(|_| self.pane.take_rendered_lines());
+            self.pane.set_should_render(true);
+            if let Some(terminal) = self.pane.terminal_mut() {
+                terminal.render_whole_grid();
             }
-            let (character_chunks, raw_vte_output, sixel_image_chunks, kitty_image_chunks) =
-                rendered;
-            self.output
-                .add_character_chunks_to_multiple_clients(
-                    character_chunks,
-                    clients.iter().copied(),
-                    self.z_index,
-                )
-                .context(err_context)?;
-            self.output.add_sixel_image_chunks_to_multiple_clients(
-                self.pane.pid(),
-                sixel_image_chunks,
-                clients.iter().copied(),
-                self.z_index,
-            );
-            self.output.add_kitty_image_chunks_to_multiple_clients(
-                self.pane.pid(),
-                kitty_image_chunks,
-                clients.iter().copied(),
-                self.z_index,
-            );
-            if let Some(raw_vte_output) = raw_vte_output
-                && !raw_vte_output.is_empty()
-            {
-                self.output.add_post_vte_instruction_to_multiple_clients(
-                    clients.iter().copied(),
-                    &format!(
-                        "\u{1b}[{};{}H\u{1b}[m{}",
-                        self.pane.y() + 1,
-                        self.pane.render_geom().x + 1,
-                        raw_vte_output
-                    ),
-                );
+            let rendered = self.pane.render(None);
+            if let Some(kept_replay) = kept_replay {
+                self.pane.restore_rendered_lines(kept_replay);
+            }
+            if let Some(rendered) = rendered.context(err_context)? {
+                self.add_grid_contents(rendered, &stale, true, &stale)
+                    .context(err_context)?;
             }
         }
         if let Some(tabs) = self
@@ -209,7 +213,7 @@ impl<'a> PaneContentsAndUi<'a> {
             && self.pane.get_content_y() > self.pane.y()
             && self.pane.get_content_rows() > 0
         {
-            for client in clients.iter().copied() {
+            for client in drawn.iter().copied() {
                 let characters = crate::pane_tabs::render_bar(
                     tabs,
                     self.pane.pane_tabs_view(client),
@@ -233,9 +237,150 @@ impl<'a> PaneContentsAndUi<'a> {
         }
         // Clear old cursor cells with the contents above before painting new cursors.
         // Structured cells obey chunk order just like the ANSI output does.
-        for client in clients {
+        for client in drawn {
             self.render_fake_cursor_if_needed(client)
                 .context(err_context)?;
+        }
+        Ok(())
+    }
+    /// Drop the fake cursors so that their lines are rendered again, without them. Only a pass
+    /// that reaches every client may: another would clear them for its own client alone.
+    fn drain_fake_cursors(&mut self) {
+        if self.output.pane_pass == PanePass::Everyone {
+            drop(
+                self.pane
+                    .terminal_mut()
+                    .and_then(|term| term.drain_fake_cursors()),
+            );
+        }
+    }
+    /// Whether a render holds every row of the shared grid, not only its changed ones.
+    fn covers_grid(&self, (text, ..): &RenderedPane) -> bool {
+        let rows: HashSet<_> = text.iter().map(|chunk| chunk.y).collect();
+        rows.len() >= self.pane.logical_size().1
+    }
+    /// Hand one render of the shared grid to `clients`, each the part it sees. `whole` renders
+    /// complete every view; the `stale` clients among them hold other rows than a row shift
+    /// expects.
+    fn add_grid_contents(
+        &mut self,
+        rendered: RenderedPane,
+        clients: &[ClientId],
+        whole: bool,
+        stale: &[ClientId],
+    ) -> Result<()> {
+        if self
+            .output
+            .pane_change_client
+            .is_some_and(|client| clients.contains(&client))
+            && rendered_anything(&rendered)
+        {
+            self.output.rendered_pane_contents.insert(self.pane.pid());
+        }
+        let (shared, separate): (Vec<ClientId>, Vec<ClientId>) =
+            clients.iter().copied().partition(|client| {
+                !stale.contains(client) && self.pane.client_view(*client).is_none()
+            });
+        for client in separate {
+            let mut rendered = rendered.clone();
+            for chunk in &mut rendered.0 {
+                chunk.row_shift = None;
+            }
+            let rendered = match self.pane.client_view(client) {
+                Some(view) => self.crop_to_view(client, view, rendered, whole),
+                None => rendered,
+            };
+            self.add_rendered_contents(rendered, &[client])?;
+            if whole && self.output.pane_pass != PanePass::Replay {
+                self.pane.record_client_paint(client, true);
+            }
+        }
+        if !shared.is_empty() {
+            self.add_rendered_contents(rendered, &shared)?;
+        }
+        Ok(())
+    }
+    /// The part of a grid render that `client`'s frame shows. The part its own grid shows goes
+    /// to the output here.
+    fn crop_to_view(
+        &mut self,
+        client: ClientId,
+        view: ClientView,
+        (mut text, raw_vte_output, mut sixel, mut kitty): RenderedPane,
+        whole: bool,
+    ) -> RenderedPane {
+        let cell = self.output.character_cell_size();
+        let content = CellRect {
+            x: self.pane.get_content_x(),
+            y: self.pane.get_content_y(),
+            cols: view.frame_size.0,
+            rows: view.frame_size.1,
+        };
+        if let Some(own) = view.own {
+            let mut local = text.clone();
+            let bounds = CellRect {
+                cols: own.size.0,
+                rows: own.size.1,
+                ..content
+            };
+            // Images are drawn on the frame alone; a pane that has any gets no own grid.
+            let (mut no_sixel, mut no_kitty) = (vec![], vec![]);
+            pan_to_rect(
+                &mut local,
+                &mut no_sixel,
+                &mut no_kitty,
+                bounds,
+                own.offset,
+                cell,
+            );
+            // The client shows its grid once every cell was written, blanks included.
+            pad_to_rect(&mut local, bounds, view.logical, whole);
+            self.output.add_pane_local_content(
+                client,
+                self.pane.pid(),
+                (content.x, content.y),
+                local,
+            );
+        }
+        pan_to_rect(&mut text, &mut sixel, &mut kitty, content, view.frame, cell);
+        (text, raw_vte_output, sixel, kitty)
+    }
+    fn add_rendered_contents(
+        &mut self,
+        (character_chunks, raw_vte_output, sixel_image_chunks, kitty_image_chunks): RenderedPane,
+        clients: &[ClientId],
+    ) -> Result<()> {
+        self.output
+            .add_character_chunks_to_multiple_clients(
+                character_chunks,
+                clients.iter().copied(),
+                self.z_index,
+            )
+            .context("failed to add pane text")?;
+        self.output.add_sixel_image_chunks_to_multiple_clients(
+            self.pane.pid(),
+            sixel_image_chunks,
+            clients.iter().copied(),
+            self.z_index,
+        );
+        self.output.add_kitty_image_chunks_to_multiple_clients(
+            self.pane.pid(),
+            kitty_image_chunks,
+            clients.iter().copied(),
+            self.z_index,
+        );
+        if let Some(raw_vte_output) = raw_vte_output
+            && !raw_vte_output.is_empty()
+        {
+            self.output.add_post_vte_instruction_to_multiple_clients(
+                clients.iter().copied(),
+                &format!(
+                    "\u{1b}[{};{}H\u{1b}[m{}",
+                    self.pane.y() + 1,
+                    self.pane.render_geom().x + 1,
+                    raw_vte_output
+                ),
+            );
         }
         Ok(())
     }
@@ -324,11 +469,7 @@ impl<'a> PaneContentsAndUi<'a> {
             .is_some()
     }
     pub fn drain_pane_render_state(&mut self) {
-        drop(
-            self.pane
-                .terminal_mut()
-                .and_then(|term| term.drain_fake_cursors()),
-        );
+        self.drain_fake_cursors();
         let _ = self.pane.render(None);
     }
     pub fn render_guest_modal_for_client(&mut self, client_id: ClientId) -> Result<()> {
@@ -358,6 +499,10 @@ impl<'a> PaneContentsAndUi<'a> {
         self.output
             .add_character_chunks_to_client(client_id, chunks, self.z_index)
             .with_context(err_context)?;
+        if self.output.pane_pass != PanePass::Replay {
+            // The shell comes back whole once the modal ends.
+            self.pane.record_client_paint(client_id, false);
+        }
         Ok(())
     }
     pub fn render_fake_cursor_if_needed(&mut self, client_id: ClientId) -> Result<()> {
@@ -381,33 +526,64 @@ impl<'a> PaneContentsAndUi<'a> {
                 .color_slot(*fake_cursor_client_id)
                 .map(|slot| slot.colors(self.style.colors.multiplayer_user_colors))
             {
-                let cursor_is_visible = self
+                let Some(cells) = self
                     .pane
-                    .cursor_coordinates(Some(*fake_cursor_client_id))
-                    .and_then(|(x, y, is_visible)| {
-                        if is_visible {
-                            Some(self.output.cursor_is_visible(
-                                self.pane.render_geom().x + x,
-                                self.pane.y() + y,
-                                self.z_index,
-                                // the client being drawn for, not the one whose cursor this is:
-                                // the menu that could hide it is the viewer's own
-                                client_id,
-                            ))
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(false);
-                if cursor_is_visible
+                    .terminal()
+                    .map(|term| term.fake_cursor_cells(client_id, *fake_cursor_client_id))
+                else {
+                    return Ok(());
+                };
+                let (x, y) = (self.pane.get_content_x(), self.pane.get_content_y());
+                let frame = cells.frame.filter(|cell| {
+                    self.output.cursor_is_visible(
+                        x + cell.0,
+                        y + cell.1,
+                        self.z_index,
+                        // the client being drawn for, not the one whose cursor this is:
+                        // the menu that could hide it is the viewer's own
+                        client_id,
+                    )
+                });
+                if (frame.is_some() || cells.own.is_some())
                     && let Some(cursor) = self
                         .pane
                         .terminal_mut()
                         .and_then(|term| term.render_fake_cursor(colors.0, colors.1))
                 {
-                    self.output
-                        .add_character_chunks_to_client(client_id, vec![cursor], self.z_index)
-                        .context("failed to render multiplayer cursor")?;
+                    let at = |cell: (usize, usize), columns: usize| {
+                        let mut cursor = cursor.clone();
+                        (cursor.x, cursor.y) = (x + cell.0, y + cell.1);
+                        if cell.0 + cursor.width() > columns {
+                            // The view's edge cuts this glyph, so it is blank there.
+                            for character in &mut cursor.terminal_characters {
+                                let styles = character.styles.clone();
+                                *character = EMPTY_TERMINAL_CHARACTER;
+                                character.styles = styles;
+                            }
+                        }
+                        vec![cursor]
+                    };
+                    // The window clips its own grid to what it shows, so what covers the frame's
+                    // cursor does not matter there.
+                    if let Some(cell) = cells.own
+                        && let Some((columns, _)) = self.pane.client_grid_size(client_id)
+                    {
+                        self.output.add_pane_local_content(
+                            client_id,
+                            self.pane.pid(),
+                            (x, y),
+                            at(cell, columns),
+                        );
+                    }
+                    if let Some(cell) = frame {
+                        self.output
+                            .add_character_chunks_to_client(
+                                client_id,
+                                at(cell, self.pane.get_content_columns()),
+                                self.z_index,
+                            )
+                            .context("failed to render multiplayer cursor")?;
+                    }
                 }
             }
         }

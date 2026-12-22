@@ -2220,6 +2220,7 @@ impl TryFrom<yinz_types::input::actions::Action>
             FocusPluginPaneWithIdAction,
             FocusPreviousPaneAction,
             FocusTerminalPaneWithIdAction,
+            FollowPaneCursorAction,
             GoToNextTabAction,
             GoToPreviousTabAction,
             GoToTabAction,
@@ -2269,6 +2270,7 @@ impl TryFrom<yinz_types::input::actions::Action>
             PageScrollDownByPaneIdAction,
             PageScrollUpAction,
             PageScrollUpByPaneIdAction,
+            PanPaneAction,
             PaneIdWithPlugin,
             PaneNameInputAction,
             PasteAction,
@@ -2551,6 +2553,14 @@ impl TryFrom<yinz_types::input::actions::Action>
             },
             yinz_types::input::actions::Action::SwapTextSelectionEnds => {
                 ActionType::SwapTextSelectionEnds(SwapTextSelectionEndsAction {})
+            },
+            yinz_types::input::actions::Action::PanPane { direction } => {
+                ActionType::PanPane(PanPaneAction {
+                    direction: direction_to_proto_i32(direction),
+                })
+            },
+            yinz_types::input::actions::Action::FollowPaneCursor => {
+                ActionType::FollowPaneCursor(FollowPaneCursorAction {})
             },
             yinz_types::input::actions::Action::MoveNotificationSelection { direction } => {
                 ActionType::MoveNotificationSelection(MoveNotificationSelectionAction {
@@ -3706,6 +3716,12 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
             },
             ActionType::SwapTextSelectionEnds(_) => {
                 Ok(yinz_types::input::actions::Action::SwapTextSelectionEnds)
+            },
+            ActionType::PanPane(action) => Ok(yinz_types::input::actions::Action::PanPane {
+                direction: proto_i32_to_direction(action.direction)?,
+            }),
+            ActionType::FollowPaneCursor(_) => {
+                Ok(yinz_types::input::actions::Action::FollowPaneCursor)
             },
             ActionType::MoveNotificationSelection(action) => Ok(
                 yinz_types::input::actions::Action::MoveNotificationSelection {

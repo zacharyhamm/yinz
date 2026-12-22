@@ -1,0 +1,276 @@
+//! Input to a shell whose grid is larger than its pane, at the cells the client sees.
+use super::*;
+use crate::output::{native_clip, PaneGridInputs};
+use yinz_types::geometry::Direction;
+use yinz_types::structured_render::{CellDensity, PaneMetrics};
+
+const CLIENT: ClientId = TEST_TAB_CLIENT;
+const SHELL: PaneId = PaneId::Terminal(TerminalId::new(1));
+const SIZE: Size = Size { cols: 41, rows: 12 };
+/// The shell fills the tab. Its content starts below and beside a frame of one cell.
+const VIEW: (usize, usize) = (39, 10);
+const GRID: (usize, usize) = (78, 20);
+const DENSITY: CellDensity = CellDensity {
+    normal: (8, 16),
+    compact: (4, 8),
+};
+
+type Writes = Receiver<(PtyWriteInstruction, ErrorContext)>;
+
+/// A shell twice the size of its pane each way, showing `lines` from its first row, and what is
+/// written to its process.
+fn shell(lines: &[&str]) -> (Tab, Writes) {
+    let (sender, writes) = channels::unbounded();
+    let mut tab = create_new_tab_with_mock_pty_writer(
+        SIZE,
+        ModeInfo::default(),
+        SenderWithContext::new(sender),
+    );
+    tab.set_pane_density(SHELL, Some(DENSITY)).unwrap();
+    let pane = tab.get_pane_with_id(SHELL).unwrap();
+    assert_eq!((pane.get_content_columns(), pane.get_content_rows()), VIEW);
+    assert_eq!(pane.logical_size(), GRID);
+    print(&mut tab, &format!("\x1b[?7l{}\x1b[H", lines.join("\r\n")));
+    pass(&mut tab, None);
+    (tab, writes)
+}
+
+fn print(tab: &mut Tab, bytes: &str) {
+    tab.handle_pty_bytes(TerminalId::new(1), bytes.as_bytes().to_vec())
+        .unwrap();
+}
+
+/// One whole render for `CLIENT`, with compact text in the shell if it measured a compact cell.
+/// Returns the rows of the shell's content in the frame.
+fn pass(tab: &mut Tab, compact: Option<(u16, u16)>) -> Vec<String> {
+    let mut output = Output::default();
+    if let Some(compact) = compact {
+        let inputs = PaneGridInputs {
+            metrics: PaneMetrics {
+                epoch: 1,
+                revision: 1,
+                normal: DENSITY.normal,
+                compact,
+            },
+            clip: native_clip(SIZE, None),
+            compact: HashSet::from([SHELL]),
+        };
+        output.set_pane_grid_inputs(HashMap::from([(CLIENT, inputs)]), true);
+    }
+    tab.set_force_render();
+    tab.render(&mut output, None).unwrap();
+    let frames = output.serialize().unwrap();
+    // Each line starts with its number, and the frame takes the first row and column.
+    take_snapshot(&frames[&CLIENT], SIZE.rows, SIZE.cols, Palette::default())
+        .lines()
+        .skip(1)
+        .take(VIEW.1)
+        .map(|line| {
+            let (_, row) = line.split_once("): ").unwrap();
+            row.chars().skip(1).take(VIEW.0).collect()
+        })
+        .collect()
+}
+
+fn pan(tab: &mut Tab, directions: &[Direction]) {
+    for direction in directions {
+        assert!(tab.pan_active_pane(*direction, CLIENT));
+    }
+}
+
+/// The outer position of a cell of the shell's content rect.
+fn outer((x, y): (usize, usize)) -> Position {
+    Position::new(y as i32 + 1, x as u16 + 1)
+}
+
+fn drag(tab: &mut Tab, from: (usize, usize), to: (usize, usize)) -> Option<String> {
+    for event in [
+        MouseEvent::new_left_press_event(outer(from)),
+        MouseEvent::new_left_motion_event(outer(to)),
+        MouseEvent::new_left_release_event(outer(to)),
+    ] {
+        tab.handle_mouse_event(&event, CLIENT).unwrap();
+    }
+    tab.get_pane_with_id(SHELL)
+        .unwrap()
+        .get_selected_text(CLIENT)
+}
+
+fn written(writes: &Writes) -> String {
+    writes
+        .try_iter()
+        .filter_map(|(write, _)| match write {
+            PtyWriteInstruction::Write(bytes, ..) => Some(String::from_utf8(bytes).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_client_reaches_both_far_edges_and_returns_to_the_cursor() {
+    let (mut tab, _writes) = shell(&[]);
+    print(&mut tab, "\x1b[1;1HFIRST\x1b[20;75HLAST\x1b[H");
+    assert!(pass(&mut tab, None)[0].starts_with("FIRST"));
+    pan(
+        &mut tab,
+        &[
+            Direction::Right,
+            Direction::Right,
+            Direction::Right,
+            Direction::Down,
+            Direction::Down,
+        ],
+    );
+    let shown = pass(&mut tab, None);
+    assert!(shown[9].ends_with("LAST"), "{shown:?}");
+    assert_eq!(tab.get_active_terminal_cursor_position(CLIENT), None);
+    assert!(!tab.pan_active_pane(Direction::Down, CLIENT));
+    assert!(tab.follow_cursor_in_active_pane(CLIENT));
+    assert!(pass(&mut tab, None)[0].starts_with("FIRST"));
+    assert!(tab.get_active_terminal_cursor_position(CLIENT).is_some());
+}
+
+#[test]
+fn a_drag_in_a_panned_view_selects_what_is_under_it() {
+    let filler = "x".repeat(18);
+    // The wide glyph is on columns 18 and 19, so the edge at 19 cuts it.
+    let line = format!("{filler}界word and more");
+    let (mut tab, _writes) = shell(&["above", &line]);
+    pan(&mut tab, &[Direction::Right]);
+    let shown = pass(&mut tab, None);
+    assert!(shown[1].starts_with(" word and more"), "{shown:?}");
+    assert_eq!(drag(&mut tab, (1, 1), (5, 1)).as_deref(), Some("word"));
+    // A selection that goes on from the row above takes the cut glyph whole.
+    let expected = format!("\n{filler}界word");
+    assert_eq!(drag(&mut tab, (0, 0), (5, 1)), Some(expected.clone()));
+    // A pan changes what is shown, not what is selected.
+    pan(&mut tab, &[Direction::Left]);
+    let pane = tab.get_pane_with_id(SHELL).unwrap();
+    assert_eq!(pane.get_selected_text(CLIENT), Some(expected));
+}
+
+#[test]
+fn a_drag_over_a_glyph_cut_by_the_right_edge_copies_it_whole() {
+    // On columns 38 and 39, and the view ends after 38.
+    let line = format!("{}abcd界", "x".repeat(34));
+    let (mut tab, _writes) = shell(&[&line]);
+    let shown = pass(&mut tab, None);
+    assert!(shown[0].ends_with("abcd "), "{shown:?}");
+    assert_eq!(drag(&mut tab, (34, 0), (39, 0)).as_deref(), Some("abcd界"));
+}
+
+#[test]
+fn a_click_and_a_wheel_step_report_the_cell_in_the_shared_grid() {
+    let (mut tab, writes) = shell(&[]);
+    print(&mut tab, "\x1b[?1003h\x1b[?1006h");
+    pan(&mut tab, &[Direction::Right, Direction::Down]);
+    let at = outer((4, 2));
+    for (event, reported) in [
+        (MouseEvent::new_left_press_event(at), "\x1b[<0;24;8M"),
+        (MouseEvent::new_left_release_event(at), "\x1b[<0;24;8m"),
+        (MouseEvent::new_buttonless_motion(at), "\x1b[<35;24;8M"),
+        (MouseEvent::new_scroll_up_event(at), "\x1b[<64;24;8M"),
+    ] {
+        written(&writes);
+        tab.handle_mouse_event(&event, CLIENT).unwrap();
+        assert_eq!(written(&writes), reported, "{event:?}");
+    }
+}
+
+#[test]
+fn a_context_menu_names_the_cell_in_the_shared_grid() {
+    let (mut tab, _writes) = shell(&[]);
+    tab.update_context_menu_on_right_click(true);
+    pan(&mut tab, &[Direction::Right, Direction::Down]);
+    let press = MouseEvent::new_right_press_event(outer((3, 2)));
+    let menu = tab.handle_mouse_event(&press, CLIENT).unwrap();
+    let menu = menu.open_context_menu.unwrap();
+    assert_eq!(menu.click_in_pane, (22, 7));
+    // The menu itself opens where the pointer is.
+    assert_eq!(menu.click, (4, 3));
+}
+
+/// A viewer whose compact cell is smaller than the shell's has room beside the shared grid.
+#[test]
+fn a_press_on_the_padding_is_not_the_programs() {
+    let (mut tab, writes) = shell(&["text"]);
+    let quarter = Some((2, 4));
+    pass(&mut tab, quarter);
+    let pane = tab.get_pane_with_id(SHELL).unwrap();
+    assert_eq!(
+        pane.client_grid_size(CLIENT),
+        Some((VIEW.0 * 4, VIEW.1 * 4))
+    );
+    let send = |tab: &mut Tab, event: fn(Position) -> MouseEvent, (x, y): (i32, i32)| {
+        let local = Some((SHELL, Position::new(y, x as u16)));
+        let at = outer(((x / 4) as usize, (y / 4) as usize));
+        tab.handle_grid_mouse(&event(at), CLIENT, None, local)
+            .unwrap();
+        written(&writes)
+    };
+    let outside = (GRID.0 as i32 + 9, GRID.1 as i32 + 5);
+    let press = MouseEvent::new_left_press_event;
+    let motion = MouseEvent::new_left_motion_event;
+    let release = MouseEvent::new_left_release_event;
+    // Without mouse reporting it starts no selection.
+    send(&mut tab, press, outside);
+    assert!(tab.selecting_with_mouse_in_pane.is_empty());
+    send(&mut tab, release, outside);
+
+    print(&mut tab, "\x1b[?1003h\x1b[?1006h");
+    assert_eq!(send(&mut tab, press, outside), "");
+    assert_eq!(send(&mut tab, release, outside), "");
+    assert_eq!(
+        send(&mut tab, MouseEvent::new_buttonless_motion, outside),
+        ""
+    );
+    // A drag that began on a cell ends on the last one.
+    assert_eq!(send(&mut tab, press, (77, 3)), "\x1b[<0;78;4M");
+    assert_eq!(send(&mut tab, motion, outside), "\x1b[<32;78;20M");
+    assert_eq!(send(&mut tab, release, outside), "\x1b[<0;78;20m");
+}
+
+/// A pane tab that is still loading shows its message in the frame, so the shell's own grid, which
+/// would hide it, goes until the shell is back.
+#[test]
+fn a_loading_pane_tab_withdraws_the_own_grid() {
+    use yinz_types::pane_tabs::*;
+    let (mut tab, _writes) = shell(&["text"]);
+    let layout = PaneTabsLayout {
+        active: 0,
+        tabs: ["Conversation", "Overview"]
+            .map(|label| PaneTabDescriptor {
+                metadata: Default::default(),
+                label: label.into(),
+                location: "yinz:fixture-plugin-for-tests".into(),
+                initial_cwd: None,
+                configuration: BTreeMap::new(),
+            })
+            .to_vec(),
+    };
+    let info = tab.mount_pane_tabs(SHELL, layout, 0, CLIENT).unwrap();
+    // One row of the content went to the tab bar.
+    let own = Some((VIEW.0 * 4 / 3, (VIEW.1 - 1) * 4 / 3));
+    let compact = Some((6, 12));
+    let grid_size = |tab: &Tab| {
+        let pane = tab.get_pane_with_id(SHELL).unwrap();
+        pane.client_grid_size(CLIENT)
+    };
+    pass(&mut tab, compact);
+    assert_eq!(grid_size(&tab), own);
+    pan(&mut tab, &[Direction::Right]);
+    pass(&mut tab, compact);
+    let held = tab.get_pane_with_id(SHELL).unwrap().client_view(CLIENT);
+
+    tab.select_pane_tab(info.id, 1, CLIENT).unwrap();
+    let shown = pass(&mut tab, compact).join("\n");
+    assert!(shown.contains("Loading Overview"), "{shown}");
+    assert_eq!(grid_size(&tab), None);
+    assert!(!tab.pan_active_pane(Direction::Left, CLIENT));
+
+    tab.select_pane_tab(info.id, 0, CLIENT).unwrap();
+    let shown = pass(&mut tab, compact).join("\n");
+    assert!(!shown.contains("Loading"), "{shown}");
+    let pane = tab.get_pane_with_id(SHELL).unwrap();
+    assert_eq!(pane.client_view(CLIENT), held);
+}

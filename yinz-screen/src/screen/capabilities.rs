@@ -449,14 +449,9 @@ impl Screen {
         Ok(())
     }
 
-    /// Whether a client can choose this pane's text size. The plugin host lays a plugin out
-    /// for each client. A shell has one size for all of them.
-    pub(super) fn supports_text_size(&self, pane: PaneId) -> bool {
-        matches!(pane, PaneId::Plugin(_))
-    }
-
-    /// Apply a window's text size choice to the pane it has focused now, like a key. The router
-    /// keeps one client's input in order, so the choice follows any focus change made before it.
+    /// Apply a window's text size choice to the pane it has focused now, like a key. For a shell
+    /// it also asks to size the shell by the window's compact cell. The router keeps one client's
+    /// input in order, so the choice follows any focus change made before it.
     pub(super) fn choose_pane_text_size(
         &mut self,
         client: ClientId,
@@ -473,7 +468,6 @@ impl Screen {
                 tab.get_active_pane_id(client)
                     .filter(|id| tab.get_tiled_pane_ids().contains(id))
             })
-            .filter(|pane| self.supports_text_size(*pane))
         else {
             return Ok(());
         };
@@ -482,13 +476,17 @@ impl Screen {
             PaneTextSize::Compact => Some(ChosenTextSize::Compact),
             PaneTextSize::Reset => None,
         };
-        if self
+        let Some(changed) = self
             .core
             .native_render_clients
             .get_mut(&client)
             .filter(|state| state.agreement.features & caps::PANE_GRIDS != 0)
-            .is_some_and(|state| state.set_text_size(pane, choice))
-        {
+            .map(|state| state.set_text_size(pane, choice))
+        else {
+            return Ok(());
+        };
+        self.request_shell_density(client, pane, choice == Some(ChosenTextSize::Compact));
+        if changed {
             self.render().context("render a pane's new text size")?;
         }
         Ok(())
@@ -512,7 +510,6 @@ impl Screen {
                         clip: native_clip(size, presentation),
                         compact: state
                             .compact_panes()
-                            .filter(|pane| self.supports_text_size(*pane))
                             .chain(
                                 defaults
                                     .iter()

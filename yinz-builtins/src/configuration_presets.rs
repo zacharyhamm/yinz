@@ -309,6 +309,11 @@ keybinds clear-defaults=true {{
         bind "[" {{ ScrollToPreviousPrompt; }}
         bind "]" {{ ScrollToNextPrompt; }}
         bind "m" {{ SelectCommandAtScrollPosition; }}
+        bind "," {{ PanPane "Left"; }}
+        bind "." {{ PanPane "Right"; }}
+        bind ";" {{ PanPane "Up"; }}
+        bind "'" {{ PanPane "Down"; }}
+        bind "v" {{ FollowPaneCursor; }}
         bind "c" {{ CopyLastCommandOutput; SwitchToMode "Locked"; }}
     }}
     search {{
@@ -327,6 +332,11 @@ keybinds clear-defaults=true {{
         bind "[" {{ ScrollToPreviousPrompt; }}
         bind "]" {{ ScrollToNextPrompt; }}
         bind "m" {{ SelectCommandAtScrollPosition; }}
+        bind "," {{ PanPane "Left"; }}
+        bind "." {{ PanPane "Right"; }}
+        bind ";" {{ PanPane "Up"; }}
+        bind "'" {{ PanPane "Down"; }}
+        bind "v" {{ FollowPaneCursor; }}
     }}
     entersearch {{
         bind "Ctrl c" "Esc" {{ SwitchToMode "Scroll"; }}
@@ -649,6 +659,11 @@ keybinds clear-defaults=true {{
 {scroll_navigation}        bind "[" {{ ScrollToPreviousPrompt; }}
         bind "]" {{ ScrollToNextPrompt; }}
         bind "m" {{ SelectCommandAtScrollPosition; }}
+        bind "," {{ PanPane "Left"; }}
+        bind "." {{ PanPane "Right"; }}
+        bind ";" {{ PanPane "Up"; }}
+        bind "'" {{ PanPane "Down"; }}
+        bind "v" {{ FollowPaneCursor; }}
         bind "c" {{ CopyLastCommandOutput; SwitchToMode "Normal"; }}
     }}
     search {{
@@ -665,6 +680,11 @@ keybinds clear-defaults=true {{
         bind "[" {{ ScrollToPreviousPrompt; }}
         bind "]" {{ ScrollToNextPrompt; }}
         bind "m" {{ SelectCommandAtScrollPosition; }}
+        bind "," {{ PanPane "Left"; }}
+        bind "." {{ PanPane "Right"; }}
+        bind ";" {{ PanPane "Up"; }}
+        bind "'" {{ PanPane "Down"; }}
+        bind "v" {{ FollowPaneCursor; }}
     }}
     entersearch {{
         bind "Ctrl c" "Esc" {{ SwitchToMode "Scroll"; }}

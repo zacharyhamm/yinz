@@ -1,8 +1,9 @@
 mod migration;
+mod view;
 use crate::output::{CharacterChunk, KittyImageChunk, SixelImageChunk};
 use crate::pane::{
-    AdjustedInput, GuestChoiceIndicator, Pane, PaneGeometry, TerminalPaneIo, TerminalPaneOps,
-    TextAroundPosition, TiledGridPane,
+    AdjustedInput, ClientView, FakeCursorCells, GuestChoiceIndicator, Pane, PaneGeometry,
+    TerminalPaneIo, TerminalPaneOps, TextAroundPosition, TiledGridPane,
 };
 use crate::panes::kitty_graphics::{KittyApcInterceptor, KittyHostSupport, Piece};
 use crate::panes::selection::Selection;
@@ -51,7 +52,6 @@ use {
     yinz_types::input::layout::Run,
 };
 
-use crate::ui::damage::CellRect;
 use crate::ui::pane_boundaries_frame::{FrameParams, PaneFrame};
 
 pub const SELECTION_SCROLL_INTERVAL_MS: u64 = 10;
@@ -248,6 +248,8 @@ pub struct TerminalPane {
     /// Set while a viewer's compact cell sizes the grid. Session state: never saved or moved
     /// to another session.
     density: Option<CellDensity>,
+    /// What each client sees of the grid. A client without an entry sees its first cells.
+    views: HashMap<ClientId, view::View>,
     /// The cell ordinary panes share, which the grid returns to without a density.
     shared_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     pane_tabs: Option<yinz_types::pane_tabs::PaneTabsInfo>,
@@ -1514,6 +1516,12 @@ impl TerminalPaneOps for TerminalPane {
         }
         cursor_chunk
     }
+    fn render_whole_grid(&mut self) {
+        self.grid.render_full_viewport();
+    }
+    fn fake_cursor_cells(&self, viewer: ClientId, owner: ClientId) -> FakeCursorCells {
+        self.cursor_cells_of(viewer, owner)
+    }
     fn drain_fake_cursors(&mut self) -> Option<HashSet<(usize, usize)>> {
         if !self.fake_cursor_locations.is_empty() {
             for (y, _x) in &self.fake_cursor_locations {
@@ -1696,20 +1704,62 @@ impl Pane for TerminalPane {
     }
     fn cursor_coordinates(&self, client_id: Option<ClientId>) -> Option<(usize, usize, bool)> {
         // (x, y, is_visible)
-        if let Some(client_id) = client_id
-            && self.guest_modal.contains_key(&client_id)
-        {
-            return None;
-        }
-        if self.pane_tabs.as_ref().is_some_and(|tabs| {
-            tabs.tabs[tabs.active].pane_id() != Some(PaneId::Terminal(self.pid))
-        }) {
+        if self.shows_tab_placeholder() || client_id.is_some_and(|client| self.frame_only(client)) {
             return None;
         }
         let Offset { top, left, .. } = self.content_offset;
         let top = top + self.content_header_rows();
-        self.cursor_coordinates()
-            .map(|(x, y, is_visible)| (x + left, y + top, is_visible))
+        match client_id {
+            Some(client) => self.frame_cursor(client),
+            // The cell in the shared grid, which can lie outside the content rect.
+            None => self.cursor_coordinates(),
+        }
+        .map(|(x, y, is_visible)| (x + left, y + top, is_visible))
+    }
+    fn set_client_grid_size(&mut self, client: ClientId, size: Option<(usize, usize)>) -> bool {
+        // The pass that calls this repaints the client itself, because its last paint no longer
+        // matches its view. Marking the pane would resend rows to everyone else.
+        self.set_own_grid(client, size)
+    }
+    fn client_grid_size(&self, client: ClientId) -> Option<(usize, usize)> {
+        self.own_grid(client)
+    }
+    fn clients_with_grid_size(&self) -> Vec<ClientId> {
+        self.views
+            .keys()
+            .copied()
+            .filter(|client| self.own_grid(*client).is_some())
+            .collect()
+    }
+    fn client_grid_has_images(&self, _client: ClientId) -> bool {
+        self.grid.has_images()
+    }
+    fn client_grid_cursor(&self, client: ClientId) -> Option<(usize, usize)> {
+        self.own_grid_cursor(client)
+    }
+    fn client_sees_frame_only(&self, client: ClientId) -> bool {
+        self.frame_only(client)
+    }
+    fn refresh_client_view(&mut self, client: ClientId) {
+        self.refresh_view(client);
+    }
+    fn pan_client_view(&mut self, client: ClientId, direction: Direction) -> bool {
+        self.pan_view(client, direction)
+    }
+    fn follow_cursor_for_client(&mut self, client: ClientId) -> bool {
+        self.resume_follow(client)
+    }
+    fn forget_client_view(&mut self, client: ClientId) {
+        self.views.remove(&client);
+    }
+    fn client_view(&self, client: ClientId) -> Option<ClientView> {
+        self.view_of(client)
+    }
+    fn client_view_is_stale(&self, client: ClientId) -> bool {
+        self.view_is_stale(client)
+    }
+    fn record_client_paint(&mut self, client: ClientId, shell: bool) {
+        self.record_painted_view(client, shell);
     }
     fn is_mid_frame(&self) -> bool {
         self.grid.is_mid_frame()
@@ -1725,6 +1775,7 @@ impl Pane for TerminalPane {
         self.guest_modal.remove(&client_id);
         self.guest_choice_indicators.remove(&client_id);
         self.pending_agent_escape_clients.remove(&client_id);
+        self.views.remove(&client_id);
         self.clear_pane_frame_color_override(Some(client_id));
     }
     fn prepare_content_replay(&mut self, _client_id: ClientId) {
@@ -1785,12 +1836,13 @@ impl Pane for TerminalPane {
             if rows < 1 || columns < 1 {
                 return Ok(None);
             }
-            let cropped = self.logical_size() != (columns, rows);
             match self.grid.render(content_x, content_y, &self.style) {
                 Ok(rendered_assets) => {
                     let mut rendered_assets = rendered_assets;
-                    if let Some(tabs) = &self.pane_tabs
-                        && tabs.tabs[tabs.active].pane_id() != Some(PaneId::Terminal(self.pid))
+                    if let Some(tabs) = self
+                        .pane_tabs
+                        .as_ref()
+                        .filter(|_| self.shows_tab_placeholder())
                     {
                         let message = match &tabs.tabs[tabs.active].state {
                             yinz_types::pane_tabs::PaneTabLoadState::Failed(error) => {
@@ -1819,21 +1871,6 @@ impl Pane for TerminalPane {
                                 content_y + row,
                             ));
                         }
-                    }
-                    if cropped && let Some((text, _, sixel, kitty)) = &mut rendered_assets {
-                        crate::output::crop_to_rect(
-                            text,
-                            sixel,
-                            kitty,
-                            CellRect {
-                                x: content_x,
-                                y: content_y,
-                                cols: columns,
-                                rows,
-                            },
-                            // Viewers draw this output with the shared cell, not the grid's.
-                            *self.shared_cell_size.borrow(),
-                        );
                     }
                     self.set_should_render(false);
                     Ok(rendered_assets)
@@ -2681,6 +2718,7 @@ impl TerminalPane {
             max_content_width: 0,
             render_width: None,
             density: None,
+            views: HashMap::new(),
             shared_cell_size: environment.character_cell_size.clone(),
             metadata: Default::default(),
             pane_tabs: None,
@@ -2758,17 +2796,14 @@ impl TerminalPane {
     pub fn read_buffer_as_lines(&self) -> Vec<Vec<TerminalCharacter>> {
         self.grid.as_character_lines()
     }
+    /// The cursor's cell in the shared grid. A client may not see it: see `frame_cursor`.
     pub fn cursor_coordinates(&self) -> Option<(usize, usize, bool)> {
         // (x, y, is_visible)
         if self.get_content_rows() < 1 || self.get_content_columns() < 1 {
             // do not render cursor if there's no room for it
             return None;
         }
-        let visible = (self.get_content_columns(), self.get_content_rows());
-        let cropped = self.logical_size() != visible;
-        self.grid
-            .cursor_coordinates()
-            .filter(|(x, y, _)| !cropped || (*x < visible.0 && *y < visible.1))
+        self.grid.cursor_coordinates()
     }
     fn render_first_run_banner(&mut self) {
         let (columns, rows) = self.logical_size();
@@ -2944,6 +2979,10 @@ mod grid_tests;
 #[cfg(test)]
 #[path = "./unit/search_in_pane_tests.rs"]
 mod search_tests;
+
+#[cfg(test)]
+#[path = "./unit/pane_pan.rs"]
+mod pane_pan;
 
 #[cfg(test)]
 #[path = "./unit/render_pipeline_tests.rs"]

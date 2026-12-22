@@ -2147,6 +2147,25 @@ impl Tab {
             }
         }
     }
+    /// Client ids are reused, and a departed client that watchers still follow keeps its pane
+    /// state. Its successor must not inherit where it had panned to.
+    pub fn forget_client_views(&mut self, client_id: ClientId) {
+        for pane_id in self.get_all_pane_ids() {
+            if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
+                pane.forget_client_view(client_id);
+            }
+        }
+    }
+    /// Move the client's view of its focused pane. Returns whether it moved.
+    pub fn pan_active_pane(&mut self, direction: Direction, client_id: ClientId) -> bool {
+        self.get_active_pane_or_floating_pane_mut(client_id)
+            .is_some_and(|pane| pane.pan_client_view(client_id, direction))
+    }
+    /// Return the client's view of its focused pane to the cursor. Returns whether it moved.
+    pub fn follow_cursor_in_active_pane(&mut self, client_id: ClientId) -> bool {
+        self.get_active_pane_or_floating_pane_mut(client_id)
+            .is_some_and(|pane| pane.follow_cursor_for_client(client_id))
+    }
     pub fn clear_guest_modal_for_client_on_all_panes(&mut self, client_id: ClientId) {
         for pane_id in self.get_all_pane_ids() {
             self.clear_guest_modal_on_pane(pane_id, client_id);
@@ -2989,6 +3008,11 @@ impl Tab {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Whether a floating or overlay pane has this id. Those have no compact grid.
+    pub fn pane_floats(&self, pane_id: PaneId) -> bool {
+        self.floating_panes.panes_contain(&pane_id) || self.overlay_panes.panes_contain(&pane_id)
     }
 
     /// Size one terminal's grid and PTY by `density`, leaving its frame and neighbours alone.

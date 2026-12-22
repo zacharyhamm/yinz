@@ -103,6 +103,11 @@ keybinds {
         bind "[" { ScrollToPreviousPrompt; }
         bind "]" { ScrollToNextPrompt; }
         bind "m" { SelectCommandAtScrollPosition; }
+        bind "," { PanPane "Left"; }
+        bind "." { PanPane "Right"; }
+        bind ";" { PanPane "Up"; }
+        bind "'" { PanPane "Down"; }
+        bind "v" { FollowPaneCursor; }
         bind "c" { CopyLastCommandOutput; SwitchToMode "Normal"; }
         // uncomment this and adjust key if using copy_on_select=false
         // bind "Alt c" { Copy; }
@@ -119,6 +124,11 @@ keybinds {
         bind "[" { ScrollToPreviousPrompt; }
         bind "]" { ScrollToNextPrompt; }
         bind "m" { SelectCommandAtScrollPosition; }
+        bind "," { PanPane "Left"; }
+        bind "." { PanPane "Right"; }
+        bind ";" { PanPane "Up"; }
+        bind "'" { PanPane "Down"; }
+        bind "v" { FollowPaneCursor; }
         bind "n" { Search "down"; }
         bind "p" { Search "up"; }
         bind "c" { SearchToggleOption "CaseSensitivity"; }

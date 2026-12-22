@@ -482,6 +482,11 @@ pub trait TerminalPaneOps: TerminalPaneIo {
         cursor_color: PaletteColor,
         text_color: PaletteColor,
     ) -> Option<CharacterChunk>;
+    /// Have the next render hold the whole grid, for clients whose view of it changed. Frames
+    /// stay as they are.
+    fn render_whole_grid(&mut self);
+    /// Where `viewer` sees the cursor of `owner`, another client focused on this pane.
+    fn fake_cursor_cells(&self, viewer: ClientId, owner: ClientId) -> FakeCursorCells;
     fn drain_fake_cursors(&mut self) -> Option<HashSet<(usize, usize)>>;
     fn web_terminal_frame(
         &mut self,
@@ -611,6 +616,8 @@ pub trait Pane: TiledGridPane {
     /// Seed layout contents before the pane's process or plugin produces output.
     fn set_initial_contents(&mut self, contents: &str);
     /// Returns the cursor position relative to `render_geom` and whether it is visible.
+    /// For a client it is `None` outside the part of the grid that client's frame shows. Without
+    /// a client it is the cell in the shared grid, past the content rect if the grid is larger.
     /// The position is returned unconditionally (as long as the cursor is within
     /// bounds) so that the host terminal can position the cursor for IME even
     /// when the app has hidden it. The bool is true when the cursor is visible.
@@ -646,6 +653,56 @@ pub trait Pane: TiledGridPane {
     /// Chunks that replace part of the content rect's crop of an independent grid.
     fn cropped_content_overlay(&self, _client: ClientId) -> Vec<CharacterChunk> {
         vec![]
+    }
+    /// Whether what `client` sees here is drawn in the frame alone, in place of the shell: the
+    /// guest session modal or the message of a loading pane tab. An own grid would hide it.
+    fn client_sees_frame_only(&self, _client: ClientId) -> bool {
+        false
+    }
+    /// Settle which part of a shared grid `client` sees, before a pass draws it.
+    fn refresh_client_view(&mut self, _client: ClientId) {}
+    /// Move `client`'s view of a shared grid and hold it there. Returns whether it moved.
+    fn pan_client_view(&mut self, _client: ClientId, _direction: Direction) -> bool {
+        false
+    }
+    /// Let `client`'s view follow the cursor again. Returns whether it moved.
+    fn follow_cursor_for_client(&mut self, _client: ClientId) -> bool {
+        false
+    }
+    /// Start `client`'s view from scratch, for an id that now belongs to another attachment.
+    fn forget_client_view(&mut self, _client: ClientId) {}
+    /// The part of a shared grid `client` sees, or `None` when its frame shows all of it.
+    fn client_view(&self, _client: ClientId) -> Option<ClientView> {
+        None
+    }
+    /// Whether `client`'s last complete paint showed another part of the shared grid.
+    fn client_view_is_stale(&self, _client: ClientId) -> bool {
+        false
+    }
+    /// Remember what `client` was just painted with: its view, or without `shell` something that
+    /// stands in for the shell.
+    fn record_client_paint(&mut self, _client: ClientId, _shell: bool) {}
+    /// The grid cell at `position` for `client`: a cell of its own grid if `in_own_grid`, else
+    /// of the content rect. Positions outside either map to the cells beyond the view.
+    fn grid_position(&self, client: ClientId, position: Position, in_own_grid: bool) -> Position {
+        let Some(view) = self.client_view(client) else {
+            return position;
+        };
+        let (x, y) = match view.own.filter(|_| in_own_grid) {
+            Some(own) => own.offset,
+            None => view.frame,
+        };
+        let mut position = position;
+        position.change_column(position.column() + x);
+        position.change_line(position.line() + y as isize);
+        position
+    }
+    /// Whether `position`, from [`Self::grid_position`], is in the blanks that fill a view
+    /// larger than the grid.
+    fn is_past_grid(&self, client: ClientId, position: &Position) -> bool {
+        self.client_view(client).is_some_and(|view| {
+            position.column() >= view.logical.0 || position.line() >= view.logical.1 as isize
+        })
     }
     fn is_mid_frame(&self) -> bool {
         false
@@ -928,6 +985,33 @@ pub trait Pane: TiledGridPane {
         get_full_scrollback: bool,
         max_scrollback_lines: Option<usize>,
     ) -> PaneContents;
+}
+
+/// The part of a shared terminal grid one client sees. Two equal views show the same cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientView {
+    /// The client's own compact grid. The frame beneath it is `frame`.
+    pub own: Option<OwnGridView>,
+    /// The first grid cell in the content rect.
+    pub frame: (usize, usize),
+    pub frame_size: (usize, usize),
+    /// The size of the shared grid.
+    pub logical: (usize, usize),
+    /// A loading pane tab's message stands in for the shell.
+    pub placeholder: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnGridView {
+    pub offset: (usize, usize),
+    pub size: (usize, usize),
+}
+
+/// Another client's cursor in what one viewer sees, relative to the content's first cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FakeCursorCells {
+    pub frame: Option<(usize, usize)>,
+    pub own: Option<(usize, usize)>,
 }
 
 /// What a terminal pane can say about the cell under a pointer. Both fields are independently

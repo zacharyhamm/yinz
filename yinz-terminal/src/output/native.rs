@@ -819,6 +819,27 @@ impl CharacterChunk {
         self.terminal_characters = visible;
     }
 
+    /// Cut this chunk before column `start`, on the same boundaries as [`Self::crop_columns`].
+    /// The visible rest of a cut glyph becomes blanks with that glyph's background.
+    pub(super) fn crop_columns_before(&mut self, start: usize) {
+        let layout = native_layout(self, usize::MAX, 0);
+        let mut visible = Vec::new();
+        for unit in &layout.units {
+            let cells = &layout.cells[unit.start..unit.end];
+            if unit.column >= start {
+                visible.extend_from_slice(cells);
+                continue;
+            }
+            let end = unit.column + cells.iter().map(TerminalCharacter::width).sum::<usize>();
+            let background = cells[0].styles.background;
+            let mut pad = EMPTY_TERMINAL_CHARACTER;
+            pad.styles.update(|styles| styles.background = background);
+            visible.extend(std::iter::repeat_n(pad, end.saturating_sub(start)));
+        }
+        self.x = start;
+        self.terminal_characters = visible;
+    }
+
     pub(crate) fn clip_provisional_columns(
         &mut self,
         columns: &std::ops::Range<usize>,

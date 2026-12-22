@@ -108,6 +108,8 @@ impl ScreenInstruction {
             | Self::CopyLastCommandOutput(..)
             | Self::MoveTextSelection(..)
             | Self::SwapTextSelectionEnds(..)
+            | Self::PanPane(..)
+            | Self::FollowPaneCursor(..)
             | Self::MoveNotificationSelection(..)
             | Self::ActivateNotification(..)
             | Self::ActivateLastNotification(..)
@@ -155,7 +157,6 @@ impl ScreenInstruction {
             | Self::TerminalPixelDimensions(..)
             | Self::PaneMetrics(..)
             | Self::PaneMouse(..)
-            | Self::SetPaneCompact { .. }
             | Self::PaneTextSize(..)
             | Self::TopRowCutout(..)
             | Self::TerminalBackgroundColor(..)
