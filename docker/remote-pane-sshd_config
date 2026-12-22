@@ -28,5 +28,9 @@ PermitUserEnvironment no
 ClientAliveInterval 0
 TCPKeepAlive no
 
+# All host connections share Toxiproxy's address. Tests that read the banner and
+# hang up would otherwise get that address, and so every later test, refused.
+PerSourcePenalties no
+
 LogLevel VERBOSE
 Subsystem sftp internal-sftp
