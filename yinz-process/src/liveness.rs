@@ -12,23 +12,58 @@ pub fn has_exited(pid: u32) -> Result<bool> {
         Err(error) => Err(error).context("inspect process liveness"),
         Ok(()) => Ok(true),
     };
-    let zombie_probe = || {
-        let pid = sysinfo::Pid::from_u32(pid);
-        let mut system = sysinfo::System::new();
-        system.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::Some(&[pid]),
-            true,
-            sysinfo::ProcessRefreshKind::nothing(),
-        );
-        system
-            .process(pid)
-            .map(|process| is_terminated(process.status()))
+    observe_exit(signal_probe, || terminated(raw))
+}
+
+/// Whether the process has terminated and only waits to be reaped, or `None` when it could not
+/// be read.
+#[cfg(not(target_os = "macos"))]
+fn terminated(pid: i32) -> Option<bool> {
+    let id = sysinfo::Pid::from_u32(pid.cast_unsigned());
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[id]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    let terminated = is_terminated(system.process(id)?.status());
+    // Linux also shows a process as a zombie when only its main thread has exited. The main
+    // thread stays listed until the process is reaped, so any second entry is a live thread.
+    #[cfg(target_os = "linux")]
+    if terminated {
+        let threads = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .ok()?
+            .collect::<std::io::Result<Vec<_>>>()
+            .ok()?;
+        return Some(threads.len() <= 1);
+    }
+    Some(terminated)
+}
+
+/// Whether the process has terminated and only waits to be reaped, or `None` when it could not
+/// be read. sysinfo cannot tell here: XNU finds a zombie only when this query's argument is
+/// nonzero, and sysinfo passes zero.
+#[cfg(target_os = "macos")]
+fn terminated(pid: i32) -> Option<bool> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: the buffer is writable for the size passed with it.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            1,
+            info.as_mut_ptr().cast(),
+            size,
+        )
     };
-    observe_exit(signal_probe, zombie_probe)
+    // SAFETY: the kernel filled the whole structure, and zeroes are valid for it anyway.
+    (read == size).then(|| unsafe { info.assume_init() }.pbi_status == libc::SZOMB)
 }
 
 /// While its parent reaps it, a zombie is briefly `Dead` (`X`) and still
 /// accepts signal probes before it leaves the process table.
+#[cfg(not(target_os = "macos"))]
 fn is_terminated(status: sysinfo::ProcessStatus) -> bool {
     matches!(
         status,

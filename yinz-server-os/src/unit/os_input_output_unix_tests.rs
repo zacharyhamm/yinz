@@ -242,6 +242,108 @@ fn a_spawn_overlapping_rename_is_registered_before_the_new_name_is_published() {
     assert!(status.attached);
 }
 
+/// Kills the stand-in for the server that started a supervisor. PID 1 then reaps the supervisor.
+struct SupervisorParent(nix::unistd::Pid);
+
+impl Drop for SupervisorParent {
+    fn drop(&mut self) {
+        let _ = kill(self.0, Some(Signal::SIGKILL));
+    }
+}
+
+/// An adopted supervisor belongs to another process, or to init once that has exited, and either
+/// can take seconds to reap it. Here the parent never does, so the supervisor stays a zombie.
+#[test]
+fn an_adopted_supervisor_that_nobody_has_reaped_yet_confirms_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent_pid = dir.path().join("parent.pid");
+    let wrapper = dir.path().join("supervisor");
+    yinz_test_support::write_warm_script(&wrapper, &format!(
+        "YINZ_SOCKET_DIR='{}' YINZ_TEST_TERMIOS_SUPERVISOR=1 '{}' --exact os_input_output_unix::tests::termios_supervisor_entry --nocapture &\necho $$ > '{}'\nexec sleep 300 3>&-",
+        dir.path().join("sock").display(),
+        std::env::current_exe().unwrap().display(),
+        parent_pid.display(),
+    ));
+    let mut source = UnixPtyBackend::with_termios(None).unwrap();
+    source.set_session_state(SessionState::new("source".into()));
+    source.host_bin = Some(wrapper);
+    source.pty_host_enabled.store(true, Ordering::SeqCst);
+    let id = TerminalId::new(0);
+    let (_reader, child) = source
+        .spawn_terminal(
+            RunCommand {
+                command: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), "read line".into()],
+                ..Default::default()
+            },
+            Box::new(|_, _, _| {}),
+            id,
+            None,
+        )
+        .unwrap();
+    let handle = source
+        .terminal_id_to_host
+        .lock()
+        .unwrap()
+        .remove(&id)
+        .unwrap();
+    let socket = handle.control_socket.clone().unwrap();
+    let supervisor = crate::pty_host::process_pid(handle.host_pid).unwrap();
+    handle.release();
+    // The supervisor outlived its handshake, so the script's next line can still be pending.
+    let parent = yinz_test_support::Watched::new(None);
+    let observed = parent.clone();
+    let pid_file = parent_pid.clone();
+    thread::spawn(move || {
+        while observed.lock().is_none() {
+            let pid = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|pid| pid.strip_suffix('\n')?.parse().ok());
+            *observed.lock() = pid;
+            thread::park_timeout(Duration::from_millis(5));
+        }
+    });
+    let _parent = SupervisorParent(nix::unistd::Pid::from_raw(parent.wait_until(
+        "the supervisor's parent to publish its PID",
+        yinz_test_support::default_timeout(),
+        |pid| *pid,
+    )));
+
+    let mut destination = UnixPtyBackend::with_termios(None).unwrap();
+    destination.set_session_state(SessionState::new("destination".into()));
+    let adopted = destination
+        .adopt_terminal(&socket, Box::new(|_, _, _| {}))
+        .unwrap();
+    assert_eq!(adopted.child_pid, Some(child));
+    destination.begin_confirmed_pty_host_shutdown().unwrap();
+    destination.shutdown_pty_hosts();
+    destination.confirm_pty_host_shutdown().unwrap();
+    assert_eq!(
+        kill(supervisor, None),
+        Ok(()),
+        "the supervisor must still be waiting to be reaped"
+    );
+    assert!(yinz_process::liveness::has_exited(supervisor.as_raw() as u32).unwrap());
+}
+
+#[test]
+fn a_process_that_is_still_running_leaves_shutdown_unconfirmed() {
+    let backend = UnixPtyBackend::with_termios(None).unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("300")
+        .spawn()
+        .unwrap();
+    *backend.shutdown_processes.lock().unwrap() = Some(vec![ProcessId::new(child.id())]);
+    let result = backend.confirm_pty_host_shutdown();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let error = result.expect_err("a live process must stay pending");
+    assert!(
+        error.to_string().contains(&child.id().to_string()),
+        "{error:#}"
+    );
+}
+
 #[test]
 fn both_local_pane_paths_use_current_session_without_mutating_parent_environment() {
     let inherited_name = std::env::var_os("YINZ_SESSION_NAME");

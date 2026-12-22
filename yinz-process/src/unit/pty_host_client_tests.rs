@@ -605,6 +605,53 @@ fn a_supervisor_that_has_already_exited_is_reaped_immediately() {
     );
 }
 
+/// Whoever started an adopted supervisor reaps it, whenever that process gets to it. Until then
+/// it is a zombie, which still answers a null signal.
+#[test]
+fn an_adopted_supervisor_that_nobody_has_reaped_yet_counts_as_exited() {
+    let mut child = finished_child();
+    let host_pid = ProcessId::new(child.id());
+    let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+    // SAFETY: status points to writable siginfo storage and the PID belongs to our child.
+    // WNOWAIT waits for the exit and leaves the child unreaped.
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            status.as_mut_ptr(),
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(waited, 0);
+
+    let started = Instant::now();
+    reap_host(
+        HostProcess::Foreign,
+        host_pid,
+        &SupervisorId::new("abcdef012345"),
+    );
+    let elapsed = started.elapsed();
+
+    assert!(process_alive(host_pid), "the supervisor must be unreaped");
+    assert!(child.wait().expect("wait failed").success());
+    assert!(
+        elapsed < HOST_EXIT_GRACE,
+        "waited {elapsed:?} for a supervisor that had already exited"
+    );
+}
+
+#[test]
+fn an_adopted_supervisor_that_will_not_exit_is_killed() {
+    let mut child = sleeping_child();
+    reap_host(
+        HostProcess::Foreign,
+        ProcessId::new(child.id()),
+        &SupervisorId::new("abcdef012345"),
+    );
+    let status = child.wait().expect("wait failed");
+    assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+}
+
 // ---- the named socket ----
 
 /// Accepts one connection, reads one request and replies with whatever the test

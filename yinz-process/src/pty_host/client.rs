@@ -90,8 +90,8 @@ enum HostProcess {
     /// We forked it, so we can and must `waitpid` it.
     Spawned(Child),
     /// Adopted over a named socket. Not our child — `waitpid` would return
-    /// `ECHILD` — so liveness is probed with `kill(pid, 0)` and the reaping is
-    /// left to init.
+    /// `ECHILD` — so its exit is observed from outside and the reaping is left to
+    /// the process that started it, or to init once that has exited.
     Foreign,
 }
 
@@ -794,8 +794,9 @@ fn spawn_reader_thread(
 ///
 /// An *adopted* supervisor is not our child, so `waitpid` would only return
 /// `ECHILD`. It still has to be held to the same deadline, since this runs on the
-/// paths where the pane really is finished; liveness is probed with a null signal
-/// instead, and the reaping is left to init once it exits.
+/// paths where the pane really is finished. Its exit is observed from outside, and
+/// counts even while its parent, or init, has yet to reap it: a zombie still
+/// answers a null signal, and how soon it is reaped is not up to us.
 fn reap_host(host_process: HostProcess, host_pid: ProcessId, host_id: &SupervisorId) {
     let Some(pid) = super::process_pid(host_pid).to_log().ok() else {
         return;
@@ -813,8 +814,8 @@ fn reap_host(host_process: HostProcess, host_pid: ProcessId, host_id: &Superviso
                 },
             },
             HostProcess::Foreign => {
-                if kill(pid, None).is_err() {
-                    // ESRCH: it is gone, and whatever reparented it will reap it.
+                // An error leaves its state unknown, so it stays held to the deadline.
+                if matches!(crate::liveness::has_exited(host_pid.get()), Ok(true)) {
                     return;
                 }
             },

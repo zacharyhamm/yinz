@@ -518,11 +518,10 @@ impl UnixPtyBackend {
         pending.dedup();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !pending.is_empty() {
-            pending.retain(|pid| {
-                crate::pty_host::process_pid(*pid)
-                    .map(|pid| nix::sys::signal::kill(pid, None) != Err(nix::errno::Errno::ESRCH))
-                    .unwrap_or(true)
-            });
+            // A process that has exited can stay a zombie for as long as its parent, or init for
+            // an adopted supervisor, takes to reap it. One that cannot be read stays pending.
+            pending
+                .retain(|pid| !matches!(yinz_process::liveness::has_exited(pid.get()), Ok(true)));
             if pending.is_empty() {
                 return Ok(());
             }
