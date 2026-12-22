@@ -1,4 +1,5 @@
 mod capture;
+mod closing;
 mod compact_panes;
 mod paste;
 mod picker;
@@ -299,7 +300,7 @@ struct App {
     recovery_observer: Option<recovery::RecoveryObserver>,
     /// The loss a failed write on a recoverable attachment recorded, acted on in the same loop
     /// turn. While set, nothing more is written.
-    lost: RefCell<Option<String>>,
+    lost: RefCell<Option<anyhow::Error>>,
     /// The bound the active connection's writes keep, see [`session::Connection`].
     write_timeout: Option<Duration>,
     /// Set when recovery ends the run, which the loop's handlers then exit.
@@ -450,15 +451,22 @@ fn queued_attachment_end(
     messages: &ReaderMessages,
     session_name: &mut Option<String>,
 ) -> Option<Result<ExitReason>> {
-    for message in messages.retire() {
-        match message {
-            Ok(ServerToClientMsg::RenamedSession { name }) => {
-                *session_name = Some(name.as_str().to_owned());
-            },
-            Ok(ServerToClientMsg::Exit { exit_reason }) => return Some(Ok(exit_reason)),
-            Err(error) if error.is::<MalformedAttachment>() => return Some(Err(error)),
-            _ => {},
-        }
+    messages
+        .retire()
+        .into_iter()
+        .find_map(|message| attachment_end(message, |name| *session_name = Some(name)))
+}
+
+/// The terminal result `message` carries, if any. A rename goes to `renamed`.
+fn attachment_end(
+    message: ReaderResult,
+    renamed: impl FnOnce(String),
+) -> Option<Result<ExitReason>> {
+    match message {
+        Ok(ServerToClientMsg::RenamedSession { name }) => renamed(name.as_str().to_owned()),
+        Ok(ServerToClientMsg::Exit { exit_reason }) => return Some(Ok(exit_reason)),
+        Err(error) if error.is::<MalformedAttachment>() => return Some(Err(error)),
+        _ => {},
     }
     None
 }
@@ -3828,14 +3836,18 @@ impl App {
             },
             // Recovery reattaches to the session's current name.
             ServerToClientMsg::RenamedSession { name } => {
-                self.capture_pending = None;
-                self.renamed_from = self.args.session_name.replace(name.as_str().to_owned());
+                self.session_renamed(name.as_str().to_owned());
             },
             // An initial ANSI repaint may already be queued before capability negotiation.
             ServerToClientMsg::Render { .. } => {},
             _ => {},
         }
         Ok(())
+    }
+
+    fn session_renamed(&mut self, name: String) {
+        self.capture_pending = None;
+        self.renamed_from = self.args.session_name.replace(name);
     }
 
     fn handle_frame(&mut self, frame: &[u8], now: impl Fn() -> Instant) -> Result<()> {
@@ -3864,6 +3876,11 @@ impl App {
         // A failed first ACK can now trigger recovery with the applied frame visible.
         // Keep the existing startup-error path when the ACK failure is fatal.
         if let Err(error) = self.send(ClientToServerMsg::RenderFrameAck { seq: applied.seq }) {
+            // A server that detached the window once this frame was sent ended a working
+            // attachment, not a startup.
+            if let Some(ended) = self.server_end_after(&error) {
+                return self.finish_server_end(ended);
+            }
             self.connection_geometry.received_frame = had_frame;
             return Err(error);
         }
@@ -5035,8 +5052,20 @@ impl App {
 
     /// After attach, a window recovers a lost connection when it can. A remote desktop window
     /// without a replacement forward explains the loss. A signal keeps its exit status even
-    /// when the forward closes before the signal's wake arrives.
-    fn fail_with(&mut self, error: anyhow::Error, exit: impl FnOnce()) {
+    /// when the forward closes before the signal's wake arrives. A write that failed because
+    /// the server was ending the attachment is not a failure: the server's reason decides.
+    fn fail_with(&mut self, mut error: anyhow::Error, exit: impl FnOnce()) {
+        if let Some(ended) = self.server_end_after(&error) {
+            match self.finish_server_end(ended) {
+                Ok(()) => {
+                    if self.exit_requested {
+                        exit();
+                    }
+                    return;
+                },
+                Err(reason) => error = reason,
+            }
+        }
         let indexed_startup = self.indexed_startup.take();
         let error = if let Some(name) = &indexed_startup {
             session::indexed_attachment_error(name, error)

@@ -100,6 +100,31 @@ impl ReaderMessages {
         }
     }
 
+    /// The next message, waiting for it until `deadline`. `None` once the reader finished and
+    /// everything it read was taken, or at the deadline even while messages keep arriving.
+    pub(super) fn recv_until(&self, deadline: std::time::Instant) -> Option<ReaderResult> {
+        let mut state = self.0.lock();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            if let Some(message) = state.messages.as_mut()?.pop_front() {
+                self.0.space.notify_one();
+                return Some(message);
+            }
+            if !state.sender_open {
+                return None;
+            }
+            state = self
+                .0
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
+    }
+
     /// Discard what arrives until the reader finished, because its stream ended, or until
     /// `deadline`. True when the reader finished.
     pub(super) fn wait_closed(&self, deadline: std::time::Instant) -> bool {

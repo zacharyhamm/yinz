@@ -57,7 +57,9 @@ It only lists their sessions until you select one.
   a pending retry delay. An attempt already in progress keeps running. Each attempt has
   30 seconds to finish. After a minute of healthy attachment, the next loss starts the
   sequence again. Retries attach to the same session by its latest
-  known name, following renames. Even with `--create`, retries require a running session. Input
+  known name, following renames. If a write fails because the remote session is ending the
+  attachment, the window reads on for up to a second and ends with the session's reason
+  instead of reconnecting. Even with `--create`, retries require a running session. Input
   while reconnecting, including Esc and Ctrl-C, is discarded and never resent. Input resumes
   after the replacement negotiates native rendering and the window displays its first
   complete repaint, so images, size and colors match the window. If recovery discarded input

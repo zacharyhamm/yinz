@@ -528,17 +528,23 @@ impl App {
         }
         let mut lost = self.lost.borrow_mut();
         if lost.is_none() {
-            *lost = Some(format!("{error:#}"));
+            *lost = Some(error);
         }
         Ok(())
     }
 
-    /// Act on a loss a failed write recorded.
+    /// Act on a loss a failed write recorded: end as the server said, or recover.
     pub(super) fn take_write_loss(&mut self, now: Instant) {
-        let Some(diagnostic) = self.lost.borrow_mut().take() else {
+        let Some(error) = self.lost.borrow_mut().take() else {
             return;
         };
-        self.lose_connection(diagnostic, now);
+        if self.recoverable()
+            && let Some(ended) = self.server_end_after(&error)
+        {
+            self.finish_server_end(ended).non_fatal();
+            return;
+        }
+        self.lose_connection(format!("{error:#}"), now);
     }
 
     /// Sample the suspend detector; a sleep loses a recoverable attachment.
@@ -634,7 +640,7 @@ impl App {
         if self.stop_if_recovery_cancelled() {
             return true;
         }
-        let Some(mut pending) = self.take_failed_switch() else {
+        let Some(mut pending) = self.take_failed_switch(None) else {
             return true;
         };
         if let Some(failed) = pending.restart.take() {
@@ -675,13 +681,19 @@ impl App {
     }
 
     /// Retire a failed or expired switch. A recovery is still attached to the same session,
-    /// so its queued renames and terminal results take effect before deciding whether to retry.
-    fn take_failed_switch(&mut self) -> Option<PendingSwitch> {
+    /// so its queued renames and terminal results take effect before deciding whether to retry,
+    /// as does a result still on its way after a write on it failed with `error`.
+    fn take_failed_switch(&mut self, error: Option<&anyhow::Error>) -> Option<PendingSwitch> {
         let pending = self.pending_switch.take()?;
         self.retire_updates(pending.id);
         if pending.attempt.is_some()
-            && let Some(outcome) =
-                queued_attachment_end(&pending.messages, &mut self.args.session_name)
+            && let Some(outcome) = error
+                .and_then(|error| {
+                    closing::end_after_failed_write(&pending.messages, error, |name| {
+                        self.args.session_name = Some(name);
+                    })
+                })
+                .or_else(|| queued_attachment_end(&pending.messages, &mut self.args.session_name))
         {
             drop(pending);
             self.finish_recovery_end(outcome);
@@ -704,7 +716,7 @@ impl App {
             self.stop_recovery(error);
             return;
         }
-        let Some(mut pending) = self.take_failed_switch() else {
+        let Some(mut pending) = self.take_failed_switch(Some(&error)) else {
             return;
         };
         if let Some(failed) = pending.restart.take() {
@@ -845,7 +857,7 @@ impl App {
         self.exit_requested = true;
     }
 
-    fn recovery_cancelled_status(&self) -> Option<i32> {
+    pub(super) fn recovery_cancelled_status(&self) -> Option<i32> {
         self.cancelled
             .or_else(|| self.attachment.as_ref()?.cancelled_status())
     }

@@ -1438,8 +1438,8 @@ impl OpeningWrites {
     }
 }
 
-/// Allow the server writer to drain its queued Exit after it retires the client router.
-const FRAME_ACK_EXIT_GRACE: Duration = Duration::from_secs(1);
+/// Allow the server writer to drain its queued Exit after it stops reading the client's writes.
+pub(crate) const CLOSED_WRITE_EXIT_GRACE: Duration = Duration::from_secs(1);
 
 fn capture_headless(
     connection: &mut Connection,
@@ -1536,7 +1536,7 @@ fn capture_headless(
                         // KillSession closes the server's read half before its writer
                         // finishes. Keep reading this attachment, but never write again.
                         failed_ack = Some(error);
-                        let until = Instant::now() + FRAME_ACK_EXIT_GRACE;
+                        let until = Instant::now() + CLOSED_WRITE_EXIT_GRACE;
                         finish = Some(finish.map_or(until, |end| end.min(until)));
                     }
                 },
