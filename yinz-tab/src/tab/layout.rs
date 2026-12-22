@@ -117,10 +117,13 @@ impl Tab {
         client_id: ClientId,
         mut blocking_terminal: Option<(TerminalId, NotificationEnd)>,
     ) -> Result<()> {
-        // Panes record the default shell as no run at all. Name the panes to ignore the same way,
-        // or one that already arrived looks absent.
+        // Panes record the default shell as no run at all, except a held one, which keeps its
+        // command. Name the panes to ignore the way they do, or one that already arrived looks
+        // absent.
         for run in &mut layout.run_instructions_to_ignore {
-            *run = self.normalize_invoked_with_for_default_shell(run.take());
+            if !self.tiled_panes.has_pane_with_run(run) {
+                *run = self.normalize_invoked_with_for_default_shell(run.take());
+            }
         }
         // The pane a tab was opened for, launched or warped, can arrive after the layout: hold
         // the slot of an absent pane for it. The marker is consumed whatever happens below.

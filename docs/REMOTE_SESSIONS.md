@@ -345,7 +345,7 @@ You do not have to wait. Close the window, which leaves the session running but
 drops input that has not arrived. Once the host is reachable, open the session again with
 `yinz terminal --remote HOST SESSION`. If the host restarted, add `--create` to restore the session.
 
-To have a lost connection noticed sooner, set `remote_transport "ssh"` for windows you open later.
+To have a window start reconnecting sooner, set `remote_transport "ssh"` for windows you open later.
 SSH takes about 60 seconds to detect a silent connection.
 
 #### When the machine sleeps

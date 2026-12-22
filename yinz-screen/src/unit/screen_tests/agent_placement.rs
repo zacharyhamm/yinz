@@ -1024,16 +1024,20 @@ fn an_explicit_new_agent_tab_gives_its_pane_the_default_layouts_content_slot() {
 /// tab's layout can land first. The pane must be visible and focused either way.
 #[test]
 fn a_pane_warped_to_a_new_tab_fills_the_content_slot_in_either_order() {
-    for (layout_first, plugins_first, shell) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
-        (false, false, true),
-        (true, false, true),
-        (true, true, true),
+    for (layout_first, plugins_first, shell, held) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (true, false, true, false),
+        (true, true, true, false),
+        (false, false, true, true),
+        (true, false, true, true),
+        (true, true, true, true),
     ] {
-        let case =
-            format!("layout_first={layout_first}, plugins_first={plugins_first}, shell={shell}");
+        let case = format!(
+            "layout_first={layout_first}, plugins_first={plugins_first}, shell={shell}, held={held}"
+        );
         let mut screen = screen_with_default_layout();
         let plugins = plugin_capture(&mut screen);
         let command = if shell {
@@ -1052,7 +1056,7 @@ fn a_pane_warped_to_a_new_tab_fills_the_content_slot_in_either_order() {
             &mut screen,
             yinz_types::data::WarpPlacement::NewTab,
             CLIENT,
-            command,
+            command.clone(),
         );
         let asked = layouts_asked_for(&plugins).remove(0);
         let tab_id = asked.tab_id;
@@ -1074,6 +1078,17 @@ fn a_pane_warped_to_a_new_tab_fills_the_content_slot_in_either_order() {
                     pending,
                 )
                 .unwrap();
+            if held {
+                // Follows the `NewPane` at once, also into a tab that is still pending.
+                assert!(screen.restore_held_pane(
+                    pane,
+                    &yinz_types::data::HeldTerminal {
+                        command,
+                        first_run: false,
+                        exit_status: Some(0),
+                    },
+                ));
+            }
         };
         if layout_first {
             land_asked_layout(&mut screen, asked, &mut pending);
