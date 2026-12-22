@@ -4511,10 +4511,13 @@ impl Screen {
             let mut vte_bytes = Some(std::mem::take(&mut plugin_render_asset.bytes));
             let mut found_plugin = false;
             let mut shown = false;
+            let active_tab = self.core.active_tab_ids.get(&client_id).copied();
+            let mut in_view = false;
 
             {
                 for tab in self.core.tabs.values_mut() {
                     if tab.has_plugin(plugin_id) {
+                        in_view = active_tab == Some(tab.id());
                         shown = tab
                             .handle_plugin_frame(
                                 plugin_id,
@@ -4530,8 +4533,10 @@ impl Screen {
                 }
             }
             // An empty frame, such as one for a resize before the plugin knows the tabs, or one for
-            // a size the pane no longer has, leaves the pane blank. Frames wait for the next.
-            if shown {
+            // a size the pane no longer has, leaves the pane blank. Frames wait for the next, but
+            // only if this client sees the pane: plugins out of sight hear of no tabs or modes and
+            // may draw nothing until it comes, and `await_first_plugin_frames` waits for that.
+            if shown || (found_plugin && !in_view) {
                 self.core
                     .render_blocker
                     .complete_render(plugin_id, client_id);

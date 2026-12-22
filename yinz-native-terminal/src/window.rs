@@ -3631,13 +3631,16 @@ impl App {
             None => (layout.margins.left as i32, layout.margins.top as i32),
         }
     }
-    /// The pointer relative to a grid drawn whole at `origin`; see [`PaddingLayout::grid_y`]
-    /// and [`App::bar_pointer`].
-    fn grid_pointer(&self, origin: (i32, i32)) -> (f64, f64) {
+    /// The pointer relative to a grid drawn whole at `origin`; see [`PaddingLayout::grid_y`].
+    fn whole_grid_pointer(&self, origin: (i32, i32)) -> (f64, f64) {
         let (x, y) = self.pointer;
         let metrics = self.cache.metrics();
-        let pointer = (x, self.padding_layout().grid_y(y, origin, metrics));
-        (x, self.bar_pointer(pointer, origin).unwrap_or(pointer.1))
+        (x, self.padding_layout().grid_y(y, origin, metrics))
+    }
+    /// The same, but over the tab bar where the bar's rows have it; see [`App::bar_pointer`].
+    fn grid_pointer(&self, origin: (i32, i32)) -> (f64, f64) {
+        let (x, y) = self.whole_grid_pointer(origin);
+        (x, self.bar_pointer((x, y), origin).unwrap_or(y))
     }
     fn cell_at(&self, window: (u32, u32)) -> (usize, usize) {
         let origin = self.content_origin(window);
@@ -3658,7 +3661,7 @@ impl App {
         let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
         let origin = self.content_origin(window);
         let metrics = self.cache.metrics();
-        let pointer = self.grid_pointer(origin);
+        let pointer = self.whole_grid_pointer(origin);
         pointer_past_grid(pointer, origin, metrics, self.state.size())
     }
 

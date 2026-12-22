@@ -801,6 +801,57 @@ fn compact_tab_bar_takes_the_pointer_over_its_whole_height() {
     }
 }
 
+/// The padding below a tab bar at the bottom of the window belongs to its last row, as that beside
+/// any other edge cell does. It is still past the grid, where held-button motion scrolls.
+#[test]
+fn compact_tab_bar_at_the_bottom_takes_the_pointer_below_it() {
+    let mut fixture = Fixture::new();
+    for rows in [1, 2] {
+        fixture.geometry.panes = vec![
+            PaneRect {
+                cols: 20,
+                rows: 6 - rows,
+                flags: PANE_FOCUSED,
+                ..Default::default()
+            },
+            PaneRect {
+                y: 6 - rows,
+                cols: 20,
+                rows,
+                ..Default::default()
+            },
+        ];
+        fixture.compact(0);
+        fixture.grids.panes[PANE].bar = true;
+        fixture.grids.panes[PANE].cursor = None;
+        fixture.frame();
+        let id = fixture.surface();
+        fixture.app.refresh_pane_surfaces(None, Instant::now());
+        let last = fixture.size().1 - 1;
+        let bottom = i32::from(rows * fixture.grids.metrics.normal.1);
+        for y in [bottom - 1, bottom, bottom + 3, bottom + 200] {
+            fixture.point(0, y);
+            assert_eq!(
+                fixture.app.pointer_target(),
+                PointerTarget::Pane(id, last, 0),
+                "{rows} {}",
+                y - bottom
+            );
+            assert_eq!(fixture.app.pointer_past_grid(), y >= bottom);
+            sent(&mut fixture);
+            left_button(&mut fixture.app, ElementState::Pressed);
+            assert!(
+                sent(&mut fixture)
+                    .iter()
+                    .any(|message| matches!(message, ClientToServerMsg::PaneMouse(mouse) if mouse.event.left)),
+                "{rows} {}",
+                y - bottom
+            );
+            left_button(&mut fixture.app, ElementState::Released);
+        }
+    }
+}
+
 /// A session keeps a new client's tab bar at its height until the window says whether it has a
 /// cutout, so it hears that there is none, once. Older sessions hear only about cutouts.
 #[test]

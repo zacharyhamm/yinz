@@ -412,12 +412,12 @@ impl App {
 
     /// The y of a pointer over the tab bar as if the bar's rows filled its pane from the top
     /// without gaps, which is how the session finds a compact cell. `pointer` is relative to a
-    /// grid drawn whole at `origin`. `None` over anything else.
+    /// grid drawn whole at `origin`. Below that grid it takes the last row, as in [`App::cell`].
+    /// `None` over anything else.
     pub(super) fn bar_pointer(&self, pointer: (f64, f64), origin: (i32, i32)) -> Option<f64> {
         let normal = self.cache.metrics();
         let size = self.state.size();
-        let y = pointer.1 - f64::from(origin.1);
-        if y < 0.0 || y >= size.rows as f64 * f64::from(normal.height) {
+        if pointer.1 < f64::from(origin.1) {
             return None;
         }
         let bars = self.state.pane_surfaces().iter();

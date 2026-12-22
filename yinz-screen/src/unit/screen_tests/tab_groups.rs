@@ -758,6 +758,40 @@ fn blank_plugin_first_frame_wait_expires_once_per_viewer() {
     assert!(screen.core.render_blocker.blocking_plugins.is_empty());
 }
 
+/// The plugins of a tab opened in the background hear of no tabs, so their first frames are blank.
+/// Those must not hold the frames of the tab in view.
+#[test]
+fn a_blank_frame_in_a_tab_out_of_sight_ends_its_wait() {
+    let size = Size { cols: 80, rows: 24 };
+    let mut screen = create_non_mirrored_screen(size);
+    let (sender, _plugins) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    tab_with_bar(&mut screen, 0, 1, false);
+    tab_with_bar(&mut screen, 1, 1, false);
+    let wait = (PluginId::new(1), CLIENT);
+    let blank = |screen: &mut Screen| {
+        let frame = PluginRenderAsset::new(wait.0, wait.1, vec![]);
+        screen.handle_plugin_render_assets(vec![frame]).unwrap();
+    };
+    // As a layout does for each plugin it loads, also in a tab that takes no focus.
+    let blocker = &mut screen.core.render_blocker;
+    blocker.register_blocking_plugin(wait.0, wait.1);
+    blank(&mut screen);
+    let waits = |screen: &Screen| {
+        let blocker = &screen.core.render_blocker;
+        (
+            blocker.blocking_plugins.contains_key(&wait),
+            blocker.expired.contains(&wait),
+        )
+    };
+    assert_eq!(waits(&screen), (false, false));
+
+    // The client still gets the bar with its first sight of the tab.
+    screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+    blank(&mut screen);
+    assert_eq!(waits(&screen), (true, false));
+}
+
 /// Floating layouts have focus hints of their own.
 #[test]
 fn tab_bar_height_changes_for_a_cutout_keep_the_focused_floating_pane() {
