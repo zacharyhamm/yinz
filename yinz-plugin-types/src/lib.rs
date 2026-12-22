@@ -1,9 +1,9 @@
 //! Plugin and action contracts: plugin `Event`s and `PluginCommand`s, `Action`, options,
 //! keybinds, hooks, context menus, the command palette, plugin data and agent history, with the
 //! value types they carry (mouse events, notifications, configuration edits, project providers,
-//! session destinations and compact byte payloads).
+//! named plugin commands, session destinations and compact byte payloads).
 //!
-//! `yinz-types` re-exports every module here: `yinz_types::{data, plugin_data,
+//! `yinz-types` re-exports every module here: `yinz_types::{data, plugin_commands, plugin_data,
 //! command_palette, authoring, pick, multiplayer, own_pane, mouse, notifications, configuration,
 //! project_config, project_provider, session_destination, compact_bytes, agent}` and
 //! `yinz_types::input::{actions, keybinds, options, hooks, context_menu}`. This crate's normal
@@ -31,6 +31,7 @@ pub mod multiplayer;
 pub mod notifications;
 pub mod own_pane;
 pub mod pick;
+pub mod plugin_commands;
 pub mod plugin_data;
 pub mod project_config;
 pub mod project_provider;

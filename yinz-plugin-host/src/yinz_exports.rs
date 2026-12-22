@@ -204,6 +204,33 @@ fn supports_providers(env: &PluginEnv) -> bool {
             .is_some_and(|manifest| manifest.runner.is_some())
 }
 
+/// Replace the named commands of the calling instance. The owner comes from its environment.
+fn set_commands(
+    env: &PluginEnv,
+    commands: Vec<yinz_types::plugin_commands::CommandInfo>,
+) -> Result<()> {
+    let generation = env
+        .generation
+        .filter(|_| {
+            !env.unavailable.load(atomic::Ordering::Acquire)
+                && !env.cancel.load(atomic::Ordering::Acquire)
+        })
+        .context("Named commands require a live plugin instance")?;
+    anyhow::ensure!(
+        env.workers
+            .as_ref()
+            .is_none_or(|w| w.parent_generation == generation),
+        "Background workers cannot register named commands"
+    );
+    anyhow::ensure!(
+        env.plugin_config.is_shared(),
+        "Plugins that register named commands require shared true in their configuration"
+    );
+    env.require_capability("pipe")
+        .context("Named commands are delivered as pipe messages")?;
+    yinz_types::plugin_commands::set(commands, generation, env.plugin_id).map_err(|e| anyhow!(e))
+}
+
 /// Run one host command on behalf of a plugin, after checking that the plugin is permitted to.
 ///
 /// This is the complete host capability surface. The runtime decodes a typed command,
@@ -338,6 +365,10 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                             .map_err(guest_error)?,
                     ),
                 );
+            },
+            PluginCommand::SetCommands(commands) => {
+                set_commands(env, commands).map_err(guest_error)?;
+                return granted(&kind, TypedReply::Unit(()));
             },
             PluginCommand::ResolveProject { directory } => {
                 let result = agent_control::projects(&env.data_access).and_then(|rows| {

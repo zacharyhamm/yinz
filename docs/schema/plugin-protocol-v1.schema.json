@@ -5430,6 +5430,22 @@
       ],
       "type": "object"
     },
+    "CommandInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description"
+      ],
+      "type": "object"
+    },
     "CommandMenuItem": {
       "additionalProperties": false,
       "properties": {
@@ -6195,6 +6211,9 @@
           "$ref": "#/definitions/ReplyUnit"
         },
         "SendSigkillToPaneId": {
+          "$ref": "#/definitions/ReplyUnit"
+        },
+        "SetCommands": {
           "$ref": "#/definitions/ReplyUnit"
         },
         "SetContextMenu": {
@@ -17795,6 +17814,21 @@
           },
           "required": [
             "RegisterProjectProvider"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "SetCommands": {
+              "items": {
+                "$ref": "#/definitions/CommandInfo"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "SetCommands"
           ],
           "type": "object"
         },

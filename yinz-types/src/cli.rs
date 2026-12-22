@@ -67,6 +67,9 @@ pub struct PluginStatus {
     /// Whether the instance has a pane; `None` while its declaration is not yet known.
     #[serde(default)]
     pub pane: Option<bool>,
+    /// The named commands the plugin has registered.
+    #[serde(default)]
+    pub commands: Vec<crate::plugin_commands::CommandInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

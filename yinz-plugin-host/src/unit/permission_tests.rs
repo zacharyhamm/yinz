@@ -1422,6 +1422,7 @@ fn the_commands_that_need_no_permission_are_exactly_these() {
         CommandType::GetYinzVersion,
         CommandType::PostMessageTo,
         CommandType::PostMessageToPlugin,
+        CommandType::SetCommands,
         CommandType::ScanHostFolder,
         CommandType::WatchFilesystem,
         CommandType::GetLocalUtcOffset,

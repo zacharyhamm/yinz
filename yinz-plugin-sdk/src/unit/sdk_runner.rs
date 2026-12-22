@@ -377,6 +377,7 @@ mod native {
             Some("redraw") => return Ok(run(super::clients::Redraw::default())?),
             Some("failed") => return Err("notification policy failed to start".into()),
             Some("unresponsive") => return Ok(run(super::notifications::Policy(0, true))?),
+            Some("named-command") => return Ok(run(super::peers::NamedCommand)?),
             Some("owner") => return Ok(run(super::peers::Owner::default())?),
             Some("key-action") => return Ok(run(super::clients::KeyAction::default())?),
             Some("samplebot" | "late") => return Ok(run(super::clients::ProviderPane::default())?),

@@ -529,6 +529,7 @@ impl PluginBridge {
                 .collect(),
             latest_error,
             pane,
+            commands: yinz_types::plugin_commands::commands_of(id),
         }
     }
 

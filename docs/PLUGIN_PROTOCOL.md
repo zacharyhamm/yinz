@@ -511,6 +511,7 @@ interface CommandArgs {
   ScrollUpInPaneId: Wire<"PaneId">;
   SendSigintToPaneId: Wire<"PaneId">;
   SendSigkillToPaneId: Wire<"PaneId">;
+  SetCommands: Wire<"CommandInfo">[];
   SetContextMenu: { items: Wire<"CommandMenuItem">[]; request_id: Integer }; // SDK ContextMenuItem
   SetFloatingPanePinned: [Wire<"PaneId">, boolean];
   SetPaneAgent: { agent: Wire<"AgentInfo"> | null; pane_id: Wire<"PaneId"> };
@@ -803,6 +804,7 @@ interface CommandReplies {
   ScrollUpInPaneId: null;
   SendSigintToPaneId: null;
   SendSigkillToPaneId: null;
+  SetCommands: null;
   SetContextMenu: null;
   SetFloatingPanePinned: null;
   SetPaneAgent: null;
@@ -1547,6 +1549,9 @@ commands listed in the [runner protocol](PLUGIN_RUNNERS.md#wire-format).
   bare null for a miss, or `identity`, `name`, and a required string
   `root` for a local match. `PublishProjectLocations` acknowledges with
   bare null.
+- `SetCommands` replaces the calling instance's named commands and acknowledges
+  with bare null. A refused call changes nothing. See
+  [Named commands](PLUGINS.md#named-commands) for the rules and message routing.
 
 ### Compatibility on typed reads
 

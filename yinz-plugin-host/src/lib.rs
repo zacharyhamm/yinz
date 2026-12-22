@@ -1585,13 +1585,13 @@ pub fn plugin_thread_main(
                         }
                     },
                     None => {
-                        // no specific destination, send to all plugins
+                        // no specific destination: the command's owner, or all plugins
                         pipe_to_all_plugins(
                             PipeSource::Cli(pipe_id.clone()),
                             &name,
                             &payload,
                             &args,
-                            &mut plugin_bridge,
+                            None,
                             &mut pipe_messages,
                         );
                     },
@@ -1702,13 +1702,13 @@ pub fn plugin_thread_main(
                             .non_fatal();
                         },
                         None => {
-                            // no specific destination, send to all plugins
+                            // no specific destination: the command's owner, or all plugins
                             pipe_to_all_plugins(
                                 PipeSource::Keybind,
                                 &name,
                                 &payload,
                                 &args,
-                                &mut plugin_bridge,
+                                Some(cli_client_id),
                                 &mut pipe_messages,
                             );
                         },
@@ -1836,13 +1836,13 @@ pub fn plugin_thread_main(
                         ));
                     },
                     (None, None) => {
-                        // send to all plugins
+                        // the command's owner, or all plugins
                         pipe_to_all_plugins(
                             PipeSource::Plugin(source_plugin_id),
                             &message.message_name,
                             &message.message_payload,
                             &Some(message.message_args),
-                            &mut plugin_bridge,
+                            None,
                             &mut pipe_messages,
                         );
                     },
@@ -2302,19 +2302,22 @@ fn client_for_notification_click(
     }
 }
 
+/// Route a pipe message that names no destination: privately to the plugin that registered its
+/// name as a command, acting for `client` when there is one, or else to every plugin. A broadcast
+/// ignores `client`, which would narrow it to that client's instances.
 fn pipe_to_all_plugins(
     pipe_source: PipeSource,
     name: &str,
     payload: &Option<String>,
     args: &Option<BTreeMap<String, String>>,
-    _plugin_bridge: &mut PluginBridge,
+    client: Option<ClientId>,
     pipe_messages: &mut Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)>,
 ) {
-    let is_private = false;
+    let owner = yinz_types::plugin_commands::owner(name);
     pipe_messages.push((
-        None,
-        None,
-        PipeMessage::new(pipe_source, name, payload, args, is_private),
+        owner,
+        client.filter(|_| owner.is_some()),
+        PipeMessage::new(pipe_source, name, payload, args, owner.is_some()),
     ));
 }
 

@@ -8,12 +8,14 @@
 //! it was started for (a pipe answered, a reload took effect), so none of them can pass because
 //! nothing happened.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use yinz_cli::args::CliAction;
-use yinz_integration_tests::{LayoutInfo, TestRunner, TestSession, TERMINAL_SIZE};
+use yinz_integration_tests::{keys, LayoutInfo, TestRunner, TestSession, TERMINAL_SIZE};
 use yinz_types::cli::{PluginOperation, PluginState, PluginStatus};
 use yinz_types::data::PaneListEntry;
+use yinz_types::internal_ids::TerminalId;
 
 fn recipient_manifest(version: &str, declared: bool) -> String {
     let (mode, pane) = if declared {
@@ -118,6 +120,15 @@ fn plugin_request(
     operation: PluginOperation,
     plugin: &Path,
 ) -> yinz_types::cli::PluginResponse {
+    plugin_request_with(yinz, operation, plugin, Default::default())
+}
+
+fn plugin_request_with(
+    yinz: &TestSession,
+    operation: PluginOperation,
+    plugin: &Path,
+    configuration: BTreeMap<String, String>,
+) -> yinz_types::cli::PluginResponse {
     yinz_client::store_client::plugin_request(
         &yinz_client::session_target::SessionTarget::local(
             &yinz_integration_tests::test_env::paths(),
@@ -127,10 +138,13 @@ fn plugin_request(
             operation,
             target: Some(plugin.display().to_string()),
             configuration: None,
-            fallback: Some(yinz_types::input::layout::RunPlugin {
-                location: yinz_types::input::layout::RunPluginLocation::File(plugin.to_owned()),
-                ..Default::default()
-            }),
+            fallback: Some(
+                yinz_types::input::layout::RunPlugin {
+                    location: yinz_types::input::layout::RunPluginLocation::File(plugin.to_owned()),
+                    ..Default::default()
+                }
+                .with_configuration(configuration),
+            ),
             candidates: vec![],
             caller: None,
         },
@@ -530,6 +544,126 @@ fn plugins_list_reports_each_instances_pane_declaration() {
             .is_some_and(|url| url.ends_with(&declared.display().to_string())),
         "{plugin_panes:#?}"
     );
+    yinz.quit();
+}
+
+/// Start the peer that registers `pr.open` and wait until the list shows it.
+fn start_named_command(yinz: &TestSession, dir: &Path) -> (PathBuf, PluginStatus) {
+    let path = yinz_test_support::stage_sdk_peer(
+        dir,
+        "named-command",
+        r#"permissions "ChangeApplicationState" "ReadCliPipes""#,
+    )
+    .join("plugin.kdl");
+    plugin_request_with(
+        yinz,
+        PluginOperation::Start,
+        &path,
+        [("shared".to_owned(), "true".to_owned())].into(),
+    );
+    let list = wait_for_plugins(yinz, "the command to be registered", |list| {
+        list.iter().any(|status| !status.commands.is_empty())
+    });
+    let owner = list.into_iter().find(|s| !s.commands.is_empty()).unwrap();
+    (path, owner)
+}
+
+/// The key binding the documentation shows. Each press must move only the client that pressed it.
+#[test]
+fn named_command_key_acts_for_the_pressing_client() {
+    let dir = plugin_dir();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(
+            r#"load_plugins clear-defaults=true {}
+mirror_session false
+keybinds { normal { bind "Alt p" { MessagePlugin { name "pr.open"; payload "{}"; }; }; }; }"#,
+        )
+        .with_layout(LayoutInfo::Stringified(
+            r#"layout { tab focus=true { pane; }; tab { pane; }; }"#.into(),
+        ))
+        .start();
+    let first_tab = yinz.expect_pty_spawn_for(TerminalId::new(0));
+    let second_tab = yinz.expect_pty_spawn_for(TerminalId::new(1));
+    first_tab.output(b"ALPHA TAB\r\n");
+    second_tab.output(b"BETA TAB\r\n");
+    yinz.wait_until("the first client shows the first tab", |grid| {
+        grid.contains("ALPHA TAB")
+    });
+    let other = yinz.attach_client(TERMINAL_SIZE);
+    other.wait_until("the second client shows the first tab", |grid| {
+        grid.contains("ALPHA TAB")
+    });
+    start_named_command(&yinz, dir.path());
+
+    // The first client created the plugin's instance; the second one presses the key.
+    other.send_stdin(&keys::alt('p'));
+    other.wait_until("the pressing client moves to the second tab", |grid| {
+        grid.contains("BETA TAB") && !grid.contains("ALPHA TAB")
+    });
+    // Output written after the move shows that the first client is still on its tab.
+    first_tab.output(b"ALPHA LATER\r\n");
+    let grid = yinz.wait_until("the first client stays on the first tab", |grid| {
+        grid.contains("ALPHA LATER")
+    });
+    assert!(!grid.contains("BETA TAB"), "{}", grid.text);
+
+    yinz.send_stdin(&keys::alt('p'));
+    yinz.wait_until("the first client's own press moves it", |grid| {
+        grid.contains("BETA TAB") && !grid.contains("ALPHA TAB")
+    });
+    yinz.quit();
+}
+
+#[test]
+fn named_command_appears_in_the_running_list_until_unload() {
+    let dir = plugin_dir();
+    let (_, url) = write_recipient(dir.path(), "v1", false);
+    let mut yinz = bare_session(
+        &format!("plugins {{ recipient location=\"{url}\"; }}"),
+        "layout { pane; }",
+    );
+    // Another listener that answers every CLI pipe it receives.
+    pipe(&yinz, "recipient", "ready");
+    let (path, owner) = start_named_command(&yinz, dir.path());
+    assert!(owner.location.ends_with("named-command/plugin.kdl"));
+    assert_eq!(
+        owner.commands,
+        [yinz_types::plugin_commands::CommandInfo {
+            name: "pr.open".into(),
+            description: "Opens the pull request. Payload: {}".into(),
+        }]
+    );
+    let recipient = &instances_of(&yinz, "recipient/plugin.kdl")[0];
+    assert!(recipient.commands.is_empty());
+
+    let open = || {
+        let mut action = cli_pipe("unused", "{}");
+        let CliAction::Pipe { name, plugin, .. } = &mut action else {
+            unreachable!()
+        };
+        *name = Some("pr.open".into());
+        *plugin = None;
+        yinz.run_cli_action_reporting(action).1.trim().to_owned()
+    };
+    // Only the owner answers.
+    assert_eq!(open(), format!("pr.open from plugin_{}", owner.id));
+
+    plugin_request(&yinz, PluginOperation::Stop, &path);
+    wait_for_plugins(&yinz, "the owner to unload", |list| {
+        list.iter()
+            .all(|s| s.id != owner.id && s.commands.is_empty())
+    });
+    // The instance releases the name when it is disposed, shortly after it leaves the list.
+    // Until then the owner is reported as unavailable, so retry until the broadcast is answered.
+    let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+    loop {
+        let output = open();
+        if output == format!("ANSWER {} v1 {{}}", recipient.id) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no broadcast answer: {output}");
+        std::thread::yield_now();
+    }
     yinz.quit();
 }
 

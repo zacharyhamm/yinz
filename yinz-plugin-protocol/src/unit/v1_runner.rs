@@ -69,7 +69,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if mode != "manifest-no-render" {
             ready.capabilities.push("render".into());
         }
-        if matches!(mode.as_str(), "manifest-pipe" | "manifest-history") {
+        if matches!(
+            mode.as_str(),
+            "manifest-pipe"
+                | "manifest-history"
+                | "manifest-commands"
+                | "manifest-commands-workers"
+        ) {
             ready.capabilities.push("pipe".into());
         }
         if mode.starts_with("manifest-describe") {
@@ -665,6 +671,22 @@ fn registration_commands(pattern: &str) -> [Json; 3] {
     ]
 }
 
+/// The `SetCommands` request a test left in the plugin's directory.
+fn named_commands() -> Result<Json, Box<dyn std::error::Error>> {
+    Ok(json!({"SetCommands": serde_json::from_slice::<Json>(&std::fs::read("commands.json")?)?}))
+}
+
+/// How the host answered a `SetCommands`, as a log line.
+fn named_commands_outcome<E: std::fmt::Display>(reply: Result<Json, E>) -> String {
+    match reply {
+        Ok(reply) => {
+            assert_eq!(reply, Json::Null);
+            "commands set".into()
+        },
+        Err(reason) => format!("commands refused: {reason}"),
+    }
+}
+
 fn manifest(
     mode: &str,
     init: Initialize,
@@ -882,6 +904,10 @@ fn manifest(
                             callback(command, None)??;
                         }
                     },
+                    "commands" => {
+                        let reply = callback(named_commands()?, None)?;
+                        writeln!(log, "{}", named_commands_outcome(reply))?;
+                    },
                     "interrupt" => {
                         gate("active")?;
                     },
@@ -1013,6 +1039,10 @@ fn manifest(
                         }
                     }
                 }
+                if mode.starts_with("manifest-commands") {
+                    let reply = callback(named_commands()?, None)?;
+                    writeln!(log, "{}", named_commands_outcome(reply))?;
+                }
                 if mode == "manifest-workers-load-crash" {
                     return Ok(());
                 }
@@ -1125,6 +1155,10 @@ fn manifest(
                         )??;
                     }
                 }
+                if mode.starts_with("manifest-commands") && e.event == "ConfigWasWrittenToDisk" {
+                    let reply = callback(named_commands()?, None)?;
+                    writeln!(log, "{}", named_commands_outcome(reply))?;
+                }
                 if mode == "manifest-split" && e.event == "ConfigWasWrittenToDisk" {
                     io::stderr().write_all(b"\xa9\nlast fragment")?;
                 }
@@ -1169,6 +1203,19 @@ fn manifest(
             },
             Operation::Pipe(delivery) => {
                 writeln!(log, "pipe")?;
+                if mode == "manifest-commands" {
+                    writeln!(
+                        log,
+                        "piped {} private={} actor={} payload={}",
+                        delivery.message["name"].as_str().unwrap(),
+                        delivery.message["is_private"],
+                        call.actor.as_ref().unwrap().id,
+                        delivery.message["payload"]
+                    )?;
+                    if delivery.message["name"] == "crash" {
+                        return Ok(());
+                    }
+                }
                 if mode == "manifest-history" {
                     let pipe = &delivery.message["source"]["Cli"];
                     let command = json!("ListNotifications");

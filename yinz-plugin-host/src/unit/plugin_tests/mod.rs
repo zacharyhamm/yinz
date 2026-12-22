@@ -782,6 +782,7 @@ mod keybinds;
 mod layout_api;
 mod loading;
 mod mode_and_tab_commands;
+mod named_commands;
 mod open_and_session_commands;
 mod pane_id_commands;
 mod permissions;

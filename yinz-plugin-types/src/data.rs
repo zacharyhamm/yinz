@@ -3493,6 +3493,10 @@ pub enum PluginCommand {
     GetAgentProviders,
     RegisterProjectProvider(crate::project_provider::ProjectProvider),
     GetProjectProviders,
+    /// Replace every named command this plugin instance has registered; an empty list removes
+    /// them. A pipe message without a destination goes only to the plugin that registered its
+    /// name. Requires `shared true` and pipe support, and no permission.
+    SetCommands(Vec<crate::plugin_commands::CommandInfo>),
     ValidateProjectMatch(serde_json::Value),
     PublishProjectLocations(serde_json::Value),
     ListClients,

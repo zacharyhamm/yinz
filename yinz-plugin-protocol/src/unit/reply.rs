@@ -482,6 +482,7 @@ fn sdk_reply_model_selection_and_bare_values() {
         ListClients,
         RunCommandInPane,
         PublishProjectLocations,
+        SetCommands,
         TestPlugin,
     ] {
         typed(command, Value::Null, TypedReply::Unit(()));

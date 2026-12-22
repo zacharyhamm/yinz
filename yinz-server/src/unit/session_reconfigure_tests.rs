@@ -26,6 +26,7 @@ fn scheduled_plugins() -> PluginResponse {
                 pending_permissions: vec![],
                 latest_error: None,
                 pane: None,
+                commands: vec![],
             })
             .collect(),
     }

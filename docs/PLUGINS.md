@@ -339,7 +339,7 @@ Lifecycle operations apply to the selected identity across the session.
 
 ## Read runtime status
 
-Use `plugins list --running --json` to inspect locations, configurations, background placement, panes, sharing, client copies, pending permissions, and errors.
+Use `plugins list --running --json` to inspect locations, configurations, background placement, panes, sharing, client copies, pending permissions, errors, and [named commands](#named-commands).
 Use `plugins status TAG` for a builtin, or pass a builtin alias, a `yinz:` URL, or
 an instance ID in the selected local session. A cold builtin shows its local
 declaration and whether runtime status is unknown or the plugin is not loaded.
@@ -458,6 +458,60 @@ use `yinz plugins reload plugin_10` to replace the retired process. Check
 status again for `running`, a cleared error and visible output. Historical
 log entries may remain. If the identity is gone, launch the pane again by
 its original location.
+
+## Named commands
+
+A plugin can register names for the things it can do. A user can then bind a key to
+a name without knowing which plugin provides it.
+
+`SetCommands` takes a list of `{ name, description }` and replaces every command the
+calling instance has registered. An empty list removes them all. It returns `Unit` and
+needs no permission. With the Rust SDK:
+
+```rust
+h.command(PluginCommand::SetCommands(vec![CommandInfo {
+    name: "pr.open".into(),
+    description: "Opens the current pull request. Payload: {}".into(),
+}]))?;
+```
+
+`CommandInfo` is in `yinz_plugin_sdk::types::plugin_commands`.
+
+- A name is at most 64 bytes. It has two or more parts joined by dots, and each part
+  uses lowercase letters, digits, `_` or `-`.
+- A description is plain text of at most 1 KiB. State the expected payload in it.
+  Newlines and tabs are allowed; other control characters are refused.
+- A plugin can register at most 64 commands, and each name once.
+- The plugin must be configured with `shared true` and its runner must support `pipe`.
+  Background workers cannot register commands.
+- A name belongs to one plugin instance at a time. Registering a name that another
+  instance owns is refused with an error that gives the name and the owner's
+  `plugin_N` ID.
+
+If a call is refused, the instance keeps the commands it had.
+
+Bind a key to a command with `MessagePlugin` and no plugin URL:
+
+```kdl
+keybinds {
+    normal {
+        bind "Alt p" { MessagePlugin { name "pr.open"; payload "{}"; }; }
+    }
+}
+```
+
+A pipe message without a destination goes only to the plugin that registered its name,
+as a private message. This applies to keys, to `yinz pipe --name pr.open -- '{}'` and to
+`MessageToPlugin`. For a key, the plugin acts for the client that pressed it. A name that
+nobody registered goes to every plugin, so a key bound to a name that no plugin handles
+does nothing and shows no error. A message with a plugin URL or ID goes to that plugin,
+even if another plugin registered the name.
+
+Yinz removes an instance's commands when it disposes of the instance: on unload, reload
+or a crash. A reloaded plugin must register its commands again, normally in `load`.
+
+`yinz plugins list --running --json` shows each plugin's commands in its `commands`
+field. The plain text list does not show them.
 
 ## Answer a permission request
 

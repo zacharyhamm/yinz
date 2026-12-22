@@ -153,6 +153,37 @@ impl<const PANE: bool> Plugin for Recipient<PANE> {
     }
 }
 
+/// Registers `pr.open`. A key takes the client that pressed it to the second tab, and a CLI
+/// pipe is answered with the plugin's ID.
+pub struct NamedCommand;
+impl Plugin for NamedCommand {
+    const CAPABILITIES: Capabilities = Recipient::<false>::CAPABILITIES;
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        h.command(C::SetCommands(vec![
+            yinz_plugin_sdk::types::plugin_commands::CommandInfo {
+                name: "pr.open".into(),
+                description: "Opens the pull request. Payload: {}".into(),
+            },
+        ]))
+        .unwrap();
+    }
+    fn pipe(&mut self, msg: PipeMessage, h: &mut Host<'_>) -> bool {
+        assert!(msg.name != "pr.open" || msg.is_private);
+        match msg.source {
+            PipeSource::Keybind if msg.name == "pr.open" => {
+                assert_eq!(msg.payload.as_deref(), Some("{}"));
+                h.raw_json(json!({"SwitchTabTo":2})).unwrap();
+            },
+            PipeSource::Cli(pipe) if msg.payload.is_some() => {
+                let answer = format!("{} from plugin_{}", msg.name, h.context().plugin.id);
+                h.command(C::CliPipeOutput(pipe, answer)).unwrap();
+            },
+            _ => {},
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 pub struct Owner {
     container: Json,

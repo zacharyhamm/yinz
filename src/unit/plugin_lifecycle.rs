@@ -151,6 +151,7 @@ fn file_status(
             pending_permissions: vec![],
             latest_error: None,
             pane: None,
+            commands: vec![],
         }],
     }
 }
@@ -352,11 +353,29 @@ fn runner_status_json_is_additive_and_plain_text_escapes_controls() {
         super::plugin_runner_column(status, false),
         r" runner: peer\nname version: 2\r protocol: 1"
     );
+    let row = super::plugin_list_row(&response.plugins[0]).unwrap();
+    response.plugins[0].commands = vec![yinz_types::plugin_commands::CommandInfo {
+        name: "pr.open".into(),
+        description: "Opens it. Payload: {}".into(),
+    }];
+    assert_eq!(super::plugin_list_row(&response.plugins[0]).unwrap(), row);
     let json = serde_json::to_string(&response).unwrap();
     assert_eq!(
         serde_json::from_str::<PluginResponse>(&json).unwrap(),
         response
     );
+    // A server that predates commands sends no list.
+    let mut older = serde_json::to_value(&response).unwrap();
+    let commands = older["plugins"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("commands");
+    assert_eq!(
+        commands,
+        Some(serde_json::json!([{"name":"pr.open","description":"Opens it. Payload: {}"}]))
+    );
+    let older = serde_json::from_value::<PluginResponse>(older).unwrap();
+    assert!(older.plugins[0].commands.is_empty());
     #[derive(serde::Deserialize)]
     struct OldStatus {
         state: PluginState,

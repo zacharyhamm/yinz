@@ -1,0 +1,288 @@
+//! Pipe messages without a destination, through the real plugin thread: a registered command
+//! name reaches only its owner, and any other name is broadcast.
+use super::*;
+use std::path::Path;
+use yinz_types::internal_ids::{PluginId, TabId};
+
+const FIRST: ClientId = ClientId::new(1);
+const SECOND: ClientId = ClientId::new(2);
+const OWNER: PluginId = PluginId::new(0);
+const OBSERVER: PluginId = PluginId::new(1);
+
+struct Session {
+    sender: SenderWithContext<PluginInstruction>,
+    server: Watched<Vec<ServerInstruction>>,
+    owner: PathBuf,
+    observer: PathBuf,
+    markers: std::cell::Cell<usize>,
+    _directory: tempfile::TempDir,
+    _teardown: teardown::Teardown,
+}
+
+fn shared() -> BTreeMap<String, String> {
+    BTreeMap::from([("shared".into(), "true".into())])
+}
+
+impl Session {
+    /// Two shared plugins created by the first of two clients. Only the first registers
+    /// `pr.open`; the second registers `pr.other`.
+    fn new() -> Self {
+        let directory = tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (sender, server_receiver, screen_receiver, teardown) =
+            owned_server(Some(root.clone()), None);
+        let server = Watched::new(vec![]);
+        teardown.observe("server", log_until_disconnect(&server, server_receiver));
+        let screen = Watched::new(vec![]);
+        teardown.observe("screen", log_until_disconnect(&screen, screen_receiver));
+        let stage = |name: &str, command: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let runner = std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap();
+            yinz_test_support::link_executable(Path::new(&runner), &dir.join("peer"));
+            std::fs::write(
+                dir.join("plugin.kdl"),
+                "runner \"exec\"\ncommand \"./peer\" \"manifest-commands\" \"one argument\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("commands.json"),
+                format!(r#"[{{"name":"{command}","description":""}}]"#),
+            )
+            .unwrap();
+            dir
+        };
+        let session = Self {
+            sender,
+            server,
+            owner: stage("owner", "pr.open"),
+            observer: stage("observer", "pr.other"),
+            markers: Default::default(),
+            _directory: directory,
+            _teardown: teardown,
+        };
+        session.send(PluginInstruction::AddClient(FIRST));
+        for dir in [&session.owner, &session.observer] {
+            session.load(dir);
+        }
+        session.send(PluginInstruction::AddClient(SECOND));
+        session.settle();
+        assert_eq!(yinz_types::plugin_commands::owner("pr.open"), Some(OWNER));
+        assert_eq!(
+            yinz_types::plugin_commands::owner("pr.other"),
+            Some(OBSERVER)
+        );
+        session
+    }
+
+    fn send(&self, instruction: PluginInstruction) {
+        self.sender.send(instruction).unwrap();
+    }
+
+    fn load(&self, dir: &Path) {
+        self.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+            should_float: None,
+            should_be_open_in_place: false,
+            close_replaced_pane: false,
+            pane_title: None,
+            run_plugin_or_alias: RunPluginOrAlias::RunPlugin(
+                RunPlugin {
+                    location: RunPluginLocation::File(dir.to_owned()),
+                    ..Default::default()
+                }
+                .with_configuration(shared()),
+            ),
+            tab_id: Some(TabId::new(1)),
+            pane_id_to_replace: None,
+            client_id: FIRST,
+            size: Size { rows: 10, cols: 80 },
+            cwd: None,
+            focused_plugin_id: None,
+            skip_cache: false,
+            should_focus_plugin: None,
+            floating_pane_coordinates: None,
+            completion_tx: None,
+            overlay_placement: None,
+        })));
+    }
+
+    fn cli(&self, pipe: &str, name: &str, plugin: Option<String>) {
+        self.send(PluginInstruction::CliPipe {
+            focus_plugin: false,
+            pipe_id: pipe.into(),
+            name: name.into(),
+            payload: Some("cli".into()),
+            is_eof: false,
+            configuration: plugin.as_ref().map(|_| shared()),
+            plugin,
+            args: None,
+            floating: None,
+            pane_id_to_replace: None,
+            pane_title: None,
+            cwd: None,
+            skip_cache: false,
+            cli_client_id: ClientId::new(9),
+            source_pane_id: None,
+        });
+    }
+
+    fn key(&self, client: ClientId, name: &str, target: Option<PluginId>, url: Option<String>) {
+        self.send(PluginInstruction::KeybindPipe {
+            key_origin: Some(client),
+            name: name.into(),
+            payload: Some("key".into()),
+            configuration: url.as_ref().map(|_| shared()),
+            plugin: url,
+            args: None,
+            floating: None,
+            should_open_in_place: false,
+            pane_id_to_replace: None,
+            pane_title: None,
+            cwd: None,
+            skip_cache: false,
+            cli_client_id: client,
+            plugin_and_client_id: target.map(|id| (id, client)),
+            notification_end: None,
+        });
+    }
+
+    fn message(&self, name: &str, target: Option<PluginId>, url: Option<String>) {
+        self.send(PluginInstruction::MessageFromPlugin {
+            tooltip_source: None,
+            source_plugin_id: OBSERVER,
+            message: yinz_types::data::MessageToPlugin {
+                plugin_config: url.as_ref().map(|_| shared()).unwrap_or_default(),
+                plugin_url: url,
+                destination_plugin_id: target,
+                message_name: name.into(),
+                message_payload: Some("plugin".into()),
+                message_args: BTreeMap::new(),
+                new_plugin_args: None,
+                floating_pane_coordinates: None,
+            },
+        });
+    }
+
+    /// Send each plugin a directed marker and wait for both answers. A plugin handles its
+    /// messages in order, so everything sent before this has been delivered or never will be.
+    fn settle(&self) {
+        let marker = self.markers.replace(self.markers.get() + 1);
+        for id in [OWNER, OBSERVER] {
+            let pipe = format!("marker-{marker}-{id}");
+            self.cli(&pipe, "marker", Some(format!("plugin_{id}")));
+            self.server
+                .wait_until("the marker is handled", default_timeout(), |log| {
+                    log.iter().find_map(|i| match i {
+                        ServerInstruction::UnblockCliPipeInput(name) if *name == pipe => Some(()),
+                        ServerInstruction::CliPipeError(name, error) if *name == pipe => {
+                            panic!("{pipe}: {error}")
+                        },
+                        _ => None,
+                    })
+                });
+        }
+    }
+
+    /// What `send` delivered to the owner and to the observer.
+    fn delivered(&self, send: impl FnOnce(&Self)) -> [Vec<String>; 2] {
+        let read = |dir: &Path| -> Vec<String> {
+            std::fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("piped "))
+                .filter(|line| !line.starts_with("marker "))
+                .map(str::to_owned)
+                .collect()
+        };
+        let before = [&self.owner, &self.observer].map(|dir| read(dir).len());
+        send(self);
+        self.settle();
+        let [owner, observer] = [&self.owner, &self.observer].map(|dir| read(dir));
+        [owner[before[0]..].to_vec(), observer[before[1]..].to_vec()]
+    }
+}
+
+fn line(name: &str, private: bool, actor: ClientId, payload: &str) -> Vec<String> {
+    vec![format!(
+        "{name} private={private} actor={actor} payload=\"{payload}\""
+    )]
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn named_command_reaches_only_its_owner_from_every_route() {
+    let session = Session::new();
+    // The first client owns the shared instance, and the key acts for the one that pressed it.
+    for client in [SECOND, FIRST] {
+        assert_eq!(
+            session.delivered(|s| s.key(client, "pr.open", None, None)),
+            [line("pr.open", true, client, "key"), vec![]]
+        );
+    }
+    assert_eq!(
+        session.delivered(|s| s.cli("routed", "pr.open", None)),
+        [line("pr.open", true, FIRST, "cli"), vec![]]
+    );
+    assert_eq!(
+        session.delivered(|s| s.message("pr.open", None, None)),
+        [line("pr.open", true, FIRST, "plugin"), vec![]]
+    );
+    assert_eq!(
+        session.delivered(|s| s.message("pr.other", None, None)),
+        [vec![], line("pr.other", true, FIRST, "plugin")]
+    );
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn named_command_routing_leaves_other_messages_unchanged() {
+    let session = Session::new();
+    let both = |payload| {
+        let line = line("pr.unknown", false, FIRST, payload);
+        [line.clone(), line]
+    };
+    // A broadcast is not narrowed to the pressing client, nor acts for it.
+    assert_eq!(
+        session.delivered(|s| s.key(SECOND, "pr.unknown", None, None)),
+        both("key")
+    );
+    assert_eq!(
+        session.delivered(|s| s.cli("broadcast", "pr.unknown", None)),
+        both("cli")
+    );
+    assert_eq!(
+        session.delivered(|s| s.message("pr.unknown", None, None)),
+        both("plugin")
+    );
+
+    // An explicit destination wins over the owner of the name.
+    let url = || Some(format!("file:{}", session.observer.display()));
+    let id = Some(OBSERVER);
+    let to_observer = |actor, payload| [vec![], line("pr.open", true, actor, payload)];
+    assert_eq!(
+        session.delivered(|s| s.key(SECOND, "pr.open", id, None)),
+        to_observer(SECOND, "key")
+    );
+    assert_eq!(
+        session.delivered(|s| s.message("pr.open", id, None)),
+        to_observer(FIRST, "plugin")
+    );
+    assert_eq!(
+        session.delivered(|s| s.cli("by-id", "pr.open", Some(format!("plugin_{OBSERVER}")))),
+        to_observer(FIRST, "cli")
+    );
+    // The client a URL destination acts for is existing behavior and not under test.
+    for route in ["key", "cli", "plugin"] {
+        let [owner, observer] = session.delivered(|s| match route {
+            "key" => s.key(FIRST, "pr.open", None, url()),
+            "cli" => s.cli("by-url", "pr.open", url()),
+            _ => s.message("pr.open", None, url()),
+        });
+        assert!(owner.is_empty(), "{route}: {owner:?}");
+        assert_eq!(observer.len(), 1, "{route}: {observer:?}");
+        assert!(
+            observer[0].starts_with("pr.open private=true "),
+            "{observer:?}"
+        );
+    }
+}

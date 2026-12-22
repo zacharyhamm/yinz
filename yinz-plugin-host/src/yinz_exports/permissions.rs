@@ -267,6 +267,8 @@ pub(super) fn command_permission(kind: CommandType) -> Option<PermissionType> {
         // A message to the plugin's own worker, and the worker's reply to the plugin: both stay
         // inside the plugin (`post_message_to_plugin` always addresses `env.plugin_id`).
         CommandType::PostMessageTo | CommandType::PostMessageToPlugin => return None,
+        // Names that route other senders' messages to this plugin. It gains no reach of its own.
+        CommandType::SetCommands => return None,
         // Listing and watching the assigned host root are part of the baseline capability.
         // Changing that root requires `ChangeHostFolder`, below.
         CommandType::ScanHostFolder | CommandType::WatchFilesystem => return None,

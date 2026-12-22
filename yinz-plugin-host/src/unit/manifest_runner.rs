@@ -1323,6 +1323,231 @@ fn manifest_runner_provider_registration_and_disposal() {
     }
 }
 
+/// Tell a `commands` peer which list to register at its next load or configuration event.
+fn write_commands(root: &Path, names: &[&str]) {
+    let list: Vec<_> = names.iter().map(|name| named(name)).collect();
+    fs::write(
+        root.join("commands.json"),
+        serde_json::to_vec(&list).unwrap(),
+    )
+    .unwrap();
+}
+
+fn named(name: &str) -> yinz_types::plugin_commands::CommandInfo {
+    yinz_types::plugin_commands::CommandInfo {
+        name: name.into(),
+        description: format!("Runs {name}. Payload: {{}}"),
+    }
+}
+
+fn commands_fixture(mode: &str, body: &str, names: &[&str]) -> (tempfile::TempDir, PathBuf) {
+    let (dir, root) = fixture(mode, body);
+    write_commands(&root, names);
+    (dir, root)
+}
+
+fn shared(root: &Path, shared: bool) -> RunPlugin {
+    run(root).with_configuration(BTreeMap::from([("shared".into(), shared.to_string())]))
+}
+
+/// The answers to the peer's `SetCommands` requests, oldest first.
+fn command_outcomes(root: &Path) -> Vec<String> {
+    calls(root)
+        .lines()
+        .filter(|line| line.starts_with("commands "))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn named_command_registration_needs_a_live_shared_parent_with_pipe() {
+    use yinz_types::plugin_commands::{commands_of, owner};
+    // None of these manifests declares a permission.
+    for (mode, is_shared, refusal) in [
+        ("commands", true, None),
+        ("commands", false, Some("require shared true")),
+        ("commands-silent", true, Some("lacks capability pipe")),
+    ] {
+        let (_dir, root) = commands_fixture(mode, "", &["gate.open"]);
+        let mut test = TestBridge::new();
+        let id = start(&mut test, shared(&root, is_shared));
+        let outcomes = command_outcomes(&root);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        if let Some(refusal) = refusal {
+            assert!(
+                outcomes[0].starts_with("commands refused: ") && outcomes[0].contains(refusal),
+                "{outcomes:?}"
+            );
+            assert_eq!(owner("gate.open"), None);
+            assert!(status(&mut test, id).commands.is_empty());
+        } else {
+            assert_eq!(outcomes, ["commands set"]);
+            assert_eq!(owner("gate.open"), Some(id));
+            assert_eq!(status(&mut test, id).commands, [named("gate.open")]);
+            test.bridge.unload_plugin(id).unwrap();
+            test.wait_for_executor(id);
+        }
+        assert!(commands_of(id).is_empty());
+    }
+}
+
+#[test]
+fn named_command_registration_is_refused_for_a_worker() {
+    use yinz_types::plugin_commands::commands_of;
+    let (_dir, root) = commands_fixture("commands-workers", TWO, &["parent.open"]);
+    let mut test = TestBridge::new();
+    let id = start(&mut test, shared(&root, true));
+    assert_eq!(command_outcomes(&root), ["commands set"]);
+    write_commands(&root, &["worker.open"]);
+    let workers = registry(&test);
+    let (generation, _, _) = workers.worker_state("first");
+    post(&workers, "first", "commands");
+    workers.barrier(generation);
+    let log = worker_log(&root, generation);
+    assert!(
+        log.contains("commands refused: Background workers cannot register named commands"),
+        "{log}"
+    );
+    assert_eq!(commands_of(id), [named("parent.open")]);
+}
+
+#[test]
+fn named_command_registration_is_refused_after_the_instance_is_unavailable() {
+    use yinz_types::{data::PluginCommand, plugin_commands::owner};
+    let (_dir, root) = commands_fixture("commands", "", &["live.open"]);
+    let mut test = TestBridge::new();
+    let id = start(&mut test, shared(&root, true));
+    let instance = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(ClientId::new(1)))
+        .unwrap();
+    let mut instance = instance.lock().unwrap();
+    let env = instance.env_mut();
+    let set = |env: &mut crate::plugin_map::PluginEnv| {
+        crate::yinz_exports::run_plugin_command(
+            env,
+            PluginCommand::SetCommands(vec![named("late.open")]),
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    };
+    for flag in [env.unavailable.clone(), env.cancel.clone()] {
+        flag.store(true, Ordering::Release);
+        assert!(set(env).unwrap_err().contains("live plugin instance"));
+        flag.store(false, Ordering::Release);
+    }
+    let generation = env.generation.take();
+    assert!(set(env).unwrap_err().contains("live plugin instance"));
+    env.generation = generation;
+    assert_eq!(owner("late.open"), None);
+    assert_eq!(owner("live.open"), Some(id));
+}
+
+#[test]
+fn named_command_collision_names_the_owner_and_keeps_the_previous_list() {
+    use yinz_types::plugin_commands::{commands_of, owner};
+    let (_first, taken) = commands_fixture("commands", "", &["clash.taken"]);
+    let (_second, root) = commands_fixture("commands", "", &["clash.kept"]);
+    let mut test = TestBridge::new();
+    let holder = start(&mut test, shared(&taken, true));
+    let id = start(&mut test, shared(&root, true));
+    write_commands(&root, &["clash.free", "clash.taken"]);
+    update(&mut test, id);
+    let outcomes = command_outcomes(&root);
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    assert!(
+        outcomes[1].contains(r#""clash.taken" is already registered"#)
+            && outcomes[1].contains(&format!("plugin_{holder}")),
+        "{outcomes:?}"
+    );
+    assert_eq!(status(&mut test, id).commands, [named("clash.kept")]);
+    assert_eq!(status(&mut test, holder).commands, [named("clash.taken")]);
+    assert_eq!(owner("clash.free"), None);
+    // The same instance can replace its list, and an empty one clears it.
+    write_commands(&root, &["clash.free"]);
+    update(&mut test, id);
+    assert_eq!(commands_of(id), [named("clash.free")]);
+    write_commands(&root, &[]);
+    update(&mut test, id);
+    assert_eq!(
+        command_outcomes(&root)[2..],
+        ["commands set", "commands set"]
+    );
+    assert!(status(&mut test, id).commands.is_empty());
+}
+
+#[test]
+fn named_command_reload_lets_the_replacement_register_the_same_names() {
+    use yinz_types::plugin_commands::commands_of;
+    let (_dir, root) = commands_fixture("commands", "", &["swap.keep", "swap.old"]);
+    let mut test = TestBridge::new();
+    let id = test.bridge.next_plugin_id();
+    let seen = Arc::new(Mutex::new(vec![]));
+    let trace = seen.clone();
+    let _probe = discovery::observe(&root.join("plugin.kdl"), move |_, _, _, event| {
+        if event == discovery::Event::Initialized {
+            trace.lock().unwrap().push(commands_of(id).len());
+        }
+    });
+    assert_eq!(start(&mut test, shared(&root, true)), id);
+    assert_eq!(commands_of(id).len(), 2);
+    write_commands(&root, &["swap.keep", "swap.new"]);
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+    assert_eq!(command_outcomes(&root), ["commands set", "commands set"]);
+    assert_eq!(
+        status(&mut test, id).commands,
+        [named("swap.keep"), named("swap.new")]
+    );
+    // The old instance had released its names before the replacement was initialized.
+    assert_eq!(*seen.lock().unwrap(), [0, 0]);
+}
+
+#[test]
+fn named_command_unload_and_crash_remove_the_names() {
+    use yinz_types::plugin_commands::{commands_of, owner};
+    let (_dir, root) = commands_fixture("commands", "", &["end.unload"]);
+    let mut test = TestBridge::new();
+    let id = start(&mut test, shared(&root, true));
+    assert_eq!(status(&mut test, id).commands, [named("end.unload")]);
+    test.bridge.unload_plugin(id).unwrap();
+    test.wait_for_executor(id);
+    assert_eq!(owner("end.unload"), None);
+
+    let (_dir, root) = commands_fixture("commands", "", &["end.crash"]);
+    let id = start(&mut test, shared(&root, true));
+    assert_eq!(status(&mut test, id).commands, [named("end.crash")]);
+    test.pipe(id, "crash");
+    test.settle(id);
+    let (generation, instance, error) = test
+        .receiver::<PluginInstruction>()
+        .try_iter()
+        .find_map(|(i, _)| match i {
+            PluginInstruction::PluginFailed {
+                generation,
+                instance_id,
+                error,
+                failed_to_load: false,
+                ..
+            } => Some((generation, instance_id, error)),
+            _ => None,
+        })
+        .expect("the crash is reported");
+    test.bridge
+        .plugin_failed(id, None, generation, instance, error, false)
+        .unwrap();
+    test.wait_for_executor(id);
+    // The failed plugin is still listed, without its commands.
+    let failed = status(&mut test, id);
+    assert_eq!(failed.state, PluginState::Failed);
+    assert!(failed.commands.is_empty(), "{failed:?}");
+    assert!(commands_of(id).is_empty());
+    assert_eq!(owner("end.crash"), None);
+}
+
 const TWO: &str = "workers \"first\" \"second\"";
 
 fn registry(test: &TestBridge) -> Arc<Workers> {

@@ -58,7 +58,7 @@ pub use yinz_agent_types::program_status;
 // `input::{actions, context_menu, hooks, keybinds, options}` expose them through `yinz_types::`.
 pub use yinz_plugin_types::{
     agent, authoring, command_palette, compact_bytes, configuration, data, mouse, multiplayer,
-    notifications, own_pane, pick, plugin_data, project_config, project_provider,
+    notifications, own_pane, pick, plugin_commands, plugin_data, project_config, project_provider,
     session_destination,
 };
 

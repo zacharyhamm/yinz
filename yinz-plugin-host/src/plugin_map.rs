@@ -1280,6 +1280,7 @@ impl PluginEnv {
 
     pub(crate) fn clear_agent_providers(&self) {
         if let Some(generation) = self.generation {
+            yinz_types::plugin_commands::unregister_owner(generation);
             if yinz_types::project_provider::unregister_owner(generation) {
                 crate::yinz_exports::broadcast_project_providers(&self.senders);
             }
