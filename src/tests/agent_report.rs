@@ -75,35 +75,71 @@ fn listener(dir: &std::path::Path) -> interprocess::local_socket::Listener {
         .unwrap()
 }
 
-// A watchdog exit during pane lookup leaves no session connection to accept.
+/// How many reporters in a row may miss their deadline before the test fails.
+const REPORTER_ATTEMPTS: usize = 5;
+
+/// Run a reporter until one finishes within its deadline.
+///
+/// A local reporter exits one second after it starts, wherever it is. On a loaded machine that
+/// can be before it connects, before it reads its acceptance or before it writes evidence, and
+/// nothing sends its report again. Such a run says nothing about the behavior under test, so
+/// `attempt` returns what was missing and runs again. A reporter that stopped earlier failed for
+/// another reason, which fails the test at once.
+fn within_deadline(mut attempt: impl FnMut(usize) -> Result<(), String>) {
+    let mut missed = Vec::new();
+    for number in 0..REPORTER_ATTEMPTS {
+        let started = Instant::now();
+        let Err(missing) = attempt(number) else {
+            return;
+        };
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= yinz_agent_runtime::report::REPORT_DEADLINE,
+            "reporter stopped after {elapsed:?}, before its deadline: {missing}"
+        );
+        missed.push(missing);
+    }
+    panic!(
+        "{REPORTER_ATTEMPTS} reporters missed their deadline:\n{}",
+        missed.join("\n")
+    );
+}
+
+/// The report `child` sends, or None when it exits without sending one. `child` needs a piped
+/// stdout, whose end shows that it exited.
 fn receive_report(
     listener: &interprocess::local_socket::Listener,
     child: &mut Child,
-) -> (
+) -> Option<(
     IpcReceiverWithContext<ClientToServerMsg>,
     yinz_types::agent::report::AgentReport,
-) {
+)> {
     use nix::poll::{poll, PollFd, PollFlags};
     use std::os::fd::AsFd;
 
     let interprocess::local_socket::Listener::UdSocket(socket) = listener;
-    let mut fds = [PollFd::new(socket.as_fd(), PollFlags::POLLIN)];
-    if poll(&mut fds, 5000u16).unwrap() == 0 {
-        let status = child.try_wait().unwrap();
-        if status.is_none() {
-            let _ = child.kill();
-            child.wait().unwrap();
-        }
-        panic!("report never reached the session, reporter exit status {status:?}");
+    let connection = PollFd::new(socket.as_fd(), PollFlags::POLLIN);
+    let stdout = child.stdout.as_ref().expect("reporter stdout is piped");
+    let exit = PollFd::new(stdout.as_fd(), PollFlags::POLLIN);
+    if poll(&mut [connection.clone(), exit], 30_000u16).unwrap() == 0 {
+        let _ = child.kill();
+        child.wait().unwrap();
+        panic!("reporter outlived its deadline without reaching the session");
+    }
+    // A reporter that connected and then exited left its connection in the backlog.
+    if poll(&mut [connection], 0u16).unwrap() == 0 {
+        return None;
     }
     let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
     receiver
-        .set_recv_timeout(Some(Duration::from_secs(5)))
+        .set_recv_timeout(Some(Duration::from_secs(30)))
         .unwrap();
-    let IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) = receiver.recv_client_msg() else {
-        panic!("expected agent report");
-    };
-    (receiver, report)
+    match receiver.recv_client_msg() {
+        IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) => Some((receiver, report)),
+        // It exited between connecting and reporting.
+        IpcRecv::Eof => None,
+        _ => panic!("expected agent report"),
+    }
 }
 
 /// Accept a report, or return false when its reporter has already given up.
@@ -313,6 +349,14 @@ fn write_event(child: &mut Child, json: &str) {
         .unwrap();
 }
 
+/// Like [`write_event`], for a reporter whose missed deadline [`receive_report`] will notice.
+fn write_event_within_deadline(child: &mut Child, json: &str) {
+    let mut stdin = child.stdin.take().unwrap();
+    if let Err(error) = stdin.write_all(json.as_bytes()) {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+    }
+}
+
 #[test]
 fn daemon_hooks_use_the_registered_conversation_and_ignore_inherited_targets() {
     warm_binary();
@@ -322,90 +366,96 @@ fn daemon_hooks_use_the_registered_conversation_and_ignore_inherited_targets() {
         (false, "StopFailure"),
         (true, "StopFailure"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let launcher_sockets = dir.path().join("launcher");
-        let listener = listener(&launcher_sockets);
-        let _supervisor = pane_routing::Supervisor::new(&launcher_sockets, "report-test", 15);
-        let registry = std::path::Path::new("/tmp")
-            .join(format!("yinz-{}", nix::unistd::Uid::current()))
-            .join("codex");
-        std::fs::create_dir_all(&registry).unwrap();
-        let registration = tempfile::tempdir_in(registry).unwrap();
-        let lease = std::fs::File::create(registration.path().join("lease")).unwrap();
-        lease.lock().unwrap();
-        let thread = uuid::Uuid::new_v4().to_string();
-        let binding = serde_json::json!({
-                "thread_id": thread,
-                "env": {
-                    "YINZ_PANE_REF":"abcdef012345",
-                    "YINZ_SOCKET_DIR": launcher_sockets
-                }
-        });
-        std::fs::write(
-            registration.path().join("binding.json"),
-            binding.to_string(),
-        )
-        .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_yinz"));
-        command
-            .args(["agent", "codex-report"])
-            .env("YINZ_SOCKET_DIR", dir.path().join("daemon"))
-            .env("TMPDIR", dir.path())
-            .env_remove("XDG_RUNTIME_DIR")
-            .env("YINZ_PANE_REF", "aaaaaaaaaaaa")
-            .env("YINZ_SESSION_NAME", "old-session")
-            .env("YINZ_PANE_ID", "20")
-            .env("YINZ_REMOTE_PANE_TOKEN", "old-remote-pane")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if daemon_runtime {
-            command.env("XDG_RUNTIME_DIR", dir.path().join("daemon-runtime"));
-        }
-        let mut child = command.spawn().unwrap();
-        write_event(
-            &mut child,
-            &serde_json::json!({
-                "hook_event_name":hook, "session_id": thread, "turn_id":"turn",
-                "prompt":"PRIVATE PROMPT", "last_assistant_message":"HTTP 400: unsupported model"
-            })
-            .to_string(),
-        );
-        let (receiver, report) = receive_report(&listener, &mut child);
-        assert_eq!(
-            report.pane_id,
-            yinz_types::data::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(15))
-        );
-        if hook == "StopFailure" {
-            assert!(matches!(report.state, AgentReportState::Set(ref agent)
-                if agent.state == yinz_types::agent::AgentState::Idle));
-        }
-        let event = report.event.unwrap();
-        assert_eq!(event.session_id.as_deref(), Some(thread.as_str()));
-        assert_eq!(event.kind, "codex");
-        assert_eq!(event.hook, hook);
-        let raw: yinz_types::agent::AgentHook = serde_json::from_str(&event.raw).unwrap();
-        assert_eq!(raw.turn_id(), Some("turn"));
-        assert_eq!(
-            event.last_message.as_deref(),
-            Some("HTTP 400: unsupported model")
-        );
-        receiver
-            .get_sender::<ServerToClientMsg>()
-            .unwrap()
-            .send_server_msg(ServerToClientMsg::AgentReportAccepted {
-                report_id: report.report_id,
-            })
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(output.stdout.is_empty());
-        assert!(!diagnostics(dir.path()).contains("PRIVATE PROMPT"));
+        within_deadline(|_| daemon_hook_reaches_its_conversation(daemon_runtime, hook));
     }
+}
+
+fn daemon_hook_reaches_its_conversation(daemon_runtime: bool, hook: &str) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher_sockets = dir.path().join("launcher");
+    let listener = listener(&launcher_sockets);
+    let _supervisor = pane_routing::Supervisor::new(&launcher_sockets, "report-test", 15);
+    let registry = std::path::Path::new("/tmp")
+        .join(format!("yinz-{}", nix::unistd::Uid::current()))
+        .join("codex");
+    std::fs::create_dir_all(&registry).unwrap();
+    let registration = tempfile::tempdir_in(registry).unwrap();
+    let lease = std::fs::File::create(registration.path().join("lease")).unwrap();
+    lease.lock().unwrap();
+    let thread = uuid::Uuid::new_v4().to_string();
+    let binding = serde_json::json!({
+            "thread_id": thread,
+            "env": {
+                "YINZ_PANE_REF":"abcdef012345",
+                "YINZ_SOCKET_DIR": launcher_sockets
+            }
+    });
+    std::fs::write(
+        registration.path().join("binding.json"),
+        binding.to_string(),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_yinz"));
+    command
+        .args(["agent", "codex-report"])
+        .env("YINZ_SOCKET_DIR", dir.path().join("daemon"))
+        .env("TMPDIR", dir.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("YINZ_PANE_REF", "aaaaaaaaaaaa")
+        .env("YINZ_SESSION_NAME", "old-session")
+        .env("YINZ_PANE_ID", "20")
+        .env("YINZ_REMOTE_PANE_TOKEN", "old-remote-pane")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if daemon_runtime {
+        command.env("XDG_RUNTIME_DIR", dir.path().join("daemon-runtime"));
+    }
+    let mut child = command.spawn().unwrap();
+    write_event_within_deadline(
+        &mut child,
+        &serde_json::json!({
+            "hook_event_name":hook, "session_id": thread, "turn_id":"turn",
+            "prompt":"PRIVATE PROMPT", "last_assistant_message":"HTTP 400: unsupported model"
+        })
+        .to_string(),
+    );
+    let Some((receiver, report)) = receive_report(&listener, &mut child) else {
+        let output = child.wait_with_output().unwrap();
+        return Err(format!(
+            "no report: {output:?}\n{}",
+            diagnostics(dir.path())
+        ));
+    };
+    assert_eq!(
+        report.pane_id,
+        yinz_types::data::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(15))
+    );
+    if hook == "StopFailure" {
+        assert!(matches!(report.state, AgentReportState::Set(ref agent)
+            if agent.state == yinz_types::agent::AgentState::Idle));
+    }
+    let event = report.event.unwrap();
+    assert_eq!(event.session_id.as_deref(), Some(thread.as_str()));
+    assert_eq!(event.kind, "codex");
+    assert_eq!(event.hook, hook);
+    let raw: yinz_types::agent::AgentHook = serde_json::from_str(&event.raw).unwrap();
+    assert_eq!(raw.turn_id(), Some("turn"));
+    assert_eq!(
+        event.last_message.as_deref(),
+        Some("HTTP 400: unsupported model")
+    );
+    let accepted = accept_report(&receiver, report.report_id);
+    let output = child.wait_with_output().unwrap();
+    if !accepted || !output.status.success() {
+        return Err(format!(
+            "accepted={accepted}: {output:?}\n{}",
+            diagnostics(dir.path())
+        ));
+    }
+    assert!(output.stdout.is_empty());
+    assert!(!diagnostics(dir.path()).contains("PRIVATE PROMPT"));
+    Ok(())
 }
 
 #[test]
