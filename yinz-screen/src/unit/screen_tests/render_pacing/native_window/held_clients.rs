@@ -1073,10 +1073,13 @@ fn a_held_client_recovers_from_every_change_in_one_frame() {
     }
 }
 
+/// The pane `split` adds.
+const SPLIT: TerminalId = TerminalId::new(5);
+
 fn split(session: &mut Session, floating: bool) {
-    let pane = PaneId::Terminal(TerminalId::new(5));
+    let pane = PaneId::Terminal(SPLIT);
     add_pane_to_tab(&mut session.paced.screen, TabId::new(0), pane, floating);
-    session.print_to(TerminalId::new(5), "in the new pane");
+    session.print_to(SPLIT, "in the new pane");
 }
 
 #[test]
@@ -1414,11 +1417,80 @@ impl Link {
     }
 }
 
-/// One line changes every `period` ms after the slow viewer was repainted whole. Returns the
-/// median delay until it sees a change, and the bytes it was sent, both over the second half.
-fn light_output(others: &[ClientId], bytes_per_ms: usize, period: u64) -> (u64, usize) {
+/// What a program prints every period while a viewer is slow.
+#[derive(Clone, Copy, Debug)]
+enum LightOutput {
+    /// One line, rewritten in place.
+    InPlace,
+    /// A line at the bottom, which scrolls the pane.
+    Scroll,
+    /// A key echoed in one pane, while the one beside it scrolls.
+    BesideScroll,
+    /// One line, rewritten beside a Sixel.
+    BesideSixel,
+}
+
+impl LightOutput {
+    fn start(self, session: &mut Session) {
+        // A full pane, so that every line scrolls it and every row then differs.
+        let fill = |session: &mut Session, terminal| {
+            for n in 0..50 {
+                session.print_to(terminal, &Self::line("earlier", n));
+            }
+        };
+        match self {
+            Self::InPlace => {},
+            Self::Scroll => fill(session, TerminalId::new(1)),
+            Self::BesideScroll => {
+                split(session, false);
+                fill(session, SPLIT);
+            },
+            Self::BesideSixel => {
+                session.cell_size();
+                let band = "#1!320~";
+                let bands = vec![band; 40].join("-");
+                session.print(&format!("\x1b[5;1H\x1bPq#1;2;90;0;0{bands}\x1b\\"));
+            },
+        }
+        session.settle();
+    }
+
+    fn line(word: &str, n: u64) -> String {
+        format!("\x1b[999;1H\r\n{word}-{n:05} {}", "text ".repeat(12))
+    }
+
+    fn print(self, session: &mut Session, now: u64) {
+        match self {
+            Self::InPlace => session.print(&format!("\x1b[3;1Hat-{now:05}")),
+            Self::Scroll => session.print(&Self::line("at", now)),
+            Self::BesideScroll => {
+                session.print(&format!("\x1b[3;1Hat-{now:05}"));
+                session.print_to(SPLIT, &Self::line("log", now));
+            },
+            Self::BesideSixel => session.print(&format!("\x1b[10;60Hat-{now:05}")),
+        }
+    }
+}
+
+/// Runs `output` every `period` ms after the slow viewer was repainted whole. Returns the median
+/// delay until it sees a change, and the bytes it was sent, both over the second half.
+fn light_output(
+    output: LightOutput,
+    others: &[ClientId],
+    bytes_per_ms: usize,
+    period: u64,
+) -> (u64, usize) {
     const END: u64 = 20_000;
     let mut session = Session::with(others);
+    for client in session.natives() {
+        // A pane of half this width is still too large for the window.
+        let size = Size {
+            cols: 160,
+            rows: 45,
+        };
+        session.paced.screen.set_client_size(client, size).unwrap();
+    }
+    output.start(&mut session);
     let mut link = Link {
         bytes_per_ms,
         round_trip: 150,
@@ -1436,7 +1508,7 @@ fn light_output(others: &[ClientId], bytes_per_ms: usize, period: u64) -> (u64, 
         }
         let mut requested = session.renders_requested() > 0;
         if now % period == 0 {
-            session.print(&format!("\x1b[3;1Hat-{now:05}"));
+            output.print(&mut session, now);
             waiting.push_back(now);
             requested = true;
         }
@@ -1447,7 +1519,8 @@ fn light_output(others: &[ClientId], bytes_per_ms: usize, period: u64) -> (u64, 
         for sent in rendered.native(CLIENT) {
             let arrives = link.send(now, sent);
             let text = session.text(CLIENT);
-            let (_, shown) = text.split_once("at-").unwrap_or(("", "00000"));
+            // The newest line is the lowest.
+            let (_, shown) = text.rsplit_once("at-").unwrap_or(("", "00000"));
             let shown: u64 = shown[..5].parse().unwrap();
             while waiting.front().is_some_and(|at| *at <= shown) {
                 let at = waiting.pop_front().unwrap();
@@ -1461,23 +1534,45 @@ fn light_output(others: &[ClientId], bytes_per_ms: usize, period: u64) -> (u64, 
         }
     }
     delays.sort_unstable();
+    session.settle();
+    session.assert_current(CLIENT, "after the output");
     (delays[delays.len() / 2], bytes)
 }
 
 /// A repaint that fills the window leaves a viewer stale at the next small change. It gets back
 /// to small frames all the same, as it does when no healthy viewer shares its tab.
-#[test]
-fn a_slow_viewer_returns_to_small_updates_while_output_continues() {
+#[track_caller]
+fn assert_returns_to_small_updates(output: LightOutput) {
     // 512 kbit/s, 5 Mbit/s and 20 Mbit/s.
     for (bytes_per_ms, period) in [(64, 1000), (625, 100), (2500, 30)] {
-        let (alone, alone_bytes) = light_output(&[], bytes_per_ms, period);
-        let (beside, bytes) = light_output(&[OTHER_CLIENT], bytes_per_ms, period);
+        let (alone, alone_bytes) = light_output(output, &[], bytes_per_ms, period);
+        let (beside, bytes) = light_output(output, &[OTHER_CLIENT], bytes_per_ms, period);
         let measured = format!(
-            "{bytes_per_ms} bytes/ms, every {period} ms: alone {alone} ms {alone_bytes} bytes, \
-             beside a healthy viewer {beside} ms {bytes} bytes"
+            "{output:?}, {bytes_per_ms} bytes/ms, every {period} ms: alone {alone} ms \
+             {alone_bytes} bytes, beside a healthy viewer {beside} ms {bytes} bytes"
         );
         eprintln!("{measured}");
         assert!(beside <= alone + 20, "{measured}");
         assert!(bytes <= alone_bytes * 3 / 2, "{measured}");
     }
+}
+
+#[test]
+fn a_slow_viewer_returns_to_small_updates_while_output_continues() {
+    assert_returns_to_small_updates(LightOutput::InPlace);
+}
+
+#[test]
+fn a_slow_viewer_returns_to_small_updates_while_a_pane_scrolls() {
+    assert_returns_to_small_updates(LightOutput::Scroll);
+}
+
+#[test]
+fn a_slow_viewer_returns_to_small_updates_beside_a_scrolling_pane() {
+    assert_returns_to_small_updates(LightOutput::BesideScroll);
+}
+
+#[test]
+fn a_slow_viewer_returns_to_small_updates_beside_a_sixel() {
+    assert_returns_to_small_updates(LightOutput::BesideSixel);
 }

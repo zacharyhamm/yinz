@@ -1520,7 +1520,7 @@ images in its own medium.
 | Geometry (1) | Pane bounds locate graphics and constrain clipping to the owning pane. The record lists the visible scene; see [Pane and overlay composition](#pane-and-overlay-composition). |
 | Links (2) | Hyperlink table and cell references. A full repaint carries every mapping its cells use; deltas carry only new or retargeted entries. See [Unicode cells, clusters and hyperlinks](#unicode-cells-clusters-and-hyperlinks). Disabled clients receive plain cells. |
 | Kitty (4), Sixel (8) | Independently selectable. Both require geometry and inline media. Kitty also follows the server's graphics setting. Every native client gets Kitty Unicode placeholder cells as blanks that keep their styles; a Kitty client receives the image they name as placements. See [Graphics composition](#graphics-composition). |
-| Row shifts (16) | Move existing cells within the current grid. When a pane's whole viewport scrolls up (main or alternate screen), the writer moves the pane's rows and sends only the rows that changed; see [Full snapshots and incremental frames](#full-snapshots-and-incremental-frames). It sends ordinary rows instead for partial scroll regions, reverse scrolls, scrollback viewing, panes holding Sixel or Kitty images, a selection, search results, plugin highlights, a command-output flash or a synchronized-output frame, and for recipients the moved rectangle does not fit or that see a floating pane, overlay pane, translucent layer, toast, context menu, command palette or permission modal over it. |
+| Row shifts (16) | Move existing cells within the current grid. When a pane's whole viewport scrolls up (main or alternate screen), the writer moves the pane's rows and sends only the rows that changed. The repaint of a viewer that missed frames also moves rows; see [Full snapshots and incremental frames](#full-snapshots-and-incremental-frames). Other frames send ordinary rows instead for partial scroll regions, reverse scrolls, scrollback viewing, panes holding Sixel or Kitty images, a selection, search results, plugin highlights, a command-output flash or a synchronized-output frame, and for recipients the moved rectangle does not fit or that see a floating pane, overlay pane, translucent layer, toast, context menu, command palette or permission modal over it. |
 | Scroll metadata (32) | Signed lines for a pane indexed in the preceding applicable geometry. Requires v3 or later and geometry. The writer reports how far each pane's view moved through its scrollback since the previous frame, only when that frame carried the same geometry, the frame neither clears nor repaints fully, and the pane's scrollback was not reset, resized or swapped in between. The reader accepts the records only under this agreement and resolves each index before animating (see `smooth_scrolling`); unresolved indices are skipped. |
 | Pane associations (64) | Requires v4 and geometry. Each association identifies a terminal and its supervisor by index in this frame’s geometry. Local graphical CLI windows offer this feature when opened without a duration limit or a recording. Missing or ambiguous associations leave the selection out of a capture. |
 
@@ -1973,10 +1973,19 @@ merge. The viewer's state, including its links and images, goes on describing th
 last frame it was sent. It then recovers with one targeted repaint, or with a
 baseline if a skipped frame cleared or resized the display. The server keeps a
 copy of the cells each viewer was sent, and this repaint leaves out the rows the
-viewer already shows. The rows of a pane that showed a Sixel are always sent,
-because a viewer keeps a Sixel until the cells under it are written. A targeted
-repaint of one client carries no shifts, or writes its rows after the pass's
-shifts, so they overwrite the moved cells.
+viewer already shows. If a pane scrolled up meanwhile, the server finds how far by
+looking for its rows further down in that copy, and the repaint moves them with a
+row shift. This needs the row shift agreement, and a pane without a Sixel. Unlike
+other shifts, one of these may pass under a popup or a floating pane, because the
+repaint writes again whatever it displaced. It is used only if it saves cells.
+
+The copy also records which part of which Sixel is over each cell. A Sixel that did
+not change is left out, except the slices in the rows this repaint writes. If any
+Sixel of a pane appeared, moved, was cut or went away, all of the pane's rows and
+Sixels are sent, because the viewer keeps a Sixel until the cells under it are
+written, and draws it at its own cell size. Any other targeted repaint carries
+every row and writes them after the pass's shifts, so they overwrite the moved
+cells.
 
 Watchers receive ANSI output. When a watcher replays a render the followed client
 already consumed, a render that moved rows is replayed as every row, because the
@@ -2131,10 +2140,13 @@ and if anything differs the viewer is marked out of date. The ACK that reopens
 its window then brings one repaint of what its tab shows now. The repaint is
 composed for that viewer alone: the others get no frame for it, even with a toast
 or a translucent overlay on screen, and still get what they are owed. A viewer
-that missed nothing gets no repaint. The repaint carries only the rows that differ
-from what the viewer shows, so after small changes it leaves the window open and
-the viewer returns to ordinary deltas. One that clears the display, or carries a
-Sixel, can still fill the window by itself. Skipped frames lose no controls. A bell
+that missed nothing gets no repaint. The repaint moves rows that scrolled and
+carries only those that differ from what the viewer shows. After small changes,
+including a few scrolled lines, it therefore leaves the window open and the viewer
+returns to ordinary deltas. One that clears the display, replaces most of a pane or
+carries a changed Sixel can still fill the window by itself. So can one for a pane
+that scrolls down, or that scrolls with a Sixel on screen, for which ordinary
+deltas also carry every row. Skipped frames lose no controls. A bell
 rings once with the repaint, which also carries the current title and directory.
 Clipboard writes and desktop notifications are separate messages and are sent
 while the viewer is held.

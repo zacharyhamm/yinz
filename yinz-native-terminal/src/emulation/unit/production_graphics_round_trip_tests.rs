@@ -330,6 +330,10 @@ struct Scene {
     floats: Vec<Float>,
     /// Screen popups, each for one client, painted with their own cells.
     popups: Vec<(ClientId, CellRect)>,
+    /// Viewers whose window is full: what is composed for them is dropped.
+    held: HashSet<ClientId>,
+    /// The row shifts and rows of cells each viewer's last frame carried.
+    carried: HashMap<ClientId, (usize, usize)>,
     /// The graphics records each viewer's last frame carried.
     records: HashMap<ClientId, Vec<GraphicsRecord>>,
 }
@@ -353,6 +357,8 @@ impl Scene {
             viewers: vec![],
             floats: vec![],
             popups: vec![],
+            held: HashSet::new(),
+            carried: HashMap::new(),
             records: HashMap::new(),
         };
         for (index, x) in [0, half].into_iter().enumerate() {
@@ -445,7 +451,7 @@ impl Scene {
         pane.grid.render_full_viewport();
     }
 
-    /// Compose and send one frame to every viewer; each must accept it.
+    /// Compose and send one frame to every viewer that is not held; each must accept it.
     fn frame(&mut self) {
         let mut output = Output::new(
             self.sixels.clone(),
@@ -587,8 +593,21 @@ impl Scene {
                 presentations.insert(viewer.client, presentation);
             }
         }
+        for client in &self.held {
+            output.withhold_client(
+                *client,
+                self.states.get_mut(client).unwrap(),
+                sizes.get(client).copied(),
+                presentations.get(client).copied(),
+                false,
+            );
+        }
         let mut frames = output.serialize_native(&mut self.states, &sizes, &presentations);
         for viewer in &mut self.viewers {
+            if self.held.contains(&viewer.client) {
+                assert!(!frames.contains_key(&viewer.client));
+                continue;
+            }
             let frame = frames
                 .remove(&viewer.client)
                 .expect("every viewer gets a frame");
@@ -612,6 +631,10 @@ impl Scene {
                 }
             }
             self.records.insert(viewer.client, records);
+            self.carried.insert(
+                viewer.client,
+                (view.shifts().entries.len(), view.rows().count()),
+            );
             let applied = viewer.state.apply_frame(&frame).unwrap_or_else(|error| {
                 panic!("viewer {} rejected a frame: {error:?}", viewer.client)
             });
@@ -621,6 +644,13 @@ impl Scene {
                 .unwrap()
                 .acknowledge(applied.seq);
         }
+    }
+
+    /// Send every viewer the whole scene: the repaint of one whose frames were withheld.
+    fn recover(&mut self) {
+        self.held.clear();
+        self.repaint_all();
+        self.frame();
     }
 }
 
@@ -1589,4 +1619,175 @@ fn a_large_image_reaches_a_shared_viewer_as_a_file_and_composes_like_the_portabl
             viewer.client
         );
     }
+}
+
+const SLOW: ClientId = ClientId::new(2);
+
+/// The scene's viewer and a second one, which is held after one frame.
+fn beside_a_slow_viewer(output: &[&[u8]]) -> Scene {
+    let mut scene = Scene::new();
+    scene.attach(Viewer::new(2, TAB, portable()));
+    for bytes in output {
+        scene.feed(0, bytes);
+    }
+    scene.frame();
+    scene.held.insert(SLOW);
+    scene
+}
+
+#[track_caller]
+fn assert_same_picture(scene: &Scene, what: &str) {
+    let [healthy, slow] = &scene.viewers[..] else {
+        unreachable!()
+    };
+    let screen = |viewer: &Viewer| -> Vec<_> {
+        (0..TAB.rows)
+            .flat_map(|row| (0..TAB.cols).map(move |col| (row, col)))
+            .map(|(row, col)| viewer.state.screen().cell(row, col))
+            .collect()
+    };
+    for row in 0..TAB.rows {
+        assert_eq!(slow.text(row), healthy.text(row), "{what}: row {row}");
+    }
+    assert!(screen(slow) == screen(healthy), "{what}: styles");
+    assert_eq!(slow.placements(), healthy.placements(), "{what}");
+    assert!(slow.sixel_canvas() == healthy.sixel_canvas(), "{what}");
+}
+
+#[test]
+fn a_recovery_moves_scrolled_rows_and_keeps_a_sixel_that_did_not_change() {
+    // A Sixel over rows 1 to 3 of the left pane.
+    let mut scene = beside_a_slow_viewer(&[&cup(1, 1), &sixel(60, 9, (100, 0, 0)), &cup(8, 0)]);
+    let full = scene.viewers[1].sixel_canvas();
+    assert_eq!(full.len(), 60 * 54);
+    for (row, sixels) in [(6, 0), (2, 1)] {
+        scene.held.insert(SLOW);
+        scene.feed(0, &cup(row, 15));
+        scene.feed(0, b"line");
+        scene.frame();
+        scene.recover();
+        assert_same_picture(&scene, "text beside the Sixel");
+        assert_eq!(scene.viewers[1].sixel_canvas(), full);
+        // The changed row, and only the slice of the image that writing it erased.
+        assert_eq!(scene.carried[&SLOW], (0, 1), "row {row}");
+        assert_eq!(scene.records[&SLOW].len(), sixels, "row {row}");
+    }
+
+    // The other pane scrolls by three lines meanwhile.
+    for n in 0..TAB.rows {
+        scene.feed(1, format!("\r\nline {n}").as_bytes());
+    }
+    scene.frame();
+    scene.held.insert(SLOW);
+    for n in 0..3 {
+        scene.feed(1, format!("\r\nmore {n}").as_bytes());
+        scene.frame();
+    }
+    scene.recover();
+    assert_same_picture(&scene, "output beside the Sixel's pane");
+    assert_eq!(scene.carried[&SLOW], (1, 3));
+    assert!(scene.records[&SLOW].is_empty());
+
+    // Text erased pixels while the viewer was held, though the cells read the same.
+    scene.held.insert(SLOW);
+    scene.feed(0, &cup(1, 1));
+    scene.feed(0, b" ");
+    scene.frame();
+    scene.recover();
+    assert_same_picture(&scene, "a hole in the Sixel");
+    assert_eq!(scene.viewers[1].sixel_canvas().len(), full.len() - 10 * 20);
+}
+
+/// The viewer draws a Sixel at its own cell size, here over more cells than the server knows of.
+#[test]
+fn a_recovery_removes_all_of_a_sixel_that_reaches_beyond_its_cells() {
+    let mut scene = Scene::new();
+    let mut slow = Viewer::new(2, TAB, portable());
+    slow.metrics = metrics(5, 10);
+    slow.state.set_cell_size(5, 10);
+    scene.attach(slow);
+    scene.feed(0, &sixel(60, 9, (100, 0, 0)));
+    scene.frame();
+    assert_eq!(scene.viewers[1].sixel_canvas().len(), 60 * 54);
+    scene.held.insert(SLOW);
+    scene.feed(0, b"\x1b[2J");
+    scene.frame();
+    scene.recover();
+    assert!(scene.viewers[1].sixel_canvas().is_empty());
+}
+
+/// Two viewers of a scene that changes at random, of which one is held at random. Whatever it
+/// missed, its repaint leaves it showing what the other shows.
+#[test]
+fn a_recovery_shows_what_every_frame_would_have() {
+    let (mut shifted, mut kept_sixels) = (0, 0);
+    // Fixed seeds: a failure names the one that reproduces it.
+    for seed in 1..=24_u64 {
+        let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut below = |limit: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random % limit) as usize
+        };
+        let mut scene = beside_a_slow_viewer(&[]);
+        scene.held.clear();
+        for step in 0..120 {
+            let pane = below(2);
+            let (row, col) = (below(10), below(14));
+            let mut bytes = cup(row, col);
+            match below(16) {
+                0 => bytes.extend(sixel(
+                    10 + below(90),
+                    1 + below(12),
+                    (100, 0, below(100) as u8),
+                )),
+                1 => bytes = kitty_image(1 + below(3) as u32, row.min(7), col, below(200) as u8),
+                2 => bytes.extend(b"\x1b[2J"),
+                3 => bytes.extend(b"\x1b[2;7r\x1b[7;1H\n\nregion\x1b[r"),
+                4 => bytes.extend(b"\x1b[2L"),
+                5 => bytes.extend(b"   "),
+                6 => {
+                    scene.popups = vec![];
+                    scene.repaint_all();
+                },
+                7 => {
+                    let popup = rect(below(30), below(7), 8, 2);
+                    scene.popups = scene.viewers.iter().map(|v| (v.client, popup)).collect();
+                    scene.repaint_all();
+                },
+                8 => {
+                    scene.floats = match below(2) {
+                        0 => vec![],
+                        _ => vec![Float {
+                            rect: rect(below(25), below(6), 10, 3),
+                            opacity: 100,
+                        }],
+                    };
+                    scene.repaint_all();
+                },
+                9..=11 => bytes.extend(format!("e\u{301}\u{4e2d}{step}").as_bytes()),
+                _ => {
+                    bytes = cup(9, 0);
+                    for n in 0..=below(4) {
+                        bytes.extend(format!("\n\r\x1b[3{}m{step} {n}\x1b[m", n + 1).as_bytes());
+                    }
+                },
+            }
+            scene.feed(pane, &bytes);
+            if below(3) > 0 {
+                scene.held.insert(SLOW);
+                scene.frame();
+                continue;
+            }
+            let recovers = scene.states[&SLOW].skipped_frames().is_some();
+            scene.recover();
+            assert_same_picture(&scene, &format!("seed {seed}, step {step}"));
+            let (shifts, rows) = scene.carried[&SLOW];
+            shifted += usize::from(shifts > 0);
+            kept_sixels +=
+                usize::from(recovers && rows < 6 && !scene.viewers[1].sixel_canvas().is_empty());
+        }
+    }
+    assert!(shifted > 50 && kept_sixels > 50, "{shifted} {kept_sixels}");
 }

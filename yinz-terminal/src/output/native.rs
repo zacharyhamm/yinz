@@ -14,7 +14,7 @@ use pane_grid::PaneLocalContent;
 pub(super) use pane_grid::PaneLocalPass;
 pub use pane_grid::{native_clip, PaneGridInputs, PaneHit};
 mod pane_grid;
-use shown::{EncodedRow, LastWriters, ShownCells};
+use shown::{EncodedRow, Repaint, ShownCells};
 mod shown;
 pub use withheld::SkippedFrames;
 mod withheld;
@@ -1604,7 +1604,7 @@ impl Output {
                 .map(|handler| handler.borrow());
             let mut encoder = CellEncoder::new(handler.as_deref());
             let mut clusters = ClusterInterner::default();
-            let mut rows = Vec::with_capacity(chunks.len());
+            let mut encoded = Vec::with_capacity(chunks.len());
             for (chunk, layout) in chunks.iter().zip(&layouts) {
                 let Some(layout) = layout else { continue };
                 let cells = encoder.encode(
@@ -1623,36 +1623,13 @@ impl Output {
                 for (shown, cell) in state.viewport_links[start..].iter_mut().zip(&cells) {
                     *shown = cell.link;
                 }
-                rows.push(EncodedRow {
+                encoded.push(EncodedRow {
                     x: chunk.x + dx,
                     y: chunk.y + dy,
                     cells,
                 });
             }
             let clusters = clusters.take();
-            // A repaint after withheld frames is composed whole. The cells the client already
-            // shows are left out, or on a slow link each repaint would fill the window again,
-            // and the smallest change meanwhile would need another.
-            let last_writers = (recovers && !cleared).then(|| LastWriters::new(&rows, size));
-            for (index, mut row) in rows.into_iter().enumerate() {
-                if last_writers
-                    .as_ref()
-                    .is_some_and(|last| !last.needs(index, &row, &state.shown, &clusters))
-                {
-                    continue;
-                }
-                state.shown.write(&row, &clusters);
-                for cell in &mut row.cells {
-                    if let Some(id) = cell.cluster_id() {
-                        // Interns what `clusters` holds, in the same order, so it always fits.
-                        cell.ch = clusters
-                            .get(id)
-                            .and_then(|text| builder.cluster(text))
-                            .unwrap_or(' ' as u32);
-                    }
-                }
-                builder.push_row(row.y as u16, row.x as u16, &row.cells);
-            }
             for (content, layouts) in local_content.iter().zip(&local_layouts) {
                 let Some(mut grid) = pane_cells.remove(&content.pane) else {
                     continue;
@@ -1793,7 +1770,12 @@ impl Output {
             }
             builder.set_cursor(cursor);
             self.post_vte_instructions.remove(client);
+            if content_changed {
+                // The client drops the Sixels whose pane is gone and cuts the others anew.
+                state.shown.forget_with_sixels();
+            }
             let mut sixel_panes = HashSet::new();
+            let mut sixels = Vec::new();
             // Sixel already has cropped slices, occluded by floating panes, at this stage. The
             // popups cut them here; a Sixel the frame does not re-send is cut by the client
             // under the popup's written cells.
@@ -1803,7 +1785,6 @@ impl Output {
             {
                 let popups = FloatingPanesStack::occluding(popup_rects.iter().copied());
                 let mut visible = Vec::new();
-                let mut drawn_over = Vec::new();
                 for PaneSixels { pane, chunks } in groups {
                     let Some((_, bounds)) = state.pane_content.iter().find(|(id, _)| *id == pane)
                     else {
@@ -1812,13 +1793,6 @@ impl Output {
                     let chunks = popups.visible_sixel_image_chunks(chunks, None, &cell);
                     if !chunks.is_empty() {
                         sixel_panes.insert(pane);
-                        // The client keeps a Sixel until the cells under it are written, and
-                        // confines it to its pane whatever its own cell size is.
-                        drawn_over.push(CellRect {
-                            x: bounds.x + dx,
-                            y: bounds.y + dy,
-                            ..*bounds
-                        });
                     }
                     visible.extend(
                         chunks
@@ -1827,12 +1801,73 @@ impl Output {
                             .filter(|chunk| anchor_visible(chunk.cell_x, chunk.cell_y)),
                     );
                 }
-                for rect in drawn_over {
-                    state.shown.forget(rect);
+                let store = self.sixel_image_store.borrow();
+                sixels = without_repeats(visible, same_sixel_chunk)
+                    .into_iter()
+                    .map(|chunk| (chunk, store.revision(chunk.sixel_image_id), cell))
+                    .collect();
+            }
+            // A repaint after withheld frames is composed whole. What the client already shows is
+            // left out, or on a slow link each repaint would fill the window again, and the
+            // smallest change meanwhile would need another.
+            let repaint = (recovers && !cleared).then(|| {
+                let mut repaint = Repaint::new(&encoded, &clusters, size);
+                for (chunk, revision, cell) in &sixels {
+                    repaint.draw_sixel(chunk, *revision, *cell, (dx, dy));
                 }
+                repaint
+            });
+            if let Some(repaint) = &repaint {
+                let mut entries = Vec::new();
+                for (_, bounds) in &state.pane_content {
+                    let rect = CellRect {
+                        x: bounds.x + dx,
+                        y: bounds.y + dy,
+                        ..*bounds
+                    };
+                    repaint.forget_changed_sixels(&mut state.shown, rect);
+                    if shifts.is_empty()
+                        && state.agreement.features & caps::SHIFTS != 0
+                        && let Some(shift) = repaint.find_shift(&encoded, &state.shown, rect)
+                    {
+                        // The repaint writes a link ID to every cell this moves, so the link
+                        // shadow already has them.
+                        state.shown.shift(&shift);
+                        entries.push(shift);
+                    }
+                }
+                builder.push_shifts(&ShiftRecord { entries });
+            }
+            for (index, mut row) in encoded.into_iter().enumerate() {
+                if repaint
+                    .as_ref()
+                    .is_some_and(|repaint| !repaint.needs(index, &row, &state.shown))
+                {
+                    continue;
+                }
+                state.shown.write(&row, &clusters);
+                for cell in &mut row.cells {
+                    if let Some(id) = cell.cluster_id() {
+                        // Interns what `clusters` holds, in the same order, so it always fits.
+                        cell.ch = clusters
+                            .get(id)
+                            .and_then(|text| builder.cluster(text))
+                            .unwrap_or(' ' as u32);
+                    }
+                }
+                builder.push_row(row.y as u16, row.x as u16, &row.cells);
+            }
+            for (chunk, revision, cell) in sixels {
+                let parts = match &repaint {
+                    Some(repaint) => {
+                        repaint.missing_sixel_rows(&state.shown, &chunk, cell, (dx, dy))
+                    },
+                    None => vec![chunk],
+                };
                 let mut store = self.sixel_image_store.borrow_mut();
-                for chunk in without_repeats(visible, same_sixel_chunk) {
-                    if let Some(record) = sixel_record(&mut store, chunk, (dx, dy)) {
+                for part in parts {
+                    state.shown.draw_sixel(&part, revision, cell, (dx, dy));
+                    if let Some(record) = sixel_record(&mut store, part, (dx, dy)) {
                         builder.extend_graphics(&[record]);
                     }
                 }

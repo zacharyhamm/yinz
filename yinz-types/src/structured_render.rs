@@ -109,7 +109,7 @@ const CURSOR_SHAPE_MASK: u8 = 0b0111_1111;
 pub const CURSOR_BLINKING: u8 = 1 << 7;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WireCell {
     pub ch: u32,
     pub fg: u32,

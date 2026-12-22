@@ -529,6 +529,7 @@ impl Default for SixelLimits {
 #[derive(Debug, Clone)]
 struct StoredSixelImage {
     image: Rc<SixelImage>,
+    revision: u64,
     initially_empty: bool,
     cache: SixelImageCache,
     reserved_bytes: usize,
@@ -556,6 +557,7 @@ fn image_storage_bytes(image: &SixelImage) -> Option<usize> {
 pub struct SixelImageStore {
     sixel_images: HashMap<usize, StoredSixelImage>,
     next_image_id: usize,
+    last_revision: u64,
     limits: SixelLimits,
     reserved_bytes: usize,
     reserved_images: usize,
@@ -600,10 +602,12 @@ impl SixelImageStore {
         self.reserved_bytes = reserved_bytes;
         self.reserved_images = reserved_images;
         let initially_empty = !image.pixels.iter().flatten().any(|pixel| pixel.on);
+        self.last_revision += 1;
         self.sixel_images.insert(
             image_id,
             StoredSixelImage {
                 image: Rc::new(image),
+                revision: self.last_revision,
                 initially_empty,
                 cache: HashMap::new(),
                 reserved_bytes: bytes,
@@ -624,6 +628,7 @@ impl SixelImageStore {
             retained_id,
             StoredSixelImage {
                 image: stored.image.clone(),
+                revision: stored.revision,
                 initially_empty: stored.initially_empty,
                 cache: HashMap::new(),
                 reserved_bytes: stored.reserved_bytes,
@@ -673,6 +678,8 @@ impl SixelImageStore {
             pixel_rect.width,
             pixel_rect.height,
         );
+        self.last_revision += 1;
+        stored.revision = self.last_revision;
         stored.cache.retain(|cached_rect, cached| {
             if cached_rect.intersecting_rect(&pixel_rect).is_none() {
                 true
@@ -684,6 +691,13 @@ impl SixelImageStore {
         });
         stored.cache.shrink_to_fit();
         true
+    }
+    /// Names the pixels an image has now. No other pixels in this store ever have the same
+    /// revision, but an image and its retained snapshot share one until either changes.
+    pub fn revision(&self, image_id: usize) -> Option<u64> {
+        self.sixel_images
+            .get(&image_id)
+            .map(|stored| stored.revision)
     }
     pub fn image_size(&self, image_id: usize) -> Option<SizeInPixels> {
         let (height, width) = self.sixel_images.get(&image_id)?.image.pixel_size();

@@ -2,10 +2,13 @@
 use super::super::output_tests::{create_test_kitty_parts, kitty_chunk, store_test_kitty_image};
 use super::*;
 use crate::ui::damage::CellRect;
+use yinz_types::render_negotiation as caps;
+use yinz_types::structured_render::{PaneRect, ShiftEntry};
 
 const CLIENT: ClientId = ClientId::new(1);
 const OTHER: ClientId = ClientId::new(2);
 const SIZE: Size = Size { cols: 12, rows: 4 };
+const PANE: PaneId = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1));
 
 fn pass(clients: &[ClientId]) -> Output {
     let mut output = Output::default();
@@ -153,7 +156,6 @@ fn a_withheld_resize_or_change_outside_the_output_is_a_change() {
 fn a_withheld_image_or_its_removal_is_a_change() {
     let parts = create_test_kitty_parts();
     let image = store_test_kitty_image(&parts.0, 30, 40);
-    let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1));
     let compose = |images: usize| {
         let mut output = Output {
             kitty_image_store: parts.0.clone(),
@@ -169,9 +171,9 @@ fn a_withheld_image_or_its_removal_is_a_change() {
             width: 10,
             height: 20,
         });
-        set_image_pane(&mut output, CLIENT, pane, 12, 4);
+        set_image_pane(&mut output, CLIENT, PANE, 12, 4);
         let chunks = (0..images).map(|_| kitty_chunk(image, 1, 2, 1)).collect();
-        output.add_kitty_image_chunks_to_client(CLIENT, pane, chunks, None);
+        output.add_kitty_image_chunks_to_client(CLIENT, PANE, chunks, None);
         output
     };
     // Before the image was sent, then after.
@@ -325,13 +327,13 @@ fn a_repaint_of_only_what_differs_shows_what_every_frame_would_have() {
         };
         let mut screen: Vec<_> = (0..SIZE.rows).map(|_| new_row(&mut below)).collect();
         let mut agreed = NativeRenderState::default();
-        agreed.agreement.features |= yinz_types::render_negotiation::SHIFTS;
+        agreed.agreement.features |= caps::SHIFTS;
         let mut other = NativeRenderState::default();
         other.agreement = agreed.agreement.clone();
         let mut states = HashMap::from([(CLIENT, agreed), (OTHER, other)]);
         let mut readers = HashMap::from([(CLIENT, Reader::new()), (OTHER, Reader::new())]);
         let mut had_popup = false;
-        let mut recoveries = 0;
+        let (mut recoveries, mut shifted) = (0, 0);
         for step in 0..250 {
             let mut changed: Vec<usize> = vec![];
             let popup = below(3) == 0;
@@ -355,6 +357,7 @@ fn a_repaint_of_only_what_differs_shows_what_every_frame_would_have() {
             let mut output = Output::default();
             output.add_clients(&HashSet::from([CLIENT, OTHER]), links.clone(), None);
             for client in [CLIENT, OTHER] {
+                set_image_pane(&mut output, client, PANE, 12, 4);
                 let mut chunks: Vec<_> = (0..SIZE.rows)
                     .filter(|row| (client == CLIENT && skipped) || changed.contains(row))
                     .map(|row| {
@@ -390,6 +393,8 @@ fn a_repaint_of_only_what_differs_shows_what_every_frame_would_have() {
             }
             if frames.contains_key(&CLIENT) {
                 recoveries += usize::from(skipped);
+                let shifts = decode(&frames[&CLIENT]).unwrap().shifts();
+                shifted += usize::from(skipped && !shifts.is_empty());
                 assert_eq!(
                     readers[&CLIENT].cells(),
                     readers[&OTHER].cells(),
@@ -398,6 +403,7 @@ fn a_repaint_of_only_what_differs_shows_what_every_frame_would_have() {
             }
         }
         assert!(recoveries > 20, "seed {seed}: {recoveries}");
+        assert!(shifted > 5, "seed {seed}: {shifted}");
     }
 }
 
@@ -457,9 +463,108 @@ fn a_repaint_leaves_out_rows_that_the_client_shows_or_never_sees() {
     );
 }
 
+/// Output scrolled by an amount nobody recorded. The repaint finds the rows the viewer has.
+#[test]
+fn a_repaint_moves_the_rows_that_scrolled() {
+    // Two panes side by side, of 6 columns and 4 rows, and a popup over the first.
+    let compose = |left: [&'static str; 4], right: [&'static str; 4], popup: Option<usize>| {
+        move || {
+            let mut output = Output::default();
+            output.add_clients(
+                &HashSet::from([CLIENT]),
+                Rc::new(RefCell::new(LinkHandler::new())),
+                None,
+            );
+            let mut geometry = tiled_geometry();
+            let first = geometry.panes[1];
+            geometry.panes[0] = PaneRect { x: 0, ..first };
+            let scroll = [1, 2].map(|pane| NativePaneScroll {
+                header_rows: 0,
+                pane: PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(pane)),
+                supervisor: None,
+                state: None,
+            });
+            output.set_native_geometry(CLIENT, geometry, scroll.to_vec());
+            let rows = left.iter().enumerate().map(|(y, text)| (0, y, *text));
+            let rows = rows.chain(right.iter().enumerate().map(|(y, text)| (6, y, *text)));
+            let popup = popup.map(|y| (1, y, "pop"));
+            let chunks = rows
+                .chain(popup)
+                .map(|(x, y, text)| CharacterChunk::new(grid_cells(&format!("{text:<3}")), x, y));
+            // Rows of a pane fill its width.
+            let chunks = chunks
+                .map(|mut chunk| {
+                    if chunk.width() < 6 && chunk.x != 1 {
+                        let blank = vec![TerminalCharacter::new(' '); 6 - chunk.width()];
+                        chunk.terminal_characters.extend(blank);
+                    }
+                    chunk
+                })
+                .collect();
+            output
+                .add_character_chunks_to_client(CLIENT, chunks, None)
+                .unwrap();
+            output
+        }
+    };
+    let entry = |x, lines| ShiftEntry {
+        x,
+        y: 0,
+        cols: 6,
+        rows: 4,
+        lines,
+    };
+    let repaint = |shifts: bool, next: &dyn Fn() -> Output| {
+        let mut state = NativeRenderState::default();
+        if shifts {
+            state.agreement.features |= caps::SHIFTS;
+        }
+        let mut states = HashMap::from([(CLIENT, state)]);
+        let first = ["a", "b", "c", "d"];
+        send(
+            &mut compose(first, ["1", "2", "3", "4"], None)(),
+            &mut states,
+        );
+        let state = states.get_mut(&CLIENT).unwrap();
+        assert!(withhold(&mut next(), state));
+        let frames = send(&mut next(), &mut states);
+        let frame = decode(&frames[&CLIENT]).unwrap();
+        let rows = frame
+            .rows()
+            .map(|(row, _)| (row.x0, row.y))
+            .collect::<Vec<_>>();
+        (frame.shifts().entries, rows)
+    };
+    let still = ["1", "2", "3", "4"];
+    let one = compose(["b", "c", "d", "e"], still, None);
+    assert_eq!(repaint(true, &one), (vec![entry(0, 1)], vec![(0, 3)]));
+    // Each pane moves by its own amount.
+    let both = compose(["b", "c", "d", "e"], ["3", "4", "5", "6"], None);
+    assert_eq!(
+        repaint(true, &both),
+        (vec![entry(0, 1), entry(6, 2)], vec![(0, 3), (6, 2), (6, 3)])
+    );
+    // A viewer that did not agree to shifts gets the rows.
+    assert_eq!(
+        repaint(false, &one),
+        (vec![], (0..4).map(|y| (0, y)).collect())
+    );
+    // Nothing is moved for rows that are gone, or if more of them are still in place.
+    let new = compose(["w", "x", "y", "z"], still, None);
+    assert_eq!(repaint(true, &new).0, []);
+    let edited = compose(["a", "c", "c", "d"], still, None);
+    assert_eq!(repaint(true, &edited), (vec![], vec![(0, 1)]));
+    // A popup's row is sent with what it covers, and the others still move.
+    let under = compose(["b", "c", "d", "e"], still, Some(3));
+    assert_eq!(
+        repaint(true, &under),
+        (vec![entry(0, 1)], vec![(0, 3), (1, 3)])
+    );
+}
+
 /// A viewer keeps a Sixel until the cells under it are written, whatever those cells say.
 #[test]
-fn a_repaint_writes_the_cells_under_a_sixel() {
+fn a_repaint_writes_the_cells_under_a_sixel_only_when_it_changes() {
     use crate::panes::sixel::SixelGrid;
     let template = Output::default();
     *template.character_cell_size.borrow_mut() = Some(SizeInPixels {
@@ -474,7 +579,6 @@ fn a_repaint_writes_the_cells_under_a_sixel() {
     grid.handle_byte(b'~');
     assert!(grid.end_image(0, 0).is_some());
     let image = grid.image_coordinates().next().unwrap().0;
-    let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1));
     let compose = |shown: bool| {
         let template = &template;
         move || {
@@ -485,7 +589,7 @@ fn a_repaint_writes_the_cells_under_a_sixel() {
                 None,
             );
             // The pane has the first two rows.
-            set_image_pane(&mut output, CLIENT, pane, 12, 2);
+            set_image_pane(&mut output, CLIENT, PANE, 12, 2);
             let chunks = (0..SIZE.rows)
                 .map(|y| CharacterChunk::new(grid_cells("            "), 0, y))
                 .collect();
@@ -502,14 +606,14 @@ fn a_repaint_writes_the_cells_under_a_sixel() {
                 sixel_image_id: image,
             };
             if shown {
-                output.add_sixel_image_chunks_to_client(CLIENT, pane, vec![sixel], None);
+                output.add_sixel_image_chunks_to_client(CLIENT, PANE, vec![sixel], None);
             }
             output
         }
     };
     let mut states = HashMap::from([(CLIENT, NativeRenderState::default())]);
     send(&mut compose(true)(), &mut states);
-    assert_eq!(repainted_rows(&mut states, compose(true)), [0, 1]);
+    assert!(repainted_rows(&mut states, compose(true)).is_empty());
     // The image is gone, and the cells are as blank as they were under it.
     assert_eq!(repainted_rows(&mut states, compose(false)), [0, 1]);
     assert!(repainted_rows(&mut states, compose(false)).is_empty());

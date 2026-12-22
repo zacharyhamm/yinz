@@ -873,3 +873,31 @@ fn many_crop_rectangles_share_the_entry_limit_across_live_and_retained_images() 
         assert_eq!((copy.reserved_bytes, copy.reserved_images), (0, 0));
     }
 }
+
+#[test]
+fn a_revision_names_the_pixels_an_image_has() {
+    let mut store = SixelImageStore::default();
+    let first = store.insert_image(stored_image(), &[]).unwrap();
+    let second = store.insert_image(stored_image(), &[]).unwrap();
+    let whole = store.revision(first);
+    assert!(whole.is_some());
+    assert_ne!(whole, store.revision(second));
+    let snapshot = store.retain_image(first).unwrap();
+    assert_eq!(store.revision(snapshot), whole);
+
+    let left = PixelRect::new(0, 0, 6, 1);
+    assert!(store.remove_pixels_from_image(first, left));
+    let cut = store.revision(first);
+    assert_ne!(cut, whole);
+    assert_eq!(store.revision(snapshot), whole);
+    // Those pixels are gone already.
+    store.remove_pixels_from_image(first, left);
+    assert_eq!(store.revision(first), cut);
+
+    // A later snapshot reuses the ID, but shows other pixels.
+    store.remove_image(snapshot);
+    assert_eq!(store.retain_image(first), Some(snapshot));
+    assert_eq!(store.revision(snapshot), cut);
+    store.remove_image(first);
+    assert_eq!(store.revision(first), None);
+}
