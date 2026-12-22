@@ -251,9 +251,9 @@ macro_rules! active_tab_and_connected_client_id {
 }
 pub(crate) use active_tab_and_connected_client_id;
 
-// We use this to delay rendering when a new tab opens so that we make sure all plugins
-// (representing portions of the UI) have been fully loaded before the tab is first rendered (with
-// a sensible timeout of 100ms)
+// We use this to delay rendering when a tab is opened, or first seen by a client, so that we make
+// sure all plugins (representing portions of the UI) have been fully loaded and have drawn something
+// before the tab is first rendered (with a sensible timeout of 100ms)
 #[derive(Debug, Clone)]
 pub struct RenderBlocker {
     blocking_plugins: HashMap<PluginId, (ClientId, Instant)>,
@@ -2413,6 +2413,8 @@ impl Screen {
                     .non_fatal();
             }
 
+            self.ready_tab_for_viewers(tab_id);
+
             for (affected_client_id, old_pane_id) in
                 transition.into_iter().flat_map(|t| t.old_focus)
             {
@@ -4500,30 +4502,39 @@ impl Screen {
         for mut plugin_render_asset in plugin_render_assets {
             let plugin_id = plugin_render_asset.plugin_id;
             let client_id = plugin_render_asset.client_id;
-            self.core
-                .render_blocker
-                .complete_render(plugin_id, client_id);
             if !self.accepts_plugin_output(client_id) {
+                self.core
+                    .render_blocker
+                    .complete_render(plugin_id, client_id);
                 continue;
             }
             let mut vte_bytes = Some(std::mem::take(&mut plugin_render_asset.bytes));
             let mut found_plugin = false;
+            let mut shown = false;
 
             {
                 for tab in self.core.tabs.values_mut() {
                     if tab.has_plugin(plugin_id) {
-                        tab.handle_plugin_frame(
-                            plugin_id,
-                            client_id,
-                            vte_bytes.take().unwrap(),
-                            plugin_render_asset.ribbon_arrows,
-                            plugin_render_asset.client_size,
-                        )
-                        .context("failed to process plugin bytes")?;
+                        shown = tab
+                            .handle_plugin_frame(
+                                plugin_id,
+                                client_id,
+                                vte_bytes.take().unwrap(),
+                                plugin_render_asset.ribbon_arrows,
+                                plugin_render_asset.client_size,
+                            )
+                            .context("failed to process plugin bytes")?;
                         found_plugin = true;
                         break;
                     }
                 }
+            }
+            // An empty frame, such as one for a resize before the plugin knows the tabs, or one for
+            // a size the pane no longer has, leaves the pane blank. Frames wait for the next.
+            if shown {
+                self.core
+                    .render_blocker
+                    .complete_render(plugin_id, client_id);
             }
             if found_plugin {
                 self.mark_subscriber_pane_dirty(PaneId::Plugin(plugin_id));

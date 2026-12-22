@@ -3367,6 +3367,21 @@ impl Tab {
         pane_ids.extend(self.overlay_panes.rendered_pane_ids());
         pane_ids
     }
+    /// The plugins on screen of which `client_id` sees nothing yet.
+    pub fn plugins_awaiting_first_frame(&self, client_id: ClientId) -> Vec<PluginId> {
+        self.kitty_visible_pane_ids()
+            .into_iter()
+            .filter_map(|id| match id {
+                PaneId::Plugin(plugin_id) => Some(plugin_id),
+                PaneId::Terminal(_) => None,
+            })
+            .filter(|plugin_id| {
+                self.get_pane_with_id(PaneId::Plugin(*plugin_id))
+                    .and_then(|pane| pane.plugin_control())
+                    .is_some_and(|plugin| plugin.awaits_first_frame(client_id))
+            })
+            .collect()
+    }
     pub fn get_all_pane_ids(&self) -> Vec<PaneId> {
         let mut static_and_floating_pane_ids = self.get_static_and_floating_pane_ids();
         let mut suppressed_pane_ids = self.suppressed_panes.keys().copied().collect();

@@ -1251,6 +1251,31 @@ fn compact_tab_bar_is_the_default_in_windows_that_place_its_rows() {
     assert!(!other.is_compact(PLUGIN));
 }
 
+/// The bar gets its compact size with the switch, not from the first frame, which would show it
+/// blank: only then can the plugin draw what fits. Frames wait for that and not for less.
+#[test]
+fn compact_tab_bar_has_its_size_before_a_tab_is_first_shown() {
+    let mut scene = builtin_scene("yinz:tab-bar", caps::COMPACT_TAB_BAR);
+    let size = scene.grid_size(NATIVE);
+    assert!(size.is_some());
+    new_tab(&mut scene.screen, 5, TabId::new(1));
+    scene.settle();
+    // As if the window had attached again, in the other tab.
+    scene.tab().remove_client_pane_state(NATIVE);
+    assert!(!scene.is_compact(PLUGIN));
+    scene.sizes_sent(NATIVE);
+
+    scene.screen.go_to_tab(TabNumber::new(1), NATIVE).unwrap();
+    assert_eq!(scene.grid_size(NATIVE), size);
+    assert_eq!(scene.sizes_sent(NATIVE), [size]);
+    for (frame_size, waits) in [(None, true), (size, false)] {
+        let frame = scene.frame(NATIVE, 'a', frame_size);
+        scene.receive(vec![frame]);
+        let blocker = &scene.screen.core.render_blocker;
+        assert_eq!(blocker.blocking_plugins.contains_key(&PLUGIN), waits);
+    }
+}
+
 #[test]
 fn plugin_default_matches_a_builtin_by_its_resolved_location() {
     let mut scene = builtin_scene("yinz:strider", 0);

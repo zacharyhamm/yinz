@@ -81,12 +81,13 @@ impl Tab {
             .get_pane_with_id(PaneId::Plugin(pid))
             .and_then(|pane| pane.client_grid_size(client_id));
         self.handle_plugin_frame(pid, client_id, bytes, None, client_size)
+            .map(|_| ())
     }
 
     /// Draw a frame that the plugin laid out for `client_size`, the client's own size, or for
     /// the pane's with `None`. A frame for another client size is stale and is not drawn. The
     /// host is told the current size again then: if it knows that size the right frame is on its
-    /// way, and otherwise it draws one.
+    /// way, and otherwise it draws one. Returns whether the frame was drawn and shows anything.
     pub fn handle_plugin_frame(
         &mut self,
         pid: PluginId,
@@ -94,15 +95,16 @@ impl Tab {
         bytes: VteBytes,
         ribbon_arrows: Option<bool>,
         client_size: Option<(usize, usize)>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(pane) = self.get_pane_with_id(PaneId::Plugin(pid)) else {
-            return Ok(());
+            return Ok(false);
         };
         let wanted = pane.client_grid_size(client_id);
         if wanted != client_size {
             self.send_client_size(pid, client_id, wanted);
-            return Ok(());
+            return Ok(false);
         }
+        let shown = !bytes.is_empty();
         if let Some(control) = self
             .get_pane_with_id_mut(PaneId::Plugin(pid))
             .and_then(|pane| pane.plugin_control_mut())
@@ -113,7 +115,7 @@ impl Tab {
             control.end_client_loading_indication(client_id);
             control.handle_plugin_frame(client_id, bytes, ribbon_arrows);
         }
-        Ok(())
+        Ok(shown)
     }
     pub fn process_pending_vte_events(&mut self, pid: TerminalId) -> Result<()> {
         if let Some(vte_events) = self.pending_vte_events.remove(&pid) {

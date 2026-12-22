@@ -14,6 +14,8 @@ use yinz_types::style::{Palette, Style};
 #[derive(Default)]
 struct ReceivedBytes {
     bytes: Vec<u8>,
+    /// Where each write ends in `bytes`, and when it came. The client writes a frame at a time.
+    writes: Vec<(usize, Instant)>,
     generation: u64,
 }
 
@@ -78,6 +80,20 @@ impl ClientScreen {
         let size = *self.size.lock().unwrap();
         let bytes = self.inner.received_bytes.lock().unwrap().bytes.clone();
         render_bytes(&bytes, size)
+    }
+
+    /// What the screen showed after each write past the first `start` bytes, and when.
+    pub fn frames_after(&self, start: usize) -> Vec<(Instant, GridSnapshot)> {
+        let size = *self.size.lock().unwrap();
+        let (bytes, writes) = {
+            let received = self.inner.received_bytes.lock().unwrap();
+            (received.bytes.clone(), received.writes.clone())
+        };
+        writes
+            .into_iter()
+            .filter(|(end, _)| *end > start)
+            .map(|(end, at)| (at, render_bytes(&bytes[..end], size)))
+            .collect()
     }
 
     pub(crate) fn wait_for_grid<T>(
@@ -194,6 +210,8 @@ impl std::io::Write for ClientScreenWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let mut received_bytes = self.inner.received_bytes.lock().unwrap();
         received_bytes.bytes.extend_from_slice(buf);
+        let end = received_bytes.bytes.len();
+        received_bytes.writes.push((end, Instant::now()));
         received_bytes.generation += 1;
         if let Some(stdout_tap) = self.inner.stdout_tap.lock().unwrap().as_ref() {
             let _ = stdout_tap.send(buf.to_vec());

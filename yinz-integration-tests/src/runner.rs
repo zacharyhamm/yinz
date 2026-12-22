@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ClientScreen;
 use yinz_cli::setup::Setup;
@@ -401,6 +401,11 @@ impl TestClient {
         self.fake_client_handle.client_screen.snapshot()
     }
 
+    /// See [`ClientScreen::frames_after`](crate::ClientScreen::frames_after).
+    pub fn frames_after(&self, start: usize) -> Vec<(Instant, GridSnapshot)> {
+        self.fake_client_handle.client_screen.frames_after(start)
+    }
+
     pub fn raw_bytes(&self) -> Vec<u8> {
         self.fake_client_handle.client_screen.raw_bytes()
     }
@@ -751,6 +756,11 @@ impl TestSession {
 
     pub fn snapshot(&self) -> GridSnapshot {
         self.main_client.snapshot()
+    }
+
+    /// See [`ClientScreen::frames_after`](crate::ClientScreen::frames_after).
+    pub fn frames_after(&self, start: usize) -> Vec<(Instant, GridSnapshot)> {
+        self.main_client.frames_after(start)
     }
 
     pub fn raw_bytes(&self) -> Vec<u8> {
