@@ -578,6 +578,8 @@ impl Tab {
             })
             .max_by_key(|(cols, rows)| cols.saturating_mul(*rows))
             .filter(|(cols, rows)| *cols > 0 && *rows > 0)
+            // The room is the expanded member's; the density is this pane's own.
+            .and_then(|room| Some(self.get_pane_with_id(pane)?.logical_size_of(room)))
     }
 
     /// Create the first controller worker in a region of its own.

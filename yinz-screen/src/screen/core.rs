@@ -381,7 +381,7 @@ impl AgentHost for ScreenCore {
         } else {
             pane.pane_contents(None, false, None)
         };
-        Some((pane.get_content_columns(), contents))
+        Some((pane.logical_size().0, contents))
     }
     fn agent_input_revision(&self, pane: PaneId) -> u64 {
         self.tab_containing_pane(pane)

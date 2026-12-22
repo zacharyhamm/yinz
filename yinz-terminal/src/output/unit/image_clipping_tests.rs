@@ -183,3 +183,77 @@ fn image_clipping_matches_pixel_coverage_for_layers_and_partial_overlap() {
         }
     }
 }
+
+#[test]
+fn density_crop_keeps_text_and_images_inside_the_rectangle() {
+    use super::super::{crop_to_rect, CharacterChunk, RowShift};
+    use crate::panes::terminal_character::TerminalCharacter;
+    use crate::ui::damage::CellRect;
+    let row = |text: &str, x: usize, y: usize| {
+        let mut chunk =
+            CharacterChunk::new(text.chars().map(TerminalCharacter::new).collect(), x, y);
+        chunk.row_shift = Some(RowShift {
+            x: 2,
+            top: 1,
+            width: 9,
+            height: 4,
+            lines: 1,
+            moved: true,
+        });
+        chunk
+    };
+    // Visible columns 2..7 and rows 1..3.
+    let bounds = CellRect {
+        x: 2,
+        y: 1,
+        cols: 5,
+        rows: 2,
+    };
+    let sixel = |cell_x, cell_y| SixelImageChunk {
+        cell_x,
+        cell_y,
+        sixel_image_pixel_x: 0,
+        sixel_image_pixel_y: 0,
+        sixel_image_pixel_width: 30,
+        sixel_image_pixel_height: 40,
+        sixel_image_id: 1,
+    };
+    let mut text = vec![
+        row("abcdefghi", 2, 1),
+        // The wide glyph straddles the edge, so its visible half is blanked.
+        row("abcd界f", 2, 2),
+        row("tail", 7, 2),
+        row("below", 2, 3),
+    ];
+    let mut sixels = vec![sixel(5, 2), sixel(7, 1), sixel(2, 3)];
+    let mut kitty = vec![kitty_chunk(1, 1, 5, 2), kitty_chunk(1, 2, 2, 3)];
+    crop_to_rect(&mut text, &mut sixels, &mut kitty, bounds, Some(CELL));
+    let rows: Vec<(usize, String)> = text
+        .iter()
+        .map(|chunk| {
+            assert_eq!(chunk.row_shift, None);
+            assert_eq!(chunk.width(), 5);
+            let text = chunk.terminal_characters.iter().map(|c| c.character);
+            (chunk.y, text.collect())
+        })
+        .collect();
+    assert_eq!(rows, [(1, "abcde".to_owned()), (2, "abcd ".to_owned())]);
+    // Two columns and one row of 4x6 cells remain.
+    assert_eq!(sixels.len(), 1);
+    assert_eq!(
+        (
+            sixels[0].sixel_image_pixel_width,
+            sixels[0].sixel_image_pixel_height
+        ),
+        (8, 6)
+    );
+    assert_eq!(kitty.len(), 1);
+    assert_eq!(
+        (kitty[0].source_px_width, kitty[0].source_px_height),
+        (8, 6)
+    );
+
+    crop_to_rect(&mut text, &mut sixels, &mut kitty, bounds, None);
+    assert_eq!(text.len(), 2);
+    assert!(sixels.is_empty() && kitty.is_empty());
+}

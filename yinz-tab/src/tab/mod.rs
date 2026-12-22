@@ -56,6 +56,7 @@ use yinz_types::keys::KeyWithModifier;
 use yinz_types::mouse::MouseEvent;
 use yinz_types::multiplayer::AttachedClients;
 use yinz_types::position::Position;
+use yinz_types::structured_render::CellDensity;
 use yinz_types::style::Style;
 use yinz_types::text::clean_string_from_control_and_linebreak;
 
@@ -2962,6 +2963,27 @@ impl Tab {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Size one terminal's grid and PTY by `density`, leaving its frame and neighbours alone.
+    /// Returns whether the pane changed.
+    pub fn set_pane_density(
+        &mut self,
+        pane_id: PaneId,
+        density: Option<CellDensity>,
+    ) -> Result<bool> {
+        let Some(pane) = self.get_pane_with_id_mut(pane_id) else {
+            return Ok(false);
+        };
+        if !pane.set_density(density) {
+            return Ok(false);
+        }
+        let Some(pane) = self.get_pane_with_id(pane_id) else {
+            return Ok(true);
+        };
+        resize_pty!(pane, self.senders, self.character_cell_size)
+            .context("failed to resize the PTY of a compact pane")?;
+        Ok(true)
     }
 
     pub fn resize_pty_all_panes(&mut self) -> Result<()> {

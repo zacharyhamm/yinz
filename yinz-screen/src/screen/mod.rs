@@ -147,6 +147,7 @@ mod plugin_state;
 mod plugins;
 mod render;
 mod session;
+mod shell_density;
 mod sizing;
 mod subscriptions;
 mod tab_groups;
@@ -792,6 +793,8 @@ struct ScreenCore {
     grid_surfaces: HashMap<ClientId, mouse::GridSurfaces>,
     native_render_clients: HashMap<ClientId, yinz_terminal::output::NativeRenderState>,
     client_presentations: HashMap<ClientId, (TabId, crate::output::Presentation)>,
+    /// Shells with a request for compact text, or still sized by one nobody replaced.
+    shell_density: HashMap<PaneId, shell_density::ShellDensity>,
     /// The last session minimum, used to create tabs when no client contributes a size at all:
     /// before the first client reports one, and after every client has detached - a
     /// `yinz action new-tab` still has to build a tab somebody can see when they reattach.
@@ -1587,6 +1590,7 @@ impl Screen {
                 grid_surfaces: HashMap::new(),
                 native_render_clients: HashMap::new(),
                 client_presentations: HashMap::new(),
+                shell_density: HashMap::new(),
                 last_surface_size: client_attributes.size,
                 unowned_strip_fill: HashMap::new(),
                 fading_frame_panes: HashSet::new(),
@@ -3448,24 +3452,14 @@ impl Screen {
                 tab.get_pane_with_id(pane_id).map(|pane| {
                     // A collapsed stack member can have no content rows. It still
                     // needs a usable PTY at startup; leave its layout geometry alone.
-                    let cols = pane.get_content_columns().clamp(1, u16::MAX as usize) as u16;
-                    let rows = pane.get_content_rows().clamp(1, u16::MAX as usize) as u16;
-                    let cell = *self.core.character_cell_size.borrow();
+                    let (cols, rows) = pane.logical_size();
+                    let cell = pane.pty_cell(*self.core.character_cell_size.borrow());
                     (
-                        yinz_types::pane_size::TerminalSize {
-                            cols,
-                            rows,
-                            width_in_pixels: cell.map(|cell| {
-                                cell.width
-                                    .saturating_mul(cols as usize)
-                                    .min(u16::MAX as usize) as u16
-                            }),
-                            height_in_pixels: cell.map(|cell| {
-                                cell.height
-                                    .saturating_mul(rows as usize)
-                                    .min(u16::MAX as usize) as u16
-                            }),
-                        },
+                        yinz_types::pane_size::TerminalSize::of_cells(
+                            cols.max(1),
+                            rows.max(1),
+                            cell,
+                        ),
                         tab_id,
                     )
                 })

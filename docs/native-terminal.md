@@ -1526,8 +1526,8 @@ The last compact cell had visible mask coverage and mapped back to itself.
 The neighboring text and divider stayed fixed. Returning to scale 1 restored
 the original pixels and hits. The feasibility tests use synthetic pane grids.
 The live server sends normal-size content. Compact transport and hit testing
-can also consume a supplied compact grid. Shell resizing, pan and mixed-size
-GPU drawing remain separate work.
+can also consume a supplied compact grid. Pan and mixed-size GPU drawing
+remain separate work.
 
 Keep frames, dividers and overlays in base cells. Bound effective raster
 sizes to 4–512 px. Use `derive_metrics`, which rounds the M advance and
@@ -1577,21 +1577,31 @@ the selected cell size. A stale event is discarded without a legacy retry.
 
 #### Shared geometry and input
 
-The following decisions agree with the Yinz Agenda proposals #922 and
-#923 as supplied on 2026-12-21. They describe future behavior. Keep shell
-sizing disabled until smaller viewers can pan.
+Resize ownership (#922) is implemented in the server but disabled: no client,
+key or command sends its internal request, `ScreenInstruction::SetPaneCompact`.
+Keep it that way until smaller viewers can pan. The #923 decisions agree with
+the Yinz Agenda proposal as supplied on 2026-12-21 and describe future
+behavior.
 
-- **Resize ownership (#922).** In the 96 PPI example at 1×, switching the
-  left pane to compact requests 106 × 30 for that shell. Window geometry
-  sends no resize. The server uses the first eligible native compact
-  requester to size the emulator, PTY grid and PTY pixels together. Other
-  viewers crop or pad.
-  Focus, other viewers' pixel reports and pan cannot take ownership. On
-  reset or departure, hand off deterministically to another requester,
-  otherwise restore ordinary sizing for remaining viewers. Keep the last
-  geometry while detached. Widening the window by one base column does
-  send `TerminalResize`. The server reflows the tab using per-axis minima
-  across its interactive viewers.
+- **Resize ownership (#922).** A terminal pane keeps its frame and sizes its
+  emulator grid, PTY grid and PTY pixels together from one viewer's compact
+  cell. In the 96 PPI example at 1×, a compact left pane has a 106 × 30 shell
+  and 636 × 480 PTY pixels, and its neighbor does not change. The size follows
+  the frame and the owner's measurements.
+  - A request counts while its viewer is attached, interactive and viewing the
+    pane's tab, has negotiated `PANE_GRIDS`, and has measured a compact cell
+    smaller than its normal one. The earliest such request owns the size and
+    keeps it. Focus, repeated requests and other viewers' pixel reports cannot
+    take it.
+  - When the owner resets, detaches, withdraws or changes tabs, the earliest
+    remaining request takes over, otherwise ordinary sizing returns. A detached
+    viewer's requests are forgotten. The last size stays while nobody views
+    the tab. Each server instruction gives the process one final size.
+  - Every viewer gets the same output, cropped at the frame's top-left along
+    with its images. A cursor outside the frame is hidden. The server
+    answers CSI 14t and 16t for a compact pane itself, from its PTY pixels.
+  - Widening the window by one base column still sends `TerminalResize`. The
+    server reflows the tab using per-axis minima across its interactive viewers.
 - **Pan and cursor (#923).** Render the live grid once and crop per
   recipient before composition, including ANSI, Yinz inside Kitty and
   native viewers at different densities. For each attachment and pane,

@@ -40,15 +40,14 @@ struct Snapshot {
     invoked_with: Option<Run>,
 }
 impl TerminalPane {
-    /// Reflow restored terminal state into this pane's content rectangle.
+    /// Reflow restored terminal state at this pane's logical size.
     ///
-    /// Only when the rectangle differs: a resize at the same dimensions would erase restored
+    /// Only when the size differs: a resize at the same dimensions would erase restored
     /// margins and tab stops. Shared by warp and session migration so the two restores agree.
     /// A pane showing its first-run banner redraws it at the new size, as an ordinary resize
     /// does, instead of rewrapping the banner the source drew for its own rectangle.
     pub(super) fn fit_restored_grid(&mut self) {
-        let rows = self.get_content_rows();
-        let cols = self.get_content_columns();
+        let (cols, rows) = self.logical_size();
         if self.grid.height() != rows || self.grid.width() != cols {
             if self.banner.is_some() {
                 self.reflow_lines();

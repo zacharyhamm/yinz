@@ -317,6 +317,11 @@ pub(super) fn process_instruction(
         .context("failed to settle tabs after instruction")
         .non_fatal();
     screen.reconcile_web_focus_after_settlement();
+    // Before placements are confirmed, which report the size a new process starts with.
+    screen
+        .reconcile_shell_density()
+        .context("failed to settle shell sizes after instruction")
+        .non_fatal();
     screen.revalidate_launches();
     screen.confirm_terminal_placements(&mut state.terminal_placements, &state.pending)?;
     if !screen.migration_blocks_normal_work() {

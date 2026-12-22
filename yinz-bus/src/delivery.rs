@@ -155,6 +155,7 @@ impl ScreenInstruction {
             | Self::TerminalPixelDimensions(..)
             | Self::PaneMetrics(..)
             | Self::PaneMouse(..)
+            | Self::SetPaneCompact { .. }
             | Self::TopRowCutout(..)
             | Self::TerminalBackgroundColor(..)
             | Self::TerminalForegroundColor(..)

@@ -461,6 +461,13 @@ pub enum ScreenInstruction {
     /// The first-row columns the client's display cutout hides, if any.
     PaneMetrics(ClientId, yinz_types::structured_render::PaneMetrics),
     PaneMouse(ClientId, yinz_types::structured_render::PaneMouse),
+    /// One viewer asks to size a shell by its compact cell, or stops asking. Nothing in
+    /// production sends this yet: smaller viewers cannot pan a grid larger than its frame.
+    SetPaneCompact {
+        client_id: ClientId,
+        pane_id: PaneId,
+        compact: bool,
+    },
     TopRowCutout(ClientId, Option<yinz_types::data::CutoutColumns>),
     TerminalBackgroundColor(ClientId, String),
     TerminalForegroundColor(ClientId, String),

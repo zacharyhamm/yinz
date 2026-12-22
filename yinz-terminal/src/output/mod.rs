@@ -3001,6 +3001,37 @@ impl OutputBuffer {
     }
 }
 
+/// Keep only what lies inside `bounds`, for a pane whose grid is larger than its visible
+/// rectangle. `cell` is the size viewers draw images with; without it none can be placed.
+pub fn crop_to_rect(
+    text: &mut Vec<CharacterChunk>,
+    sixel: &mut Vec<SixelImageChunk>,
+    kitty: &mut Vec<KittyImageChunk>,
+    bounds: CellRect,
+    cell: Option<SizeInPixels>,
+) {
+    let right = bounds.x + bounds.cols;
+    text.retain_mut(|chunk| {
+        if chunk.y >= bounds.y + bounds.rows || chunk.x >= right {
+            return false;
+        }
+        // The rows that scroll in come from below the edge, where a viewer has nothing to move.
+        chunk.row_shift = None;
+        if chunk.x + chunk.width() > right {
+            chunk.retain_by_width(right - chunk.x);
+        }
+        true
+    });
+    *sixel = std::mem::take(sixel)
+        .into_iter()
+        .filter_map(|chunk| native::clip_sixel(chunk, bounds, cell?))
+        .collect();
+    *kitty = std::mem::take(kitty)
+        .into_iter()
+        .filter_map(|chunk| native::clip_kitty(chunk, bounds, cell?))
+        .collect();
+}
+
 #[cfg(test)]
 mod unit;
 

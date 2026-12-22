@@ -23,17 +23,30 @@ impl Screen {
 
     /// The smallest bounds among the connected interactive clients `counts` selects.
     pub(super) fn min_client_size(&self, counts: impl Fn(&ClientId) -> bool) -> Option<Size> {
-        let connected = self.core.connected_clients.borrow();
-        connected
-            .iter()
-            .filter(|client_id| self.core.bus.senders.session.owns_attachment(**client_id))
-            .filter(|client_id| !self.core.watcher_clients.contains_key(client_id))
-            .filter(|client_id| counts(client_id))
-            .filter_map(|client_id| self.core.client_sizes.get(client_id).copied())
+        self.sized_interactive_clients()
+            .filter(|(client_id, _)| counts(client_id))
+            .map(|(_, size)| size)
             .reduce(|acc, size| Size {
                 rows: acc.rows.min(size.rows),
                 cols: acc.cols.min(size.cols),
             })
+    }
+
+    /// Attached clients that can shape a layout: no watchers, no retired attachments and none
+    /// that has yet to report its bounds.
+    pub(super) fn sized_interactive_clients(&self) -> impl Iterator<Item = (ClientId, Size)> + '_ {
+        let connected: Vec<ClientId> = self
+            .core
+            .connected_clients
+            .borrow()
+            .iter()
+            .copied()
+            .collect();
+        connected
+            .into_iter()
+            .filter(|client_id| self.core.bus.senders.session.owns_attachment(*client_id))
+            .filter(|client_id| !self.core.watcher_clients.contains_key(client_id))
+            .filter_map(|client_id| Some((client_id, *self.core.client_sizes.get(&client_id)?)))
     }
 
     pub(super) fn surface_size(&self) -> Size {

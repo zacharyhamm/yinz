@@ -1658,6 +1658,18 @@ impl Grid {
         self.change_size(intermediate_rows, intermediate_columns);
         self.change_size(new_rows, new_columns);
     }
+    /// Read the cell size from `handle` from now on. Both screens' graphics move to it at once:
+    /// a resize on the alternate screen never reaches the saved primary images.
+    pub fn set_character_cell_size(&mut self, handle: Rc<RefCell<Option<SizeInPixels>>>) {
+        self.sixel_grid.set_character_cell_size(handle.clone());
+        self.kitty.grid.set_character_cell_size(handle.clone());
+        if let Some(alternate) = self.alternate_screen_state.as_mut() {
+            alternate.sixel_grid.set_character_cell_size(handle.clone());
+            alternate.kitty_grid.set_character_cell_size(handle.clone());
+        }
+        self.character_cell_size = handle;
+        self.kitty_invalidate_anchors();
+    }
     pub fn character_cell_size_possibly_changed(&mut self) {
         self.sixel_grid.character_cell_size_possibly_changed();
         self.kitty.grid.character_cell_size_possibly_changed();

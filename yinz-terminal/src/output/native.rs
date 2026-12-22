@@ -167,7 +167,7 @@ fn clip_axis(
     })
 }
 
-fn clip_sixel(
+pub(super) fn clip_sixel(
     chunk: SixelImageChunk,
     bounds: CellRect,
     cell: SizeInPixels,
@@ -246,7 +246,7 @@ fn sixel_record(
     })
 }
 
-fn clip_kitty(
+pub(super) fn clip_kitty(
     chunk: KittyImageChunk,
     bounds: CellRect,
     cell: SizeInPixels,

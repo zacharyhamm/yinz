@@ -127,7 +127,7 @@ impl Screen {
             let p = tab
                 .get_pane_with_id(PaneId::Terminal(terminal))
                 .ok_or(LaunchReason::PlacementRevoked)?;
-            (p.get_content_columns(), p.get_content_rows())
+            p.logical_size()
         } else {
             tab.worker_startup_size(PaneId::Terminal(terminal))
                 .ok_or(LaunchReason::PlacementRevoked)?

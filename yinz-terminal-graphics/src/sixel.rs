@@ -359,6 +359,11 @@ impl SixelGrid {
             None
         }
     }
+    /// Read the cell size from `handle` from now on, rescaling what is already placed.
+    pub fn set_character_cell_size(&mut self, handle: Rc<RefCell<Option<SizeInPixels>>>) {
+        self.character_cell_size = handle;
+        self.character_cell_size_possibly_changed();
+    }
     pub fn character_cell_size_possibly_changed(&mut self) {
         if let (Some(previous_cell_size), Some(character_cell_size)) =
             (self.previous_cell_size, *self.character_cell_size.borrow())

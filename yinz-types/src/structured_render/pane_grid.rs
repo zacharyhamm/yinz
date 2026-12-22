@@ -10,6 +10,39 @@ pub struct PaneMetrics {
     pub normal: (u16, u16),
     pub compact: (u16, u16),
 }
+/// The cell pair that sizes a compact pane: how many compact cells fill the normal ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellDensity {
+    pub normal: (u16, u16),
+    pub compact: (u16, u16),
+}
+impl CellDensity {
+    /// Whether both cells are measurable and the compact one is really the smaller.
+    fn valid(self) -> bool {
+        [self.normal.0, self.normal.1, self.compact.0, self.compact.1]
+            .into_iter()
+            .all(|v| (1..=4096).contains(&v))
+            && self.compact != self.normal
+            && self.compact.0 <= self.normal.0
+            && self.compact.1 <= self.normal.1
+    }
+    /// The whole compact cells that fit a rectangle of `cols` by `rows` normal ones. `None`
+    /// keeps the rectangle's own size: it is empty, the cells give no gain, or the axis limit
+    /// would leave the grid smaller than what is visible.
+    pub fn grid_size(self, cols: u16, rows: u16) -> Option<(u16, u16)> {
+        if !self.valid() || cols == 0 || rows == 0 {
+            return None;
+        }
+        let size = (
+            cells_across(cols, self.normal.0, self.compact.0),
+            cells_across(rows, self.normal.1, self.compact.1),
+        );
+        (size.0 >= cols && size.1 >= rows).then_some(size)
+    }
+}
+fn cells_across(cells: u16, from: u16, to: u16) -> u16 {
+    (u32::from(cells) * u32::from(from) / u32::from(to)).min(4096) as u16
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneMouse {
     pub epoch: u64,
@@ -27,23 +60,22 @@ impl PaneMetrics {
                 .into_iter()
                 .all(|v| (1..=4096).contains(&v))
     }
+    /// The measured cells alone. Epoch and revision change with each binding and must not
+    /// resize a pane.
+    pub fn density(self) -> Option<CellDensity> {
+        let density = CellDensity {
+            normal: self.normal,
+            compact: self.compact,
+        };
+        (self.valid() && density.valid()).then_some(density)
+    }
     pub fn capacity(self, r: &PaneRect, compact: bool) -> Option<(u16, u16)> {
-        if !self.valid()
-            || compact
-                && (self.compact == self.normal
-                    || self.compact.0 > self.normal.0
-                    || self.compact.1 > self.normal.1)
-        {
-            return None;
+        let (cols, rows) = (r.content_cols(), r.content_rows());
+        if compact {
+            return self.density()?.grid_size(cols, rows);
         }
-        let (w, h) = if compact { self.compact } else { self.normal };
-        let axis =
-            |n: u16, a: u16, b: u16| (u32::from(n) * u32::from(a) / u32::from(b)).min(4096) as u16;
-        let size = (
-            axis(r.content_cols(), self.normal.0, w),
-            axis(r.content_rows(), self.normal.1, h),
-        );
-        (size.0 > 0 && size.1 > 0).then_some(size)
+        let size = (cols.min(4096), rows.min(4096));
+        (self.valid() && size.0 > 0 && size.1 > 0).then_some(size)
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

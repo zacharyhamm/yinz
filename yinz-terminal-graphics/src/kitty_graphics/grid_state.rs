@@ -1786,6 +1786,11 @@ impl KittyGrid {
         drop(store);
         self.reclaim_scaled_variants(affected);
     }
+    /// Read the cell size from `handle` from now on, rescaling what is already placed.
+    pub fn set_character_cell_size(&mut self, handle: Rc<RefCell<Option<SizeInPixels>>>) {
+        self.character_cell_size = handle;
+        self.character_cell_size_possibly_changed();
+    }
     pub fn character_cell_size_possibly_changed(&mut self) {
         let Some(cell) = *self.character_cell_size.borrow() else {
             return;

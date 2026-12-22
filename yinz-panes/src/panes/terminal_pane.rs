@@ -18,9 +18,11 @@ use crate::route::NotificationEnd;
 use crate::ClientId;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::{self, Instant};
 use vte;
 use yinz_runtime::errors::prelude::*;
@@ -39,7 +41,9 @@ use yinz_types::keys::{BareKey, KeyModifier, KeyWithModifier};
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::Offset;
 use yinz_types::pane_size::PaneGeom;
+use yinz_types::pane_size::SizeInPixels;
 use yinz_types::position::Position;
+use yinz_types::structured_render::CellDensity;
 use yinz_types::style::{Style, Styling};
 use {
     yinz_ipc::nested_session::NestedSessionMessage, yinz_types::data::InputMode,
@@ -47,6 +51,7 @@ use {
     yinz_types::input::layout::Run,
 };
 
+use crate::ui::damage::CellRect;
 use crate::ui::pane_boundaries_frame::{FrameParams, PaneFrame};
 
 pub const SELECTION_SCROLL_INTERVAL_MS: u64 = 10;
@@ -240,6 +245,11 @@ pub struct TerminalPane {
     agent_hook_flash: bool,
     max_content_width: usize,
     render_width: Option<(usize, usize)>,
+    /// Set while a viewer's compact cell sizes the grid. Session state: never saved or moved
+    /// to another session.
+    density: Option<CellDensity>,
+    /// The cell ordinary panes share, which the grid returns to without a density.
+    shared_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     pane_tabs: Option<yinz_types::pane_tabs::PaneTabsInfo>,
     pane_tabs_views: HashMap<ClientId, crate::pane_tabs::PaneTabsView>,
     pane_tab_titles: Vec<crate::ui::agent_title::AgentTitle>,
@@ -1648,6 +1658,33 @@ impl Pane for TerminalPane {
         self.reflow_lines();
         self.render_full_viewport();
     }
+    fn logical_size_of(&self, visible: (usize, usize)) -> (usize, usize) {
+        self.density
+            .and_then(|density| {
+                density.grid_size(
+                    u16::try_from(visible.0).ok()?,
+                    u16::try_from(visible.1).ok()?,
+                )
+            })
+            .map_or(visible, |(cols, rows)| (cols.into(), rows.into()))
+    }
+    fn pty_cell(&self, shared: Option<SizeInPixels>) -> Option<SizeInPixels> {
+        self.density.map(compact_cell).or(shared)
+    }
+    fn set_density(&mut self, density: Option<CellDensity>) -> bool {
+        if self.density == density {
+            return false;
+        }
+        self.density = density;
+        // Its own handle, so another viewer's pixel report cannot rescale this pane.
+        self.grid.set_character_cell_size(match density {
+            Some(density) => Rc::new(RefCell::new(Some(compact_cell(density)))),
+            None => self.shared_cell_size.clone(),
+        });
+        self.reflow_lines();
+        self.render_full_viewport();
+        true
+    }
     fn character_cell_size_possibly_changed(&mut self) {
         self.grid.character_cell_size_possibly_changed();
         self.render_full_viewport();
@@ -1669,14 +1706,9 @@ impl Pane for TerminalPane {
         }) {
             return None;
         }
-        if self.get_content_rows() < 1 || self.get_content_columns() < 1 {
-            // do not render cursor if there's no room for it
-            return None;
-        }
         let Offset { top, left, .. } = self.content_offset;
         let top = top + self.content_header_rows();
-        self.grid
-            .cursor_coordinates()
+        self.cursor_coordinates()
             .map(|(x, y, is_visible)| (x + left, y + top, is_visible))
     }
     fn is_mid_frame(&self) -> bool {
@@ -1753,6 +1785,7 @@ impl Pane for TerminalPane {
             if rows < 1 || columns < 1 {
                 return Ok(None);
             }
+            let cropped = self.logical_size() != (columns, rows);
             match self.grid.render(content_x, content_y, &self.style) {
                 Ok(rendered_assets) => {
                     let mut rendered_assets = rendered_assets;
@@ -1786,6 +1819,21 @@ impl Pane for TerminalPane {
                                 content_y + row,
                             ));
                         }
+                    }
+                    if cropped && let Some((text, _, sixel, kitty)) = &mut rendered_assets {
+                        crate::output::crop_to_rect(
+                            text,
+                            sixel,
+                            kitty,
+                            CellRect {
+                                x: content_x,
+                                y: content_y,
+                                cols: columns,
+                                rows,
+                            },
+                            // Viewers draw this output with the shared cell, not the grid's.
+                            *self.shared_cell_size.borrow(),
+                        );
                     }
                     self.set_should_render(false);
                     Ok(rendered_assets)
@@ -2451,6 +2499,13 @@ fn agent_from_run(invoked_with: Option<&Run>) -> Option<AgentInfo> {
     })
 }
 
+fn compact_cell(density: CellDensity) -> SizeInPixels {
+    SizeInPixels {
+        width: density.compact.0.into(),
+        height: density.compact.1.into(),
+    }
+}
+
 impl TerminalPane {
     /// The emulated terminal behind this pane.
     pub fn grid(&self) -> &Grid {
@@ -2625,6 +2680,8 @@ impl TerminalPane {
             agent_hook_flash: false,
             max_content_width: 0,
             render_width: None,
+            density: None,
+            shared_cell_size: environment.character_cell_size.clone(),
             metadata: Default::default(),
             pane_tabs: None,
             pane_tabs_views: HashMap::new(),
@@ -2683,14 +2740,13 @@ impl TerminalPane {
             kitty_interceptor: KittyApcInterceptor::new(),
         }
     }
-    /// Resizes the grid to the pane's content area, and only the grid. The pty gets its size
+    /// Resizes the grid to the pane's logical size, and only the grid. The pty gets its size
     /// separately: the pane's container or the tab sends `resize_pty!` through the pty writer,
     /// where the screen thread's `ResizeCache` collapses a burst of resizes into one per pane, and
     /// `ServerOsApi` delivers it over the pane's transport.
     /// Resizing the pty from here would signal the child at every intermediate size.
     fn reflow_lines(&mut self) {
-        let rows = self.get_content_rows();
-        let cols = self.get_content_columns();
+        let (cols, rows) = self.logical_size();
         self.web_terminal = None;
         self.grid.force_change_size(rows, cols);
         if self.banner.is_some() {
@@ -2708,11 +2764,14 @@ impl TerminalPane {
             // do not render cursor if there's no room for it
             return None;
         }
-        self.grid.cursor_coordinates()
+        let visible = (self.get_content_columns(), self.get_content_rows());
+        let cropped = self.logical_size() != visible;
+        self.grid
+            .cursor_coordinates()
+            .filter(|(x, y, _)| !cropped || (*x < visible.0 && *y < visible.1))
     }
     fn render_first_run_banner(&mut self) {
-        let columns = self.get_content_columns();
-        let rows = self.get_content_rows();
+        let (columns, rows) = self.logical_size();
         let banner = match &self.is_held {
             Some((_exit_status, _is_first_run, run_command)) => {
                 render_first_run_banner(columns, rows, &self.style, Some(run_command))

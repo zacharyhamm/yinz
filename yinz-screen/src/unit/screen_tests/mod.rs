@@ -2320,6 +2320,7 @@ mod render_pacing;
 mod reveal_pane;
 mod same_worktree;
 mod scroll_and_warp;
+mod shell_density;
 mod sizing;
 mod subscribers;
 mod synchronized_output;

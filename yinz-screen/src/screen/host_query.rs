@@ -29,6 +29,11 @@ impl Screen {
             self.answer_color_palette_mode_query_locally(pane_id);
             return STARTUP_SENTINEL_TOKEN; // sentinel: no real forward happened
         }
+        // The host would answer with its normal cell and whole window, contradicting the PTY.
+        if let Some(reply) = self.compact_pane_pixel_reply(pane_id, &query) {
+            let _ = self.resume_pane_after_forward(pane_id, reply);
+            return STARTUP_SENTINEL_TOKEN;
+        }
         if let crate::host_query::HostQuery::ClipboardContent { .. } = query {
             if !self.core.paste_buffer_read_enabled {
                 let _ = self.resume_pane_after_forward(pane_id, Vec::new());
@@ -53,6 +58,28 @@ impl Screen {
             self.dispatch_forward(token, pane_id, query);
         }
         token
+    }
+
+    /// The pixel sizes of a pane sized by a compact cell; `None` for ordinary panes and for
+    /// every other query.
+    fn compact_pane_pixel_reply(
+        &self,
+        pane_id: PaneId,
+        query: &crate::host_query::HostQuery,
+    ) -> Option<Vec<u8>> {
+        use crate::host_query::HostQuery;
+        let pane = self
+            .tab_containing_pane(pane_id)?
+            .get_pane_with_id(pane_id)?;
+        // Without a shared cell to fall back on, only a compact pane has one.
+        let cell = pane.pty_cell(None)?;
+        let (cols, rows) = pane.logical_size();
+        let (code, height, width) = match query {
+            HostQuery::TextAreaPixelSize => (4, cell.height * rows, cell.width * cols),
+            HostQuery::CharacterCellPixelSize => (6, cell.height, cell.width),
+            _ => return None,
+        };
+        Some(format!("\x1b[{code};{height};{width}t").into_bytes())
     }
 
     fn enqueue_clipboard_forward(

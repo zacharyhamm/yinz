@@ -29,8 +29,9 @@ use yinz_types::input::layout::{Run, RunPluginLocation};
 use yinz_types::internal_ids::SessionName;
 use yinz_types::keys::KeyWithModifier;
 use yinz_types::mouse::MouseEvent;
-use yinz_types::pane_size::{Offset, PaneGeom};
+use yinz_types::pane_size::{Offset, PaneGeom, SizeInPixels, TerminalSize};
 use yinz_types::position::Position;
+use yinz_types::structured_render::CellDensity;
 use yinz_types::style::{Style, Styling};
 
 #[macro_export]
@@ -39,35 +40,18 @@ macro_rules! resize_pty {
         $crate::resize_pty!($pane, $senders, $character_cell_size, ResizePty)
     }};
     ($pane:expr_2021, $senders:expr_2021, $character_cell_size:expr_2021, $instruction:ident) => {{
-        let (width_in_pixels, height_in_pixels) = {
-            let character_cell_size = $character_cell_size.borrow();
-            match *character_cell_size {
-                Some(size_in_pixels) => {
-                    // PTY winsize fields are u16; large dimensions must not wrap.
-                    let width_in_pixels = size_in_pixels
-                        .width
-                        .saturating_mul($pane.get_content_columns())
-                        .min(u16::MAX as usize) as u16;
-                    let height_in_pixels = size_in_pixels
-                        .height
-                        .saturating_mul($pane.get_content_rows())
-                        .min(u16::MAX as usize) as u16;
-                    (Some(width_in_pixels), Some(height_in_pixels))
-                },
-                None => (None, None),
-            }
-        };
         match $pane.pid() {
             PaneId::Terminal(ref pid) => {
                 use $crate::PtyWriteInstruction;
                 let err_context = || "Failed to send resize pty instruction".to_string();
+                let size = $pane.pty_size(*$character_cell_size.borrow());
                 $senders
                     .send_to_pty_writer(PtyWriteInstruction::$instruction(
                         *pid,
-                        $pane.get_content_columns().min(u16::MAX as usize) as u16,
-                        $pane.get_content_rows().min(u16::MAX as usize) as u16,
-                        width_in_pixels,
-                        height_in_pixels,
+                        size.cols,
+                        size.rows,
+                        size.width_in_pixels,
+                        size.height_in_pixels,
                     ))
                     .with_context(err_context)
             },
@@ -549,6 +533,29 @@ pub trait Pane: TiledGridPane {
         let offset = self.get_content_offset();
         self.rows()
             .saturating_sub(offset.top + offset.bottom + self.content_header_rows())
+    }
+    /// The columns and rows an emulator behind a visible rectangle of `visible` has. A compact
+    /// terminal pane has more than it shows; every other pane has exactly what it shows.
+    fn logical_size_of(&self, visible: (usize, usize)) -> (usize, usize) {
+        visible
+    }
+    /// The size of the emulated grid, which is also what the process is told.
+    fn logical_size(&self) -> (usize, usize) {
+        self.logical_size_of((self.get_content_columns(), self.get_content_rows()))
+    }
+    /// The pixel size of this pane's cells, given the one ordinary panes share.
+    fn pty_cell(&self, shared: Option<SizeInPixels>) -> Option<SizeInPixels> {
+        shared
+    }
+    /// The window size of the process behind this pane.
+    fn pty_size(&self, shared_cell: Option<SizeInPixels>) -> TerminalSize {
+        let (cols, rows) = self.logical_size();
+        TerminalSize::of_cells(cols, rows, self.pty_cell(shared_cell))
+    }
+    /// Size a terminal pane's grid by `density` instead of by its visible rectangle, or return
+    /// it to ordinary sizing. Returns whether that changed anything; the caller resizes the PTY.
+    fn set_density(&mut self, _density: Option<CellDensity>) -> bool {
+        false
     }
     /// Rows drawn below the content offset's top and above the content: the subtitle, plus
     /// anything a pane type adds there, such as a plugin pane's tab bar.

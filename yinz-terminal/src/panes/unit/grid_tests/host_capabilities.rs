@@ -388,3 +388,57 @@ fn osc7501_revision_tracks_parsed_changes_without_reading_history() {
     assert_ne!(grid.program_status_revision(), cleared);
     assert!(grid.program_status.is_empty());
 }
+
+#[test]
+fn density_cell_handle_moves_images_on_both_screens_and_ignores_the_shared_cell() {
+    let shared = Rc::new(RefCell::new(Some(SizeInPixels {
+        width: 10,
+        height: 20,
+    })));
+    let own = Rc::new(RefCell::new(Some(SizeInPixels {
+        width: 5,
+        height: 10,
+    })));
+    let (mut grid, _) = new_kitty_grid(10, 20);
+    grid.set_character_cell_size(shared.clone());
+    let mut parser = vte::Parser::new();
+    let mut interceptor = KittyApcInterceptor::new();
+    let place = [
+        b"\x1b[3;5H\x1bPq~\x1b\\\x1b[3;5H".to_vec(),
+        kitty_apc("a=T,f=24,s=2,v=2,i=1,C=1", &rgb_raster(2, 2)),
+    ]
+    .concat();
+    feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, &place);
+    feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, b"\x1b[?1049h");
+    feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, &place);
+
+    fn origins(
+        sixel: &crate::panes::sixel::SixelGrid,
+        kitty: &crate::panes::kitty_graphics::KittyGrid,
+    ) -> [(usize, isize); 2] {
+        let (_, image) = sixel.image_coordinates().next().unwrap();
+        let placed = kitty.placements()[0].display_rect;
+        [(image.x, image.y), (placed.x, placed.y)]
+    }
+    let both = |grid: &Grid| {
+        let saved = grid.alternate_screen_state.as_ref().unwrap();
+        [
+            origins(&grid.sixel_grid, &grid.kitty.grid),
+            origins(&saved.sixel_grid, &saved.kitty_grid),
+        ]
+    };
+    assert_eq!(both(&grid), [[(40, 40); 2]; 2]);
+    grid.set_character_cell_size(own);
+    assert_eq!(both(&grid), [[(20, 20); 2]; 2]);
+    *shared.borrow_mut() = Some(SizeInPixels {
+        width: 30,
+        height: 30,
+    });
+    grid.character_cell_size_possibly_changed();
+    assert_eq!(both(&grid), [[(20, 20); 2]; 2]);
+    // Leaving the alternate screen keeps the primary images on their cells.
+    feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, b"\x1b[?1049l");
+    assert_eq!(origins(&grid.sixel_grid, &grid.kitty.grid), [(20, 20); 2]);
+    grid.set_character_cell_size(shared);
+    assert_eq!(origins(&grid.sixel_grid, &grid.kitty.grid), [(120, 60); 2]);
+}

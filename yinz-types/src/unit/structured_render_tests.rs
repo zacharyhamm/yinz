@@ -1690,3 +1690,59 @@ fn pane_grid_compact_capacity_cluster_and_precise_hits() {
     grids.panes[0].clusters.entries.clear();
     assert!(decode(&encode(&grids)).is_err());
 }
+
+#[test]
+fn cell_density_sizes_a_grid_or_keeps_the_rectangle() {
+    let density = CellDensity {
+        normal: (8, 20),
+        compact: (6, 16),
+    };
+    assert_eq!(density.grid_size(80, 24), Some((106, 30)));
+    // A single cell has no room for a second compact one, but is still a grid.
+    assert_eq!(density.grid_size(1, 1), Some((1, 1)));
+    assert_eq!(density.grid_size(0, 24), None);
+    assert_eq!(density.grid_size(80, 0), None);
+    // The axis limit caps a gain, and never shrinks the grid below what is visible.
+    assert_eq!(density.grid_size(4000, 1), Some((4096, 1)));
+    assert_eq!(density.grid_size(4097, 24), None);
+    for (normal, compact) in [
+        ((8, 20), (8, 20)),
+        ((8, 20), (9, 16)),
+        ((8, 20), (6, 21)),
+        ((8, 20), (0, 16)),
+        ((0, 20), (0, 16)),
+        ((5000, 20), (6, 16)),
+    ] {
+        assert_eq!(CellDensity { normal, compact }.grid_size(80, 24), None);
+    }
+}
+
+#[test]
+fn pane_metrics_density_ignores_the_binding_and_needs_a_usable_report() {
+    let metrics = PaneMetrics {
+        epoch: 2,
+        revision: 1,
+        normal: (8, 20),
+        compact: (6, 16),
+    };
+    let density = metrics.density();
+    assert!(density.is_some());
+    let rebound = PaneMetrics {
+        epoch: 9,
+        revision: 4,
+        ..metrics
+    };
+    assert_eq!(rebound.density(), density);
+    for unusable in [
+        PaneMetrics {
+            revision: 0,
+            ..metrics
+        },
+        PaneMetrics {
+            compact: (8, 20),
+            ..metrics
+        },
+    ] {
+        assert_eq!(unusable.density(), None);
+    }
+}

@@ -95,6 +95,16 @@ pub struct TerminalSize {
 }
 
 impl TerminalSize {
+    /// PTY winsize fields are u16; large dimensions saturate instead of wrapping.
+    pub fn of_cells(cols: usize, rows: usize, cell: Option<SizeInPixels>) -> Self {
+        let saturate = |value: usize| value.min(u16::MAX as usize) as u16;
+        Self {
+            cols: saturate(cols),
+            rows: saturate(rows),
+            width_in_pixels: cell.map(|cell| saturate(cell.width.saturating_mul(cols))),
+            height_in_pixels: cell.map(|cell| saturate(cell.height.saturating_mul(rows))),
+        }
+    }
     pub fn is_positive(self) -> bool {
         self.cols > 0 && self.rows > 0
     }

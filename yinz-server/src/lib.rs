@@ -4414,3 +4414,7 @@ mod native_startup_tabs_tests;
 #[cfg(test)]
 #[path = "unit/native_update.rs"]
 mod native_update_tests;
+
+#[cfg(all(test, unix))]
+#[path = "unit/shell_density.rs"]
+mod shell_density_tests;

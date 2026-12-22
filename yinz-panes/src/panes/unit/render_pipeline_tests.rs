@@ -820,3 +820,141 @@ fn multiplayer_cursors_are_painted_after_shared_pane_contents() {
         }
     }
 }
+
+const DENSITY: yinz_types::structured_render::CellDensity =
+    yinz_types::structured_render::CellDensity {
+        normal: (8, 16),
+        compact: (4, 8),
+    };
+
+/// The size the emulator reports, as an application would ask for it.
+fn reported_size(pane: &mut TerminalPane) -> String {
+    pane.handle_pty_bytes(b"\x1b[18t".to_vec());
+    String::from_utf8(pane.drain_messages_to_pty().concat()).unwrap()
+}
+
+#[test]
+fn density_sizes_the_grid_and_pty_without_moving_the_frame() {
+    let shared = Some(SizeInPixels {
+        width: 8,
+        height: 16,
+    });
+    let mut surface = Surface::new(&[geom(2, 1, 10, 4)]);
+    let pane = &mut surface.panes[0];
+    let ordinary = pane.pty_size(shared);
+    assert!(!pane.set_density(None));
+    assert!(pane.set_density(Some(DENSITY)));
+    assert!(!pane.set_density(Some(DENSITY)), "nothing left to change");
+    assert_eq!(
+        (pane.get_content_columns(), pane.get_content_rows()),
+        (10, 4)
+    );
+    assert_eq!(pane.position_and_size(), geom(2, 1, 10, 4));
+    let compact = pane.pty_size(shared);
+    assert_eq!((compact.cols, compact.rows), (20, 8));
+    assert_eq!(
+        (compact.width_in_pixels, compact.height_in_pixels),
+        (Some(80), Some(64))
+    );
+    assert_eq!(reported_size(pane), "\x1b[8;8;20t");
+
+    // Every later layout derives the size from the rectangle it leaves behind.
+    pane.set_geom(geom(0, 0, 6, 3));
+    assert_eq!(pane.logical_size(), (12, 6));
+    assert_eq!(reported_size(pane), "\x1b[8;6;12t");
+    pane.set_geom(geom(2, 1, 10, 4));
+    assert!(pane.set_density(None));
+    assert_eq!(pane.pty_size(shared), ordinary);
+    assert_eq!(reported_size(pane), "\x1b[8;4;10t");
+}
+
+#[test]
+fn density_restores_foreign_state_and_banners_at_the_logical_size() {
+    let mut surface = Surface::new(&[geom(0, 0, 10, 4), geom(0, 0, 40, 10), geom(0, 0, 40, 10)]);
+    surface.panes[0].handle_pty_bytes(b"moved".to_vec());
+    let state = surface.panes[0].terminal_state().unwrap();
+    let pane = &mut surface.panes[1];
+    pane.set_density(Some(DENSITY));
+    pane.restore_terminal_state(&state).unwrap();
+    assert_eq!(reported_size(pane), "\x1b[8;20;80t");
+
+    let pane = &mut surface.panes[2];
+    pane.set_density(Some(DENSITY));
+    let command = yinz_types::input::command::RunCommand {
+        command: "true".into(),
+        ..Default::default()
+    };
+    pane.hold(None, true, command);
+    let centre = |pane: &TerminalPane| {
+        let rows = pane.grid.as_character_lines();
+        rows.iter()
+            .position(|row| row.iter().any(|cell| cell.character != ' '))
+            .unwrap()
+    };
+    let compact = centre(pane);
+    pane.set_density(None);
+    assert!(
+        compact > centre(pane),
+        "the banner is laid out for the grid"
+    );
+}
+
+#[test]
+fn density_output_and_cursor_stay_inside_the_visible_rectangle() {
+    let mut surface = Surface::new(&[geom(2, 1, 6, 3), geom(8, 1, 6, 3)]);
+    let mut host = Surface::new(&[geom(0, 0, 16, 6)]);
+    surface.panes[1].handle_pty_bytes(b"right1\r\nright2\r\nright3".to_vec());
+    surface.panes[0].set_density(Some(DENSITY));
+    let text = |host: &mut Surface| -> Vec<String> {
+        cells(&mut host.panes[0])
+            .iter()
+            .map(|row| row.iter().map(|c| c.character).collect::<String>())
+            .collect()
+    };
+    let cursors = |pane: &TerminalPane| {
+        let shown = pane.cursor_coordinates().is_some();
+        assert_eq!(Pane::cursor_coordinates(pane, None).is_some(), shown);
+        shown
+    };
+    // Twelve columns and six rows behind a window of six by three.
+    for y in 1..=6 {
+        let line = format!("\x1b[{y};1H{y}bcdefghijkl");
+        surface.panes[0].handle_pty_bytes(line.into_bytes());
+    }
+    host.panes[0].handle_pty_bytes(surface.frame(false, true).into_bytes());
+    assert_eq!(
+        text(&mut host)[..5],
+        [
+            "                ",
+            "  1bcdefright1  ",
+            "  2bcdefright2  ",
+            "  3bcdefright3  ",
+            "                ",
+        ]
+    );
+    assert!(!cursors(&surface.panes[0]));
+
+    // Rows scroll in from below the visible edge, and must arrive whole.
+    surface.panes[0].handle_pty_bytes(b"\x1b[6;1H\r\n\r\nnew".to_vec());
+    host.panes[0].handle_pty_bytes(surface.frame(false, true).into_bytes());
+    assert_eq!(
+        text(&mut host)[1..4],
+        ["  3bcdefright1  ", "  4bcdefright2  ", "  5bcdefright3  "]
+    );
+    for (position, shown) in [("3;6", true), ("3;7", false), ("4;6", false)] {
+        surface.panes[0].handle_pty_bytes(format!("\x1b[{position}H").into_bytes());
+        assert_eq!(cursors(&surface.panes[0]), shown, "{position}");
+    }
+
+    // An image reaching past both edges is cut to the pane, in the viewers' cells.
+    use crate::panes::kitty_graphics::test_support::apc_b64;
+    surface.panes[0].handle_pty_bytes(b"\x1b[2;5H".to_vec());
+    surface.panes[0].handle_pty_bytes(apc_b64(
+        "a=T,f=24,i=1,s=60,v=60,C=1,q=2",
+        &vec![9; 60 * 60 * 3],
+    ));
+    host.panes[0].handle_pty_bytes(surface.frame(false, true).into_bytes());
+    let placed = host.panes[0].grid.kitty_placements()[0].display_rect;
+    assert_eq!((placed.x, placed.y), (6 * 8, 2 * 16));
+    assert_eq!((placed.width, placed.height), (2 * 8, 2 * 16));
+}

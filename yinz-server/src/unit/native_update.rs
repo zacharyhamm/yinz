@@ -29,13 +29,13 @@ const WAIT: Duration = Duration::from_secs(45);
 const SIZE: Size = Size { cols: 80, rows: 24 };
 const MARKER: &str = "MIGRATED-BASELINE";
 
-struct Peer {
-    reader: IpcReceiverWithContext<ServerToClientMsg>,
+pub(super) struct Peer {
+    pub(super) reader: IpcReceiverWithContext<ServerToClientMsg>,
     writer: IpcSenderWithContext<ClientToServerMsg>,
 }
 
 impl Peer {
-    fn wait_for_listener(path: &Path) -> Self {
+    pub(super) fn wait_for_listener(path: &Path) -> Self {
         let deadline = Instant::now() + WAIT;
         let stream = loop {
             match yinz_ipc::consts::ipc_connect(path) {
@@ -60,7 +60,7 @@ impl Peer {
     }
 
     #[track_caller]
-    fn send(&mut self, message: ClientToServerMsg) {
+    pub(super) fn send(&mut self, message: ClientToServerMsg) {
         let variant: &'static str = (&message).into();
         if let Err(error) = self.writer.send_client_msg(message) {
             panic!("send {variant}: {error:#}");
@@ -83,7 +83,7 @@ impl Peer {
     }
 
     #[track_caller]
-    fn request(&mut self, operation: &str, command: Command) -> serde_json::Value {
+    pub(super) fn request(&mut self, operation: &str, command: Command) -> serde_json::Value {
         self.request_result(operation, command)
             .unwrap_or_else(|error| panic!("update request: {error}"))
     }
@@ -355,7 +355,7 @@ impl<E> Probe<E> {
     }
 }
 
-struct Endpoints(Vec<PathBuf>);
+pub(super) struct Endpoints(pub(super) Vec<PathBuf>);
 
 impl Drop for Endpoints {
     fn drop(&mut self) {

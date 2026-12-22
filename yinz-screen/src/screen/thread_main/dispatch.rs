@@ -1107,6 +1107,11 @@ pub(super) fn dispatch(
             }
         },
         ScreenInstruction::PaneMouse(client, m) => screen.pane_mouse(client, m),
+        ScreenInstruction::SetPaneCompact {
+            client_id,
+            pane_id,
+            compact,
+        } => screen.set_pane_compact(client_id, pane_id, compact),
         ScreenInstruction::TopRowCutout(client_id, columns) => {
             screen.update_top_row_cutout(client_id, columns)?;
         },

@@ -312,6 +312,9 @@ impl ScreenInstruction {
             | I::TerminalPixelDimensions(client, _)
             | I::PaneMetrics(client, _)
             | I::PaneMouse(client, _)
+            | I::SetPaneCompact {
+                client_id: client, ..
+            }
             | I::TopRowCutout(client, _)
             | I::TerminalBackgroundColor(client, _)
             | I::TerminalForegroundColor(client, _)

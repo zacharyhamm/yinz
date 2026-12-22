@@ -45,6 +45,12 @@ impl NativeRenderState {
         self.force_repaint();
         true
     }
+    /// The cells this viewer measured, while it can negotiate compact panes.
+    pub fn compact_density(&self) -> Option<CellDensity> {
+        (self.agreement.features & caps::PANE_GRIDS != 0)
+            .then(|| self.grid.metrics.density())
+            .flatten()
+    }
     pub fn retry_grid(&mut self, seq: u64) -> bool {
         let s = &mut self.grid;
         if seq <= self.acknowledged && s.retry.is_some_and(|n| n <= seq) {
