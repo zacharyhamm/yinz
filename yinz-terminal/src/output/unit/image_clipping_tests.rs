@@ -37,6 +37,7 @@ fn clip(layers: Vec<PaneGeom>, z_index: Option<usize>) -> (Vec<Geometry>, Vec<Ge
     kitty.variant_key.size = (37, 41);
     kitty.scaled_px = Some((37, 41));
     let sixel = SixelImageChunk {
+        drawn_size: None,
         cell_x: kitty.cell_x,
         cell_y: kitty.cell_y,
         sixel_image_pixel_x: kitty.source_px_x,
@@ -210,6 +211,7 @@ fn density_crop_keeps_text_and_images_inside_the_rectangle() {
         rows: 2,
     };
     let sixel = |cell_x, cell_y| SixelImageChunk {
+        drawn_size: None,
         cell_x,
         cell_y,
         sixel_image_pixel_x: 0,

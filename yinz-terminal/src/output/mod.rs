@@ -611,13 +611,7 @@ fn serialize_chunks(
                 }
             }
 
-            let serialized_sixel_image = sixel_image_store.serialize_image(
-                sixel_chunk.sixel_image_id,
-                sixel_chunk.sixel_image_pixel_x,
-                sixel_chunk.sixel_image_pixel_y,
-                sixel_chunk.sixel_image_pixel_width,
-                sixel_chunk.sixel_image_pixel_height,
-            );
+            let serialized_sixel_image = sixel_image_store.serialize_chunk(sixel_chunk);
             if let Some(serialized_sixel_image) = serialized_sixel_image {
                 let sixel_vte = sixel_vte.get_or_insert_with(Default::default);
                 vte_goto_instruction(sixel_chunk.cell_x, sixel_chunk.cell_y, sixel_vte)

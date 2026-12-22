@@ -518,18 +518,13 @@ impl Grid {
             .alternate
             .map(|mut alternate| -> Result<AlternateScreenState> {
                 remap_styles(&mut alternate.cursor.pending_styles, &links)?;
+                let (sixel_grid, kitty_grid) = self.new_image_grids();
                 Ok(AlternateScreenState::new(
                     restore_rows(alternate.lines_above, &palettes, &links)?,
                     restore_rows(alternate.viewport, &palettes, &links)?,
                     alternate.cursor,
-                    SixelGrid::new(
-                        self.character_cell_size.clone(),
-                        self.sixel_grid.sixel_image_store.clone(),
-                    ),
-                    KittyGrid::new(
-                        self.character_cell_size.clone(),
-                        self.kitty.grid.kitty_image_store.clone(),
-                    ),
+                    sixel_grid,
+                    kitty_grid,
                     alternate.supports_kitty_keyboard_protocol,
                 ))
             })

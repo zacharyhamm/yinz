@@ -457,6 +457,7 @@ fn native_sixel_origin_uses_presentation_offset() {
         client,
         pane,
         vec![SixelImageChunk {
+            drawn_size: None,
             cell_x: 1,
             cell_y: 2,
             sixel_image_pixel_x: 0,

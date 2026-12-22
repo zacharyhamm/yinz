@@ -787,6 +787,9 @@ pub struct Grid {
     pub(crate) output_buffer: OutputBuffer,
     title_stack: Vec<String>,
     character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
+    /// The cell of the frame that draws this grid's images. Text of another size than normal
+    /// gives the grid other cells; its image chunks are in the pixels of these.
+    frame_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     sixel_grid: SixelGrid,
     kitty: KittyState,
     sixel_host_support: bool,
@@ -1226,6 +1229,7 @@ impl Grid {
             mouse_tracking: MouseTracking::default(),
             focus_event_tracking: false,
             color_palette_notification_enabled: false,
+            frame_cell_size: character_cell_size.clone(),
             character_cell_size,
             search_results: Default::default(),
             sixel_grid,
@@ -1695,6 +1699,16 @@ impl Grid {
         };
         self.change_size(intermediate_rows, intermediate_columns);
         self.change_size(new_rows, new_columns);
+    }
+    /// Empty image grids with this grid's cells, for another screen or a fresh start.
+    fn new_image_grids(&self) -> (SixelGrid, KittyGrid) {
+        let cell = &self.character_cell_size;
+        let sixel = SixelGrid::new(cell.clone(), self.sixel_grid.sixel_image_store.clone());
+        let kitty = KittyGrid::new(cell.clone(), self.kitty.grid.kitty_image_store.clone());
+        (
+            sixel.with_frame_cell_size(self.frame_cell_size.clone()),
+            kitty.with_frame_cell_size(self.frame_cell_size.clone()),
+        )
     }
     /// Read the cell size from `handle` from now on. Both screens' graphics move to it at once:
     /// a resize on the alternate screen never reaches the saved primary images.
@@ -2242,7 +2256,7 @@ impl Grid {
                 .collect();
             let mut sixel = vec![];
             let mut kitty = vec![];
-            if let Some(cell_size) = *self.character_cell_size.borrow() {
+            if let Some(cell_size) = *self.frame_cell_size.borrow() {
                 for mut chunk in self.completed_sixel.iter().copied() {
                     chunk.sixel_image_pixel_width = chunk
                         .sixel_image_pixel_width
@@ -3540,8 +3554,7 @@ impl Grid {
             self.sixel_grid.reap_images(images_to_reap);
         }
         self.kitty.grid.teardown();
-        let kitty_image_store = self.kitty.grid.kitty_image_store.clone();
-        self.kitty.grid = KittyGrid::new(self.character_cell_size.clone(), kitty_image_store);
+        self.kitty.grid = self.new_image_grids().1;
         self.kitty.parser.abort_pending();
         // A reset ends any frame in progress but keeps the capture budget set by
         // migration for the next synchronized frame.

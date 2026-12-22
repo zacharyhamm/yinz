@@ -1273,3 +1273,72 @@ fn resize_deduplicates_shared_rasters_and_rejects_unallocatable_geometry() {
         assert_eq!(model.store.borrow().total_bytes(), 4 + 12 * 24 * 4);
     }
 }
+
+/// Not from the specification: a grid whose cells differ from those of the frame that draws it
+/// keeps the frame's rasters alone, and drops them when either cell changes.
+#[test]
+fn only_the_rasters_of_the_frame_are_stored() {
+    let sized = |width, height| Rc::new(RefCell::new(Some(SizeInPixels { width, height })));
+    let mut model = Model::new();
+    let frame = sized(5, 10);
+    model.kitty =
+        KittyGrid::new(sized(10, 20), model.store.clone()).with_frame_cell_size(frame.clone());
+    model.ok("a=t,i=1,f=32,s=20,v=20", &rgba_block(20, 20));
+    model.ok("a=p,i=1,p=1,c=3,r=2", &[]);
+    model.at_cell(4, 0).ok("a=p,i=1,p=2", &[]);
+    model.ok("a=p,U=1,i=1,p=3,c=4,r=4", &[]);
+    let internal = model.kitty.pane_image_id_map()[&1];
+    let stored = |model: &Model| {
+        let store = model.store.borrow();
+        let image = store.get(internal).unwrap();
+        let mut sizes: Vec<_> = image.scaled_variants.iter().collect();
+        sizes.sort_by_key(|(key, _)| key.size);
+        sizes
+            .into_iter()
+            .map(|(key, pixels)| {
+                assert_eq!(pixels.len(), key.size.0 * key.size.1 * 4);
+                key.size
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(stored(&model), [(10, 10), (15, 20), (20, 20)]);
+    let chunks = model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0);
+    let mut drawn: Vec<_> = chunks
+        .iter()
+        .map(|chunk| (chunk.cell_x, chunk.source_px_width, chunk.source_px_height))
+        .collect();
+    drawn.sort_unstable();
+    assert_eq!(drawn, [(0, 15, 20), (4, 10, 10)]);
+
+    *frame.borrow_mut() = Some(SizeInPixels {
+        width: 20,
+        height: 40,
+    });
+    model.kitty.character_cell_size_possibly_changed();
+    assert_eq!(stored(&model), [(40, 40), (60, 80), (80, 80)]);
+
+    // With the frame's cells the second placement draws the image as it is.
+    model.kitty.set_character_cell_size(frame);
+    assert_eq!(stored(&model), [(60, 80), (80, 80)]);
+}
+
+/// Not from the specification: drawing in other cells crops the same source.
+#[test]
+fn a_source_rectangle_is_cropped_once_when_the_frame_has_other_cells() {
+    let sized = |width, height| Rc::new(RefCell::new(Some(SizeInPixels { width, height })));
+    let mut model = Model::new();
+    model.kitty =
+        KittyGrid::new(sized(10, 20), model.store.clone()).with_frame_cell_size(sized(5, 10));
+    model.ok("a=t,i=1,f=32,s=40,v=40", &rgba_block(40, 40));
+    model.ok("a=p,i=1,p=1,x=10,y=20,w=20,h=20,X=6,Y=9", &[]);
+    let chunks = model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0);
+    let [chunk] = chunks[..] else {
+        panic!("{chunks:?}");
+    };
+    assert_eq!((chunk.source_px_x, chunk.source_px_y), (0, 0));
+    assert_eq!((chunk.source_px_width, chunk.source_px_height), (10, 10));
+    assert_eq!((chunk.cell_offset_x, chunk.cell_offset_y), (3, 4));
+    let source = chunk.variant_key.source;
+    assert_eq!((source.x, source.y), (10, 20));
+    assert_eq!((source.width, source.height), (20, 20));
+}

@@ -810,3 +810,79 @@ fn a_text_size_with_as_many_cells_keeps_the_selection_and_tab_stops() {
         (Some(80), Some(120))
     );
 }
+
+/// The images a shell of `density` hands to its frame, after a program wrote `bytes`.
+fn frame_images(
+    density: CellDensity,
+    (cols, rows): (usize, usize),
+    bytes: &str,
+) -> (Vec<SixelImageChunk>, Vec<KittyImageChunk>) {
+    let mut surface = Surface::new(&[geom(0, 0, cols, rows)]);
+    let mut pane = surface.panes.pop().unwrap();
+    pane.set_density(Some(density));
+    pane.handle_pty_bytes(bytes.as_bytes().to_vec());
+    let (_, _, sixel, kitty) = pane.render(None).unwrap().unwrap();
+    (sixel, kitty)
+}
+
+/// An image is drawn on the frame, in normal cells, and covers as many of them there as the
+/// program gave it cells of the shell's own size.
+#[test]
+fn an_image_covers_the_same_cells_of_the_frame_at_every_text_size() {
+    // The last has as many columns and rows as its frame, which then needs no cropping.
+    for (cell, frame) in [
+        ((16, 32), (20, 12)),
+        ((12, 24), (20, 12)),
+        ((9, 19), (20, 12)),
+        ((4, 8), (20, 12)),
+        ((9, 16), (5, 6)),
+    ] {
+        let density = CellDensity {
+            normal: (8, 16),
+            cell,
+        };
+        let (width, height) = (usize::from(cell.0) * 2, usize::from(cell.1));
+        let pixels = "AAAA".repeat(width * height);
+        for screen in ["", "\x1b[?1049h", "\x1bc"] {
+            let at = format!("{screen}\x1b[2;2H");
+            for (kitty, cells) in [
+                ("\x1b_Ga=T,f=24,s=1,v=1,i=5,q=2,c=3,r=2;AAAA\x1b\\", (3, 2)),
+                // Without `c` and `r` the pixels fill two of the shell's cells.
+                (
+                    &*format!("\x1b_Ga=T,f=24,s={width},v={height},i=5,q=2;{pixels}\x1b\\"),
+                    (2, 1),
+                ),
+                (
+                    "\x1b_GU=1,a=T,f=24,s=2,v=1,i=5,q=2,c=1,r=1;AAAAAAAA\x1b\\\
+                     \x1b[38;5;5m\u{10eeee}\u{305}\u{305}\x1b[m",
+                    (1, 1),
+                ),
+            ] {
+                let (_, chunks) = frame_images(density, frame, &format!("{at}{kitty}"));
+                let [chunk] = chunks[..] else {
+                    panic!("{cell:?} {kitty:.40}: {chunks:?}");
+                };
+                let covered = (
+                    chunk.source_px_width.div_ceil(8),
+                    chunk.source_px_height.div_ceil(16),
+                );
+                assert_eq!((chunk.cell_x, chunk.cell_y), (1, 1), "{cell:?} {kitty:.40}");
+                assert_eq!(covered, cells, "{cell:?} {screen:?} {kitty:.40}");
+                if chunk.dest_cells == (3, 2) {
+                    let size = (chunk.source_px_width, chunk.source_px_height);
+                    assert_eq!(size, (24, 32), "{cell:?}");
+                }
+            }
+            // Two columns wide and one six pixel band high.
+            let sixel = format!("{at}\x1bPq#0;2;0;0;0#0!{width}~\x1b\\");
+            let (chunks, _) = frame_images(density, frame, &sixel);
+            let [chunk] = chunks[..] else {
+                panic!("{cell:?}: {chunks:?}");
+            };
+            assert_eq!((chunk.cell_x, chunk.cell_y), (1, 1), "{cell:?}");
+            assert_eq!(chunk.sixel_image_pixel_width, 16, "{cell:?} {screen:?}");
+            let band = (6.0 * 16.0 / f64::from(cell.1)).round() as usize;
+            assert_eq!(chunk.sixel_image_pixel_height, band, "{cell:?} {screen:?}");
+        }
+    }
+}

@@ -223,6 +223,7 @@ fn same_sixel_chunk(a: &SixelImageChunk, b: &SixelImageChunk) -> bool {
         a.sixel_image_pixel_y,
         a.sixel_image_pixel_width,
         a.sixel_image_pixel_height,
+        a.drawn_size,
     ) == (
         b.sixel_image_id,
         b.cell_x,
@@ -231,6 +232,7 @@ fn same_sixel_chunk(a: &SixelImageChunk, b: &SixelImageChunk) -> bool {
         b.sixel_image_pixel_y,
         b.sixel_image_pixel_width,
         b.sixel_image_pixel_height,
+        b.drawn_size,
     )
 }
 
@@ -312,7 +314,8 @@ pub(super) fn clip_sixel(
 }
 
 fn sixel_crop_size(chunk: &SixelImageChunk, image: SizeInPixels) -> Option<SizeInPixels> {
-    // Every damage slice intersects the same top-left region of the stored raster.
+    let image = chunk.drawn_size.unwrap_or(image);
+    // Every damage slice intersects the same top-left region of the drawn raster.
     let stored_width = image.width.min(MAX_SIXEL_DIMENSION);
     let stored_height = image
         .height
@@ -334,13 +337,11 @@ fn sixel_record(
 ) -> Option<GraphicsRecord> {
     let SizeInPixels { width, height } =
         sixel_crop_size(&chunk, store.image_size(chunk.sixel_image_id)?)?;
-    let mut payload = store.serialize_image(
-        chunk.sixel_image_id,
-        chunk.sixel_image_pixel_x,
-        chunk.sixel_image_pixel_y,
-        width,
-        height,
-    )?;
+    let mut payload = store.serialize_chunk(&SixelImageChunk {
+        sixel_image_pixel_width: width,
+        sixel_image_pixel_height: height,
+        ..chunk
+    })?;
     // serialize_image preserves optional raster attributes. When the source omitted
     // them, a transparent crop can have no painted pixels from which to infer its size.
     let body = payload.find('q')? + 1;

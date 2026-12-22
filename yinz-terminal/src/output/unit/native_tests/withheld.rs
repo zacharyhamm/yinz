@@ -605,6 +605,7 @@ fn stored_sixels<const N: usize>(
         let id = grid.image_coordinates().next().unwrap().0;
         // As from a pane, the chunk covers the whole cell.
         let chunk = SixelImageChunk {
+            drawn_size: None,
             cell_x: 1,
             cell_y: 1,
             sixel_image_pixel_x: 0,

@@ -252,6 +252,7 @@ impl Scene {
 
     fn sixel_chunk(&self) -> SixelImageChunk {
         SixelImageChunk {
+            drawn_size: None,
             cell_x: ANCHOR.0,
             cell_y: ANCHOR.1,
             sixel_image_pixel_x: 0,

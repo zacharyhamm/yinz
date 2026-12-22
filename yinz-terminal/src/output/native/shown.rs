@@ -22,6 +22,7 @@ pub(super) struct EncodedRow {
 struct SixelPatch {
     /// The image's pixels, as `SixelImageStore::revision` names them.
     revision: Option<u64>,
+    drawn_size: Option<SizeInPixels>,
     cell: SizeInPixels,
     x: usize,
     y: usize,
@@ -142,6 +143,7 @@ impl ShownCells {
                 let (x, y) = (col * cell.width, row * cell.height);
                 let patch = SixelPatch {
                     revision,
+                    drawn_size: chunk.drawn_size,
                     cell,
                     x: chunk.sixel_image_pixel_x + x,
                     y: chunk.sixel_image_pixel_y + y,

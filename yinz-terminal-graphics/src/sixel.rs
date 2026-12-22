@@ -7,6 +7,7 @@ use sixel_tokenizer::SixelEvent;
 
 use std::fmt::Debug;
 
+use crate::frame_scale::FrameScale;
 use yinz_core::pane_size::SizeInPixels;
 
 const MAX_SIXEL_PIXELS: usize = 64 * 1024 * 1024;
@@ -123,6 +124,8 @@ pub struct SixelImageChunk {
     pub sixel_image_pixel_width: usize,
     pub sixel_image_pixel_height: usize,
     pub sixel_image_id: usize,
+    /// The size the whole image is drawn at, which the pixels above refer to. `None` for its own.
+    pub drawn_size: Option<SizeInPixels>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -179,6 +182,8 @@ pub struct SixelGrid {
     sixel_image_locations: HashMap<usize, PixelRect>,
     previous_cell_size: Option<SizeInPixels>,
     character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
+    /// The cell of the frame that draws the images; see [`FrameScale`].
+    frame_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     currently_parsing: Option<BoundedSixelDecoder>,
     image_ids_to_reap: Vec<usize>,
     images_to_check_for_emptiness: HashSet<usize>,
@@ -194,6 +199,7 @@ impl SixelGrid {
         let previous_cell_size = *character_cell_size.borrow();
         SixelGrid {
             previous_cell_size,
+            frame_cell_size: character_cell_size.clone(),
             character_cell_size,
             sixel_image_store,
             sixel_image_locations: HashMap::new(),
@@ -202,6 +208,11 @@ impl SixelGrid {
             images_to_check_for_emptiness: HashSet::new(),
             sixel_parser: None,
         }
+    }
+    /// For a new grid whose cells can differ from those of the frame that draws its images.
+    pub fn with_frame_cell_size(mut self, handle: Rc<RefCell<Option<SizeInPixels>>>) -> Self {
+        self.frame_cell_size = handle;
+        self
     }
     pub fn handle_byte(&mut self, byte: u8) {
         self.sixel_parser
@@ -461,8 +472,14 @@ impl SixelGrid {
     ) -> Vec<SixelImageChunk> {
         let mut changed_sixel_image_chunks = vec![];
         let character_cell_size = *self.character_cell_size.borrow();
+        let scale = FrameScale::new(character_cell_size, *self.frame_cell_size.borrow());
         if let Some(character_cell_size) = character_cell_size {
             for (sixel_image_id, sixel_image_pixel_rect) in self.image_coordinates() {
+                let drawn_size = scale.map(|scale| {
+                    let PixelRect { width, height, .. } = *sixel_image_pixel_rect;
+                    let (width, height) = scale.size((width, height));
+                    SizeInPixels { width, height }
+                });
                 for (line_index, line_count) in &changed_rects {
                     let changed_rect = PixelRect::new(
                         0,
@@ -477,17 +494,29 @@ impl SixelGrid {
                     };
                     // Clip while coordinates are signed: an image can extend above scrollback.
                     let visible_top = (sixel_image_pixel_rect.y + intersection.y) as usize;
+                    let mut columns = (intersection.x, intersection.width);
+                    let mut rows = (intersection.y as usize, intersection.height);
+                    if let Some(scale) = scale {
+                        let (Some(scaled_columns), Some(scaled_rows)) = (
+                            scale.columns(columns.0, columns.1),
+                            scale.rows(rows.0, rows.1),
+                        ) else {
+                            continue;
+                        };
+                        (columns, rows) = (scaled_columns, scaled_rows);
+                    }
                     changed_sixel_image_chunks.push(SixelImageChunk {
                         cell_x: viewport_x_offset
                             + (sixel_image_pixel_rect.x + intersection.x)
                                 / character_cell_size.width,
                         cell_y: viewport_y_offset + visible_top / character_cell_size.height
                             - scrollback_size_in_lines,
-                        sixel_image_pixel_x: intersection.x,
-                        sixel_image_pixel_y: intersection.y as usize,
-                        sixel_image_pixel_width: intersection.width,
-                        sixel_image_pixel_height: intersection.height,
+                        sixel_image_pixel_x: columns.0,
+                        sixel_image_pixel_y: rows.0,
+                        sixel_image_pixel_width: columns.1,
+                        sixel_image_pixel_height: rows.1,
                         sixel_image_id,
+                        drawn_size,
                     });
                 }
             }
@@ -504,7 +533,8 @@ impl Drop for SixelGrid {
     }
 }
 
-type SixelImageCache = HashMap<PixelRect, Box<str>>;
+/// Serialized rectangles, each of the image drawn at a size or, with `None`, as it is.
+type SixelImageCache = HashMap<(PixelRect, Option<SizeInPixels>), Box<str>>;
 
 #[derive(Debug, Clone)]
 struct SixelLimits {
@@ -550,6 +580,34 @@ fn image_storage_bytes(image: &SixelImage) -> Option<usize> {
     }
     // Overestimate B-tree node storage per register, even for a one-entry palette.
     bytes.checked_add(image.color_registers.len().checked_mul(256)?)
+}
+
+/// The part `rect` of `image` drawn at `size`. Each pixel is the nearest one of the image, so there
+/// are no colors that its registers lack.
+fn resample(image: &SixelImage, rect: PixelRect, size: SizeInPixels) -> SixelImage {
+    let (height, width) = image.pixel_size();
+    let nearest = |at: usize, drawn: usize, own: usize| (2 * at + 1) * own / (2 * drawn);
+    let top = rect.y as usize;
+    let columns: Vec<_> = (rect.x..(rect.x + rect.width).min(size.width))
+        .map(|x| nearest(x, size.width, width))
+        .collect();
+    let blank = Pixel {
+        on: false,
+        color: 0,
+    };
+    let pixels = (top..(top + rect.height).min(size.height))
+        .map(|y| {
+            let row = &image.pixels[nearest(y, size.height, height)];
+            columns
+                .iter()
+                .map(|x| row.get(*x).copied().unwrap_or(blank))
+                .collect()
+        })
+        .collect();
+    // Only a clone keeps the image's background mode, which the crate does not expose.
+    let mut part = image.clone();
+    part.pixels = pixels;
+    part
 }
 
 /// Bounds retained allocations; decoder and serialized output temporaries are separate.
@@ -680,8 +738,8 @@ impl SixelImageStore {
         );
         self.last_revision += 1;
         stored.revision = self.last_revision;
-        stored.cache.retain(|cached_rect, cached| {
-            if cached_rect.intersecting_rect(&pixel_rect).is_none() {
+        stored.cache.retain(|(cached_rect, drawn_size), cached| {
+            if drawn_size.is_none() && cached_rect.intersecting_rect(&pixel_rect).is_none() {
                 true
             } else {
                 self.cache_bytes -= cached.len();
@@ -711,22 +769,47 @@ impl SixelImageStore {
         pixel_width: usize,
         pixel_height: usize,
     ) -> Option<String> {
-        let stored = self.sixel_images.get_mut(&image_id)?;
         let rect = PixelRect::new(pixel_x, pixel_y, pixel_height, pixel_width);
-        if let Some(cached_image) = stored.cache.get(&rect) {
+        self.serialize(image_id, rect, None)
+    }
+    /// The pixels a chunk shows, at the size its image is drawn at.
+    pub fn serialize_chunk(&mut self, chunk: &SixelImageChunk) -> Option<String> {
+        let rect = PixelRect::new(
+            chunk.sixel_image_pixel_x,
+            chunk.sixel_image_pixel_y,
+            chunk.sixel_image_pixel_height,
+            chunk.sixel_image_pixel_width,
+        );
+        self.serialize(chunk.sixel_image_id, rect, chunk.drawn_size)
+    }
+    fn serialize(
+        &mut self,
+        image_id: usize,
+        rect: PixelRect,
+        drawn_size: Option<SizeInPixels>,
+    ) -> Option<String> {
+        let stored = self.sixel_images.get_mut(&image_id)?;
+        let key = (rect, drawn_size);
+        if let Some(cached_image) = stored.cache.get(&key) {
             return Some(cached_image.to_string());
         }
-        let serialized_image =
-            stored
+        let serialized_image = match drawn_size {
+            Some(size) => {
+                let part = resample(&stored.image, rect, size);
+                let (height, width) = part.pixel_size();
+                part.serialize_range(0, 0, width, height)
+            },
+            None => stored
                 .image
-                .serialize_range(pixel_x, pixel_y, pixel_width, pixel_height);
+                .serialize_range(rect.x, rect.y as usize, rect.width, rect.height),
+        };
         if let Some(bytes) = self.cache_bytes.checked_add(serialized_image.len())
             && bytes <= self.limits.cache_bytes
             && self.cache_entries < self.limits.cache_entries
         {
             stored
                 .cache
-                .insert(rect, serialized_image.clone().into_boxed_str());
+                .insert(key, serialized_image.clone().into_boxed_str());
             self.cache_bytes = bytes;
             self.cache_entries += 1;
         }

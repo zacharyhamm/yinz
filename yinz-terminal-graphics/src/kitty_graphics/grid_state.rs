@@ -1,5 +1,6 @@
 use super::parser::{DecodedImage, KittyCommand, KittyError, KittyErrorCode, MAX_RELATIVE_DEPTH};
 use super::store::{InternalImageId, KittyImageStore, ScaledImageKey, DEFAULT_FRAME_GAP_MS};
+use crate::frame_scale::FrameScale;
 use crate::sixel::PixelRect;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -117,6 +118,22 @@ impl VirtualPlacement {
     }
 }
 
+/// The raster the frame draws for a placement with `key`, whose size is in the grid's pixels.
+/// `None` draws the image's own pixels.
+fn frame_raster(
+    scale: Option<FrameScale>,
+    key: ScaledImageKey,
+    is_scaled: bool,
+) -> Option<ScaledImageKey> {
+    match scale {
+        Some(scale) => Some(ScaledImageKey {
+            size: scale.size(key.size),
+            ..key
+        }),
+        None => is_scaled.then_some(key),
+    }
+}
+
 fn virtual_dimensions(
     columns: u32,
     rows: u32,
@@ -181,6 +198,8 @@ impl KittyReplyData {
 #[derive(Debug, Clone)]
 pub struct KittyGrid {
     character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
+    /// The cell of the frame that draws the images; see [`FrameScale`].
+    frame_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     pub kitty_image_store: Rc<RefCell<KittyImageStore>>,
     image_ids: HashMap<u32, InternalImageId>,
     anonymous_image_ids: Vec<InternalImageId>,
@@ -203,6 +222,7 @@ pub struct KittyGrid {
     anchor_rebuilds: u64,
     commands_handled: u64,
     previous_cell_size: Option<SizeInPixels>,
+    previous_frame_cell_size: Option<SizeInPixels>,
     completed_frame_keys: HashSet<(InternalImageId, Option<ScaledImageKey>)>,
     rows_below_the_viewport: Option<KittyRowsBelowTheViewport>,
 }
@@ -283,6 +303,7 @@ impl KittyGrid {
     ) -> Self {
         let previous_cell_size = *character_cell_size.borrow();
         KittyGrid {
+            frame_cell_size: character_cell_size.clone(),
             character_cell_size,
             kitty_image_store,
             image_ids: HashMap::new(),
@@ -299,9 +320,21 @@ impl KittyGrid {
             anchor_rebuilds: 0,
             commands_handled: 0,
             previous_cell_size,
+            previous_frame_cell_size: previous_cell_size,
             completed_frame_keys: HashSet::new(),
             rows_below_the_viewport: None,
         }
+    }
+    /// For a new grid whose cells can differ from those of the frame that draws its images.
+    pub fn with_frame_cell_size(mut self, handle: Rc<RefCell<Option<SizeInPixels>>>) -> Self {
+        self.previous_frame_cell_size = *handle.borrow();
+        self.frame_cell_size = handle;
+        self
+    }
+    /// From the cells that the placements have now. A resize that does not fit the quota leaves
+    /// them at the last one that did.
+    fn frame_scale(&self) -> Option<FrameScale> {
+        FrameScale::new(self.previous_cell_size, self.previous_frame_cell_size)
     }
     pub fn note_command_handled(&mut self) {
         self.commands_handled += 1;
@@ -385,18 +418,20 @@ impl KittyGrid {
         keep_placement: impl Fn(&KittyPlacement) -> bool,
         keep_virtual: impl Fn(&VirtualPlacement) -> bool,
     ) -> HashSet<ScaledImageKey> {
+        let scale = self.frame_scale();
         self.placements
             .iter()
-            .filter(|p| p.internal_id == internal && p.scaled_px.is_some() && keep_placement(p))
-            .map(|p| p.variant_key)
+            .filter(|p| p.internal_id == internal && keep_placement(p))
+            .filter_map(|p| frame_raster(scale, p.variant_key, p.scaled_px.is_some()))
             .chain(
                 self.virtual_placements
                     .iter()
                     .filter(|p| {
                         p.internal_id == internal && p.pending_geometry.is_none() && keep_virtual(p)
                     })
-                    .map(VirtualPlacement::variant_key),
+                    .filter_map(|p| frame_raster(scale, p.variant_key(), true)),
             )
+            // These come from chunks, which name the raster of the frame already.
             .chain(
                 self.completed_frame_keys
                     .iter()
@@ -871,14 +906,13 @@ impl KittyGrid {
             },
             |_| true,
         );
-        if is_scaled {
-            live.insert(variant_key);
-        }
-        if !self.kitty_image_store.borrow_mut().retain_scaled_variants(
-            internal,
-            &live,
-            is_scaled.then_some(variant_key),
-        ) {
+        let raster = frame_raster(self.frame_scale(), variant_key, is_scaled);
+        live.extend(raster);
+        if !self
+            .kitty_image_store
+            .borrow_mut()
+            .retain_scaled_variants(internal, &live, raster)
+        {
             return Err(enospc(command, "scaled image exceeds storage quota"));
         }
         let mut reused_uid: Option<u64> = None;
@@ -1179,7 +1213,8 @@ impl KittyGrid {
             },
             |p| !(p.image_id == pane_image_id && p.placement_id == placement_id),
         );
-        let required = cell.map(|_| prototype.variant_key());
+        let required =
+            cell.and_then(|_| frame_raster(self.frame_scale(), prototype.variant_key(), true));
         live.extend(required);
         let mut store = self.kitty_image_store.borrow_mut();
         if !store.retain_scaled_variants(internal, &live, required) {
@@ -1795,9 +1830,11 @@ impl KittyGrid {
         let Some(cell) = *self.character_cell_size.borrow() else {
             return;
         };
-        if self.previous_cell_size == Some(cell) {
+        let frame_cell = *self.frame_cell_size.borrow();
+        if self.previous_cell_size == Some(cell) && self.previous_frame_cell_size == frame_cell {
             return;
         }
+        let scale = FrameScale::new(Some(cell), frame_cell);
         let mut placements = self.placements.clone();
         let mut virtual_placements = self.virtual_placements.clone();
         let mut keys: HashMap<InternalImageId, HashSet<ScaledImageKey>> = HashMap::new();
@@ -1831,9 +1868,18 @@ impl KittyGrid {
                 placement.display_rect.height = size.1;
                 placement.emit_x = 0;
                 placement.emit_y = 0;
+            }
+            let raster = frame_raster(scale, placement.variant_key, placement.scaled_px.is_some());
+            let has_rasters = || {
+                let store = self.kitty_image_store.borrow();
+                let image = store.get(placement.internal_id);
+                image.is_some_and(|image| !image.scaled_variants.is_empty())
+            };
+            // An image drawn as it is again gives up the rasters it had at another text size.
+            if raster.is_some() || has_rasters() {
                 keys.entry(placement.internal_id)
                     .or_default()
-                    .insert(placement.variant_key);
+                    .extend(raster);
             }
         }
         for placement in &mut virtual_placements {
@@ -1852,7 +1898,7 @@ impl KittyGrid {
             placement.fitted_px = fit_into_box((width, height), (box_width, box_height));
             keys.entry(placement.internal_id)
                 .or_default()
-                .insert(placement.variant_key());
+                .extend(frame_raster(scale, placement.variant_key(), true));
         }
         {
             let store = self.kitty_image_store.borrow();
@@ -1874,6 +1920,7 @@ impl KittyGrid {
         self.virtual_placements = virtual_placements;
         self.set_placeholder_placements(Vec::new());
         self.previous_cell_size = Some(cell);
+        self.previous_frame_cell_size = frame_cell;
     }
     /// Release this grid's namespace when it is permanently discarded. Clones are snapshots,
     /// so ownership cleanup is explicit rather than an implicit `Drop` implementation.
@@ -2034,6 +2081,7 @@ impl KittyGrid {
         viewport_y_offset: usize,
     ) -> Vec<KittyImageChunk> {
         let mut changed_kitty_image_chunks = vec![];
+        let scale = self.frame_scale();
         let character_cell_size = *self.character_cell_size.borrow();
         if let Some(character_cell_size) = character_cell_size {
             for placement in &self.placements {
@@ -2071,19 +2119,8 @@ impl KittyGrid {
                             .saturating_sub(line_index + scrollback_size_in_lines);
                     let cell_y =
                         viewport_y_offset + line_index + image_cell_distance_from_changed_rect_top;
-                    let source_px_x = placement.emit_x
-                        + if placement.scaled_px.is_none() {
-                            placement.source_rect.x
-                        } else {
-                            0
-                        };
-                    let source_px_y = placement.emit_y
-                        + if placement.scaled_px.is_none() {
-                            placement.source_rect.y as usize
-                        } else {
-                            0
-                        }
-                        + std::cmp::max(changed_rect_top_edge - image_top_edge, 0) as usize;
+                    let skipped_px_y =
+                        std::cmp::max(changed_rect_top_edge - image_top_edge, 0) as usize;
                     let source_px_height = std::cmp::min(
                         (std::cmp::min(changed_rect_bottom_edge, image_bottom_edge)
                             - std::cmp::max(changed_rect_top_edge, image_top_edge))
@@ -2098,20 +2135,43 @@ impl KittyGrid {
                         || (image_bottom_edge >= changed_rect_bottom_edge
                             && image_top_edge <= changed_rect_top_edge)
                     {
+                        let mut columns = (placement.emit_x, image_pixel_width);
+                        let mut rows = (placement.emit_y + skipped_px_y, source_px_height);
+                        let mut cell_offset = placement.cell_offset;
+                        if let Some(scale) = scale {
+                            let (Some(scaled_columns), Some(scaled_rows)) = (
+                                scale.columns(columns.0, columns.1),
+                                scale.rows(rows.0, rows.1),
+                            ) else {
+                                continue;
+                            };
+                            (columns, rows) = (scaled_columns, scaled_rows);
+                            cell_offset = scale.cell_offset(cell_offset);
+                        }
+                        let raster = frame_raster(
+                            scale,
+                            placement.variant_key,
+                            placement.scaled_px.is_some(),
+                        );
+                        // A raster holds the source rectangle alone.
+                        if raster.is_none() {
+                            columns.0 += placement.source_rect.x;
+                            rows.0 += placement.source_rect.y as usize;
+                        }
                         changed_kitty_image_chunks.push(KittyImageChunk {
                             cell_x,
                             cell_y,
                             internal_image_id: placement.internal_id,
-                            source_px_x,
-                            source_px_y,
-                            source_px_width: image_pixel_width,
-                            source_px_height,
-                            cell_offset_x: placement.cell_offset.0,
-                            cell_offset_y: placement.cell_offset.1,
+                            source_px_x: columns.0,
+                            source_px_y: rows.0,
+                            source_px_width: columns.1,
+                            source_px_height: rows.1,
+                            cell_offset_x: cell_offset.0,
+                            cell_offset_y: cell_offset.1,
                             z_index: placement.z_index,
                             dest_cells: placement.dest_cells,
-                            variant_key: placement.variant_key,
-                            scaled_px: placement.scaled_px,
+                            variant_key: raster.unwrap_or(placement.variant_key),
+                            scaled_px: raster.map(|raster| raster.size),
                             placement_uid: placement.placement_uid,
                         });
                     }

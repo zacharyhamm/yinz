@@ -156,6 +156,7 @@ fn pan_crop_moves_highlights_with_their_cells() {
 #[test]
 fn pan_crop_moves_and_cuts_images() {
     let sixel = |cell_x, cell_y| SixelImageChunk {
+        drawn_size: None,
         cell_x,
         cell_y,
         sixel_image_pixel_x: 0,

@@ -1229,3 +1229,43 @@ fn a_watcher_keeps_all_of_an_enlarged_view_in_sight() {
         rig.assert_sees(WATCHER, frame, FRAME);
     }
 }
+
+#[test]
+fn an_image_in_an_enlarged_shell_covers_its_own_cells_alone() {
+    let sixel = format!("\x1bPq#0;2;0;0;0#0!64~{}\x1b\\", "-#0!64~".repeat(5));
+    for (image, cols, rows) in [
+        ("\x1b_Ga=T,f=24,s=1,v=1,i=5,q=2,c=4,r=2;AAAA\x1b\\", 4, 2),
+        // 64 by 36 pixels, in cells of 16 by 32.
+        (&*sixel, 4, 2),
+    ] {
+        let mut rig = Rig::new();
+        rig.text_size(NATIVE, PaneTextSize::Larger);
+        rig.fill();
+        assert_eq!(rig.pane(SHELL).logical_size(), (FRAME.0 / 2, FRAME.1 / 2));
+        assert!(rig.own(NATIVE).is_some());
+        rig.output(&format!("\x1b[2;3H{image}"));
+        assert_eq!(rig.own(NATIVE), None, "{image:.20?}");
+        let (x, y) = rig.origin();
+        let cover = CellCover {
+            x: x as u32 + 2,
+            y: y as u32 + 1,
+            cols,
+            rows,
+        };
+        let viewer = &rig.windows[0].viewer;
+        let covers: Vec<_> = viewer
+            .covers()
+            .into_iter()
+            .chain(viewer.sixels.clone())
+            .collect();
+        assert_eq!(covers, [cover], "{image:.20?}");
+        // More output leaves the image and its placement as they are.
+        let placements = viewer.placements.clone();
+        rig.output("\x1b[9;1Hmore");
+        assert_eq!(rig.windows[0].viewer.placements, placements);
+        rig.output("\x1b[2J\x1b_Ga=d,d=A,q=2\x1b\\");
+        rig.fill();
+        assert!(rig.own(NATIVE).is_some(), "{image:.20?}");
+        assert!(rig.windows[0].viewer.covers().is_empty());
+    }
+}

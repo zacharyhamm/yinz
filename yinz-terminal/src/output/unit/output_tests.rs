@@ -200,6 +200,7 @@ fn test_is_dirty_with_sixel_chunks() {
     output.add_clients(&client_ids, link_handler, None);
 
     let sixel_chunk = SixelImageChunk {
+        drawn_size: None,
         cell_x: 0,
         cell_y: 0,
         sixel_image_pixel_x: 0,
@@ -272,6 +273,7 @@ fn test_has_rendered_assets_with_sixel_chunks() {
     output.add_clients(&client_ids, link_handler, None);
 
     let sixel_chunk = SixelImageChunk {
+        drawn_size: None,
         cell_x: 0,
         cell_y: 0,
         sixel_image_pixel_x: 0,
@@ -711,6 +713,7 @@ fn test_add_sixel_image_chunks_to_multiple_clients() {
     output.add_clients(&client_ids, link_handler, None);
 
     let sixel_chunk = SixelImageChunk {
+        drawn_size: None,
         cell_x: 0,
         cell_y: 0,
         sixel_image_pixel_x: 0,
@@ -2853,6 +2856,7 @@ fn translucency_preserves_rectangular_kitty_and_sixel_clipping() {
             client,
             PaneId::Terminal(TerminalId::new(1)),
             vec![SixelImageChunk {
+                drawn_size: None,
                 cell_x: 0,
                 cell_y: 0,
                 sixel_image_pixel_x: 0,

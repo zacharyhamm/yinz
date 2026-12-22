@@ -1,8 +1,6 @@
 //! CSI terminal modes, cursor controls, and device reports.
 
 use super::{AlternateScreenState, Grid, MouseMode, MouseTracking, Row};
-use crate::panes::kitty_graphics::KittyGrid;
-use crate::panes::sixel::SixelGrid;
 use crate::panes::terminal_character::Cursor;
 use crate::panes::terminal_character::CursorShape;
 use crate::panes::terminal_character::EMPTY_TERMINAL_CHARACTER;
@@ -466,16 +464,11 @@ impl Grid {
                         );
                         let current_supports_kitty_keyboard_protocol =
                             std::mem::replace(&mut self.supports_kitty_keyboard_protocol, false);
-                        let sixel_image_store = self.sixel_grid.sixel_image_store.clone();
-                        let alternate_sixelgrid = std::mem::replace(
-                            &mut self.sixel_grid,
-                            SixelGrid::new(self.character_cell_size.clone(), sixel_image_store),
-                        );
-                        let kitty_image_store = self.kitty.grid.kitty_image_store.clone();
-                        let alternate_kittygrid = std::mem::replace(
-                            &mut self.kitty.grid,
-                            KittyGrid::new(self.character_cell_size.clone(), kitty_image_store),
-                        );
+                        let (new_sixel_grid, new_kitty_grid) = self.new_image_grids();
+                        let alternate_sixelgrid =
+                            std::mem::replace(&mut self.sixel_grid, new_sixel_grid);
+                        let alternate_kittygrid =
+                            std::mem::replace(&mut self.kitty.grid, new_kitty_grid);
                         self.invalidate_scroll_offset();
                         self.alternate_screen_state = Some(AlternateScreenState::new(
                             current_lines_above,

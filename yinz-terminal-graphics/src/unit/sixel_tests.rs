@@ -281,11 +281,11 @@ fn cutting_pixels_invalidates_only_overlapping_cached_rectangles() {
     let cache = &store.sixel_images[&0].cache;
     assert_eq!(cache.len(), 2);
     assert_eq!(
-        cache.get(&right).map(AsRef::as_ref),
+        cache.get(&(right, None)).map(AsRef::as_ref),
         before.get(&right).map(String::as_str)
     );
     assert_eq!(
-        cache.get(&below).map(AsRef::as_ref),
+        cache.get(&(below, None)).map(AsRef::as_ref),
         before.get(&below).map(String::as_str)
     );
     assert_eq!(store.cache_entries, 2);
@@ -326,7 +326,10 @@ fn unchanged_cuts_preserve_cached_serialization_and_shared_pixels() {
             &store.sixel_images[&live].image,
             &store.sixel_images[&retained].image
         ));
-        assert_eq!(store.sixel_images[&live].cache[&full].as_ref(), before);
+        assert_eq!(
+            store.sixel_images[&live].cache[&(full, None)].as_ref(),
+            before
+        );
         assert_eq!((store.cache_bytes, store.cache_entries), (before.len(), 1));
     }
     assert!(!store.remove_pixels_from_image(usize::MAX, full));
@@ -900,4 +903,62 @@ fn a_revision_names_the_pixels_an_image_has() {
     assert_eq!(store.revision(snapshot), cut);
     store.remove_image(first);
     assert_eq!(store.revision(first), None);
+}
+
+#[test]
+fn a_resampled_image_keeps_its_colors_and_its_transparency() {
+    // Two red columns, two unpainted ones and two green ones, twelve pixels high.
+    let row = "#1!2~!2?#2!2~";
+    let bytes = format!("\x1bP0;1q#1;2;100;0;0#2;2;0;100;0{row}-{row}\x1b\\");
+    let mut store = SixelImageStore::default();
+    let id = store
+        .insert_image(SixelImage::new(bytes.as_bytes()).unwrap(), &[])
+        .unwrap();
+    for (width, height) in [(3, 6), (12, 24), (6, 12), (9, 17)] {
+        let whole = SixelImageChunk {
+            sixel_image_id: id,
+            sixel_image_pixel_width: width,
+            sixel_image_pixel_height: height,
+            drawn_size: Some(SizeInPixels { width, height }),
+            ..SixelImageChunk::default()
+        };
+        let parse = |serialized: String| {
+            assert!(serialized.starts_with("\x1bP0;1"), "{serialized:?}");
+            SixelImage::new(serialized.as_bytes()).unwrap()
+        };
+        let painted = |image: &SixelImage, x: usize, y: usize| {
+            let pixel = image.pixels.get(y).and_then(|row| row.get(x));
+            pixel
+                .filter(|pixel| pixel.on)
+                .map(|pixel| image.color_registers[&pixel.color])
+        };
+        let drawn = parse(store.serialize_chunk(&whole).unwrap());
+        for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
+            let expected = match (2 * x + 1) * 6 / (2 * width) {
+                0 | 1 => Some(sixel_image::SixelColor::Rgb(100, 0, 0)),
+                2 | 3 => None,
+                _ => Some(sixel_image::SixelColor::Rgb(0, 100, 0)),
+            };
+            assert_eq!(painted(&drawn, x, y), expected, "{width}x{height} {x},{y}");
+        }
+        // A part has the pixels it has in the whole.
+        let part = parse(
+            store
+                .serialize_chunk(&SixelImageChunk {
+                    sixel_image_pixel_x: 1,
+                    sixel_image_pixel_y: 2,
+                    sixel_image_pixel_width: width - 1,
+                    sixel_image_pixel_height: height - 2,
+                    ..whole
+                })
+                .unwrap(),
+        );
+        for (x, y) in (2..height).flat_map(|y| (1..width).map(move |x| (x, y))) {
+            assert_eq!(painted(&part, x - 1, y - 2), painted(&drawn, x, y));
+        }
+    }
+    // Every size has its own entry, and a cut anywhere in the image ends them all.
+    assert_eq!(store.cache_entries, 8);
+    assert!(store.remove_pixels_from_image(id, PixelRect::new(0, 0, 1, 1)));
+    assert_eq!((store.cache_entries, store.cache_bytes), (0, 0));
 }

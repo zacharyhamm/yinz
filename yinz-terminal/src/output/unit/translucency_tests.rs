@@ -529,6 +529,7 @@ fn screen_overlay_clips_both_graphics_protocols_and_composes_over_a_translucent_
         client,
         pane,
         vec![SixelImageChunk {
+            drawn_size: None,
             cell_x: 0,
             cell_y: 0,
             sixel_image_pixel_x: 0,

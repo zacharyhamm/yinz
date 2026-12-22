@@ -974,3 +974,62 @@ fn density_output_and_cursor_stay_inside_the_visible_rectangle() {
     assert_eq!((placed.x, placed.y), (6 * 8, 2 * 16));
     assert_eq!((placed.width, placed.height), (2 * 8, 2 * 16));
 }
+
+const ENLARGED: yinz_types::structured_render::CellDensity =
+    yinz_types::structured_render::CellDensity {
+        normal: (8, 16),
+        cell: (12, 24),
+    };
+const IMAGES: &str = "\x1b_Ga=T,f=24,s=1,v=1,i=5,q=2,c=4,r=2;AAAA\x1b\\\
+     \x1b_Ga=T,f=24,s=2,v=1,i=6,q=2;AAAAAAAA\x1b\\\
+     \x1b[5;8H\x1bPq#0;2;0;0;0#0!30~-#0!30~\x1b\\";
+
+#[test]
+fn an_enlarged_shell_sends_each_image_once() {
+    let mut surface = Surface::new(&[geom(0, 0, 40, 20)]);
+    surface.panes[0].set_density(Some(ENLARGED));
+    surface.panes[0].handle_pty_bytes(IMAGES.as_bytes().to_vec());
+    let sent = surface.frame(true, true);
+    assert_eq!(sent.matches("\x1b_Ga=t,").count(), 2, "{sent:?}");
+    assert!(sent.contains("s=32,v=32,"), "{sent:?}");
+    for bytes in ["", "text", "\x1b[?2026htext", "\x1b[?2026l"] {
+        surface.panes[0].handle_pty_bytes(bytes.as_bytes().to_vec());
+        for full in [false, true] {
+            let sent = surface.frame(full, true);
+            assert!(!sent.contains("\x1b_G"), "{bytes:?}: {sent:?}");
+        }
+    }
+}
+
+#[test]
+fn a_repaint_during_synchronized_output_keeps_an_enlarged_shells_images() {
+    let mut surface = Surface::new(&[geom(0, 0, 40, 20)]);
+    let pane = &mut surface.panes[0];
+    pane.set_density(Some(ENLARGED));
+    pane.handle_pty_bytes(IMAGES.as_bytes().to_vec());
+    let mut images = |bytes: &str| {
+        pane.handle_pty_bytes(bytes.as_bytes().to_vec());
+        pane.render_full_viewport();
+        pane.set_should_render(true);
+        let (_, _, sixel, kitty) = pane.render(None).unwrap().unwrap();
+        // The completed frame keeps its own copy of a Sixel, under another ID.
+        let sixel: Vec<_> = sixel
+            .iter()
+            .map(|chunk| {
+                (
+                    (chunk.cell_x, chunk.cell_y),
+                    (chunk.sixel_image_pixel_x, chunk.sixel_image_pixel_y),
+                    (
+                        chunk.sixel_image_pixel_width,
+                        chunk.sixel_image_pixel_height,
+                    ),
+                    chunk.drawn_size,
+                )
+            })
+            .collect();
+        (sixel, kitty)
+    };
+    let complete = images("");
+    assert_eq!((complete.0.len(), complete.1.len()), (1, 2));
+    assert_eq!(images("\x1b[?2026h"), complete);
+}
