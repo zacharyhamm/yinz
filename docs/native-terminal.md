@@ -264,11 +264,12 @@ applies only while the window is fullscreen and covers a whole panel with a know
 notch. The top of the grid is then drawn vertically centred in a band as tall as
 the notch (or one cell, if cells are taller), so it sits beside the notch rather
 than under it. The band holds as many rows as fit in it without cutting
-unaccented Latin letters or digits: rows there move closer together, giving up the
-space above and below those letters, if that makes room for another one. Accents
+unaccented Latin letters, digits or the brackets around markers such as `[!]`: rows
+there move closer together, giving up the space above and below those characters,
+if that makes room for another one. Accents
 on capitals reach into that space and can be cut, so a tab named "Übersicht" may
 read "Ubersicht". With a 64-pixel notch, two rows fit up to a cell height of about
-40 pixels, depending on the font. The rest of the grid starts below the band. The window
+35 pixels, depending on the font. The rest of the grid starts below the band. The window
 tells the session which columns of those rows the notch hides, and the builtin
 tab bar grows to cover them all, whatever height its layout gives it.
 

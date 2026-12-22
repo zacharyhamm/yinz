@@ -258,8 +258,8 @@ pub struct CellPlacement {
     pub underline_stroke: u32,
 }
 
-/// The pixel rows of a cell that ASCII letters and digits use, without the space above and below
-/// them. Accents on capitals reach into that space, so tightened rows beside a notch can cut them.
+/// The pixel rows of a cell that ASCII letters and digits and the tab bar's own punctuation use,
+/// without the space above and below them. Accents on capitals reach into that space, so tightened rows beside a notch can cut them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextSpan {
     pub top: u32,
@@ -409,8 +409,8 @@ pub struct FontStack {
     shapes: bool,
     metrics: CellMetrics,
     placement: CellPlacement,
-    /// How far ASCII letters and digits reach above and below the baseline in any style, if the
-    /// primary faces have outlines for them.
+    /// How far the characters of [`TextSpan`] reach above and below the baseline in any style, if
+    /// the primary faces have outlines for them.
     letters: Option<(f32, f32)>,
     context: ScaleContext,
     shaping: ShapeContext,
@@ -632,7 +632,7 @@ impl FontStack {
         self.placement
     }
 
-    /// The rows of the cell that ASCII letters and digits use, or all of them if that is unknown.
+    /// The rows of the cell that [`TextSpan`] covers, or all of them if that is unknown.
     pub fn text_span(&self) -> TextSpan {
         let CellMetrics {
             baseline, height, ..
@@ -682,6 +682,8 @@ impl FontStack {
         ('0'..='9')
             .chain('A'..='Z')
             .chain('a'..='z')
+            // The tab bar writes `[!]`, `(FULLSCREEN)` and `+` itself.
+            .chain("()[]!+".chars())
             .filter_map(|letter| scaler.scale_outline(charmap.map(letter)))
             .map(|outline| outline.bounds())
             .filter(|bounds| !bounds.is_empty())

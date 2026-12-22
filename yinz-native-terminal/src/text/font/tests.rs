@@ -119,7 +119,8 @@ fn the_text_span_holds_the_drawn_letters_and_follows_the_baseline() {
         assert!(span.top + span.height <= metrics.height, "{size}");
         assert!(span.height < metrics.height, "blank rows are left out");
         let (mut top, mut bottom) = (i32::MAX, i32::MIN);
-        // Tab titles are bold, and dots and stems of a bold face can reach higher.
+        // Tab titles are bold, and dots and stems of a bold face can reach higher. Brackets reach
+        // past the letters.
         for (style, letter) in [
             FaceStyle::Regular,
             FaceStyle::Bold,
@@ -127,8 +128,11 @@ fn the_text_span_holds_the_drawn_letters_and_follows_the_baseline() {
             FaceStyle::BoldItalic,
         ]
         .into_iter()
-        .flat_map(|style| "AQbdfgijlpy08".chars().map(move |letter| (style, letter)))
-        {
+        .flat_map(|style| {
+            "AQbdfgijlpy08()[]!+"
+                .chars()
+                .map(move |letter| (style, letter))
+        }) {
             let glyph = stack.lookup(style, letter).unwrap();
             let bitmap = stack
                 .render(
