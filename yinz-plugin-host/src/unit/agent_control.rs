@@ -1133,7 +1133,7 @@ fn bubblewrap_preparation_validates_each_distinct_checkout_once() {
         }
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(yinz_test_support::sandbox_fixture_parent()).unwrap();
     let directory = temp.path().canonicalize().unwrap();
     let root = directory.join("repo");
     std::fs::create_dir(&root).unwrap();

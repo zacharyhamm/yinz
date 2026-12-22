@@ -144,7 +144,8 @@ exit 42
 #[cfg(target_os = "linux")]
 #[ignore = "requires Bubblewrap user namespaces"]
 fn real_bubblewrap_launch_reads_the_mounted_configuration() {
-    let temp = tempfile::tempdir().unwrap();
+    // `--dev /dev` below would hide a fixture under /dev/shm.
+    let temp = tempfile::tempdir_in(yinz_test_support::sandbox_fixture_parent()).unwrap();
     let outside = temp.path().join("outside");
     let inside = temp.path().join("inside");
     for (home, theme) in [(&outside, "dark"), (&inside, "light-ansi")] {

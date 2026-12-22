@@ -16,7 +16,7 @@
 use std::fmt;
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -96,6 +96,45 @@ pub fn reexec_test() -> bool {
         String::from_utf8_lossy(&output.stderr)
     );
     true
+}
+
+/// Host paths a Bubblewrap agent environment replaces with its own mounts. A repository there is
+/// refused before anything else about it is checked.
+const SANDBOX_RESERVED: &[&str] = &[
+    "/dev",
+    "/proc",
+    "/run",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/home/yinz",
+];
+
+/// Where a test creates a repository that a Bubblewrap agent environment has to accept.
+///
+/// This is the ordinary temporary directory, unless that is under a path the sandbox reserves,
+/// as when `YINZ_TEST_TMPDIR` puts managed fixtures on `/dev/shm`. Then it is a short directory
+/// elsewhere, outside the managed test run. Pass it to `tempfile::tempdir_in`, which makes the
+/// fixture private and removes it on drop.
+pub fn sandbox_fixture_parent() -> PathBuf {
+    sandbox_fixture_parent_for(&std::env::temp_dir())
+}
+
+/// [`sandbox_fixture_parent`] for a temporary directory other than this process's own.
+pub fn sandbox_fixture_parent_for(temp_dir: &Path) -> PathBuf {
+    let usable = |path: &Path| {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        !SANDBOX_RESERVED
+            .iter()
+            .any(|reserved| path.starts_with(reserved))
+    };
+    [temp_dir, Path::new("/tmp"), Path::new("/var/tmp")]
+        .into_iter()
+        .find(|path| usable(path))
+        .unwrap_or_else(|| panic!("no temporary directory outside {SANDBOX_RESERVED:?}"))
+        .to_path_buf()
 }
 
 /// Shared state a test can block on until it satisfies a predicate.

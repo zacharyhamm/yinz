@@ -337,6 +337,10 @@ branch. A passing diagnostic rerun alone does not resolve failure. When `/tmp`
 space is insufficient, managed tests support `YINZ_TEST_TMPDIR` in a short private
 directory on a larger filesystem; set `TMPDIR` there for other fixtures. Keep it
 outside Git worktrees so fixtures do not inherit repository identity.
+A tmpfs parent such as `/dev/shm/yz-<uid>` is supported and avoids disk stalls;
+create it with mode 0700 and leave several GiB free. Tests that need a repository
+the Bubblewrap sandbox accepts use `/tmp` instead when the parent is under a path
+the sandbox reserves, such as `/dev` or `/run`.
 
 ## Adoption failures
 

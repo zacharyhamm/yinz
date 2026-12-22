@@ -1,7 +1,7 @@
 use super::*;
 
 fn fixture() -> (tempfile::TempDir, Environment) {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(yinz_test_support::sandbox_fixture_parent()).unwrap();
     let root = temp.path().join("repo");
     fs::create_dir(&root).unwrap();
     assert!(Command::new("git")
@@ -168,6 +168,37 @@ fn worktrees_share_environment_and_external_git_metadata_is_rejected() {
         .unwrap()
         .success());
     assert!(env.validate_cwd(&nested).is_err());
+}
+
+/// Managed fixtures may live anywhere, `/dev/shm` included, so the shared helper has to move
+/// repositories off every path that `validate_cwd` refuses.
+#[test]
+fn fixture_parents_avoid_every_mount_the_sandbox_reserves() {
+    let (temp, _env) = fixture();
+    let refused = |root: &Path| {
+        let root = root.canonicalize().unwrap();
+        // Outside a repository validation still fails, but only after the mount check.
+        test_at(root.clone(), &temp.path().join("data"))
+            .validate_cwd(&root)
+            .unwrap_err()
+            .to_string()
+            .contains("mandatory sandbox mount")
+    };
+    let reserved = SYSTEM
+        .iter()
+        .copied()
+        .chain([HOME, "/dev", "/dev/shm", "/proc", "/run"]);
+    for path in reserved.map(Path::new).filter(|path| path.exists()) {
+        assert!(refused(path), "{path:?}");
+        let parent = yinz_test_support::sandbox_fixture_parent_for(path);
+        let moved = tempfile::tempdir_in(parent).unwrap();
+        assert!(!refused(moved.path()), "{path:?} moved to {moved:?}");
+    }
+    // Any other directory is kept, so fixtures stay with the rest of the managed run.
+    assert_eq!(
+        yinz_test_support::sandbox_fixture_parent_for(temp.path()),
+        temp.path()
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -823,6 +854,8 @@ fn real_bubblewrap_checks_run_once_capture_output_and_share_deadline() {
     "#,
     )
     .unwrap();
+    // A session has its socket directory before it launches an agent, which mounts it.
+    fs::create_dir_all(&env.socket_dir).unwrap();
     env.prepare(None).unwrap();
     env.preflight().unwrap();
     assert_eq!(
@@ -835,6 +868,7 @@ fn real_bubblewrap_checks_run_once_capture_output_and_share_deadline() {
             "--exact", "bubblewrap::tests::real_bubblewrap_checks_run_once_capture_output_and_share_deadline",
             "--ignored", "--nocapture",
         ]).env("BWRAP_RUN_TEST_ROOT", &env.root)
+          .env("YINZ_SESSION_NAME", "test")
           .env("BWRAP_RUN_TEST_DATA", env.metadata.parent().unwrap().parent().unwrap())
           .current_dir(&env.root);
         command

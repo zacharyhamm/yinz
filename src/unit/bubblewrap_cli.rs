@@ -34,7 +34,7 @@ fn ready(stream: &std::os::unix::net::UnixStream) {
 #[test]
 #[ignore = "requires Linux Bubblewrap user namespaces"]
 fn bubblewrap_cli_control_reporting_concurrent_leases_and_cleanup() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(yinz_test_support::sandbox_fixture_parent()).unwrap();
     let root = temp.path();
     let repo = root.join("repo");
     std::fs::create_dir(&repo).unwrap();
