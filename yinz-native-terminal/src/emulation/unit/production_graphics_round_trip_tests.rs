@@ -1722,7 +1722,8 @@ fn a_recovery_removes_all_of_a_sixel_that_reaches_beyond_its_cells() {
 fn a_recovery_shows_what_every_frame_would_have() {
     let (mut shifted, mut kept_sixels) = (0, 0);
     // Fixed seeds: a failure names the one that reproduces it.
-    for seed in 1..=24_u64 {
+    // The last three let one Sixel cover most of another.
+    for seed in (1..=24_u64).chain([229, 583, 754]) {
         let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut below = |limit: u64| {
             random ^= random << 13;

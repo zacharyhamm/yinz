@@ -1979,13 +1979,13 @@ row shift. This needs the row shift agreement, and a pane without a Sixel. Unlik
 other shifts, one of these may pass under a popup or a floating pane, because the
 repaint writes again whatever it displaced. It is used only if it saves cells.
 
-The copy also records which part of which Sixel is over each cell. A Sixel that did
-not change is left out, except the slices in the rows this repaint writes. If any
-Sixel of a pane appeared, moved, was cut or went away, all of the pane's rows and
-Sixels are sent, because the viewer keeps a Sixel until the cells under it are
-written, and draws it at its own cell size. Any other targeted repaint carries
-every row and writes them after the pass's shifts, so they overwrite the moved
-cells.
+The copy also records which parts of which Sixels show over each cell, in the order
+they were drawn. A Sixel that did not change is left out, except the slices in the
+rows this repaint writes. If any Sixel of a pane appeared, moved, was cut or went
+away, all of the pane's rows and Sixels are sent, because the viewer keeps a Sixel
+until the cells under it are written, and draws it at its own cell size. Any other
+targeted repaint carries every row and writes them after the pass's shifts, so they
+overwrite the moved cells.
 
 Watchers receive ANSI output. When a watcher replays a render the followed client
 already consumed, a render that moved rows is replayed as every row, because the
@@ -2137,19 +2137,19 @@ to another server.
 A native viewer with a full window beside healthy ones is not waited for, and is
 sent nothing past its window. Each pass is compared with what it was last sent,
 and if anything differs the viewer is marked out of date. The ACK that reopens
-its window then brings one repaint of what its tab shows now. The repaint is
-composed for that viewer alone: the others get no frame for it, even with a toast
-or a translucent overlay on screen, and still get what they are owed. A viewer
-that missed nothing gets no repaint. The repaint moves rows that scrolled and
-carries only those that differ from what the viewer shows. After small changes,
-including a few scrolled lines, it therefore leaves the window open and the viewer
-returns to ordinary deltas. One that clears the display, replaces most of a pane or
-carries a changed Sixel can still fill the window by itself. So can one for a pane
-that scrolls down, or that scrolls with a Sixel on screen, for which ordinary
-deltas also carry every row. Skipped frames lose no controls. A bell
-rings once with the repaint, which also carries the current title and directory.
-Clipboard writes and desktop notifications are separate messages and are sent
-while the viewer is held.
+its window, also by raising its byte limit, then brings one repaint of what its
+tab shows now. The repaint is composed for that viewer alone: the others get no
+frame for it, even with a toast or a translucent overlay on screen, and still get
+what they are owed. A viewer that missed nothing gets no repaint. The repaint
+moves rows that scrolled and carries only those that differ from what the viewer
+shows. After small changes, including a few scrolled lines, it therefore leaves
+the window open and the viewer returns to ordinary deltas. One that clears the
+display, replaces most of a pane or carries a changed Sixel can still fill the
+window by itself. So can one for a pane that scrolls down, or that scrolls with a
+Sixel on screen, for which ordinary deltas also carry every row. Skipped frames
+lose no controls. A bell rings once with the repaint, which also carries the
+current title and directory. Clipboard writes and desktop notifications are
+separate messages and are sent while the viewer is held.
 
 Shared and chunked media are paced by ACKs. Every negotiated viewer has its own
 media budget: at most 32 retained entries and 128 MiB, including any withdrawn

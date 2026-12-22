@@ -22,7 +22,8 @@ pub(super) struct Picture {
     cols: usize,
     rows: usize,
     cells: Vec<WireCell>,
-    clusters: HashMap<u16, String>,
+    /// The text of each cell that shows a cluster. Its ID means something only in its own frame.
+    clusters: HashMap<usize, String>,
     links: HashMap<u8, String>,
     cursor: Option<CursorState>,
     panes: Vec<PaneRect>,
@@ -41,16 +42,32 @@ impl Picture {
         if header.full_repaint() || header.clear() {
             (self.cols, self.rows) = (header.cols as usize, header.rows as usize);
             self.cells = vec![WireCell::BLANK; self.cols * self.rows];
+            self.clusters.clear();
             self.images.clear();
             self.transfers.clear();
             self.placements.clear();
         }
         for shift in frame.shifts().entries {
             shift.apply(&mut self.cells, self.cols, self.rows);
+            self.clusters = std::mem::take(&mut self.clusters)
+                .into_iter()
+                .filter_map(|(at, text)| {
+                    let at = shift.moved_position(at, self.cols).unwrap_or(Some(at))?;
+                    Some((at, text))
+                })
+                .collect();
         }
         frame.apply(&mut self.cells, self.cols, self.rows);
-        for entry in frame.clusters().entries {
-            self.clusters.insert(entry.id, entry.text);
+        let clusters = frame.clusters();
+        for (row, cells) in frame.rows() {
+            let start = usize::from(row.y) * self.cols + usize::from(row.x0);
+            for (at, cell) in (start..).zip(cells.iter()) {
+                self.clusters.remove(&at);
+                if let Some(id) = cell.cluster_id() {
+                    let text = clusters.get(id).expect("a cluster of this frame");
+                    self.clusters.insert(at, text.to_owned());
+                }
+            }
         }
         for entry in frame.links().entries {
             self.links.insert(entry.id, entry.uri);
@@ -130,9 +147,10 @@ impl Picture {
     fn cells(&self) -> Vec<(String, WireCell, Option<&str>)> {
         self.cells
             .iter()
-            .map(|cell| {
+            .enumerate()
+            .map(|(at, cell)| {
                 let text = match cell.cluster_id() {
-                    Some(id) => self.clusters[&id].clone(),
+                    Some(_) => self.clusters[&at].clone(),
                     None => cell.character().to_string(),
                 };
                 let link = (cell.link != 0).then(|| self.links[&cell.link].as_str());
@@ -1116,14 +1134,59 @@ fn a_held_client_can_leave_or_stop_being_native() {
     }
 }
 
-/// An image that spans frames keeps its transfer across skips: each repaint continues it.
+/// A fast ACK raises the byte limit past the repaint that is still outstanding. That reopens the
+/// window of a client that missed frames, as it does for a deferred tab.
+#[test]
+fn an_ack_that_raises_the_byte_limit_recovers_a_held_client_once() {
+    for (round_trip, recovers) in [
+        (Duration::from_millis(10), true),
+        (Duration::from_secs(10), false),
+    ] {
+        let mut session = Session::with(&[OTHER_CLIENT]);
+        session.round_trip = round_trip;
+        session.print_rows(9, 'a');
+        let first = session.pass(&[OTHER_CLIENT]).native(CLIENT)[0].seq;
+        session.paced.screen.force_client_repaint(CLIENT);
+        let repaint = session.pass(&[OTHER_CLIENT]).native(CLIENT)[0].len;
+        assert!(repaint >= WINDOW_BYTES);
+        session.print("\x1b[10;1Hbehind the repaint");
+        let missed = session.pass(&[OTHER_CLIENT]);
+        assert!(missed.native(CLIENT).is_empty(), "{missed:?}");
+        assert_eq!(missed.native(OTHER_CLIENT).len(), 1);
+        assert_eq!(session.renders_requested(), 0);
+
+        session.ack(CLIENT, first);
+        let sent = usize::from(recovers);
+        assert_eq!(session.renders_requested(), sent, "{round_trip:?}");
+        let rendered = session.render();
+        assert_eq!(rendered.native(CLIENT).len(), sent, "{round_trip:?}");
+        assert!(rendered.native(OTHER_CLIENT).is_empty(), "{rendered:?}");
+        assert_eq!(session.is_stale(CLIENT), !recovers, "{round_trip:?}");
+        // The same ACK again brings nothing more.
+        session.ack(CLIENT, first);
+        assert_eq!(session.renders_requested(), 0, "{round_trip:?}");
+        session.settle();
+        session.assert_current(CLIENT, "after the last ACK");
+    }
+}
+
+/// An image that spans frames keeps its transfer across skips: each repaint continues it. A
+/// chunk fills the window however fast the ACKs are.
 #[test]
 fn an_image_larger_than_a_frame_completes_across_skipped_frames() {
+    for round_trip in [Duration::from_secs(10), Duration::from_millis(1)] {
+        large_image_across_skipped_frames(round_trip);
+    }
+}
+
+#[track_caller]
+fn large_image_across_skipped_frames(round_trip: Duration) {
     const SIDE: u32 = 2048;
     let mut session = Session::with(&[OTHER_CLIENT]);
     session.cell_size();
     let upload = kitty_rgba_upload(1, SIDE, 9);
     session.print(&String::from_utf8([b"\x1b[8;1H".to_vec(), upload].concat()).unwrap());
+    session.round_trip = round_trip;
     session.pass(&[OTHER_CLIENT]);
     session.quiet_with(&[OTHER_CLIENT]);
     let complete = [(9, (SIDE * SIDE * 4) as usize)];
@@ -1146,6 +1209,7 @@ fn an_image_larger_than_a_frame_completes_across_skipped_frames() {
         frames += 1;
         assert!(frames < 6, "the transfer restarts with every repaint");
     }
+    assert!(frames > 0, "the image fitted one frame");
     assert_eq!(images(&session, CLIENT), complete);
     session.ack_all(CLIENT);
     session.quiet_with(&[CLIENT, OTHER_CLIENT]);

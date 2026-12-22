@@ -1,6 +1,7 @@
 //! Frames composed for a native client but never sent, because its window is full.
 use super::super::output_tests::{create_test_kitty_parts, kitty_chunk, store_test_kitty_image};
 use super::*;
+use crate::panes::sixel::SixelGrid;
 use crate::ui::damage::CellRect;
 use yinz_types::render_negotiation as caps;
 use yinz_types::structured_render::{PaneRect, ShiftEntry};
@@ -562,59 +563,138 @@ fn a_repaint_moves_the_rows_that_scrolled() {
     );
 }
 
-/// A viewer keeps a Sixel until the cells under it are written, whatever those cells say.
-#[test]
-fn a_repaint_writes_the_cells_under_a_sixel_only_when_it_changes() {
-    use crate::panes::sixel::SixelGrid;
+/// A pane of two blank rows with these Sixels, in the order they are drawn, above blank rows.
+fn blank_pane(template: &Output, sixels: &[SixelImageChunk]) -> Output {
+    let mut output = template.clone();
+    output.add_clients(
+        &HashSet::from([CLIENT]),
+        Rc::new(RefCell::new(LinkHandler::new())),
+        None,
+    );
+    set_image_pane(&mut output, CLIENT, PANE, 12, 2);
+    let chunks = (0..SIZE.rows)
+        .map(|y| CharacterChunk::new(grid_cells("            "), 0, y))
+        .collect();
+    output
+        .add_character_chunks_to_client(CLIENT, chunks, None)
+        .unwrap();
+    output.add_sixel_image_chunks_to_client(CLIENT, PANE, sixels.to_vec(), None);
+    output
+}
+
+/// An output with images of these widths and numbers of six-pixel bands, all in one cell. The
+/// grids keep them stored.
+fn stored_sixels<const N: usize>(
+    images: [(usize, usize); N],
+) -> (Output, [(SixelGrid, SixelImageChunk); N]) {
     let template = Output::default();
     *template.character_cell_size.borrow_mut() = Some(SizeInPixels {
         width: 10,
         height: 20,
     });
-    let mut grid = SixelGrid::new(
-        template.character_cell_size.clone(),
-        template.sixel_image_store.clone(),
-    );
-    grid.start_image(None, vec![], vec![]);
-    grid.handle_byte(b'~');
-    assert!(grid.end_image(0, 0).is_some());
-    let image = grid.image_coordinates().next().unwrap().0;
-    let compose = |shown: bool| {
-        let template = &template;
-        move || {
-            let mut output = template.clone();
-            output.add_clients(
-                &HashSet::from([CLIENT]),
-                Rc::new(RefCell::new(LinkHandler::new())),
-                None,
-            );
-            // The pane has the first two rows.
-            set_image_pane(&mut output, CLIENT, PANE, 12, 2);
-            let chunks = (0..SIZE.rows)
-                .map(|y| CharacterChunk::new(grid_cells("            "), 0, y))
+    let chunks = images.map(|(width, bands)| {
+        let mut grid = SixelGrid::new(
+            template.character_cell_size.clone(),
+            template.sixel_image_store.clone(),
+        );
+        grid.start_image(None, vec![], vec![]);
+        for byte in vec!["~".repeat(width); bands].join("-").bytes() {
+            grid.handle_byte(byte);
+        }
+        assert_eq!(grid.end_image(0, 0), Some((6 * bands, width)));
+        let id = grid.image_coordinates().next().unwrap().0;
+        // As from a pane, the chunk covers the whole cell.
+        let chunk = SixelImageChunk {
+            cell_x: 1,
+            cell_y: 1,
+            sixel_image_pixel_x: 0,
+            sixel_image_pixel_y: 0,
+            sixel_image_pixel_width: 10,
+            sixel_image_pixel_height: 20,
+            sixel_image_id: id,
+        };
+        (grid, chunk)
+    });
+    (template, chunks)
+}
+
+/// A viewer keeps a Sixel until the cells under it are written, whatever those cells say.
+#[test]
+fn a_repaint_writes_the_cells_under_a_sixel_only_when_it_changes() {
+    let (template, [(_grid, sixel)]) = stored_sixels([(1, 1)]);
+    let shown = || blank_pane(&template, &[sixel]);
+    let gone = || blank_pane(&template, &[]);
+    let mut states = HashMap::from([(CLIENT, NativeRenderState::default())]);
+    send(&mut shown(), &mut states);
+    assert!(repainted_rows(&mut states, shown).is_empty());
+    // The image is gone, and the cells are as blank as they were under it.
+    assert_eq!(repainted_rows(&mut states, gone), [0, 1]);
+    assert!(repainted_rows(&mut states, gone).is_empty());
+}
+
+/// Sixels in one cell hide each other only where they overlap, so each that still shows counts.
+#[test]
+fn a_repaint_draws_a_sixel_that_another_one_covers_in_part() {
+    let (template, stored) = stored_sixels([(8, 1), (4, 2), (4, 1)]);
+    let [wide, tall, small] = [0, 1, 2].map(|at: usize| stored[at].1);
+    let mut states = HashMap::from([(CLIENT, NativeRenderState::default())]);
+    send(&mut blank_pane(&template, &[wide]), &mut states);
+    let mut repaint = |sixels: &[SixelImageChunk]| {
+        let state = states.get_mut(&CLIENT).unwrap();
+        let mut held = blank_pane(&template, sixels);
+        assert!(held.withhold_client(CLIENT, state, Some(SIZE), None, true));
+        let frames = send(&mut blank_pane(&template, sixels), &mut states);
+        let frame = decode(&frames[&CLIENT]).unwrap();
+        (frame.rows().count(), frame.graphics().len())
+    };
+    // The last Sixel over the cell is the one it showed before, but the other reaches below it.
+    assert_eq!(repaint(&[tall, wide]), (2, 2));
+    assert_eq!(repaint(&[tall, wide]), (0, 0));
+    // The same images in the other order show other pixels.
+    assert_eq!(repaint(&[wide, tall]), (2, 2));
+    // One that is hidden whole changes nothing.
+    assert_eq!(repaint(&[small, wide, tall]), (0, 0));
+    assert_eq!(repaint(&[wide]), (2, 1));
+}
+
+/// The byte limit follows the ACKs of frames that were sent. One that was withheld in between
+/// has none, and must not change it or the bytes counted as outstanding.
+#[test]
+fn a_withheld_pass_is_no_sample_for_the_byte_limit() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let limit = |withheld: bool| {
+        let mut states = HashMap::from([(CLIENT, NativeRenderState::default())]);
+        let compose = |text: &str| {
+            let mut output = pass(&[CLIENT]);
+            let rows = (0..SIZE.rows)
+                .map(|y| CharacterChunk::new(grid_cells(text), 0, y))
                 .collect();
             output
-                .add_character_chunks_to_client(CLIENT, chunks, None)
+                .add_character_chunks_to_client(CLIENT, rows, None)
                 .unwrap();
-            let sixel = SixelImageChunk {
-                cell_x: 1,
-                cell_y: 1,
-                sixel_image_pixel_x: 0,
-                sixel_image_pixel_y: 0,
-                sixel_image_pixel_width: 1,
-                sixel_image_pixel_height: 6,
-                sixel_image_id: image,
-            };
-            if shown {
-                output.add_sixel_image_chunks_to_client(CLIENT, PANE, vec![sixel], None);
-            }
             output
+        };
+        let at = |states: &mut HashMap<ClientId, NativeRenderState>, ms: u64| {
+            let state = states.get_mut(&CLIENT).unwrap();
+            state.set_test_now(start + Duration::from_millis(ms));
+        };
+        at(&mut states, 0);
+        send(&mut compose("sent to them"), &mut states);
+        at(&mut states, 3);
+        if withheld {
+            let state = states.get_mut(&CLIENT).unwrap();
+            assert!(withhold(&mut compose("withheld now"), state));
         }
+        let state = states.get_mut(&CLIENT).unwrap();
+        assert_eq!(state.seq, 1);
+        at(&mut states, 4);
+        let state = states.get_mut(&CLIENT).unwrap();
+        state.acknowledge(1);
+        assert!(!state.window_is_full());
+        state.window_bytes.0
     };
-    let mut states = HashMap::from([(CLIENT, NativeRenderState::default())]);
-    send(&mut compose(true)(), &mut states);
-    assert!(repainted_rows(&mut states, compose(true)).is_empty());
-    // The image is gone, and the cells are as blank as they were under it.
-    assert_eq!(repainted_rows(&mut states, compose(false)), [0, 1]);
-    assert!(repainted_rows(&mut states, compose(false)).is_empty());
+    let sampled = limit(false);
+    assert!(sampled > NativeRenderState::default().window_bytes.0);
+    assert_eq!(limit(true), sampled);
 }

@@ -1804,7 +1804,17 @@ impl Output {
                 let store = self.sixel_image_store.borrow();
                 sixels = without_repeats(visible, same_sixel_chunk)
                     .into_iter()
-                    .map(|chunk| (chunk, store.revision(chunk.sixel_image_id), cell))
+                    .filter_map(|chunk| {
+                        // A slice of whole cells can reach past its image, where it draws nothing.
+                        let image = store.image_size(chunk.sixel_image_id)?;
+                        let SizeInPixels { width, height } = sixel_crop_size(&chunk, image)?;
+                        let chunk = SixelImageChunk {
+                            sixel_image_pixel_width: width,
+                            sixel_image_pixel_height: height,
+                            ..chunk
+                        };
+                        Some((chunk, store.revision(chunk.sixel_image_id), cell))
+                    })
                     .collect();
             }
             // A repaint after withheld frames is composed whole. What the client already shows is

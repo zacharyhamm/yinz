@@ -16,7 +16,8 @@ pub(super) struct EncodedRow {
     pub(super) cells: Vec<WireCell>,
 }
 
-/// The part of a Sixel drawn over one cell, in the server's cell size.
+/// The part of a Sixel drawn over one cell, in the server's cell size. It starts at the cell's
+/// top left corner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SixelPatch {
     /// The image's pixels, as `SixelImageStore::revision` names them.
@@ -38,8 +39,9 @@ pub(super) struct ShownCells {
     /// mean something only within one frame.
     cells: Vec<WireCell>,
     clusters: HashMap<usize, String>,
-    /// The Sixels over the cells. Writing or moving a cell erases what is over it.
-    sixels: HashMap<usize, SixelPatch>,
+    /// The Sixels over the cells, in the order they were drawn. One that is hidden there by a
+    /// later one is left out. Writing or moving a cell erases what is over it.
+    sixels: HashMap<usize, Vec<SixelPatch>>,
 }
 
 impl ShownCells {
@@ -138,17 +140,19 @@ impl ShownCells {
         for (row, span) in self.spans(rect).enumerate() {
             for (col, at) in span.enumerate() {
                 let (x, y) = (col * cell.width, row * cell.height);
-                self.sixels.insert(
-                    at,
-                    SixelPatch {
-                        revision,
-                        cell,
-                        x: chunk.sixel_image_pixel_x + x,
-                        y: chunk.sixel_image_pixel_y + y,
-                        width: cell.width.min(chunk.sixel_image_pixel_width - x),
-                        height: cell.height.min(chunk.sixel_image_pixel_height - y),
-                    },
-                );
+                let patch = SixelPatch {
+                    revision,
+                    cell,
+                    x: chunk.sixel_image_pixel_x + x,
+                    y: chunk.sixel_image_pixel_y + y,
+                    width: cell.width.min(chunk.sixel_image_pixel_width - x),
+                    height: cell.height.min(chunk.sixel_image_pixel_height - y),
+                };
+                let drawn = self.sixels.entry(at).or_default();
+                // The client cuts older Sixels by the new one's whole rectangle, and keeps what
+                // reaches beyond it.
+                drawn.retain(|old| old.width > patch.width || old.height > patch.height);
+                drawn.push(patch);
             }
         }
     }

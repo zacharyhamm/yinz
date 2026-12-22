@@ -153,6 +153,9 @@ impl Viewer {
         if header.full_repaint() || header.clear() {
             self.cells = vec![WireCell::BLANK; self.cols * self.rows];
         }
+        for shift in view.shifts().entries {
+            shift.apply(&mut self.cells, self.cols, self.rows);
+        }
         view.apply(&mut self.cells, self.cols, self.rows);
         self.apply_graphics(&view.graphics(), header.full_repaint() || header.clear());
         if let Some(geometry) = view.geometry() {

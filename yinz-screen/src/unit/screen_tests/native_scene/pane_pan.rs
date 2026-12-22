@@ -42,6 +42,8 @@ struct Rig {
     writes: channels::Receiver<(PtyWriteInstruction, ErrorContext)>,
     own: channels::Receiver<(ScreenInstruction, ErrorContext)>,
     windows: Vec<Window>,
+    /// Windows that apply frames without acknowledging them.
+    silent: Vec<ClientId>,
     terminals: Vec<AnsiView>,
     /// Clients that were sent cells since the last instruction began. A frame can also carry
     /// nothing but its cursor.
@@ -72,6 +74,7 @@ impl Rig {
             writes,
             own,
             windows: vec![],
+            silent: vec![],
             terminals: vec![],
             sent: vec![],
             resized: vec![],
@@ -178,7 +181,9 @@ impl Rig {
                                 self.sent.push(client);
                             }
                             let seq = window.viewer.seq.unwrap();
-                            self.screen.acknowledge_native_frame(client, seq).unwrap();
+                            if !self.silent.contains(&client) {
+                                self.screen.acknowledge_native_frame(client, seq).unwrap();
+                            }
                         }
                     }
                 },
@@ -285,13 +290,10 @@ impl Rig {
     }
 
     fn output(&mut self, bytes: &str) {
-        self.sent.clear();
-        self.screen
-            .tab_containing_pane_mut(SHELL)
-            .unwrap()
-            .handle_pty_bytes(TerminalId::new(1), bytes.as_bytes().to_vec())
-            .unwrap();
-        self.settle();
+        self.run(ScreenInstruction::PtyBytes(
+            TerminalId::new(1),
+            bytes.as_bytes().to_vec(),
+        ));
     }
 
     /// Writes the pattern in every cell and leaves the cursor in the first.
@@ -385,6 +387,18 @@ impl Rig {
                 })
                 .collect()
         })
+    }
+
+    /// The cells of `client`'s own grid that show another client's cursor.
+    fn marked(&mut self, client: ClientId) -> Vec<(usize, usize)> {
+        let grid = self.entry(client).1;
+        let cols = usize::from(grid.size.0);
+        let base = grid.cells[cols * 20 + 10].bg;
+        let marked = grid.cells.iter().enumerate();
+        marked
+            .filter(|(_, cell)| cell.bg != base)
+            .map(|(index, _)| (index % cols, index / cols))
+            .collect()
     }
 
     /// `client` sees `size` cells of the pattern from `offset`, in its own grid if it has one.
@@ -734,16 +748,6 @@ fn another_clients_cursor_shows_in_a_viewers_own_grid() {
     let mut rig = Rig::compact();
     rig.attach(ANSI);
     rig.focus(NATIVE, NEIGHBOUR);
-    let marked = |rig: &mut Rig, client: ClientId, cols: usize| {
-        let plain = rig.entry(client).1.cells;
-        let base = plain[cols * 20 + 10].bg;
-        plain
-            .iter()
-            .enumerate()
-            .filter(|(_, cell)| cell.bg != base)
-            .map(|(index, _)| (index % cols, index / cols))
-            .collect::<Vec<_>>()
-    };
     let framed = |rig: &mut Rig| {
         let (x, y) = rig.origin();
         let viewer = &rig.windows[0].viewer;
@@ -756,7 +760,7 @@ fn another_clients_cursor_shows_in_a_viewers_own_grid() {
     };
     for cursor in [(3, 2), (60, 30), (77, 39), (0, 0)] {
         rig.cursor_to(cursor);
-        assert_eq!(marked(&mut rig, NATIVE, GRID.0), [cursor]);
+        assert_eq!(rig.marked(NATIVE), [cursor]);
         let view = rig.pane(SHELL).client_view(NATIVE).unwrap().frame;
         let shown = (cursor.0 - view.0, cursor.1 - view.1);
         assert_eq!(framed(&mut rig), [shown]);
@@ -772,11 +776,11 @@ fn another_clients_cursor_shows_in_a_viewers_own_grid() {
     rig.pan(SECOND_NATIVE, Direction::Right);
     rig.focus(SECOND_NATIVE, NEIGHBOUR);
     rig.cursor_to((3, 2));
-    assert_eq!(marked(&mut rig, SECOND_NATIVE, LARGER_GRID.0), []);
+    assert_eq!(rig.marked(SECOND_NATIVE), []);
     rig.cursor_to((30, 2));
-    assert_eq!(marked(&mut rig, SECOND_NATIVE, LARGER_GRID.0), [(4, 2)]);
+    assert_eq!(rig.marked(SECOND_NATIVE), [(4, 2)]);
     rig.cursor_to((3, 2));
-    assert_eq!(marked(&mut rig, SECOND_NATIVE, LARGER_GRID.0), []);
+    assert_eq!(rig.marked(SECOND_NATIVE), []);
 }
 
 /// A click into the shell ends the other client's cursor there without rendering the shell. The
@@ -788,15 +792,7 @@ fn a_pan_after_a_click_into_the_shell_leaves_no_cursor_behind() {
         rig.attach(ANSI);
         rig.focus(NATIVE, NEIGHBOUR);
         rig.cursor_to((3, 2));
-        let marked = |rig: &mut Rig| {
-            let cells = rig.entry(NATIVE).1.cells;
-            let base = cells[GRID.0 * 20 + 10].bg;
-            let marked = cells.iter().enumerate().filter(|(_, c)| c.bg != base);
-            marked
-                .map(|(index, _)| (index % GRID.0, index / GRID.0))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(marked(&mut rig), [(3, 2)]);
+        assert_eq!(rig.marked(NATIVE), [(3, 2)]);
         rig.mouse(NATIVE, (30, 25), MouseEvent::new_left_press_event);
         rig.mouse(NATIVE, (30, 25), MouseEvent::new_left_release_event);
         assert_eq!(rig.screen.get_active_pane_id(&NATIVE), Some(SHELL));
@@ -805,7 +801,7 @@ fn a_pan_after_a_click_into_the_shell_leaves_no_cursor_behind() {
             assert_eq!(rig.sent, [ANSI]);
         }
         rig.output("\x1b[11;1HX");
-        assert_eq!(marked(&mut rig), [], "pans: {pans}");
+        assert_eq!(rig.marked(NATIVE), [], "pans: {pans}");
     }
 }
 
@@ -1023,4 +1019,93 @@ fn a_command_is_selected_from_the_view_of_the_client_that_asks() {
     }
     assert_ne!(first(rig.frame(KITTY)), first(rig.own(NATIVE).unwrap()));
     assert_eq!(rig.resized, []);
+}
+
+/// A window that missed frames is repainted alone, from the grid that everyone shares. The others
+/// keep their own grids and parts of the shell, and the cursors they were drawn.
+#[test]
+fn a_slow_window_recovers_without_changing_what_the_others_see() {
+    for slow in [NATIVE, SECOND_NATIVE] {
+        let mut rig = Rig::compact();
+        rig.attach(ANSI);
+        rig.attach_window(SECOND_NATIVE, LARGER);
+        rig.text_size(SECOND_NATIVE, PaneTextSize::Compact);
+        rig.pan(SECOND_NATIVE, Direction::Right);
+        rig.pan(ANSI, Direction::Right);
+        rig.watch();
+        // Only the terminal is in the shell, so both windows are drawn its cursor.
+        rig.focus(NATIVE, NEIGHBOUR);
+        rig.focus(SECOND_NATIVE, NEIGHBOUR);
+        rig.resized.clear();
+
+        rig.silent = vec![slow];
+        for n in 0..5 {
+            rig.cursor_to((30, 2 + n));
+        }
+        assert!(rig.screen.native_window_is_full(slow));
+        let shown = rig.marked(slow);
+        rig.output("\x1b[11;41HX\x1b[8;34H");
+        let mut second = (26, 0);
+        if slow == SECOND_NATIVE {
+            // Its view moves in a pass whose frame it does not get.
+            rig.focus(slow, SHELL);
+            rig.pan(slow, Direction::Down);
+            rig.focus(slow, NEIGHBOUR);
+            second = (26, 13);
+        }
+        assert_eq!(rig.marked(slow), shown, "the window got a frame");
+        let state = &rig.screen.core.native_render_clients[&slow];
+        assert!(state.skipped_frames().is_some());
+
+        rig.silent.clear();
+        rig.sent.clear();
+        let window = rig.windows.iter().find(|w| w.viewer.client == slow);
+        let seq = window.unwrap().viewer.seq.unwrap();
+        rig.screen.acknowledge_native_frame(slow, seq).unwrap();
+        rig.settle();
+        assert_eq!(rig.sent, [slow], "one repaint, for that window alone");
+        assert_eq!(rig.resized, []);
+
+        let views = [
+            (NATIVE, (0, 0), GRID),
+            (SECOND_NATIVE, second, LARGER_GRID),
+            (ANSI, (19, 0), FRAME),
+        ];
+        let assert_current = |rig: &mut Rig, cursor: (usize, usize)| {
+            for (client, offset, size) in views {
+                let shown = match client {
+                    ANSI => rig.frame(client),
+                    _ => rig.own(client).unwrap(),
+                };
+                let mut expected = pattern(offset, size);
+                if let Some(y) = 10_usize.checked_sub(offset.1) {
+                    let x = 40 - offset.0;
+                    expected[y].replace_range(x..=x, "X");
+                }
+                assert_eq!(shown, expected, "{client:?} beside {slow:?}");
+                if client != ANSI {
+                    assert_eq!(rig.pane(SHELL).client_grid_size(client), Some(size));
+                    let (x, y) = (cursor.0 - offset.0, cursor.1.checked_sub(offset.1));
+                    let marked: Vec<_> = y.map(|y| (x, y)).into_iter().collect();
+                    assert_eq!(rig.marked(client), marked, "{client:?} beside {slow:?}");
+                }
+            }
+            assert_eq!(rig.frame(WATCHER), rig.frame(NATIVE));
+        };
+        assert_current(&mut rig, (33, 7));
+        // Every window still has its old cursor cell cleared.
+        rig.cursor_to((35, 15));
+        assert_current(&mut rig, (35, 15));
+
+        let picture = |rig: &mut Rig| {
+            let grid = rig.entry(slow).1;
+            let window = rig.windows.iter().find(|w| w.viewer.client == slow);
+            let viewer = &window.unwrap().viewer;
+            (viewer.cells.clone(), viewer.cursor, grid.cells)
+        };
+        let recovered = picture(&mut rig);
+        rig.screen.force_client_repaint(slow);
+        rig.settle();
+        assert!(recovered == picture(&mut rig), "a fresh repaint differs");
+    }
 }
