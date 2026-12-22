@@ -3,6 +3,7 @@ use super::*;
 use nix::sys::signal::{killpg, Signal};
 use nix::unistd::{getsid, Pid};
 use std::{
+    io::{BufRead, BufReader, Write},
     net::{SocketAddr, UdpSocket},
     os::unix::{net::UnixStream, process::CommandExt},
 };
@@ -204,6 +205,54 @@ fn the_relay_outlives_its_launcher_and_leaves_nothing_behind() {
     wait_for("the relay's socket to close", || {
         udp_sockets().iter().all(|(_, inode)| *inode != socket)
     });
+    assert!(session.list_panes().is_some(), "the session is gone");
+}
+
+/// Both ends of the tunnel as their own processes, which nothing in Yinz starts together yet.
+#[test]
+fn the_real_helper_reaches_the_session_through_the_real_relay() {
+    let session = Session::new();
+    session.success(&["attach", "--create-background", NAME]);
+    session.wait_for_panes(false);
+    let identity = Identity::generate().unwrap();
+    let fingerprint = identity.fingerprint().to_string();
+    let output = session.remote_relay(&fingerprint, NAME).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let endpoint: RelayEndpoint = serde_json::from_slice(&output.stdout).unwrap();
+
+    let socket = session.0.path().join("tunnel/t.sock");
+    let mut helper = session
+        .command()
+        .args(["remote-tunnel", "--relay"])
+        .arg(format!("127.0.0.1:{}", endpoint.port))
+        .args(["--relay-fingerprint", &endpoint.fingerprint, "--socket"])
+        .arg(&socket)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The helper ends with its stdin, so a test that fails here leaves neither process behind.
+    let mut stdin = helper.stdin.take().unwrap();
+    writeln!(stdin, "{}", identity.to_secret_line()).unwrap();
+    let mut status = String::new();
+    let mut stdout = BufReader::new(helper.stdout.take().unwrap());
+    // Ends at the latest when the helper gives up on the relay.
+    stdout.read_line(&mut status).unwrap();
+    if status != "ready\n" {
+        drop(stdin);
+        panic!("{status:?}: {:?}", helper.wait_with_output().unwrap());
+    }
+
+    // Both are open before either is used.
+    let streams = [(); 2].map(|()| UnixStream::connect(&socket).unwrap());
+    streams.into_iter().for_each(assert_session_answers);
+
+    drop(stdin);
+    let output = helper.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(!socket.exists());
+    // Far sooner than its idle timeout, so the helper told it that the connection is over.
+    wait_for("the relay to exit", || relays(&fingerprint).is_empty());
     assert!(session.list_panes().is_some(), "the session is gone");
 }
 
