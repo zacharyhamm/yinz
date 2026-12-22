@@ -2115,6 +2115,13 @@ impl Grid {
                 .collect(),
         );
     }
+    /// Whether this grid holds any image: a Sixel, a Kitty placement, or a virtual placement,
+    /// whose placeholder cells become placements only when the grid renders.
+    pub fn has_images(&self) -> bool {
+        self.sixel_grid.image_coordinates().next().is_some()
+            || self.kitty.grid.placement_count() > 0
+            || self.kitty.grid.has_virtual_placements()
+    }
     pub fn render(
         &mut self,
         content_x: usize,

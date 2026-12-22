@@ -791,6 +791,9 @@ struct ScreenCore {
     sixel_probe_answers: HashMap<ClientId, bool>,
     grid_press_epochs: HashMap<ClientId, HashMap<crate::tab::MouseButton, u64>>,
     grid_surfaces: HashMap<ClientId, mouse::GridSurfaces>,
+    /// Lets tests choose compact text for plugin panes, which no pane kind supports yet.
+    #[cfg(test)]
+    compact_plugin_panes: bool,
     native_render_clients: HashMap<ClientId, yinz_terminal::output::NativeRenderState>,
     client_presentations: HashMap<ClientId, (TabId, crate::output::Presentation)>,
     /// Shells with a request for compact text, or still sized by one nobody replaced.
@@ -1588,6 +1591,8 @@ impl Screen {
                 sixel_probe_answers: HashMap::new(),
                 grid_press_epochs: HashMap::new(),
                 grid_surfaces: HashMap::new(),
+                #[cfg(test)]
+                compact_plugin_panes: false,
                 native_render_clients: HashMap::new(),
                 client_presentations: HashMap::new(),
                 shell_density: HashMap::new(),
@@ -3312,6 +3317,9 @@ impl Screen {
         }
         self.clear_nested_guest(id);
         self.core.pane_output_activity.remove(&id);
+        for state in self.core.native_render_clients.values_mut() {
+            state.set_text_size(id, None);
+        }
     }
 
     pub(crate) fn close_pane_explicitly(

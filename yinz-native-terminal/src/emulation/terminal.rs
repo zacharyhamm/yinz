@@ -14,6 +14,7 @@ use crate::emulation::damage::Damage;
 use crate::emulation::kitty::{
     self, ApcFilter, Graphics, Image, Kind, Notification, NotificationChunk, OscSignal, Placement,
 };
+use crate::emulation::pane_surface::{self, PaneSurface};
 use crate::emulation::screen_buffer::TermSize;
 use crate::emulation::screen_buffer::{ApplyError, Blink, CursorShape, Occupancy, ScreenBuffer};
 use crate::emulation::sixel::{CellSize, Sixels};
@@ -251,6 +252,7 @@ pub struct TerminalState {
     geometry: GeometryRecord,
     negotiation_generation: u64,
     pub(crate) pane_grids: Option<structured_render::PaneGrids>,
+    pane_surfaces: Vec<PaneSurface>,
     pane_associations: Vec<structured_render::PaneAssociation>,
     geometry_stamp: u64,
     shared_media: bool,
@@ -282,6 +284,7 @@ impl TerminalState {
             geometry: GeometryRecord::default(),
             negotiation_generation: 0,
             pane_grids: None,
+            pane_surfaces: Vec::new(),
             pane_associations: Vec::new(),
             geometry_stamp: 0,
             shared_media: true,
@@ -297,6 +300,7 @@ impl TerminalState {
         self.live = Some((agreement, root));
         self.applied_seq = None;
         self.pane_grids = None;
+        self.pane_surfaces.clear();
         self.pane_associations.clear();
         // A new attachment starts its own transfers; nothing of the last one completes.
         self.transfers = Transfers::default();
@@ -319,6 +323,29 @@ impl TerminalState {
         self.live
             .as_ref()
             .is_some_and(|(agreement, _)| agreement.features & feature != 0)
+    }
+
+    /// The panes drawn from their own compact cells, in paint order.
+    pub(crate) fn pane_surfaces(&self) -> &[PaneSurface] {
+        &self.pane_surfaces
+    }
+
+    pub(crate) fn pane_surfaces_mut(&mut self) -> &mut [PaneSurface] {
+        &mut self.pane_surfaces
+    }
+
+    /// Forget every pane's own cells. The next frame that carries grids shows them again.
+    pub(crate) fn drop_pane_surfaces(&mut self) {
+        self.pane_surfaces.clear();
+    }
+
+    /// Show a pane's own grid as this state's whole screen. Returns the changed rows.
+    pub(super) fn show_grid(
+        &mut self,
+        grid: &structured_render::PaneGrid,
+        links: &ScreenBuffer,
+    ) -> Vec<usize> {
+        self.screen.show_grid(grid, links)
     }
 
     pub(crate) fn pane_associations(&self) -> &[structured_render::PaneAssociation] {
@@ -403,9 +430,11 @@ impl TerminalState {
                         || next.metrics.epoch == old.metrics.epoch
                             && (next.metrics != old.metrics
                                 || geometry.as_ref() != Some(&self.geometry)
-                                || next.panes.iter().zip(&old.panes).any(|(p, b)| {
-                                    p.token != b.token || p.size != b.size || p.compact != b.compact
-                                })))
+                                || next
+                                    .panes
+                                    .iter()
+                                    .zip(&old.panes)
+                                    .any(|(p, b)| !p.same_binding(b))))
                 {
                     return Err(invalid());
                 }
@@ -519,6 +548,11 @@ impl TerminalState {
                 error,
             })?;
         self.pane_grids = grids;
+        pane_surface::sync(
+            &mut self.pane_surfaces,
+            self.pane_grids.as_ref(),
+            &self.screen,
+        );
         if applied.cleared {
             self.graphics.clear();
             self.sixels.clear();

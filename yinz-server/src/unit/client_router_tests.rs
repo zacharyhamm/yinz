@@ -1681,3 +1681,152 @@ fn legacy_scheme_git_alias_and_legacy_scheme_layout_alias_only_reply_to_sender()
     wait_for_router_remove(&threads, origin);
     router.join().unwrap().unwrap();
 }
+
+/// A window's text size choice reaches the screen in order with its other input, and only from
+/// an attachment that agreed to pane grids.
+#[test]
+fn compact_pane_text_size_is_routed_in_order_under_an_agreement() {
+    use interprocess::{local_socket::traits::Listener, TryClone};
+    use yinz_bus::os_input_output::ClientTransport;
+    use yinz_ipc::ipc::IpcSenderWithContext;
+    use yinz_types::render_negotiation::{Decision, Offer, Request, PANE_GRIDS};
+    use yinz_types::structured_render::{PaneMouse, PaneTextSize};
+
+    for grids in [false, true] {
+        let (session, threads) = paused_session();
+        let state = Arc::new(RwLock::new(SessionState {
+            attachments: session.senders.session.clone(),
+            ..SessionState::new()
+        }));
+        let data = Arc::new(RwLock::new(Some(session)));
+        let os = yinz_server_os::get_server_os_input().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("attachment.sock");
+        let listener = yinz_ipc::consts::ipc_bind(&socket).unwrap();
+        let id = {
+            let mut state = state.write().unwrap();
+            let id = state.new_client().unwrap();
+            state.attach_interactive(id, true);
+            id
+        };
+        let mut backend = os.clone();
+        let raw = yinz_ipc::consts::ipc_connect(&socket).unwrap();
+        let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(raw.try_clone().unwrap());
+        let mut reader = sender.get_receiver::<ServerToClientMsg>().unwrap();
+        let mut receive = || {
+            let deadline = Instant::now() + ROUTER_TEST_TIMEOUT;
+            loop {
+                match reader
+                    .recv_native_server_msg(Some(deadline))
+                    .msg()
+                    .unwrap()
+                    .0
+                {
+                    ServerToClientMsg::UnblockInputThread => continue,
+                    message => return message,
+                }
+            }
+        };
+        let receiver = backend.new_client(id, listener.accept().unwrap()).unwrap();
+        receiver
+            .bind_server_attachment(id.generation().unwrap())
+            .unwrap();
+        let router = thread::spawn({
+            let (state, data) = (state.clone(), data.clone());
+            let bus = threads.to_server.clone();
+            move || {
+                let os = Box::new(backend);
+                route_thread_main(data, state, os, bus, receiver, id, ROUTER_TEST_TIMEOUT)
+            }
+        });
+        os.send_to_client(
+            id,
+            ServerToClientMsg::Connected {
+                native_render_revision: Some(1),
+                warp_companions: false,
+                warp_held_terminals: false,
+                warp_agent_tracking: false,
+                warp_pane_metadata: false,
+                warp_terminal_state: 0,
+                signal_quit: false,
+                update_protocol: 0,
+                server_version: String::new(),
+                server_host: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(receive(), ServerToClientMsg::Connected { .. }));
+        let mut offer = Offer::reader(None);
+        if grids {
+            offer.features |= PANE_GRIDS;
+        }
+        // Too early to mean anything.
+        for message in [
+            ClientToServerMsg::PaneTextSize(PaneTextSize::Normal),
+            ClientToServerMsg::NativeRenderRequest(Request::Offer(offer)),
+        ] {
+            sender.send_client_msg(message).unwrap();
+        }
+        let request = threads.server_receiver.recv_timeout(ROUTER_TEST_TIMEOUT);
+        let ServerInstruction::NativeRenderRequest(_, Request::Offer(offer)) = request.unwrap().0
+        else {
+            panic!("expected the offer")
+        };
+        let agreement = offer.select(None).unwrap();
+        os.send_to_client(
+            id,
+            ServerToClientMsg::NativeRenderResult(Decision::Selected(agreement)),
+        )
+        .unwrap();
+        assert!(matches!(
+            receive(),
+            ServerToClientMsg::NativeRenderResult(_)
+        ));
+        let mouse = PaneMouse {
+            epoch: 1,
+            revision: 0,
+            token: 2,
+            dx: 1,
+            dy: 1,
+            event: yinz_types::mouse::MouseEvent::new(),
+        };
+        for message in [
+            ClientToServerMsg::PaneTextSize(PaneTextSize::Compact),
+            ClientToServerMsg::PaneMouse(mouse),
+            ClientToServerMsg::PaneTextSize(PaneTextSize::Reset),
+            ClientToServerMsg::ClientExited,
+        ] {
+            sender.send_client_msg(message).unwrap();
+        }
+        wait_for_router_remove(&threads, id);
+        router.join().unwrap().unwrap();
+        let routed: Vec<_> = threads
+            .screen_receiver
+            .try_iter()
+            .filter_map(|(message, _)| match message {
+                ScreenInstruction::PaneTextSize(client, choice) => {
+                    assert_eq!(client, id);
+                    Some(Ok(choice))
+                },
+                ScreenInstruction::PaneMouse(client, event) => {
+                    assert_eq!(client, id);
+                    Some(Err(event))
+                },
+                _ => None,
+            })
+            .collect();
+        if grids {
+            let choice = |choice| Ok(choice);
+            assert_eq!(
+                routed,
+                [
+                    choice(PaneTextSize::Compact),
+                    Err(mouse),
+                    choice(PaneTextSize::Reset)
+                ]
+            );
+        } else {
+            assert!(routed.is_empty(), "{routed:?}");
+        }
+    }
+}

@@ -4855,7 +4855,7 @@ fn pane_grid_plugin_receives_distinct_positions_for_one_outer_cell() {
             &MouseEvent::new_right_press_event(point),
             client,
             None,
-            Some((id, (x, 0))),
+            Some((id, Position::new(0, x))),
         )
         .unwrap();
     }
@@ -4886,7 +4886,7 @@ fn pane_grid_terminal_distinguishes_two_hits_within_an_outer_cell() {
             &MouseEvent::new_alt_scroll_up_event(Position::new(1, 1)),
             ClientId::new(1),
             None,
-            Some((PaneId::Terminal(id), (x, 0))),
+            Some((PaneId::Terminal(id), Position::new(0, x))),
         )
         .unwrap();
     }

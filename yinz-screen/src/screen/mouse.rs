@@ -103,6 +103,7 @@ impl Screen {
         let presentation = self.core.client_presentations.get(&client).map(|(_, p)| *p);
         let hit = state.pane_hit(
             m,
+            tab.grid_gesture_pane(client, &m.event),
             &geometry,
             &scroll,
             size,
@@ -221,7 +222,7 @@ impl Screen {
             })
             .context("notify plugins of native mouse")
             .non_fatal();
-        self.route_mouse(m.event, client, hit.target.zip(hit.local));
+        self.route_mouse(m.event, client, hit.local);
         // A notification press can switch tabs before it takes screen capture.
         if !release
             && let Some(button) = button
@@ -245,7 +246,7 @@ impl Screen {
         &mut self,
         mut event: MouseEvent,
         client_id: ClientId,
-        local: Option<(crate::panes::PaneId, (u16, u16))>,
+        local: Option<(crate::panes::PaneId, yinz_types::position::Position)>,
     ) {
         let is_bare_motion = event.event_type == MouseEventType::Motion
             && !event.left

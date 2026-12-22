@@ -2796,3 +2796,30 @@ fn kitty_anchors_rebuild_lazily_when_erased_scrollback_leaves_no_line_start() {
     );
     assert_eq!(kitty_image_absolute_cell_row(&mut grid), 2);
 }
+
+#[test]
+fn compact_pane_image_check_sees_every_kind_of_placement() {
+    let sixel = b"\x1bPq#0;2;0;0;0#0~~~~~~~~~~\x1b\\".to_vec();
+    let direct = kitty_apc("a=T,f=24,s=20,v=40,i=1,q=2", &rgb_raster(20, 40));
+    let mut placeholder = kitty_apc(
+        "a=T,U=1,f=24,s=20,v=40,i=1,q=2,c=2,r=1",
+        &rgb_raster(20, 40),
+    );
+    placeholder.extend("\x1b[38;5;1m\u{10eeee}\u{305}\u{305}".bytes());
+    let delete = kitty_apc("a=d,d=I,i=1,q=2", &[]);
+    for (image, delete) in [
+        (sixel, b"\x1b[2J".to_vec()),
+        (direct, delete.clone()),
+        (placeholder, delete),
+    ] {
+        let (mut grid, _store) = new_kitty_grid(20, 40);
+        let mut parser = vte::Parser::new();
+        let mut interceptor = KittyApcInterceptor::new();
+        assert!(!grid.has_images());
+        feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, &image);
+        // Before anything is rendered.
+        assert!(grid.has_images());
+        feed_kitty_bytes(&mut grid, &mut parser, &mut interceptor, &delete);
+        assert!(!grid.has_images());
+    }
+}

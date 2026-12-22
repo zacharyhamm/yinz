@@ -1,4 +1,5 @@
 mod capture;
+mod compact_panes;
 mod paste;
 mod picker;
 pub use picker::run_session_picker;
@@ -211,6 +212,7 @@ struct App {
     /// dropped (#467). Cleared whenever the next motion must reach the session.
     last_mouse: Option<ReportedMouse>,
     selection: LocalSelection,
+    compact: compact_panes::CompactPanes,
     mouse_mode: bool,
     focused: bool,
     pacer: Pacer,
@@ -2289,6 +2291,7 @@ impl App {
             buttons_pressed_before_repaint: HashSet::new(),
             last_mouse: None,
             selection: LocalSelection::default(),
+            compact: compact_panes::CompactPanes::default(),
             mouse_mode: true,
             focused: true,
             pacer: Pacer::new(None),
@@ -2956,9 +2959,8 @@ impl App {
             },
         };
         let previous_metrics = self.cache.metrics();
-        if !matches!(replacement, FontUpdate::Unchanged)
-            && let Some(splash) = &mut self.splash
-        {
+        let fonts_replaced = !matches!(replacement, FontUpdate::Unchanged);
+        if fonts_replaced && let Some(splash) = &mut self.splash {
             splash.invalidate();
         }
         apply_fonts(
@@ -2968,6 +2970,9 @@ impl App {
             requested,
             replacement,
         );
+        if fonts_replaced {
+            self.forget_compact_glyphs();
+        }
         if self.cache.metrics() != previous_metrics {
             self.cursor_trail.reset();
             if self.connection_geometry.received_frame {
@@ -3269,25 +3274,19 @@ impl App {
                 self.last_mouse = None;
                 self.local_left_press = false;
                 self.cancel_forwarded_buttons();
-                self.selection.cancel_drag();
+                self.cancel_selection_drag();
             }
+            self.sync_pane_surfaces();
             return Ok(());
         };
         let echo = grids.metrics;
-        let normal = self.cache.metrics();
-        let compact = self.cache.compact_metrics(
-            compact_raster_size(&self.settings, self.zoom, self.scale),
-            &self.active_fonts,
-        );
-        let size = |m: crate::text::font::CellMetrics| {
-            (m.width.min(4096) as u16, m.height.min(4096) as u16)
-        };
+        let measured = self.measured_metrics();
+        self.sync_pane_surfaces();
         let last = self.connection_geometry.pane_metrics.unwrap_or_default();
         let mut m = yinz_types::structured_render::PaneMetrics {
             epoch: echo.epoch,
             revision: last.revision.max(echo.revision),
-            normal: size(normal),
-            compact: size(compact),
+            ..measured
         };
         // Screen releases every captured button on a normal cell-size change.
         if last.revision != 0 && last.normal != m.normal {
@@ -3584,25 +3583,19 @@ impl App {
                 self.last_mouse = None;
                 return Ok(());
             };
-            let origin = self.content_origin(self.surfaces.as_ref().map_or((0, 0), Surfaces::size));
-            let cell = self.cache.metrics();
-            let offset = |v: f64, o: i32, i: usize, w: u32| {
-                ((v - f64::from(o)) as usize)
-                    .saturating_sub(i * w as usize)
-                    .min(w as usize - 1) as u16
+            let Some(m) = self.measured_pointer(event) else {
+                return Ok(());
             };
-            let m = yinz_types::structured_render::PaneMouse {
-                epoch: g.metrics.epoch,
-                revision: g.metrics.revision,
-                token: g.target(self.state.geometry(), col as u16, row as u16),
-                dx: offset(self.pointer.0, origin.0, col, cell.width),
-                dy: offset(self.pointer.1, origin.1, row, cell.height),
-                event,
-            };
-            // A release in compact padding still has to cancel the server's capture.
+            // A release in compact padding still has to end the server's capture, and a drag
+            // there still moves with the pointer.
+            let held = event.left || event.right || event.middle;
             reported.local = match g.local(self.state.geometry(), m) {
                 Some(hit) => hit,
-                None if kind == MouseEventType::Release => None,
+                None if kind == MouseEventType::Release
+                    || kind == MouseEventType::Motion && held =>
+                {
+                    None
+                },
                 None => return Ok(()),
             };
             reported.epoch = m.epoch;
@@ -3664,6 +3657,7 @@ impl App {
         {
             splash.invalidate();
         }
+        self.forget_compact_glyphs();
         reload.apply(
             &mut self.active_fonts,
             &mut self.cache,
@@ -3936,7 +3930,13 @@ impl App {
     /// position and hollow-under-selection colour, only on the cursor row, and
     /// nothing at all while the cursor is hidden.
     fn cursor_options_changed(&mut self, previous: CursorOptions) {
-        if self.cursor_options() != previous && self.state.cursor_is_visible() {
+        if self.cursor_options() == previous {
+            return;
+        }
+        if self.mark_pane_cursor() {
+            self.pacer.schedule();
+        }
+        if self.state.cursor_is_visible() {
             self.retained.mark_row(self.state.cursor_position().0);
             self.pacer.schedule();
         }
@@ -3955,7 +3955,7 @@ impl App {
             // Wayland cannot report minimization. Focus can make an earlier resize observable.
             self.configure_pending = true;
         } else {
-            self.selection.cancel_drag();
+            self.cancel_selection_drag();
         }
         if self.connection_geometry.received_frame {
             self.observe_cursor_trail(Instant::now(), self.composition.shown().as_ref());
@@ -3966,7 +3966,8 @@ impl App {
     }
 
     fn observe_cursor_trail(&mut self, now: Instant, preedit: Option<&Preedit>) -> bool {
-        if !self.cursor_trail_enabled() {
+        // A cursor in a pane's own cells has no trail: the frame's cells do not show it.
+        if !self.cursor_trail_enabled() || self.cursor_surface().is_some() {
             self.cursor_trail.reset();
             return false;
         }
@@ -4217,7 +4218,7 @@ impl App {
         if let Some(attempt) = &pending.attempt {
             self.adopted_recovery(attempt, now);
         }
-        self.selection.clear();
+        self.clear_selection();
         self.composition = Composition::new();
         self.mouse_mode = pending.mouse_mode;
         // The adopted attachment holds no pointer state for this client.
@@ -4330,9 +4331,14 @@ impl App {
             .set_contrast(self.settings.minimum_contrast_ratio());
         let cursor = self.cursor_options();
         let size = self.surfaces.as_ref().map(Surfaces::size);
-        // Rows an animation draws in its own layer stay out of the retained scene until it ends.
-        self.retained
-            .set_held_out(self.scroll_animations.held_out(&self.state));
+        // Rows an animation or a pane surface draws in its own layer stay out of the retained
+        // scene meanwhile. A window without pixels draws nothing and keeps its damage.
+        let panes = if drawable_size(size).is_some() {
+            self.refresh_pane_surfaces(preedit.as_ref(), Instant::now())
+        } else {
+            Vec::new()
+        };
+        let base_preedit = preedit.as_ref().filter(|_| self.cursor_surface().is_none());
         let Some(size) = refresh_drawable(
             size,
             &mut self.retained,
@@ -4342,13 +4348,13 @@ impl App {
                 paints: &self.paints,
                 cursor,
                 hovered_link: None,
-                preedit: preedit.as_ref(),
+                preedit: base_preedit,
             },
             &mut self.cache,
         ) else {
             return Ok(());
         };
-        let scrolling = self.build_scroll_layer(Instant::now(), preedit.as_ref());
+        let scrolling = self.build_scroll_layer(Instant::now(), base_preedit);
         let origin = self.content_origin(size);
         let band = self
             .padding_layout()
@@ -4369,7 +4375,11 @@ impl App {
             None
         };
         let trail_active = self.sample_cursor_trail(Instant::now(), preedit.as_ref());
-        if let Some(surfaces) = &mut self.surfaces {
+        let pane_cursor = self.pane_cursor_area();
+        // The pass borrows the window's state, so the surfaces leave it for the draw.
+        let mut surfaces = self.surfaces.take();
+        let pane_pass = self.pane_pass(&panes);
+        if let Some(surfaces) = &mut surfaces {
             surfaces.renderer.draw_retained(
                 &self.retained,
                 self.cache.atlases(),
@@ -4382,20 +4392,32 @@ impl App {
                     notice: notice.as_ref(),
                     splash: splash.as_deref(),
                     layer: scrolling.then_some(&self.scroll_layer),
+                    panes: pane_pass.as_ref(),
                 },
             );
-            let (row, col) = self.state.cursor_position();
+        }
+        drop(pane_pass);
+        self.surfaces = surfaces;
+        if let Some(surfaces) = &mut self.surfaces {
             let metrics = self.cache.metrics();
-            let row_y = match band {
-                Some(band) if row == 0 => band.origin.1,
-                _ => origin.1 + (row as u32 * metrics.height) as i32,
+            let area = pane_cursor.unwrap_or_else(|| {
+                let (row, col) = self.state.cursor_position();
+                compact_panes::CursorArea {
+                    place: (
+                        (col as u32 * metrics.width) as i32,
+                        (row as u32 * metrics.height) as i32,
+                    ),
+                    cell: (metrics.width, metrics.height),
+                    first_row: row == 0,
+                }
+            });
+            let grid_y = match band {
+                Some(band) if area.first_row => band.origin.1,
+                _ => origin.1,
             };
             surfaces.window.set_ime_cursor_area(
-                winit::dpi::PhysicalPosition::new(
-                    origin.0 + (col as u32 * metrics.width) as i32,
-                    row_y,
-                ),
-                winit::dpi::PhysicalSize::new(metrics.width, metrics.height),
+                winit::dpi::PhysicalPosition::new(origin.0 + area.place.0, grid_y + area.place.1),
+                winit::dpi::PhysicalSize::new(area.cell.0, area.cell.1),
             );
             surfaces.window.pre_present_notify();
             surfaces
@@ -4584,10 +4606,8 @@ impl App {
                     return Ok(());
                 }
                 if self.buttons.0 && self.local_left_press {
-                    if self.selection.dragging() {
-                        let (row, col) = self.cell();
-                        self.selection.extend(row, col);
-                        self.pacer.schedule();
+                    if self.selection_dragging() {
+                        self.extend_selection();
                     }
                 } else if self.mouse_mode {
                     self.mouse(MouseEventType::Motion, (false, false, false, false))?;
@@ -4601,7 +4621,7 @@ impl App {
                     self.buttons.0 = false;
                 }
                 if button == MouseButton::Left && (pressed || !pane_ready) {
-                    self.selection.cancel_drag();
+                    self.cancel_selection_drag();
                 }
                 let pane_ready = pane_ready
                     && (!self
@@ -4626,10 +4646,7 @@ impl App {
                     && self.modifiers.control_key()
                     && pressed
                     && self.settings.open_links.unwrap_or(true)
-                    && let Some(link) = {
-                        let (row, col) = self.cell();
-                        links::run_at(self.state.screen(), row, col)
-                    }
+                    && let Some(link) = self.link_under_pointer()
                 {
                     self.local_left_press = true;
                     self.last_mouse = None;
@@ -4638,16 +4655,13 @@ impl App {
                     && pressed
                     && (self.modifiers.shift_key() || !self.mouse_mode)
                 {
-                    let (row, col) = self.cell();
                     self.local_left_press = true;
                     self.last_mouse = None;
-                    self.selection.start(&self.state, row, col);
-                    self.pacer.schedule();
+                    self.start_selection();
                 } else if !pressed && was_local {
                     self.last_mouse = None;
-                    if self.selection.dragging() {
-                        self.selection.finalize_selection(&self.state);
-                        self.pacer.schedule();
+                    if self.selection_dragging() {
+                        self.finish_selection();
                     }
                 } else if button == MouseButton::Middle
                     && pressed
@@ -4835,12 +4849,15 @@ impl App {
         if pane_ready && self.compose_key(press, now)? {
             return Ok(());
         }
+        if pane_ready && self.text_size_key(press)? {
+            return Ok(());
+        }
         let shortcut = (press.modifiers.control_key() && press.modifiers.shift_key())
             || press.modifiers.super_key();
         if shortcut && let Key::Character(key) = &press.logical {
             match key.to_lowercase().as_str() {
                 "c" if pane_ready => {
-                    if let Some(text) = self.selection.text(self.state.screen()) {
+                    if let Some(text) = self.selected_text() {
                         self.set_clipboard(text);
                         return Ok(());
                     }
@@ -4865,10 +4882,10 @@ impl App {
             return Ok(());
         }
         if escape {
-            self.selection.clear();
+            self.clear_selection();
         }
         if let Some(message) = keyboard::key_message(press) {
-            self.selection.clear();
+            self.clear_selection();
             self.pacer.schedule();
             self.send_input(message)?;
         }
@@ -4876,7 +4893,7 @@ impl App {
     }
     fn type_text(&mut self, text: String) -> Result<()> {
         if let Some(message) = keyboard::typed_text_message(text) {
-            self.selection.clear();
+            self.clear_selection();
             self.pacer.schedule();
             self.send_input(message)?;
         }
@@ -4885,6 +4902,7 @@ impl App {
     fn composition_changed(&mut self, now: Instant) {
         self.observe_cursor_trail(now, self.composition.shown().as_ref());
         self.retained.mark_everything();
+        self.mark_pane_scenes();
         self.pacer.schedule();
     }
 
@@ -4916,7 +4934,7 @@ impl App {
             match keyboard::resolve_pending_accent(press) {
                 keyboard::Resolution::Key => {
                     if let Some(message) = keyboard::key_message(press) {
-                        self.selection.clear();
+                        self.clear_selection();
                         self.send_input(message)?;
                     }
                 },
@@ -4924,7 +4942,7 @@ impl App {
                 keyboard::Resolution::TypeThenKey(text) => {
                     self.type_text(text)?;
                     if let Some(message) = keyboard::key_message(press) {
-                        self.selection.clear();
+                        self.clear_selection();
                         self.send_input(message)?;
                     }
                 },
@@ -4991,7 +5009,7 @@ impl App {
         }
     }
     fn send_paste(&mut self, chars: String) -> Result<()> {
-        self.selection.clear();
+        self.clear_selection();
         self.pacer.schedule();
         self.send(ClientToServerMsg::Paste(chars))
     }
@@ -5134,7 +5152,7 @@ impl App {
     /// focus changes and settings reloads that start a blink arm the timer at once.
     fn blink_tick(&mut self, now: Instant) {
         let cursor = self.cursor_options();
-        if !blink_active(&self.state, cursor) {
+        if !self.anything_blinks(cursor) {
             self.next_blink = None;
             self.blink = BlinkPhase::On;
             return;
@@ -5153,6 +5171,7 @@ impl App {
         };
         self.next_blink = Some(now + BLINK_INTERVAL);
         self.retained.mark(&blink_damage(&self.state, cursor));
+        self.mark_blinking_panes(cursor);
         self.pacer.schedule();
     }
 
@@ -5163,7 +5182,7 @@ impl App {
         let splash = self.splash.as_ref().and_then(splash::Splash::wake_at);
         let recovery_stale = self.recovery_overlay(now) != self.drawn_recovery;
         if recovery_stale
-            || [splash, self.cache.retry_at()]
+            || [splash, self.cache.retry_at(), self.compact_retry_at()]
                 .into_iter()
                 .flatten()
                 .any(|at| at <= now)
@@ -5189,6 +5208,7 @@ impl App {
             self.next_blink,
             future(self.splash.as_ref().and_then(splash::Splash::wake_at)),
             future(self.cache.retry_at()),
+            future(self.compact_retry_at()),
             future(self.opening.as_ref().map(OpeningGeometry::wake_at)),
             first_frame,
             self.capture_deadline(),

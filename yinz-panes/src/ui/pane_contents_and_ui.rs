@@ -1,8 +1,9 @@
-use crate::output::{CharacterChunk, Output};
+use crate::output::{crop_to_rect, CharacterChunk, Output};
 use crate::pane::{Pane, RenderedPane};
 use crate::panes::terminal_character::AnsiCode;
 use crate::panes::PaneId;
 use crate::ui::boundaries::Boundaries;
+use crate::ui::damage::CellRect;
 use crate::ui::pane_boundaries_frame::{FrameParams, OpeningRipple, StackListEntry};
 use crate::ClientId;
 use std::collections::{HashMap, HashSet};
@@ -246,6 +247,7 @@ impl<'a> PaneContentsAndUi<'a> {
             .render(Some(client_id))
             .with_context(err_context)?
         {
+            let rendered = self.split_pane_local_content(client_id, rendered);
             if self.output.pane_change_client == Some(client_id) && rendered_anything(&rendered) {
                 self.output.rendered_pane_contents.insert(self.pane.pid());
             }
@@ -281,6 +283,39 @@ impl<'a> PaneContentsAndUi<'a> {
             }
         }
         Ok(())
+    }
+    /// For a client whose content has its own grid, hand that grid's rows to the output whole
+    /// and leave the part that fits the content rect for the frame. Rows above the content
+    /// (the pane tab bar) belong to the frame alone.
+    fn split_pane_local_content(
+        &mut self,
+        client_id: ClientId,
+        (chunks, raw_vte_output, mut sixel, mut kitty): RenderedPane,
+    ) -> RenderedPane {
+        if self.pane.client_grid_size(client_id).is_none() {
+            return (chunks, raw_vte_output, sixel, kitty);
+        }
+        let origin = (self.pane.get_content_x(), self.pane.get_content_y());
+        let (mut outer, local): (Vec<_>, Vec<_>) =
+            chunks.into_iter().partition(|chunk| chunk.y < origin.1);
+        let mut cropped = local.clone();
+        crop_to_rect(
+            &mut cropped,
+            &mut sixel,
+            &mut kitty,
+            CellRect {
+                x: origin.0,
+                y: origin.1,
+                cols: self.pane.get_content_columns(),
+                rows: self.pane.get_content_rows(),
+            },
+            self.output.character_cell_size(),
+        );
+        outer.extend(cropped);
+        outer.extend(self.pane.cropped_content_overlay(client_id));
+        self.output
+            .add_pane_local_content(client_id, self.pane.pid(), origin, local);
+        (outer, raw_vte_output, sixel, kitty)
     }
     pub fn client_has_guest_modal(&self, client_id: ClientId) -> bool {
         self.pane

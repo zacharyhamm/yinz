@@ -371,6 +371,9 @@ impl Screen {
             );
         }
 
+        // Both outputs get the same inputs, so a pane keeps one size through the frame.
+        let pane_grid_inputs = self.pane_grid_inputs();
+
         // Separate rendering for regular clients and watchers
         let has_regular_clients = self
             .core
@@ -405,6 +408,7 @@ impl Screen {
                 self.core.sixel_host_capabilities.clone(),
                 self.core.synchronized_output_capabilities.clone(),
             );
+            output.set_pane_grid_inputs(pane_grid_inputs.clone(), true);
             // Pane text for plugins is read only while one subscribes to it.
             output.set_collect_pane_render_report(self.core.plugin_pane_render_report_wanted);
 
@@ -509,6 +513,9 @@ impl Screen {
                     tab.render_panes(&mut output, None).context(err_context)?;
                     tabs_that_rendered.push(*tab_index);
                 }
+            }
+            for client in output.take_resized_pane_grids() {
+                self.interrupt_grid_gesture(client);
             }
             // Rendering can set and consume a tab's clear flag (eg. when adopting stacks).
             replay_clear = self
@@ -706,7 +713,13 @@ impl Screen {
                 }
             }
 
-            if output.is_dirty() || has_bell || has_osc7_update {
+            // A pane grid's cursor or size can change without any row to make the output dirty.
+            let pane_grids_differ = self
+                .core
+                .native_render_clients
+                .iter()
+                .any(|(client, state)| output.pane_grids_differ(*client, state));
+            if output.is_dirty() || has_bell || has_osc7_update || pane_grids_differ {
                 if trace_attach {
                     log::info!("attach trace: render output serialization begin");
                 }
@@ -743,6 +756,18 @@ impl Screen {
                             render.agreement.features
                                 & yinz_types::render_negotiation::PANE_ASSOCIATIONS
                                 != 0,
+                        );
+                        output.set_changeable_panes(
+                            *client,
+                            geometry
+                                .panes
+                                .iter()
+                                .zip(&scroll)
+                                .filter(|(rect, entry)| {
+                                    !rect.floating() && self.supports_text_size(entry.pane)
+                                })
+                                .map(|(_, entry)| entry.pane)
+                                .collect(),
                         );
                         output.set_native_geometry(*client, geometry, scroll);
                     }
@@ -865,6 +890,7 @@ impl Screen {
                 self.core.sixel_host_capabilities.clone(),
                 self.core.synchronized_output_capabilities.clone(),
             );
+            watcher_output.set_pane_grid_inputs(pane_grid_inputs, false);
 
             // This frame carries the followed client's id but goes to the watchers' terminals,
             // so what that client's host can do says nothing about it. One stream serves every
@@ -971,6 +997,9 @@ impl Screen {
                 }
                 tab.render_panes(&mut watcher_output, Some(followed_client_id))
                     .context(err_context)?;
+            }
+            for client in watcher_output.take_resized_pane_grids() {
+                self.interrupt_grid_gesture(client);
             }
             if let Some(watcher_surface) = watcher_surface {
                 self.render_context_menu(&mut watcher_output, watcher_surface, followed_client_id)

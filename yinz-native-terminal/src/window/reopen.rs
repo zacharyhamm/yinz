@@ -513,7 +513,7 @@ impl App {
             .map_err(|error| anyhow!("{error}"))
             .context("apply the native baseline")?;
         self.state = state;
-        self.selection.clear();
+        self.clear_selection();
         self.retained.mark_everything();
         self.present_frame(applied, Instant::now());
 

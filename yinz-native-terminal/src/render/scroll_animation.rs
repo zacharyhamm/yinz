@@ -214,6 +214,11 @@ impl ScrollAnimations {
         self.panes.clear();
     }
 
+    /// Stop the animations of these panes, by geometry index.
+    pub fn cancel_panes(&mut self, panes: &[usize]) {
+        self.panes.retain(|pane| !panes.contains(&pane.pane));
+    }
+
     pub fn note_frame(
         &mut self,
         before: &TerminalState,

@@ -9,7 +9,9 @@ use yinz_runtime::native_media::{
 use yinz_types::render_negotiation as caps;
 use yinz_types::{data::PaletteColor, structured_render::*};
 
-pub use pane_grid::PaneHit;
+use pane_grid::PaneLocalContent;
+pub(super) use pane_grid::PaneLocalPass;
+pub use pane_grid::{native_clip, PaneGridInputs, PaneHit};
 mod pane_grid;
 
 /// A client with this many frames it has not acknowledged gets no more until it does.
@@ -65,6 +67,8 @@ pub struct NativeRenderState {
     viewport_links: Vec<u8>,
     size: Option<Size>,
     presentation: Option<Presentation>,
+    /// The text size this attachment chose for a pane, kept while the pane lives.
+    text_sizes: HashMap<PaneId, ChosenTextSize>,
     /// The geometry the last frame carried, after the presentation offset.
     last_geometry: Option<GeometryRecord>,
     /// Full source pane content in tab coordinates and paint order, before viewport clipping.
@@ -438,6 +442,8 @@ impl NativeRenderState {
 pub struct NativePaneScroll {
     pub pane: PaneId,
     pub supervisor: Option<[u8; 12]>,
+    /// Rows between the rect's content top and the pane's own content: its subtitle and tab bar.
+    pub header_rows: u8,
     /// Lines scrolled back into the scrollback and the epoch the count belongs to; `None`
     /// for a pane without scrollback.
     pub state: Option<(usize, u64)>,
@@ -611,7 +617,159 @@ fn native_layout(chunk: &CharacterChunk, cols: usize, dx: usize) -> NativeLayout
     NativeLayout { cells, units, fill }
 }
 
+/// A text size an attachment chose for one pane. Without an entry the pane's default applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChosenTextSize {
+    Normal,
+    Compact,
+}
+
+/// Turns laid-out chunks into wire cells. The frame's rows and the panes' own grids share it,
+/// so both show the same colors, wide cells, clusters and links.
+struct CellEncoder<'a> {
+    handler: Option<&'a LinkHandler>,
+    member_text: String,
+    unit_text: String,
+}
+
+impl<'a> CellEncoder<'a> {
+    fn new(handler: Option<&'a LinkHandler>) -> Self {
+        Self {
+            handler,
+            member_text: String::new(),
+            unit_text: String::new(),
+        }
+    }
+
+    /// The chunk's cells from its first column, one per column.
+    fn encode(
+        &mut self,
+        chunk: &CharacterChunk,
+        layout: &NativeLayout<'_>,
+        cluster: &mut dyn FnMut(&str) -> Option<u32>,
+        link: &mut dyn FnMut(&crate::panes::LinkIdentity<'_>) -> u8,
+    ) -> Vec<WireCell> {
+        let mut cells = Vec::new();
+        for unit in &layout.units {
+            let members = &layout.cells[unit.start..unit.end];
+            let columns: usize = members.iter().map(|cell| cell.width()).sum();
+            let strip_vs16 = (members.len() > 1 || members[0].has_attached())
+                && grapheme_join::prepare_unit_into(members, columns, &mut self.unit_text).0;
+            let mut col = unit.column;
+            for (offset, character) in members.iter().enumerate() {
+                let width = character.width();
+                let selected = adjust_styles_for_possible_selection(
+                    chunk.selection_and_colors(),
+                    chunk.application_styles(*character.styles),
+                    chunk.y,
+                    col,
+                );
+                let default_background = uses_default_background(chunk, character, &selected, col);
+                let styles = adjust_styles_for_custom_bg_fg(
+                    selected,
+                    chunk.pane_default_fg,
+                    chunk.pane_default_bg,
+                );
+                let mut cell = wire_cell(character, styles, chunk.changed_colors.as_ref(), true);
+                // A theme's default background arrives as a concrete color; mark it
+                // so a see-through native background still treats it as default.
+                if default_background && WireColor::unpack(cell.bg) != WireColor::Default {
+                    cell.attrs |= ATTR_THEME_BACKGROUND;
+                }
+                if character.character == PLACEHOLDER {
+                    // Native clients take the image as placements; the cell, and its
+                    // diacritics, would only draw a fallback glyph.
+                    cell.ch = ' ' as u32;
+                } else if character.has_attached() {
+                    self.member_text.clear();
+                    character.push_text_to(&mut self.member_text);
+                    // A narrow cell keeps its text presentation, as on ANSI hosts.
+                    if strip_vs16 {
+                        self.member_text.retain(|c| c != '\u{FE0F}');
+                    }
+                    let mut chars = self.member_text.chars();
+                    cell.ch = match (chars.next(), chars.next()) {
+                        (Some(only), None) => only as u32,
+                        // A cluster record is bounded; past its limits the cell falls back
+                        // to its first code point.
+                        (Some(first), Some(_)) => {
+                            cluster(&self.member_text).unwrap_or(first as u32)
+                        },
+                        (None, _) => ' ' as u32,
+                    };
+                }
+                if offset > 0 {
+                    cell.attrs |= ATTR_GROUP_CONTINUE;
+                }
+                if let Some(identity) = self
+                    .handler
+                    .and_then(|handler| handler.identity(character.styles.link_anchor))
+                    .filter(|identity| identity.uri.len() <= MAX_LINK_URI_LEN)
+                {
+                    cell.link = link(&identity);
+                }
+                cells.push(cell);
+                // Wide continuation cells never continue the group themselves.
+                cells.extend((1..width).map(|_| WireCell {
+                    ch: ' ' as u32,
+                    width: 1,
+                    attrs: cell.attrs & !ATTR_GROUP_CONTINUE,
+                    ..cell
+                }));
+                col += width;
+            }
+        }
+        if let Some(fill) = &layout.fill {
+            // Blank the visible columns the unit that did not fit would have started
+            // in, with only its background: the receiver rewrites only the cells in
+            // row records, so these would otherwise keep an earlier frame's text,
+            // clusters and links.
+            let character = &layout.cells[fill.clipped];
+            let selected = adjust_styles_for_possible_selection(
+                chunk.selection_and_colors(),
+                chunk.application_styles(*character.styles),
+                chunk.y,
+                fill.column,
+            );
+            let default_background =
+                uses_default_background(chunk, character, &selected, fill.column);
+            let styles = adjust_styles_for_custom_bg_fg(
+                selected,
+                chunk.pane_default_fg,
+                chunk.pane_default_bg,
+            );
+            let mut blank = WireCell {
+                bg: wire_color(substitute_changed_color(
+                    styles.background,
+                    chunk.changed_colors.as_ref(),
+                )),
+                ..WireCell::BLANK
+            };
+            if default_background && WireColor::unpack(blank.bg) != WireColor::Default {
+                blank.attrs |= ATTR_THEME_BACKGROUND;
+            }
+            cells.extend(std::iter::repeat_n(blank, fill.count));
+        }
+        cells
+    }
+}
+
 impl CharacterChunk {
+    /// Cut this chunk before column `end`, on whole wide-character and cluster boundaries.
+    /// A column whose glyph does not fit becomes a blank with that glyph's background.
+    pub(super) fn crop_columns(&mut self, end: usize) {
+        let layout = native_layout(self, end, 0);
+        let kept = layout.units.last().map_or(0, |unit| unit.end);
+        let mut visible = layout.cells[..kept].to_vec();
+        if let Some(fill) = &layout.fill {
+            let background = layout.cells[fill.clipped].styles.background;
+            let mut pad = EMPTY_TERMINAL_CHARACTER;
+            pad.styles.update(|styles| styles.background = background);
+            visible.extend(std::iter::repeat_n(pad, fill.count));
+        }
+        self.terminal_characters = visible;
+    }
+
     pub(crate) fn clip_provisional_columns(
         &mut self,
         columns: &std::ops::Range<usize>,
@@ -1183,6 +1341,7 @@ impl Output {
                 // Nothing of this pass reaches the client, so nothing of it is compared later.
                 self.native_popups.remove(client);
                 self.overlay_kitty_tags.remove(client);
+                self.pane_local.remove(client);
                 continue;
             };
             let size = sizes.get(client).copied().unwrap_or(Size {
@@ -1196,6 +1355,7 @@ impl Output {
                     .get(client)
                     .copied()
                     .unwrap_or(true);
+            let grids = state.agreement.features & caps::PANE_GRIDS != 0;
             let presentation = presentations.get(client).copied();
             let (dx, dy) = presentation.map_or((0, 0), Presentation::offset);
             state.seq += 1;
@@ -1300,9 +1460,27 @@ impl Output {
                     state.viewport_links[start..start + width].fill(LINK_NONE);
                 }
             }
+            // Pane grids keep their own cells, which can lie outside the frame. Their links stay
+            // pinned like the frame's, except where this pass overwrites them.
+            let local = self.pane_local.remove(client);
+            if grids {
+                state.grid.begin(local.as_ref(), cleared);
+            }
+            let local_content = local.map(|local| local.contents).unwrap_or_default();
+            let local_layouts: Vec<_> = local_content
+                .iter()
+                .map(PaneLocalContent::layouts)
+                .collect();
+            let mut pane_cells = std::mem::take(&mut state.grid.panes);
+            for (content, layouts) in local_content.iter().zip(&local_layouts) {
+                if let Some(grid) = pane_cells.get_mut(&content.pane) {
+                    grid.erase(content, layouts);
+                }
+            }
             let mut used_links = [false; MAX_LINK_ID as usize + 1];
-            for id in &state.viewport_links {
-                used_links[*id as usize] = true;
+            let shown = pane_cells.values().flat_map(|grid| grid.links());
+            for id in state.viewport_links.iter().copied().chain(shown) {
+                used_links[id as usize] = true;
             }
             if cleared && let Some(presentation) = presentation {
                 paint_native_margins(&mut builder, presentation);
@@ -1312,120 +1490,39 @@ impl Output {
                 .get(client)
                 .filter(|_| state.agreement.features & caps::LINKS != 0)
                 .map(|handler| handler.borrow());
-            let mut member_text = String::new();
-            let mut unit_text = String::new();
+            let mut encoder = CellEncoder::new(handler.as_deref());
             for (chunk, layout) in chunks.iter().zip(&layouts) {
                 let Some(layout) = layout else { continue };
-                let mut cells = Vec::new();
-                for unit in &layout.units {
-                    let members = &layout.cells[unit.start..unit.end];
-                    let columns: usize = members.iter().map(|cell| cell.width()).sum();
-                    let strip_vs16 = (members.len() > 1 || members[0].has_attached())
-                        && grapheme_join::prepare_unit_into(members, columns, &mut unit_text).0;
-                    let mut col = unit.column;
-                    for (offset, character) in members.iter().enumerate() {
-                        let width = character.width();
-                        let selected = adjust_styles_for_possible_selection(
-                            chunk.selection_and_colors(),
-                            chunk.application_styles(*character.styles),
-                            chunk.y,
-                            col,
-                        );
-                        let default_background =
-                            uses_default_background(chunk, character, &selected, col);
-                        let styles = adjust_styles_for_custom_bg_fg(
-                            selected,
-                            chunk.pane_default_fg,
-                            chunk.pane_default_bg,
-                        );
-                        let mut cell =
-                            wire_cell(character, styles, chunk.changed_colors.as_ref(), true);
-                        // A theme's default background arrives as a concrete color; mark it
-                        // so a see-through native background still treats it as default.
-                        if default_background && WireColor::unpack(cell.bg) != WireColor::Default {
-                            cell.attrs |= ATTR_THEME_BACKGROUND;
-                        }
-                        if character.character == PLACEHOLDER {
-                            // Native clients take the image as placements; the cell, and its
-                            // diacritics, would only draw a fallback glyph.
-                            cell.ch = ' ' as u32;
-                        } else if character.has_attached() {
-                            member_text.clear();
-                            character.push_text_to(&mut member_text);
-                            // A narrow cell keeps its text presentation, as on ANSI hosts.
-                            if strip_vs16 {
-                                member_text.retain(|c| c != '\u{FE0F}');
-                            }
-                            let mut chars = member_text.chars();
-                            cell.ch = match (chars.next(), chars.next()) {
-                                (Some(only), None) => only as u32,
-                                // The frame's cluster record is bounded; past its limits the
-                                // cell falls back to its first code point.
-                                (Some(first), Some(_)) => {
-                                    builder.cluster(&member_text).unwrap_or(first as u32)
-                                },
-                                (None, _) => ' ' as u32,
-                            };
-                        }
-                        if offset > 0 {
-                            cell.attrs |= ATTR_GROUP_CONTINUE;
-                        }
-                        if let Some(identity) = handler
-                            .as_ref()
-                            .and_then(|handler| handler.identity(character.styles.link_anchor))
-                            .filter(|identity| identity.uri.len() <= MAX_LINK_URI_LEN)
-                        {
-                            cell.link = state.link_id(&identity, &used_links);
-                        }
+                let cells = encoder.encode(
+                    chunk,
+                    layout,
+                    &mut |text| builder.cluster(text),
+                    &mut |identity| {
+                        let id = state.link_id(identity, &used_links);
                         // Pin IDs used by any emitted row until the next frame, even if a
                         // later overlapping chunk replaces that row's cells.
-                        used_links[cell.link as usize] = true;
-                        let start = (chunk.y + dy) * size.cols + col + dx;
-                        state.viewport_links[start..start + width].fill(cell.link);
-                        cells.push(cell);
-                        // Wide continuation cells never continue the group themselves.
-                        cells.extend((1..width).map(|_| WireCell {
-                            ch: ' ' as u32,
-                            width: 1,
-                            attrs: cell.attrs & !ATTR_GROUP_CONTINUE,
-                            ..cell
-                        }));
-                        col += width;
-                    }
-                }
-                if let Some(fill) = &layout.fill {
-                    // Blank the visible columns the unit that did not fit would have started
-                    // in, with only its background: the receiver rewrites only the cells in
-                    // row records, so these would otherwise keep an earlier frame's text,
-                    // clusters and links. Their shadow cells were released above.
-                    let character = &layout.cells[fill.clipped];
-                    let selected = adjust_styles_for_possible_selection(
-                        chunk.selection_and_colors(),
-                        chunk.application_styles(*character.styles),
-                        chunk.y,
-                        fill.column,
-                    );
-                    let default_background =
-                        uses_default_background(chunk, character, &selected, fill.column);
-                    let styles = adjust_styles_for_custom_bg_fg(
-                        selected,
-                        chunk.pane_default_fg,
-                        chunk.pane_default_bg,
-                    );
-                    let mut blank = WireCell {
-                        bg: wire_color(substitute_changed_color(
-                            styles.background,
-                            chunk.changed_colors.as_ref(),
-                        )),
-                        ..WireCell::BLANK
-                    };
-                    if default_background && WireColor::unpack(blank.bg) != WireColor::Default {
-                        blank.attrs |= ATTR_THEME_BACKGROUND;
-                    }
-                    cells.extend(std::iter::repeat_n(blank, fill.count));
+                        used_links[id as usize] = true;
+                        id
+                    },
+                );
+                let start = (chunk.y + dy) * size.cols + chunk.x + dx;
+                for (shown, cell) in state.viewport_links[start..].iter_mut().zip(&cells) {
+                    *shown = cell.link;
                 }
                 builder.push_row((chunk.y + dy) as u16, (chunk.x + dx) as u16, &cells);
             }
+            for (content, layouts) in local_content.iter().zip(&local_layouts) {
+                let Some(mut grid) = pane_cells.remove(&content.pane) else {
+                    continue;
+                };
+                grid.write(content, layouts, &mut encoder, &mut |identity| {
+                    let id = state.link_id(identity, &used_links);
+                    used_links[id as usize] = true;
+                    id
+                });
+                pane_cells.insert(content.pane, grid);
+            }
+            state.grid.panes = pane_cells;
             builder.push_links(&LinkRecord {
                 entries: state
                     .fresh_links
@@ -1450,13 +1547,11 @@ impl Output {
             let cell_size = *self.character_cell_size.borrow();
             // Chunks have tab-relative anchors until the presentation offset is applied.
             // Test the anchor here, leaving the pixel cut at the grid edge to the viewer.
-            let cols = usize::from(builder.cols()).saturating_sub(dx) as u16;
-            let rows = usize::from(builder.rows()).saturating_sub(dy) as u16;
+            let (cols, rows) = native_clip(size, presentation);
             let anchor_visible =
                 |x: usize, y: usize| x < usize::from(cols) && y < usize::from(rows);
             // A client without tab geometry this frame keeps the absent-geometry meaning, so
             // popups alone never stand in for the scene.
-            let grids = state.agreement.features & caps::PANE_GRIDS != 0;
             let mut has_geometry = false;
             let mut content_changed = false;
             if let Some(geometry) = self
@@ -1517,7 +1612,10 @@ impl Output {
                     }
                 }
                 if grids {
-                    state.grid.visible = visible_scroll.iter().map(|s| s.pane).collect();
+                    state.grid.visible = visible_scroll
+                        .iter()
+                        .map(|scroll| (scroll.pane, scroll.header_rows))
+                        .collect();
                 }
                 builder.push_geometry(&wire_geometry);
                 builder.push_pane_associations(&associations);
@@ -1556,7 +1654,7 @@ impl Output {
             }
             builder.set_cursor(cursor);
             self.post_vte_instructions.remove(client);
-            let mut has_sixel = false;
+            let mut sixel_panes = HashSet::new();
             // Sixel already has cropped slices, occluded by floating panes, at this stage. The
             // popups cut them here; a Sixel the frame does not re-send is cut by the client
             // under the popup's written cells.
@@ -1572,6 +1670,9 @@ impl Output {
                         continue;
                     };
                     let chunks = popups.visible_sixel_image_chunks(chunks, None, &cell);
+                    if !chunks.is_empty() {
+                        sixel_panes.insert(pane);
+                    }
                     visible.extend(
                         chunks
                             .into_iter()
@@ -1582,7 +1683,6 @@ impl Output {
                 let mut store = self.sixel_image_store.borrow_mut();
                 for chunk in without_repeats(visible, same_sixel_chunk) {
                     if let Some(record) = sixel_record(&mut store, chunk, (dx, dy)) {
-                        has_sixel = true;
                         builder.extend_graphics(&[record]);
                     }
                 }
@@ -1659,13 +1759,20 @@ impl Output {
             builder.extend_graphics(&records);
             let mut frame = builder.finish();
             if grids {
+                let image_panes = &mut sixel_panes;
+                image_panes.extend(
+                    state
+                        .retained_kitty
+                        .iter()
+                        .filter(|(_, retained)| !retained.chunks.is_empty())
+                        .map(|(pane, _)| *pane),
+                );
                 state.grid.write(
                     &mut frame,
                     state.last_geometry.as_ref().filter(|_| has_geometry),
                     state.seq,
-                    !records.is_empty()
-                        || state.retained_kitty.values().any(|p| !p.chunks.is_empty())
-                        || has_sixel,
+                    image_panes,
+                    &self.changeable_panes.remove(client).unwrap_or_default(),
                 );
             }
             state.record_frame(frame.len());

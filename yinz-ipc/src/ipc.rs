@@ -199,6 +199,8 @@ pub enum ClientToServerMsg {
     },
     PaneMetrics(yinz_types::structured_render::PaneMetrics),
     PaneMouse(yinz_types::structured_render::PaneMouse),
+    /// The text size this window wants for the pane it has focused.
+    PaneTextSize(yinz_types::structured_render::PaneTextSize),
     /// The first-row columns a native window's display cutout hides, or `None`
     /// once it no longer covers any. Sent only to servers that select
     /// `render_negotiation::DISPLAY_CUTOUT`.
@@ -1022,9 +1024,9 @@ where
                 let Some(owner) = negotiation.server_owner.get() else {
                     let mut msg = convert_client_message(decode_protobuf(bytes)?, bytes)?;
                     match &mut msg {
-                        ClientToServerMsg::PaneMetrics(_) | ClientToServerMsg::PaneMouse(_) => {
-                            return Ok(None)
-                        },
+                        ClientToServerMsg::PaneMetrics(_)
+                        | ClientToServerMsg::PaneMouse(_)
+                        | ClientToServerMsg::PaneTextSize(_) => return Ok(None),
                         ClientToServerMsg::NativeRenderRequest(Request::Offer(o)) => {
                             o.features &= !yinz_types::render_negotiation::PANE_GRIDS
                         },
@@ -1072,7 +1074,9 @@ where
                 }
                 if matches!(
                     msg,
-                    ClientToServerMsg::PaneMetrics(_) | ClientToServerMsg::PaneMouse(_)
+                    ClientToServerMsg::PaneMetrics(_)
+                        | ClientToServerMsg::PaneMouse(_)
+                        | ClientToServerMsg::PaneTextSize(_)
                 ) && (!grids || tag.is_none() || negotiation.received_offer.get() != Some(&true))
                 {
                     return Ok(None);

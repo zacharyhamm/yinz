@@ -1,0 +1,530 @@
+//! Panes drawn from their own compact cells: their glyphs and scenes, which surface a pointer is
+//! over, local selection in them, and the text size shortcut.
+use super::*;
+use crate::emulation::pane_surface::PaneSurface;
+use crate::render::renderer::{PaneLayer, PanePass};
+use crate::render::scene::HeldOut;
+use crate::text::font::CellMetrics;
+use yinz_types::structured_render::{PaneMetrics, PaneMouse, PaneTextSize};
+
+#[derive(Default)]
+pub(super) struct CompactPanes {
+    /// Glyphs at the compact size, made when a pane first needs them, with their options.
+    cache: Option<(FontOptions, GlyphCache)>,
+    /// One scene per surface, keyed by the surface's id.
+    scenes: Vec<(u64, RetainedScene)>,
+    /// The surface a local selection was made in, and that selection. The window has one local
+    /// selection: while this is set, [`App::selection`] is empty.
+    selection: Option<(u64, LocalSelection)>,
+}
+
+/// What a pointer is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PointerTarget {
+    /// A cell of the frame's grid.
+    Base(usize, usize),
+    /// A cell of the pane surface with this id.
+    Pane(u64, usize, usize),
+    /// Pixels of a pane beyond its last whole compact cell, where nothing starts.
+    Padding,
+}
+
+/// The cell an input method shows its candidates beside.
+pub(super) struct CursorArea {
+    /// Its pixels from the grid's origin.
+    pub place: (i32, i32),
+    pub cell: (u32, u32),
+    /// Whether it is in the frame's first row, which a notch band moves on its own.
+    pub first_row: bool,
+}
+
+fn wire_size(metrics: CellMetrics) -> (u16, u16) {
+    (
+        metrics.width.min(4096) as u16,
+        metrics.height.min(4096) as u16,
+    )
+}
+
+/// The text size a key press asks for: Ctrl+Alt+Shift, or Command+Option, with minus, plus or
+/// zero. The unmodified key decides, because Option composes other characters on macOS.
+fn text_size_chord(press: &keyboard::Press) -> Option<PaneTextSize> {
+    let modifiers = press.modifiers;
+    let control = modifiers.control_key() && modifiers.shift_key() && !modifiers.super_key();
+    let command = modifiers.super_key() && !modifiers.control_key();
+    if !modifiers.alt_key() || !(control || command) {
+        return None;
+    }
+    let Key::Character(key) = press.unmodified.as_ref().unwrap_or(&press.logical) else {
+        return None;
+    };
+    match key.as_str() {
+        "-" | "_" => Some(PaneTextSize::Compact),
+        "+" | "=" => Some(PaneTextSize::Normal),
+        "0" | ")" => Some(PaneTextSize::Reset),
+        _ => None,
+    }
+}
+
+impl App {
+    /// The cell measurements this window has now, without an epoch or revision.
+    pub(super) fn measured_metrics(&self) -> PaneMetrics {
+        let compact = self.cache.compact_metrics(
+            compact_raster_size(&self.settings, self.zoom, self.scale),
+            &self.active_fonts,
+        );
+        PaneMetrics {
+            normal: wire_size(self.cache.metrics()),
+            compact: wire_size(compact),
+            ..Default::default()
+        }
+    }
+
+    /// Drop the panes' own cells once this window measures cells differently than their grids,
+    /// and everything kept for surfaces that are gone. The frame shows the panes' outer cells
+    /// until the server sends grids for the new measurements.
+    pub(super) fn sync_pane_surfaces(&mut self) {
+        let now = self.measured_metrics();
+        if self.state.pane_grids.as_ref().is_some_and(|grids| {
+            (grids.metrics.normal, grids.metrics.compact) != (now.normal, now.compact)
+        }) {
+            self.state.drop_pane_surfaces();
+        }
+        let surfaces = self.state.pane_surfaces();
+        let gone = |id: u64| !surfaces.iter().any(|surface| surface.id() == id);
+        self.compact.scenes.retain(|(id, _)| !gone(*id));
+        if self
+            .compact
+            .selection
+            .as_ref()
+            .is_some_and(|(id, _)| gone(*id))
+        {
+            self.compact.selection = None;
+            // A pointer still held must not extend a selection somewhere else.
+            self.selection.cancel_drag();
+        }
+    }
+
+    /// Glyphs made with the previous fonts no longer apply, whatever their options say.
+    pub(super) fn forget_compact_glyphs(&mut self) {
+        self.compact.cache = None;
+        self.compact.scenes.clear();
+    }
+
+    /// When glyphs that did not fit the compact atlas may be tried again.
+    pub(super) fn compact_retry_at(&self) -> Option<Instant> {
+        self.compact.cache.as_ref()?.1.retry_at()
+    }
+
+    fn surface(&self, id: u64) -> Option<&PaneSurface> {
+        self.state
+            .pane_surfaces()
+            .iter()
+            .find(|surface| surface.id() == id)
+    }
+
+    /// The part of the frame a surface replaces, and what covers it.
+    fn surface_area(&self, surface: &PaneSurface) -> Option<(usize, HeldOut)> {
+        let index = self
+            .state
+            .pane_grids
+            .as_ref()?
+            .panes
+            .iter()
+            .position(|grid| grid.token == surface.token())?;
+        let held = HeldOut::below_header(self.state.geometry(), index, surface.header())?;
+        Some((index, held))
+    }
+
+    /// The surface whose pane has the visible cursor. The frame's cursor, its trail and the
+    /// input method follow this one instead.
+    pub(super) fn cursor_surface(&self) -> Option<&PaneSurface> {
+        self.state
+            .pane_surfaces()
+            .iter()
+            .find(|surface| surface.state().cursor_is_visible())
+    }
+
+    /// Whether any drawn text or cursor blinks.
+    pub(super) fn anything_blinks(&self, cursor: CursorOptions) -> bool {
+        blink_active(&self.state, cursor)
+            || self
+                .state
+                .pane_surfaces()
+                .iter()
+                .any(|surface| blink_active(surface.state(), cursor))
+    }
+
+    pub(super) fn mark_blinking_panes(&mut self, cursor: CursorOptions) {
+        for surface in self.state.pane_surfaces() {
+            if let Some((_, scene)) = self
+                .compact
+                .scenes
+                .iter_mut()
+                .find(|(id, _)| *id == surface.id())
+            {
+                scene.mark(&blink_damage(surface.state(), cursor));
+            }
+        }
+    }
+
+    /// Repaint the row of a cursor in a pane surface after its options changed.
+    pub(super) fn mark_pane_cursor(&mut self) -> bool {
+        let Some((id, row)) = self
+            .cursor_surface()
+            .map(|surface| (surface.id(), surface.state().cursor_position().0))
+        else {
+            return false;
+        };
+        if let Some((_, scene)) = self.compact.scenes.iter_mut().find(|(at, _)| *at == id) {
+            scene.mark_row(row);
+        }
+        true
+    }
+
+    pub(super) fn mark_pane_scenes(&mut self) {
+        for (_, scene) in &mut self.compact.scenes {
+            scene.mark_everything();
+        }
+    }
+
+    /// Take what the surfaces replace out of the frame and rebuild their changed rows. Returns
+    /// each surface's id and area, in paint order.
+    pub(super) fn refresh_pane_surfaces(
+        &mut self,
+        preedit: Option<&Preedit>,
+        now: Instant,
+    ) -> Vec<(u64, HeldOut)> {
+        self.sync_pane_surfaces();
+        let areas: Vec<(u64, usize, HeldOut)> = self
+            .state
+            .pane_surfaces()
+            .iter()
+            .filter_map(|surface| {
+                let (index, held) = self.surface_area(surface)?;
+                Some((surface.id(), index, held))
+            })
+            .collect();
+        // An animation would hold a pane's header rows out of the frame too.
+        let animated: Vec<usize> = areas.iter().map(|(_, index, _)| *index).collect();
+        self.scroll_animations.cancel_panes(&animated);
+        let mut held = self.scroll_animations.held_out(&self.state);
+        held.extend(areas.iter().map(|(_, _, held)| held.clone()));
+        self.retained.set_held_out(held);
+        if areas.is_empty() || !self.prepare_compact_glyphs() {
+            return Vec::new();
+        }
+
+        let cursor_surface = self.cursor_surface().map(PaneSurface::id);
+        let cursor = self.cursor_options();
+        let transparency = self.effective_transparency();
+        let contrast = self.settings.minimum_contrast_ratio();
+        for surface in self.state.pane_surfaces_mut() {
+            let id = surface.id();
+            let damage = surface.take_damage();
+            let at = match self.compact.scenes.iter().position(|(at, _)| *at == id) {
+                Some(at) => at,
+                None => {
+                    self.compact.scenes.push((id, RetainedScene::new()));
+                    self.compact.scenes.len() - 1
+                },
+            };
+            let scene = &mut self.compact.scenes[at].1;
+            scene.mark(&damage);
+            scene.set_transparency(transparency);
+            scene.set_contrast(contrast);
+            scene.set_selection(
+                self.compact
+                    .selection
+                    .as_ref()
+                    .filter(|(selected, _)| *selected == id)
+                    .and_then(|(_, selection)| selection.range()),
+            );
+        }
+        let surfaces = self.state.pane_surfaces();
+        let mut scenes: Vec<_> = self
+            .compact
+            .scenes
+            .iter_mut()
+            .filter_map(|(id, scene)| {
+                let surface = surfaces.iter().find(|surface| surface.id() == *id)?;
+                Some((
+                    scene,
+                    SceneInputs {
+                        state: surface.state(),
+                        phase: self.blink,
+                        paints: &self.paints,
+                        cursor,
+                        hovered_link: None,
+                        preedit: preedit.filter(|_| cursor_surface == Some(*id)),
+                    },
+                ))
+            })
+            .collect();
+        if let Some((_, cache)) = &mut self.compact.cache {
+            RetainedScene::refresh_shared(&mut scenes, cache, now);
+        }
+        areas.into_iter().map(|(id, _, held)| (id, held)).collect()
+    }
+
+    /// Whether the compact glyph cache exists and matches the window's current fonts.
+    fn prepare_compact_glyphs(&mut self) -> bool {
+        let options = FontOptions {
+            size: compact_raster_size(&self.settings, self.zoom, self.scale).clamp(
+                crate::text::font::MIN_FONT_SIZE,
+                crate::text::font::MAX_FONT_SIZE,
+            ),
+            ..self.active_fonts.clone()
+        };
+        if self
+            .compact
+            .cache
+            .as_ref()
+            .is_none_or(|(made, _)| *made != options)
+        {
+            self.forget_compact_glyphs();
+            match crate::text::font::FontStack::build(&options) {
+                Ok(fonts) => self.compact.cache = Some((options, GlyphCache::new(fonts))),
+                Err(error) => log::error!("compact pane fonts are unavailable: {error:#}"),
+            }
+        }
+        // The server sized the grids for these cells.
+        let expected = self.measured_metrics().compact;
+        let usable = self
+            .compact
+            .cache
+            .as_ref()
+            .is_some_and(|(_, cache)| wire_size(cache.metrics()) == expected);
+        if !usable {
+            // Without usable glyphs the panes' outer cells are the only thing to draw.
+            self.state.drop_pane_surfaces();
+            self.compact.selection = None;
+            self.retained
+                .set_held_out(self.scroll_animations.held_out(&self.state));
+        }
+        usable
+    }
+
+    /// The draw pass for refreshed surfaces.
+    pub(super) fn pane_pass(&self, areas: &[(u64, HeldOut)]) -> Option<PanePass<'_>> {
+        let (_, cache) = self.compact.cache.as_ref()?;
+        let (normal, compact) = (self.cache.metrics(), cache.metrics());
+        let layers: Vec<_> = areas
+            .iter()
+            .filter_map(|(id, held)| {
+                let surface = self.surface(*id)?;
+                let (_, scene) = self.compact.scenes.iter().find(|(at, _)| at == id)?;
+                let area = held.content.pixels(normal);
+                let size = surface.state().size();
+                let left_over = |length: i32, cells: usize, cell: u32| {
+                    (length.max(0) as u32).saturating_sub(cells as u32 * cell)
+                };
+                Some(PaneLayer {
+                    rows: scene.rows(),
+                    fill: crate::render::scene::padding_rects(
+                        surface.state(),
+                        &self.paints,
+                        compact,
+                        self.effective_transparency(),
+                        Margins {
+                            left: 0,
+                            top: 0,
+                            right: left_over(area.right - area.left, size.cols, compact.width),
+                            bottom: left_over(area.bottom - area.top, size.rows, compact.height),
+                        },
+                    ),
+                    origin: (area.left, area.top),
+                    regions: held.regions(normal),
+                })
+            })
+            .collect();
+        (!layers.is_empty()).then(|| PanePass {
+            atlases: cache.atlases(),
+            layers,
+        })
+    }
+
+    /// The input method area of a cursor in a pane surface.
+    pub(super) fn pane_cursor_area(&self) -> Option<CursorArea> {
+        let surface = self.cursor_surface()?;
+        let (_, held) = self.surface_area(surface)?;
+        let normal = self.cache.metrics();
+        let area = held.content.pixels(normal);
+        let compact = self.compact.cache.as_ref()?.1.metrics();
+        let (row, col) = surface.state().cursor_position();
+        let place = (
+            area.left + (col as u32 * compact.width) as i32,
+            area.top + (row as u32 * compact.height) as i32,
+        );
+        Some(CursorArea {
+            place,
+            cell: (compact.width, compact.height),
+            first_row: place.1 < normal.height as i32,
+        })
+    }
+
+    /// A pointer event measured against the grids of the frame on screen.
+    pub(super) fn measured_pointer(&self, event: MouseEvent) -> Option<PaneMouse> {
+        let grids = self.state.pane_grids.as_ref()?;
+        let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
+        let origin = self.content_origin(window);
+        let cell = self.cache.metrics();
+        let (row, col) = (event.position.line() as usize, event.position.column());
+        let offset = |v: f64, o: i32, i: usize, w: u32| {
+            ((v - f64::from(o)) as usize)
+                .saturating_sub(i * w as usize)
+                .min(w as usize - 1) as u16
+        };
+        Some(PaneMouse {
+            epoch: grids.metrics.epoch,
+            revision: grids.metrics.revision,
+            token: grids.target(self.state.geometry(), col as u16, row as u16),
+            dx: offset(self.pointer.0, origin.0, col, cell.width),
+            dy: offset(self.pointer.1, origin.1, row, cell.height),
+            event,
+        })
+    }
+
+    /// The surface and cell under the pointer. Links, selection and copy all use this, so they
+    /// agree with what is drawn there. Popups, frames and header rows belong to the frame.
+    pub(super) fn pointer_target(&self) -> PointerTarget {
+        let (row, col) = self.cell();
+        let base = PointerTarget::Base(row, col);
+        let event = MouseEvent::new_buttonless_motion(Position::new(row as i32, col as u16));
+        let (Some(grids), Some(pointer)) =
+            (self.state.pane_grids.as_ref(), self.measured_pointer(event))
+        else {
+            return base;
+        };
+        let Some(surface) = self
+            .state
+            .pane_surfaces()
+            .iter()
+            .find(|surface| surface.token() == pointer.token)
+        else {
+            return base;
+        };
+        match grids.local(self.state.geometry(), pointer) {
+            Some(Some((col, row))) => PointerTarget::Pane(surface.id(), row.into(), col.into()),
+            Some(None) => base,
+            None => PointerTarget::Padding,
+        }
+    }
+
+    pub(super) fn link_under_pointer(&self) -> Option<links::LinkRun> {
+        match self.pointer_target() {
+            PointerTarget::Base(row, col) => links::run_at(self.state.screen(), row, col),
+            PointerTarget::Pane(id, row, col) => {
+                links::run_at(self.surface(id)?.state().screen(), row, col)
+            },
+            PointerTarget::Padding => None,
+        }
+    }
+
+    /// Start a local selection in the surface under the pointer, clearing any other.
+    pub(super) fn start_selection(&mut self) {
+        let target = self.pointer_target();
+        self.clear_selection();
+        match target {
+            PointerTarget::Base(row, col) => self.selection.start(&self.state, row, col),
+            PointerTarget::Pane(id, row, col) => {
+                let mut selection = LocalSelection::default();
+                if let Some(surface) = self.surface(id) {
+                    selection.start(surface.state(), row, col);
+                    self.compact.selection = Some((id, selection));
+                }
+            },
+            PointerTarget::Padding => {},
+        }
+        self.pacer.schedule();
+    }
+
+    pub(super) fn selection_dragging(&self) -> bool {
+        self.selection.dragging()
+            || self
+                .compact
+                .selection
+                .as_ref()
+                .is_some_and(|(_, selection)| selection.dragging())
+    }
+
+    /// Extend the local selection to the pointer. It stays in the surface it started in, ending
+    /// at that surface's edge.
+    pub(super) fn extend_selection(&mut self) {
+        let (row, col) = self.cell();
+        if let Some(id) = self.compact.selection.as_ref().map(|(id, _)| *id) {
+            let event = MouseEvent::new_buttonless_motion(Position::new(row as i32, col as u16));
+            let cell = self.surface(id).and_then(|surface| {
+                let grids = self.state.pane_grids.as_ref()?;
+                let pointer = self.measured_pointer(event)?;
+                let (col, row) = grids.project(self.state.geometry(), pointer, surface.token())?;
+                let size = surface.state().size();
+                Some((
+                    row.clamp(0, size.rows as i32 - 1) as usize,
+                    col.clamp(0, size.cols as i32 - 1) as usize,
+                ))
+            });
+            if let Some(((_, selection), (row, col))) = self.compact.selection.as_mut().zip(cell) {
+                selection.extend(row, col);
+            }
+        } else {
+            self.selection.extend(row, col);
+        }
+        self.pacer.schedule();
+    }
+
+    pub(super) fn finish_selection(&mut self) {
+        self.selection.finalize_selection(&self.state);
+        if let Some((id, selection)) = &mut self.compact.selection
+            && let Some(surface) = self
+                .state
+                .pane_surfaces()
+                .iter()
+                .find(|surface| surface.id() == *id)
+        {
+            selection.finalize_selection(surface.state());
+        }
+        self.pacer.schedule();
+    }
+
+    pub(super) fn cancel_selection_drag(&mut self) {
+        self.selection.cancel_drag();
+        if let Some((_, selection)) = &mut self.compact.selection {
+            selection.cancel_drag();
+        }
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.compact.selection = None;
+    }
+
+    pub(super) fn selected_text(&self) -> Option<String> {
+        match &self.compact.selection {
+            Some((id, selection)) => selection.text(self.surface(*id)?.state().screen()),
+            None => self.selection.text(self.state.screen()),
+        }
+    }
+
+    /// Take the text size shortcut if the focused pane has a choice of sizes. Otherwise the
+    /// same keys zoom the window. The choice is sent on every press and not remembered here:
+    /// the server applies it to the pane focused when it arrives.
+    pub(super) fn text_size_key(&mut self, press: &keyboard::Press) -> Result<bool> {
+        let Some(choice) = text_size_chord(press) else {
+            return Ok(false);
+        };
+        let changeable = self.state.pane_grids.as_ref().is_some_and(|grids| {
+            // Popups are painted last, so a focused one is found first.
+            self.state
+                .geometry()
+                .panes
+                .iter()
+                .rposition(|pane| pane.focused())
+                .and_then(|index| grids.panes.get(index))
+                .is_some_and(|grid| grid.changeable)
+        });
+        if changeable {
+            self.send(ClientToServerMsg::PaneTextSize(choice))?;
+        }
+        Ok(changeable)
+    }
+}

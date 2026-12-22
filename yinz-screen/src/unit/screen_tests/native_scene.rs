@@ -19,6 +19,8 @@ use yinz_types::structured_render::{
 };
 use {yinz_types::data::ContextMenuContext, yinz_types::data::ContextMenuItem};
 
+mod compact_panes;
+
 const SIZE: Size = Size { cols: 80, rows: 20 };
 const NATIVE: ClientId = ClientId::new(1);
 const ANSI: ClientId = ClientId::new(2);

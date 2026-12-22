@@ -3861,7 +3861,7 @@ impl ThemeHue {
 pub struct ClientToServerMsg {
     #[prost(bytes="vec", optional, tag="46")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="client_to_server_msg::Message", tags="52, 53, 51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
+    #[prost(oneof="client_to_server_msg::Message", tags="52, 53, 54, 51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
     pub message: ::core::option::Option<client_to_server_msg::Message>,
 }
 /// Nested message and enum types in `ClientToServerMsg`.
@@ -3873,6 +3873,8 @@ pub mod client_to_server_msg {
         PaneMetrics(super::PaneMetricsMsg),
         #[prost(message, tag="53")]
         PaneMouse(super::PaneMouseMsg),
+        #[prost(message, tag="54")]
+        PaneTextSize(super::PaneTextSizeMsg),
         #[prost(bool, tag="51")]
         QuerySessionRun(bool),
         #[prost(message, tag="49")]
@@ -4292,6 +4294,12 @@ pub struct PaneMouseMsg {
     #[prost(message, optional, tag="6")]
     pub event: ::core::option::Option<MouseEvent>,
 }
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PaneTextSizeMsg {
+    #[prost(enumeration="PaneTextSizeChoice", tag="1")]
+    pub choice: i32,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum HostTerminalThemeIndication {
@@ -4314,6 +4322,38 @@ impl HostTerminalThemeIndication {
         match value {
             "HOST_TERMINAL_THEME_INDICATION_DARK" => Some(Self::Dark),
             "HOST_TERMINAL_THEME_INDICATION_LIGHT" => Some(Self::Light),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum PaneTextSizeChoice {
+    Unspecified = 0,
+    Normal = 1,
+    Compact = 2,
+    Reset = 3,
+}
+impl PaneTextSizeChoice {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            PaneTextSizeChoice::Unspecified => "PANE_TEXT_SIZE_CHOICE_UNSPECIFIED",
+            PaneTextSizeChoice::Normal => "PANE_TEXT_SIZE_CHOICE_NORMAL",
+            PaneTextSizeChoice::Compact => "PANE_TEXT_SIZE_CHOICE_COMPACT",
+            PaneTextSizeChoice::Reset => "PANE_TEXT_SIZE_CHOICE_RESET",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PANE_TEXT_SIZE_CHOICE_UNSPECIFIED" => Some(Self::Unspecified),
+            "PANE_TEXT_SIZE_CHOICE_NORMAL" => Some(Self::Normal),
+            "PANE_TEXT_SIZE_CHOICE_COMPACT" => Some(Self::Compact),
+            "PANE_TEXT_SIZE_CHOICE_RESET" => Some(Self::Reset),
             _ => None,
         }
     }

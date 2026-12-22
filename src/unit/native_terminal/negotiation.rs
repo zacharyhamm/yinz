@@ -3333,7 +3333,8 @@ fn pane_grid_tagged_metric_echo_and_reconnect() {
                         if !shows(&state, "MOUSE-READY") {
                             continue;
                         }
-                        let index = g.panes.iter().position(|p| p.size != (0, 0)).unwrap();
+                        let panes = &state.geometry().panes;
+                        let index = panes.iter().position(|p| p.focused()).unwrap();
                         let pane = &g.panes[index];
                         let rect = state.geometry().panes[index];
                         break yinz_types::structured_render::PaneMouse {

@@ -3136,3 +3136,363 @@ fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
         );
     });
 }
+
+/// A base grid of 14 by 6 cells full of text, with a framed pane whose content also has its own
+/// compact cells.
+struct CompactPaneScene {
+    base: crate::emulation::terminal::TerminalState,
+    normal: crate::render::atlas::GlyphCache,
+    compact: crate::render::atlas::GlyphCache,
+    geometry: yinz_types::structured_render::GeometryRecord,
+    transparency: crate::render::scene::Transparency,
+}
+
+impl CompactPaneScene {
+    /// The pane's first cell and size, without its one-cell frame.
+    const CONTENT: (u32, u32, u32, u32) = (5, 1, 7, 4);
+
+    fn new() -> Self {
+        use crate::testing::painter::Painter;
+        use crate::text::font::FontOptions;
+        use yinz_types::structured_render::{GeometryRecord, PaneRect};
+        let options = FontOptions::default();
+        let base = Painter::state(6, 14, |p| {
+            for row in 0..6 {
+                p.text(row, 0, "MMMMMMMMMMMMMM");
+            }
+        });
+        Self {
+            base,
+            normal: fixture_cache(&options),
+            compact: fixture_cache(&FontOptions {
+                size: options.size * 0.8,
+                ..options
+            }),
+            geometry: GeometryRecord {
+                panes: vec![PaneRect {
+                    x: 4,
+                    y: 0,
+                    cols: 9,
+                    rows: 6,
+                    top: 1,
+                    bottom: 1,
+                    left: 1,
+                    right: 1,
+                    ..Default::default()
+                }],
+            },
+            transparency: crate::render::scene::Transparency::OPAQUE,
+        }
+    }
+
+    /// The pane's content in pixels, below `header` rows, as (left, top, right, bottom).
+    fn area(&self, header: u32) -> (u32, u32, u32, u32) {
+        let (w, h) = (self.normal.metrics().width, self.normal.metrics().height);
+        let (x, y, cols, rows) = Self::CONTENT;
+        (x * w, (y + header) * h, (x + cols) * w, (y + rows) * h)
+    }
+
+    /// How many whole compact cells fit below `header` rows.
+    fn compact_size(&self, header: u32) -> (usize, usize) {
+        let (left, top, right, bottom) = self.area(header);
+        let metrics = self.compact.metrics();
+        (
+            ((right - left) / metrics.width) as usize,
+            ((bottom - top) / metrics.height) as usize,
+        )
+    }
+
+    /// Draw the frame, with the pane's own cells over it when there are any.
+    fn draw(
+        &mut self,
+        renderer: &mut Renderer,
+        retained: &mut RetainedScene,
+        pane: Option<(&crate::emulation::terminal::TerminalState, u8)>,
+    ) -> Vec<u8> {
+        use crate::emulation::color::Paints;
+        use crate::render::scene::{
+            padding_rects, BlinkPhase, CursorOptions, HeldOut, Margins, SceneInputs,
+        };
+        fn inputs<'a>(
+            state: &'a crate::emulation::terminal::TerminalState,
+            paints: &'a Paints,
+        ) -> SceneInputs<'a> {
+            SceneInputs {
+                state,
+                phase: BlinkPhase::On,
+                paints,
+                cursor: CursorOptions::default(),
+                hovered_link: None,
+                preedit: None,
+            }
+        }
+        let paints = Paints::default();
+        let held =
+            pane.map(|(_, header)| HeldOut::below_header(&self.geometry, 0, header).unwrap());
+        retained.set_transparency(self.transparency);
+        retained.set_held_out(held.iter().cloned().collect());
+        retained.refresh(inputs(&self.base, &paints), &mut self.normal);
+        let mut own = RetainedScene::new();
+        own.set_transparency(self.transparency);
+        if let Some((state, _)) = pane {
+            own.refresh(inputs(state, &paints), &mut self.compact);
+        }
+        let pass = pane.zip(held).map(|((state, header), held)| {
+            let (left, top, right, bottom) = self.area(header.into());
+            let metrics = self.compact.metrics();
+            let size = state.size();
+            PanePass {
+                atlases: self.compact.atlases(),
+                layers: vec![PaneLayer {
+                    rows: own.rows(),
+                    fill: padding_rects(
+                        state,
+                        &paints,
+                        metrics,
+                        self.transparency,
+                        Margins {
+                            left: 0,
+                            top: 0,
+                            right: right - left - size.cols as u32 * metrics.width,
+                            bottom: bottom - top - size.rows as u32 * metrics.height,
+                        },
+                    ),
+                    origin: (left as i32, top as i32),
+                    regions: held.regions(self.normal.metrics()),
+                }],
+            }
+        });
+        renderer.draw_retained(
+            retained,
+            self.normal.atlases(),
+            (768, 384),
+            Frame {
+                panes: pass.as_ref(),
+                ..Default::default()
+            },
+        );
+        read_framebuffer(renderer)
+    }
+}
+
+fn compact_pane_filled(
+    size: (usize, usize),
+    colors: impl Fn(usize, usize) -> [u8; 3],
+) -> crate::emulation::terminal::TerminalState {
+    use yinz_types::structured_render::WireColor;
+    crate::testing::painter::Painter::state(size.1, size.0, |p| {
+        for row in 0..size.1 {
+            for col in 0..size.0 {
+                let [r, g, b] = colors(row, col);
+                p.styled(row, col, " ", |cell| {
+                    cell.bg = WireColor::Rgb(r, g, b).pack()
+                });
+            }
+        }
+    })
+}
+
+/// Pixels that differ between two draws, as (x, y).
+fn compact_pane_changes(a: &[u8], b: &[u8]) -> Vec<(u32, u32)> {
+    (0..384)
+        .flat_map(|y| (0..768).map(move |x| (x, y)))
+        .filter(|(x, y)| {
+            baseline_offset_atlas_retry_pixel(a, *x, *y)
+                != baseline_offset_atlas_retry_pixel(b, *x, *y)
+        })
+        .collect()
+}
+
+#[test]
+fn compact_pane_draws_its_last_column_and_nothing_outside_its_content() {
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::new();
+        let mut retained = RetainedScene::new();
+        let plain = scene.draw(renderer, &mut retained, None);
+        let (blue, green) = ([0, 0, 200], [0, 200, 0]);
+        for header in [0u8, 1] {
+            let (cols, rows) = scene.compact_size(header.into());
+            assert!(cols > CompactPaneScene::CONTENT.2 as usize);
+            let own = compact_pane_filled((cols, rows), |row, col| {
+                if col + 1 == cols || row + 1 == rows {
+                    blue
+                } else {
+                    green
+                }
+            });
+            let drawn = scene.draw(renderer, &mut retained, Some((&own, header)));
+            let (left, top, right, bottom) = scene.area(header.into());
+            let (w, h) = (
+                scene.compact.metrics().width,
+                scene.compact.metrics().height,
+            );
+            let pixel = |x, y| baseline_offset_atlas_retry_pixel(&drawn, x, y);
+            let color = |[r, g, b]: [u8; 3]| [r, g, b, 255];
+            assert_eq!(pixel(left, top), color(green));
+            assert_eq!(pixel(left + (cols as u32 - 1) * w - 1, top), color(green));
+            assert_eq!(pixel(left + (cols as u32 - 1) * w, top), color(blue));
+            assert_eq!(pixel(left, top + (rows as u32 - 1) * h), color(blue));
+            // The neighbour, the pane's frame and its header rows keep every pixel.
+            for (x, y) in compact_pane_changes(&plain, &drawn) {
+                assert!(
+                    (left..right).contains(&x) && (top..bottom).contains(&y),
+                    "{x},{y} changed outside the content"
+                );
+            }
+        }
+        // Back at the normal size, the frame is exactly what it was.
+        let reset = scene.draw(renderer, &mut retained, None);
+        assert_eq!(compact_pane_changes(&plain, &reset), []);
+    });
+}
+
+#[test]
+fn compact_pane_stays_below_a_popup() {
+    use yinz_types::structured_render::{PaneRect, PANE_POPUP};
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::new();
+        let mut retained = RetainedScene::new();
+        let plain = scene.draw(renderer, &mut retained, None);
+        scene.geometry.panes.push(PaneRect {
+            x: 7,
+            y: 2,
+            cols: 3,
+            rows: 2,
+            flags: PANE_POPUP,
+            ..Default::default()
+        });
+        let own = compact_pane_filled(scene.compact_size(0), |_, _| [0, 200, 0]);
+        let drawn = scene.draw(renderer, &mut retained, Some((&own, 0)));
+        let (left, top, right, bottom) = scene.area(0);
+        let (w, h) = (scene.normal.metrics().width, scene.normal.metrics().height);
+        for y in top..bottom {
+            for x in left..right {
+                let pixel = baseline_offset_atlas_retry_pixel(&drawn, x, y);
+                if (7 * w..10 * w).contains(&x) && (2 * h..4 * h).contains(&y) {
+                    let popup = baseline_offset_atlas_retry_pixel(&plain, x, y);
+                    assert_eq!(pixel, popup, "popup at {x},{y}");
+                } else {
+                    assert_eq!(pixel, [0, 200, 0, 255], "pane at {x},{y}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn compact_pane_over_a_transparent_background_shows_no_text_twice() {
+    use yinz_types::input::native_terminal::OpacityMode;
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::new();
+        scene.transparency = crate::render::scene::Transparency {
+            opacity: 0.5,
+            mode: OpacityMode::Background,
+        };
+        let mut retained = RetainedScene::new();
+        let plain = scene.draw(renderer, &mut retained, None);
+        // Below the last row nothing is drawn: this is the see-through background.
+        let background = baseline_offset_atlas_retry_pixel(&plain, 2, 380);
+        assert!(background[3] < 255);
+        let (cols, rows) = scene.compact_size(0);
+        let own = crate::testing::painter::Painter::state(rows, cols, |p| {
+            p.text(0, cols - 1, "M");
+        });
+        let drawn = scene.draw(renderer, &mut retained, Some((&own, 0)));
+        let (left, top, right, bottom) = scene.area(0);
+        let metrics = scene.compact.metrics();
+        let glyph = (
+            left + (cols as u32 - 1) * metrics.width - 1,
+            top + metrics.height,
+        );
+        let mut ink = 0;
+        for y in top..bottom {
+            for x in left..right {
+                if baseline_offset_atlas_retry_pixel(&drawn, x, y) == background {
+                    continue;
+                }
+                // Only the pane's one character may differ: the frame's text is gone.
+                assert!(x >= glyph.0 && y < glyph.1, "ink at {x},{y}");
+                ink += 1;
+            }
+        }
+        assert!(ink > 0);
+    });
+}
+
+#[test]
+fn compact_pane_follows_the_first_row_into_a_notch_band() {
+    use yinz_types::structured_render::PaneRect;
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::new();
+        // Without a frame, so the content starts in the grid's first row.
+        scene.geometry.panes[0] = PaneRect {
+            x: 5,
+            y: 0,
+            cols: 7,
+            rows: 5,
+            top: 0,
+            bottom: 0,
+            left: 0,
+            right: 0,
+            ..Default::default()
+        };
+        let row = scene.normal.metrics().height;
+        let (left, _, right, bottom) = scene.area(0);
+        let metrics = scene.compact.metrics();
+        let size = ((right - left) / metrics.width, bottom / metrics.height);
+        let own = compact_pane_filled((size.0 as usize, size.1 as usize), |_, _| [0, 200, 0]);
+        let mut retained = RetainedScene::new();
+        let band = Band {
+            origin: (0, 3),
+            height: row + 9,
+            row_height: row,
+        };
+        // `draw` places a pane by `CONTENT`, one row lower than this one is.
+        let drawn = {
+            use crate::render::scene::{BlinkPhase, CursorOptions, HeldOut, SceneInputs};
+            let paints = crate::emulation::color::Paints::default();
+            let held = HeldOut::below_header(&scene.geometry, 0, 0).unwrap();
+            retained.set_held_out(vec![held.clone()]);
+            let inputs = |state| SceneInputs {
+                state,
+                phase: BlinkPhase::On,
+                paints: &paints,
+                cursor: CursorOptions::default(),
+                hovered_link: None,
+                preedit: None,
+            };
+            retained.refresh(inputs(&scene.base), &mut scene.normal);
+            let mut cells = RetainedScene::new();
+            cells.refresh(inputs(&own), &mut scene.compact);
+            let pass = PanePass {
+                atlases: scene.compact.atlases(),
+                layers: vec![PaneLayer {
+                    rows: cells.rows(),
+                    fill: vec![],
+                    origin: (left as i32, 0),
+                    regions: held.regions(scene.normal.metrics()),
+                }],
+            };
+            renderer.draw_retained(
+                &retained,
+                scene.normal.atlases(),
+                (768, 384),
+                Frame {
+                    origin: (0, band.height as i32 - row as i32),
+                    band: Some(band),
+                    panes: Some(&pass),
+                    ..Default::default()
+                },
+            );
+            read_framebuffer(renderer)
+        };
+        let green = [0, 200, 0, 255];
+        let pixel = |y| baseline_offset_atlas_retry_pixel(&drawn, left + 1, y);
+        assert_ne!(pixel(2), green, "above the first row");
+        assert_eq!(pixel(3), green, "the first row in the band");
+        assert_eq!(pixel(3 + row - 1), green);
+        assert_ne!(pixel(3 + row), green, "between the first row and the rest");
+        assert_eq!(pixel(band.height), green, "the second row");
+        assert_eq!(pixel(band.height + 2 * row), green);
+    });
+}

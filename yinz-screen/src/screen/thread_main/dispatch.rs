@@ -1112,6 +1112,9 @@ pub(super) fn dispatch(
             pane_id,
             compact,
         } => screen.set_pane_compact(client_id, pane_id, compact),
+        ScreenInstruction::PaneTextSize(client, choice) => {
+            screen.choose_pane_text_size(client, choice)?;
+        },
         ScreenInstruction::TopRowCutout(client_id, columns) => {
             screen.update_top_row_cutout(client_id, columns)?;
         },

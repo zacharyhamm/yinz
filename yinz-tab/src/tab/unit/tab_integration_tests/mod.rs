@@ -1240,6 +1240,7 @@ mod agent_new_tab_layout;
 mod borderless_pinned;
 mod centered_agents;
 mod clipboard;
+mod compact_panes;
 mod cursor;
 mod floating;
 mod focus_follows_mouse;

@@ -1,5 +1,6 @@
 use crate::emulation::color::{Contrast, Srgb};
 use crate::emulation::damage::Damage;
+use crate::emulation::screen_buffer::TermSize;
 use crate::emulation::selection::Selection;
 use crate::emulation::terminal::{GraphicsStamp, TerminalState};
 use crate::input::links::LinkRun;
@@ -228,6 +229,36 @@ impl RetainedScene {
             cache.flush();
             self.refresh_once(inputs, cache);
             self.replaced_images |= replaced_images;
+            if cache.exhausted() {
+                cache.note_overflow(now);
+            }
+        }
+        cache.settled();
+    }
+
+    /// Refresh scenes that share one glyph cache. An overflow flushes the cache once for all of
+    /// them, so no scene keeps glyph positions from before another scene's flush.
+    pub(crate) fn refresh_shared(
+        scenes: &mut [(&mut RetainedScene, SceneInputs<'_>)],
+        cache: &mut GlyphCache,
+        now: Instant,
+    ) {
+        let cells = scenes.iter().map(|(_, inputs)| {
+            let size = inputs.state.size();
+            size.rows * size.cols
+        });
+        cache.fit_shaped_runs(TermSize {
+            rows: 1,
+            cols: cells.sum(),
+        });
+        for (scene, inputs) in scenes.iter_mut() {
+            scene.refresh_once(*inputs, cache);
+        }
+        if cache.exhausted() && cache.may_flush(now) {
+            cache.flush();
+            for (scene, inputs) in scenes.iter_mut() {
+                scene.refresh_once(*inputs, cache);
+            }
             if cache.exhausted() {
                 cache.note_overflow(now);
             }

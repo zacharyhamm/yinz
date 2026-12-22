@@ -1153,6 +1153,15 @@ pub(crate) fn route_thread_main(
                             )
                             .with_context(err_context)?;
                         },
+                        ClientToServerMsg::PaneTextSize(choice) => {
+                            send_to_screen_or_retry_queue!(
+                                senders,
+                                ScreenInstruction::PaneTextSize(client_id, choice),
+                                instruction,
+                                retry_queue
+                            )
+                            .with_context(err_context)?;
+                        },
                         ClientToServerMsg::TopRowCutout { columns } => {
                             send_to_screen_or_retry_queue!(
                                 senders,

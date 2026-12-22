@@ -7220,6 +7220,27 @@ fn legacy_scheme_git_alias_preserves_absence_and_rejects_present_invalid_runs() 
 }
 
 #[test]
+fn compact_pane_text_size_round_trips_and_rejects_unknown_choices() {
+    use crate::client_server_contract::client_server_contract as proto;
+    use proto::client_to_server_msg::Message;
+    use yinz_types::structured_render::PaneTextSize;
+    for choice in [
+        PaneTextSize::Normal,
+        PaneTextSize::Compact,
+        PaneTextSize::Reset,
+    ] {
+        test_client_roundtrip!(ClientToServerMsg::PaneTextSize(choice));
+    }
+    for choice in [0, 4, -1] {
+        let message = proto::ClientToServerMsg {
+            message: Some(Message::PaneTextSize(proto::PaneTextSizeMsg { choice })),
+            ..Default::default()
+        };
+        assert!(ClientToServerMsg::try_from(message).is_err(), "{choice}");
+    }
+}
+
+#[test]
 fn pane_grid_reports_and_mouse_roundtrip() {
     use yinz_types::structured_render::{PaneMetrics, PaneMouse};
     test_client_roundtrip!(ClientToServerMsg::PaneMetrics(PaneMetrics {

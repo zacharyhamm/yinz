@@ -72,7 +72,8 @@ use {
     crate::client_server_contract::client_server_contract::UnblockInputThreadMsg,
     crate::client_server_contract::client_server_contract::WarpPlacement as ProtobufWarpPlacement,
     crate::client_server_contract::client_server_contract::{
-        CutoutColumnsMsg, PaneMetricsMsg, PaneMouseMsg, TopRowCutoutMsg,
+        CutoutColumnsMsg, PaneMetricsMsg, PaneMouseMsg, PaneTextSizeChoice, PaneTextSizeMsg,
+        TopRowCutoutMsg,
     },
     crate::ipc::ClientToServerMsg,
     crate::ipc::ColorRegister,
@@ -193,6 +194,17 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
                     dx: m.dx.into(),
                     dy: m.dy.into(),
                     event: Some(m.event.try_into().context("encode pane mouse")?),
+                })
+            },
+            ClientToServerMsg::PaneTextSize(choice) => {
+                use yinz_types::structured_render::PaneTextSize;
+                client_to_server_msg::Message::PaneTextSize(PaneTextSizeMsg {
+                    choice: match choice {
+                        PaneTextSize::Normal => PaneTextSizeChoice::Normal,
+                        PaneTextSize::Compact => PaneTextSizeChoice::Compact,
+                        PaneTextSize::Reset => PaneTextSizeChoice::Reset,
+                    }
+                    .into(),
                 })
             },
             ClientToServerMsg::TopRowCutout { columns } => {
@@ -508,6 +520,20 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                             .context("decode pane mouse")?,
                     },
                 ))
+            },
+            Some(client_to_server_msg::Message::PaneTextSize(m)) => {
+                use yinz_types::structured_render::PaneTextSize;
+                let choice = match PaneTextSizeChoice::try_from(m.choice)
+                    .context("unknown pane text size")?
+                {
+                    PaneTextSizeChoice::Normal => PaneTextSize::Normal,
+                    PaneTextSizeChoice::Compact => PaneTextSize::Compact,
+                    PaneTextSizeChoice::Reset => PaneTextSize::Reset,
+                    PaneTextSizeChoice::Unspecified => {
+                        anyhow::bail!("missing pane text size")
+                    },
+                };
+                Ok(ClientToServerMsg::PaneTextSize(choice))
             },
             Some(client_to_server_msg::Message::TopRowCutout(cutout)) => {
                 let columns = cutout

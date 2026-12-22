@@ -9,6 +9,7 @@ message ClientToServerMsg {
   oneof message {
     PaneMetricsMsg pane_metrics = 52;
     PaneMouseMsg pane_mouse = 53;
+    PaneTextSizeMsg pane_text_size = 54;
     bool query_session_run = 51;
     TopRowCutoutMsg top_row_cutout = 49;
     string native_transition_json = 48;
@@ -258,4 +259,13 @@ message PaneMouseMsg {
   uint32 dx = 4;
   uint32 dy = 5;
   MouseEvent event = 6;
+}
+enum PaneTextSizeChoice {
+  PANE_TEXT_SIZE_CHOICE_UNSPECIFIED = 0;
+  PANE_TEXT_SIZE_CHOICE_NORMAL = 1;
+  PANE_TEXT_SIZE_CHOICE_COMPACT = 2;
+  PANE_TEXT_SIZE_CHOICE_RESET = 3;
+}
+message PaneTextSizeMsg {
+  PaneTextSizeChoice choice = 1;
 }

@@ -1713,6 +1713,25 @@ fn attachment_generation_admits_the_envelope_before_decoding_the_client_payload(
     assert!(
         matches!(rx.recv_attachment_request(None).unwrap(),IpcRecv::Msg(ClientToServerMsg::PaneMetrics(m),_) if m==report)
     );
+    let choice = |choice, tag: Option<Vec<u8>>| {
+        let message = ClientToServerMsg::PaneTextSize(choice);
+        let mut message = ProtoClientToServerMsg::try_from(message).unwrap();
+        message.attachment_generation = tag;
+        message.encode_to_vec()
+    };
+    use yinz_types::structured_render::PaneTextSize;
+    for bytes in [
+        choice(PaneTextSize::Normal, None),
+        choice(PaneTextSize::Reset, Some(vec![2; 16])),
+        choice(PaneTextSize::Compact, Some(owner.0.to_vec())),
+    ] {
+        write_raw_client_frame(&mut peer, &bytes);
+    }
+    // Only the choice made on this attachment counts.
+    assert!(matches!(
+        rx.recv_attachment_request(None).unwrap(),
+        IpcRecv::Msg(ClientToServerMsg::PaneTextSize(PaneTextSize::Compact), _)
+    ));
     let invalid = ProtoClientToServerMsg::try_from(ClientToServerMsg::PaneMetrics(
         yinz_types::structured_render::PaneMetrics {
             compact: (0, 16),

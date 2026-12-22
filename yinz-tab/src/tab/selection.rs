@@ -293,7 +293,7 @@ impl Tab {
         event: &MouseEvent,
         client_id: ClientId,
         passthrough_pane_id: Option<PaneId>,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         if let Some(button) = MouseButton::transition(event) {
             // Host Alt gestures consume releases before terminal dispatch.
@@ -321,6 +321,29 @@ impl Tab {
             MouseHandler::handle_mouse_event(self, event, client_id, local, passthrough_pane_id);
         self.move_or_seam_owner = self.moving_or_dragging_seam().then_some(client_id);
         result
+    }
+
+    /// The pane whose content holds this client's drag or terminal press. Its motion and release
+    /// belong to that pane wherever the pointer goes.
+    pub fn grid_gesture_pane(&self, client: ClientId, event: &MouseEvent) -> Option<PaneId> {
+        if event.event_type == MouseEventType::Press {
+            return None;
+        }
+        let selecting = self
+            .selecting_with_mouse_in_pane
+            .get(&client)
+            .filter(|_| event.left)
+            .copied();
+        selecting.or_else(|| {
+            [
+                (event.left, MouseButton::Left),
+                (event.middle, MouseButton::Middle),
+                (event.right, MouseButton::Right),
+            ]
+            .into_iter()
+            .filter(|(held, _)| *held)
+            .find_map(|(_, button)| self.terminal_mouse_owner(client, button))
+        })
     }
 
     pub fn terminal_mouse_owner(&self, client: ClientId, button: MouseButton) -> Option<PaneId> {

@@ -625,9 +625,9 @@ impl Tab {
 
 pub struct MouseHandler;
 
-fn content_position(local: Option<(PaneId, (u16, u16))>, id: PaneId, outer: Position) -> Position {
+fn content_position(local: Option<(PaneId, Position)>, id: PaneId, outer: Position) -> Position {
     match local {
-        Some((target, (x, y))) if target == id => Position::new(y.into(), x),
+        Some((target, position)) if target == id => position,
         _ => outer,
     }
 }
@@ -636,7 +636,7 @@ impl MouseHandler {
         tab: &mut Tab,
         event: &MouseEvent,
         client_id: ClientId,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
         passthrough_pane_id: Option<PaneId>,
     ) -> Result<MouseEffect> {
         if let Some(effect) = Self::intercept_guest_modal_mouse_event(tab, event, client_id)? {
@@ -1098,7 +1098,7 @@ impl MouseHandler {
         action: MouseAction,
         event: &MouseEvent,
         client_id: ClientId,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         let err_context =
             || format!("failed to execute mouse action {action:?} for client {client_id}");
@@ -1453,7 +1453,7 @@ impl MouseHandler {
         tab: &mut Tab,
         position: Position,
         client_id: ClientId,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         let err_context = || "failed to focus pane";
         let clicked_unselectable_pane_id =
@@ -1516,7 +1516,7 @@ impl MouseHandler {
         position: Position,
         click_event: MouseEvent,
         client_id: ClientId,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         let err_context = || "failed to focus pane and click through";
 
@@ -1606,7 +1606,7 @@ impl MouseHandler {
         tab: &mut Tab,
         position: Position,
         client_id: ClientId,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         let err_context = || "failed to end selection";
         let mut leave_clipboard_message = false;
@@ -1625,15 +1625,17 @@ impl MouseHandler {
                 pane_with_selection.relative_position(&position),
             );
 
-            relative_position.change_column(
-                (relative_position.column()).min(pane_with_selection.get_content_columns()),
-            );
+            let (columns, rows) = pane_with_selection
+                .client_grid_size(client_id)
+                .unwrap_or_else(|| {
+                    (
+                        pane_with_selection.get_content_columns(),
+                        pane_with_selection.get_content_rows(),
+                    )
+                });
+            relative_position.change_column((relative_position.column()).min(columns));
 
-            relative_position.change_line(
-                (relative_position.line())
-                    .max(0)
-                    .min(pane_with_selection.get_content_rows() as isize),
-            );
+            relative_position.change_line((relative_position.line()).max(0).min(rows as isize));
 
             if let Some(mouse_event) = pane_with_selection
                 .terminal()
@@ -1760,7 +1762,7 @@ impl MouseHandler {
         pane_id: PaneId,
         position: Position,
         client_id: ClientId,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         let err_context = || format!("failed to focus pane on hover for client {client_id}");
 
@@ -1842,7 +1844,7 @@ impl MouseHandler {
         pane_id: Option<PaneId>,
         position: Option<Position>,
         client_id: ClientId,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         let previous_hover_pane_id = tab.mouse_hover_pane_id.get(&client_id).copied();
 
@@ -1926,7 +1928,7 @@ impl MouseHandler {
         pane_id: PaneId,
         event: MouseEvent,
         client_id: ClientId,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         let err_context = || format!("failed to send to terminal for pane {pane_id:?}");
         let mut should_render = false;
@@ -2563,7 +2565,7 @@ impl MouseHandler {
         point: &Position,
         lines: usize,
         client_id: ClientId,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         let err_context = || {
             format!("failed to handle scrollwheel up at position {point:?} for client {client_id}")
@@ -2614,7 +2616,7 @@ impl MouseHandler {
         point: &Position,
         lines: usize,
         client_id: ClientId,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         let err_context = || {
             format!(
@@ -2674,7 +2676,7 @@ impl MouseHandler {
         to_previous_prompt: bool,
         event: &MouseEvent,
         client_id: ClientId,
-        local: Option<(PaneId, (u16, u16))>,
+        local: Option<(PaneId, Position)>,
     ) -> Result<MouseEffect> {
         let err_context =
             || format!("failed to jump to prompt in pane {pane_id:?} for client {client_id}");

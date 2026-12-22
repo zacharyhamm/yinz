@@ -1746,3 +1746,218 @@ fn pane_metrics_density_ignores_the_binding_and_needs_a_usable_report() {
         assert_eq!(unusable.density(), None);
     }
 }
+
+/// One framed pane of 10 by 6 cells with its compact grid, on a client that shows 8x16 pixel
+/// cells normally and 4x8 compact.
+mod compact_panes {
+    use super::*;
+    use crate::{mouse::MouseEvent, position::Position};
+
+    const METRICS: PaneMetrics = PaneMetrics {
+        epoch: 3,
+        revision: 1,
+        normal: (8, 16),
+        compact: (4, 8),
+    };
+
+    fn framed() -> PaneRect {
+        PaneRect {
+            x: 2,
+            y: 1,
+            cols: 10,
+            rows: 6,
+            top: 1,
+            bottom: 1,
+            left: 1,
+            right: 1,
+            ..Default::default()
+        }
+    }
+
+    fn grid(rect: &PaneRect, header: u8) -> PaneGrid {
+        let size = METRICS
+            .capacity(&rect.below_header(header).unwrap(), true)
+            .unwrap();
+        PaneGrid {
+            token: 7,
+            compact: true,
+            changeable: true,
+            header,
+            size,
+            cells: vec![WireCell::BLANK; usize::from(size.0) * usize::from(size.1)],
+            ..Default::default()
+        }
+    }
+
+    fn frame(size: (u16, u16), rect: PaneRect, pane: PaneGrid) -> Vec<u8> {
+        let mut builder = FrameBuilder::new(size.0, size.1, 1);
+        builder.push_geometry(&GeometryRecord { panes: vec![rect] });
+        builder.push_pane_grids(&PaneGrids {
+            metrics: METRICS,
+            panes: vec![pane],
+        });
+        builder.finish()
+    }
+
+    fn decoded(size: (u16, u16), rect: PaneRect, pane: PaneGrid) -> Option<PaneGrid> {
+        decode(&frame(size, rect, pane))
+            .ok()?
+            .pane_grids?
+            .panes
+            .pop()
+    }
+
+    #[test]
+    fn compact_pane_entries_round_trip_flags_and_header_rows() {
+        for header in 0..3 {
+            let pane = grid(&framed(), header);
+            assert_eq!(pane.size, (16, 2 * (4 - u16::from(header))));
+            assert_eq!(decoded((20, 10), framed(), pane.clone()), Some(pane));
+        }
+        let token_only = grid(&framed(), 1).token_only();
+        assert!(token_only.changeable && !token_only.has_grid());
+        assert_eq!(
+            decoded((20, 10), framed(), token_only.clone()),
+            Some(token_only)
+        );
+        // A header that leaves no content, and flags or rows without a grid.
+        let mut whole = grid(&framed(), 1);
+        whole.header = 4;
+        assert_eq!(decoded((20, 10), framed(), whole), None);
+        let bare = PaneGrid {
+            token: 7,
+            ..Default::default()
+        };
+        for invalid in [
+            PaneGrid {
+                header: 1,
+                ..bare.clone()
+            },
+            PaneGrid {
+                compact: true,
+                ..bare.clone()
+            },
+        ] {
+            assert_eq!(decoded((20, 10), framed(), invalid), None);
+        }
+        let popup = PaneRect {
+            flags: PANE_POPUP,
+            ..framed()
+        };
+        assert!(decoded((20, 10), popup, PaneGrid::default()).is_some());
+        let changeable = PaneGrid {
+            changeable: true,
+            ..Default::default()
+        };
+        assert_eq!(decoded((20, 10), popup, changeable), None);
+    }
+
+    #[test]
+    fn compact_pane_entries_reject_unknown_flags() {
+        let changeable = grid(&framed(), 0).token_only();
+        let plain = PaneGrid {
+            changeable: false,
+            ..changeable.clone()
+        };
+        let known = frame((20, 10), framed(), changeable);
+        // The flags byte is the only one that differs.
+        let flags = known
+            .iter()
+            .zip(&frame((20, 10), framed(), plain))
+            .position(|(a, b)| a != b)
+            .unwrap();
+        assert!(decode(&known).is_ok());
+        for unknown in [4u8, 0x80] {
+            let mut bytes = known.clone();
+            bytes[flags] |= unknown;
+            assert!(decode(&bytes).is_err(), "flag {unknown:#x}");
+        }
+    }
+
+    #[test]
+    fn compact_pane_grid_must_fit_the_rect_the_window_receives() {
+        let unclipped = framed();
+        for (header, clip) in [(0, (9, 20)), (0, (20, 5)), (1, (20, 5)), (2, (9, 5))] {
+            let clipped = unclipped.clip_to(clip.0, clip.1).unwrap();
+            let fitting = grid(&clipped, header);
+            let stale = grid(&unclipped, header);
+            assert_ne!(fitting.size, stale.size, "{header} {clip:?}");
+            assert!(
+                decoded(clip, clipped, fitting).is_some(),
+                "{header} {clip:?}"
+            );
+            assert_eq!(decoded(clip, clipped, stale), None, "{header} {clip:?}");
+        }
+        // Losing only the bottom frame row leaves the content whole.
+        let clipped = unclipped.clip_to(20, 6).unwrap();
+        assert!(decoded((20, 6), clipped, grid(&unclipped, 0)).is_some());
+    }
+
+    #[test]
+    fn compact_pane_presses_need_a_cell_while_drags_project_past_the_edges() {
+        // Compact cells of 5x7 leave trailing pixels: 64x64 holds 12 by 9 cells.
+        let metrics = PaneMetrics {
+            compact: (5, 7),
+            ..METRICS
+        };
+        let geometry = GeometryRecord {
+            panes: vec![
+                framed(),
+                PaneRect {
+                    x: 12,
+                    y: 1,
+                    cols: 4,
+                    rows: 6,
+                    ..Default::default()
+                },
+            ],
+        };
+        let size = metrics.capacity(&geometry.panes[0], true).unwrap();
+        assert_eq!(size, (12, 9));
+        let grids = PaneGrids {
+            metrics,
+            panes: vec![
+                PaneGrid {
+                    token: 7,
+                    compact: true,
+                    size,
+                    ..Default::default()
+                },
+                PaneGrid {
+                    token: 8,
+                    ..Default::default()
+                },
+            ],
+        };
+        let mouse = |x: u16, y: i32, (dx, dy): (u16, u16)| PaneMouse {
+            epoch: 3,
+            revision: 1,
+            token: grids.target(&geometry, x, y as u16),
+            dx,
+            dy,
+            event: MouseEvent::new_left_press_event(Position::new(y, x)),
+        };
+        let local = |m| grids.local(&geometry, m);
+        let project = |m| grids.project(&geometry, m, 7);
+        // The content starts at column 3, row 2. Its first cells, and its last ones.
+        assert_eq!(local(mouse(3, 2, (4, 6))), Some(Some((0, 0))));
+        assert_eq!(local(mouse(3, 2, (5, 7))), Some(Some((1, 1))));
+        assert_eq!(local(mouse(10, 5, (3, 14))), Some(Some((11, 8))));
+        // Trailing pixels, on the right and at the bottom.
+        assert_eq!(local(mouse(10, 5, (4, 0))), None);
+        assert_eq!(project(mouse(10, 5, (4, 0))), Some((12, 6)));
+        assert_eq!(local(mouse(3, 5, (0, 15))), None);
+        assert_eq!(project(mouse(3, 5, (0, 15))), Some((0, 9)));
+        // Frames and other panes route by the outer cell, and a drag projects from there.
+        assert_eq!(local(mouse(2, 1, (0, 0))), Some(None));
+        assert_eq!(project(mouse(2, 1, (0, 0))), Some((-2, -3)));
+        assert_eq!(local(mouse(13, 3, (0, 0))), Some(None));
+        assert_eq!(project(mouse(13, 3, (0, 0))), Some((16, 2)));
+        // Neither accepts a pointer measured against other grids.
+        let stale = PaneMouse {
+            epoch: 2,
+            ..mouse(3, 2, (0, 0))
+        };
+        assert_eq!((local(stale), project(stale)), (None, None));
+    }
+}

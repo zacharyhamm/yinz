@@ -603,13 +603,28 @@ pub struct HeldOut {
 impl HeldOut {
     pub fn of(geometry: &GeometryRecord, index: usize) -> Option<Self> {
         let pane = geometry.panes.get(index)?;
-        let content = CellRect::content_of(pane);
-        let covers = geometry.panes[index + 1..]
+        Some(Self::over(
+            CellRect::content_of(pane),
+            &geometry.panes[index + 1..],
+        ))
+    }
+
+    /// The pane's content below its first `header` rows, which stay in the frame.
+    pub fn below_header(geometry: &GeometryRecord, index: usize, header: u8) -> Option<Self> {
+        let content = geometry.panes.get(index)?.below_header(header)?;
+        Some(Self::over(
+            CellRect::content_of(&content),
+            &geometry.panes[index + 1..],
+        ))
+    }
+
+    fn over(content: CellRect, above: &[yinz_types::structured_render::PaneRect]) -> Self {
+        let covers = above
             .iter()
             .map(CellRect::outer_of)
             .filter(|cover| cover.overlaps(&content))
             .collect();
-        Some(Self { content, covers })
+        Self { content, covers }
     }
 
     pub fn holds(&self, row: usize, col: usize) -> bool {

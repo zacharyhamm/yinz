@@ -6,7 +6,7 @@ use glow::HasContext;
 use crate::render::atlas::Atlases;
 use crate::render::graphics::ShaderDialect;
 use crate::render::retained::RetainedScene;
-use crate::render::scene::{ImageKey, ImageQuad};
+use crate::render::scene::{ImageKey, ImageQuad, PixelRect};
 
 mod atlas_upload;
 mod images;
@@ -50,15 +50,32 @@ impl Band {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Frame<'a> {
     pub origin: (i32, i32),
     pub band: Option<Band>,
     pub margins: &'a [crate::render::scene::Rect],
+    pub panes: Option<&'a PanePass<'a>>,
     pub layer: Option<&'a crate::render::scroll_animation::ScrollLayer>,
     pub trail: Option<&'a crate::render::cursor_trail::TrailMesh>,
     pub splash: Option<&'a crate::render::scene::RowScene>,
     pub notice: Option<&'a crate::render::scene::RowScene>,
+}
+
+/// Panes drawn from their own cells over the base grid, with their own glyph cache.
+pub struct PanePass<'a> {
+    pub atlases: Atlases<'a>,
+    pub layers: Vec<PaneLayer<'a>>,
+}
+
+pub struct PaneLayer<'a> {
+    pub rows: &'a [crate::render::scene::RowScene],
+    /// The pane's pixels right of and below its last whole cell.
+    pub fill: Vec<crate::render::scene::Rect>,
+    /// Where the pane's first cell is, from the base grid's origin.
+    pub origin: (i32, i32),
+    /// The visible parts of the pane, from the base grid's origin.
+    pub regions: Vec<PixelRect>,
 }
 
 struct Pass {
@@ -84,6 +101,9 @@ pub struct Renderer {
     layer_vertices: Vec<f32>,
     mask_atlas: AtlasTexture,
     color_atlas: AtlasTexture,
+    /// The atlases of [`PanePass`], whose glyphs have another size.
+    pane_mask_atlas: AtlasTexture,
+    pane_color_atlas: AtlasTexture,
     images: HashMap<ImageKey, ImageTexture>,
     image_vertices: Vec<f32>,
     image_batches: Vec<ImageBatch>,
@@ -180,6 +200,8 @@ impl Renderer {
 
             let mask_atlas = atlas_texture(&gl, glow::RED, glow::R8 as i32)?;
             let color_atlas = atlas_texture(&gl, glow::RGBA, glow::RGBA8 as i32)?;
+            let pane_mask_atlas = atlas_texture(&gl, glow::RED, glow::R8 as i32)?;
+            let pane_color_atlas = atlas_texture(&gl, glow::RGBA, glow::RGBA8 as i32)?;
 
             gl.bind_vertex_array(None);
             gl.disable(glow::DEPTH_TEST);
@@ -202,6 +224,8 @@ impl Renderer {
                 layer_vertices: Vec::new(),
                 mask_atlas,
                 color_atlas,
+                pane_mask_atlas,
+                pane_color_atlas,
                 images: HashMap::new(),
                 image_vertices: Vec::new(),
                 image_batches: Vec::new(),
@@ -227,6 +251,11 @@ impl Renderer {
     ) {
         upload_atlas(&self.gl, &mut self.mask_atlas, atlases.mask);
         upload_atlas(&self.gl, &mut self.color_atlas, atlases.color);
+
+        if let Some(panes) = frame.panes {
+            upload_atlas(&self.gl, &mut self.pane_mask_atlas, panes.atlases.mask);
+            upload_atlas(&self.gl, &mut self.pane_color_atlas, panes.atlases.color);
+        }
 
         let scene_changed = self.retained != Some(scene.identity());
         let everything = scene_changed || scene.rebuilt_everything();
@@ -312,12 +341,23 @@ impl Renderer {
                     );
                     let band_origin = (band.origin.0 as f32, band.origin.1 as f32);
                     self.draw_grid(layer, frame.trail, &atlases, viewport, band_origin);
+                    self.draw_panes(frame.panes, viewport, band.origin, (row_top, row_bottom));
+                    self.gl.enable(glow::SCISSOR_TEST);
                     self.gl
                         .scissor(0, 0, target.0 as i32, target_height - band_bottom);
                     self.draw_grid(layer, frame.trail, &atlases, viewport, origin);
                     self.gl.disable(glow::SCISSOR_TEST);
+                    self.draw_panes(
+                        frame.panes,
+                        viewport,
+                        frame.origin,
+                        (band_bottom, target_height),
+                    );
                 },
-                None => self.draw_grid(layer, frame.trail, &atlases, viewport, origin),
+                None => {
+                    self.draw_grid(layer, frame.trail, &atlases, viewport, origin);
+                    self.draw_panes(frame.panes, viewport, frame.origin, (0, target.1 as i32));
+                },
             }
             if let Some(splash) = frame.splash {
                 self.draw_overlay(splash, &atlases, viewport, origin);
@@ -418,6 +458,106 @@ impl Renderer {
             if let Some(layer) = layer {
                 self.draw_layer_images(&layer.images, viewport, origin, ImageDepth::AboveText);
             }
+        }
+    }
+
+    /// Draws each pane's own cells inside its visible regions, for the base grid at `origin` and
+    /// between the target rows `clip`. Leaves the scissor test disabled.
+    unsafe fn draw_panes(
+        &mut self,
+        panes: Option<&PanePass<'_>>,
+        viewport: (f32, f32),
+        origin: (i32, i32),
+        clip: (i32, i32),
+    ) {
+        let Some(panes) = panes else { return };
+        let target = PixelRect {
+            left: 0,
+            top: clip.0,
+            right: viewport.0 as i32,
+            bottom: clip.1,
+        };
+        unsafe {
+            for pane in &panes.layers {
+                let at = (
+                    (origin.0 + pane.origin.0) as f32,
+                    (origin.1 + pane.origin.1) as f32,
+                );
+                for region in &pane.regions {
+                    let Some(region) = (PixelRect {
+                        left: region.left + origin.0,
+                        top: region.top + origin.1,
+                        right: region.right + origin.0,
+                        bottom: region.bottom + origin.1,
+                    })
+                    .intersection(&target) else {
+                        continue;
+                    };
+                    self.gl.enable(glow::SCISSOR_TEST);
+                    // GL scissor boxes count rows from the bottom of the target.
+                    self.gl.scissor(
+                        region.left,
+                        viewport.1 as i32 - region.bottom,
+                        region.right - region.left,
+                        region.bottom - region.top,
+                    );
+                    self.draw_pane_cells(pane, &panes.atlases, viewport, at);
+                }
+            }
+            self.gl.disable(glow::SCISSOR_TEST);
+        }
+    }
+
+    unsafe fn draw_pane_cells(
+        &mut self,
+        pane: &PaneLayer<'_>,
+        atlases: &Atlases<'_>,
+        viewport: (f32, f32),
+        origin: (f32, f32),
+    ) {
+        unsafe {
+            self.gl.active_texture(glow::TEXTURE0);
+            self.layer_vertices.clear();
+            push_solid_vertices(&mut self.layer_vertices, &pane.fill);
+            for row in pane.rows {
+                push_solid_vertices(&mut self.layer_vertices, &row.rects);
+            }
+            draw_pass(
+                &self.gl,
+                &self.layer_solid,
+                &self.layer_vertices,
+                SOLID_STRIDE,
+                viewport,
+                origin,
+            );
+            self.layer_vertices.clear();
+            for row in pane.rows {
+                push_glyph_vertices(&mut self.layer_vertices, &row.glyphs, atlases.mask);
+            }
+            self.gl
+                .bind_texture(glow::TEXTURE_2D, Some(self.pane_mask_atlas.texture));
+            draw_pass(
+                &self.gl,
+                &self.layer_glyph,
+                &self.layer_vertices,
+                GLYPH_STRIDE,
+                viewport,
+                origin,
+            );
+            self.layer_vertices.clear();
+            for row in pane.rows {
+                push_glyph_vertices(&mut self.layer_vertices, &row.color_glyphs, atlases.color);
+            }
+            self.gl
+                .bind_texture(glow::TEXTURE_2D, Some(self.pane_color_atlas.texture));
+            draw_pass(
+                &self.gl,
+                &self.layer_color,
+                &self.layer_vertices,
+                GLYPH_STRIDE,
+                viewport,
+                origin,
+            );
         }
     }
 

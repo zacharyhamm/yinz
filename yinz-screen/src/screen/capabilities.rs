@@ -4,15 +4,17 @@ use crate::panes::kitty_graphics::KittyHostSupport;
 use crate::panes::terminal_character::AnsiCode;
 use crate::panes::PaneId;
 use crate::ClientId;
+use std::collections::HashMap;
 use yinz_bus::plugins::PluginInstruction;
 use yinz_ipc::ipc::PixelDimensions;
 use yinz_runtime::errors::prelude::*;
-use yinz_terminal::output::NativeRenderState;
+use yinz_terminal::output::{native_clip, ChosenTextSize, NativeRenderState, PaneGridInputs};
 use yinz_types::colors::PaletteColor;
 use yinz_types::data::{Event, PluginCapabilities};
 use yinz_types::internal_ids::PluginId;
 use yinz_types::pane_size::SizeInPixels;
 use yinz_types::render_negotiation as caps;
+use yinz_types::structured_render::PaneTextSize;
 
 impl Screen {
     /// Returns whether the character cell size changed, so the caller can re-apply
@@ -445,6 +447,80 @@ impl Screen {
             self.render()?;
         }
         Ok(())
+    }
+
+    /// Whether a client can choose this pane's text size. No pane kind supports it yet: a
+    /// shell needs its own sizing and panning first, and a plugin a layout per client.
+    pub(super) fn supports_text_size(&self, _pane: PaneId) -> bool {
+        #[cfg(test)]
+        if self.core.compact_plugin_panes {
+            return matches!(_pane, PaneId::Plugin(_));
+        }
+        false
+    }
+
+    /// Apply a window's text size choice to the pane it has focused now, like a key. The router
+    /// keeps one client's input in order, so the choice follows any focus change made before it.
+    pub(super) fn choose_pane_text_size(
+        &mut self,
+        client: ClientId,
+        choice: PaneTextSize,
+    ) -> Result<()> {
+        if self.palette.palette_owns_input(client) || self.permissions.permission_modal_open(client)
+        {
+            return Ok(());
+        }
+        let Some(pane) = self
+            .get_active_tab(client)
+            .ok()
+            .and_then(|tab| {
+                tab.get_active_pane_id(client)
+                    .filter(|id| tab.get_tiled_pane_ids().contains(id))
+            })
+            .filter(|pane| self.supports_text_size(*pane))
+        else {
+            return Ok(());
+        };
+        let choice = match choice {
+            PaneTextSize::Normal => Some(ChosenTextSize::Normal),
+            PaneTextSize::Compact => Some(ChosenTextSize::Compact),
+            PaneTextSize::Reset => None,
+        };
+        if self
+            .core
+            .native_render_clients
+            .get_mut(&client)
+            .filter(|state| state.agreement.features & caps::PANE_GRIDS != 0)
+            .is_some_and(|state| state.set_text_size(pane, choice))
+        {
+            self.render().context("render a pane's new text size")?;
+        }
+        Ok(())
+    }
+
+    /// What decides each native client's pane grids in this frame, for every output it builds.
+    /// A client that is missing here gets the normal grid in every pane.
+    pub(super) fn pane_grid_inputs(&self) -> HashMap<ClientId, PaneGridInputs> {
+        self.core
+            .native_render_clients
+            .iter()
+            .filter_map(|(client, state)| {
+                state.compact_density()?;
+                let size = *self.core.client_sizes.get(client)?;
+                let presentation = self.core.client_presentations.get(client).map(|(_, p)| *p);
+                Some((
+                    *client,
+                    PaneGridInputs {
+                        metrics: state.pane_metrics(),
+                        clip: native_clip(size, presentation),
+                        compact: state
+                            .compact_panes()
+                            .filter(|pane| self.supports_text_size(*pane))
+                            .collect(),
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Apply an accepted native ACK. When it releases media that deferred images were

@@ -1,0 +1,552 @@
+//! A window whose right pane is drawn from its own compact cells.
+use super::*;
+use crate::window::compact_panes::PointerTarget;
+use yinz_types::render_negotiation as caps;
+use yinz_types::structured_render::*;
+
+const URI: &str = "https://example.org/compact";
+const TOKEN: u64 = 7;
+/// The compact pane's entry; the pane beside it is entry 0.
+const PANE: usize = 1;
+
+struct Fixture {
+    app: App,
+    peer: Peer,
+    seq: u64,
+    geometry: GeometryRecord,
+    grids: PaneGrids,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let (mut app, peer) = open_local(CliArgs::default(), cli_window);
+        let mut offer = caps::Offer::reader(None);
+        offer.features |= caps::PANE_GRIDS;
+        app.state.negotiate(offer.select(None).unwrap(), None);
+        let metrics = PaneMetrics {
+            epoch: 1,
+            revision: 1,
+            ..app.measured_metrics()
+        };
+        let panes = vec![
+            PaneRect {
+                cols: 10,
+                rows: 6,
+                ..Default::default()
+            },
+            PaneRect {
+                x: 10,
+                cols: 10,
+                rows: 6,
+                top: 1,
+                bottom: 1,
+                left: 1,
+                right: 1,
+                flags: PANE_FOCUSED,
+                ..Default::default()
+            },
+        ];
+        let mut fixture = Fixture {
+            app,
+            peer,
+            seq: 0,
+            geometry: GeometryRecord { panes },
+            grids: PaneGrids {
+                metrics,
+                panes: vec![
+                    PaneGrid {
+                        token: 6,
+                        ..Default::default()
+                    },
+                    PaneGrid::default(),
+                ],
+            },
+        };
+        fixture.compact(0);
+        fixture.frame();
+        fixture
+    }
+
+    /// Give the pane a grid of `c` cells whose last row ends in a linked `ab界`.
+    fn compact(&mut self, header: u8) {
+        let rect = self.geometry.panes[PANE].below_header(header).unwrap();
+        let size = self.grids.metrics.capacity(&rect, true).unwrap();
+        let (cols, rows) = (usize::from(size.0), usize::from(size.1));
+        assert!(cols > usize::from(rect.content_cols()));
+        let cell = |character: char| WireCell {
+            ch: character as u32,
+            ..WireCell::BLANK
+        };
+        let mut cells = vec![cell('c'); cols * rows];
+        let end = cells.len();
+        cells[end - 4] = cell('a');
+        cells[end - 3] = cell('b');
+        cells[end - 2] = WireCell {
+            width: 2,
+            ..cell('界')
+        };
+        cells[end - 1] = WireCell {
+            width: 0,
+            ..cell(' ')
+        };
+        for cell in &mut cells[end - 4..] {
+            cell.link = 1;
+        }
+        self.grids.panes[PANE] = PaneGrid {
+            token: TOKEN,
+            compact: true,
+            changeable: true,
+            header,
+            size,
+            cells,
+            cursor: Some(CursorState {
+                x: size.0 - 1,
+                y: 0,
+                visible: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+    }
+
+    /// Apply the next frame. Its own cells are `b`, and it shows no cursor.
+    fn frame(&mut self) {
+        self.seq += 1;
+        // Any change to the entries comes under a new epoch.
+        self.grids.metrics.epoch = self.seq;
+        let mut builder = FrameBuilder::new(20, 6, self.seq);
+        builder.set_full_repaint(self.seq == 1);
+        if self.seq == 1 {
+            let row = [WireCell {
+                ch: 'b' as u32,
+                ..WireCell::BLANK
+            }; 20];
+            for y in 0..6 {
+                builder.push_row(y, 0, &row);
+            }
+        }
+        builder.push_links(&crate::testing::painter::link_record(&[(1, URI)]));
+        builder.push_geometry(&self.geometry);
+        builder.push_pane_grids(&self.grids);
+        self.app.state.apply_frame(&builder.finish()).unwrap();
+        self.app.sync_pane_surfaces();
+    }
+
+    fn size(&self) -> (usize, usize) {
+        let size = self.grids.panes[PANE].size;
+        (size.0.into(), size.1.into())
+    }
+
+    /// Point at a pixel of the pane's content, from the first one below its header.
+    fn point(&mut self, x: i32, y: i32) {
+        let header = self.grids.panes[PANE].header;
+        let rect = self.geometry.panes[PANE].below_header(header).unwrap();
+        let normal = self.grids.metrics.normal;
+        point_at_pixel(
+            &mut self.app,
+            f64::from(i32::from(rect.content_x() * normal.0) + x) + 0.5,
+            f64::from(i32::from(rect.content_y() * normal.1) + y) + 0.5,
+        );
+    }
+
+    fn point_at_cell(&mut self, row: usize, col: usize) {
+        let compact = self.grids.metrics.compact;
+        self.point(
+            col as i32 * i32::from(compact.0),
+            row as i32 * i32::from(compact.1),
+        );
+    }
+
+    fn surface(&self) -> u64 {
+        let surfaces = self.app.state.pane_surfaces();
+        assert_eq!(surfaces.len(), 1);
+        surfaces[0].id()
+    }
+
+    fn select(&mut self, from: (usize, usize), to: (usize, usize)) {
+        self.point_at_cell(from.0, from.1);
+        self.app.modifiers = ModifiersState::SHIFT;
+        left_button(&mut self.app, ElementState::Pressed);
+        self.point_at_cell(to.0, to.1);
+        left_button(&mut self.app, ElementState::Released);
+        self.app.modifiers = ModifiersState::empty();
+    }
+
+    #[track_caller]
+    fn assert_frame_only(&mut self) {
+        assert!(self.app.state.pane_surfaces().is_empty());
+        assert!(self.app.cursor_surface().is_none());
+        assert_eq!(self.app.selected_text(), None);
+        assert!(!self.app.selection_dragging());
+        assert!(self
+            .app
+            .refresh_pane_surfaces(None, Instant::now())
+            .is_empty());
+        point_at(&mut self.app, 2, 12);
+        assert!(matches!(self.app.pointer_target(), PointerTarget::Base(..)));
+        let screen = self.app.state.screen();
+        assert_eq!(screen.cell(2, 12).character(), 'b');
+    }
+}
+
+/// Everything the window sent so far. See [`sent_mouse`].
+fn sent(fixture: &mut Fixture) -> Vec<ClientToServerMsg> {
+    let request = ServerToClientMsg::UpdateRequest(Request {
+        token: MOUSE_SENTINEL.into(),
+        request: poll("no-such-update-job"),
+    });
+    fixture.peer.message(&mut fixture.app, request);
+    let mut messages = Vec::new();
+    loop {
+        match fixture.peer.receive() {
+            ClientToServerMsg::UpdateReply(reply) if reply.token == MOUSE_SENTINEL => {
+                return messages;
+            },
+            message => messages.push(message),
+        }
+    }
+}
+
+fn press(key: &str, modifiers: ModifiersState) -> keyboard::Press {
+    keyboard::Press::new(Key::Character(key.into()), modifiers)
+}
+
+#[test]
+fn compact_pane_pointer_resolves_to_what_is_drawn_there() {
+    let mut fixture = Fixture::new();
+    for header in [0, 1] {
+        fixture.compact(header);
+        fixture.frame();
+        let id = fixture.surface();
+        let (cols, rows) = fixture.size();
+        for (row, col) in [(0, 0), (0, cols - 1), (rows - 1, 0), (rows - 1, cols - 1)] {
+            fixture.point_at_cell(row, col);
+            assert_eq!(
+                fixture.app.pointer_target(),
+                PointerTarget::Pane(id, row, col)
+            );
+        }
+        // The frame, and the header row under it, are the base grid's.
+        fixture.point(0, -1);
+        assert_eq!(
+            fixture.app.pointer_target(),
+            PointerTarget::Base(usize::from(header), 11)
+        );
+        point_at(&mut fixture.app, 2, 4);
+        assert_eq!(fixture.app.pointer_target(), PointerTarget::Base(2, 4));
+        // Pixels past the last whole cell belong to the pane but to no cell.
+        let rect = fixture.geometry.panes[PANE].below_header(header).unwrap();
+        let metrics = fixture.grids.metrics;
+        let width = i32::from(rect.content_cols() * metrics.normal.0);
+        let height = i32::from(rect.content_rows() * metrics.normal.1);
+        if width > cols as i32 * i32::from(metrics.compact.0) {
+            fixture.point(width - 1, 0);
+            assert_eq!(fixture.app.pointer_target(), PointerTarget::Padding);
+        }
+        if height > rows as i32 * i32::from(metrics.compact.1) {
+            fixture.point(0, height - 1);
+            assert_eq!(fixture.app.pointer_target(), PointerTarget::Padding);
+            fixture.app.modifiers = ModifiersState::SHIFT;
+            left_button(&mut fixture.app, ElementState::Pressed);
+            assert!(!fixture.app.selection_dragging());
+            left_button(&mut fixture.app, ElementState::Released);
+            fixture.app.modifiers = ModifiersState::empty();
+        }
+    }
+    // A popup covers the pane.
+    fixture.geometry.panes.push(PaneRect {
+        x: 11,
+        y: 2,
+        cols: 3,
+        rows: 1,
+        flags: PANE_POPUP,
+        ..Default::default()
+    });
+    fixture.grids.panes.push(PaneGrid::default());
+    fixture.frame();
+    fixture.point(0, 0);
+    assert_eq!(fixture.app.pointer_target(), PointerTarget::Base(2, 11));
+}
+
+#[test]
+fn compact_pane_links_open_from_its_own_cells() {
+    let mut fixture = Fixture::new();
+    let (cols, rows) = fixture.size();
+    fixture.point_at_cell(rows - 1, cols - 3);
+    assert_eq!(fixture.app.link_under_pointer().unwrap().uri, URI);
+    links::launch::forget_opened();
+    fixture.app.modifiers = ModifiersState::CONTROL;
+    left_button(&mut fixture.app, ElementState::Pressed);
+    left_button(&mut fixture.app, ElementState::Released);
+    assert_eq!(links::launch::opened()[0].1, URI);
+    fixture.point_at_cell(0, 0);
+    assert!(fixture.app.link_under_pointer().is_none());
+}
+
+#[test]
+fn compact_pane_selection_copies_past_the_frames_edge_and_survives_a_toast() {
+    let mut fixture = Fixture::new();
+    let (cols, rows) = fixture.size();
+    fixture.select((rows - 1, cols - 5), (rows - 1, cols + 6));
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cab界"));
+    assert!(fixture.app.selection.range().is_none());
+    let copy = |app: &mut App| {
+        let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        app.key_pressed(&press("c", chord), false).unwrap();
+        app.clipboard.lock().unwrap().get()
+    };
+    assert_eq!(copy(&mut fixture.app).as_deref(), Some("cab界"));
+
+    // A toast changes the epoch and the entries, but not this pane's grid.
+    fixture.geometry.panes.push(PaneRect {
+        x: 12,
+        y: 0,
+        cols: 8,
+        rows: 2,
+        flags: PANE_POPUP,
+        ..Default::default()
+    });
+    fixture.grids.panes.push(PaneGrid::default());
+    let id = fixture.surface();
+    fixture.frame();
+    assert_eq!(fixture.surface(), id);
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cab界"));
+    fixture.geometry.panes.pop();
+    fixture.grids.panes.pop();
+    fixture.frame();
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cab界"));
+
+    // One selection at a time: a new one in the frame's cells replaces it.
+    point_at(&mut fixture.app, 1, 2);
+    fixture.app.modifiers = ModifiersState::SHIFT;
+    left_button(&mut fixture.app, ElementState::Pressed);
+    // It stays in the frame's cells, whatever is drawn under the pointer.
+    fixture.point_at_cell(0, 0);
+    left_button(&mut fixture.app, ElementState::Released);
+    let text = fixture.app.selected_text().unwrap();
+    assert!(text.chars().all(|c| c == 'b'), "{text}");
+}
+
+#[test]
+fn compact_pane_leaves_nothing_behind_when_its_grid_ends() {
+    type End = fn(&mut Fixture);
+    let ends: [(&str, End); 7] = [
+        ("a token-only frame", |fixture| {
+            fixture.grids.panes[PANE] = fixture.grids.panes[PANE].token_only();
+            fixture.frame();
+        }),
+        ("a closed pane", |fixture| {
+            fixture.geometry.panes.pop();
+            fixture.grids.panes.pop();
+            fixture.frame();
+        }),
+        ("a zoom", |fixture| {
+            fixture.app.change_scale(1.5, 1.0).unwrap();
+            fixture.app.sync_pane_metrics().unwrap();
+        }),
+        ("a display scale", |fixture| {
+            fixture.app.change_scale(1.0, 2.0).unwrap();
+            fixture.app.sync_pane_metrics().unwrap();
+        }),
+        ("a replaced session", |fixture| {
+            fixture.app.state = TerminalState::new(6, 20);
+            let mut row = FrameBuilder::new(20, 6, 1);
+            row.set_full_repaint(true);
+            let cell = WireCell {
+                ch: 'b' as u32,
+                ..WireCell::BLANK
+            };
+            for y in 0..6 {
+                row.push_row(y, 0, &[cell; 20]);
+            }
+            fixture.app.state.apply_frame(&row.finish()).unwrap();
+            fixture.app.clear_selection();
+        }),
+        ("a pane replaced in place", |fixture| {
+            fixture.grids.panes[PANE] = PaneGrid {
+                token: TOKEN + 1,
+                ..Default::default()
+            };
+            fixture.frame();
+        }),
+        ("a frame without grids", |fixture| {
+            fixture.seq += 1;
+            let mut builder = FrameBuilder::new(20, 6, fixture.seq);
+            builder.push_geometry(&fixture.geometry);
+            fixture.app.state.apply_frame(&builder.finish()).unwrap();
+            fixture.app.sync_pane_metrics().unwrap();
+        }),
+    ];
+    for (name, end) in ends {
+        for held in [false, true] {
+            let mut fixture = Fixture::new();
+            let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+            assert_eq!(areas.len(), 1, "{name}");
+            assert!(fixture.app.cursor_surface().is_some(), "{name}");
+            fixture.select((0, 0), (0, 3));
+            assert!(fixture.app.selected_text().is_some(), "{name}");
+            if held {
+                fixture.app.modifiers = ModifiersState::SHIFT;
+                left_button(&mut fixture.app, ElementState::Pressed);
+            }
+            end(&mut fixture);
+            fixture.assert_frame_only();
+            if held {
+                // The rest of the drag selects nothing in the frame.
+                point_at(&mut fixture.app, 1, 1);
+                point_at(&mut fixture.app, 2, 2);
+                left_button(&mut fixture.app, ElementState::Released);
+                assert_eq!(fixture.app.selected_text(), None, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_pane_returns_with_grids_for_the_new_measurements() {
+    let mut fixture = Fixture::new();
+    let old = fixture.surface();
+    fixture.app.change_scale(1.5, 1.0).unwrap();
+    // A frame for the previous measurements keeps the frame's cells on screen.
+    fixture.frame();
+    assert!(fixture.app.state.pane_surfaces().is_empty());
+    fixture.grids.metrics = PaneMetrics {
+        epoch: fixture.seq,
+        revision: 2,
+        ..fixture.app.measured_metrics()
+    };
+    fixture.compact(0);
+    fixture.frame();
+    assert_ne!(fixture.surface(), old);
+    let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+    let pass = fixture.app.pane_pass(&areas).unwrap();
+    assert_eq!(pass.layers[0].rows.len(), fixture.size().1);
+}
+
+#[test]
+fn compact_pane_layer_covers_the_content_below_its_header() {
+    let mut fixture = Fixture::new();
+    for (header, popup) in [(0, false), (1, false), (0, true)] {
+        fixture.compact(header);
+        fixture.geometry.panes.truncate(2);
+        fixture.grids.panes.truncate(2);
+        if popup {
+            fixture.geometry.panes.push(PaneRect {
+                x: 11,
+                y: 1,
+                cols: 8,
+                rows: 1,
+                flags: PANE_POPUP,
+                ..Default::default()
+            });
+            fixture.grids.panes.push(PaneGrid::default());
+        }
+        fixture.frame();
+        let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+        let pass = fixture.app.pane_pass(&areas).unwrap();
+        let layer = &pass.layers[0];
+        let (width, height) = fixture.grids.metrics.normal;
+        let (width, height) = (i32::from(width), i32::from(height));
+        let top = (1 + i32::from(header)) * height;
+        assert_eq!(layer.origin, (11 * width, top));
+        assert_eq!(layer.regions.len(), 1);
+        let region = layer.regions[0];
+        let covered = if popup { height } else { 0 };
+        assert_eq!(
+            (region.left, region.top, region.right, region.bottom),
+            (11 * width, top + covered, 19 * width, 5 * height)
+        );
+    }
+}
+
+#[test]
+fn compact_pane_chord_chooses_a_size_or_zooms() {
+    let control = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SHIFT;
+    let command = ModifiersState::SUPER | ModifiersState::ALT;
+    let mut fixture = Fixture::new();
+    let zoom = fixture.app.zoom;
+    // Compact, then Reset before any frame answers: both are sent, in order.
+    for (key, modifiers, choice) in [
+        ("_", control, PaneTextSize::Compact),
+        (")", control, PaneTextSize::Reset),
+        ("-", command, PaneTextSize::Compact),
+        ("0", command, PaneTextSize::Reset),
+        ("+", control, PaneTextSize::Normal),
+        ("=", command, PaneTextSize::Normal),
+    ] {
+        fixture
+            .app
+            .key_pressed(&press(key, modifiers), false)
+            .unwrap();
+        assert_eq!(
+            fixture.peer.receive(),
+            ClientToServerMsg::PaneTextSize(choice)
+        );
+    }
+    // Option composes another character; the key itself still counts.
+    let composed = keyboard::Press {
+        unmodified: Some(Key::Character("-".into())),
+        ..press("–", command)
+    };
+    fixture.app.key_pressed(&composed, false).unwrap();
+    assert_eq!(
+        fixture.peer.receive(),
+        ClientToServerMsg::PaneTextSize(PaneTextSize::Compact)
+    );
+    assert_eq!(fixture.app.zoom, zoom);
+
+    // The keys without Alt always zoom.
+    let shortcut = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    fixture
+        .app
+        .key_pressed(&press("_", shortcut), false)
+        .unwrap();
+    assert!(fixture.app.zoom < zoom);
+
+    // A focused pane without a choice, a focused popup, and a session without pane grids.
+    let unsupported: [fn(&mut Fixture); 3] = [
+        |fixture| {
+            fixture.grids.panes[PANE] = PaneGrid {
+                token: TOKEN,
+                ..Default::default()
+            };
+            fixture.frame();
+        },
+        |fixture| {
+            fixture.geometry.panes.push(PaneRect {
+                x: 2,
+                y: 2,
+                cols: 4,
+                rows: 2,
+                flags: PANE_POPUP | PANE_FOCUSED,
+                ..Default::default()
+            });
+            fixture.grids.panes.push(PaneGrid::default());
+            fixture.frame();
+        },
+        |fixture| {
+            fixture.app.state = TerminalState::new(6, 20);
+            fixture.app.sync_pane_surfaces();
+        },
+    ];
+    for setup in unsupported {
+        let mut fixture = Fixture::new();
+        setup(&mut fixture);
+        fixture
+            .app
+            .key_pressed(&press("_", control), false)
+            .unwrap();
+        assert!(fixture.app.zoom < zoom);
+        fixture
+            .app
+            .key_pressed(&press(")", control), false)
+            .unwrap();
+        assert_eq!(fixture.app.zoom, 1.0);
+        let sent = sent(&mut fixture);
+        assert!(
+            sent.iter()
+                .all(|message| !matches!(message, ClientToServerMsg::PaneTextSize(_))),
+            "{sent:?}"
+        );
+    }
+}

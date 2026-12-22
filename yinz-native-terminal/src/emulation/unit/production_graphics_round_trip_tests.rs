@@ -558,6 +558,7 @@ impl Scene {
                 (
                     rect,
                     NativePaneScroll {
+                        header_rows: 0,
                         pane,
                         supervisor: None,
                         state: None,

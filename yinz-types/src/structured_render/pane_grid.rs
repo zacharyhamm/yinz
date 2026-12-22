@@ -3,6 +3,22 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_GRID_CELLS: usize = 512 * 1024;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Fixed bytes of one entry: token, size, cursor, then flags, cursor visibility, cursor shape,
+/// cell presence and header rows.
+const ENTRY_LEN: usize = 21;
+const ENTRY_COMPACT: u8 = 1;
+const ENTRY_CHANGEABLE: u8 = 2;
+
+/// A native window's text size choice for the pane it has focused. Like a key, it names no
+/// pane: the server applies it to that attachment's focused pane when it processes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PaneTextSize {
+    Normal,
+    Compact,
+    /// Forget the attachment's choice for the pane.
+    Reset,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneMetrics {
     pub epoch: u64,
@@ -52,6 +68,18 @@ pub struct PaneMouse {
     pub dy: u16,
     pub event: crate::mouse::MouseEvent,
 }
+impl PaneRect {
+    /// The logical content rect of a pane whose content starts `header` rows below its frame:
+    /// a subtitle or tab bar occupies those rows on the base grid. `None` when the header
+    /// leaves no content row.
+    pub fn below_header(&self, header: u8) -> Option<PaneRect> {
+        let rect = PaneRect {
+            top: self.top.checked_add(header)?,
+            ..*self
+        };
+        (rect.content_rows() > 0).then_some(rect)
+    }
+}
 impl PaneMetrics {
     pub fn valid(self) -> bool {
         self.epoch != 0
@@ -82,11 +110,49 @@ impl PaneMetrics {
 pub struct PaneGrid {
     pub token: u64,
     pub compact: bool,
+    /// The attachment can choose this pane's text size. Meaningful without a grid.
+    pub changeable: bool,
+    /// Rows of the pane's content rect above its grid, drawn on the base grid.
+    pub header: u8,
     /// Zero dimensions mean outer routing. Empty cells with dimensions reuse a complete base.
     pub size: (u16, u16),
     pub cursor: Option<CursorState>,
     pub cells: Vec<WireCell>,
     pub clusters: ClusterRecord,
+}
+impl PaneGrid {
+    /// This entry without a grid: input and drawing use the outer frame.
+    pub fn token_only(&self) -> Self {
+        Self {
+            token: self.token,
+            changeable: self.changeable,
+            ..Default::default()
+        }
+    }
+    /// This entry without its cells and cursor: the receiver keeps the ones it has.
+    pub fn unchanged(&self) -> Self {
+        Self {
+            token: self.token,
+            compact: self.compact,
+            changeable: self.changeable,
+            header: self.header,
+            size: self.size,
+            ..Default::default()
+        }
+    }
+    /// Whether both entries describe the same pane, grid geometry and flags.
+    pub fn same_binding(&self, other: &Self) -> bool {
+        self.unchanged() == other.unchanged()
+    }
+    pub fn has_grid(&self) -> bool {
+        self.size != (0, 0)
+    }
+    /// The rect this grid is drawn in, or `None` without a grid.
+    pub fn rect(&self, r: &PaneRect) -> Option<PaneRect> {
+        self.has_grid()
+            .then(|| r.below_header(self.header))
+            .flatten()
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaneGrids {
@@ -97,10 +163,7 @@ pub struct PaneGrids {
 impl PaneGrids {
     pub fn discard_cells(&mut self) {
         for p in &mut self.panes {
-            *p = PaneGrid {
-                token: p.token,
-                ..Default::default()
-            };
+            *p = p.token_only();
         }
     }
 
@@ -111,37 +174,66 @@ impl PaneGrids {
             .and_then(|i| self.panes.get(i))
             .map_or(0, |p| p.token)
     }
-    pub fn local(&self, g: &GeometryRecord, m: PaneMouse) -> Option<Option<(u16, u16)>> {
-        let x = u16::try_from(m.event.position.column()).ok()?;
-        let y = u16::try_from(m.event.position.line()).ok()?;
+    /// Whether a pointer was measured against these grids and names the pane it is over.
+    pub fn accepts(&self, g: &GeometryRecord, m: PaneMouse) -> bool {
         let a = self.metrics;
-        if m.epoch != a.epoch
-            || m.revision != a.revision
-            || m.token != self.target(g, x, y)
-            || (a.revision != 0 && (m.dx >= a.normal.0 || m.dy >= a.normal.1))
-        {
+        let (Ok(x), Ok(y)) = (
+            u16::try_from(m.event.position.column()),
+            u16::try_from(m.event.position.line()),
+        ) else {
+            return false;
+        };
+        m.epoch == a.epoch
+            && m.revision == a.revision
+            && m.token == self.target(g, x, y)
+            && (a.revision == 0 || m.dx < a.normal.0 && m.dy < a.normal.1)
+    }
+    pub fn local(&self, g: &GeometryRecord, m: PaneMouse) -> Option<Option<(u16, u16)>> {
+        if !self.accepts(g, m) {
             return None;
         }
+        let x = u16::try_from(m.event.position.column()).ok()?;
+        let y = u16::try_from(m.event.position.line()).ok()?;
         if m.token == 0 {
             return Some(None);
         }
         let i = self.panes.iter().position(|p| p.token == m.token)?;
         let r = g.panes.get(i)?;
         let p = &self.panes[i];
-        if p.size == (0, 0) || !r.content_contains(x, y) {
+        if !p.rect(r).is_some_and(|r| r.content_contains(x, y)) {
             return Some(None);
         }
-        if !a.valid() {
+        let (col, row) = self.project(g, m, m.token)?;
+        (col < i32::from(p.size.0) && row < i32::from(p.size.1))
+            .then_some(Some((col as u16, row as u16)))
+    }
+    /// The unclamped logical column and row of a pointer relative to the grid of pane `token`,
+    /// wherever the pointer is. A drag held in a pane keeps projecting onto it past its edges;
+    /// `local` decides whether a pointer is over the pane at all.
+    pub fn project(&self, g: &GeometryRecord, m: PaneMouse, token: u64) -> Option<(i32, i32)> {
+        let a = self.metrics;
+        if token == 0
+            || m.epoch != a.epoch
+            || m.revision != a.revision
+            || !a.valid()
+            || m.dx >= a.normal.0
+            || m.dy >= a.normal.1
+        {
             return None;
         }
+        let i = self.panes.iter().position(|p| p.token == token)?;
+        let p = &self.panes[i];
+        let r = p.rect(g.panes.get(i)?)?;
+        let x = i32::from(u16::try_from(m.event.position.column()).ok()?);
+        let y = i32::from(i16::try_from(m.event.position.line()).ok()?);
         let cell = if p.compact { a.compact } else { a.normal };
-        let axis = |n: u16, d: u16, w: u16, b: u16| {
-            (u32::from(n) * u32::from(w) + u32::from(d)) / u32::from(b)
+        let axis = |n: i32, d: u16, w: u16, b: u16| {
+            (n * i32::from(w) + i32::from(d)).div_euclid(i32::from(b))
         };
-        let col = axis(x - r.content_x(), m.dx, a.normal.0, cell.0);
-        let row = axis(y - r.content_y(), m.dy, a.normal.1, cell.1);
-        (col < u32::from(p.size.0) && row < u32::from(p.size.1))
-            .then_some(Some((col as u16, row as u16)))
+        Some((
+            axis(x - i32::from(r.content_x()), m.dx, a.normal.0, cell.0),
+            axis(y - i32::from(r.content_y()), m.dy, a.normal.1, cell.1),
+        ))
     }
     pub(super) fn fits(&self, g: &GeometryRecord, cols: u16, rows: u16) -> bool {
         self.panes.len() == g.panes.len()
@@ -151,8 +243,10 @@ impl PaneGrids {
                     && r.x.checked_add(r.cols).is_some_and(|v| v <= cols)
                     && r.y.checked_add(r.rows).is_some_and(|v| v <= rows)
                     && (p.token == 0) == r.popup()
-                    && (p.size == (0, 0)
-                        || p.token != 0 && self.metrics.capacity(r, p.compact) == Some(p.size))
+                    && (!p.has_grid()
+                        || p.token != 0
+                            && p.rect(r).and_then(|r| self.metrics.capacity(&r, p.compact))
+                                == Some(p.size))
             })
     }
     fn encode(&self, out: &mut Vec<u8>) {
@@ -170,10 +264,11 @@ impl PaneGrids {
                 out.extend(n.to_le_bytes())
             }
             out.extend([
-                p.compact as u8,
+                (p.compact as u8 * ENTRY_COMPACT) | (p.changeable as u8 * ENTRY_CHANGEABLE),
                 p.cursor.is_some() as u8,
                 c.shape,
                 (!p.cells.is_empty()) as u8,
+                p.header,
             ]);
             if !p.cells.is_empty() {
                 let at = out.len();
@@ -211,7 +306,7 @@ impl PaneGrids {
             return None;
         }
         let count = take_u32(h, 24)? as usize;
-        if count > 4096 || count * 20 > data.len() {
+        if count > 4096 || count * ENTRY_LEN > data.len() {
             return None;
         }
         let mut panes = Vec::with_capacity(count);
@@ -219,23 +314,30 @@ impl PaneGrids {
         let mut left = MAX_GRID_CELLS;
         let mut cluster_budget = MAX_CLUSTER_RECORD_LEN;
         for _ in 0..count {
-            let (h, rest) = data.split_at_checked(20)?;
+            let (h, rest) = data.split_at_checked(ENTRY_LEN)?;
             data = rest;
             let token = take_u64(h, 0)?;
-            if token != 0 && !tokens.insert(token) || h[16] > 1 || h[17] > 1 || h[19] > 1 {
+            if token != 0 && !tokens.insert(token)
+                || h[16] & !(ENTRY_COMPACT | ENTRY_CHANGEABLE) != 0
+                || token == 0 && h[16] != 0
+                || h[17] > 1
+                || h[19] > 1
+            {
                 return None;
             }
             let mut p = PaneGrid {
                 token,
                 size: (word(h, 8), word(h, 10)),
-                compact: h[16] != 0,
+                compact: h[16] & ENTRY_COMPACT != 0,
+                changeable: h[16] & ENTRY_CHANGEABLE != 0,
+                header: h[20],
                 ..Default::default()
             };
             let (w, r) = p.size;
             if w > 4096
                 || r > 4096
                 || (w == 0) != (r == 0)
-                || w == 0 && (p.compact || h[19] != 0)
+                || w == 0 && (p.compact || h[19] != 0 || p.header != 0)
                 || h[17] > h[19]
             {
                 return None;
@@ -260,14 +362,7 @@ impl PaneGrids {
                 cluster_budget =
                     cluster_budget.checked_sub(len.checked_sub(CLUSTERS_HEADER_LEN)?)?;
                 p.clusters = ClusterRecord::decode(table)?;
-                if len
-                    != CLUSTERS_HEADER_LEN
-                        + p.clusters
-                            .entries
-                            .iter()
-                            .map(|e| CLUSTER_ENTRY_HEADER_LEN + e.text.len())
-                            .sum::<usize>()
-                {
+                if len != CLUSTERS_HEADER_LEN + p.clusters.entries_len() {
                     return None;
                 }
                 let (raw, rest) = rest.split_at_checked(n * CELL_LEN)?;

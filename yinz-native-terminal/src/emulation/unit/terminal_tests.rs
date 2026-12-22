@@ -1264,3 +1264,72 @@ fn live_images_beneath_a_popup_stay_owned_by_their_pane() {
     assert_eq!(state.graphics().placements().count(), 1);
     assert_eq!(state.sixels().chunks().count(), 1);
 }
+
+#[test]
+fn compact_pane_surface_lives_as_long_as_its_grid() {
+    use yinz_types::render_negotiation as caps;
+    use yinz_types::structured_render::{
+        GeometryRecord, PaneGrid, PaneGrids, PaneMetrics, PaneRect,
+    };
+    let mut offer = caps::Offer::reader(None);
+    offer.features |= caps::PANE_GRIDS;
+    let mut state = TerminalState::new(2, 4);
+    state.negotiate(offer.select(None).unwrap(), None);
+    let geometry = GeometryRecord {
+        panes: vec![PaneRect {
+            cols: 4,
+            rows: 2,
+            ..Default::default()
+        }],
+    };
+    let grid = |lines: [&str; 4]| PaneGrid {
+        token: 7,
+        compact: true,
+        changeable: true,
+        size: (8, 4),
+        cells: lines.iter().flat_map(|line| run(line)).collect(),
+        ..Default::default()
+    };
+    let mut seq = 0;
+    let mut show = |state: &mut TerminalState, epoch: u64, pane: PaneGrid| {
+        seq += 1;
+        let mut builder = FrameBuilder::new(4, 2, seq);
+        builder.set_full_repaint(seq == 1);
+        builder.push_geometry(&geometry);
+        builder.push_pane_grids(&PaneGrids {
+            metrics: PaneMetrics {
+                epoch,
+                revision: 1,
+                normal: (8, 16),
+                compact: (4, 8),
+            },
+            panes: vec![pane],
+        });
+        state.apply_frame(&builder.finish())
+    };
+    let first = grid(["aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd"]);
+    show(&mut state, 1, first.clone()).unwrap();
+    let id = state.pane_surfaces()[0].id();
+    let surface = &mut state.pane_surfaces_mut()[0];
+    assert!(matches!(surface.take_damage(), Damage::Everything));
+    assert_eq!(row_text(surface.state(), 3), "dddddddd");
+
+    // One changed row, under a new epoch.
+    let second = grid(["aaaaaaaa", "bbbbbbbb", "cccccccX", "dddddddd"]);
+    show(&mut state, 2, second.clone()).unwrap();
+    // Unchanged entries carry no cells and change nothing.
+    show(&mut state, 2, second.unchanged()).unwrap();
+    let surface = &mut state.pane_surfaces_mut()[0];
+    assert_eq!(surface.id(), id);
+    assert_eq!(row_text(surface.state(), 2), "cccccccX");
+    match surface.take_damage() {
+        Damage::Rows(rows) => assert_eq!(rows, [2]),
+        Damage::Everything => panic!("only one row changed"),
+    }
+
+    show(&mut state, 3, second.token_only()).unwrap();
+    assert!(state.pane_surfaces().is_empty());
+    show(&mut state, 4, first).unwrap();
+    assert_ne!(state.pane_surfaces()[0].id(), id);
+    assert!(state.pane_grids.is_some());
+}

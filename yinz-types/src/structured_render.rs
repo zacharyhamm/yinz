@@ -1121,6 +1121,14 @@ pub struct ClusterRecord {
 }
 
 impl ClusterRecord {
+    /// Encoded bytes of the entries, which the record limits count.
+    pub fn entries_len(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|entry| CLUSTER_ENTRY_HEADER_LEN + entry.text.len())
+            .sum()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

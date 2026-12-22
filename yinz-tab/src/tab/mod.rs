@@ -1526,6 +1526,8 @@ impl Tab {
         self.sent_top_cutouts
             .retain(|(client, _), _| *client != client_id);
         self.connected_clients.remove(&client_id);
+        // Watchers can go on following this client's panes, which must show their normal grid.
+        self.sync_pane_grids(&[client_id], &HashMap::new());
         self.client_repaints.remove(&client_id);
         self.mouse_help_text_visible.remove(&client_id);
         self.mouse_last_pane_id.remove(&client_id);
@@ -1556,6 +1558,8 @@ impl Tab {
             .remove(&client_id)
             .unwrap_or_else(|| self.default_mode_info.clone());
         self.connected_clients.remove(&client_id);
+        // No later pass draws this tab for the client, so its panes return to normal here.
+        self.sync_pane_grids(&[client_id], &HashMap::new());
         self.client_repaints.remove(&client_id);
         // The client's later mouse events go to its new tab, so the release that would end a
         // drag it started here never arrives.

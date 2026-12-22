@@ -315,6 +315,7 @@ impl ScreenInstruction {
             | I::SetPaneCompact {
                 client_id: client, ..
             }
+            | I::PaneTextSize(client, _)
             | I::TopRowCutout(client, _)
             | I::TerminalBackgroundColor(client, _)
             | I::TerminalForegroundColor(client, _)

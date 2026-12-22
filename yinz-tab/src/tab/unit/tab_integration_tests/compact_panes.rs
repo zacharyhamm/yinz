@@ -1,0 +1,477 @@
+//! `Tab::sync_pane_grids`: which panes get their own compact grid in a render pass, and that
+//! every way out of that state gives the pane its normal grid back.
+use super::*;
+use crate::output::{native_clip, PaneGridInputs};
+use yinz_types::internal_ids::PluginId;
+use yinz_types::structured_render::PaneMetrics;
+
+const CLIENT: ClientId = TEST_TAB_CLIENT;
+const PLUGIN: PluginId = PluginId::new(7);
+const PANE: PaneId = PaneId::Plugin(PLUGIN);
+const SIZE: Size = Size { cols: 80, rows: 24 };
+const NEIGHBOUR: PaneId = PaneId::Terminal(TerminalId::new(1));
+
+fn compact_tab() -> (Tab, Receiver<(PluginInstruction, ErrorContext)>) {
+    let (mut tab, receiver) = create_new_tab_with_plugin_receiver(SIZE, ModeInfo::default());
+    tab.new_pane(
+        PANE,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::Tiled {
+            direction: None,
+            borderless: None,
+        },
+        Some(CLIENT),
+        None,
+    )
+    .unwrap();
+    pass(&mut tab, SIZE, None);
+    assert_compact(&tab);
+    (tab, receiver)
+}
+
+fn inputs(size: Size) -> PaneGridInputs {
+    PaneGridInputs {
+        metrics: PaneMetrics {
+            epoch: 1,
+            revision: 1,
+            normal: (8, 16),
+            compact: (4, 8),
+        },
+        clip: native_clip(size, None),
+        compact: HashSet::from([PANE]),
+    }
+}
+
+/// One whole repaint for a window of `size`, as the text it shows.
+fn pass(tab: &mut Tab, size: Size, watched: Option<ClientId>) -> String {
+    let mut output = Output::default();
+    output.set_pane_grid_inputs(HashMap::from([(CLIENT, inputs(size))]), true);
+    tab.set_force_render();
+    tab.render(&mut output, watched).unwrap();
+    let frames = output.serialize().unwrap();
+    take_snapshot(&frames[&CLIENT], SIZE.rows, SIZE.cols, Palette::default())
+}
+
+fn content_size(tab: &Tab) -> (usize, usize) {
+    let pane = tab.get_pane_with_id(PANE).unwrap();
+    (pane.get_content_columns(), pane.get_content_rows())
+}
+
+fn grid_size(tab: &Tab, client: ClientId) -> Option<(usize, usize)> {
+    tab.get_pane_with_id(PANE).unwrap().client_grid_size(client)
+}
+
+#[track_caller]
+fn assert_compact(tab: &Tab) {
+    let (cols, rows) = content_size(tab);
+    assert_eq!(grid_size(tab, CLIENT), Some((cols * 2, rows * 2)));
+}
+
+/// The pane is back on the grid of its content rect, and a line drawn now is shown to its end.
+#[track_caller]
+fn assert_normal(tab: &mut Tab, shown: bool) {
+    assert_eq!(grid_size(tab, CLIENT), None);
+    let (cols, rows) = content_size(tab);
+    fill(tab, 'N');
+    let dump = tab
+        .get_pane_with_id(PANE)
+        .unwrap()
+        .dump_screen(false, Some(CLIENT));
+    assert_eq!(dump.matches('N').count(), cols * rows, "{dump}");
+    if shown {
+        let frame = pass(tab, SIZE, None);
+        assert_eq!(frame.matches('N').count(), cols * rows, "{frame}");
+    }
+}
+
+/// Fill the client's grid with `letter`, whatever size it has.
+fn fill(tab: &mut Tab, letter: char) {
+    let (cols, rows) = grid_size(tab, CLIENT).unwrap_or(content_size(tab));
+    let line = letter.to_string().repeat(cols);
+    let lines: String = (1..=rows)
+        .map(|row| format!("\x1b[{row};1H{line}"))
+        .collect();
+    tab.handle_plugin_bytes(
+        PLUGIN,
+        CLIENT,
+        format!("\x1b[2J\x1b[?7l{lines}").into_bytes(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn compact_pane_returns_to_normal_while_floating() {
+    let (mut tab, _receiver) = compact_tab();
+    tab.toggle_pane_embed_or_floating_for_pane_id(PANE, Some(CLIENT))
+        .unwrap();
+    assert!(tab.pane_id_is_floating(&PANE));
+    tab.show_floating_panes();
+    pass(&mut tab, SIZE, None);
+    assert_normal(&mut tab, true);
+    tab.toggle_pane_embed_or_floating_for_pane_id(PANE, Some(CLIENT))
+        .unwrap();
+    pass(&mut tab, SIZE, None);
+    assert_compact(&tab);
+}
+
+#[test]
+fn compact_pane_stays_under_an_overlay_but_an_overlay_is_never_compact() {
+    let (mut tab, _receiver) = compact_tab();
+    let overlay = PaneId::Plugin(PluginId::new(8));
+    tab.new_pane(
+        overlay,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::Overlay(Default::default()),
+        Some(CLIENT),
+        None,
+    )
+    .unwrap();
+    assert!(tab.pane_is_overlay(overlay));
+    let mut output = Output::default();
+    let mut both = inputs(SIZE);
+    both.compact.insert(overlay);
+    output.set_pane_grid_inputs(HashMap::from([(CLIENT, both)]), true);
+    tab.render(&mut output, None).unwrap();
+    assert_compact(&tab);
+    let covering = tab.get_pane_with_id(overlay).unwrap();
+    assert_eq!(covering.client_grid_size(CLIENT), None);
+}
+
+#[test]
+fn compact_pane_returns_to_normal_while_suppressed() {
+    let (mut tab, _receiver) = compact_tab();
+    let editor = PaneId::Terminal(TerminalId::new(9));
+    tab.replace_pane_with_editor_pane(editor, PANE).unwrap();
+    pass(&mut tab, SIZE, None);
+    assert_eq!(grid_size(&tab, CLIENT), None);
+    tab.close_pane(editor, false, None);
+    pass(&mut tab, SIZE, None);
+    assert_compact(&tab);
+}
+
+#[test]
+fn compact_pane_returns_to_normal_behind_a_fullscreen_neighbour() {
+    let (mut tab, _receiver) = compact_tab();
+    tab.toggle_pane_fullscreen(NEIGHBOUR);
+    pass(&mut tab, SIZE, None);
+    assert_normal(&mut tab, false);
+    tab.toggle_pane_fullscreen(NEIGHBOUR);
+    pass(&mut tab, SIZE, None);
+    assert_compact(&tab);
+    // Its own fullscreen only gives it more room.
+    let before = grid_size(&tab, CLIENT);
+    tab.toggle_pane_fullscreen(PANE);
+    pass(&mut tab, SIZE, None);
+    assert_compact(&tab);
+    assert_ne!(grid_size(&tab, CLIENT), before);
+}
+
+#[test]
+fn compact_pane_returns_to_normal_as_an_inactive_pane_tab() {
+    use yinz_types::pane_tabs::*;
+    let (mut tab, receiver) = compact_tab();
+    let rows = grid_size(&tab, CLIENT).unwrap().1;
+    let layout = PaneTabsLayout {
+        active: 0,
+        tabs: ["First", "Second"]
+            .map(|label| PaneTabDescriptor {
+                metadata: Default::default(),
+                label: label.into(),
+                location: "yinz:fixture-plugin-for-tests".into(),
+                initial_cwd: None,
+                configuration: BTreeMap::new(),
+            })
+            .to_vec(),
+    };
+    let info = tab.mount_pane_tabs(PANE, layout, 0, CLIENT).unwrap();
+    pass(&mut tab, SIZE, None);
+    // The tab bar is one normal row of the frame, so the grid below it loses two rows.
+    assert_compact(&tab);
+    assert_eq!(grid_size(&tab, CLIENT).unwrap().1, rows - 2);
+    assert_eq!(header_rows(&tab), 1);
+
+    tab.select_pane_tab(info.id, 1, CLIENT).unwrap();
+    let generation = receiver
+        .try_iter()
+        .find_map(|(instruction, _)| match instruction {
+            PluginInstruction::LoadPaneTab { generation, .. } => Some(generation),
+            _ => None,
+        })
+        .unwrap();
+    let run = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+        "yinz:fixture-plugin-for-tests",
+        &None,
+        None,
+        None,
+    )
+    .unwrap();
+    tab.pane_tab_loaded(info.id, 1, generation, Ok((PluginId::new(101), run)))
+        .unwrap();
+    pass(&mut tab, SIZE, None);
+    assert_eq!(grid_size(&tab, CLIENT), None);
+    tab.select_pane_tab(info.id, 0, CLIENT).unwrap();
+    pass(&mut tab, SIZE, None);
+    assert_compact(&tab);
+}
+
+#[test]
+fn compact_pane_grid_starts_below_a_subtitle_and_a_tab_bar() {
+    use yinz_types::pane_tabs::*;
+    let (mut tab, _receiver) = compact_tab();
+    let rows = grid_size(&tab, CLIENT).unwrap().1;
+    let subtitle = |tab: &mut Tab, text: Option<&str>| {
+        let pane = tab.get_pane_with_id_mut(PANE).unwrap();
+        pane.set_subtitle_enabled(true);
+        pane.set_subtitle(text.map(str::to_owned));
+        pass(tab, SIZE, None)
+    };
+    let expect = |tab: &Tab, header: u8| {
+        assert_eq!(header_rows(tab), header);
+        assert_compact(tab);
+        assert_eq!(
+            grid_size(tab, CLIENT).unwrap().1,
+            rows - 2 * usize::from(header)
+        );
+    };
+    let frame = subtitle(&mut tab, Some("about this pane"));
+    assert!(frame.contains("about this pane"), "{frame}");
+    expect(&tab, 1);
+    let layout = PaneTabsLayout {
+        active: 0,
+        tabs: vec![PaneTabDescriptor {
+            metadata: Default::default(),
+            label: "Only".into(),
+            location: "yinz:fixture-plugin-for-tests".into(),
+            initial_cwd: None,
+            configuration: BTreeMap::new(),
+        }],
+    };
+    tab.mount_pane_tabs(PANE, layout, 0, CLIENT).unwrap();
+    pass(&mut tab, SIZE, None);
+    expect(&tab, 2);
+    subtitle(&mut tab, None);
+    expect(&tab, 1);
+}
+
+#[test]
+fn compact_pane_follows_a_tab_bar_that_changes_height_while_rendering() {
+    use yinz_types::geometry::SplitSize;
+    use yinz_types::input::layout::Run;
+    let (mut tab, _receiver) = create_new_tab_with_plugin_receiver(SIZE, ModeInfo::default());
+    let bar = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+        "yinz:tab-bar",
+        &None,
+        None,
+        None,
+    )
+    .unwrap();
+    tab.set_tab_group_count(2).unwrap();
+    tab.update_tab_groups(true).unwrap();
+    let layout = TiledPaneLayout {
+        children: vec![
+            TiledPaneLayout {
+                split_size: Some(SplitSize::Fixed(2)),
+                borderless: Some(true),
+                run: Some(Run::Plugin(bar.clone())),
+                ..Default::default()
+            },
+            TiledPaneLayout::default(),
+        ],
+        ..Default::default()
+    };
+    let bars = HashMap::from([(bar, vec![PluginId::new(1)])]);
+    tab.override_layout(
+        layout,
+        vec![],
+        None,
+        None,
+        vec![],
+        vec![],
+        bars,
+        true,
+        true,
+        CLIENT,
+        None,
+    )
+    .unwrap();
+    tab.new_pane(
+        PANE,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::Tiled {
+            direction: None,
+            borderless: None,
+        },
+        Some(CLIENT),
+        None,
+    )
+    .unwrap();
+    // Alone below the bar, it takes the whole row the bar gives up.
+    tab.close_pane(NEIGHBOUR, false, None);
+    pass(&mut tab, SIZE, None);
+    assert_compact(&tab);
+    let (cols, rows) = grid_size(&tab, CLIENT).unwrap();
+    // The next pass notices that the second row of the bar is not needed.
+    tab.default_mode_info.tab_groups = Some(false);
+    pass(&mut tab, SIZE, None);
+    assert_compact(&tab);
+    assert_eq!(grid_size(&tab, CLIENT), Some((cols, rows + 2)));
+}
+
+fn header_rows(tab: &Tab) -> u8 {
+    let (_, scroll) = tab.native_geometry_with_scroll(CLIENT, false);
+    let pane = scroll.iter().find(|scroll| scroll.pane == PANE).unwrap();
+    pane.header_rows
+}
+
+#[test]
+fn compact_pane_leaving_client_returns_only_its_own_grid_to_normal() {
+    let other = ClientId::new(2);
+    for drained in [false, true] {
+        let (mut tab, _receiver) = compact_tab();
+        tab.add_client(other, None).unwrap();
+        let mut output = Output::default();
+        let inputs = HashMap::from([(CLIENT, inputs(SIZE)), (other, inputs(SIZE))]);
+        output.set_pane_grid_inputs(inputs, true);
+        tab.render(&mut output, None).unwrap();
+        let size = grid_size(&tab, CLIENT);
+        assert_eq!(grid_size(&tab, other), size);
+        if drained {
+            tab.drain_single_client(CLIENT);
+        } else {
+            tab.remove_client(CLIENT);
+        }
+        assert_eq!(grid_size(&tab, CLIENT), None);
+        assert_eq!(grid_size(&tab, other), size);
+        if drained {
+            assert_normal(&mut tab, false);
+        }
+    }
+}
+
+#[test]
+fn compact_pane_with_images_is_normal_in_the_same_pass() {
+    let (mut tab, _receiver) = compact_tab();
+    tab.character_cell_size.replace(Some(SizeInPixels {
+        height: 16,
+        width: 8,
+    }));
+    let (cols, _) = content_size(&tab);
+    let near_edge = format!("\x1b[1;{}H", cols * 2 - 3);
+    let kitty = "\x1b_Ga=T,f=24,s=1,v=1,i=5,q=2,c=4,r=1;AAAA\x1b\\";
+    let placeholder =
+        "\x1b_Ga=T,U=1,f=24,s=1,v=1,i=5,q=2,c=2,r=1;AAAA\x1b\\\x1b[38;5;5m\u{10eeee}\u{305}\u{305}";
+    let sixel = "\x1bPq#0;2;0;0;0#0~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\x1b\\";
+    for (image, delete) in [
+        (kitty, "\x1b_Ga=d,d=I,i=5,q=2\x1b\\"),
+        (placeholder, "\x1b_Ga=d,d=I,i=5,q=2\x1b\\"),
+        (sixel, "\x1b[2J"),
+    ] {
+        let draw = |tab: &mut Tab, bytes: &str| {
+            tab.handle_plugin_bytes(PLUGIN, CLIENT, bytes.as_bytes().to_vec())
+                .unwrap();
+            pass(tab, SIZE, None);
+        };
+        draw(&mut tab, &format!("{near_edge}{image}"));
+        assert_eq!(grid_size(&tab, CLIENT), None, "{image:?}");
+        draw(&mut tab, "\x1b[2;1Htext only");
+        assert_eq!(grid_size(&tab, CLIENT), None, "{image:?}");
+        draw(&mut tab, delete);
+        assert_compact(&tab);
+        draw(&mut tab, "\x1b[2;1Htext only");
+        assert_compact(&tab);
+    }
+}
+
+#[test]
+fn compact_pane_clipped_by_the_window_is_normal() {
+    let (mut tab, _receiver) = compact_tab();
+    let pane = tab.get_pane_with_id(PANE).unwrap();
+    let right = pane.get_content_x() + pane.get_content_columns();
+    let bottom = pane.get_content_y() + pane.get_content_rows();
+    for (cols, rows, compact) in [
+        (right - 1, SIZE.rows, false),
+        (right, SIZE.rows, true),
+        (SIZE.cols, bottom - 1, false),
+        // Only the bottom frame row is out of sight.
+        (SIZE.cols, bottom, true),
+    ] {
+        pass(&mut tab, Size { cols, rows }, None);
+        if compact {
+            assert_compact(&tab);
+        } else {
+            assert_eq!(grid_size(&tab, CLIENT), None, "{cols}x{rows}");
+        }
+    }
+}
+
+#[test]
+fn compact_pane_follows_layout_changes_of_the_same_pass() {
+    let (mut tab, _receiver) = compact_tab();
+    let before = grid_size(&tab, CLIENT).unwrap();
+    let wider = Size {
+        cols: 100,
+        rows: 30,
+    };
+    tab.resize_whole_tab(wider).unwrap();
+    // The resize itself leaves the grid alone: only the pass knows the client's window.
+    assert_eq!(grid_size(&tab, CLIENT), Some(before));
+    pass(&mut tab, wider, None);
+    assert_compact(&tab);
+    assert_ne!(grid_size(&tab, CLIENT), Some(before));
+}
+
+#[test]
+fn compact_pane_survives_a_watcher_pass_with_its_inputs_only() {
+    let (mut tab, _receiver) = compact_tab();
+    let mut output = Output::default();
+    output.set_pane_grid_inputs(HashMap::from([(CLIENT, inputs(SIZE))]), false);
+    tab.render(&mut output, Some(CLIENT)).unwrap();
+    assert_compact(&tab);
+    assert!(output.take_resized_pane_grids().is_empty());
+    let mut output = Output::default();
+    tab.render(&mut output, Some(CLIENT)).unwrap();
+    assert_normal(&mut tab, false);
+}
+
+#[test]
+fn compact_pane_drag_keeps_its_grid_position_until_release() {
+    let (mut tab, _receiver) = compact_tab();
+    let (cols, rows) = grid_size(&tab, CLIENT).unwrap();
+    tab.handle_plugin_bytes(
+        PLUGIN,
+        CLIENT,
+        format!("\x1b[{rows};{}Hab界", cols - 3).into_bytes(),
+    )
+    .unwrap();
+    tab.get_pane_with_id_mut(PANE)
+        .unwrap()
+        .plugin_control_mut()
+        .unwrap()
+        .set_mouse_selection_support(true);
+    let pane = tab.get_pane_with_id(PANE).unwrap();
+    let outer = Position::new(pane.get_content_y() as i32, pane.get_content_x() as u16);
+    let at = |column: usize| Some((PANE, Position::new(rows as i32 - 1, column as u16)));
+    for (event, column) in [
+        (MouseEvent::new_left_press_event(outer), cols - 4),
+        (MouseEvent::new_left_motion_event(outer), cols),
+    ] {
+        tab.handle_grid_mouse(&event, CLIENT, None, at(column))
+            .unwrap();
+    }
+    let release = MouseEvent::new_left_release_event(outer);
+    assert_eq!(tab.grid_gesture_pane(CLIENT, &release), Some(PANE));
+    let pane = tab.get_pane_with_id(PANE).unwrap();
+    assert_eq!(pane.get_selected_text(CLIENT).as_deref(), Some("ab界"));
+    tab.handle_grid_mouse(&release, CLIENT, None, at(cols))
+        .unwrap();
+    assert_eq!(tab.grid_gesture_pane(CLIENT, &release), None);
+}

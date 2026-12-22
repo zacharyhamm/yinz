@@ -41,8 +41,7 @@ use {
 };
 macro_rules! get_or_create_grid {
     ($self:ident, $client_id:ident) => {{
-        let rows = $self.get_content_rows();
-        let cols = $self.get_content_columns();
+        let (cols, rows) = $self.client_logical_size($client_id);
         let osc8_hyperlinks = true; // N/A for plugins, always enabled
         let explicitly_disable_kitty_keyboard_protocol = false; // N/A for plugins
 
@@ -110,6 +109,8 @@ pub struct PluginPane {
     /// as well as on each grid so a client that attaches later gets a correctly-configured grid.
     kitty_host_support: KittyHostSupport,
     grids: HashMap<ClientId, Grid>,
+    /// Clients whose grid has its own columns and rows; see `Pane::set_client_grid_size`.
+    grid_sizes: HashMap<ClientId, (usize, usize)>,
     cursor_visibility: HashMap<ClientId, Option<(usize, usize)>>,
     prev_pane_name: String,
     frame: HashMap<ClientId, PaneFrame>,
@@ -207,6 +208,7 @@ impl PluginPane {
             kitty_interceptors: HashMap::new(),
             kitty_host_support: KittyHostSupport::Supported,
             grids: HashMap::new(),
+            grid_sizes: HashMap::new(),
             cursor_visibility: HashMap::new(),
             style,
             pane_frame_color_override: None,
@@ -664,42 +666,52 @@ impl Pane for PluginPane {
         self.handle_plugin_bytes_for_all_clients(format!("{contents}\n\r").into_bytes());
     }
     fn cursor_coordinates(&self, client_id: Option<ClientId>) -> Option<(usize, usize, bool)> {
-        let own_content_columns = self.get_content_columns();
-        let own_content_rows = self.get_content_rows();
         let Offset { top, left, .. } = self.content_offset;
         let top = top + self.content_header_rows();
-        if client_id.is_some_and(|client| {
-            self.pane_tabs.as_ref().is_some_and(|tabs| {
-                tabs.bar_focused.contains(&client)
-                    || tabs.tabs[tabs.active].plugin_id != Some(self.pid)
-            })
-        }) {
-            return None;
+        let (x, y) = self.content_cursor(client_id?)?;
+        // plugins always show cursor when position is set
+        (x < self.get_content_columns() && y < self.get_content_rows()).then_some((
+            x + left,
+            y + top,
+            true,
+        ))
+    }
+    fn set_client_grid_size(&mut self, client: ClientId, size: Option<(usize, usize)>) -> bool {
+        if self.grid_sizes.get(&client).copied() == size {
+            return false;
         }
-        if let Some((x, y)) = client_id
-            .and_then(|client_id| self.grids.get(&client_id))
-            .and_then(|grid| grid.text_selection_cursor())
-        {
-            // a keyboard selection puts the cursor on the end being moved, so that swapping the
-            // ends is visible here too
-            if x >= own_content_columns || y >= own_content_rows {
-                return None;
-            }
-            return Some((x + left, y + top, true));
+        match size {
+            Some(size) => self.grid_sizes.insert(client, size),
+            None => self.grid_sizes.remove(&client),
+        };
+        let (columns, rows) = self.client_logical_size(client);
+        if let Some(grid) = self.grids.get_mut(&client) {
+            grid.change_size(rows, columns);
+            grid.render_full_viewport();
+            self.should_render.insert(client, true);
         }
-        if let Some(coordinates) =
-            client_id.and_then(|client_id| self.cursor_visibility.get(&client_id))
-        {
-            coordinates.and_then(|(x, y)| {
-                if x >= own_content_columns || y >= own_content_rows {
-                    None
-                } else {
-                    Some((x + left, y + top, true)) // plugins always show cursor when position is set
-                }
-            })
-        } else {
-            None
-        }
+        true
+    }
+    fn client_grid_size(&self, client: ClientId) -> Option<(usize, usize)> {
+        self.grid_sizes.get(&client).copied()
+    }
+    fn clients_with_grid_size(&self) -> Vec<ClientId> {
+        self.grid_sizes.keys().copied().collect()
+    }
+    fn client_grid_has_images(&self, client: ClientId) -> bool {
+        self.grids.get(&client).is_some_and(Grid::has_images)
+    }
+    fn client_grid_cursor(&self, client: ClientId) -> Option<(usize, usize)> {
+        let (columns, rows) = self.client_grid_size(client)?;
+        self.content_cursor(client)
+            .filter(|(x, y)| *x < columns && *y < rows)
+    }
+    fn cropped_content_overlay(&self, client: ClientId) -> Vec<CharacterChunk> {
+        // The grid's own copy of the hint is on its last row, outside the crop.
+        self.client_grid_size(client)
+            .and_then(|_| self.retry_hint(self.get_content_columns(), self.get_content_rows()))
+            .into_iter()
+            .collect()
     }
     fn add_client(&mut self, client_id: ClientId) {
         if !self.grids.contains_key(&client_id) {
@@ -718,6 +730,7 @@ impl Pane for PluginPane {
         self.text_being_pasted.remove(&Some(client_id));
         self.end_client_loading_indication(client_id);
         self.grids.remove(&client_id);
+        self.grid_sizes.remove(&client_id);
         self.vte_parsers.remove(&client_id);
         self.kitty_interceptors.remove(&client_id);
         self.should_render.remove(&client_id);
@@ -781,8 +794,7 @@ impl Pane for PluginPane {
         }
         let content_x = self.get_content_x();
         let content_y = self.get_content_y();
-        let rows = self.get_content_rows();
-        let columns = self.get_content_columns();
+        let (columns, rows) = self.client_logical_size(client_id);
         let mut rendered = (vec![], None, vec![], vec![]);
         let selected_here = self
             .pane_tabs
@@ -811,30 +823,14 @@ impl Pane for PluginPane {
                 tabs,
                 view,
                 tabs.bar_focused.contains(&client_id),
-                columns,
+                self.get_content_columns(),
                 &self.style,
                 &self.pane_tab_titles,
             );
             rendered
                 .0
                 .push(CharacterChunk::new(characters, content_x, content_y - 1));
-            if selected_here
-                && rows > 0
-                && matches!(
-                    tabs.tabs[tabs.active].state,
-                    yinz_types::pane_tabs::PaneTabLoadState::Failed(_)
-                )
-            {
-                let mut hint: Vec<_> = "r: retry"
-                    .chars()
-                    .take(columns)
-                    .map(crate::panes::TerminalCharacter::new)
-                    .collect();
-                hint.resize(columns, EMPTY_TERMINAL_CHARACTER);
-                rendered
-                    .0
-                    .push(CharacterChunk::new(hint, content_x, content_y + rows - 1));
-            }
+            rendered.0.extend(self.retry_hint(columns, rows));
             if !selected_here && rows > 0 {
                 let text = match &tabs.tabs[tabs.active].state {
                     yinz_types::pane_tabs::PaneTabLoadState::Loading => "Loading…".to_owned(),
@@ -1008,7 +1004,10 @@ impl Pane for PluginPane {
             .copied()
             .flatten()
             .map(|(column, line)| Position::new(line as i32, column as u16))
-            .unwrap_or_else(|| Position::new(self.get_content_rows().saturating_sub(1) as i32, 0));
+            .unwrap_or_else(|| {
+                let (_, rows) = self.client_logical_size(client_id);
+                Position::new(rows.saturating_sub(1) as i32, 0)
+            });
         if self.supports_mouse_selection
             && let Some(grid) = self.grids.get_mut(&client_id)
         {
@@ -1361,11 +1360,63 @@ impl Pane for PluginPane {
 }
 
 impl PluginPane {
+    /// Where this client's cursor is in its content, wherever that content is shown.
+    fn content_cursor(&self, client: ClientId) -> Option<(usize, usize)> {
+        if self.pane_tabs.as_ref().is_some_and(|tabs| {
+            tabs.bar_focused.contains(&client) || tabs.tabs[tabs.active].plugin_id != Some(self.pid)
+        }) {
+            return None;
+        }
+        // a keyboard selection puts the cursor on the end being moved, so that swapping the
+        // ends is visible here too
+        self.grids
+            .get(&client)
+            .and_then(|grid| grid.text_selection_cursor())
+            .or_else(|| self.cursor_visibility.get(&client).copied().flatten())
+    }
+    /// The columns and rows of `client_id`'s content: its own, or the content rect's.
+    fn client_logical_size(&self, client_id: ClientId) -> (usize, usize) {
+        self.grid_sizes
+            .get(&client_id)
+            .copied()
+            .unwrap_or_else(|| (self.get_content_columns(), self.get_content_rows()))
+    }
+    /// The hint a failed pane tab shows on the last row of its content.
+    fn retry_hint(&self, columns: usize, rows: usize) -> Option<CharacterChunk> {
+        let tabs = self
+            .pane_tabs
+            .as_ref()
+            .filter(|_| self.tab_bar_rows() > 0)?;
+        let active = &tabs.tabs[tabs.active];
+        if active.plugin_id != Some(self.pid)
+            || rows == 0
+            || !matches!(
+                active.state,
+                yinz_types::pane_tabs::PaneTabLoadState::Failed(_)
+            )
+        {
+            return None;
+        }
+        let mut hint: Vec<_> = "r: retry"
+            .chars()
+            .take(columns)
+            .map(crate::panes::TerminalCharacter::new)
+            .collect();
+        hint.resize(columns, EMPTY_TERMINAL_CHARACTER);
+        Some(CharacterChunk::new(
+            hint,
+            self.get_content_x(),
+            self.get_content_y() + rows - 1,
+        ))
+    }
     fn resize_grids(&mut self) {
         let content_rows = self.get_content_rows();
         let content_columns = self.get_content_columns();
-        for grid in self.grids.values_mut() {
-            grid.change_size(content_rows, content_columns);
+        // A client's own size waits for the next render pass, which derives it again.
+        for (client, grid) in &mut self.grids {
+            if !self.grid_sizes.contains_key(client) {
+                grid.change_size(content_rows, content_columns);
+            }
         }
         self.set_should_render(true);
     }

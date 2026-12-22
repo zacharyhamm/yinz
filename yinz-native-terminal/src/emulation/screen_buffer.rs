@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use yinz_types::structured_render::{
-    CursorState, FrameView, ShiftEntry, WireCell, ATTR_FAST_BLINK, ATTR_SLOW_BLINK,
-    CURSOR_SHAPE_BEAM, CURSOR_SHAPE_DEFAULT, CURSOR_SHAPE_UNDERLINE, LINK_NONE,
+    ClusterRecord, CursorState, FrameView, PaneGrid, ShiftEntry, WireCell, ATTR_FAST_BLINK,
+    ATTR_SLOW_BLINK, CURSOR_SHAPE_BEAM, CURSOR_SHAPE_DEFAULT, CURSOR_SHAPE_UNDERLINE, LINK_NONE,
 };
 
 use crate::emulation::damage::Span;
@@ -428,28 +428,51 @@ impl ScreenBuffer {
         }
         let mut resolved: HashMap<u16, Option<Arc<str>>> = HashMap::new();
         for at in spans.into_iter().flatten() {
-            let cell = &mut self.cells[at];
-            if char::from_u32(cell.ch).is_some() {
-                continue;
-            }
-            let text = match cell.cluster_id() {
-                Some(id) => resolved
-                    .entry(id)
-                    .or_insert_with(|| record.get(id).map(Arc::from))
-                    .clone(),
-                None => None,
-            };
-            match text {
-                Some(text) => {
-                    let mut characters = text.chars();
-                    cell.ch = characters.next().unwrap_or(' ') as u32;
-                    if characters.next().is_some() {
-                        self.clusters.insert(at, text);
-                    }
-                },
-                None => cell.ch = ' ' as u32,
+            if let Some(text) = resolve_cluster(&mut self.cells[at], &record, &mut resolved) {
+                self.clusters.insert(at, text);
             }
         }
+    }
+
+    /// Show a pane's whole grid, whose cells name links from `links`. Returns the changed rows.
+    pub(super) fn show_grid(&mut self, grid: &PaneGrid, links: &ScreenBuffer) -> Vec<usize> {
+        let mut cells = grid.cells.clone();
+        let mut clusters = HashMap::new();
+        let mut resolved = HashMap::new();
+        self.links.clear();
+        for (at, cell) in cells.iter_mut().enumerate() {
+            if let Some(text) = resolve_cluster(cell, &grid.clusters, &mut resolved) {
+                clusters.insert(at, text);
+            }
+            if cell.link != LINK_NONE
+                && !self.links.contains_key(&cell.link)
+                && let Some(uri) = links.links.get(&cell.link)
+            {
+                self.links.insert(cell.link, uri.clone());
+            }
+        }
+        let cols = self.cols;
+        let mut changed: Vec<usize> = (0..self.rows)
+            .filter(|row| {
+                let span = row * cols..(row + 1) * cols;
+                cells.get(span.clone()) != self.cells.get(span.clone())
+                    || span
+                        .into_iter()
+                        .any(|at| clusters.get(&at) != self.clusters.get(&at))
+            })
+            .collect();
+        // The decoder checked that a grid has exactly its size in cells.
+        self.cells = cells;
+        self.clusters = clusters;
+        for row in &changed {
+            self.recount_blinking(*row);
+        }
+        let cursor = grid.cursor.unwrap_or_default();
+        if cursor != self.cursor {
+            changed.extend([self.cursor.y, cursor.y].map(usize::from));
+            self.cursor = cursor;
+        }
+        changed
     }
 
     fn recount_blinking(&mut self, row: usize) {
@@ -463,6 +486,28 @@ impl ScreenBuffer {
         self.blinking = self.blinking + counted - self.blinking_rows[row];
         self.blinking_rows[row] = counted;
     }
+}
+
+/// Replace a cell's cluster reference with the cluster's first character. Returns the whole text
+/// when it has more.
+fn resolve_cluster(
+    cell: &mut WireCell,
+    record: &ClusterRecord,
+    resolved: &mut HashMap<u16, Option<Arc<str>>>,
+) -> Option<Arc<str>> {
+    if char::from_u32(cell.ch).is_some() {
+        return None;
+    }
+    let text = cell.cluster_id().and_then(|id| {
+        resolved
+            .entry(id)
+            .or_insert_with(|| record.get(id).map(Arc::from))
+            .clone()
+    });
+    let mut characters = text.as_deref().unwrap_or_default().chars();
+    cell.ch = characters.next().unwrap_or(' ') as u32;
+    let longer = characters.next().is_some();
+    text.filter(|_| longer)
 }
 
 #[cfg(test)]

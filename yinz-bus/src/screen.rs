@@ -458,7 +458,6 @@ pub enum ScreenInstruction {
     RequestRepaint(ClientId),
     RecomputeTabSize(ClientId, Size),
     TerminalPixelDimensions(ClientId, PixelDimensions),
-    /// The first-row columns the client's display cutout hides, if any.
     PaneMetrics(ClientId, yinz_types::structured_render::PaneMetrics),
     PaneMouse(ClientId, yinz_types::structured_render::PaneMouse),
     /// One viewer asks to size a shell by its compact cell, or stops asking. Nothing in
@@ -468,6 +467,9 @@ pub enum ScreenInstruction {
         pane_id: PaneId,
         compact: bool,
     },
+    /// The text size a native window wants for the pane it has focused.
+    PaneTextSize(ClientId, yinz_types::structured_render::PaneTextSize),
+    /// The first-row columns the client's display cutout hides, if any.
     TopRowCutout(ClientId, Option<yinz_types::data::CutoutColumns>),
     TerminalBackgroundColor(ClientId, String),
     TerminalForegroundColor(ClientId, String),

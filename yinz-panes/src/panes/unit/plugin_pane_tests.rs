@@ -1106,3 +1106,155 @@ fn plugin_pointer_delivery_receiver_lifecycle() {
         pane.send_mouse(mouse, client).unwrap();
     }
 }
+
+/// The first client's grid is 20 by 10 cells while the pane's content rect stays 10 by 5.
+fn compact_pane(offset: Offset) -> PluginPane {
+    let mut pane = test_plugin_pane(5 + offset.top, 10 + offset.left, offset);
+    for client in [ClientId::new(1), ClientId::new(2)] {
+        pane.add_client(client);
+    }
+    assert!(pane.set_client_grid_size(ClientId::new(1), Some((20, 10))));
+    assert!(!pane.set_client_grid_size(ClientId::new(1), Some((20, 10))));
+    pane
+}
+
+#[test]
+fn compact_pane_size_belongs_to_one_client() {
+    let mut pane = compact_pane(Offset::default());
+    let (compact, normal) = (ClientId::new(1), ClientId::new(2));
+    let lines = "0123456789abcdefghij\r\n".repeat(9) + "0123456789abcdefghij";
+    for client in [compact, normal] {
+        plugin_frame(&mut pane, client, format!("\x1b[?7l{lines}").as_bytes());
+    }
+    assert_eq!(screen_of(&pane, compact).lines().count(), 10);
+    assert!(screen_of(&pane, compact).ends_with("abcdefghij"));
+    assert_eq!(screen_of(&pane, normal).lines().count(), 5);
+    assert_eq!(pane.clients_with_grid_size(), [compact]);
+    // A client that attaches while it has a size gets a grid of that size.
+    pane.remove_client(compact);
+    assert_eq!(pane.client_grid_size(compact), None);
+    pane.set_client_grid_size(compact, Some((20, 10)));
+    pane.add_client(compact);
+    plugin_frame(&mut pane, compact, lines.as_bytes());
+    assert_eq!(screen_of(&pane, compact).lines().count(), 10);
+    assert!(pane.set_client_grid_size(compact, None));
+    assert_eq!(pane.client_grid_size(compact), None);
+    plugin_frame(&mut pane, compact, b"\x1b[2J\x1b[5;10HZ");
+    assert_eq!(screen_of(&pane, compact).lines().count(), 5);
+}
+
+#[test]
+fn compact_pane_outer_cursor_stays_inside_the_content_rect() {
+    let mut pane = compact_pane(Offset {
+        top: 1,
+        left: 1,
+        ..Default::default()
+    });
+    let client = ClientId::new(1);
+    pane.set_mouse_selection_support(true);
+    for (at, inside) in [
+        ((9, 4), true),
+        ((10, 4), false),
+        ((9, 5), false),
+        ((19, 9), false),
+    ] {
+        pane.show_cursor(client, Some(at));
+        let outer = inside.then_some((at.0 + 1, at.1 + 1, true));
+        assert_eq!(pane.cursor_coordinates(Some(client)), outer, "{at:?}");
+        assert_eq!(pane.client_grid_cursor(client), Some(at));
+        // The end of a keyboard selection is a cursor too.
+        plugin_frame(&mut pane, client, b"\x1b[2J\x1b[5;1H0123456789abcdefghij");
+        pane.start_text_selection(client);
+        assert_eq!(pane.cursor_coordinates(Some(client)), outer, "{at:?}");
+        assert_eq!(pane.client_grid_cursor(client), Some(at));
+        pane.finish_text_selection(client);
+    }
+    pane.show_cursor(client, Some((20, 9)));
+    assert_eq!(pane.client_grid_cursor(client), None);
+    // Another client has no grid of its own to put a cursor in.
+    pane.show_cursor(ClientId::new(2), Some((3, 3)));
+    assert_eq!(pane.client_grid_cursor(ClientId::new(2)), None);
+}
+
+#[test]
+fn compact_pane_keyboard_selection_starts_on_its_last_row() {
+    let mut pane = compact_pane(Offset::default());
+    pane.set_mouse_selection_support(true);
+    for (client, row) in [(ClientId::new(1), 9), (ClientId::new(2), 4)] {
+        plugin_frame(&mut pane, client, b"text");
+        pane.start_text_selection(client);
+        let grid = pane.grids.get(&client).unwrap();
+        assert_eq!(grid.text_selection_cursor(), Some((0, row)));
+    }
+}
+
+#[test]
+fn compact_pane_tab_states_fill_the_logical_size() {
+    use yinz_types::pane_tabs::*;
+    let mut pane = compact_pane(Offset::default());
+    let client = ClientId::new(1);
+    let pid = PluginId::new(1);
+    let tabs = |active: usize, state: PaneTabLoadState| {
+        let tab = |plugin_id, state| PaneTabInfo {
+            descriptor: PaneTabDescriptor {
+                label: "Tab".into(),
+                location: "yinz:fixture-plugin-for-tests".into(),
+                initial_cwd: None,
+                configuration: Default::default(),
+                metadata: Default::default(),
+            },
+            plugin_id,
+            terminal_id: None,
+            state,
+        };
+        PaneTabsInfo {
+            overlay_group: false,
+            id: PaneTabsId(1),
+            pane_id: PaneId::Plugin(pid),
+            bar_focused: vec![],
+            active,
+            tabs: vec![
+                tab(Some(pid), state.clone()),
+                tab(None, PaneTabLoadState::Loading),
+            ],
+        }
+    };
+    let rows = |pane: &mut PluginPane| {
+        pane.set_should_render(true);
+        let content = (pane.get_content_x(), pane.get_content_y());
+        let (chunks, ..) = pane.render(Some(client)).unwrap().unwrap();
+        chunks
+            .into_iter()
+            .filter(|chunk| chunk.y >= content.1)
+            .map(|chunk| {
+                let text: String = chunk
+                    .terminal_characters
+                    .iter()
+                    .map(|c| c.character)
+                    .collect();
+                (chunk.y - content.1, text)
+            })
+            .collect::<Vec<_>>()
+    };
+    pane.set_pane_tabs(Some(tabs(0, PaneTabLoadState::Failed("broken".into()))));
+    pane.set_client_grid_size(client, Some((20, 8)));
+    plugin_frame(&mut pane, client, b"content");
+    let failed = rows(&mut pane);
+    assert_eq!(failed.last(), Some(&(7, format!("{:20}", "r: retry"))));
+    // The frame shows fewer rows, and gets its own copy of the hint on the last of them.
+    let overlay = pane.cropped_content_overlay(client);
+    assert_eq!(overlay.len(), 1);
+    assert_eq!(
+        overlay[0].y,
+        pane.get_content_y() + pane.get_content_rows() - 1
+    );
+    assert_eq!(overlay[0].terminal_characters.len(), 10);
+    assert!(pane.cropped_content_overlay(ClientId::new(2)).is_empty());
+
+    pane.set_pane_tabs(Some(tabs(1, PaneTabLoadState::Ready)));
+    let mut loading = rows(&mut pane);
+    assert_eq!(loading.pop(), Some((0, "Loading…".into())));
+    // It is drawn over a blank screen of the logical size.
+    let blank: Vec<_> = (0..8).map(|row| (row, " ".repeat(20))).collect();
+    assert_eq!(loading, blank);
+}

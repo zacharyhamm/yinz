@@ -550,6 +550,7 @@ mod scene {
                 },
                 (0..2)
                     .map(|index| yinz_terminal::output::NativePaneScroll {
+                        header_rows: 0,
                         pane: PaneId::Terminal(TerminalId::new(index)),
                         supervisor: None,
                         state: None,
@@ -845,6 +846,7 @@ mod shifts {
                     }],
                 };
                 let scroll = vec![NativePaneScroll {
+                    header_rows: 0,
                     pane: yinz_terminal::panes::PaneId::Terminal(
                         yinz_types::internal_ids::TerminalId::new(1),
                     ),
@@ -1178,6 +1180,7 @@ mod shifts {
                 }],
             },
             vec![NativePaneScroll {
+                header_rows: 0,
                 pane: yinz_terminal::panes::PaneId::Terminal(
                     yinz_types::internal_ids::TerminalId::new(1),
                 ),

@@ -8,6 +8,8 @@ use yinz_types::update_client::{
     ClientReply, ClientRequest, ParticipantRequest as Work, Request, SourceArtifact,
 };
 
+mod compact_panes;
+
 type Outcome = Result<ClientReply, String>;
 
 struct Peer {
@@ -977,6 +979,7 @@ fn supervised_frame(agreement: yinz_types::render_negotiation::Agreement) -> Vec
             }],
         },
         vec![NativePaneScroll {
+            header_rows: 0,
             pane: PaneId::Terminal(TerminalId::new(4)),
             supervisor: Some(*b"012345abcdef"),
             state: None,
@@ -2576,6 +2579,11 @@ fn pane_grid_motion_distinguishes_compact_hits_and_revokes_fallback() {
     assert!(press.event.left && !press.event.right);
     assert_eq!(app.buttons, (true, true, false));
     point_at_pixel(&mut app, 6., 16.);
+    let ClientToServerMsg::PaneMouse(drag) = peer.receive() else {
+        panic!("expected held motion in padding")
+    };
+    assert_eq!(drag.event.event_type, MouseEventType::Motion);
+    assert_eq!((drag.token, drag.dy), (7, 16));
     left_button(&mut app, ElementState::Released);
     let ClientToServerMsg::PaneMouse(release) = peer.receive() else {
         panic!("expected bound release in padding")

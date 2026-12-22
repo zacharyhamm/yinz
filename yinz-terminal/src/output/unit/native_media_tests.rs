@@ -395,6 +395,7 @@ mod budget {
                     },
                     (1..=3)
                         .map(|id| NativePaneScroll {
+                            header_rows: 0,
                             pane: pane(id),
                             supervisor: None,
                             state: None,
@@ -1452,6 +1453,7 @@ fn pane_grid_frame_pressure_revokes_and_recovers_once() {
     };
     let id = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1));
     let scroll = [NativePaneScroll {
+        header_rows: 0,
         pane: id,
         state: None,
         supervisor: None,
@@ -1466,8 +1468,14 @@ fn pane_grid_frame_pressure_revokes_and_recovers_once() {
         builder.sideband_mut().resize(limit - room, 42);
         let mut bytes = builder.finish();
         s.grid.source(&geometry, &scroll, size, None);
-        s.grid.visible = vec![id];
-        s.grid.write(&mut bytes, Some(&geometry), s.seq, false);
+        s.grid.visible = vec![(id, 0)];
+        s.grid.write(
+            &mut bytes,
+            Some(&geometry),
+            s.seq,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
         assert!(bytes.len() + 128 < limit);
         let view = decode(&bytes).unwrap();
         assert_eq!(view.sideband().len(), limit - room);
@@ -1486,8 +1494,18 @@ fn pane_grid_frame_pressure_revokes_and_recovers_once() {
             height: 20
         })
     ));
+    // The compact grid of 80 by 24 normal cells.
+    let grid_size = (106, 30);
+    state.grid.panes.insert(
+        id,
+        pane_grid::RetainedGrid {
+            size: grid_size,
+            cells: vec![WireCell::BLANK; 3180],
+            ..Default::default()
+        },
+    );
     let full = render(&mut state, limit).unwrap();
-    assert_eq!(full.panes[0].cells.len(), 1920);
+    assert_eq!(full.panes[0].cells.len(), 3180);
     let bound = render(&mut state, 2048).unwrap();
     assert_eq!(bound.panes[0].size, (0, 0));
     assert_ne!(bound.metrics.epoch, full.metrics.epoch);
@@ -1499,99 +1517,7 @@ fn pane_grid_frame_pressure_revokes_and_recovers_once() {
     assert!(!state.retry_grid(4));
     let recovered = render(&mut state, limit).unwrap();
     assert_ne!(bound.metrics.epoch, recovered.metrics.epoch);
-    assert_eq!(recovered.panes[0].cells.len(), 1920);
-}
-
-#[test]
-fn pane_grid_shift_reinterns_clusters_and_cursor_only_replaces() {
-    let geometry = GeometryRecord {
-        panes: vec![PaneRect {
-            cols: 4,
-            rows: 2,
-            ..Default::default()
-        }],
-    };
-    let id = PaneId::Plugin(yinz_types::internal_ids::PluginId::new(1));
-    let mut s = NativeRenderState::default();
-    s.agreement.features |= caps::PANE_GRIDS;
-    s.grid.source(
-        &geometry,
-        &[NativePaneScroll {
-            pane: id,
-            state: None,
-            supervisor: None,
-        }],
-        Size { cols: 4, rows: 2 },
-        None,
-    );
-    s.grid.visible = vec![id];
-    for seq in 1..=4 {
-        let mut b = FrameBuilder::new(4, 2, seq);
-        b.push_geometry(&geometry);
-        b.set_full_repaint(seq <= 2);
-        if seq == 2 {
-            let ch = b.cluster("e\u{301}").unwrap();
-            b.push_row(
-                1,
-                0,
-                &[WireCell {
-                    ch,
-                    link: 2,
-                    ..WireCell::BLANK
-                }],
-            );
-            b.push_links(&LinkRecord {
-                entries: vec![LinkEntry {
-                    id: 2,
-                    uri: "test".into(),
-                }],
-            });
-        }
-        if seq == 3 {
-            b.push_shifts(&ShiftRecord {
-                entries: vec![ShiftEntry {
-                    x: 0,
-                    y: 0,
-                    cols: 4,
-                    rows: 2,
-                    lines: 1,
-                }],
-            });
-        }
-        if seq == 4 {
-            b.set_cursor(CursorState {
-                x: 2,
-                y: 0,
-                visible: true,
-                shape: CURSOR_SHAPE_BEAM,
-            })
-        }
-        let mut frame = b.finish();
-        s.grid.write(&mut frame, Some(&geometry), seq, false);
-        let grids = decode(&frame).unwrap().pane_grids.unwrap();
-        if seq == 1 {
-            assert!(s.accept_metrics(
-                PaneMetrics {
-                    epoch: 1,
-                    revision: 1,
-                    normal: (8, 20),
-                    compact: (6, 16)
-                },
-                Some(SizeInPixels {
-                    width: 8,
-                    height: 20
-                })
-            ));
-        } else {
-            let p = &grids.panes[0];
-            let cell = p.cells[if seq == 2 { 4 } else { 0 }];
-            assert_eq!(cell.text(&p.clusters), "e\u{301}");
-            assert_eq!(cell.link, 2);
-            if seq == 4 {
-                assert_eq!(p.cursor.unwrap().x, 2)
-            }
-        }
-    }
+    assert_eq!(recovered.panes[0].cells.len(), 3180);
 }
 
 #[test]
@@ -1611,6 +1537,7 @@ fn pane_grid_supplied_compact_content_uses_the_live_target_and_padding_checks() 
     };
     let id = PaneId::Plugin(yinz_types::internal_ids::PluginId::new(1));
     let scroll = [NativePaneScroll {
+        header_rows: 0,
         pane: id,
         state: None,
         supervisor: None,
@@ -1619,12 +1546,16 @@ fn pane_grid_supplied_compact_content_uses_the_live_target_and_padding_checks() 
     state.agreement.features |= caps::PANE_GRIDS;
     state.size = Some(size);
     state.grid.source(&geometry, &scroll, size, None);
-    state.grid.visible = vec![id];
+    state.grid.visible = vec![(id, 0)];
     let mut first = FrameBuilder::new(2, 1, 1);
     first.push_geometry(&geometry);
-    state
-        .grid
-        .write(&mut first.finish(), Some(&geometry), 1, false);
+    state.grid.write(
+        &mut first.finish(),
+        Some(&geometry),
+        1,
+        &HashSet::new(),
+        &HashSet::new(),
+    );
     let metrics = PaneMetrics {
         epoch: 1,
         revision: 1,
@@ -1650,7 +1581,7 @@ fn pane_grid_supplied_compact_content_uses_the_live_target_and_padding_checks() 
         None,
         2,
         false,
-        false,
+        BTreeSet::new(),
     );
     let grids = decode(&frame).unwrap().pane_grids.unwrap();
     let hit = |x, dx| {
@@ -1663,6 +1594,7 @@ fn pane_grid_supplied_compact_content_uses_the_live_target_and_padding_checks() 
                 dy: 0,
                 event: MouseEvent::new_left_press_event(Position::new(0, x)),
             },
+            None,
             &geometry,
             &scroll,
             size,
@@ -1670,7 +1602,74 @@ fn pane_grid_supplied_compact_content_uses_the_live_target_and_padding_checks() 
             cell,
         )
     };
-    assert_eq!(hit(0, 5).unwrap().local, Some((0, 0)));
-    assert_eq!(hit(0, 6).unwrap().local, Some((1, 0)));
+    assert_eq!(hit(0, 5).unwrap().local, Some((id, Position::new(0, 0))));
+    assert_eq!(hit(0, 6).unwrap().local, Some((id, Position::new(0, 1))));
     assert!(hit(1, 4).is_none());
+}
+
+#[test]
+fn compact_pane_images_fall_back_for_their_own_pane() {
+    let rect = |x| PaneRect {
+        x,
+        cols: 4,
+        rows: 1,
+        ..Default::default()
+    };
+    let geometry = GeometryRecord {
+        panes: vec![rect(0), rect(4)],
+    };
+    let ids = [1, 2].map(|id| PaneId::Plugin(yinz_types::internal_ids::PluginId::new(id)));
+    let scroll = ids.map(|pane| NativePaneScroll {
+        pane,
+        header_rows: 0,
+        state: None,
+        supervisor: None,
+    });
+    let size = Size { cols: 8, rows: 1 };
+    let mut state = NativeRenderState::default();
+    state.agreement.features |= caps::PANE_GRIDS;
+    let write = |state: &mut NativeRenderState, seq, images: &[PaneId]| {
+        state.grid.source(&geometry, &scroll, size, None);
+        state.grid.visible = ids.map(|id| (id, 0)).to_vec();
+        let mut builder = FrameBuilder::new(8, 1, seq);
+        builder.push_geometry(&geometry);
+        let mut frame = builder.finish();
+        state.grid.write(
+            &mut frame,
+            Some(&geometry),
+            seq,
+            &images.iter().copied().collect(),
+            &HashSet::new(),
+        );
+        decode(&frame).unwrap().pane_grids.unwrap().panes
+    };
+    write(&mut state, 1, &[]);
+    let cell = SizeInPixels {
+        width: 8,
+        height: 16,
+    };
+    let metrics = PaneMetrics {
+        epoch: 1,
+        revision: 1,
+        normal: (8, 16),
+        compact: (4, 8),
+    };
+    assert!(state.accept_metrics(metrics, Some(cell)));
+    for id in ids {
+        state.grid.panes.insert(
+            id,
+            pane_grid::RetainedGrid {
+                size: (8, 2),
+                cells: vec![WireCell::BLANK; 16],
+                ..Default::default()
+            },
+        );
+    }
+    let sized = |panes: Vec<PaneGrid>| panes.iter().map(|pane| pane.size).collect::<Vec<_>>();
+    assert_eq!(sized(write(&mut state, 2, &[])), [(8, 2), (8, 2)]);
+    assert_eq!(sized(write(&mut state, 3, &ids[..1])), [(0, 0), (8, 2)]);
+    // An image is not a missing grid: no repaint would bring the grid back.
+    state.acknowledge(3);
+    assert!(!state.retry_grid(3));
+    assert_eq!(sized(write(&mut state, 4, &[])), [(8, 2), (8, 2)]);
 }

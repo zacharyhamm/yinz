@@ -1525,9 +1525,9 @@ in base cells gave these measurements after frame insets. macOS uses
 The last compact cell had visible mask coverage and mapped back to itself.
 The neighboring text and divider stayed fixed. Returning to scale 1 restored
 the original pixels and hits. The feasibility tests use synthetic pane grids.
-The live server sends normal-size content. Compact transport and hit testing
-can also consume a supplied compact grid. Pan and mixed-size GPU drawing
-remain separate work.
+The section on compact panes below describes how a pane's own grid is sent, drawn
+and hit. A shell can be sized by a compact cell in the server. Showing that grid
+to a viewer, and panning it, remain separate work.
 
 Keep frames, dividers and overlays in base cells. Bound effective raster
 sizes to 4–512 px. Use `derive_metrics`, which rounds the M advance and
@@ -1539,12 +1539,9 @@ unsupported image or overlay intersections. If no whole cell fits, skip
 drawing and hits.
 
 Each scene can use its own `GlyphCache` with its own shaping and raster
-entries. The test translates and clips glyph masks on the CPU. The GPU
-renderer currently has one mask and color atlas pair. For mixed-size drawing,
-allow pane batches with a pixel origin, a scissor intersecting occupied
-cells with content, and atlas bindings matching the effective font and
-size. Raster keys alone omit size. Rebuild affected caches and invalidate
-retained rows, clips and hit geometry when metrics change.
+entries. The feasibility test translates and clips glyph masks on the CPU. The
+GPU renderer has a second mask and color atlas pair for compact panes, because
+raster keys alone omit size.
 
 #### Negotiated pane grids (#924)
 
@@ -1556,24 +1553,98 @@ headless or recording clients continue with the outer grid alone.
 Record 14 carries a geometry epoch, metric revision and measured normal
 and compact pixel sizes. Revision zero means the window has yet to report
 measurements. Each entry corresponds to the same index in this frame's
-geometry. Its opaque token identifies a pane on this attachment. Zero
-identifies a screen popup or a mouse target outside panes. Changed panes
-carry complete rows of WireCells, a pane cluster table, frame link IDs,
-the selected size, dimensions and an optional local cursor. Nonzero
-dimensions without cells reuse a base in the same epoch. Zero dimensions
-discard that base and keep outer routing.
+geometry. Its opaque token identifies a pane on this attachment and stays the
+same while the pane exists, whatever its size, focus or grid. Zero identifies a
+screen popup or a mouse target outside panes.
+
+Only a pane with its own compact grid carries cells. Every other pane has a
+token-only entry with zero dimensions: the frame's cells are its content. An
+entry with a grid has the dimensions, an optional cursor in the grid's own
+cells, and either complete rows of WireCells with a pane cluster table and frame
+link IDs or no cells. Nonzero dimensions without cells reuse the grid the window
+already has in the same epoch. An entry also has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| Flag 1 | The grid has compact cells |
+| Flag 2 | This client can choose the pane's text size |
+| Header rows | Rows at the top of the pane's content (a subtitle or pane tab bar) that belong to the frame. The grid starts below them |
+
+A decoder rejects unknown flags, a popup with either flag, and a grid whose
+dimensions do not match the capacity of the pane's rectangle below its header.
+Geometry is clipped to the window, so a grid sized for an unclipped rectangle is
+an error.
 
 Each axis is limited to 4096. A record can describe 4096 rectangles,
 524288 cells and 1 MiB of cluster data, within a 16 MiB record limit.
 The server keeps the outer frame intact and reserves 1 KiB of the 64 MiB
-IPC limit for framing. Overlay, image or budget fallback can leave only
-the target roster. Without a binding, the window suppresses mouse input
-until a fresh roster arrives. A budget miss permits one ACK-driven repaint.
+IPC limit for framing. Without a binding, the window suppresses mouse input
+until a fresh roster arrives. A pane whose cells are missing or miss the budget
+is sent token-only and permits one ACK-driven repaint.
 
 A negotiated mouse message carries the outer event, pixel offsets,
 epoch, revision and target token. Screen checks the live layout before
 notifying plugins of the original outer action. Only pane delivery uses
 the selected cell size. A stale event is discarded without a legacy retry.
+A press needs a cell: pixels past the last whole compact cell belong to the pane
+but hit nothing. A drag or release goes to the pane that holds the press, at the
+row and column the pointer projects to, which can be outside the grid.
+
+#### Compact panes (#928)
+
+A window can show one pane with smaller text while its frame, the other panes and
+every other client stay as they are. No pane kind supports this yet: a shell, whose
+grid every viewer shares, needs pan first (#923), and plugins need per-client layout
+(#925). Until then no entry has flag 2, and the shortcut below zooms the window.
+
+**Choosing.** `PaneTextSize` (Normal, Compact or Reset) applies to the pane the
+client has focused when the server reaches the message, in order with its keys and
+clicks. The server ignores it while the command palette or a permission modal has
+the keyboard, for floating and overlay panes, and for unsupported panes. The choice
+is kept per attachment and pane until the pane closes, the client resets it, or
+the attachment ends. The window keeps no copy.
+
+Ctrl+Alt+Shift, or Command+Option, with minus, plus or zero sends Compact, Normal
+or Reset when the focused pane has flag 2. Otherwise the same keys zoom the window,
+as they do without Alt.
+
+**Sizing.** `Tab::sync_pane_grids` is the only place that gives a pane its own grid
+or takes it away. It derives the answer in every render pass, after the pass's
+layout changes. A pane has a compact grid while all of these hold, and the grid of
+its content rectangle otherwise:
+
+- the client is connected to the pane's tab and has it on screen;
+- the client agreed to pane grids, reported measurements whose compact cell
+  is smaller than its normal one, and has a known window size;
+- the client chose Compact and the pane supports it;
+- the pane is tiled and its content is drawn (not suppressed, behind a fullscreen
+  neighbour, a collapsed stack member or an inactive pane tab);
+- its content has no Kitty, placeholder or Sixel images;
+- the window shows all of its content;
+- the window's grids fit the 524288 cell budget, in pane order.
+
+A state that ends a condition needs no reset of its own, only a render pass.
+Detaching and switching tabs run the same rule at once, because no later pass draws
+that tab for the client.
+
+**The frame.** The frame always has complete cells for the pane: the top left part
+of the compact grid that fits, without splitting a wide character. Other clients,
+watchers and ANSI output use only this. The frame's cursor is hidden when the pane's
+cursor is outside that part, and the pane's entry has the cursor in either case. A
+change confined to rows or columns outside it still sends a frame.
+
+**Drawing.** The window draws the frame without the cells a compact grid replaces,
+then each grid from its own glyph cache, in paint order. A scissor keeps a grid
+inside the pane's content, below its header rows and outside every popup and pane
+above it. Popups do not end a compact grid. Remaining pixels at the right and
+bottom edge are padding in the edge cells' background. When a grid goes away or the
+window's cell measurements change, its cells, selection and cursor go with it and
+the frame's cells show until the next grid arrives.
+
+**Input.** The pointer, links, local selection and copy use the cells that are
+drawn: the compact grid inside it, the frame's cells for headers, borders and
+popups. A local selection stays in the grid it started in and survives frames that
+do not end that grid, such as a toast's.
 
 #### Shared geometry and input
 

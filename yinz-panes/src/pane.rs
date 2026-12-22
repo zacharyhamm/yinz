@@ -613,6 +613,33 @@ pub trait Pane: TiledGridPane {
     /// bounds) so that the host terminal can position the cursor for IME even
     /// when the app has hidden it. The bool is true when the cursor is visible.
     fn cursor_coordinates(&self, client_id: Option<ClientId>) -> Option<(usize, usize, bool)>;
+    /// Give `client`'s content its own logical columns and rows, independent of the content
+    /// rect, or return it to that rect with `None`. Returns whether the size changed. Only
+    /// `Tab::sync_pane_grids` calls this: it derives the size in every render pass.
+    fn set_client_grid_size(&mut self, _client: ClientId, _size: Option<(usize, usize)>) -> bool {
+        false
+    }
+    /// The size `set_client_grid_size` gave this client, if any.
+    fn client_grid_size(&self, _client: ClientId) -> Option<(usize, usize)> {
+        None
+    }
+    /// Every client whose content has its own size.
+    fn clients_with_grid_size(&self) -> Vec<ClientId> {
+        vec![]
+    }
+    /// Whether this client's content holds images, which only the outer grid can place.
+    fn client_grid_has_images(&self, _client: ClientId) -> bool {
+        false
+    }
+    /// The cursor within this client's own logical grid. `cursor_coordinates` instead keeps
+    /// to the content rect, and has no position for a cursor beyond it.
+    fn client_grid_cursor(&self, _client: ClientId) -> Option<(usize, usize)> {
+        None
+    }
+    /// Chunks that replace part of the content rect's crop of an independent grid.
+    fn cropped_content_overlay(&self, _client: ClientId) -> Vec<CharacterChunk> {
+        vec![]
+    }
     fn is_mid_frame(&self) -> bool {
         false
     }

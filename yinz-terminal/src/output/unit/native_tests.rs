@@ -16,6 +16,7 @@ fn set_image_pane(output: &mut Output, client: ClientId, pane: PaneId, cols: u16
             }],
         },
         vec![NativePaneScroll {
+            header_rows: 0,
             pane,
             supervisor: None,
             state: None,
@@ -2056,11 +2057,13 @@ mod scroll_hints {
             geometry,
             vec![
                 NativePaneScroll {
+                    header_rows: 0,
                     pane: pane(1),
                     supervisor: None,
                     state: None,
                 },
                 NativePaneScroll {
+                    header_rows: 0,
                     pane: pane(2),
                     supervisor: None,
                     state: Some((offset, epoch)),
@@ -2189,11 +2192,13 @@ fn native_resume_pane_association_tracks_clipped_geometry_and_negotiation() {
             },
             vec![
                 NativePaneScroll {
+                    header_rows: 0,
                     pane: PaneId::Terminal(TerminalId::new(3)),
                     supervisor: Some(*b"aaaaaaaaaaaa"),
                     state: None,
                 },
                 NativePaneScroll {
+                    header_rows: 0,
                     pane: PaneId::Terminal(visible),
                     supervisor: Some(supervisor),
                     state: None,
@@ -2412,69 +2417,9 @@ fn pane_grid_roster_tracks_replacement_partial_writes_and_reuse() {
     assert!(state.accept_metrics(report, cell));
     assert!(!state.accept_metrics(report, cell));
     let first = render(&mut states, 2, 0, Some('A'));
-    assert_eq!(first.panes[0].cells.len(), 4);
+    // A pane at normal size is drawn from the frame's own cells.
+    assert_eq!(first.panes[0].size, (0, 0));
     let second = render(&mut states, 2, 1, Some('B'));
-    assert_eq!(second.metrics, first.metrics);
-    assert_eq!(
-        second.panes[0]
-            .cells
-            .iter()
-            .map(WireCell::character)
-            .collect::<String>(),
-        "AB  "
-    );
-    let unchanged = render(&mut states, 2, 1, None);
-    assert_eq!(unchanged.panes[0].size, (4, 1));
-    assert!(unchanged.panes[0].cells.is_empty());
-}
-
-#[test]
-fn pane_grid_replacement_alone_can_fill_the_frame_window() {
-    use yinz_types::{render_negotiation as caps, structured_render::PaneMetrics};
-    let client = ClientId::new(1);
-    let mut state = NativeRenderState::default();
-    state.agreement.features |= caps::PANE_GRIDS;
-    let mut states = HashMap::from([(client, state)]);
-    let render = |states: &mut HashMap<ClientId, NativeRenderState>| {
-        let mut output = Output::default();
-        set_image_pane(
-            &mut output,
-            client,
-            PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1)),
-            80,
-            24,
-        );
-        output.client_character_chunks.insert(client, vec![]);
-        output
-            .serialize_native(states, &HashMap::new(), &HashMap::new())
-            .remove(&client)
-            .unwrap()
-    };
-    let first = render(&mut states);
-    let view = decode(&first).unwrap();
-    let state = states.get_mut(&client).unwrap();
-    assert!(!state.window_is_full());
-    state.acknowledge(view.header().seq);
-    assert!(state.accept_metrics(
-        PaneMetrics {
-            epoch: view.pane_grids.unwrap().metrics.epoch,
-            revision: 1,
-            normal: (8, 20),
-            compact: (6, 16),
-        },
-        Some(SizeInPixels {
-            width: 8,
-            height: 20
-        }),
-    ));
-    let replacement = render(&mut states);
-    let view = decode(&replacement).unwrap();
-    assert_eq!(
-        view.pane_grids.as_ref().unwrap().panes[0].cells.len(),
-        80 * 24
-    );
-    let state = states.get_mut(&client).unwrap();
-    assert!(state.window_is_full());
-    state.acknowledge(view.header().seq);
-    assert!(!state.window_is_full());
+    assert_eq!(second, first);
+    assert_ne!(first.panes[0].token, 0);
 }

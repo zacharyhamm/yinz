@@ -4,6 +4,7 @@ use crate::plugins::PluginInstruction;
 use super::{pane_tabs, CursorMemoKey, HostCursorState, Tab};
 use crate::output::CharacterChunk;
 use crate::output::Output;
+use crate::output::PaneGridInputs;
 use crate::panes::PaneId;
 use crate::panes::EMPTY_TERMINAL_CHARACTER;
 use crate::ui::damage::overlay_damage;
@@ -376,6 +377,8 @@ impl Tab {
             .collect();
 
         if connected_clients.is_empty() {
+            // A pane moved into a tab nobody views must not keep a size from its old one.
+            self.sync_pane_grids_for_pass(output, &connected_clients);
             return Ok(());
         }
         let translucent = self
@@ -410,6 +413,7 @@ impl Tab {
         if has_active_tiled_panes && self.stacked_pane_list_is_active() {
             self.groupify_all();
         }
+        self.sync_pane_grids_for_pass(output, &connected_clients);
         self.update_active_panes_in_pty_thread()
             .with_context(err_context)?;
 
@@ -754,6 +758,9 @@ impl Tab {
         client_id_override: Option<ClientId>,
     ) {
         for client_id in self.clients_in_frame(client_id_override) {
+            if client_id_override.is_none() {
+                self.submit_pane_grid_cursor(output, client_id);
+            }
             let memo_key = match client_id_override {
                 Some(_) => CursorMemoKey::Watchers(client_id),
                 None => CursorMemoKey::Client(client_id),
@@ -874,6 +881,115 @@ impl Tab {
                     self.hide_host_cursor(output, client_id, memo_key);
                 },
             }
+        }
+    }
+
+    /// Give the output the focused pane's cursor in its own grid. Whether the frame's cursor is
+    /// visible, or covered, does not matter here: the window clips this one itself.
+    fn submit_pane_grid_cursor(&self, output: &mut Output, client: ClientId) {
+        if self.active_terminal_is_mid_frame(client).unwrap_or(false) {
+            return;
+        }
+        if let Some(id) = self.get_active_pane_id(client)
+            && let Some(pane) = self.rendered_pane(id)
+            && let Some(cursor) = pane.client_grid_cursor(client)
+        {
+            output.set_pane_local_cursor(client, id, cursor, &pane.cursor_shape_csi());
+        }
+    }
+
+    /// Size every pane's own grid for `clients`, the only place that sets or clears it. The
+    /// size is derived from everything that makes a pane eligible, and a pane that is not
+    /// eligible gets the normal grid. States that end eligibility therefore need no reset of
+    /// their own; they only need a pass that runs this. A pane has its own grid while all of
+    /// these hold:
+    ///
+    /// - the client is connected to this tab;
+    /// - `inputs` has an entry for it: a native window that agreed to pane grids, with usable
+    ///   measurements and a known size;
+    /// - the client chose compact text for the pane, and policy allows it;
+    /// - the pane is tiled and its contents are drawn;
+    /// - its content holds no images;
+    /// - the client's window shows all of its content;
+    /// - the window's grids fit the wire's cell budget, counted in pane order.
+    ///
+    /// Returns the clients for which a size changed.
+    pub fn sync_pane_grids(
+        &mut self,
+        clients: &[ClientId],
+        inputs: &HashMap<ClientId, PaneGridInputs>,
+    ) -> Vec<ClientId> {
+        let mut resized = vec![];
+        for &client in clients {
+            let wanted = self.wanted_pane_grids(client, inputs);
+            let mut changed = false;
+            for id in self.get_all_pane_ids() {
+                let size = wanted
+                    .get(&id)
+                    .map(|size| (usize::from(size.0), usize::from(size.1)));
+                if let Some(pane) = self.get_pane_with_id_mut(id) {
+                    changed |= pane.set_client_grid_size(client, size);
+                }
+            }
+            if changed {
+                resized.push(client);
+            }
+        }
+        resized
+    }
+
+    fn wanted_pane_grids(
+        &self,
+        client: ClientId,
+        inputs: &HashMap<ClientId, PaneGridInputs>,
+    ) -> HashMap<PaneId, (u16, u16)> {
+        let Some(inputs) = inputs
+            .get(&client)
+            .filter(|inputs| !inputs.compact.is_empty() && self.has_connected_client(&client))
+        else {
+            return HashMap::new();
+        };
+        let drawn = self.tiled_panes.rendered_pane_ids();
+        let mut cells = yinz_types::structured_render::MAX_GRID_CELLS;
+        self.native_panes(client, false)
+            .filter(|(_, entry)| {
+                inputs.compact.contains(&entry.pane) && drawn.contains(&entry.pane)
+            })
+            .filter_map(|(rect, entry)| {
+                let pane = self.tiled_panes.get_pane(entry.pane)?;
+                if pane.client_grid_has_images(client) {
+                    return None;
+                }
+                let size = inputs.compact_size(&rect, pane.content_header_rows())?;
+                cells = cells.checked_sub(usize::from(size.0) * usize::from(size.1))?;
+                Some((entry.pane, size))
+            })
+            .collect()
+    }
+
+    /// Size the grids this pass can draw or left behind, after every layout change of the pass.
+    fn sync_pane_grids_for_pass(&mut self, output: &mut Output, drawn: &HashSet<ClientId>) {
+        let mut clients = drawn.clone();
+        clients.extend(self.connected_clients.to_vec());
+        for id in self.get_all_pane_ids() {
+            if let Some(pane) = self.get_pane_with_id(id) {
+                clients.extend(pane.clients_with_grid_size());
+            }
+        }
+        let clients: Vec<_> = clients.into_iter().collect();
+        for client in self.sync_pane_grids(&clients, output.pane_grid_inputs()) {
+            output.note_resized_pane_grid(client);
+        }
+        for client in drawn {
+            let sizes = self
+                .get_all_pane_ids()
+                .into_iter()
+                .filter_map(|id| {
+                    let (cols, rows) = self.get_pane_with_id(id)?.client_grid_size(*client)?;
+                    Some((id, (u16::try_from(cols).ok()?, u16::try_from(rows).ok()?)))
+                })
+                .collect();
+            output.set_pane_grid_sizes(*client, sizes);
         }
     }
 
@@ -1065,6 +1181,7 @@ impl Tab {
                 let scroll = yinz_terminal::output::NativePaneScroll {
                     pane: id,
                     supervisor,
+                    header_rows: pane.content_header_rows().min(u8::MAX.into()) as u8,
                     state: pane.viewport_scroll_state(),
                 };
                 (rect, scroll)

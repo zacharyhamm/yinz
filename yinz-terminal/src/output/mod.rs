@@ -1,7 +1,7 @@
 mod native;
 pub use native::{
-    provisional_agreement, serialize_provisional_snapshot, NativePaneScroll, NativeRenderState,
-    PaneHit, Staging, TransferImage,
+    native_clip, provisional_agreement, serialize_provisional_snapshot, ChosenTextSize,
+    NativePaneScroll, NativeRenderState, PaneGridInputs, PaneHit, Staging, TransferImage,
 };
 mod presentation;
 pub use presentation::Presentation;
@@ -1037,6 +1037,16 @@ pub struct Output {
     /// these: the images themselves stay in `client_kitty_chunks`.
     overlay_kitty_tags: HashMap<ClientId, Vec<OverlayKittyTag>>,
     native_scroll: HashMap<ClientId, Vec<NativePaneScroll>>,
+    /// What decides each native client's pane grid sizes this frame. The regular and watcher
+    /// outputs carry the same inputs, so both passes size a pane alike.
+    pane_grid_inputs: HashMap<ClientId, PaneGridInputs>,
+    /// Whether this output collects the panes' own grids; the watchers' output does not.
+    collect_pane_local: bool,
+    pane_local: HashMap<ClientId, native::PaneLocalPass>,
+    /// Panes whose text size each client can change.
+    changeable_panes: HashMap<ClientId, HashSet<PaneId>>,
+    /// Clients for which a pane's grid changed size this frame.
+    resized_pane_grids: HashSet<ClientId>,
     sixel_chunks: HashMap<ClientId, Vec<PaneSixels>>,
     client_kitty_chunks: HashMap<ClientId, HashMap<PaneId, Vec<KittyImageChunk>>>,
     client_rendered_kitty_panes: HashMap<ClientId, HashSet<PaneId>>,
@@ -1745,11 +1755,17 @@ impl Output {
     pub fn cursor_is_cropped_for(&self, client_id: ClientId, max_size: Size) -> bool {
         cursor_is_cropped(self.cursor_coordinates.get(&client_id).copied(), max_size)
     }
+    /// The cell size viewers draw this output's images with, once one is known.
+    pub fn character_cell_size(&self) -> Option<SizeInPixels> {
+        *self.character_cell_size.borrow()
+    }
     pub fn is_dirty(&self) -> bool {
         !self.pre_vte_instructions.is_empty()
             || !self.post_vte_instructions.is_empty()
             || !self.compositions.is_empty()
             || self.client_character_chunks.values().any(|c| !c.is_empty())
+            // Rows outside the frame's crop of a pane reach a native client only in its grid.
+            || self.pane_local.values().any(|local| local.has_rows())
             || self.sixel_chunks.values().any(|c| !c.is_empty())
             || self
                 .client_kitty_chunks
@@ -3018,7 +3034,7 @@ pub fn crop_to_rect(
         // The rows that scroll in come from below the edge, where a viewer has nothing to move.
         chunk.row_shift = None;
         if chunk.x + chunk.width() > right {
-            chunk.retain_by_width(right - chunk.x);
+            chunk.crop_columns(right);
         }
         true
     });
