@@ -470,7 +470,7 @@ fn combine_symbols(
     }
 }
 
-#[derive(PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Coordinates {
     x: usize,
     y: usize,
@@ -482,6 +482,7 @@ impl Coordinates {
     }
 }
 
+#[derive(Clone)]
 pub struct Boundaries {
     viewport: Viewport,
     pub boundary_characters: HashMap<Coordinates, BoundarySymbol>,
@@ -713,6 +714,13 @@ impl Boundaries {
                         != Some((symbol.color, symbol.background)))
                 .then_some((coords.x, coords.y))
             })
+    }
+    /// Whether `render` has anything to draw over `existing_boundaries_on_screen`.
+    pub fn changed_since(&self, existing_boundaries_on_screen: Option<&Boundaries>) -> bool {
+        self.boundary_characters.iter().any(|(at, character)| {
+            existing_boundaries_on_screen.and_then(|e| e.boundary_characters.get(at))
+                != Some(character)
+        })
     }
     pub fn render(
         &self,

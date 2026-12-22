@@ -1970,15 +1970,20 @@ frame or send a full repaint. A viewer whose window is full is skipped instead
 (see [Pacing, budgets and cleanup](#pacing-budgets-and-cleanup)): the server
 drops that viewer's part of the pass before it is encoded and keeps no delta to
 merge. The viewer's state, including its links and images, goes on describing the
-last frame it was sent. It then recovers with one targeted repaint, a delta that
-writes every visible row, or a baseline if a skipped frame cleared or resized the
-display. A targeted repaint of one client carries no shifts, or writes its rows
-after the pass's shifts, so they overwrite the moved cells.
+last frame it was sent. It then recovers with one targeted repaint, or with a
+baseline if a skipped frame cleared or resized the display. The server keeps a
+copy of the cells each viewer was sent, and this repaint leaves out the rows the
+viewer already shows. The rows of a pane that showed a Sixel are always sent,
+because a viewer keeps a Sixel until the cells under it are written. A targeted
+repaint of one client carries no shifts, or writes its rows after the pass's
+shifts, so they overwrite the moved cells.
 
 Watchers receive ANSI output. When a watcher replays a render the followed client
 already consumed, a render that moved rows is replayed as every row, because the
 watcher never saw the shift; the same holds for the followed client's replay
-state preserved across another client's targeted repaint. A recording replays
+state preserved across another client's targeted repaint. Pane frames and
+boundaries that a recovery draws differently for the followed client reach its
+watchers with the next pass of its tab. A recording replays
 its frames, shifts and scroll records included, through the same reader, so a
 replayed capture reconstructs what the live viewer showed.
 
@@ -2069,8 +2074,8 @@ The byte limit is what the viewer acknowledges in 200 ms, from 32 KiB to 256 KiB
 It starts at 32 KiB. Each ACK that covers a recorded frame sets it from the newest
 frame it covers: the bytes outstanding once that frame was sent, scaled from the
 time its ACK took to 200 ms. The server keeps no other history. An ACK that covers
-no recorded frame leaves the limit alone. A viewer sent frames past its window has
-only its newest 4 counted, which can only make its limit smaller.
+no recorded frame leaves the limit alone. A frame skipped for a viewer behind the
+others is not sent or recorded, so it does not count towards the limit.
 
 - **200 ms** bounds how long new content, such as the prompt after a Ctrl-C, waits
   behind output already sent. A target of 100 ms is too short: over a 100 ms link
@@ -2126,7 +2131,10 @@ and if anything differs the viewer is marked out of date. The ACK that reopens
 its window then brings one repaint of what its tab shows now. The repaint is
 composed for that viewer alone: the others get no frame for it, even with a toast
 or a translucent overlay on screen, and still get what they are owed. A viewer
-that missed nothing gets no repaint. Skipped frames lose no controls. A bell
+that missed nothing gets no repaint. The repaint carries only the rows that differ
+from what the viewer shows, so after small changes it leaves the window open and
+the viewer returns to ordinary deltas. One that clears the display, or carries a
+Sixel, can still fill the window by itself. Skipped frames lose no controls. A bell
 rings once with the repaint, which also carries the current title and directory.
 Clipboard writes and desktop notifications are separate messages and are sent
 while the viewer is held.

@@ -33,6 +33,7 @@ use copy_command::CopyCommand;
 pub use mouse_handler::{
     MouseButton, MouseEffect, MouseHandler, PaneResizeState, ResizeDragTarget,
 };
+pub use render::ChromeReplay;
 
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;

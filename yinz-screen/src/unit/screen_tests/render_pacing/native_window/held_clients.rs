@@ -1301,14 +1301,17 @@ fn watchers_of_a_held_client_receive_the_same_bytes() {
     assert_eq!(healthy.len(), held.len());
 }
 
-/// `bytes` cut before each cursor move and the title. Boundary glyphs come out of a hash map, so
+/// `bytes` cut before each cursor move, cursor visibility and the title. Boundary glyphs come out of a hash map, so
 /// runs of them are sorted; everything else keeps its place.
 fn in_order(bytes: &str) -> Vec<&str> {
     let mut starts: Vec<_> = bytes
         .match_indices('\x1b')
         .map(|(at, _)| at)
         .filter(|at| {
-            if bytes[*at..].starts_with("\x1b]0;") {
+            if ["\x1b]0;", "\x1b[?25"]
+                .iter()
+                .any(|start| bytes[*at..].starts_with(start))
+            {
                 return true;
             }
             let Some(rest) = bytes[*at..].strip_prefix("\x1b[") else {
@@ -1326,4 +1329,155 @@ fn in_order(bytes: &str) -> Vec<&str> {
         run.sort_unstable();
     }
     segments
+}
+
+/// A pane's frame colour fades with the clock, so it can change between the pass that draws the
+/// watchers and a recovery of the client they follow. They get it with the next pass, exactly as
+/// they do when that client was never held.
+#[test]
+fn watchers_get_the_chrome_that_a_recovery_drew_first() {
+    let pane = PaneId::Terminal(TerminalId::new(1));
+    for style in [
+        PaneFrameStyle::Full,
+        PaneFrameStyle::Titles,
+        PaneFrameStyle::None,
+    ] {
+        let run = |held: bool| {
+            let mut session = Session::with(&[OTHER_CLIENT]);
+            let mut config = test_screen_config();
+            config.theme.frame_highlight.emphasis_0 = PaletteColor::Rgb((250, 0, 0));
+            session
+                .paced
+                .screen
+                .reconfigure(config, Keybinds::default(), CLIENT)
+                .unwrap();
+            session.tab_mut(0).set_pane_frames(style);
+            split(&mut session, false);
+            session.settle();
+            session.watch(CLIENT);
+            session.hold_back(1, &[CLIENT], &[OTHER_CLIENT]);
+            if !held {
+                session.settle();
+            }
+            let now = Instant::now();
+            let far = Duration::from_secs(60);
+            let mut watched = vec![];
+            // At full strength until long after the test, then long settled.
+            for start in [now + far, now.checked_sub(far).unwrap()] {
+                assert!(session
+                    .tab_mut(0)
+                    .flash_pane_frame_color_override(pane, start));
+                if held && start < now {
+                    session.ack_all(CLIENT);
+                    assert_eq!(session.renders_requested(), 1);
+                    session.render().only(CLIENT);
+                    session.ack_all(CLIENT);
+                }
+                // The animation clock asks for this pass.
+                session.paced.screen.render().unwrap();
+                let mut healthy = vec![OTHER_CLIENT];
+                healthy.extend((!held).then_some(CLIENT));
+                let rendered = session.pass(&healthy);
+                watched.push(rendered.ansi.get(&WATCHER).cloned().unwrap_or_default());
+                session.renders_requested();
+            }
+            session.settle();
+            session.assert_current(CLIENT, "after the flash");
+            watched
+        };
+        let (healthy, held) = (run(false), run(true));
+        assert!(healthy[0].contains("250;0;0"), "{style:?}: no flash");
+        assert!(!healthy[1].is_empty(), "{style:?}: the flash never ends");
+        assert!(!healthy[1].contains("250;0;0"), "{style:?}: still flashing");
+        for (healthy, held) in healthy.iter().zip(&held) {
+            assert_eq!(in_order(healthy), in_order(held), "{style:?}");
+        }
+    }
+}
+
+/// A viewer's connection, in simulated milliseconds. Frames wait for the ones before them.
+struct Link {
+    bytes_per_ms: usize,
+    round_trip: u64,
+    free_at: u64,
+    acks: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl Link {
+    /// Returns when the viewer has the frame. Its ACK takes the other half of the round trip.
+    fn send(&mut self, now: u64, sent: &Sent) -> u64 {
+        self.free_at = self.free_at.max(now) + (sent.len / self.bytes_per_ms) as u64;
+        let arrives = self.free_at + self.round_trip / 2;
+        self.acks
+            .push_back((arrives + self.round_trip / 2, sent.seq));
+        arrives
+    }
+}
+
+/// One line changes every `period` ms after the slow viewer was repainted whole. Returns the
+/// median delay until it sees a change, and the bytes it was sent, both over the second half.
+fn light_output(others: &[ClientId], bytes_per_ms: usize, period: u64) -> (u64, usize) {
+    const END: u64 = 20_000;
+    let mut session = Session::with(others);
+    let mut link = Link {
+        bytes_per_ms,
+        round_trip: 150,
+        free_at: 0,
+        acks: Default::default(),
+    };
+    let mut delays = vec![];
+    let mut bytes = 0;
+    let mut waiting = std::collections::VecDeque::new();
+    session.paced.screen.request_client_repaint(CLIENT).unwrap();
+    for now in (0..END).step_by(10) {
+        while link.acks.front().is_some_and(|(at, _)| *at <= now) {
+            let (_, seq) = link.acks.pop_front().unwrap();
+            session.ack(CLIENT, seq);
+        }
+        let mut requested = session.renders_requested() > 0;
+        if now % period == 0 {
+            session.print(&format!("\x1b[3;1Hat-{now:05}"));
+            waiting.push_back(now);
+            requested = true;
+        }
+        if !requested {
+            continue;
+        }
+        let rendered = session.pass(others);
+        for sent in rendered.native(CLIENT) {
+            let arrives = link.send(now, sent);
+            let text = session.text(CLIENT);
+            let (_, shown) = text.split_once("at-").unwrap_or(("", "00000"));
+            let shown: u64 = shown[..5].parse().unwrap();
+            while waiting.front().is_some_and(|at| *at <= shown) {
+                let at = waiting.pop_front().unwrap();
+                if at >= END / 2 {
+                    delays.push(arrives - at);
+                }
+            }
+            if now >= END / 2 {
+                bytes += sent.len;
+            }
+        }
+    }
+    delays.sort_unstable();
+    (delays[delays.len() / 2], bytes)
+}
+
+/// A repaint that fills the window leaves a viewer stale at the next small change. It gets back
+/// to small frames all the same, as it does when no healthy viewer shares its tab.
+#[test]
+fn a_slow_viewer_returns_to_small_updates_while_output_continues() {
+    // 512 kbit/s, 5 Mbit/s and 20 Mbit/s.
+    for (bytes_per_ms, period) in [(64, 1000), (625, 100), (2500, 30)] {
+        let (alone, alone_bytes) = light_output(&[], bytes_per_ms, period);
+        let (beside, bytes) = light_output(&[OTHER_CLIENT], bytes_per_ms, period);
+        let measured = format!(
+            "{bytes_per_ms} bytes/ms, every {period} ms: alone {alone} ms {alone_bytes} bytes, \
+             beside a healthy viewer {beside} ms {bytes} bytes"
+        );
+        eprintln!("{measured}");
+        assert!(beside <= alone + 20, "{measured}");
+        assert!(bytes <= alone_bytes * 3 / 2, "{measured}");
+    }
 }

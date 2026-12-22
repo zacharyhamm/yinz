@@ -3386,6 +3386,10 @@ impl TiledPanes {
             self.active_panes.insert(client_id, to_pane_id, &self.panes);
         }
     }
+    /// The boundaries this client was last drawn, unless they were invalidated since.
+    pub fn last_boundaries(&self, client_id: ClientId) -> Option<&Boundaries> {
+        self.client_id_to_boundaries.get(&client_id)
+    }
     pub fn invalidate_boundaries(&mut self, client_id: ClientId) {
         self.client_id_to_boundaries.remove(&client_id);
     }

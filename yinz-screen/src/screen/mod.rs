@@ -158,6 +158,7 @@ mod thread_main;
 mod warp_ops;
 mod web_agents;
 
+use crate::tab::ChromeReplay;
 pub(crate) use crate::tab::CopyOptions;
 #[cfg(test)]
 pub(crate) use thread_main::apply_pane_agent_report;
@@ -903,6 +904,8 @@ struct ScreenCore {
     render_request: render::RenderRequest,
     /// The instant the last pass that composed for all clients sampled animations at.
     last_composed_at: Option<Instant>,
+    /// What recoveries of the followed client drew that its watchers still have to be drawn.
+    watcher_chrome_replay: ChromeReplay,
     /// What each plugin wants said, and decided, when the session is about to end.
     ///
     /// Keyed by plugin id and dropped when that plugin's pane closes, so a plugin that goes away
@@ -1687,6 +1690,7 @@ impl Screen {
                 deferred_subscriber_renders: false,
                 render_request: render::RenderRequest::default(),
                 last_composed_at: None,
+                watcher_chrome_replay: ChromeReplay::default(),
                 quit_notices: BTreeMap::new(),
                 replacement_tab: None,
                 replacement_pending: false,

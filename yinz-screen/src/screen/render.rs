@@ -825,6 +825,9 @@ impl Screen {
                 .get_mut(&focused_tab_index_of_followed_client_id)
                 .as_mut()
             {
+                let recovered = std::mem::take(&mut self.core.watcher_chrome_replay);
+                replay_frames.extend(recovered.frames);
+                replay_boundaries |= recovered.boundaries;
                 let repaint_whole = any_watcher_needs_force_render
                     || replay_clear
                     || tab.should_clear_display_before_rendering();
@@ -1224,8 +1227,8 @@ impl Screen {
         Ok(())
     }
 
-    /// Send one client a frame with everything its tab and overlays show now. Nobody else is
-    /// sent anything, and what they have and are owed does not change.
+    /// Send one client a frame that brings it to everything its tab and overlays show now.
+    /// Nobody else is sent anything, and what they have and are owed does not change.
     ///
     /// An ordinary pass has already brought layout and overlays up to date and rung the bells;
     /// this one repeats none of that.
@@ -1246,10 +1249,20 @@ impl Screen {
         // all its viewers from them.
         output.set_pane_grid_inputs(self.pane_grid_inputs(), true);
         let overlay_surfaces = self.set_overlay_geometry(&mut output, now);
+        // Watchers are drawn what an ordinary pass changes for the client they follow. A frame's
+        // colour can also change between passes, and here only the client is drawn that.
+        let has_watchers =
+            self.core.followed_client_id == Some(client) && !self.core.watcher_clients.is_empty();
         let needs_render = match self.core.tabs.get_mut(&tab_id) {
             // A tab that is still loading is painted when it is ready, like for everybody else.
             Some(tab) if tab.should_retain_tab() || !tab.is_pending() => {
-                tab.recover_client(&mut output, client, skipped.cleared)?
+                let before = has_watchers.then(|| tab.drawn_chrome(client));
+                let needs_render = tab.recover_client(&mut output, client, skipped.cleared)?;
+                if let Some(before) = before {
+                    let replay = &mut self.core.watcher_chrome_replay;
+                    tab.replay_changed_chrome(client, &before, replay);
+                }
+                needs_render
             },
             _ => return Ok(()),
         };

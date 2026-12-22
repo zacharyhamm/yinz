@@ -10,7 +10,10 @@ use crate::panes::nested_session_modal::GuestModalShortcuts;
 use crate::panes::{FloatingPanes, PaneId, TiledPanes};
 use crate::pty::VteBytes;
 use crate::route::NotificationEnd;
-use crate::ui::{loading_indication::LoadingIndication, pane_boundaries_frame::FrameParams};
+use crate::ui::{
+    loading_indication::LoadingIndication,
+    pane_boundaries_frame::{FrameParams, PaneFrame},
+};
 use crate::{ClientId, PluginId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -607,6 +610,8 @@ pub trait Pane: TiledGridPane {
     }
     /// Replay one client's frame without dirtying its contents.
     fn invalidate_frame(&mut self, client_id: ClientId);
+    /// The frame this client was last drawn, unless it was invalidated since.
+    fn last_frame(&self, client_id: ClientId) -> Option<&PaneFrame>;
     /// Layout intent survives presentation changes such as a collapsed tab bar.
     fn configured_rows(&self) -> yinz_types::pane_size::Dimension {
         self.position_and_size().rows

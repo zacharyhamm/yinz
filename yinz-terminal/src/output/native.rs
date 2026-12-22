@@ -14,6 +14,8 @@ use pane_grid::PaneLocalContent;
 pub(super) use pane_grid::PaneLocalPass;
 pub use pane_grid::{native_clip, PaneGridInputs, PaneHit};
 mod pane_grid;
+use shown::{EncodedRow, LastWriters, ShownCells};
+mod shown;
 pub use withheld::SkippedFrames;
 mod withheld;
 
@@ -122,6 +124,8 @@ pub struct NativeRenderState {
     fresh_links: Vec<u8>,
     /// The ID each client cell shows, row-major over the client's terminal.
     viewport_links: Vec<u8>,
+    /// The cells the client shows, which its next repaint need not carry.
+    shown: ShownCells,
     size: Option<Size>,
     presentation: Option<Presentation>,
     /// The text size this attachment chose for a pane, kept while the pane lives.
@@ -1088,6 +1092,7 @@ impl NativeRenderState {
         self.deferred_panes.clear();
         self.released_unretained = false;
         self.skipped = None;
+        self.shown.forget_all();
     }
 
     /// The viewer's retained-media budget. Chunked transfer buffers and assembled images
@@ -1479,7 +1484,9 @@ impl Output {
             builder.set_clear(cleared);
             state.size = Some(size);
             state.presentation = presentation;
-            if state.skipped.take().is_some_and(|skipped| skipped.bell) {
+            let skipped = state.skipped.take();
+            let recovers = skipped.is_some();
+            if skipped.is_some_and(|skipped| skipped.bell) {
                 builder.sideband_mut().push(7);
             }
             for instructions in [
@@ -1504,6 +1511,7 @@ impl Output {
             }
             if cleared {
                 state.viewport_links = vec![LINK_NONE; size.cols * size.rows];
+                state.shown.reset(size);
             }
             // The clear decision is final: a frame that clears is a baseline and never shifts.
             let shifts = if cleared || state.agreement.features & caps::SHIFTS == 0 {
@@ -1541,6 +1549,7 @@ impl Output {
                 // written cells are released, so a moved ID stays pinned.
                 for entry in &entries {
                     entry.apply_links(&mut state.viewport_links, size.cols);
+                    state.shown.shift(entry);
                 }
                 builder.push_shifts(&ShiftRecord { entries });
             }
@@ -1594,12 +1603,14 @@ impl Output {
                 .filter(|_| state.agreement.features & caps::LINKS != 0)
                 .map(|handler| handler.borrow());
             let mut encoder = CellEncoder::new(handler.as_deref());
+            let mut clusters = ClusterInterner::default();
+            let mut rows = Vec::with_capacity(chunks.len());
             for (chunk, layout) in chunks.iter().zip(&layouts) {
                 let Some(layout) = layout else { continue };
                 let cells = encoder.encode(
                     chunk,
                     layout,
-                    &mut |text| builder.cluster(text),
+                    &mut |text| clusters.intern(text),
                     &mut |identity| {
                         let id = state.link_id(identity, &used_links);
                         // Pin IDs used by any emitted row until the next frame, even if a
@@ -1612,7 +1623,35 @@ impl Output {
                 for (shown, cell) in state.viewport_links[start..].iter_mut().zip(&cells) {
                     *shown = cell.link;
                 }
-                builder.push_row((chunk.y + dy) as u16, (chunk.x + dx) as u16, &cells);
+                rows.push(EncodedRow {
+                    x: chunk.x + dx,
+                    y: chunk.y + dy,
+                    cells,
+                });
+            }
+            let clusters = clusters.take();
+            // A repaint after withheld frames is composed whole. The cells the client already
+            // shows are left out, or on a slow link each repaint would fill the window again,
+            // and the smallest change meanwhile would need another.
+            let last_writers = (recovers && !cleared).then(|| LastWriters::new(&rows, size));
+            for (index, mut row) in rows.into_iter().enumerate() {
+                if last_writers
+                    .as_ref()
+                    .is_some_and(|last| !last.needs(index, &row, &state.shown, &clusters))
+                {
+                    continue;
+                }
+                state.shown.write(&row, &clusters);
+                for cell in &mut row.cells {
+                    if let Some(id) = cell.cluster_id() {
+                        // Interns what `clusters` holds, in the same order, so it always fits.
+                        cell.ch = clusters
+                            .get(id)
+                            .and_then(|text| builder.cluster(text))
+                            .unwrap_or(' ' as u32);
+                    }
+                }
+                builder.push_row(row.y as u16, row.x as u16, &row.cells);
             }
             for (content, layouts) in local_content.iter().zip(&local_layouts) {
                 let Some(mut grid) = pane_cells.remove(&content.pane) else {
@@ -1764,6 +1803,7 @@ impl Output {
             {
                 let popups = FloatingPanesStack::occluding(popup_rects.iter().copied());
                 let mut visible = Vec::new();
+                let mut drawn_over = Vec::new();
                 for PaneSixels { pane, chunks } in groups {
                     let Some((_, bounds)) = state.pane_content.iter().find(|(id, _)| *id == pane)
                     else {
@@ -1772,6 +1812,13 @@ impl Output {
                     let chunks = popups.visible_sixel_image_chunks(chunks, None, &cell);
                     if !chunks.is_empty() {
                         sixel_panes.insert(pane);
+                        // The client keeps a Sixel until the cells under it are written, and
+                        // confines it to its pane whatever its own cell size is.
+                        drawn_over.push(CellRect {
+                            x: bounds.x + dx,
+                            y: bounds.y + dy,
+                            ..*bounds
+                        });
                     }
                     visible.extend(
                         chunks
@@ -1779,6 +1826,9 @@ impl Output {
                             .filter_map(|chunk| clip_sixel(chunk, *bounds, cell))
                             .filter(|chunk| anchor_visible(chunk.cell_x, chunk.cell_y)),
                     );
+                }
+                for rect in drawn_over {
+                    state.shown.forget(rect);
                 }
                 let mut store = self.sixel_image_store.borrow_mut();
                 for chunk in without_repeats(visible, same_sixel_chunk) {

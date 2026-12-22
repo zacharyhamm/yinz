@@ -246,7 +246,7 @@ pub struct FrameParams {
     pub opening_ripple: Option<OpeningRipple>,
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct PaneFrame {
     pub geom: Viewport,
     pub title: String,

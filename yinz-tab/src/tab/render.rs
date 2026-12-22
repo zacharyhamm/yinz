@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 use std::time::Instant;
 use yinz_panes::resize_pty;
+use yinz_panes::ui::{boundaries::Boundaries, pane_boundaries_frame::PaneFrame};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::PluginId;
 use yinz_types::pane_size::PaneGeom;
@@ -40,6 +41,19 @@ impl CursorStream {
             CursorStream::Client(client) | CursorStream::Watchers(client) => Some(client),
         }
     }
+}
+
+/// The frames and boundaries a client was last drawn, which decide what the next pass draws it.
+pub struct DrawnChrome {
+    frames: HashMap<PaneId, PaneFrame>,
+    boundaries: Option<Boundaries>,
+}
+
+/// Chrome that a client's watchers have to be drawn, because only the client was.
+#[derive(Default)]
+pub struct ChromeReplay {
+    pub frames: HashSet<PaneId>,
+    pub boundaries: bool,
 }
 
 impl Tab {
@@ -352,6 +366,41 @@ impl Tab {
         self.floating_panes.replace_window_title(floating);
         self.overlay_panes.replace_window_title(overlay);
         rendered.map(|()| needs_render)
+    }
+
+    pub fn drawn_chrome(&self, client_id: ClientId) -> DrawnChrome {
+        DrawnChrome {
+            frames: self
+                .get_all_pane_ids()
+                .into_iter()
+                .filter_map(|id| {
+                    let frame = self.get_pane_with_id(id)?.last_frame(client_id)?;
+                    Some((id, frame.clone()))
+                })
+                .collect(),
+            boundaries: self.tiled_panes.last_boundaries(client_id).cloned(),
+        }
+    }
+
+    /// Add to `replay` the chrome drawn differently for `client_id` since `before`. The next pass
+    /// finds it already drawn, so it would not reach the client's watchers with that pass.
+    pub fn replay_changed_chrome(
+        &self,
+        client_id: ClientId,
+        before: &DrawnChrome,
+        replay: &mut ChromeReplay,
+    ) {
+        replay
+            .frames
+            .extend(self.get_all_pane_ids().into_iter().filter(|id| {
+                self.get_pane_with_id(*id)
+                    .and_then(|pane| pane.last_frame(client_id))
+                    .is_some_and(|frame| before.frames.get(id) != Some(frame))
+            }));
+        replay.boundaries |= self
+            .tiled_panes
+            .last_boundaries(client_id)
+            .is_some_and(|drawn| drawn.changed_since(before.boundaries.as_ref()));
     }
 
     /// Place the cursor of a frame `recover_client` drew, stated from scratch.

@@ -1822,6 +1822,9 @@ impl Pane for TerminalPane {
     fn invalidate_frame(&mut self, client_id: ClientId) {
         self.frame.remove(&client_id);
     }
+    fn last_frame(&self, client_id: ClientId) -> Option<&PaneFrame> {
+        self.frame.get(&client_id)
+    }
     fn prepare_full_render_for_client(&mut self, client_id: ClientId) {
         self.invalidate_frame(client_id);
         self.grid.set_should_render(true);
