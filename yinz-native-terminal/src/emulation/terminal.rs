@@ -253,6 +253,9 @@ pub struct TerminalState {
     negotiation_generation: u64,
     pub(crate) pane_grids: Option<structured_render::PaneGrids>,
     pane_surfaces: Vec<PaneSurface>,
+    /// The surfaces the last applied frame ended. Each frame replaces them, so they stay
+    /// bounded when nothing takes them.
+    ended_pane_surfaces: Vec<PaneSurface>,
     pane_associations: Vec<structured_render::PaneAssociation>,
     geometry_stamp: u64,
     shared_media: bool,
@@ -285,6 +288,7 @@ impl TerminalState {
             negotiation_generation: 0,
             pane_grids: None,
             pane_surfaces: Vec::new(),
+            ended_pane_surfaces: Vec::new(),
             pane_associations: Vec::new(),
             geometry_stamp: 0,
             shared_media: true,
@@ -301,6 +305,7 @@ impl TerminalState {
         self.applied_seq = None;
         self.pane_grids = None;
         self.pane_surfaces.clear();
+        self.ended_pane_surfaces.clear();
         self.pane_associations.clear();
         // A new attachment starts its own transfers; nothing of the last one completes.
         self.transfers = Transfers::default();
@@ -334,9 +339,16 @@ impl TerminalState {
         &mut self.pane_surfaces
     }
 
-    /// Forget every pane's own cells. The next frame that carries grids shows them again.
-    pub(crate) fn drop_pane_surfaces(&mut self) {
-        self.pane_surfaces.clear();
+    /// The surfaces the last applied frame ended, handed over once.
+    pub(crate) fn take_ended_pane_surfaces(&mut self) -> Vec<PaneSurface> {
+        std::mem::take(&mut self.ended_pane_surfaces)
+    }
+
+    /// Stop showing every pane's own cells and return them. The next frame that carries grids
+    /// shows them again.
+    #[must_use]
+    pub(crate) fn drop_pane_surfaces(&mut self) -> Vec<PaneSurface> {
+        std::mem::take(&mut self.pane_surfaces)
     }
 
     /// Show a pane's own grid as this state's whole screen. Returns the changed rows.
@@ -548,7 +560,7 @@ impl TerminalState {
                 error,
             })?;
         self.pane_grids = grids;
-        pane_surface::sync(
+        self.ended_pane_surfaces = pane_surface::sync(
             &mut self.pane_surfaces,
             self.pane_grids.as_ref(),
             &self.screen,

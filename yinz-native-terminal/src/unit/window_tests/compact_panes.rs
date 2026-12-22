@@ -128,8 +128,40 @@ impl Fixture {
         builder.push_links(&crate::testing::painter::link_record(&[(1, URI)]));
         builder.push_geometry(&self.geometry);
         builder.push_pane_grids(&self.grids);
-        self.app.state.apply_frame(&builder.finish()).unwrap();
+        self.apply(&builder.finish());
         self.app.sync_pane_surfaces();
+    }
+
+    /// Apply a frame through the window's selection, as the window does.
+    fn apply(&mut self, frame: &[u8]) {
+        self.app
+            .selection
+            .apply_frame(&mut self.app.state, frame)
+            .unwrap();
+    }
+
+    fn end_grid(&mut self) {
+        self.grids.panes[PANE] = self.grids.panes[PANE].token_only();
+        self.frame();
+    }
+
+    /// Show a compact grid for the window's current measurements.
+    fn measure_again(&mut self) {
+        self.grids.metrics = PaneMetrics {
+            epoch: self.seq,
+            revision: self.grids.metrics.revision + 1,
+            ..self.app.measured_metrics()
+        };
+        self.compact(0);
+        self.frame();
+    }
+
+    /// The text Copy has, which nothing on screen highlights.
+    #[track_caller]
+    fn assert_retained(&self, text: Option<&str>) {
+        assert_eq!(self.app.selected_text().as_deref(), text);
+        assert_eq!(self.app.selection.range(), None);
+        assert!(!self.app.selection_dragging());
     }
 
     fn size(&self) -> (usize, usize) {
@@ -172,12 +204,12 @@ impl Fixture {
         self.app.modifiers = ModifiersState::empty();
     }
 
+    /// Only the frame's cells are left, and `text` for Copy.
     #[track_caller]
-    fn assert_frame_only(&mut self) {
+    fn assert_frame_only(&mut self, text: Option<&str>) {
         assert!(self.app.state.pane_surfaces().is_empty());
         assert!(self.app.cursor_surface().is_none());
-        assert_eq!(self.app.selected_text(), None);
-        assert!(!self.app.selection_dragging());
+        self.assert_retained(text);
         assert!(self
             .app
             .refresh_pane_surfaces(None, Instant::now())
@@ -328,13 +360,10 @@ fn compact_pane_selection_copies_past_the_frames_edge_and_survives_a_toast() {
 }
 
 #[test]
-fn compact_pane_leaves_nothing_behind_when_its_grid_ends() {
+fn compact_pane_leaves_only_its_selected_text_when_its_grid_ends() {
     type End = fn(&mut Fixture);
     let ends: [(&str, End); 7] = [
-        ("a token-only frame", |fixture| {
-            fixture.grids.panes[PANE] = fixture.grids.panes[PANE].token_only();
-            fixture.frame();
-        }),
+        ("a token-only frame", Fixture::end_grid),
         ("a closed pane", |fixture| {
             fixture.geometry.panes.pop();
             fixture.grids.panes.pop();
@@ -373,7 +402,7 @@ fn compact_pane_leaves_nothing_behind_when_its_grid_ends() {
             fixture.seq += 1;
             let mut builder = FrameBuilder::new(20, 6, fixture.seq);
             builder.push_geometry(&fixture.geometry);
-            fixture.app.state.apply_frame(&builder.finish()).unwrap();
+            fixture.apply(&builder.finish());
             fixture.app.sync_pane_metrics().unwrap();
         }),
     ];
@@ -384,13 +413,19 @@ fn compact_pane_leaves_nothing_behind_when_its_grid_ends() {
             assert_eq!(areas.len(), 1, "{name}");
             assert!(fixture.app.cursor_surface().is_some(), "{name}");
             fixture.select((0, 0), (0, 3));
-            assert!(fixture.app.selected_text().is_some(), "{name}");
+            assert_eq!(
+                fixture.app.selected_text().as_deref(),
+                Some("cccc"),
+                "{name}"
+            );
+            // A press that has not moved replaces the selection and selects nothing.
             if held {
                 fixture.app.modifiers = ModifiersState::SHIFT;
                 left_button(&mut fixture.app, ElementState::Pressed);
             }
             end(&mut fixture);
-            fixture.assert_frame_only();
+            let kept = (!held && name != "a replaced session").then_some("cccc");
+            fixture.assert_frame_only(kept);
             if held {
                 // The rest of the drag selects nothing in the frame.
                 point_at(&mut fixture.app, 1, 1);
@@ -403,6 +438,141 @@ fn compact_pane_leaves_nothing_behind_when_its_grid_ends() {
 }
 
 #[test]
+fn compact_pane_selection_keeps_its_text_when_a_resized_grid_replaces_it() {
+    let mut fixture = Fixture::new();
+    let old = fixture.surface();
+    fixture.select((0, 0), (0, 3));
+    fixture.geometry.panes[PANE].cols -= 2;
+    fixture.compact(0);
+    fixture.frame();
+    assert_ne!(fixture.surface(), old);
+    fixture.assert_retained(Some("cccc"));
+}
+
+#[test]
+fn compact_pane_selection_keeps_its_text_when_its_glyphs_are_unusable() {
+    let mut fixture = Fixture::new();
+    // The window measures with a font its compact glyphs are not made from.
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    let discovery = crate::text::discovery::Discovery::synthetic(&directory).unwrap();
+    let options = FontOptions {
+        family: Some("Noto Sans Mono CJK SC".into()),
+        ..fixture.app.active_fonts.clone()
+    };
+    fixture.app.cache = GlyphCache::new(
+        crate::text::font::FontStack::build_with(&options, Some(discovery)).unwrap(),
+    );
+    fixture.measure_again();
+    fixture.select((0, 0), (0, 3));
+    assert_eq!(fixture.app.state.pane_surfaces().len(), 1);
+    assert!(fixture
+        .app
+        .refresh_pane_surfaces(None, Instant::now())
+        .is_empty());
+    fixture.assert_frame_only(Some("cccc"));
+}
+
+#[test]
+fn compact_pane_selection_is_copied_after_a_zoom_and_a_new_grid() {
+    let mut fixture = Fixture::new();
+    let (cols, rows) = fixture.size();
+    fixture.select((rows - 1, cols - 5), (rows - 1, cols - 1));
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cab界"));
+    fixture.app.change_scale(1.5, 1.0).unwrap();
+    fixture.app.sync_pane_metrics().unwrap();
+    fixture.assert_retained(Some("cab界"));
+    fixture.frame();
+    fixture.assert_retained(Some("cab界"));
+    // The new grid shows the same text, which is not highlighted again.
+    fixture.measure_again();
+    fixture.surface();
+    fixture.app.refresh_pane_surfaces(None, Instant::now());
+    fixture.assert_retained(Some("cab界"));
+
+    sent(&mut fixture);
+    let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    fixture.app.key_pressed(&press("c", chord), false).unwrap();
+    assert_eq!(fixture.app.get_clipboard().as_deref(), Some("cab界"));
+    // The pane never sees the shortcut.
+    assert_eq!(sent(&mut fixture), []);
+}
+
+#[test]
+fn compact_pane_drag_keeps_the_text_it_covered_when_its_grid_ends() {
+    let ends: [fn(&mut Fixture); 2] = [Fixture::end_grid, |fixture| {
+        fixture.app.change_scale(1.5, 1.0).unwrap();
+        fixture.app.sync_pane_metrics().unwrap();
+    }];
+    for end in ends {
+        let mut fixture = Fixture::new();
+        fixture.point_at_cell(0, 0);
+        fixture.app.modifiers = ModifiersState::SHIFT;
+        left_button(&mut fixture.app, ElementState::Pressed);
+        fixture.point_at_cell(0, 3);
+        assert!(fixture.app.selection_dragging());
+        end(&mut fixture);
+        fixture.assert_retained(Some("cccc"));
+        point_at(&mut fixture.app, 1, 1);
+        point_at(&mut fixture.app, 2, 2);
+        fixture.assert_retained(Some("cccc"));
+        left_button(&mut fixture.app, ElementState::Released);
+        fixture.assert_retained(Some("cccc"));
+    }
+}
+
+#[test]
+fn compact_pane_retained_text_is_cleared_like_a_normal_panes() {
+    type Clear = fn(&mut Fixture);
+    let clears: [(&str, Clear, Option<&str>); 4] = [
+        (
+            "Escape",
+            |fixture| {
+                let escape =
+                    keyboard::Press::new(Key::Named(NamedKey::Escape), ModifiersState::empty());
+                fixture.app.key_pressed(&escape, false).unwrap();
+            },
+            None,
+        ),
+        (
+            "a typed key",
+            |fixture| {
+                let key = press("x", ModifiersState::empty());
+                fixture.app.key_pressed(&key, false).unwrap();
+            },
+            None,
+        ),
+        (
+            "a paste",
+            |fixture| {
+                fixture.app.set_clipboard("pasted".into());
+                let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;
+                fixture.app.key_pressed(&press("v", chord), false).unwrap();
+            },
+            None,
+        ),
+        (
+            "a new selection",
+            |fixture| {
+                fixture.app.modifiers = ModifiersState::SHIFT;
+                point_at(&mut fixture.app, 1, 2);
+                left_button(&mut fixture.app, ElementState::Pressed);
+                point_at(&mut fixture.app, 1, 4);
+                left_button(&mut fixture.app, ElementState::Released);
+            },
+            Some("bbb"),
+        ),
+    ];
+    for (name, clear, left) in clears {
+        let mut fixture = Fixture::new();
+        fixture.select((0, 0), (0, 3));
+        fixture.end_grid();
+        fixture.assert_retained(Some("cccc"));
+        clear(&mut fixture);
+        assert_eq!(fixture.app.selected_text().as_deref(), left, "{name}");
+    }
+}
+
+#[test]
 fn compact_pane_returns_with_grids_for_the_new_measurements() {
     let mut fixture = Fixture::new();
     let old = fixture.surface();
@@ -410,13 +580,7 @@ fn compact_pane_returns_with_grids_for_the_new_measurements() {
     // A frame for the previous measurements keeps the frame's cells on screen.
     fixture.frame();
     assert!(fixture.app.state.pane_surfaces().is_empty());
-    fixture.grids.metrics = PaneMetrics {
-        epoch: fixture.seq,
-        revision: 2,
-        ..fixture.app.measured_metrics()
-    };
-    fixture.compact(0);
-    fixture.frame();
+    fixture.measure_again();
     assert_ne!(fixture.surface(), old);
     let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
     let pass = fixture.app.pane_pass(&areas).unwrap();

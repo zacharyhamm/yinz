@@ -316,6 +316,25 @@ impl LocalSelection {
         *self = Self::default();
     }
 
+    /// Keep only `text` for Copy, from a grid that is gone. Nothing is highlighted, and no later
+    /// frame can bring a highlight back.
+    pub(crate) fn retain_text(&mut self, text: String) {
+        *self = Self {
+            captured: Some(CapturedSelection {
+                text,
+                pattern: Vec::new(),
+                before: 0,
+                selected: 0,
+                reverse: false,
+                panes: Vec::new(),
+                pane_index: None,
+                mappable: false,
+                location: None,
+            }),
+            ..Self::default()
+        };
+    }
+
     pub(crate) fn start(&mut self, state: &TerminalState, row: usize, col: usize) {
         self.clear();
         self.dragging = true;

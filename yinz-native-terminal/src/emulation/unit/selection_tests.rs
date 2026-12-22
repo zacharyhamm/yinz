@@ -1557,3 +1557,35 @@ fn reopened_selection_restores_by_supervisor_and_unique_text() {
         assert_eq!(restored.range(), None);
     }
 }
+
+#[test]
+fn retained_text_is_copied_but_never_highlighted_or_extended() {
+    let mut state = screen(|p| p.text(0, 0, "hello"));
+    let mut selection = LocalSelection::default();
+    selection.start(&state, 0, 0);
+    selection.extend(0, 2);
+    selection.retain_text("hello".into());
+    let check = |selection: &LocalSelection, state: &crate::emulation::terminal::TerminalState| {
+        assert_eq!(selection.text(state.screen()).as_deref(), Some("hello"));
+        assert_eq!(selection.range(), None);
+        assert!(!selection.dragging());
+        assert!(selection.source_selection(state).is_none());
+    };
+    check(&selection, &state);
+    // The rest of a drag changes nothing.
+    selection.extend(1, 3);
+    selection.finalize_selection(&state);
+    check(&selection, &state);
+    // Neither do frames that show the same text once, at the same size or after a resize.
+    for (rows, cols) in [(3, 10), (4, 12), (3, 10)] {
+        selection.resizing(&state, rows, cols);
+        let frame = Painter::frame(rows, cols, |p| {
+            p.full_repaint();
+            p.text(1, 0, "hello");
+        });
+        selection.apply_frame(&mut state, &frame).unwrap();
+        check(&selection, &state);
+    }
+    selection.clear();
+    assert_eq!(selection.text(state.screen()), None);
+}

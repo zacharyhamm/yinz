@@ -14,7 +14,8 @@ pub(super) struct CompactPanes {
     /// One scene per surface, keyed by the surface's id.
     scenes: Vec<(u64, RetainedScene)>,
     /// The surface a local selection was made in, and that selection. The window has one local
-    /// selection: while this is set, [`App::selection`] is empty.
+    /// selection: while this is set, [`App::selection`] is empty. When the surface ends, the
+    /// selected text moves there.
     selection: Option<(u64, LocalSelection)>,
 }
 
@@ -80,27 +81,41 @@ impl App {
     }
 
     /// Drop the panes' own cells once this window measures cells differently than their grids,
-    /// and everything kept for surfaces that are gone. The frame shows the panes' outer cells
-    /// until the server sends grids for the new measurements.
+    /// and everything kept for surfaces that are gone, except the selected text. The frame shows
+    /// the panes' outer cells until the server sends grids for the new measurements.
     pub(super) fn sync_pane_surfaces(&mut self) {
         let now = self.measured_metrics();
+        let mut ended = self.state.take_ended_pane_surfaces();
         if self.state.pane_grids.as_ref().is_some_and(|grids| {
             (grids.metrics.normal, grids.metrics.compact) != (now.normal, now.compact)
         }) {
-            self.state.drop_pane_surfaces();
+            ended.extend(self.state.drop_pane_surfaces());
         }
         let surfaces = self.state.pane_surfaces();
         let gone = |id: u64| !surfaces.iter().any(|surface| surface.id() == id);
         self.compact.scenes.retain(|(id, _)| !gone(*id));
-        if self
+        self.retain_ended_selection(&ended);
+    }
+
+    /// Once the surface of the local selection is gone, keep the text it covered for Copy, as
+    /// a normal pane's selection does, and drop its highlight. `ended` are the surfaces that
+    /// just went away.
+    fn retain_ended_selection(&mut self, ended: &[PaneSurface]) {
+        let Some((id, selection)) = self
             .compact
             .selection
-            .as_ref()
-            .is_some_and(|(id, _)| gone(*id))
+            .take_if(|(id, _)| !self.state.pane_surfaces().iter().any(|s| s.id() == *id))
+        else {
+            return;
+        };
+        // A pointer still held must not extend a selection somewhere else.
+        self.selection.cancel_drag();
+        // A press that never moved selected nothing, which Copy must not write.
+        if selection.range().is_some_and(|range| !range.is_empty())
+            && let Some(surface) = ended.iter().find(|surface| surface.id() == id)
+            && let Some(text) = selection.text(surface.state().screen())
         {
-            self.compact.selection = None;
-            // A pointer still held must not extend a selection somewhere else.
-            self.selection.cancel_drag();
+            self.selection.retain_text(text);
         }
     }
 
@@ -296,8 +311,8 @@ impl App {
             .is_some_and(|(_, cache)| wire_size(cache.metrics()) == expected);
         if !usable {
             // Without usable glyphs the panes' outer cells are the only thing to draw.
-            self.state.drop_pane_surfaces();
-            self.compact.selection = None;
+            let ended = self.state.drop_pane_surfaces();
+            self.retain_ended_selection(&ended);
             self.retained
                 .set_held_out(self.scroll_animations.held_out(&self.state));
         }

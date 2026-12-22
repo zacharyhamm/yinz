@@ -9,7 +9,8 @@ use crate::emulation::terminal::TerminalState;
 /// One pane's own grid of compact cells, drawn over the part of the frame it replaces.
 pub(crate) struct PaneSurface {
     /// Unique within the process. A pane whose grid went away and came back is a new surface,
-    /// so nothing kept for the old one, such as a selection, applies to it.
+    /// so nothing kept for the old one applies to it. Only the text of a selection outlives
+    /// its surface, in the window's own selection.
     id: u64,
     /// The entry this surface shows, without its cells.
     binding: PaneGrid,
@@ -58,12 +59,14 @@ impl PaneSurface {
 }
 
 /// Make `surfaces` show exactly the compact grids of an accepted frame. A normal grid needs no
-/// surface: its cells are the frame's own.
+/// surface: its cells are the frame's own. Returns the surfaces that ended, with the last cells
+/// they showed.
+#[must_use]
 pub(super) fn sync(
     surfaces: &mut Vec<PaneSurface>,
     grids: Option<&PaneGrids>,
     links: &ScreenBuffer,
-) {
+) -> Vec<PaneSurface> {
     let mut old = std::mem::take(surfaces);
     let shown = grids
         .into_iter()
@@ -83,4 +86,5 @@ pub(super) fn sync(
         }
         surfaces.push(surface);
     }
+    old
 }

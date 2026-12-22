@@ -1789,14 +1789,16 @@ either case. A change confined to rows or columns outside it still sends a frame
 then each grid from its own glyph cache, in paint order. A scissor keeps a grid
 inside the pane's content, below its header rows and outside every popup and pane
 above it. Popups do not end a compact grid. Remaining pixels at the right and
-bottom edge are padding in the edge cells' background. When a grid goes away or the
-window's cell measurements change, its cells, selection and cursor go with it and
-the frame's cells show until the next grid arrives.
+bottom edge are padding in the edge cells' background. When a grid goes away or changes
+size, or the window's cell measurements change, its cells, highlight and cursor go with
+it and the frame's cells show until the next grid arrives. Copy keeps the selected text.
 
 **Input.** The pointer, links, local selection and copy use the cells that are
 drawn: the compact grid inside it, the frame's cells for headers, borders and
 popups. A local selection stays in the grid it started in and survives frames that
-do not end that grid, such as a toast's.
+do not end that grid, such as a toast's. When the grid ends, the text selected in it
+stays available to Copy until a new selection, Escape, typing, paste or session switch,
+as in a normal pane. The highlight does not return with the next grid.
 
 #### Shared geometry and input
 

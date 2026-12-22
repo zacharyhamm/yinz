@@ -1326,10 +1326,26 @@ fn compact_pane_surface_lives_as_long_as_its_grid() {
         Damage::Rows(rows) => assert_eq!(rows, [2]),
         Damage::Everything => panic!("only one row changed"),
     }
+    assert!(state.take_ended_pane_surfaces().is_empty());
 
+    // An ended surface is handed over once, with the last cells it showed.
     show(&mut state, 3, second.token_only()).unwrap();
     assert!(state.pane_surfaces().is_empty());
-    show(&mut state, 4, first).unwrap();
-    assert_ne!(state.pane_surfaces()[0].id(), id);
+    let ended = state.take_ended_pane_surfaces();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].id(), id);
+    assert_eq!(row_text(ended[0].state(), 2), "cccccccX");
+    assert!(state.take_ended_pane_surfaces().is_empty());
+
+    show(&mut state, 4, first.clone()).unwrap();
+    let returned = state.pane_surfaces()[0].id();
+    assert_ne!(returned, id);
     assert!(state.pane_grids.is_some());
+    // A frame that ends nothing forgets what an earlier one ended.
+    show(&mut state, 5, second.token_only()).unwrap();
+    show(&mut state, 6, first).unwrap();
+    assert!(state.take_ended_pane_surfaces().is_empty());
+    let dropped = state.drop_pane_surfaces();
+    assert_eq!(dropped.len(), 1);
+    assert!(state.pane_surfaces().is_empty());
 }
