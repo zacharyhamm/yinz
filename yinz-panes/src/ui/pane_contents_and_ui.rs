@@ -195,6 +195,10 @@ impl<'a> PaneContentsAndUi<'a> {
                 .and_then(|_| self.pane.take_rendered_lines());
             self.pane.set_should_render(true);
             if let Some(terminal) = self.pane.terminal_mut() {
+                if only_views_changed {
+                    // An earlier pass can have drained a fake cursor without rendering its row.
+                    terminal.keep_unsent_fake_cursors();
+                }
                 terminal.render_whole_grid();
             }
             let rendered = self.pane.render(None);

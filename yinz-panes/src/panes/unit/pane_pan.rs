@@ -357,6 +357,37 @@ fn a_pan_leaves_another_viewers_fake_cursor_until_the_next_output() {
     assert_eq!(session.cursors(A), []);
 }
 
+/// B starts typing in the pane too, so A's cursor no longer shows there. Nothing renders the shell
+/// for that, so the row the cursor was on is still to be sent when A pans.
+#[test]
+fn a_pan_keeps_the_row_of_a_fake_cursor_that_is_still_to_be_cleared() {
+    let mut session = Session::new();
+    session.focused = vec![A];
+    session.feed("\x1b[2;3H");
+    session.draw();
+    assert_eq!(session.cursors(B), [(2, 1)]);
+    session.focused = vec![A, B];
+    session.draw();
+    for (direction, replayed) in [(Down, false), (Right, true)] {
+        session.pane.pan_client_view(A, direction);
+        let sent = session.draw();
+        assert!(!sent.contains_key(&B) || sent[&B].is_empty(), "{sent:?}");
+        if replayed {
+            session.pane.prepare_content_replay(A);
+            session.draw_as(PanePass::Replay, &[A]);
+        }
+        // A pass without output, which drains the row again.
+        session.draw();
+        assert_eq!(session.cursors(B), [(2, 1)]);
+    }
+    session.pane.pan_client_view(A, Up);
+    session.draw();
+    session.feed("\x1b[4;1HX");
+    session.draw();
+    assert_eq!(session.cursors(B), []);
+    assert_eq!(session.shown(B)[1], "1bcdef");
+}
+
 #[test]
 fn a_fake_cursor_is_placed_by_the_viewers_own_offset() {
     let mut session = Session::new();

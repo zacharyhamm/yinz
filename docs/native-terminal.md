@@ -1761,7 +1761,8 @@ viewer shares that grid, and each sees its own part of it.
     the right and bottom.
   - A wide character cut by the edge of the view shows as a blank. Images are cut
     at the same cell.
-  - A floating shell pans too, if its grid is larger than its frame.
+  - A floating shell has ordinary sizing, so its whole grid is in view and the pan keys
+    do nothing.
 - **Input (#923).** Overlays have first refusal. The pointer's cell in the view plus
   the view's offset is the cell in the shared grid, for mouse reports, selection,
   copy, links and the context menu. In the 96 PPI example at 1×, an 80 × 24 view of

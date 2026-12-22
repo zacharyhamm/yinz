@@ -988,6 +988,9 @@ interface PaneInfo {
   program_status?: ProgramStatusView; last_hook_at_ms?: Integer | null;
   pane_x: Integer; pane_content_x: Integer; pane_y: Integer; pane_content_y: Integer;
   pane_rows: Integer; pane_content_rows: Integer; pane_columns: Integer; pane_content_columns: Integer;
+  // Column and row, zero based. A shell with compact text can have a grid larger than its pane.
+  // This is then the cell in that whole grid, so it can lie outside pane_content_columns and
+  // pane_content_rows. Each client sees its own part of the grid, which this does not account for.
   cursor_coordinates_in_pane: CellCoordinates | null; terminal_command: string | null; plugin_url: string | null;
   is_selectable: boolean; index_in_pane_group: Record<string, Integer>; default_fg: string | null; default_bg: string | null;
   cwd: string | null; host: string | null; target: PaneTarget; agent: AgentInfo | null;

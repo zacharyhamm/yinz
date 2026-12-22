@@ -488,6 +488,9 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     /// Where `viewer` sees the cursor of `owner`, another client focused on this pane.
     fn fake_cursor_cells(&self, viewer: ClientId, owner: ClientId) -> FakeCursorCells;
     fn drain_fake_cursors(&mut self) -> Option<HashSet<(usize, usize)>>;
+    /// Remember again the drained fake cursors whose rows no render has sent yet. Call it before
+    /// a render that only some clients get, which would use those rows up for the others.
+    fn keep_unsent_fake_cursors(&mut self);
     fn web_terminal_frame(
         &mut self,
         after: Option<&str>,

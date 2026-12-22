@@ -1556,6 +1556,11 @@ impl TerminalPaneOps for TerminalPane {
             None
         }
     }
+    fn keep_unsent_fake_cursors(&mut self) {
+        // Draining resends whole rows, so the column does not matter.
+        let rows = self.grid.unsent_overpainted_rows().iter();
+        self.fake_cursor_locations.extend(rows.map(|y| (*y, 0)));
+    }
     fn web_terminal_frame(&mut self, after: Option<&str>) -> Option<TerminalFrame> {
         let log = self.web_terminal.get_or_insert_with(WebTerminalLog::new);
         log.read_at = Instant::now();

@@ -1347,6 +1347,10 @@ pub struct PaneInfoGeometry {
     pub content: PaneInfoRect,
     /// The coordinates of the cursor - if this pane is focused - relative to the pane's
     /// coordinates
+    ///
+    /// A shell with compact text can have a grid larger than its pane. This is then the cursor's
+    /// cell in that whole grid, so it can lie outside the content rectangle. Each client sees its
+    /// own part of the grid, which this does not account for.
     pub cursor: Option<CellCoordinates>, // x, y if cursor is visible
 }
 

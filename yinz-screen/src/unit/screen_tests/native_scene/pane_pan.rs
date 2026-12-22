@@ -779,6 +779,36 @@ fn another_clients_cursor_shows_in_a_viewers_own_grid() {
     assert_eq!(marked(&mut rig, SECOND_NATIVE, LARGER_GRID.0), []);
 }
 
+/// A click into the shell ends the other client's cursor there without rendering the shell. The
+/// cell is cleared by the next output, also when that client pans in between.
+#[test]
+fn a_pan_after_a_click_into_the_shell_leaves_no_cursor_behind() {
+    for pans in [false, true] {
+        let mut rig = Rig::compact();
+        rig.attach(ANSI);
+        rig.focus(NATIVE, NEIGHBOUR);
+        rig.cursor_to((3, 2));
+        let marked = |rig: &mut Rig| {
+            let cells = rig.entry(NATIVE).1.cells;
+            let base = cells[GRID.0 * 20 + 10].bg;
+            let marked = cells.iter().enumerate().filter(|(_, c)| c.bg != base);
+            marked
+                .map(|(index, _)| (index % GRID.0, index / GRID.0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&mut rig), [(3, 2)]);
+        rig.mouse(NATIVE, (30, 25), MouseEvent::new_left_press_event);
+        rig.mouse(NATIVE, (30, 25), MouseEvent::new_left_release_event);
+        assert_eq!(rig.screen.get_active_pane_id(&NATIVE), Some(SHELL));
+        if pans {
+            rig.pan(ANSI, Direction::Right);
+            assert_eq!(rig.sent, [ANSI]);
+        }
+        rig.output("\x1b[11;1HX");
+        assert_eq!(marked(&mut rig), [], "pans: {pans}");
+    }
+}
+
 #[test]
 fn a_press_reports_the_cell_the_panned_client_sees() {
     let mut rig = Rig::compact();

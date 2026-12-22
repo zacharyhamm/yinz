@@ -1326,6 +1326,10 @@ impl Grid {
         self.output_buffer.update_line(line_index);
         self.overpainted_rows.push(line_index);
     }
+    /// The rows marked by [`Self::resend_overpainted_line`] that no render has read since.
+    pub fn unsent_overpainted_rows(&self) -> &[usize] {
+        &self.overpainted_rows
+    }
     pub fn advance_to_next_tabstop(&mut self, styles: RcCharacterStyles) {
         let next_tabstop = self
             .horizontal_tabstops
