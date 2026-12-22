@@ -1437,13 +1437,14 @@ impl TabBar {
                 let widths: Vec<_> = [before].into_iter().chain(shown).chain([after]).collect();
                 spaces.hold(&widths)
             };
-            // The last few tiles together can be narrower than one tile and the marker.
+            // The last few tiles together can be narrower than one tile and the marker. Beside a
+            // cutout they replace it. A plain row keeps it, and with it the room for the button.
             let mut next_start = start;
             if grow_left && start > 0 {
                 let marker = self.marker_width(strip, start - 1, true);
                 if fits(marker, start - 1..end, after) {
                     next_start -= 1;
-                } else if fits(0, 0..end, after) {
+                } else if strip.flat && fits(0, 0..end, after) {
                     next_start = 0;
                 }
             }
@@ -1452,7 +1453,7 @@ impl TabBar {
                 let marker = self.marker_width(strip, tiles.len() - end - 1, false);
                 if fits(before, start..end + 1, marker) {
                     next_end += 1;
-                } else if fits(before, start..tiles.len(), 0) {
+                } else if strip.flat && fits(before, start..tiles.len(), 0) {
                     next_end = tiles.len();
                 }
             }
