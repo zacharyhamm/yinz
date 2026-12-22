@@ -17,10 +17,10 @@ project-data = { path = "../default-plugins/project-data" }
 # The yinz binary and the integration suite both reach yinz-builtins through this crate, so
 # requesting `web-render` here resolves the same features in both graphs.
 yinz-builtins = { path = "../yinz-builtins", features = ["web-render"] }
-yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.45" }
+yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.46" }
 vte = { workspace = true }
-yinz-routing = { path = "../yinz-routing", version = "0.1.2-alpha.45" }
-yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.45" }
+yinz-routing = { path = "../yinz-routing", version = "0.1.2-alpha.46" }
+yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.46" }
 yinz-config = { workspace = true }
 yinz-codex = { workspace = true }
 yinz-ipc = { workspace = true }
@@ -32,7 +32,7 @@ yinz-runtime = { workspace = true }
 yinz-agent-runtime = { workspace = true }
 yinz-plugin-protocol = { workspace = true, features = ["process-supervisor"] }
 yinz-types = { workspace = true }
-yinz-process = { path = "../yinz-process", version = "0.1.2-alpha.45" }
+yinz-process = { path = "../yinz-process", version = "0.1.2-alpha.46" }
 yinz-tile = { path = "../yinz-tile" }
 yinz-tile-markdown = { path = "../yinz-tile-markdown" }
 anyhow = { workspace = true }
