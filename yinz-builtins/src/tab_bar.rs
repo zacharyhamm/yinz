@@ -311,9 +311,9 @@ impl Sides {
 
     /// The least room that shows whether tiles are hidden, or 0 if the active tile leaves too
     /// little for it.
-    fn least_beside(&self, active_tile: usize, cols: usize) -> usize {
+    fn least_beside(&self, active_tile: usize, spaces: Spaces) -> usize {
         let least = self.both().min(self.narrow_marker().0);
-        if active_tile + least <= cols {
+        if spaces.hold(&self.around(active_tile, Some(least))) {
             least
         } else {
             0
@@ -746,7 +746,11 @@ impl TabBar {
         }
         let mut row = Row::new(strip.row);
         let active_tile = |budget| (strip.tile)(strip.active, budget);
-        let marker = sides.least_beside(active_tile(SHORTEST_NAME).room(), cols);
+        let whole = Spaces {
+            left: cols,
+            right: 0,
+        };
+        let marker = sides.least_beside(active_tile(SHORTEST_NAME).room(), whole);
         if strip.row == 0 {
             self.prefix(&mut row, cols.saturating_sub(marker), &active_tile);
         }
@@ -771,18 +775,23 @@ impl TabBar {
         };
         let active_tile = |budget| (strip.tile)(strip.active, budget);
         let shortest = active_tile(SHORTEST_NAME).room();
-        let marker = sides.least_beside(shortest, whole.widest());
+        let marker = sides.least_beside(shortest, whole);
+        let button = self.button(strip);
+        let on_right = whole.right >= button.room();
         // The names in front can waste room beside the cutout, or leave too little on both sides.
+        // At first, names that go past it must leave room for the button.
         let both = whole.left + whole.right;
         let usual = active_tile(MIN_NAME_BUDGET).room();
         let (mut row, spaces) = [
-            (both, usual),
-            (whole.widest(), usual),
-            (both, shortest),
-            (whole.widest(), shortest),
+            (both, usual, true),
+            (whole.widest(), usual, true),
+            (both, usual, false),
+            (whole.widest(), usual, false),
+            (both, shortest, false),
+            (whole.widest(), shortest, false),
         ]
         .into_iter()
-        .find_map(|(limit, active)| {
+        .find_map(|(limit, active, with_button)| {
             let mut row = Row::new(strip.row);
             self.prefix(&mut row, limit.saturating_sub(marker), &active_tile);
             row.flow(gap);
@@ -790,15 +799,18 @@ impl TabBar {
                 left: gap.start.saturating_sub(row.cols),
                 right: cols.checked_sub(row.cols.max(gap.end))?,
             };
-            spaces
-                .hold(&sides.around(active, Some(marker)))
-                .then_some((row, spaces))
+            let fits = if with_button && row.cols > gap.start {
+                spaces
+                    .reserve(on_right, button.room())?
+                    .hold(&sides.around(active, None))
+            } else {
+                spaces.hold(&sides.around(active, Some(marker)))
+            };
+            fits.then_some((row, spaces))
         })
         .unwrap_or_else(|| (Row::new(strip.row), whole));
 
         // Shorten the active name for the usual controls, but not for a hint, which soon goes.
-        let button = self.button(strip);
-        let on_right = whole.right >= button.room();
         let indicator = self.indicator();
         let indicator_width = indicator.as_ref().map_or(0, Line::room);
         let beside_controls = [button.room() + indicator_width, button.room()]
