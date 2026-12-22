@@ -5,7 +5,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 use yinz_runtime::native_media::{
     MediaBudget, MediaFile, MediaLease, MediaRoot, MediaUsage, Refusal, PORTABLE_FRAME_MEDIA_BYTES,
-    SHARED_MEDIA_MIN_BYTES,
+    PORTABLE_FRAME_MEDIA_MAX_BYTES, PORTABLE_FRAME_MEDIA_MIN_BYTES,
+    PORTABLE_FRAME_MEDIA_START_BYTES, SHARED_MEDIA_MIN_BYTES,
 };
 use yinz_types::render_negotiation as caps;
 use yinz_types::{data::PaletteColor, structured_render::*};
@@ -32,14 +33,29 @@ pub(super) const MAX_UNACKED_FRAMES: usize = 4;
 /// ACKs are. Its limit starts here.
 pub(super) const MIN_WINDOW_BYTES: usize = 32 * 1024;
 
-/// And at most this many, however fast they are. A Kitty upload of this size becomes a chunked
-/// transfer, so a frame that carries a whole transfer fills the window by itself.
+/// And at most this many, however fast they are. A frame that carries the whole of a Kitty
+/// image of this size or more fills the window by itself. A smaller image, or one chunk of an
+/// image on a slow link, may not.
 pub(super) const MAX_WINDOW_BYTES: usize = 256 * 1024;
 const _: () = assert!(MAX_WINDOW_BYTES == SHARED_MEDIA_MIN_BYTES);
 
 /// How long the unacknowledged bytes should take to reach the client and be acknowledged. New
 /// content, such as the prompt after a Ctrl-C, waits behind them.
 const WINDOW_TARGET: Duration = Duration::from_millis(200);
+
+/// How long a frame with media should take to reach the client and be acknowledged. Everything
+/// sent after it waits behind it.
+const MEDIA_TARGET: Duration = Duration::from_millis(500);
+
+/// The bytes acknowledged in `target` at the rate just seen. Whatever was `outstanding` when a
+/// frame was sent is acknowledged by the time that frame is, `elapsed` later.
+fn acknowledged_in(target: Duration, outstanding: usize, elapsed: Duration) -> usize {
+    (outstanding as u128)
+        .saturating_mul(target.as_nanos())
+        .checked_div(elapsed.as_nanos())
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .unwrap_or(usize::MAX)
+}
 
 /// A frame the client has not acknowledged.
 struct UnackedFrame {
@@ -48,6 +64,8 @@ struct UnackedFrame {
     /// Encoded bytes unacknowledged once this frame was sent, its own included.
     outstanding: usize,
     sent: Instant,
+    /// Whether the frame used any of its media allowance.
+    media: bool,
 }
 
 /// How many encoded frame bytes a client may have unacknowledged.
@@ -60,16 +78,37 @@ impl Default for WindowBytes {
 }
 
 impl WindowBytes {
-    /// The bytes acknowledged in `WINDOW_TARGET` at the rate just seen. Whatever was
-    /// `outstanding` when a frame was sent is acknowledged by the time that frame is, `elapsed`
-    /// later.
     fn acknowledged(outstanding: usize, elapsed: Duration) -> Self {
-        let scaled = (outstanding as u128)
-            .saturating_mul(WINDOW_TARGET.as_nanos())
-            .checked_div(elapsed.as_nanos())
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .unwrap_or(usize::MAX);
-        Self(scaled.clamp(MIN_WINDOW_BYTES, MAX_WINDOW_BYTES))
+        Self(
+            acknowledged_in(WINDOW_TARGET, outstanding, elapsed)
+                .clamp(MIN_WINDOW_BYTES, MAX_WINDOW_BYTES),
+        )
+    }
+}
+
+/// How many media bytes one frame may carry to a viewer with chunked media and no shared root.
+struct FrameMediaBytes(usize);
+
+impl Default for FrameMediaBytes {
+    fn default() -> Self {
+        Self(PORTABLE_FRAME_MEDIA_START_BYTES)
+    }
+}
+
+impl FrameMediaBytes {
+    /// Follow the ACK of a frame with media. One within `MEDIA_TARGET` never lowers the
+    /// allowance: the ACK time of a small frame is mostly round trip, and says little about
+    /// what a larger one would take.
+    fn acknowledged(&mut self, outstanding: usize, elapsed: Duration) {
+        let proven = acknowledged_in(MEDIA_TARGET, outstanding, elapsed).clamp(
+            PORTABLE_FRAME_MEDIA_MIN_BYTES,
+            PORTABLE_FRAME_MEDIA_MAX_BYTES,
+        );
+        self.0 = if elapsed > MEDIA_TARGET {
+            proven
+        } else {
+            proven.max(self.0)
+        };
     }
 }
 
@@ -82,14 +121,17 @@ pub struct NativeRenderState {
     budget: Option<MediaBudget>,
     pub seq: u64,
     pub acknowledged: u64,
-    /// The newest frames the client has not acknowledged, in frame order. At most
-    /// `MAX_UNACKED_FRAMES`: that many fill the window whatever their size, and with fewer
-    /// outstanding every one of them is here.
+    /// The frames the client has not acknowledged, in frame order. `MAX_UNACKED_FRAMES` of them
+    /// fill the window whatever their size, and the screen sends nothing past a full window, so
+    /// every outstanding frame stays here until its ACK.
     unacked_frames: VecDeque<UnackedFrame>,
     /// A client with this many encoded frame bytes it has not acknowledged gets no more until
     /// it does. Checked before a frame is built, so the frame that crosses it is still sent.
     /// Set by each ACK that covers a recorded frame, from the newest one it covers.
     pub(super) window_bytes: WindowBytes,
+    /// The adaptive media allowance. Set by each ACK that covers a recorded frame with media,
+    /// from the newest one it covers.
+    media_bytes: FrameMediaBytes,
     /// The time frames are sent and acknowledged at, instead of the clock.
     #[cfg(any(test, feature = "native-update-test-support"))]
     test_now: Option<Instant>,
@@ -97,7 +139,8 @@ pub struct NativeRenderState {
     media: Vec<(u64, Retained)>,
     /// Panes whose image this viewer's budget refused, retried after a releasing ACK.
     deferred_panes: BTreeSet<PaneId>,
-    /// Set by the first refusal of an overload episode; cleared by the next staged image.
+    /// Set by the first refusal of an overload episode. The episode ends when the budget has
+    /// drained: the first reservation after that clears it.
     overloaded: bool,
     /// Chunked transfers not yet completed or abandoned, in creation order.
     transfers: Vec<PendingTransfer>,
@@ -113,7 +156,8 @@ pub struct NativeRenderState {
     /// An unstarted transfer returned its lease without an ACK-keyed entry. The next
     /// accepted ACK retries deferred panes as if it had released media.
     released_unretained: bool,
-    /// Media bytes one frame may carry to a chunked viewer; `None` is the production value.
+    /// Media bytes one frame may carry to a chunked viewer, set by tests; `None` is the
+    /// production rule.
     frame_media: Option<usize>,
     /// What remains of the current frame's media allowance.
     frame_media_left: usize,
@@ -975,14 +1019,15 @@ impl NativeRenderState {
         root: Option<MediaRoot>,
         budget: Option<MediaBudget>,
     ) -> Self {
-        Self {
+        let mut state = Self {
             agreement,
             root,
             budget,
             negotiated: true,
-            frame_media_left: PORTABLE_FRAME_MEDIA_BYTES,
             ..Default::default()
-        }
+        };
+        state.begin_frame();
+        state
     }
 
     pub fn force_repaint(&mut self) {
@@ -1059,6 +1104,7 @@ impl NativeRenderState {
             len,
             outstanding: self.unacked_frame_bytes() + len,
             sent: self.now(),
+            media: self.frame_media_left < self.frame_allowance(),
         });
     }
 
@@ -1113,8 +1159,16 @@ impl NativeRenderState {
         self.frame_media_left = self.frame_allowance();
     }
 
+    /// The media bytes one frame may carry. Only a viewer that receives chunked media and has
+    /// no shared root adapts to its link. One with a shared root keeps the constant even if a
+    /// file write fails: a smaller allowance would also move its small inline images to files.
     fn frame_allowance(&self) -> usize {
-        self.frame_media.unwrap_or(PORTABLE_FRAME_MEDIA_BYTES)
+        self.frame_media
+            .unwrap_or(if self.chunked() && self.root.is_none() {
+                self.media_bytes.0
+            } else {
+                PORTABLE_FRAME_MEDIA_BYTES
+            })
     }
 
     /// Un-ACKed chunk bytes outside the chunk window's frame, which whole transfers sent
@@ -1133,7 +1187,13 @@ impl NativeRenderState {
     fn reserve(&mut self, len: usize) -> std::result::Result<MediaLease, Staging> {
         let budget = self.budget.get_or_insert_with(MediaBudget::viewer);
         match budget.try_reserve(len) {
-            Ok(lease) => Ok(lease),
+            Ok(lease) => {
+                if budget.usage().entries == 1 {
+                    // Nothing else is retained, so the budget had drained.
+                    self.overloaded = false;
+                }
+                Ok(lease)
+            },
             Err(refusal) => {
                 if !self.overloaded {
                     self.overloaded = true;
@@ -1169,7 +1229,6 @@ impl NativeRenderState {
             .context("stage shared native image")
             .to_log()
             .ok()?;
-        self.overloaded = false;
         let path = file.path();
         self.media.push((self.seq, Retained::File(file)));
         Some(Staging::Shared(path))
@@ -1196,7 +1255,6 @@ impl NativeRenderState {
             Ok(lease) => lease,
             Err(staging) => return staging,
         };
-        self.overloaded = false;
         self.transfers.push(PendingTransfer {
             key: image.key,
             raster_revision: image.raster_revision,
@@ -1388,10 +1446,15 @@ impl NativeRenderState {
         let covered = self
             .unacked_frames
             .partition_point(|frame| frame.seq <= self.acknowledged);
-        let newest = self.unacked_frames.drain(..covered).next_back();
-        if let Some(newest) = newest {
-            let elapsed = self.now().saturating_duration_since(newest.sent);
+        let now = self.now();
+        let covered: Vec<UnackedFrame> = self.unacked_frames.drain(..covered).collect();
+        if let Some(newest) = covered.last() {
+            let elapsed = now.saturating_duration_since(newest.sent);
             self.window_bytes = WindowBytes::acknowledged(newest.outstanding, elapsed);
+        }
+        if let Some(newest) = covered.iter().rfind(|frame| frame.media) {
+            let elapsed = now.saturating_duration_since(newest.sent);
+            self.media_bytes.acknowledged(newest.outstanding, elapsed);
         }
         let retained = self.media.len();
         self.media.retain(|(frame, _)| *frame > self.acknowledged);

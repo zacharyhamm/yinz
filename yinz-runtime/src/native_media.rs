@@ -33,10 +33,26 @@ pub const VIEWER_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 // A viewer with nothing outstanding can always take any image the reader would accept.
 const _: () = assert!(VIEWER_MEDIA_BYTES >= MAX_SHARED_IMAGE_BYTES && VIEWER_MEDIA_ENTRIES > 0);
 
-/// Inline residency and transfer-chunk bytes one native frame may carry to a viewer that
-/// agreed chunked media. Larger images continue in later frames, one un-ACKed chunk frame
-/// at a time.
+/// The most inline residency and transfer-chunk bytes any native frame may carry to a viewer
+/// that agreed chunked media, and the allowance of one that also has a shared root. Without a
+/// shared root the allowance adapts to the link, within the bounds below. Larger images
+/// continue in later frames, one un-ACKed chunk frame at a time.
 pub const PORTABLE_FRAME_MEDIA_BYTES: usize = 8 * 1024 * 1024;
+/// An adaptive allowance never falls below this, however slow the link is.
+pub const PORTABLE_FRAME_MEDIA_MIN_BYTES: usize = 16 * 1024;
+/// The adaptive allowance of a viewer that has not acknowledged any media yet.
+pub const PORTABLE_FRAME_MEDIA_START_BYTES: usize = 256 * 1024;
+/// An adaptive allowance never exceeds this, however fast the link is. Two images of 1 MiB
+/// redrawn together still fit in one frame; with less room, the second would stay blank for as
+/// long as the redraws outpace the ACKs. It also bounds how long an image that does not
+/// compress can hold back text on a slow link, after one that compressed well made the link
+/// look fast.
+pub const PORTABLE_FRAME_MEDIA_MAX_BYTES: usize = 2 * 1024 * 1024;
+const _: () = assert!(
+    PORTABLE_FRAME_MEDIA_MIN_BYTES <= PORTABLE_FRAME_MEDIA_START_BYTES
+        && PORTABLE_FRAME_MEDIA_START_BYTES <= PORTABLE_FRAME_MEDIA_MAX_BYTES
+        && PORTABLE_FRAME_MEDIA_MAX_BYTES <= PORTABLE_FRAME_MEDIA_BYTES
+);
 /// Room left in a portable frame for cells, records, sideband and the IPC envelope.
 pub const PORTABLE_FRAME_HEADROOM_BYTES: usize = 32 * 1024 * 1024;
 

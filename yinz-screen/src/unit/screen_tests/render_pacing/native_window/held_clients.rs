@@ -4,6 +4,10 @@ use super::super::super::capabilities::kitty_rgba_upload;
 use super::*;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+use yinz_runtime::native_media::{
+    PORTABLE_FRAME_MEDIA_MAX_BYTES, PORTABLE_FRAME_MEDIA_MIN_BYTES,
+    PORTABLE_FRAME_MEDIA_START_BYTES,
+};
 use yinz_types::data::{OverlayPlacement, PaletteColor};
 use yinz_types::geometry::{FloatingPaneCoordinates, PercentOrFixed};
 use yinz_types::internal_ids::NotificationId;
@@ -1170,26 +1174,33 @@ fn an_ack_that_raises_the_byte_limit_recovers_a_held_client_once() {
     }
 }
 
-/// An image that spans frames keeps its transfer across skips: each repaint continues it. A
-/// chunk fills the window however fast the ACKs are.
+/// An image that spans frames keeps its transfer across skips: each repaint continues it, by
+/// the smallest chunk after slow ACKs and by the largest after fast ones.
 #[test]
 fn an_image_larger_than_a_frame_completes_across_skipped_frames() {
-    for round_trip in [Duration::from_secs(10), Duration::from_millis(1)] {
-        large_image_across_skipped_frames(round_trip);
-    }
+    large_image_across_skipped_frames(Duration::from_secs(10), 280, PORTABLE_FRAME_MEDIA_MIN_BYTES);
+    large_image_across_skipped_frames(
+        Duration::from_millis(1),
+        1152,
+        PORTABLE_FRAME_MEDIA_MAX_BYTES,
+    );
 }
 
+/// Loads a square image whose first frame carries a new viewer's allowance, and each later one
+/// `chunk` bytes.
 #[track_caller]
-fn large_image_across_skipped_frames(round_trip: Duration) {
-    const SIDE: u32 = 2048;
+fn large_image_across_skipped_frames(round_trip: Duration, side: u32, chunk: usize) {
+    let bytes = (side * side * 4) as usize;
+    let repaints = (bytes - PORTABLE_FRAME_MEDIA_START_BYTES).div_ceil(chunk);
+    assert!(repaints > 2, "several repaints continue the transfer");
     let mut session = Session::with(&[OTHER_CLIENT]);
     session.cell_size();
-    let upload = kitty_rgba_upload(1, SIDE, 9);
+    let upload = kitty_rgba_upload(1, side, 9);
     session.print(&String::from_utf8([b"\x1b[8;1H".to_vec(), upload].concat()).unwrap());
     session.round_trip = round_trip;
     session.pass(&[OTHER_CLIENT]);
     session.quiet_with(&[OTHER_CLIENT]);
-    let complete = [(9, (SIDE * SIDE * 4) as usize)];
+    let complete = [(9, bytes)];
     let images = |session: &Session, client: ClientId| -> Vec<_> {
         let placed = session.pictures[&client].placed();
         placed.iter().map(|placed| placed.1).collect()
@@ -1197,7 +1208,11 @@ fn large_image_across_skipped_frames(round_trip: Duration) {
     assert_eq!(images(&session, OTHER_CLIENT), complete);
     let mut frames = 0;
     while images(&session, CLIENT).is_empty() {
-        // The chunk fills the window, so this output is skipped.
+        // A small chunk leaves room in the window for a few frames of text.
+        if !session.paced.screen.native_window_is_full(CLIENT) {
+            session.hold(1, &[CLIENT], &[OTHER_CLIENT]);
+        }
+        // The window is full, so this output is skipped.
         for n in 0..2 {
             session.print(&format!("\x1b[1;1Hround-{frames}-{n}"));
             let rendered = session.pass(&[OTHER_CLIENT]);
@@ -1207,9 +1222,9 @@ fn large_image_across_skipped_frames(round_trip: Duration) {
         session.ack_all(CLIENT);
         session.render().only(CLIENT);
         frames += 1;
-        assert!(frames < 6, "the transfer restarts with every repaint");
+        assert!(frames <= repaints, "a repaint restarted the transfer");
     }
-    assert!(frames > 0, "the image fitted one frame");
+    assert_eq!(frames, repaints);
     assert_eq!(images(&session, CLIENT), complete);
     session.ack_all(CLIENT);
     session.quiet_with(&[CLIENT, OTHER_CLIENT]);

@@ -4,6 +4,9 @@ const CLIENT_1: yinz_types::internal_ids::ClientId = yinz_types::internal_ids::C
 const PLUGIN_77: yinz_types::internal_ids::PluginId = yinz_types::internal_ids::PluginId::new(77);
 
 use super::*;
+use yinz_runtime::native_media::{
+    PORTABLE_FRAME_MEDIA_MIN_BYTES, PORTABLE_FRAME_MEDIA_START_BYTES,
+};
 use yinz_types::internal_ids::TabId;
 
 #[test]
@@ -1721,10 +1724,12 @@ pub(super) fn kitty_rgba_upload(id: u32, side: u32, shade: u8) -> Vec<u8> {
     bytes
 }
 
-/// Chunk (id, offset, length) records, cancels and completed transfer ids in `client`'s
-/// frames, and the last frame's sequence number.
+/// Chunk (id, offset, length) records, cancels, completed transfer ids and lengths of inline
+/// images in `client`'s frames, and the last frame's sequence number.
 #[derive(Debug, Default)]
 struct Transfers {
+    frames: usize,
+    inline: Vec<usize>,
     chunks: Vec<(u64, u32, usize)>,
     cancels: Vec<u64>,
     completed: Vec<u64>,
@@ -1742,6 +1747,7 @@ fn drain_transfers(receiver: &ServerReceiver, client: ClientId) -> Transfers {
             continue;
         };
         let view = decode(bytes).unwrap();
+        seen.frames += 1;
         seen.last = Some(view.header().seq);
         for record in view.graphics() {
             match record {
@@ -1759,12 +1765,13 @@ fn drain_transfers(receiver: &ServerReceiver, client: ClientId) -> Transfers {
                 } => seen
                     .completed
                     .push(u64::from_le_bytes(data.as_slice().try_into().unwrap())),
-                GraphicsRecord::Residency { medium, .. } => {
+                GraphicsRecord::Residency { medium, data, .. } => {
                     assert_ne!(
                         medium,
                         GraphicsMedium::SharedFile,
                         "portable frame named a path"
-                    )
+                    );
+                    seen.inline.push(data.len());
                 },
                 _ => {},
             }
@@ -1773,160 +1780,193 @@ fn drain_transfers(receiver: &ServerReceiver, client: ClientId) -> Transfers {
     seen
 }
 
-/// A forwarded viewer with a 16 MiB transfer half sent and a 9 MiB one waiting, unstarted,
-/// for the ACK of the frame that carried the first half. The second image spans frames, so
-/// it cannot ride whole past the closed window.
-fn portable_viewer_mid_transfer() -> (Screen, ServerReceiver, u64) {
-    use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
-    use yinz_types::render_negotiation::{Offer, Request, CHUNKED};
-    let size = Size { cols: 80, rows: 24 };
-    let (mut screen, _held, receiver) =
-        create_new_screen_with_capture(size, true, true, true, false);
-    new_tab(&mut screen, 1, TabId::new(0));
-    *screen.core.character_cell_size.borrow_mut() = Some(SizeInPixels {
-        width: 8,
-        height: 16,
-    });
-    screen
-        .negotiate_render(CLIENT_1, Request::Offer(Offer::reader(None)))
-        .unwrap();
-    assert_ne!(
-        screen.core.native_render_clients[&CLIENT_1].agreement.media & CHUNKED,
-        0
-    );
-    screen.render_to_clients().unwrap();
-    let initial = drain_transfers(&receiver, CLIENT_1).last.unwrap();
-    screen.acknowledge_native_frame(CLIENT_1, initial).unwrap();
-    // Both images arrive before one render: the frame that starts the first one fills the
-    // frame window, so no later frame could register the second as waiting.
-    let output = [
-        b"\x1b[1;1H".to_vec(),
-        kitty_rgba_upload(1, 2048, 1),
-        b"\x1b[20;1H".to_vec(),
-        kitty_rgba_upload(2, SECOND, 2),
-    ]
-    .concat();
-    screen
-        .get_active_tab_mut(CLIENT_1)
-        .unwrap()
-        .get_active_pane_mut(CLIENT_1)
-        .unwrap()
-        .terminal_mut()
-        .unwrap()
-        .handle_pty_bytes(output);
-    screen.render_to_clients().unwrap();
-    let first = drain_transfers(&receiver, CLIENT_1);
-    assert_eq!(
-        first.chunks,
-        [(1, 0, PORTABLE_FRAME_MEDIA_BYTES)],
-        "{first:?}"
-    );
-    let high = first.last.unwrap();
-    screen.render_to_clients().unwrap();
-    let waiting = drain_transfers(&receiver, CLIENT_1);
-    assert!(
-        waiting.chunks.is_empty(),
-        "the window is closed: {waiting:?}"
-    );
-    let usage = screen.core.native_render_clients[&CLIENT_1].media_usage();
-    assert_eq!(
-        (usage.entries, usage.bytes),
-        (2, 2048 * 2048 * 4 + SECOND_BYTES)
-    );
-    (screen, receiver, high)
+/// A forwarded viewer whose frames are sent and acknowledged at times the test sets, so
+/// scheduling cannot change its media allowance.
+struct PortableViewer {
+    screen: Screen,
+    receiver: ServerReceiver,
+    now: std::time::Instant,
 }
 
-/// The side of the second image in `portable_viewer_mid_transfer`, larger than one frame's
-/// media allowance.
-const SECOND: u32 = 1536;
+impl PortableViewer {
+    /// One that has acknowledged its first frame, with its frame window at the smallest size.
+    fn new() -> Self {
+        use yinz_types::render_negotiation::{Offer, Request, CHUNKED};
+        let size = Size { cols: 80, rows: 24 };
+        let (mut screen, _held, receiver) =
+            create_new_screen_with_capture(size, true, true, true, false);
+        new_tab(&mut screen, 1, TabId::new(0));
+        *screen.core.character_cell_size.borrow_mut() = Some(SizeInPixels {
+            width: 8,
+            height: 16,
+        });
+        screen
+            .negotiate_render(CLIENT_1, Request::Offer(Offer::reader(None)))
+            .unwrap();
+        assert_ne!(
+            screen.core.native_render_clients[&CLIENT_1].agreement.media & CHUNKED,
+            0
+        );
+        let mut viewer = Self {
+            screen,
+            receiver,
+            now: std::time::Instant::now(),
+        };
+        viewer.set_clock();
+        let initial = viewer.render().last.unwrap();
+        viewer.ack_a_minute_later(initial);
+        viewer
+    }
+
+    fn set_clock(&mut self) {
+        let clients = &mut self.screen.core.native_render_clients;
+        clients.get_mut(&CLIENT_1).unwrap().set_test_now(self.now);
+    }
+
+    fn print(&mut self, bytes: Vec<u8>) {
+        self.screen
+            .get_active_tab_mut(CLIENT_1)
+            .unwrap()
+            .handle_pty_bytes(TerminalId::new(1), bytes)
+            .unwrap();
+    }
+
+    fn render(&mut self) -> Transfers {
+        self.screen.render_to_clients().unwrap();
+        drain_transfers(&self.receiver, CLIENT_1)
+    }
+
+    /// Late enough to leave the media allowance and the frame window at their floors.
+    fn ack_a_minute_later(&mut self, seq: u64) {
+        self.now += std::time::Duration::from_secs(60);
+        self.set_clock();
+        self.screen.acknowledge_native_frame(CLIENT_1, seq).unwrap();
+    }
+
+    fn usage(&self) -> (usize, usize) {
+        let usage = self.screen.core.native_render_clients[&CLIENT_1].media_usage();
+        (usage.entries, usage.bytes)
+    }
+}
+
+/// The images of `portable_viewer_mid_transfer`. The first is just larger than a new viewer's
+/// media allowance. What is left of it, and the second, take two frames at the smallest one.
+const FIRST: u32 = 257;
+const FIRST_BYTES: usize = (FIRST * FIRST * 4) as usize;
+const SECOND: u32 = 80;
 const SECOND_BYTES: usize = (SECOND * SECOND * 4) as usize;
+/// The first image's bytes in its second frame, and the second image's beside them.
+const FIRST_REST: usize = FIRST_BYTES - PORTABLE_FRAME_MEDIA_START_BYTES;
+const SECOND_START: usize = PORTABLE_FRAME_MEDIA_MIN_BYTES - FIRST_REST;
+const _: () = assert!(
+    FIRST_BYTES > PORTABLE_FRAME_MEDIA_START_BYTES
+        && FIRST_REST < PORTABLE_FRAME_MEDIA_MIN_BYTES
+        && SECOND_BYTES > SECOND_START
+        && SECOND_BYTES - SECOND_START <= PORTABLE_FRAME_MEDIA_MIN_BYTES
+);
+
+/// A viewer with most of one transfer sent, in a frame it has not acknowledged, and another
+/// waiting, unstarted, for that ACK. Returns that frame's sequence number too.
+fn portable_viewer_mid_transfer() -> (PortableViewer, u64) {
+    let mut viewer = PortableViewer::new();
+    // Both images arrive before one render: the frame that starts the first one fills the
+    // frame window, so no later frame could register the second as waiting.
+    viewer.print(
+        [
+            b"\x1b[1;1H".to_vec(),
+            kitty_rgba_upload(1, FIRST, 1),
+            b"\x1b[20;1H".to_vec(),
+            kitty_rgba_upload(2, SECOND, 2),
+        ]
+        .concat(),
+    );
+    let first = viewer.render();
+    assert_eq!(
+        first.chunks,
+        [(1, 0, PORTABLE_FRAME_MEDIA_START_BYTES)],
+        "{first:?}"
+    );
+    let waiting = viewer.render();
+    assert_eq!(waiting.frames, 0, "the window is closed: {waiting:?}");
+    assert_eq!(viewer.usage(), (2, FIRST_BYTES + SECOND_BYTES));
+    (viewer, first.last.unwrap())
+}
+
+/// What the ACK of `portable_viewer_mid_transfer`'s frame opens: the rest of the first image,
+/// and the start of the second, with the next id.
+fn assert_rest_and_second(sent: &Transfers) {
+    let rest = PORTABLE_FRAME_MEDIA_START_BYTES as u32;
+    assert_eq!(
+        sent.chunks,
+        [(1, rest, FIRST_REST), (2, 0, SECOND_START)],
+        "{sent:?}"
+    );
+    assert_eq!(sent.completed, [1]);
+}
 
 #[test]
 fn render_negotiation_portable_ack_opens_the_window_and_continues_transfers() {
-    use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
-    let (mut screen, receiver, high) = portable_viewer_mid_transfer();
+    let (mut viewer, high) = portable_viewer_mid_transfer();
     // A stale ACK opens nothing and renders nothing.
-    screen.acknowledge_native_frame(CLIENT_1, high - 1).unwrap();
-    screen.render_to_clients().unwrap();
-    assert!(drain_transfers(&receiver, CLIENT_1).chunks.is_empty());
+    viewer.ack_a_minute_later(high - 1);
+    assert_eq!(viewer.render().frames, 0);
     // The ACK of the chunk frame re-renders the waiting pane, which carries the rest.
-    screen.acknowledge_native_frame(CLIENT_1, high).unwrap();
-    screen.render_to_clients().unwrap();
-    let rest = drain_transfers(&receiver, CLIENT_1);
-    assert_eq!(
-        rest.chunks,
-        [(
-            1,
-            PORTABLE_FRAME_MEDIA_BYTES as u32,
-            PORTABLE_FRAME_MEDIA_BYTES
-        )]
-    );
-    assert_eq!(rest.completed, [1]);
-    // The second image starts on the next opened window, with the next id, and
-    // completes on the one after.
-    screen
-        .acknowledge_native_frame(CLIENT_1, rest.last.unwrap())
-        .unwrap();
-    screen.render_to_clients().unwrap();
-    let second = drain_transfers(&receiver, CLIENT_1);
-    assert_eq!(second.chunks, [(2, 0, PORTABLE_FRAME_MEDIA_BYTES)]);
-    assert!(second.completed.is_empty());
-    screen
-        .acknowledge_native_frame(CLIENT_1, second.last.unwrap())
-        .unwrap();
-    screen.render_to_clients().unwrap();
-    let last = drain_transfers(&receiver, CLIENT_1);
+    viewer.ack_a_minute_later(high);
+    let rest = viewer.render();
+    assert_rest_and_second(&rest);
+    // The second image completes on the next opened window, and not before.
+    assert!(viewer.render().chunks.is_empty());
+    viewer.ack_a_minute_later(rest.last.unwrap());
+    let last = viewer.render();
     assert_eq!(
         last.chunks,
-        [(
-            2,
-            PORTABLE_FRAME_MEDIA_BYTES as u32,
-            SECOND_BYTES - PORTABLE_FRAME_MEDIA_BYTES
-        )]
+        [(2, SECOND_START as u32, SECOND_BYTES - SECOND_START)]
     );
     assert_eq!(last.completed, [2]);
-    screen
-        .acknowledge_native_frame(CLIENT_1, last.last.unwrap())
-        .unwrap();
-    let usage = screen.core.native_render_clients[&CLIENT_1].media_usage();
-    assert_eq!((usage.entries, usage.bytes), (0, 0));
+    viewer.ack_a_minute_later(last.last.unwrap());
+    assert_eq!(viewer.usage(), (0, 0));
+}
+
+/// Adds a viewer that is not native, for which the tab keeps rendering.
+fn add_healthy_viewer(viewer: &mut PortableViewer) -> ClientId {
+    let healthy = ClientId::new(2);
+    viewer.screen.add_client(healthy).unwrap();
+    healthy
+}
+
+/// Renders once. The healthy viewer receives `text`, and the portable one nothing.
+#[track_caller]
+fn assert_only_healthy_receives(viewer: &mut PortableViewer, healthy: ClientId, text: &str) {
+    viewer.screen.render_to_clients().unwrap();
+    let mut received = String::new();
+    for (event, _) in viewer.receiver.try_iter() {
+        match event {
+            ServerInstruction::RenderFrames(frames) => assert!(frames.is_empty(), "{text}"),
+            ServerInstruction::Render(Some(mut output)) => {
+                received.push_str(&output.remove(&healthy).unwrap());
+            },
+            _ => {},
+        }
+    }
+    assert!(
+        received.contains(text),
+        "the healthy viewer keeps the tab rendering"
+    );
 }
 
 /// A healthy viewer keeps the tab rendering while a transfer waits for the ACK of the frame that
 /// filled the window. That ACK asks for one repaint, which also continues the transfer.
 #[test]
 fn render_negotiation_transfer_resumes_with_the_repaint_after_the_window_reopens() {
-    use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
-    let (mut screen, receiver, high) = portable_viewer_mid_transfer();
-    let healthy = ClientId::new(2);
-    screen.add_client(healthy).unwrap();
-    let mut healthy_bytes = String::new();
+    let (mut viewer, high) = portable_viewer_mid_transfer();
+    let healthy = add_healthy_viewer(&mut viewer);
     for n in 0..5 {
-        screen
-            .get_active_tab_mut(CLIENT_1)
-            .unwrap()
-            .handle_pty_bytes(
-                TerminalId::new(1),
-                format!("\x1b[23;1Htick-{n}").into_bytes(),
-            )
-            .unwrap();
-        screen.render_to_clients().unwrap();
-        for (event, _) in receiver.try_iter() {
-            match event {
-                ServerInstruction::RenderFrames(frames) => assert!(frames.is_empty(), "{n}"),
-                ServerInstruction::Render(Some(mut output)) => {
-                    healthy_bytes.push_str(&output.remove(&healthy).unwrap());
-                },
-                _ => {},
-            }
-        }
-        assert!(
-            healthy_bytes.contains(&format!("tick-{n}")),
-            "the healthy viewer keeps the tab rendering"
-        );
+        let text = format!("tick-{n}");
+        viewer.print(format!("\x1b[23;1H{text}").into_bytes());
+        assert_only_healthy_receives(&mut viewer, healthy, &text);
     }
     let (sender, jobs) = channels::unbounded();
-    screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(sender));
+    viewer.screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(sender));
     let renders = || {
         drain_background_jobs(&jobs)
             .iter()
@@ -1934,20 +1974,56 @@ fn render_negotiation_transfer_resumes_with_the_repaint_after_the_window_reopens
             .count()
     };
 
-    screen.acknowledge_native_frame(CLIENT_1, high).unwrap();
+    viewer.ack_a_minute_later(high);
     assert_eq!(renders(), 1);
-    screen.render_to_clients().unwrap();
-    let rest = drain_transfers(&receiver, CLIENT_1);
+    let rest = viewer.render();
     assert_eq!(rest.last, Some(high + 1));
-    let half = PORTABLE_FRAME_MEDIA_BYTES;
-    assert_eq!(rest.chunks, [(1, half as u32, half)]);
-    assert_eq!(rest.completed, [1]);
+    assert_rest_and_second(&rest);
+}
+
+/// A slow viewer beside a healthy one misses the redraws of an image, so the late ACK of the
+/// version it received still shrinks its allowance.
+#[test]
+fn render_negotiation_redraws_beside_a_healthy_viewer_shrink_a_slow_ones_chunks() {
+    // 196 KiB, which fits a new viewer's allowance.
+    const SIDE: u32 = 224;
+    const BYTES: usize = (SIDE * SIDE * 4) as usize;
+    let mut viewer = PortableViewer::new();
+    let draw = |viewer: &mut PortableViewer, version: u8| {
+        let text = format!("version-{version}");
+        viewer.print(
+            [
+                format!("\x1b[23;1H{text}\x1b[1;1H").into_bytes(),
+                kitty_rgba_upload(1, SIDE, version),
+            ]
+            .concat(),
+        );
+        text
+    };
+    draw(&mut viewer, 0);
+    let first = viewer.render();
+    assert_eq!((first.frames, &first.inline[..]), (1, &[BYTES][..]));
+    let healthy = add_healthy_viewer(&mut viewer);
+    for version in 1..=6 {
+        let text = draw(&mut viewer, version);
+        assert_only_healthy_receives(&mut viewer, healthy, &text);
+    }
+    viewer.ack_a_minute_later(first.last.unwrap());
+    let next = viewer.render();
+    assert_eq!(next.frames, 1);
+    assert_eq!(next.chunks, [(1, 0, PORTABLE_FRAME_MEDIA_MIN_BYTES)]);
+    assert!(next.inline.is_empty(), "{next:?}");
 }
 
 #[test]
 fn render_negotiation_withdraw_mid_transfer_releases_leases_on_ack() {
     use yinz_types::render_negotiation::{Decision, Offer, Request};
-    let (mut screen, receiver, _held) = portable_viewer_mid_transfer();
+    let (viewer, _held) = portable_viewer_mid_transfer();
+    let PortableViewer {
+        mut screen,
+        receiver,
+        ..
+    } = viewer;
     let withdrawn_at = screen.core.native_render_clients[&CLIENT_1].seq;
     screen
         .negotiate_render(CLIENT_1, Request::Withdraw)
@@ -1960,7 +2036,7 @@ fn render_negotiation_withdraw_mid_transfer_releases_leases_on_ack() {
     let retired = |screen: &Screen| screen.core.retired_native_clients[&CLIENT_1].media_usage();
     assert_eq!(
         (retired(&screen).entries, retired(&screen).bytes),
-        (1, 2048 * 2048 * 4)
+        (1, FIRST_BYTES)
     );
     // A reattached viewer starts its own transfers under its own budget.
     let next = ClientId::new(2);
@@ -1995,7 +2071,8 @@ fn render_negotiation_withdraw_mid_transfer_releases_leases_on_ack() {
         "the old attachment's ACK released the new one's"
     );
     // Withdraw then close releases on removal instead.
-    let (mut screen, _receiver, _held) = portable_viewer_mid_transfer();
+    let (viewer, _held) = portable_viewer_mid_transfer();
+    let mut screen = viewer.screen;
     screen
         .negotiate_render(CLIENT_1, Request::Withdraw)
         .unwrap();

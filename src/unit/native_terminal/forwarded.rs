@@ -18,7 +18,7 @@ use yinz_ipc::{
     ipc::{ClientToServerMsg as Client, PixelDimensions, ServerToClientMsg as Server},
 };
 use yinz_native_terminal::ForwardedWindow;
-use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
+use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_MAX_BYTES;
 use yinz_test_support::Watched;
 use yinz_types::{
     input::{actions::Action, cli_assets::CliAssets},
@@ -473,8 +473,8 @@ impl Log {
             Server::RenderFrame { frame } => {
                 // Panics on any residency naming a server-local file.
                 let carried = Carried::of(&frame);
-                let media = carried.chunks.iter().map(|(_, _, len)| len).sum();
-                if media > PORTABLE_FRAME_MEDIA_BYTES {
+                let media = carried.chunk_bytes();
+                if media > PORTABLE_FRAME_MEDIA_MAX_BYTES {
                     return Err(format!("frame {} carried {media} chunk bytes", carried.seq));
                 }
                 if carried.seq <= self.highest_frame {

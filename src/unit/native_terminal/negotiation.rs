@@ -9,7 +9,9 @@ use yinz_ipc::{
     client_server_contract::client_server_contract as wire,
     ipc::{ClientToServerMsg as Client, ExitReason, PixelDimensions, ServerToClientMsg as Server},
 };
-use yinz_runtime::native_media::MediaRoot;
+use yinz_runtime::native_media::{
+    MediaRoot, PORTABLE_FRAME_MEDIA_MAX_BYTES, PORTABLE_FRAME_MEDIA_START_BYTES,
+};
 use yinz_types::{
     input::cli_assets::CliAssets,
     pane_size::{Size, SizeInPixels},
@@ -167,7 +169,11 @@ pub(super) fn advertised_attachment_in(
     session: &str,
     size: Size,
 ) -> (UnixStream, Vec<u8>) {
-    let mut stream = server_in(fixture, session);
+    advertised_attachment_over(server_in(fixture, session), size)
+}
+
+/// `advertised_attachment_in` on a connection to the server that is already open.
+fn advertised_attachment_over(mut stream: UnixStream, size: Size) -> (UnixStream, Vec<u8>) {
     send(
         &mut stream,
         Client::AttachClient {
@@ -889,6 +895,10 @@ impl Carried {
         carried
     }
 
+    pub(super) fn chunk_bytes(&self) -> usize {
+        self.chunks.iter().map(|(_, _, len)| len).sum()
+    }
+
     fn first_chunks(&self) -> Vec<u64> {
         self.chunks
             .iter()
@@ -973,7 +983,7 @@ fn render_negotiation_headless_accepts_an_older_server_inline_agreement() {
 #[test]
 fn render_negotiation_established_forward_assembles_a_chunked_100_mib_image() {
     use interprocess::os::unix::uds_local_socket::Stream;
-    use yinz_runtime::native_media::{MAX_SHARED_IMAGE_BYTES, PORTABLE_FRAME_MEDIA_BYTES};
+    use yinz_runtime::native_media::MAX_SHARED_IMAGE_BYTES;
     let fixture = start_images("large");
     let _text = text_viewer(&fixture);
     let (local, client) = UnixStream::pair().unwrap();
@@ -1025,8 +1035,8 @@ fn render_negotiation_established_forward_assembles_a_chunked_100_mib_image() {
         };
         frames += 1;
         let carried = Carried::of(&frame);
-        let media: usize = carried.chunks.iter().map(|(_, _, len)| len).sum();
-        assert!(media <= PORTABLE_FRAME_MEDIA_BYTES);
+        let media = carried.chunk_bytes();
+        assert!(media <= PORTABLE_FRAME_MEDIA_MAX_BYTES);
         received += media;
         if !carried.chunks.is_empty() {
             first_chunk.get_or_insert(frames);
@@ -2641,7 +2651,12 @@ impl PortableViewer {
 
     /// `attach` from a terminal of `size`, larger or smaller than the tab.
     fn attach_sized(fixture: &NativeFixture, size: Size) -> (Self, Carried) {
-        let (stream, tag) = advertised_attachment_in(fixture, SESSION, size);
+        Self::attach_over(server(fixture), size)
+    }
+
+    /// `attach_sized` on a connection to the server that is already open.
+    fn attach_over(stream: UnixStream, size: Size) -> (Self, Carried) {
+        let (stream, tag) = advertised_attachment_over(stream, size);
         let mut viewer = Self {
             stream,
             tag,
@@ -2689,6 +2704,8 @@ impl PortableViewer {
                 },
                 Server::RenderFrame { frame } => {
                     let carried = Carried::of(&frame);
+                    let media = carried.chunk_bytes();
+                    assert!(media <= PORTABLE_FRAME_MEDIA_MAX_BYTES, "{media}");
                     self.state.apply_frame(&frame).unwrap();
                     self.last = self.last.max(carried.seq);
                     return PortableEvent::Frame(carried);
@@ -2717,8 +2734,9 @@ impl PortableViewer {
         frames
     }
 
-    /// Frames up to the first that carries chunk bytes. That one is left outstanding and fills
-    /// the frame window by itself; those before it are acknowledged.
+    /// Frames up to the first that carries chunk bytes. That one is left outstanding; those
+    /// before it are acknowledged. The first chunk of an attachment also fills the frame window
+    /// by itself. How large a later one is depends on how long earlier ACKs took.
     fn frames_until_chunk(&mut self) -> Vec<Carried> {
         let mut frames = Vec::new();
         loop {
@@ -2769,23 +2787,52 @@ impl PortableViewer {
     }
 }
 
+/// The first chunk of an attachment's first replacement, whose ACKs have measured nothing yet.
+const FIRST_CHUNK: [(u64, u32, usize); 1] = [(1, 0, PORTABLE_FRAME_MEDIA_START_BYTES)];
+
+/// Asserts that `frames` carry the rest of the replacement that `FIRST_CHUNK` began, in order
+/// and nothing else, and complete it with the last of them.
+#[track_caller]
+fn assert_rest_of_first_replacement(frames: &[Carried]) {
+    let mut received = PORTABLE_FRAME_MEDIA_START_BYTES;
+    for (id, offset, len) in frames.iter().flat_map(|frame| &frame.chunks) {
+        assert_eq!((*id, *offset as usize), (1, received));
+        received += len;
+    }
+    assert_eq!(received as u64, REPLACEMENT_BYTES);
+    assert!(frames.iter().all(|frame| frame.cancels.is_empty()));
+    let (last, before) = frames.split_last().unwrap();
+    assert!(before.iter().all(|frame| frame.transfers.is_empty()));
+    assert_eq!(last.transfers, [1]);
+}
+
+/// Asserts that `frames`, sent without an ACK of `started`, carry no more of any image. A chunk
+/// smaller than the frame window leaves room for text, and for the cancel of its replaced image.
+/// Returns those cancels.
+#[track_caller]
+fn cancels_without_media(frames: &[Carried]) -> Vec<u64> {
+    for frame in frames {
+        assert!(
+            frame.chunks.is_empty() && frame.transfers.is_empty() && frame.inline == 0,
+            "media was sent without an ACK: {frame:?}"
+        );
+    }
+    frames.iter().flat_map(|f| f.cancels.clone()).collect()
+}
+
 #[test]
 fn native_media_portable_withheld_acks_defer_replacement_within_budget() {
-    use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
     let fixture = start_images("replace");
     let mut text = text_viewer(&fixture);
     // Keeps the tab rendering while native viewers, this text one included, are behind.
     let ansi = AnsiViewer::attach(&fixture);
     let (mut viewer, first) = PortableViewer::attach(&fixture);
     viewer.ack(first.seq);
-    // The first 16 MiB replacement starts; its second half waits for an ACK withheld below,
-    // and the frame with its first half fills the frame window.
+    // The first 16 MiB replacement starts; its rest waits for an ACK withheld below, and the
+    // frame with its first chunk fills the frame window.
     trigger(&fixture, "replace-1");
     let frames = viewer.frames_until_chunk();
-    assert_eq!(
-        frames.last().unwrap().chunks,
-        [(1, 0, PORTABLE_FRAME_MEDIA_BYTES)]
-    );
+    assert_eq!(frames.last().unwrap().chunks, FIRST_CHUNK);
     wait_text(&mut text, "REPLACED-001");
     for n in 2..=5 {
         replace(&fixture, &mut text, n);
@@ -2958,35 +3005,153 @@ fn native_media_portable_waiting_transfers_apply_in_order() {
         let past = viewer.roundtrip();
         assert!(past.is_empty(), "sent past a full window: {past:?}");
     }
+    // The third image can start in the frame that completes the second.
     let mut started = Vec::new();
-    while started.len() < 2 {
+    let mut completed = Vec::new();
+    while completed.len() < 2 {
         for frame in viewer.complete() {
             started.extend(frame.first_chunks());
+            completed.extend(frame.transfers);
         }
     }
     // Each first chunk took the next id when it reached the wire, and the client
     // accepted every frame.
     assert_eq!(started, [2, 3]);
+    assert_eq!(completed, [2, 3]);
     assert_eq!(viewer.image_shades(), [1, 2, 3]);
     assert!(shows(&viewer.state, "SENT-003"));
     ansi.finish();
 }
 
+/// A link that carries a limited number of bytes a second from the server, and delays both
+/// directions. It never drops or reorders anything.
+struct SlowLink {
+    /// Bytes a second from the server; zero for no limit.
+    rate: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl SlowLink {
+    const DELAY: Duration = Duration::from_millis(75);
+
+    /// Connects to the server through a link of `rate` bytes a second. Its threads end when
+    /// either side closes.
+    fn connect(fixture: &NativeFixture, rate: u64) -> (Self, UnixStream) {
+        let rate = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(rate));
+        let server = server(fixture);
+        let (near, far) = UnixStream::pair().unwrap();
+        // The link waits for as long as the attachment lives.
+        server.set_read_timeout(None).unwrap();
+        let unlimited = std::sync::Arc::default();
+        Self::carry(&server, &far, rate.clone());
+        Self::carry(&far, &server, unlimited);
+        (Self { rate }, bounded(near))
+    }
+
+    /// Lets everything not yet sent through at once.
+    fn lift(&self) {
+        self.rate.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn carry(
+        from: &UnixStream,
+        to: &UnixStream,
+        rate: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+        let (queue, queued) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (sent, travelling) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+        // The sending side never waits for the link, as when buffers along it are large.
+        std::thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok(len @ 1..) = from.read(&mut bytes) {
+                if queue.send(bytes[..len].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        // These sleeps are the link's own timing. No test waits for a condition with them.
+        std::thread::spawn(move || {
+            let mut idle_from = Instant::now();
+            for bytes in queued {
+                let rate = rate.load(std::sync::atomic::Ordering::Relaxed);
+                idle_from = idle_from.max(Instant::now());
+                if let Some(nanos) = (bytes.len() as u64 * 1_000_000_000).checked_div(rate) {
+                    idle_from += Duration::from_nanos(nanos);
+                    std::thread::sleep(idle_from.saturating_duration_since(Instant::now()));
+                }
+                if sent.send((Instant::now() + Self::DELAY, bytes)).is_err() {
+                    break;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for (arrives, bytes) in travelling {
+                std::thread::sleep(arrives.saturating_duration_since(Instant::now()));
+                if to.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(std::net::Shutdown::Both);
+        });
+    }
+}
+
+/// On a link of 512 kbit/s with a 150 ms round trip, a 2 MiB image that does not compress takes
+/// half a minute. Text printed meanwhile appears between its chunks. This asserts the order of
+/// what arrives, not when, so a loaded machine cannot change the outcome.
+#[test]
+fn native_media_portable_text_appears_while_an_image_loads_over_a_slow_link() {
+    const BYTES: usize = 1024 * 512 * 4;
+    let fixture = start_images("noise");
+    let _text = text_viewer(&fixture);
+    let (link, stream) = SlowLink::connect(&fixture, 64_000);
+    let (mut viewer, first) = PortableViewer::attach_over(stream, ATTACH_SIZE);
+    viewer.ack(first.seq);
+    trigger(&fixture, "image-1");
+    let frames = viewer.frames_until_chunk();
+    let started = frames.last().unwrap();
+    assert_eq!(started.chunks, FIRST_CHUNK);
+    let mut received = started.chunk_bytes();
+    viewer.ack(started.seq);
+    // Each line is printed once the one before it has been shown, so each takes a frame of its
+    // own, and all of them arrive before the image does.
+    for n in 1..=5 {
+        trigger(&fixture, &format!("tick-{n}"));
+        let frames = viewer.frames_until(&format!("TICK-{n:03}"));
+        assert!(!frames.is_empty());
+        for frame in frames {
+            assert!(frame.transfers.is_empty(), "the image came before line {n}");
+            received += frame.chunk_bytes();
+        }
+    }
+    assert!(received < BYTES);
+    link.lift();
+    let frames = viewer.complete();
+    received += frames.iter().map(Carried::chunk_bytes).sum::<usize>();
+    assert_eq!(received, BYTES);
+    assert_eq!(frames.last().unwrap().transfers, [1]);
+    let graphics = viewer.state.graphics();
+    let [placement] = graphics.placements().collect::<Vec<_>>()[..] else {
+        panic!("expected one placement")
+    };
+    let expected = fs::read(fixture.fixture.path().join("noise.rgba")).unwrap();
+    assert_eq!(expected.len(), BYTES);
+    assert!(graphics.image(placement.image_id).unwrap().pixels == expected);
+}
+
 #[test]
 fn native_media_portable_disconnect_and_withdraw_races() {
-    use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
     let fixture = start_images("replace");
     let mut text = text_viewer(&fixture);
     replace(&fixture, &mut text, 1);
-    let half = [(1, 0, PORTABLE_FRAME_MEDIA_BYTES)];
     // (1) Peer loss mid-transfer.
     let (lost, first) = PortableViewer::attach(&fixture);
-    assert_eq!(first.chunks, half);
+    assert_eq!(first.chunks, FIRST_CHUNK);
     drop(lost);
     // (2) Withdrawal mid-transfer: nothing further reaches the withdrawn attachment.
     let (mut withdrawn, first) = PortableViewer::attach(&fixture);
     assert_eq!(
-        first.chunks, half,
+        first.chunks, FIRST_CHUNK,
         "each attachment numbers its own transfers"
     );
     withdrawn.send(Client::NativeRenderRequest(caps::Request::Withdraw));
@@ -3005,9 +3170,8 @@ fn native_media_portable_disconnect_and_withdraw_races() {
     assert!(matches!(withdrawn.next(), PortableEvent::Rejected));
     // (3) A reattached viewer gets a fresh transfer that completes.
     let (mut fresh, first) = PortableViewer::attach(&fixture);
-    assert_eq!(first.chunks, half);
-    let frames = fresh.complete();
-    assert_eq!(frames.last().unwrap().transfers, [1]);
+    assert_eq!(first.chunks, FIRST_CHUNK);
+    assert_rest_of_first_replacement(&fresh.complete());
     assert_eq!(fresh.image_shades(), [1]);
     drop(withdrawn);
     // The session keeps rendering after every race.
@@ -3140,7 +3304,6 @@ impl AnsiViewer {
 
 #[test]
 fn native_media_shared_portable_and_ansi_viewers_attach_together() {
-    use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
     let fixture = start_images("replace");
     let mut text = text_viewer(&fixture);
     let ansi = AnsiViewer::attach(&fixture);
@@ -3157,10 +3320,7 @@ fn native_media_shared_portable_and_ansi_viewers_attach_together() {
     };
     let file = file.clone();
     let frames = remote.frames_until_chunk();
-    assert_eq!(
-        frames.last().unwrap().chunks,
-        [(1, 0, PORTABLE_FRAME_MEDIA_BYTES)]
-    );
+    assert_eq!(frames.last().unwrap().chunks, FIRST_CHUNK);
     ansi.wait_render("REPLACED-001");
     assert_eq!(
         staged(&fixture).into_keys().collect::<Vec<_>>(),
@@ -3169,8 +3329,7 @@ fn native_media_shared_portable_and_ansi_viewers_attach_together() {
     );
     // The remote viewer completes its transfer. Its ACKs release none of the local
     // viewer's media.
-    let frames = remote.complete();
-    assert_eq!(frames.last().unwrap().transfers, [1]);
+    assert_rest_of_first_replacement(&remote.complete());
     assert_eq!(remote.image_shades(), [1]);
     remote.ack(remote.last);
     remote.roundtrip();
@@ -3180,6 +3339,7 @@ fn native_media_shared_portable_and_ansi_viewers_attach_together() {
     assert_eq!(local.image_shades(), [1]);
     // The remote viewer withholds its ACKs while the local viewer keeps consuming
     // replacements from its own budget.
+    let mut cancels = Vec::new();
     for n in 2..=4 {
         trigger(&fixture, &format!("replace-{n}"));
         let files = local.next_files();
@@ -3192,11 +3352,11 @@ fn native_media_shared_portable_and_ansi_viewers_attach_together() {
         if n == 2 {
             let frames = remote.frames_until_chunk();
             let started = frames.last().unwrap();
-            assert_eq!(started.chunks, [(2, 0, PORTABLE_FRAME_MEDIA_BYTES)]);
+            assert_eq!(started.first_chunks(), [2]);
+            assert_eq!(started.chunks.len(), 1);
             assert!(started.transfers.is_empty());
         } else {
-            let past = remote.roundtrip();
-            assert!(past.is_empty(), "replacement {n} sent without an ACK");
+            cancels.extend(cancels_without_media(&remote.roundtrip()));
         }
     }
     // The local viewer now withholds its ACK; the remote viewer resumes with the latest
@@ -3206,9 +3366,9 @@ fn native_media_shared_portable_and_ansi_viewers_attach_together() {
     let [held] = held.as_slice() else {
         panic!("expected one held file, got {held:?}")
     };
-    assert!(remote.roundtrip().is_empty());
+    cancels.extend(cancels_without_media(&remote.roundtrip()));
     let frames = remote.complete();
-    let cancels: Vec<_> = frames.iter().flat_map(|f| f.cancels.clone()).collect();
+    cancels.extend(frames.iter().flat_map(|f| f.cancels.clone()));
     assert_eq!(cancels, [2], "only the started transfer is cancelled");
     let started: Vec<_> = frames.iter().flat_map(Carried::first_chunks).collect();
     assert_eq!(started, [3]);
@@ -3226,7 +3386,6 @@ fn native_media_shared_portable_and_ansi_viewers_attach_together() {
 
 #[test]
 fn native_media_portable_stalled_reader_replacing_large_images_resumes_in_order() {
-    use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
     let fixture = start_images("replace");
     let mut text = text_viewer(&fixture);
     let (mut viewer, first) = PortableViewer::attach(&fixture);
@@ -3240,25 +3399,25 @@ fn native_media_portable_stalled_reader_replacing_large_images_resumes_in_order(
         replace(&fixture, &mut text, n);
     }
     // On resuming, the production reader applies in order the few frames the window let
-    // through. The last of them holds the opening chunk of the first replacement.
+    // through. One of them holds the opening chunk of the first replacement.
     let frames = viewer.roundtrip();
     let seqs: Vec<_> = frames.iter().map(|f| f.seq).collect();
     assert_eq!(seqs.first(), Some(&(read + 1)));
     assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
     assert!(seqs.len() <= 4, "sent past a full window: {seqs:?}");
-    assert_eq!(
-        frames.last().unwrap().chunks,
-        [(2, 0, PORTABLE_FRAME_MEDIA_BYTES)]
-    );
-    assert!(frames
-        .iter()
-        .all(|f| f.transfers.is_empty() && f.inline == 0 && f.cancels.is_empty()));
+    let opening = frames.iter().position(|f| !f.chunks.is_empty()).unwrap();
+    assert_eq!(frames[opening].chunks.len(), 1);
+    assert_eq!(frames[opening].first_chunks(), [2]);
+    assert!(frames[opening].transfers.is_empty());
+    assert!(cancels_without_media(&frames[..opening]).is_empty());
+    let mut cancels = cancels_without_media(&frames[opening + 1..]);
     assert!(viewer.image_shades().is_empty());
     assert!(!shows(&viewer.state, "REPLACED-012"));
     // Its ACK brings one repaint, which cancels that transfer and resumes only the latest
     // replacement.
     let frames = viewer.complete();
-    assert_eq!(frames[0].cancels, [2]);
+    cancels.extend(frames.iter().flat_map(|f| f.cancels.clone()));
+    assert_eq!(cancels, [2]);
     let started: Vec<_> = frames.iter().flat_map(Carried::first_chunks).collect();
     assert_eq!(started, [3]);
     assert_eq!(frames.last().unwrap().transfers, [3]);
@@ -3292,7 +3451,6 @@ fn grid(state: &TerminalState) -> (usize, usize) {
 
 #[test]
 fn native_media_reconnect_mid_transfer_fences_delayed_old_generation_events() {
-    use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
     let fixture = start_images("replace");
     let mut text = text_viewer(&fixture);
     // Keeps the tab rendering while native viewers, this text one included, are behind.
@@ -3334,14 +3492,13 @@ fn native_media_reconnect_mid_transfer_fences_delayed_old_generation_events() {
     });
     drop(new);
 
-    // Portable: the old attachment is halfway through its transfer when the viewer
+    // Portable: the old attachment is in the middle of its transfer when the viewer
     // reconnects.
-    let half = [(1, 0, PORTABLE_FRAME_MEDIA_BYTES)];
     let (mut old, old_first) = PortableViewer::attach(&fixture);
-    assert_eq!(old_first.chunks, half);
+    assert_eq!(old_first.chunks, FIRST_CHUNK);
     let (mut new, new_first) = PortableViewer::attach(&fixture);
     assert_eq!(
-        new_first.chunks, half,
+        new_first.chunks, FIRST_CHUNK,
         "each attachment numbers its own transfers"
     );
     let size = grid(&new.state);
@@ -3357,23 +3514,16 @@ fn native_media_reconnect_mid_transfer_fences_delayed_old_generation_events() {
     // The old connection's delayed ACK continues only its own transfer. The replacement's
     // arrival did not clear the old display, which would have restarted it.
     old.ack(old_first.seq);
-    let continued = loop {
+    let mut continued = Vec::new();
+    while !continued
+        .last()
+        .is_some_and(|frame: &Carried| !frame.transfers.is_empty())
+    {
         let frame = old.frame();
-        assert!(
-            frame.cancels.is_empty() && frame.first_chunks().is_empty(),
-            "the old transfer restarted: {frame:?}"
-        );
-        if !frame.transfers.is_empty() {
-            break frame;
-        }
-    };
-    let rest = (
-        1,
-        PORTABLE_FRAME_MEDIA_BYTES as u32,
-        PORTABLE_FRAME_MEDIA_BYTES,
-    );
-    assert_eq!(continued.chunks, [rest]);
-    assert_eq!(continued.transfers, [1]);
+        old.ack(frame.seq);
+        continued.push(frame);
+    }
+    assert_rest_of_first_replacement(&continued);
     assert_eq!(old.image_shades(), [1]);
     old.send(Client::NativeRenderRequest(caps::Request::Withdraw));
     drop(old);
@@ -3384,10 +3534,7 @@ fn native_media_reconnect_mid_transfer_fences_delayed_old_generation_events() {
         );
     }
     // The replacement's own ACK continues its transfer where its first frame left it.
-    let frames = new.complete();
-    let chunks: Vec<_> = frames.iter().flat_map(|f| f.chunks.clone()).collect();
-    assert_eq!(chunks, [rest]);
-    assert_eq!(frames.last().unwrap().transfers, [1]);
+    assert_rest_of_first_replacement(&new.complete());
     assert_eq!(new.image_shades(), [1]);
     assert_eq!(grid(&new.state), size);
     replace(&fixture, &mut text, 2);

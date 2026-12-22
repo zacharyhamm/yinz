@@ -260,6 +260,8 @@ fn native_media_portable_frame_allowance_fits_the_ipc_frame_with_headroom() {
     // than one, and a threshold-sized image fits in one.
     const { assert!(MAX_SHARED_IMAGE_BYTES > PORTABLE_FRAME_MEDIA_BYTES) };
     const { assert!(SHARED_MEDIA_MIN_BYTES <= PORTABLE_FRAME_MEDIA_BYTES) };
+    // Two images of 1 MiB redrawn together fit in one frame of an adaptive allowance.
+    const { assert!(PORTABLE_FRAME_MEDIA_MAX_BYTES >= 2 * 1024 * 1024) };
     assert_eq!(
         MAX_SHARED_IMAGE_BYTES.div_ceil(PORTABLE_FRAME_MEDIA_BYTES),
         13

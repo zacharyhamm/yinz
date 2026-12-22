@@ -3,6 +3,7 @@ import base64
 import fcntl
 import os
 from pathlib import Path
+import random
 import struct
 import sys
 import termios
@@ -23,8 +24,8 @@ def sized():
         "HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))
     return rows > 0 and cols > 0 and width == cols * 8 and height == rows * 16
 
-def transmit(n, width, height, params="", action="T"):
-    rgba = bytes((n % 256, 72, 13, 255)) * (width * height)
+def transmit(n, width, height, params="", action="T", rgba=None):
+    rgba = rgba or bytes((n % 256, 72, 13, 255)) * (width * height)
     payload = base64.b64encode(zlib.compress(rgba, 1))
     for start in range(0, len(payload), 4096):
         more = int(start + 4096 < len(payload))
@@ -84,6 +85,19 @@ if sys.argv[1] == "ticks":
         n += 1
         wait_for(lambda: (root / f"tick-{n}").exists())
         print(f"\033[{3 + n % 30};1HTICK-{n:03}", end="", flush=True)
+if sys.argv[1] == "noise":
+    # A 2 MiB image of random pixels, which no compression makes smaller, shown through a small
+    # source rectangle. noise.rgba holds the pixels. Then each tick-N prints one line.
+    rgba = random.Random(1).randbytes(1024 * 512 * 4)
+    (root / "noise.rgba").write_bytes(rgba)
+    wait_for(lambda: (root / "image-1").exists())
+    os.write(1, b"\033[5;1H")
+    transmit(1, 1024, 512, "i=1,x=0,y=0,w=64,h=64,", rgba=rgba)
+    n = 0
+    while True:
+        n += 1
+        wait_for(lambda: (root / f"tick-{n}").exists())
+        print(f"\033[1;1HTICK-{n:03}", end="", flush=True)
 if sys.argv[1] == "scene":
     # A Kitty image with an explicit placement and a Sixel near the pane's top right, where
     # toasts slide in, then a marker. scene-2 retransmits the Kitty image with another shade.

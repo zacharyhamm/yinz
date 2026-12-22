@@ -153,6 +153,8 @@ mod budget {
         placements: usize,
         cells: bool,
         seq: u64,
+        /// The encoded length of the whole frame.
+        bytes: usize,
         cleared: bool,
         /// (transfer id, offset, length) of every chunk.
         chunks: Vec<(u64, u32, usize)>,
@@ -427,6 +429,7 @@ mod budget {
                     let mut frame = Frame {
                         cells: view.rows().any(|(_, cells)| cells[0].character() == 'Z'),
                         seq: header.seq,
+                        bytes: bytes.len(),
                         cleared: header.full_repaint() || header.clear(),
                         ..Default::default()
                     };
@@ -858,7 +861,6 @@ mod budget {
         use yinz_runtime::native_media::{MAX_SHARED_IMAGE_BYTES, PORTABLE_FRAME_MEDIA_BYTES};
         let budget = MediaBudget::viewer();
         let (mut scene, viewer) = portable_scene(budget.clone(), PORTABLE_FRAME_MEDIA_BYTES);
-        scene.states.get_mut(&viewer).unwrap().frame_media = None;
         let image = scene.store(5120, 3);
         let mut received = 0;
         let mut frames = 0;
@@ -1291,10 +1293,9 @@ mod budget {
 
     #[test]
     fn render_negotiation_portable_replacement_before_ack_swaps_in_one_frame() {
-        use yinz_runtime::native_media::VIEWER_MEDIA_ENTRIES;
+        use yinz_runtime::native_media::{PORTABLE_FRAME_MEDIA_BYTES, VIEWER_MEDIA_ENTRIES};
         let budget = MediaBudget::viewer();
-        let (mut scene, viewer) = portable_scene(budget.clone(), ALLOWANCE);
-        scene.states.get_mut(&viewer).unwrap().frame_media = None;
+        let (mut scene, viewer) = portable_scene(budget.clone(), PORTABLE_FRAME_MEDIA_BYTES);
         let mut image = scene.store(256, 1);
         let frame = scene.render_one(viewer, pane(1), &[(image, 1, 256)]);
         assert_eq!((frame.transfers.len(), frame.placements), (1, 1));
@@ -1354,7 +1355,6 @@ mod budget {
         const { assert!(VIEWER_MEDIA_BYTES / BYTES * BYTES > WRITER_RENDER_BYTES) };
         let budget = MediaBudget::viewer();
         let (mut scene, viewer) = portable_scene(budget.clone(), PORTABLE_FRAME_MEDIA_BYTES);
-        scene.states.get_mut(&viewer).unwrap().frame_media = None;
         let mut image = scene.store(SIDE, 1);
         // A viewer behind its tab's other recipients keeps receiving frames without
         // ACKing any of them.
@@ -1436,6 +1436,685 @@ mod budget {
         let frame = scene.render_one(viewer, pane(2), &[(refused, 2, 256)]);
         assert_eq!(frame.first_chunks().len(), 1, "{frame:?}");
         assert_eq!(budget.usage().entries, 1);
+    }
+
+    /// The media allowance a portable viewer's ACK times give it, with a clock the test sets.
+    mod allowance {
+        use super::*;
+        use std::time::{Duration, Instant};
+        use yinz_runtime::native_media::{
+            PORTABLE_FRAME_MEDIA_BYTES, PORTABLE_FRAME_MEDIA_MAX_BYTES,
+            PORTABLE_FRAME_MEDIA_MIN_BYTES, PORTABLE_FRAME_MEDIA_START_BYTES,
+        };
+
+        const VIEWER: ClientId = ClientId::new(1);
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * KIB;
+        const TARGET: Duration = Duration::from_millis(500);
+        /// Late enough to leave any allowance at its floor.
+        const VERY_LATE: Duration = Duration::from_secs(3600);
+
+        fn ms(ms: u64) -> Duration {
+            Duration::from_millis(ms)
+        }
+
+        /// One viewer whose frames are sent and acknowledged at `now`.
+        struct Viewer {
+            scene: Scene,
+            now: Instant,
+        }
+
+        impl Viewer {
+            /// A forwarded viewer under the production rule.
+            fn portable() -> Self {
+                let mut scene = Scene::new();
+                scene.portable(VIEWER, MediaBudget::viewer(), 0);
+                scene.states.get_mut(&VIEWER).unwrap().frame_media = None;
+                Self::of(scene)
+            }
+
+            fn of(scene: Scene) -> Self {
+                let mut viewer = Self {
+                    scene,
+                    now: Instant::now(),
+                };
+                viewer.wait(Duration::ZERO);
+                viewer
+            }
+
+            fn state(&self) -> &NativeRenderState {
+                &self.scene.states[&VIEWER]
+            }
+
+            fn allowance(&self) -> usize {
+                self.state().frame_allowance()
+            }
+
+            fn wait(&mut self, time: Duration) {
+                self.now += time;
+                let state = self.scene.states.get_mut(&VIEWER).unwrap();
+                state.set_test_now(self.now);
+            }
+
+            fn show(&mut self, placements: &[Shown]) -> Frame {
+                self.scene.render_one(VIEWER, pane(1), placements)
+            }
+
+            /// A frame of text only.
+            fn text(&mut self) -> Frame {
+                let frame = self.scene.render_panes(&[]).remove(&VIEWER).unwrap();
+                assert!(frame.cells && frame.media == 0, "{frame:?}");
+                frame
+            }
+
+            fn ack_after(&mut self, time: Duration, seq: u64) {
+                self.wait(time);
+                self.scene.ack(VIEWER, seq);
+            }
+        }
+
+        /// Pixels that differ along the image, so a lost or repeated chunk shows.
+        fn patterned(viewer: &Viewer, side: u32) -> (InternalImageId, Vec<u8>) {
+            let bytes: Vec<u8> = (0..side * side * 4)
+                .map(|at| (at ^ (at >> 8) ^ (at >> 16)) as u8)
+                .collect();
+            let mut image = image(side, 0);
+            image.bytes = bytes.clone();
+            let id = viewer
+                .scene
+                .output
+                .kitty_image_store
+                .borrow_mut()
+                .store_image(image)
+                .unwrap();
+            (id, bytes)
+        }
+
+        #[test]
+        fn native_media_allowance_follows_how_long_media_acks_take() {
+            let mut viewer = Viewer::portable();
+            assert_eq!(viewer.allowance(), 256 * KIB);
+            assert_eq!(viewer.allowance(), PORTABLE_FRAME_MEDIA_START_BYTES);
+            // Large enough for every frame below to use its whole allowance.
+            let image = viewer.scene.store(2048, 1);
+            let shown = [(image, 1, 2048)];
+            let first = viewer.show(&shown);
+            assert_eq!(first.media, 256 * KIB);
+            // An ACK in a fifth of the target proves five times what was outstanding.
+            viewer.ack_after(ms(100), first.seq);
+            assert_eq!(viewer.allowance(), 5 * first.bytes);
+            // One that takes no time proves no limit.
+            let frame = viewer.show(&shown);
+            assert_eq!(frame.media, 5 * first.bytes);
+            viewer.ack_after(Duration::ZERO, frame.seq);
+            assert_eq!(viewer.allowance(), 2 * MIB);
+            assert_eq!(viewer.allowance(), PORTABLE_FRAME_MEDIA_MAX_BYTES);
+            // The ceiling holds, and an ACK after exactly the target does not lower it.
+            for elapsed in [Duration::ZERO, ms(100), TARGET] {
+                let frame = viewer.show(&shown);
+                assert_eq!(frame.media, 2 * MIB);
+                viewer.ack_after(elapsed, frame.seq);
+                assert_eq!(viewer.allowance(), 2 * MIB, "{elapsed:?}");
+            }
+            // Just over the target lowers it to slightly less than was outstanding.
+            let frame = viewer.show(&shown);
+            viewer.ack_after(ms(501), frame.seq);
+            assert_eq!(viewer.allowance(), frame.bytes * 500 / 501);
+            assert!(viewer.allowance() < 2 * MIB);
+            // The floor holds however late the ACK is, and is not a trap.
+            for _ in 0..2 {
+                let frame = viewer.show(&shown);
+                viewer.ack_after(VERY_LATE, frame.seq);
+                assert_eq!(viewer.allowance(), 16 * KIB);
+                assert_eq!(viewer.allowance(), PORTABLE_FRAME_MEDIA_MIN_BYTES);
+            }
+            let frame = viewer.show(&shown);
+            assert_eq!(frame.media, 16 * KIB);
+            viewer.ack_after(ms(100), frame.seq);
+            assert_eq!(viewer.allowance(), 5 * frame.bytes);
+        }
+
+        #[test]
+        fn native_media_allowance_falls_only_past_the_exact_target() {
+            let mut viewer = Viewer::portable();
+            let image = viewer.scene.store(1024, 1);
+            let frame = viewer.show(&[(image, 1, 1024)]);
+            viewer.ack_after(TARGET, frame.seq);
+            // More than the allowance was outstanding: the frame's cells and records count.
+            assert_eq!(viewer.allowance(), frame.bytes);
+            let frame = viewer.show(&[(image, 1, 1024)]);
+            viewer.ack_after(TARGET + Duration::from_nanos(1), frame.seq);
+            assert_eq!(viewer.allowance(), frame.bytes - 1);
+        }
+
+        #[test]
+        fn native_media_allowance_counts_everything_outstanding_and_the_newest_media_frame() {
+            // Text sent before the media frame has to arrive before it.
+            let mut viewer = Viewer::portable();
+            let image = viewer.scene.store(1024, 1);
+            let text = viewer.text();
+            let media = viewer.show(&[(image, 1, 1024)]);
+            viewer.ack_after(ms(100), media.seq);
+            assert_eq!(viewer.allowance(), 5 * (text.bytes + media.bytes));
+
+            // Text sent after it does not: the ACK that covers both measures the media frame.
+            let mut viewer = Viewer::portable();
+            let image = viewer.scene.store(1024, 1);
+            let media = viewer.show(&[(image, 1, 1024)]);
+            viewer.wait(ms(300));
+            let text = viewer.text();
+            viewer.ack_after(ms(100), text.seq);
+            assert_eq!(viewer.allowance(), media.bytes * 500 / 400);
+
+            // Of several media frames, the newest counts.
+            let mut viewer = Viewer::portable();
+            let images = [1, 2].map(|shade| viewer.scene.store(128, shade));
+            let first = viewer.show(&[(images[0], 1, 128)]);
+            viewer.wait(ms(600));
+            let second = viewer.show(&[(images[0], 1, 128), (images[1], 2, 128)]);
+            assert_eq!((first.inline, second.inline), (1, 1));
+            viewer.ack_after(ms(100), second.seq);
+            assert_eq!(viewer.allowance(), 5 * (first.bytes + second.bytes));
+        }
+
+        #[test]
+        fn native_media_allowance_ignores_what_says_nothing_about_it() {
+            // A small image, acknowledged within the target, proves less than the allowance.
+            let mut viewer = Viewer::portable();
+            let small = viewer.scene.store(64, 1);
+            let frame = viewer.show(&[(small, 1, 64)]);
+            assert_eq!(frame.inline, 1);
+            viewer.ack_after(ms(400), frame.seq);
+            assert_eq!(viewer.allowance(), 256 * KIB);
+            // Text proves nothing, neither late nor at once.
+            for elapsed in [VERY_LATE, Duration::ZERO] {
+                let frame = viewer.text();
+                viewer.ack_after(elapsed, frame.seq);
+                assert_eq!(viewer.allowance(), 256 * KIB, "{elapsed:?}");
+            }
+            // Stale and future ACKs cover no frame, and a duplicate covers it no longer.
+            let image = viewer.scene.store(1024, 2);
+            let frame = viewer.show(&[(image, 2, 1024)]);
+            for seq in [frame.seq - 1, frame.seq + 1] {
+                viewer.ack_after(ms(200), seq);
+                assert_eq!(viewer.allowance(), 256 * KIB, "{seq}");
+            }
+            viewer.ack_after(Duration::ZERO, frame.seq);
+            let proven = frame.bytes * 500 / 400;
+            assert_eq!(viewer.allowance(), proven);
+            viewer.ack_after(VERY_LATE, frame.seq);
+            assert_eq!(viewer.allowance(), proven);
+        }
+
+        /// Loads `shown` with ACKs after `elapsed` and returns the frames that carried it.
+        fn load(viewer: &mut Viewer, shown: Shown, elapsed: Duration) -> Vec<Frame> {
+            let mut frames = Vec::new();
+            loop {
+                let allowance = viewer.allowance();
+                let frame = viewer.show(&[shown]);
+                assert_portable(&frame, allowance);
+                assert_eq!(frame.inline, 0);
+                viewer.ack_after(elapsed, frame.seq);
+                frames.push(frame);
+                if frames.last().unwrap().placements == 1 {
+                    return frames;
+                }
+                assert!(frames.len() < 1000, "the image never completes");
+            }
+        }
+
+        fn pixels(frames: &[Frame]) -> Vec<u8> {
+            frames
+                .iter()
+                .flat_map(|frame| frame.data.values().flatten().copied())
+                .collect()
+        }
+
+        #[test]
+        fn native_media_allowance_completes_larger_images_while_it_changes() {
+            let sizes = |frames: &[Frame]| frames.iter().map(|f| f.media).collect::<Vec<_>>();
+            let mut viewer = Viewer::portable();
+            let (image, bytes) = patterned(&viewer, 1024);
+            let growing = load(&mut viewer, (image, 1, 1024), ms(200));
+            let carried = sizes(&growing);
+            assert!(carried.len() > 2, "{carried:?}");
+            assert!(
+                carried[..carried.len() - 1].is_sorted_by(|a, b| a < b),
+                "{carried:?}"
+            );
+            assert_eq!(pixels(&growing), bytes);
+
+            let mut viewer = Viewer::portable();
+            let (image, bytes) = patterned(&viewer, 1024);
+            let shrinking = load(&mut viewer, (image, 1, 1024), ms(1000));
+            let carried = sizes(&shrinking);
+            assert!(carried[1] < carried[0] && carried[2] < carried[1]);
+            assert!(carried[10..carried.len() - 1]
+                .iter()
+                .all(|carried| *carried == 16 * KIB));
+            assert_eq!(pixels(&shrinking), bytes);
+
+            // Under the size that is always a transfer, but over the allowance.
+            let (image, bytes) = patterned(&viewer, 128);
+            assert_eq!(viewer.allowance(), 16 * KIB);
+            let small = load(&mut viewer, (image, 2, 128), ms(1000));
+            assert_eq!(sizes(&small), [16 * KIB; 4]);
+            assert_eq!(pixels(&small), bytes);
+            assert_eq!(viewer.state().media_usage(), MediaUsage::default());
+        }
+
+        #[test]
+        fn native_media_allowance_adapts_only_for_chunked_viewers_without_a_shared_root() {
+            let negotiated = |scene: &mut Scene, media, root| {
+                let agreement = caps::Agreement {
+                    media,
+                    ..Default::default()
+                };
+                let budget = Some(MediaBudget::viewer());
+                scene.add(
+                    VIEWER,
+                    NativeRenderState::negotiated(agreement, root, budget),
+                );
+            };
+            let all = caps::INLINE | caps::SHARED | caps::CHUNKED;
+
+            let mut scene = Scene::new();
+            let root = Some(scene.root.clone());
+            negotiated(&mut scene, all, root);
+            let mut viewer = Viewer::of(scene);
+            // Small images stay inline, up to the constant, whatever the ACKs say.
+            let images: Vec<Shown> = (0..20)
+                .map(|n| (viewer.scene.store(128, n), u64::from(n), 128))
+                .collect();
+            for shown in images.chunks(5) {
+                let frame = viewer.show(shown);
+                assert_eq!((frame.inline, frame.shared.len()), (5, 0), "{frame:?}");
+                viewer.ack_after(VERY_LATE, frame.seq);
+                assert_eq!(viewer.allowance(), PORTABLE_FRAME_MEDIA_BYTES);
+            }
+
+            // Nor does it adapt when its files cannot be written and images travel as chunks.
+            let mut scene = Scene::new();
+            let gone = tempfile::tempdir().unwrap();
+            let root = MediaRoot::open(gone.path()).unwrap();
+            drop(gone);
+            negotiated(&mut scene, all, Some(root));
+            let mut viewer = Viewer::of(scene);
+            let image = viewer.scene.store(2048, 1);
+            for _ in 0..2 {
+                let frame = viewer.show(&[(image, 1, 2048)]);
+                assert_eq!(frame.media, PORTABLE_FRAME_MEDIA_BYTES);
+                viewer.ack_after(VERY_LATE, frame.seq);
+                assert_eq!(viewer.allowance(), PORTABLE_FRAME_MEDIA_BYTES);
+            }
+
+            // Without chunked media every image travels whole.
+            let mut scene = Scene::new();
+            scene.add(
+                VIEWER,
+                NativeRenderState::negotiated(Default::default(), None, None),
+            );
+            let mut viewer = Viewer::of(scene);
+            for shade in 1..=2 {
+                let image = viewer.scene.store(1024, shade);
+                let frame = viewer.show(&[(image, 1, 1024)]);
+                assert_eq!((frame.inline, frame.media), (1, 4 * MIB));
+                viewer.ack_after(VERY_LATE, frame.seq);
+                assert_eq!(viewer.allowance(), PORTABLE_FRAME_MEDIA_BYTES);
+            }
+        }
+
+        /// A link compresses what it forwards, so an image that compresses well makes it look
+        /// fast. The next image that does not compress may fill one frame of the ceiling, whose
+        /// ACK then corrects the allowance.
+        #[test]
+        fn native_media_allowance_ceiling_bounds_an_image_after_one_that_compresses() {
+            const RATE: u64 = 64_000;
+            const ROUND_TRIP: Duration = Duration::from_millis(150);
+            let mut viewer = Viewer::portable();
+            let budget = viewer.state().media_budget().unwrap().clone();
+            let load = |viewer: &mut Viewer, (image, uid, side): Shown, ratio: u64| {
+                let total = (side * side * 4) as usize;
+                let mut chunks = Vec::new();
+                while chunks.iter().sum::<usize>() < total {
+                    let frame = viewer.show(&[(image, uid, side)]);
+                    // The literal: a higher ceiling lengthens the wait for text.
+                    assert!(frame.media <= 2 * MIB, "{}", frame.media);
+                    chunks.push(frame.media);
+                    let elapsed =
+                        Duration::from_nanos(frame.media as u64 * 1_000_000_000 / ratio / RATE);
+                    viewer.ack_after(ROUND_TRIP + elapsed, frame.seq);
+                    if chunks.iter().sum::<usize>() == total {
+                        assert_eq!((frame.transfers.len(), frame.placements), (1, 1));
+                    }
+                }
+                assert_eq!(chunks.iter().sum::<usize>(), total);
+                assert_eq!(budget.usage(), MediaUsage::default());
+                chunks
+            };
+            for round in 0..2u8 {
+                let compressible = viewer.scene.store(2048, 1 + round);
+                load(&mut viewer, (compressible, 1, 2048), 500);
+                assert_eq!(viewer.allowance(), 2 * MIB, "round {round}");
+                // Just under 8 MiB.
+                let random = viewer.scene.store(1448, 101 + round);
+                let chunks = load(&mut viewer, (random, 1, 1448), 1);
+                assert_eq!(chunks[0], 2 * MIB, "round {round}");
+                assert!(
+                    chunks[1..].iter().all(|chunk| *chunk <= 32 * KIB),
+                    "round {round}: {chunks:?}"
+                );
+            }
+        }
+
+        /// A link that carries `rate` bytes a second, one frame after the other, to a viewer
+        /// that acknowledges each a round trip after it arrived.
+        #[derive(Clone, Copy, Debug)]
+        struct Link {
+            rate: u64,
+            round_trip: Duration,
+        }
+
+        impl Link {
+            fn new(rate: u64, round_trip: u64) -> Self {
+                Self {
+                    rate,
+                    round_trip: ms(round_trip),
+                }
+            }
+        }
+
+        /// 100 Mbit/s and 1 Gbit/s over a long distance, 512 kbit/s, and 10 Mbit/s.
+        const LONG_DISTANCE: [(u64, u64); 2] = [(12_500_000, 150), (125_000_000, 300)];
+        const SLOW: (u64, u64) = (64_000, 150);
+        const MODERATE: (u64, u64) = (1_250_000, 150);
+
+        struct InFlight {
+            seq: u64,
+            sent: Instant,
+            acked: Instant,
+            media: bool,
+        }
+
+        /// A viewer over a link, sent frames only while its window is open, as the screen does.
+        struct Linked {
+            viewer: Viewer,
+            link: Link,
+            idle_from: Instant,
+            in_flight: std::collections::VecDeque<InFlight>,
+            /// What every pane shows now, in render order.
+            panes: Vec<(PaneId, Vec<Shown>)>,
+            /// A render was withheld, or an ACK asked for one.
+            stale: bool,
+            /// How long the ACK of each frame with media took, in order.
+            media_acks: Vec<Duration>,
+            /// The shades each frame left visible.
+            seen: BTreeSet<u8>,
+            /// The most images one frame completed.
+            most_completed: usize,
+            /// How often the viewer entered an overload episode.
+            overloads: usize,
+        }
+
+        impl Linked {
+            fn new((rate, round_trip): (u64, u64)) -> Self {
+                let viewer = Viewer::portable();
+                Self {
+                    idle_from: viewer.now,
+                    viewer,
+                    link: Link::new(rate, round_trip),
+                    in_flight: Default::default(),
+                    panes: Vec::new(),
+                    stale: false,
+                    media_acks: Vec::new(),
+                    seen: BTreeSet::new(),
+                    most_completed: 0,
+                    overloads: 0,
+                }
+            }
+
+            fn render(&mut self) {
+                self.stale = self.viewer.state().window_is_full();
+                if self.stale {
+                    return;
+                }
+                let panes: Vec<(PaneId, &[Shown])> = self
+                    .panes
+                    .iter()
+                    .map(|(pane, shown)| (*pane, shown.as_slice()))
+                    .collect();
+                let overloaded = self.viewer.state().overloaded;
+                let mut frames = self.viewer.scene.render_panes(&panes);
+                let frame = frames.remove(&VIEWER).unwrap();
+                self.overloads += usize::from(!overloaded && self.viewer.state().overloaded);
+                let sending =
+                    Duration::from_nanos(frame.bytes as u64 * 1_000_000_000 / self.link.rate);
+                self.idle_from = self.idle_from.max(self.viewer.now) + sending;
+                self.in_flight.push_back(InFlight {
+                    seq: frame.seq,
+                    sent: self.viewer.now,
+                    acked: self.idle_from + self.link.round_trip,
+                    media: frame.media > 0,
+                });
+                self.seen.extend(self.visible());
+                self.most_completed = self
+                    .most_completed
+                    .max(frame.transfers.len() + frame.inline);
+            }
+
+            fn visible(&self) -> Vec<u8> {
+                self.viewer.scene.wire[&VIEWER].visible()
+            }
+
+            /// Receives the next ACK, if one arrives by `until`, and renders what it asks for.
+            fn receive_ack(&mut self, until: Option<Instant>) -> bool {
+                if self
+                    .in_flight
+                    .front()
+                    .is_none_or(|next| until.is_some_and(|until| next.acked > until))
+                {
+                    return false;
+                }
+                let next = self.in_flight.pop_front().unwrap();
+                self.viewer.wait(next.acked - self.viewer.now);
+                if next.media {
+                    self.media_acks.push(next.acked - next.sent);
+                }
+                let retried = !self.viewer.scene.ack(VIEWER, next.seq).is_empty();
+                if retried || self.stale {
+                    self.render();
+                }
+                true
+            }
+
+            fn pass(&mut self, time: Duration) {
+                let until = self.viewer.now + time;
+                while self.receive_ack(Some(until)) {}
+                self.viewer.wait(until - self.viewer.now);
+            }
+
+            /// Receives ACKs until none is outstanding and nothing is left to send.
+            fn settle(&mut self) {
+                for _ in 0..2000 {
+                    if !self.receive_ack(None) {
+                        return;
+                    }
+                }
+                panic!("the viewer never goes quiet");
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Redraw {
+            /// Each version replaces the image in place.
+            Replace,
+            /// The image is deleted, a frame without it is rendered, and the next one drawn.
+            DeleteThenDraw,
+        }
+
+        /// An image redrawn over and over: its pane, side and first shade.
+        type Redrawn = (u32, u32, u8);
+
+        /// Redraws `images` together every 100 ms, `versions` times.
+        fn redraw(linked: &mut Linked, images: &[Redrawn], versions: u8, how: Redraw) {
+            let mut current: Vec<Option<InternalImageId>> = vec![None; images.len()];
+            let mut panes: Vec<(PaneId, Vec<Shown>)> = Vec::new();
+            for (id, ..) in images {
+                if !panes.iter().any(|(shown, _)| *shown == pane(*id)) {
+                    panes.push((pane(*id), Vec::new()));
+                }
+            }
+            for version in 0..versions {
+                if how == Redraw::DeleteThenDraw {
+                    for id in current.iter_mut().filter_map(Option::take) {
+                        let store = &linked.viewer.scene.output.kitty_image_store;
+                        store.borrow_mut().remove_image(id);
+                    }
+                    linked.panes = panes.clone();
+                    linked.render();
+                    linked.pass(ms(20));
+                }
+                let mut shown = panes.clone();
+                for (index, (id, side, shade)) in images.iter().enumerate() {
+                    let scene = &linked.viewer.scene;
+                    let image = match current[index] {
+                        Some(old) => scene.replace(old, *side, shade + version),
+                        None => scene.store(*side, shade + version),
+                    };
+                    current[index] = Some(image);
+                    let (_, placements) =
+                        shown.iter_mut().find(|(at, _)| *at == pane(*id)).unwrap();
+                    placements.push((image, index as u64, *side));
+                }
+                linked.panes = shown;
+                linked.render();
+                linked.pass(ms(if how == Redraw::Replace { 100 } else { 80 }));
+            }
+        }
+
+        const HOW: [Redraw; 2] = [Redraw::Replace, Redraw::DeleteThenDraw];
+
+        /// How many versions of the image that started at shade `first` were seen, and how many
+        /// of those in the second half of `versions`.
+        fn shown(linked: &Linked, first: u8, versions: u8) -> (usize, usize) {
+            let count = |from| linked.seen.range(from..first + versions).count();
+            (count(first), count(first + versions / 2))
+        }
+
+        #[test]
+        fn native_media_allowance_keeps_a_redrawn_image_on_long_distance_links() {
+            const VERSIONS: u8 = 60;
+            for link in LONG_DISTANCE {
+                for how in HOW {
+                    let mut linked = Linked::new(link);
+                    redraw(&mut linked, &[(1, 512, 1)], VERSIONS, how);
+                    let (all, late) = shown(&linked, 1, VERSIONS);
+                    assert!(
+                        all >= 10 && late >= 5,
+                        "{link:?} {how:?}: {all} shown, {late} of them late"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn native_media_allowance_keeps_two_images_redrawn_together() {
+            const VERSIONS: u8 = 60;
+            // 1 MiB with 256 KiB in both orders, and two of 1 MiB; in one pane and in two.
+            for sides in [(512, 256), (256, 512), (512, 512)] {
+                for panes in [(1, 1), (1, 2)] {
+                    let images = [(panes.0, sides.0, 1), (panes.1, sides.1, 101)];
+                    let mut linked = Linked::new(LONG_DISTANCE[0]);
+                    redraw(&mut linked, &images, VERSIONS, Redraw::Replace);
+                    let case = format!("{sides:?} in panes {panes:?}");
+                    assert_eq!(linked.most_completed, 2, "{case}");
+                    for first in [1, 101] {
+                        let (all, late) = shown(&linked, first, VERSIONS);
+                        assert!(
+                            all >= 10 && late >= 5,
+                            "{case}: {all} from {first} shown, {late} of them late"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn native_media_allowance_keeps_acks_quick_while_an_image_is_redrawn() {
+            const VERSIONS: u8 = 100;
+            const LIMIT: Duration = Duration::from_millis(550);
+            for how in HOW {
+                // 196 KiB, which one frame carries at first.
+                let mut linked = Linked::new(SLOW);
+                redraw(&mut linked, &[(1, 224, 1)], VERSIONS, how);
+                let acks = &linked.media_acks;
+                assert!(acks.len() >= 3 + 10, "{how:?}: {acks:?}");
+                assert!(acks[0] > Duration::from_secs(3), "{how:?}: {acks:?}");
+                assert!(
+                    acks[3..].iter().all(|ack| *ack <= LIMIT),
+                    "{how:?}: {acks:?}"
+                );
+                let mut linked = Linked::new(MODERATE);
+                redraw(&mut linked, &[(1, 512, 1)], VERSIONS, how);
+                let acks = &linked.media_acks;
+                assert!(acks.len() >= 10, "{how:?}: {acks:?}");
+                assert!(acks.iter().all(|ack| *ack <= LIMIT), "{how:?}: {acks:?}");
+            }
+        }
+
+        #[test]
+        fn native_media_allowance_completes_the_last_versions_once_redraws_stop() {
+            const VERSIONS: u8 = 30;
+            for link in [LONG_DISTANCE[0], SLOW, MODERATE] {
+                for how in HOW {
+                    let mut linked = Linked::new(link);
+                    redraw(&mut linked, &[(1, 512, 1), (2, 224, 101)], VERSIONS, how);
+                    linked.settle();
+                    let last = [VERSIONS, 100 + VERSIONS];
+                    assert_eq!(linked.visible(), last, "{link:?} {how:?}");
+                    assert_eq!(linked.viewer.state().media_usage(), MediaUsage::default());
+                }
+            }
+        }
+
+        /// Many small images overload the budget again and again while they load. That is one
+        /// episode, and one warning, until the budget has drained.
+        #[test]
+        fn native_media_overload_episode_lasts_until_the_budget_drains() {
+            let mut linked = Linked::new(SLOW);
+            let load = |linked: &mut Linked, sides: u32, count: u8| {
+                linked.panes = (1..=3)
+                    .map(|id| {
+                        let shown = (0..count)
+                            .map(|n| (linked.viewer.scene.store(sides, n), u64::from(n), sides))
+                            .collect();
+                        (pane(id), shown)
+                    })
+                    .collect();
+                linked.render();
+                linked.settle();
+                assert_eq!(linked.visible().len(), 3 * usize::from(count));
+                assert_eq!(linked.viewer.state().media_usage(), MediaUsage::default());
+            };
+            // 81 images of 64 KiB, against 32 budget entries.
+            load(&mut linked, 128, 27);
+            assert_eq!(linked.overloads, 1);
+            assert!(linked.viewer.state().overloaded);
+            // The first reservation after the budget drained ends the episode.
+            let image = linked.viewer.scene.store(256, 200);
+            linked.panes = vec![
+                (pane(1), vec![(image, 0, 256)]),
+                (pane(2), Vec::new()),
+                (pane(3), Vec::new()),
+            ];
+            linked.render();
+            linked.settle();
+            assert_eq!(linked.visible(), [200]);
+            assert!(!linked.viewer.state().overloaded);
+            assert_eq!(linked.overloads, 1);
+            load(&mut linked, 128, 27);
+            assert_eq!(linked.overloads, 2);
+        }
     }
 }
 
