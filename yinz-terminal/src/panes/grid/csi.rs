@@ -469,6 +469,7 @@ impl Grid {
                             std::mem::replace(&mut self.sixel_grid, new_sixel_grid);
                         let alternate_kittygrid =
                             std::mem::replace(&mut self.kitty.grid, new_kitty_grid);
+                        alternate_kittygrid.hide_images();
                         self.invalidate_scroll_offset();
                         self.alternate_screen_state = Some(AlternateScreenState::new(
                             current_lines_above,

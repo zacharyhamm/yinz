@@ -144,6 +144,7 @@ impl Grid {
                 dest_cells: (run.span as u16, 1),
                 variant_key: run.variant_key,
                 cell_offset: (0, 0),
+                placed_offset: Default::default(),
                 z_index: run.z_index,
                 vertical_anchor,
                 is_placeholder: true,

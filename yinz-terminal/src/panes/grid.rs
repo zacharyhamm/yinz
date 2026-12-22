@@ -1722,6 +1722,13 @@ impl Grid {
         self.character_cell_size = handle;
         self.kitty_invalidate_anchors();
     }
+    /// Nobody sees this grid until it renders again. See [`KittyGrid::hide_images`].
+    pub fn hide_images(&self) {
+        self.kitty.grid.hide_images();
+        if let Some(alternate) = &self.alternate_screen_state {
+            alternate.kitty_grid.hide_images();
+        }
+    }
     pub fn character_cell_size_possibly_changed(&mut self) {
         self.sixel_grid.character_cell_size_possibly_changed();
         self.kitty.grid.character_cell_size_possibly_changed();

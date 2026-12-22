@@ -592,6 +592,31 @@ fn a_page_of_an_enlarged_shell_passes_over_no_row() {
     assert_eq!(shown_after(&down), lines[30..35]);
 }
 
+/// Nor is it the height of the pane, whose frame has two of these rows.
+#[test]
+fn a_page_of_a_framed_shell_passes_over_no_row() {
+    let (mut tab, _writes) = shell(&[]);
+    tab.set_pane_density(SHELL, None).unwrap();
+    let lines: Vec<_> = (0..60).map(|line| format!("line {line}")).collect();
+    print(&mut tab, &lines.join("\r\n"));
+    let mut shown_after = |scroll: &dyn Fn(&mut Tab)| {
+        scroll(&mut tab);
+        pass(&mut tab, None)
+            .iter()
+            .map(|row| row.trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown_after(&|_| ()), lines[50..]);
+    let up = |tab: &mut Tab| tab.scroll_active_terminal_up_page(CLIENT);
+    assert_eq!(shown_after(&up), lines[40..50]);
+    let up = |tab: &mut Tab| tab.page_scroll_up_by_pane_id(SHELL);
+    assert_eq!(shown_after(&up), lines[30..40]);
+    let up = |tab: &mut Tab| tab.scroll_terminal_page_up(TerminalId::new(1));
+    assert_eq!(shown_after(&up), lines[20..30]);
+    let down = |tab: &mut Tab| tab.scroll_active_terminal_down_page(CLIENT).unwrap();
+    assert_eq!(shown_after(&down), lines[30..40]);
+}
+
 /// Half of a page that is one row is still a row.
 #[test]
 fn half_a_page_scrolls_a_shell_enlarged_to_one_row() {
@@ -618,4 +643,88 @@ fn half_a_page_scrolls_a_shell_enlarged_to_one_row() {
     assert_eq!(shown_after(&down), "7");
     let down = |tab: &mut Tab| tab.half_page_scroll_down_by_pane_id(SHELL).unwrap();
     assert_eq!(shown_after(&down), "8");
+}
+
+/// The panes of all tabs share the room for images scaled to the frame's cells. What is out of
+/// sight must not keep it from what is on screen.
+#[test]
+fn images_out_of_sight_leave_the_room_for_scaled_ones() {
+    const NEIGHBOR: PaneId = PaneId::Terminal(TerminalId::new(2));
+    // Room for one image of 20 by 20 pixels at twice its size.
+    let store = Rc::new(RefCell::new(KittyImageStore::with_quota(2 * 40 * 40 * 4)));
+    let image = format!(
+        "\x1b[H\x1b_Ga=T,f=24,s=20,v=20,q=2;{}\x1b\\",
+        "/".repeat(1600)
+    );
+    let open = |shells: &[PaneId]| {
+        let mut test_tab = TestTab::new(
+            SIZE,
+            ModeInfo::default(),
+            Box::new(FakeInputOutput::default()),
+            test_tab_senders(),
+        );
+        test_tab.shared.kitty_image_store = store.clone();
+        test_tab.shared.character_cell_size = Rc::new(RefCell::new(Some(SizeInPixels {
+            width: 8,
+            height: 16,
+        })));
+        let mut tab = test_tab.build();
+        let layout = TiledPaneLayout {
+            children: shells.iter().map(|_| TiledPaneLayout::default()).collect(),
+            ..Default::default()
+        };
+        let terminals = shells
+            .iter()
+            .filter_map(|shell| match shell {
+                PaneId::Terminal(id) => Some((*id, None)),
+                PaneId::Plugin(_) => None,
+            })
+            .collect();
+        tab.apply_layout(
+            layout,
+            vec![],
+            terminals,
+            vec![],
+            HashMap::new(),
+            CLIENT,
+            None,
+        )
+        .unwrap();
+        for shell in shells {
+            tab.set_pane_density(*shell, Some(DENSITY)).unwrap();
+        }
+        tab
+    };
+    let show = |tab: &mut Tab, shell: PaneId, bytes: &str| {
+        if let PaneId::Terminal(id) = shell {
+            tab.handle_pty_bytes(id, bytes.as_bytes().to_vec()).unwrap();
+        }
+    };
+    let scaled = |tab: &mut Tab, shell: PaneId| {
+        tab.set_force_render();
+        tab.render(&mut Output::default(), None).unwrap();
+        let pane = tab.get_pane_with_id_mut(shell).unwrap();
+        pane.set_should_render(true);
+        let (.., images) = pane.render(Some(CLIENT)).unwrap().unwrap();
+        assert_eq!(images.len(), 1);
+        images[0].scaled_px.is_some()
+    };
+
+    let mut hidden = open(&[SHELL]);
+    show(&mut hidden, SHELL, &image);
+    assert!(scaled(&mut hidden, SHELL));
+    let mut tab = open(&[SHELL, NEIGHBOR]);
+    show(&mut tab, SHELL, &image);
+    assert!(!scaled(&mut tab, SHELL), "the other tab is on screen too");
+    hidden.visible(false).unwrap();
+    assert!(scaled(&mut tab, SHELL));
+
+    // The program's other screen.
+    show(&mut tab, SHELL, &format!("\x1b[?1049h{image}"));
+    assert!(scaled(&mut tab, SHELL));
+
+    show(&mut tab, NEIGHBOR, &image);
+    assert!(!scaled(&mut tab, NEIGHBOR), "both panes are on screen");
+    tab.toggle_pane_fullscreen(NEIGHBOR);
+    assert!(scaled(&mut tab, NEIGHBOR));
 }

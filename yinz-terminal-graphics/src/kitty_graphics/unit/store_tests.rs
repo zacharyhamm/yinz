@@ -489,6 +489,12 @@ impl KittyImageStoreModel {
         assert!(self.store.total_bytes() <= before);
     }
 
+    #[rule]
+    fn hide_fitted(&mut self, tc: hegel::TestCase) {
+        let id = self.any_id(&tc);
+        self.store.hide_fitted([id].into_iter());
+    }
+
     #[invariant]
     fn fitted_rasters_stay_in_their_own_room(&self, _: hegel::TestCase) {
         let images = self.store.images.values();

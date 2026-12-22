@@ -1321,6 +1321,9 @@ impl TerminalPaneOps for TerminalPane {
     fn update_kitty_keyboard_protocol_disabled(&mut self, disabled: bool) {
         self.grid.set_kitty_keyboard_protocol_disabled(disabled);
     }
+    fn hide_images(&self) {
+        self.grid.hide_images();
+    }
     fn update_sixel_host_support(&mut self, supported: bool) {
         self.grid.update_sixel_host_support(supported);
     }

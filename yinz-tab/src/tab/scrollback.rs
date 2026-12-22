@@ -534,17 +534,13 @@ impl Tab {
     }
 }
 
-/// A page of `rows`, or fewer where larger text leaves the grid with less than its pane has. A
-/// longer page would pass over rows nobody saw.
+/// A page of `rows`, or fewer where the pane shows less: its frame and headers take rows, and
+/// larger text leaves the grid with fewer than there is room for. A longer page would pass over
+/// rows nobody saw.
 fn page_rows(pane: &dyn Pane, rows: usize, client: Option<ClientId>) -> usize {
     let own = client.and_then(|client| pane.client_grid_size(client));
     let grid = own.map_or(usize::MAX, |(_, rows)| rows);
-    let shown = grid.min(pane.logical_size().1);
-    if shown < pane.get_content_rows() {
-        rows.min(shown)
-    } else {
-        rows
-    }
+    rows.min(grid).min(pane.logical_size().1)
 }
 
 /// Half of [`page_rows`]. Half a page of one row is that row, or it would not scroll.

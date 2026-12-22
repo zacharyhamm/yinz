@@ -58,6 +58,7 @@ fn test_placement(y: isize, height: usize) -> KittyPlacement {
             size: (20, 40),
         },
         cell_offset: (0, 0),
+        placed_offset: Default::default(),
         z_index: 0,
         vertical_anchor: KittyVerticalAnchor {
             canonical_line: 0,

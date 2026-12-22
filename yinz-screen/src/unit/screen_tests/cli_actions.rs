@@ -1048,7 +1048,7 @@ pub fn send_cli_page_scroll_up_action() {
         &received_server_instructions,
         size,
         "the pane to reach the requested scroll position",
-        |snapshot| snapshot.contains("SCROLL:  9/13"),
+        |snapshot| snapshot.contains("SCROLL:  8/13"),
     );
     mock_screen.teardown(vec![server_instruction, screen_thread]);
     assert_snapshot!(settled);

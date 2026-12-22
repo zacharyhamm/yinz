@@ -48,7 +48,9 @@ pub struct KittyPlacement {
     pub dest_cells: (u16, u16),
     /// See [`KittyImageChunk::variant_key`].
     pub variant_key: ScaledImageKey,
+    /// `X` and `Y` in the pixels of the grid's cell now. Derived from `placed_offset`.
     pub cell_offset: (u32, u32),
+    pub placed_offset: PlacedOffset,
     pub z_index: i32,
     /// Derived lazily from `display_rect.y`, which stays authoritative between resizes. Scrolling
     /// only marks the anchors stale ([`KittyGrid::mark_anchors_stale`]); the terminal grid
@@ -62,6 +64,55 @@ pub struct KittyPlacement {
     /// another placement. [`KittyGrid::resolve_relative_placements`] recomputes `display_rect` from
     /// the parent whenever anything moves.
     pub relative_to: Option<RelativeParent>,
+}
+
+/// `X` and `Y` as the command gave them, with the cells of the grid and the frame at that time.
+/// Every later cell size starts from these, so that rounding does not add up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlacedOffset {
+    pub offset: (u32, u32),
+    pub cell: SizeInPixels,
+    pub frame_cell: SizeInPixels,
+}
+
+impl PlacedOffset {
+    /// The offset in a grid with this cell. It is drawn in the frame's pixels and stays the same
+    /// number of those. For normal text, whose cells are the frame's, that is the offset itself.
+    fn in_cell(self, cell: SizeInPixels, frame_cell: SizeInPixels) -> (u32, u32) {
+        let axis = |offset: u32, placed: (usize, usize), now: (usize, usize)| {
+            let scaled = (offset as usize)
+                .saturating_mul(placed.1)
+                .saturating_mul(now.0);
+            (scaled / placed.0.saturating_mul(now.1).max(1)) as u32
+        };
+        (
+            axis(
+                self.offset.0,
+                (self.cell.width, self.frame_cell.width),
+                (cell.width, frame_cell.width),
+            ),
+            axis(
+                self.offset.1,
+                (self.cell.height, self.frame_cell.height),
+                (cell.height, frame_cell.height),
+            ),
+        )
+    }
+}
+
+/// Where a pixel position goes when the cells and the offset within them, both along one axis,
+/// change. It stays in its cell. One that is not at the offset, such as the edge that a scroll
+/// region cut or the corner of a parent, goes to the start of a resized cell. An offset past the
+/// end of a smaller cell counts as its last pixel, or the image would be in the next cell.
+fn position_in_cells(position: isize, before: (usize, u32), now: (usize, u32)) -> isize {
+    let (previous, cell) = (before.0 as isize, now.0 as isize);
+    let inside = |(cell, offset): (usize, u32)| (offset as usize).min(cell - 1) as isize;
+    let within = match position.rem_euclid(previous) {
+        within if within == inside(before) => inside(now),
+        within if previous == cell => within,
+        _ => 0,
+    };
+    position.div_euclid(previous) * cell + within
 }
 
 /// Which placement a relative placement hangs off, and how far from its top-left corner.
@@ -953,6 +1004,11 @@ impl KittyGrid {
             dest_cells,
             variant_key,
             cell_offset: (off_x as u32, off_y as u32),
+            placed_offset: PlacedOffset {
+                offset: (off_x as u32, off_y as u32),
+                cell,
+                frame_cell: self.frame_cell_size.borrow().unwrap_or(cell),
+            },
             z_index: command.z_index,
             vertical_anchor,
             is_placeholder: false,
@@ -1838,33 +1894,20 @@ impl KittyGrid {
                 continue;
             }
             let previous = placement.position_cell_size;
-            if previous.width != cell.width {
-                placement.display_rect.x = placement.display_rect.x / previous.width * cell.width;
-            }
-            if previous.height != cell.height {
-                placement.display_rect.y =
-                    placement.display_rect.y / previous.height as isize * cell.height as isize;
-            }
-            // The offset is drawn in the frame's pixels and stays the same number of those. For
-            // normal text, whose cells are the frame's, that is the offset itself.
-            let frames = self.previous_frame_cell_size.zip(frame_cell);
-            let (from, to) = frames.unwrap_or((cell, cell));
-            let offset = |offset: u32, (previous, cell): (usize, usize), (from, to)| {
-                let scaled = (offset as usize).saturating_mul(cell).saturating_mul(from);
-                (scaled / previous.saturating_mul(to).max(1)) as u32
-            };
-            placement.cell_offset = (
-                offset(
-                    placement.cell_offset.0,
-                    (previous.width, cell.width),
-                    (from.width, to.width),
-                ),
-                offset(
-                    placement.cell_offset.1,
-                    (previous.height, cell.height),
-                    (from.height, to.height),
-                ),
+            let offset = placement
+                .placed_offset
+                .in_cell(cell, frame_cell.unwrap_or(cell));
+            placement.display_rect.x = position_in_cells(
+                placement.display_rect.x as isize,
+                (previous.width, placement.cell_offset.0),
+                (cell.width, offset.0),
+            ) as usize;
+            placement.display_rect.y = position_in_cells(
+                placement.display_rect.y,
+                (previous.height, placement.cell_offset.1),
+                (cell.height, offset.1),
             );
+            placement.cell_offset = offset;
             placement.position_cell_size = cell;
             if placement.scaled_px.is_some() {
                 let (Some(width), Some(height)) = (
@@ -2094,12 +2137,21 @@ impl KittyGrid {
             .filter(|placement| scale.is_some() && placement.scaled_px.is_none())
             .map(|p| (p.internal_id, frame_raster(scale, p.variant_key)))
             .collect();
-        let images = self.image_ids.values().chain(&self.anonymous_image_ids);
         self.kitty_image_store.borrow_mut().fit_rasters(
-            images.copied(),
+            self.own_images(),
             &self.completed_frame_keys,
             &drawn,
         );
+    }
+    /// Nobody sees these images until [`Self::viewport_kitty_chunks`] draws them again. The store
+    /// is shared, so what fits them to the frame's cells must not keep the room from other grids.
+    pub fn hide_images(&self) {
+        let mut store = self.kitty_image_store.borrow_mut();
+        store.hide_fitted(self.own_images());
+    }
+    fn own_images(&self) -> impl Iterator<Item = InternalImageId> + '_ {
+        let images = self.image_ids.values().chain(&self.anonymous_image_ids);
+        images.copied()
     }
     pub fn viewport_kitty_chunks(
         &self,
@@ -2190,6 +2242,11 @@ impl KittyGrid {
                         let mut columns = (placement.emit_x, image_pixel_width);
                         let mut rows = (placement.emit_y + skipped_px_y, source_px_height);
                         let mut cell_offset = placement.cell_offset;
+                        // What is left of an image without its top starts at the edge that cut
+                        // it. The rectangle of a relative placement does not hold its offset.
+                        if rows.0 > 0 && placement.relative_to.is_none() {
+                            cell_offset.1 = 0;
+                        }
                         if let Some(scale) = scale {
                             let (Some(scaled_columns), Some(scaled_rows)) = (
                                 scale.columns(columns.0, columns.1),

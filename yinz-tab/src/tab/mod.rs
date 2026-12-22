@@ -3374,6 +3374,16 @@ impl Tab {
         pane_ids.extend(self.overlay_panes.rendered_pane_ids());
         pane_ids
     }
+    /// Tell the shells whose images are not on screen, so that they leave room to the others.
+    pub(super) fn hide_images_outside(&self, shown: &HashSet<PaneId>) {
+        for id in self.get_all_pane_ids() {
+            if !shown.contains(&id)
+                && let Some(terminal) = self.get_terminal(id)
+            {
+                terminal.hide_images();
+            }
+        }
+    }
     /// The plugins on screen of which `client_id` sees nothing yet.
     pub fn plugins_awaiting_first_frame(&self, client_id: ClientId) -> Vec<PluginId> {
         self.kitty_visible_pane_ids()
@@ -3579,6 +3589,7 @@ impl Tab {
         if visible {
             self.host_cursor_state.clear();
         } else {
+            self.hide_images_outside(&HashSet::new());
             self.mouse_hover_pane_id.clear();
             for client_id in self
                 .plugin_hover_pane_id

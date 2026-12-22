@@ -1151,8 +1151,9 @@ The pixels past a pane's last whole cell belong to no cell. A click there focuse
 the wheel scrolls it, but a program that tracks the mouse hears of neither.
 
 An image shown at its own size is scaled to cover as many cells as at 100%. If there is no
-memory left for the scaled copies, further images are drawn unscaled: at small text sizes they
-cover fewer cells, and at large ones their right and bottom are cut.
+memory left for the scaled copies, those of images that are not on screen make room. After that,
+further images are drawn unscaled: at small text sizes they cover fewer cells, and at large ones
+their right and bottom are cut.
 
 **Choosing a size.** These keys act on the focused pane:
 

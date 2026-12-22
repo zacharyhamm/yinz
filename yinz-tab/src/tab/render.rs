@@ -1184,6 +1184,7 @@ impl Tab {
         for client in self.sync_pane_grids(&clients, output.pane_grid_inputs()) {
             output.note_resized_pane_grid(client);
         }
+        self.hide_images_outside(&self.kitty_visible_pane_ids());
         for client in drawn {
             let sizes = self
                 .get_all_pane_ids()

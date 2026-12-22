@@ -103,6 +103,8 @@ struct StoredImage {
     /// grid. The image can be drawn without them, so they are not in `total_bytes` and never
     /// take the room of an image; see [`KittyImageStore::fit_rasters`].
     fitted: HashMap<ScaledImageKey, Vec<u8>>,
+    /// Nobody sees this image, so its fitted rasters can go when one that is seen needs the room.
+    fitted_is_hidden: bool,
     raster_revision: u64,
     pending_invalidation: bool,
     protect_unscaled: bool,
@@ -210,6 +212,7 @@ impl KittyImageStore {
                 lru_stamp,
                 base64_cache: HashMap::new(),
                 fitted: HashMap::new(),
+                fitted_is_hidden: false,
                 raster_revision: 0,
                 pending_invalidation: false,
                 protect_unscaled: false,
@@ -242,45 +245,94 @@ impl KittyImageStore {
         if self.fitted_bytes > 0 {
             let drawn: HashSet<_> = drawn.iter().copied().collect();
             for id in images {
-                let Some(stored) = self.images.get_mut(&id) else {
-                    continue;
-                };
-                let StoredImage {
-                    image,
-                    fitted,
-                    base64_cache,
-                    ..
-                } = stored;
-                fitted.retain(|key, bytes| {
-                    if drawn.contains(&(id, *key)) || kept.contains(&(id, Some(*key))) {
-                        return true;
-                    }
-                    self.fitted_bytes -= bytes.len();
-                    if !image.scaled_variants.contains_key(key)
-                        && let Some(encoded) = base64_cache.remove(&Some(*key))
-                    {
-                        self.total_bytes -= encoded.len();
-                    }
-                    false
+                self.retain_fitted(id, |key| {
+                    drawn.contains(&(id, key)) || kept.contains(&(id, Some(key)))
                 });
+                if let Some(stored) = self.images.get_mut(&id) {
+                    stored.fitted_is_hidden = false;
+                }
             }
         }
         for &(id, key) in drawn {
             if self.scaled_variant(id, key).is_some() {
                 continue;
             }
-            let room = (self.quota_bytes / FITTED_QUOTA_DIVISOR).saturating_sub(self.fitted_bytes);
             let pixels = key
                 .byte_len()
-                .filter(|bytes| *bytes <= room)
+                .filter(|bytes| self.make_fitted_room(*bytes))
                 .and_then(|_| self.scaled_variant_pixels(id, key));
             if let Some(pixels) = pixels
                 && let Some(stored) = self.images.get_mut(&id)
             {
                 self.fitted_bytes += pixels.len();
                 stored.fitted.insert(key, pixels);
+                stored.fitted_is_hidden = false;
             }
         }
+    }
+    /// Offer the fitted rasters of images that nobody sees to those that somebody does. An image
+    /// has them back once it is fitted again.
+    pub(super) fn hide_fitted(&mut self, images: impl Iterator<Item = InternalImageId>) {
+        if self.fitted_bytes == 0 {
+            return;
+        }
+        for id in images {
+            if let Some(stored) = self.images.get_mut(&id) {
+                stored.fitted_is_hidden = true;
+            }
+        }
+    }
+    /// Make room for a fitted raster, at the cost of hidden ones alone and only if that is enough.
+    fn make_fitted_room(&mut self, incoming_bytes: usize) -> bool {
+        let quota = self.quota_bytes / FITTED_QUOTA_DIVISOR;
+        let has_room = |fitted: usize| incoming_bytes <= quota.saturating_sub(fitted);
+        if has_room(self.fitted_bytes) {
+            return true;
+        }
+        // A locked frame can still display an image of a grid that is hidden.
+        let mut hidden: Vec<_> = self
+            .images
+            .iter()
+            .filter(|(id, stored)| {
+                stored.fitted_is_hidden && !self.completed_frame_images.contains(id)
+            })
+            .map(|(id, stored)| (stored.lru_stamp, *id, stored.fitted_bytes()))
+            .collect();
+        let reclaimable: usize = hidden.iter().map(|(.., bytes)| bytes).sum();
+        if !has_room(self.fitted_bytes - reclaimable) {
+            return false;
+        }
+        hidden.sort_unstable();
+        for (_, id, _) in hidden {
+            if has_room(self.fitted_bytes) {
+                break;
+            }
+            self.retain_fitted(id, |_| false);
+        }
+        true
+    }
+    fn retain_fitted(&mut self, id: InternalImageId, keep: impl Fn(ScaledImageKey) -> bool) {
+        let Some(stored) = self.images.get_mut(&id) else {
+            return;
+        };
+        let StoredImage {
+            image,
+            fitted,
+            base64_cache,
+            ..
+        } = stored;
+        fitted.retain(|key, bytes| {
+            if keep(*key) {
+                return true;
+            }
+            self.fitted_bytes -= bytes.len();
+            if !image.scaled_variants.contains_key(key)
+                && let Some(encoded) = base64_cache.remove(&Some(*key))
+            {
+                self.total_bytes -= encoded.len();
+            }
+            false
+        });
     }
     /// Rebuild a raster invalidated by an animation frame change using its complete pixel key.
     pub fn ensure_scaled_variant(&mut self, id: InternalImageId, key: ScaledImageKey) -> bool {

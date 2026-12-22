@@ -1167,9 +1167,14 @@ fn resize_retry_uses_each_placements_position_basis() {
     *model.kitty.character_cell_size.borrow_mut() = Some(CELL);
     model.kitty.character_cell_size_possibly_changed();
     for placement in model.kitty.placements() {
+        let expected = if placement.placement_id == 4 {
+            (23, 47)
+        } else {
+            (20, 40)
+        };
         assert_eq!(
             (placement.display_rect.x, placement.display_rect.y),
-            (20, 40)
+            expected
         );
         assert_eq!(placement.position_cell_size, CELL);
     }
@@ -1389,6 +1394,141 @@ fn a_cell_offset_stays_inside_a_cell_of_another_size() {
     assert_eq!(offset(sized(30, 60)), ((21, 48), (7, 16)));
     assert_eq!(offset(sized(10, 20)), ((7, 16), (7, 16)));
     assert_eq!(offset(sized(5, 10)), ((3, 8), (6, 16)));
+}
+
+/// Not from the specification: the grids of all panes share the room for rasters that fit images
+/// to the frame's cells. A grid that nobody sees gives its own up, but only if that is enough.
+#[test]
+fn hidden_grids_leave_the_room_for_fitted_rasters_to_shown_ones() {
+    let sized = |width, height| Rc::new(RefCell::new(Some(SizeInPixels { width, height })));
+    let store = Model::new().store;
+    // Room for two of these images at twice their size.
+    *store.borrow_mut() = KittyImageStore::with_quota(2 * 2 * 40 * 40 * 4);
+    let grids: Vec<_> = (0..3)
+        .map(|_| {
+            let mut model = Model::new();
+            model.store = store.clone();
+            model.kitty =
+                KittyGrid::new(sized(5, 10), store.clone()).with_frame_cell_size(sized(10, 20));
+            model.ok("a=T,i=1,f=32,s=20,v=20", &rgba_block(20, 20));
+            model.kitty
+        })
+        .collect();
+    let draws_fitted = |grid: usize| {
+        let chunks = grids[grid].viewport_kitty_chunks(10, 0, 20, 0, 0);
+        assert_eq!(chunks.len(), 1);
+        chunks[0].scaled_px.is_some()
+    };
+    assert!(draws_fitted(0) && draws_fitted(1));
+    assert!(!draws_fitted(2), "both other images are on screen");
+    grids[0].hide_images();
+    assert!(draws_fitted(2));
+    assert!(draws_fitted(1), "it was not hidden");
+    // Back on screen, it has to wait for room like any other.
+    assert!(!draws_fitted(0));
+    grids[1].hide_images();
+    grids[2].hide_images();
+    assert!(draws_fitted(1));
+    assert!(draws_fitted(0));
+    assert!(draws_fitted(1), "drawing it took it back");
+    assert_eq!(store.borrow().image_count(), 3);
+}
+
+/// Not from the specification: a pane that goes through the text sizes and back shows its images
+/// where they were. Rounding the offset at every size would move them towards the cell's corner.
+#[test]
+fn a_cell_offset_survives_a_walk_through_other_cell_sizes() {
+    let sized = |width, height| SizeInPixels { width, height };
+    let normal = sized(10, 20);
+    let mut model = Model::new();
+    let cell = Rc::new(RefCell::new(Some(normal)));
+    let frame = Rc::new(RefCell::new(Some(normal)));
+    model.kitty =
+        KittyGrid::new(cell.clone(), model.store.clone()).with_frame_cell_size(frame.clone());
+    model.ok("a=t,i=1,f=32,s=30,v=60", &rgba_block(30, 60));
+    model.ok("a=p,i=1,p=1,X=7,Y=13", &[]);
+    let mut resize = |grid, drawn| {
+        cell.replace(Some(grid));
+        frame.replace(Some(drawn));
+        model.kitty.character_cell_size_possibly_changed();
+        model.kitty.placements()[0].cell_offset
+    };
+    for width in [9, 8, 7, 6, 5, 6, 7, 8, 9] {
+        resize(sized(width, 2 * width), normal);
+    }
+    assert_eq!(resize(normal, normal), (7, 13));
+    // Another font size keeps the pixels too, whatever the pane's own cell was meanwhile.
+    resize(sized(5, 10), normal);
+    resize(sized(7, 14), sized(15, 30));
+    assert_eq!(resize(sized(15, 30), sized(15, 30)), (7, 13));
+}
+
+/// Not from the specification: the pixels that `X` and `Y` leave free are part of where the image
+/// is. They still scroll off the top before its first row does after the cells changed.
+#[test]
+fn a_resized_grid_still_scrolls_the_cell_offset_away_before_the_image() {
+    let sized = |width, height| SizeInPixels { width, height };
+    let mut model = Model::new();
+    let cell = Rc::new(RefCell::new(Some(CELL)));
+    model.kitty = KittyGrid::new(cell.clone(), model.store.clone());
+    model.ok("a=t,i=1,f=32,s=30,v=60", &rgba_block(30, 60));
+    model.at_cell(2, 3).ok("a=p,i=1,p=1,X=7,Y=13", &[]);
+    // The position, and the first image row and its offset with four rows scrolled off the top.
+    let placed = |model: &Model| {
+        let rect = model.kitty.placements()[0].display_rect;
+        let chunk = &model.kitty.viewport_kitty_chunks(10, 4, 20, 0, 0)[0];
+        ((rect.x, rect.y), chunk.source_px_y, chunk.cell_offset_y)
+    };
+    assert_eq!(placed(&model), ((27, 73), 7, 0));
+    for (size, expected) in [
+        (sized(20, 40), ((47, 133), 27, 0)),
+        (CELL, ((27, 73), 7, 0)),
+    ] {
+        cell.replace(Some(size));
+        model.kitty.character_cell_size_possibly_changed();
+        assert_eq!(placed(&model), expected);
+    }
+}
+
+/// Not from the specification: a smaller font can leave a cell with fewer pixels than the offset
+/// in it. The image keeps its cell and its offset, and is back in place with the old font.
+#[test]
+fn a_cell_offset_past_a_smaller_cell_leaves_the_image_in_its_cell() {
+    let sized = |width, height| SizeInPixels { width, height };
+    let mut model = Model::new();
+    let cell = Rc::new(RefCell::new(Some(CELL)));
+    model.kitty = KittyGrid::new(cell.clone(), model.store.clone());
+    model.ok("a=t,i=1,f=32,s=30,v=60", &rgba_block(30, 60));
+    model.at_cell(2, 3).ok("a=p,i=1,p=1,X=7,Y=13", &[]);
+    for (size, position) in [
+        (sized(5, 10), (14, 39)),
+        (sized(4, 8), (11, 31)),
+        (CELL, (27, 73)),
+    ] {
+        cell.replace(Some(size));
+        model.kitty.character_cell_size_possibly_changed();
+        let placement = &model.kitty.placements()[0];
+        let rect = placement.display_rect;
+        assert_eq!((rect.x, rect.y), position);
+        assert_eq!((rect.x / size.width, rect.y / size.height as isize), (2, 3));
+        assert_eq!(placement.cell_offset, (7, 13));
+    }
+}
+
+/// Not from the specification: a relative placement is where its parent is, and its own `X` and
+/// `Y` are added only as it is drawn. They stay when the parent's corner is scrolled off.
+#[test]
+fn a_relative_placement_keeps_its_offset_when_its_corner_is_scrolled_off() {
+    let mut model = Model::new();
+    model.ok("a=t,i=1,f=32,s=30,v=60", &rgba_block(30, 60));
+    model.at_cell(2, 3).ok("a=p,i=1,p=1", &[]);
+    model.ok("a=p,i=1,p=2,P=1,Q=1,Y=13", &[]);
+    let chunks = model.kitty.viewport_kitty_chunks(10, 4, 20, 0, 0);
+    let drawn: Vec<_> = chunks
+        .iter()
+        .map(|chunk| (chunk.source_px_y, chunk.cell_offset_y))
+        .collect();
+    assert_eq!(drawn, [(20, 0), (20, 13)]);
 }
 
 /// Not from the specification: fitting an image to the frame's cells is worth less than the next

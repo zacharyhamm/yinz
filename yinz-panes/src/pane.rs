@@ -444,6 +444,8 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     fn unfocus_event(&self) -> Option<String>;
     fn update_kitty_keyboard_protocol_disabled(&mut self, disabled: bool);
     fn update_sixel_host_support(&mut self, supported: bool);
+    /// The pane is not on screen, and shows none of its images until it renders again.
+    fn hide_images(&self);
     fn has_bell(&self) -> bool;
     fn consume_bell(&mut self);
     fn osc7_payload(&self) -> Option<&str>;
