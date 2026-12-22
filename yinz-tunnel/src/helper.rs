@@ -1,0 +1,506 @@
+//! The local end of the tunnel: a private Unix socket whose connections each become one stream.
+//!
+//! It takes the place of `ssh -L`. The crate docs describe what its caller can rely on.
+
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    fs::{remove_file, set_permissions, Permissions},
+    future::Future,
+    io::{self, ErrorKind, Read},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    pin::pin,
+    time::Duration,
+};
+
+use anyhow::{anyhow, Context};
+use quinn::{Connection, ConnectionError, Endpoint, RecvStream, SendStream, VarInt, WriteError};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    sync::Notify,
+    task::JoinSet,
+    time::{interval_at, sleep, timeout, Instant, MissedTickBehavior},
+};
+
+use crate::{client, Fingerprint, Identity, SERVER_NAME};
+
+/// How long the relay may take to complete a connection and accept this client's certificate.
+///
+/// The caller falls back to SSH afterwards, so a longer limit delays every start on a network that
+/// blocks UDP. On the `Rtt500` profile (500 ms, 5% loss each way) about 15% of the attempts to reach
+/// a working relay miss it. On `Rtt150` none of 600 did.
+const CONNECT_LIMIT: Duration = Duration::from_secs(3);
+
+/// How often to look for the relay's confirmation. Quinn has no event for it.
+const CONFIRMATION_POLL: Duration = Duration::from_millis(10);
+
+/// How long to stay after closing an established connection. The close leaves at once. Until it has
+/// expired Quinn repeats it whenever the relay sends something, in case it was lost.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
+/// The same for an attempt that failed. The relay has not accepted this client, so the close is a
+/// courtesy, and the caller is waiting to fall back.
+const ABANDON_LIMIT: Duration = Duration::from_millis(50);
+
+/// How much of one connection's input waits here while the relay cannot take it. Quinn holds more,
+/// up to the credit the relay has given.
+const INPUT_LIMIT: usize = 1024 * 1024;
+
+/// The most one read moves.
+const CHUNK: usize = 16 * 1024;
+
+/// How often to check whether datagrams still arrive.
+const CONTACT_TICK: Duration = Duration::from_millis(250);
+
+/// How many checks in a row without a datagram mean that contact is lost: 3 s. An idle relay sends a
+/// keep-alive or an ACK at least every 500 ms.
+const SILENT_TICKS: u32 = 12;
+
+/// How long to wait after a failed accept, for example when the process has no descriptors left.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// The error code for every close, reset and stop. The relay does not interpret it.
+const NO_CODE: VarInt = VarInt::from_u32(0);
+
+/// What [`run_helper`] reports while it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelperStatus {
+    /// The relay has accepted this client and the socket accepts connections. Reported once, first.
+    Ready,
+    /// Nothing has arrived from the relay for 3 s. Connections stay open and their input waits.
+    ContactLost,
+    /// Datagrams arrive again after [`ContactLost`](Self::ContactLost).
+    ContactRestored,
+}
+
+/// Connects to the relay at `relay` and serves `socket` until `stop` resolves or the connection
+/// fails. Every connection to the socket becomes one bidirectional stream.
+///
+/// `socket` must not exist yet. It is created with mode 0600, but only its directory can keep other
+/// users out during the moment before that, so the directory must be private. The socket is removed
+/// before this returns.
+///
+/// Ending because of `stop` is a success. Everything else is an error, including a relay that closes
+/// the connection.
+pub async fn run_helper(
+    relay: SocketAddr,
+    relay_fingerprint: Fingerprint,
+    identity: Identity,
+    socket: &Path,
+    stop: impl Future<Output = ()>,
+    mut report: impl FnMut(HelperStatus),
+) -> anyhow::Result<()> {
+    let wildcard: IpAddr = match relay {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let endpoint = client(SocketAddr::new(wildcard, 0), identity, relay_fingerprint)?;
+    let mut stop = pin!(stop);
+
+    let connected = tokio::select! {
+        biased;
+        () = &mut stop => Ok(None),
+        connected = connect(&endpoint, relay) => connected.map(Some),
+    };
+    let connection = match connected {
+        Ok(Some(connection)) => connection,
+        ended => {
+            close(&endpoint, ABANDON_LIMIT).await;
+            return ended.map(drop);
+        },
+    };
+    // Outlives the close below: aborting a task drops its stream, which would finish it.
+    let mut forwards = JoinSet::new();
+    let served = serve(&connection, &mut forwards, socket, stop, &mut report).await;
+    close(&endpoint, CLOSE_LIMIT).await;
+    served.with_context(|| format!("The tunnel to the relay at {relay} failed"))
+}
+
+/// Returns when `stop` resolves or the connection is lost. The socket is then gone, and the
+/// connection, if it still exists, is open.
+async fn serve(
+    connection: &Connection,
+    forwards: &mut JoinSet<()>,
+    socket: &Path,
+    stop: impl Future<Output = ()>,
+    report: &mut impl FnMut(HelperStatus),
+) -> anyhow::Result<()> {
+    let local = PrivateSocket::bind(socket)?;
+    report(HelperStatus::Ready);
+    let lost = tokio::select! {
+        biased;
+        () = stop => return Ok(()),
+        error = connection.closed() => error,
+        error = accept_connections(&local.listener, connection, forwards) => error,
+        never = watch_contact(connection, report) => match never {},
+    };
+    Err(anyhow!(lost).context("Lost the connection"))
+}
+
+/// Closes every connection of `endpoint`.
+async fn close(endpoint: &Endpoint, limit: Duration) {
+    endpoint.close(NO_CODE, b"");
+    // Only the limit can fail, and the relay's own idle timeout covers a close that never arrived.
+    let _ = timeout(limit, endpoint.wait_idle()).await;
+}
+
+/// Returns only once the relay has accepted this client's certificate.
+async fn connect(endpoint: &Endpoint, relay: SocketAddr) -> anyhow::Result<Connection> {
+    let attempt = async {
+        let connection = endpoint
+            .connect(relay, SERVER_NAME)
+            .with_context(|| format!("Cannot connect to the relay at {relay}"))?
+            .await
+            .map_err(|error| connect_error(relay, error))?;
+        // The client finishes its handshake before the relay has checked its certificate. The relay
+        // confirms the handshake only if it accepts.
+        while connection.stats().frame_rx.handshake_done == 0 {
+            tokio::select! {
+                error = connection.closed() => return Err(connect_error(relay, error)),
+                () = sleep(CONFIRMATION_POLL) => {},
+            }
+        }
+        Ok(connection)
+    };
+    timeout(CONNECT_LIMIT, attempt).await.unwrap_or_else(|_| {
+        Err(anyhow!(
+            "The relay at {relay} did not answer within {CONNECT_LIMIT:?}"
+        ))
+    })
+}
+
+fn connect_error(relay: SocketAddr, error: ConnectionError) -> anyhow::Error {
+    let code = match &error {
+        ConnectionError::TransportError(error) => Some(u64::from(error.code)),
+        ConnectionError::ConnectionClosed(close) => Some(u64::from(close.error_code)),
+        _ => None,
+    };
+    // QUIC carries TLS alerts as 0x100 plus the alert.
+    let context = if code.is_some_and(|code| (0x100..0x200).contains(&code)) {
+        match error {
+            ConnectionError::TransportError(_) => {
+                format!(
+                    "TLS rejected the relay at {relay}: its certificate is not the expected one"
+                )
+            },
+            _ => format!("The relay at {relay} rejected this client's TLS certificate"),
+        }
+    } else {
+        format!("Failed to connect to the relay at {relay}")
+    };
+    anyhow!(error).context(context)
+}
+
+/// A listening socket that only this user can connect to, removed on drop.
+struct PrivateSocket {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl PrivateSocket {
+    fn bind(path: &Path) -> anyhow::Result<Self> {
+        let listener = UnixListener::bind(path)
+            .with_context(|| format!("Failed to bind the tunnel socket {}", path.display()))?;
+        // From here on the path is this process's, so an error removes it.
+        let socket = Self {
+            listener,
+            path: path.to_owned(),
+        };
+        set_permissions(path, Permissions::from_mode(0o600))
+            .with_context(|| format!("Failed to make {} private", path.display()))?;
+        Ok(socket)
+    }
+}
+
+impl Drop for PrivateSocket {
+    fn drop(&mut self) {
+        // It fails only if someone else has removed the socket.
+        let _ = remove_file(&self.path);
+    }
+}
+
+/// Reserves a stream before it accepts, so connections beyond the relay's limit wait in the kernel's
+/// backlog instead of being accepted and then stalling. Returns when the connection is lost.
+async fn accept_connections(
+    listener: &UnixListener,
+    connection: &Connection,
+    forwards: &mut JoinSet<()>,
+) -> ConnectionError {
+    loop {
+        let (send, recv) = match connection.open_bi().await {
+            Ok(stream) => stream,
+            Err(error) => return error,
+        };
+        let local = loop {
+            match listener.accept().await {
+                Ok((local, _)) => break local,
+                Err(_) => sleep(ACCEPT_RETRY).await,
+            }
+        };
+        // The set keeps finished tasks until they are collected.
+        while forwards.try_join_next().is_some() {}
+        forwards.spawn(forward(local, send, recv));
+    }
+}
+
+/// Counts checks instead of elapsed time. A process that was suspended or starved then does not
+/// report a loss before it has read the datagrams that are waiting for it.
+async fn watch_contact(
+    connection: &Connection,
+    report: &mut impl FnMut(HelperStatus),
+) -> Infallible {
+    let received = || connection.stats().udp_rx.datagrams;
+    let mut ticks = interval_at(Instant::now() + CONTACT_TICK, CONTACT_TICK);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let (mut seen, mut silent) = (received(), 0);
+    loop {
+        ticks.tick().await;
+        let now = received();
+        if now == seen {
+            silent += 1;
+            if silent == SILENT_TICKS {
+                report(HelperStatus::ContactLost);
+            }
+        } else {
+            if silent >= SILENT_TICKS {
+                report(HelperStatus::ContactRestored);
+            }
+            (seen, silent) = (now, 0);
+        }
+    }
+}
+
+/// The stream cannot continue: the relay reset it, the connection is lost or the local socket
+/// failed. Both directions end, and neither may look complete.
+struct Broken;
+
+/// What one direction tells the other.
+#[derive(Default)]
+struct Signals {
+    /// The local client has closed its socket, so nobody reads the output.
+    client_gone: Notify,
+    output_ended: Notify,
+}
+
+/// Copies between one local connection and its stream until both directions have ended.
+///
+/// The directions are independent: a half-close, a relay that refuses input or a client that no
+/// longer reads ends only its own direction. Only [`Broken`] ends both at once.
+async fn forward(mut local: UnixStream, mut send: SendStream, mut recv: RecvStream) {
+    let ended = {
+        let (mut reader, mut writer) = local.split();
+        let signals = Signals::default();
+        // On an error this drops the other direction. Neither holds data that still counts then.
+        tokio::try_join!(
+            forward_input(&mut reader, &mut send, &signals),
+            forward_output(&mut recv, &mut writer, &signals),
+        )
+    };
+    // Each call below fails only if there is nothing left to do.
+    match ended {
+        Ok(_) => close_cleanly(local),
+        Err(Broken) => {
+            // Dropping the stream would finish it, and truncated input would look complete.
+            let _ = send.reset(NO_CODE);
+            let _ = recv.stop(NO_CODE);
+        },
+    }
+}
+
+/// Input that is still unread when a Unix socket closes gives its peer ECONNRESET instead of the end
+/// of the output. That can only happen after the relay refused input. Without a reader the client's
+/// writes fail, so what is left to read is finite.
+fn close_cleanly(local: UnixStream) {
+    let Ok(mut local) = local.into_std() else {
+        return;
+    };
+    if local.shutdown(Shutdown::Both).is_ok() {
+        // The socket is still nonblocking, so any error ends this too.
+        while local.read(&mut [0; CHUNK]).is_ok_and(|len| len > 0) {}
+    }
+}
+
+async fn forward_input(
+    reader: &mut (impl AsyncRead + Unpin),
+    send: &mut SendStream,
+    signals: &Signals,
+) -> Result<(), Broken> {
+    let mut buffer = VecDeque::new();
+    let delivered = async {
+        if read_input(reader, send, &mut buffer).await? == InputEnd::ClientGone {
+            signals.client_gone.notify_one();
+        }
+        drain(send, &mut buffer).await
+    }
+    .await;
+    match delivered {
+        Ok(()) => {
+            // It fails only if the relay refuses input, which no longer matters.
+            let _ = send.finish();
+            Ok(())
+        },
+        Err(InputError::Refused) => {
+            drop(buffer);
+            tokio::select! {
+                end = discard(reader) => {
+                    if end? == InputEnd::ClientGone {
+                        signals.client_gone.notify_one();
+                    }
+                },
+                () = signals.output_ended.notified() => {},
+            }
+            Ok(())
+        },
+        Err(InputError::Broken) => Err(Broken),
+    }
+}
+
+/// How a local client ended its input. Everything it wrote has been read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputEnd {
+    /// It shut down its write side or closed the socket.
+    Finished,
+    /// It closed the socket with output unread.
+    ClientGone,
+}
+
+impl InputEnd {
+    /// `None` if the input goes on.
+    fn of(read: io::Result<usize>) -> Result<Option<Self>, Broken> {
+        match read {
+            Ok(0) => Ok(Some(Self::Finished)),
+            Ok(_) => Ok(None),
+            // Linux returns it after all queued input.
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => Ok(Some(Self::ClientGone)),
+            Err(_) => Err(Broken),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum InputError {
+    /// The relay takes no more input. The output may continue.
+    Refused,
+    Broken,
+}
+
+impl From<Broken> for InputError {
+    fn from(_: Broken) -> Self {
+        Self::Broken
+    }
+}
+
+/// Moves input into `buffer` and on to the stream, until the client's input ends. What is then still
+/// in `buffer` has to be written. While the stream takes nothing, `buffer` grows to
+/// [`INPUT_LIMIT`], and then the client has to wait.
+async fn read_input(
+    reader: &mut (impl AsyncRead + Unpin),
+    stream: &mut (impl AsyncWrite + Unpin),
+    buffer: &mut VecDeque<u8>,
+) -> Result<InputEnd, InputError> {
+    let mut chunk = vec![0; CHUNK];
+    loop {
+        let room = CHUNK.min(INPUT_LIMIT - buffer.len());
+        // Either future can be dropped without losing bytes.
+        tokio::select! {
+            read = reader.read(&mut chunk[..room]), if room > 0 => {
+                if let Ok(len) = read {
+                    buffer.extend(&chunk[..len]);
+                }
+                if let Some(end) = InputEnd::of(read)? {
+                    return Ok(end);
+                }
+            },
+            written = write_some(stream, buffer), if !buffer.is_empty() => {
+                buffer.drain(..written?);
+            },
+        }
+    }
+}
+
+async fn drain(
+    stream: &mut (impl AsyncWrite + Unpin),
+    buffer: &mut VecDeque<u8>,
+) -> Result<(), InputError> {
+    while !buffer.is_empty() {
+        let written = write_some(stream, buffer).await?;
+        buffer.drain(..written);
+    }
+    Ok(())
+}
+
+async fn write_some(
+    stream: &mut (impl AsyncWrite + Unpin),
+    buffer: &VecDeque<u8>,
+) -> Result<usize, InputError> {
+    match stream.write(buffer.as_slices().0).await {
+        Ok(0) => Err(InputError::Broken),
+        Ok(written) => Ok(written),
+        // Its kind is ConnectionReset, like that of a local client that has gone.
+        Err(error) => match error.get_ref().and_then(|error| error.downcast_ref()) {
+            Some(WriteError::Stopped(_)) => Err(InputError::Refused),
+            _ => Err(InputError::Broken),
+        },
+    }
+}
+
+/// Keeps a client from blocking on input that the relay refuses.
+async fn discard(reader: &mut (impl AsyncRead + Unpin)) -> Result<InputEnd, Broken> {
+    let mut chunk = vec![0; CHUNK];
+    loop {
+        if let Some(end) = InputEnd::of(reader.read(&mut chunk).await)? {
+            return Ok(end);
+        }
+    }
+}
+
+async fn forward_output(
+    recv: &mut RecvStream,
+    writer: &mut (impl AsyncWrite + Unpin),
+    signals: &Signals,
+) -> Result<(), Broken> {
+    let copied = tokio::select! {
+        copied = copy_output(recv, writer) => copied?,
+        () = signals.client_gone.notified() => OutputEnd::Unread,
+    };
+    match copied {
+        OutputEnd::Complete => {
+            // It fails only if the client has gone.
+            let _ = writer.shutdown().await;
+        },
+        OutputEnd::Unread => {
+            // It fails only if the relay has already finished.
+            let _ = recv.stop(NO_CODE);
+        },
+    }
+    signals.output_ended.notify_one();
+    Ok(())
+}
+
+enum OutputEnd {
+    Complete,
+    /// The client does not read any more.
+    Unread,
+}
+
+/// Holds no more than one chunk, so a client that reads slowly slows the relay down.
+async fn copy_output(
+    recv: &mut RecvStream,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<OutputEnd, Broken> {
+    loop {
+        let Some(chunk) = recv.read_chunk(CHUNK, true).await.map_err(|_| Broken)? else {
+            return Ok(OutputEnd::Complete);
+        };
+        if writer.write_all(&chunk.bytes).await.is_err() {
+            return Ok(OutputEnd::Unread);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "unit/helper.rs"]
+mod tests;

@@ -7091,6 +7091,7 @@ dependencies = [
  "yinz-session",
  "yinz-storage",
  "yinz-test-support",
+ "yinz-tunnel",
  "yinz-types",
  "yinz-web",
  "zeroize",
@@ -7400,6 +7401,7 @@ dependencies = [
  "yinz-storage",
  "yinz-terminal-graphics",
  "yinz-test-support",
+ "yinz-tunnel",
  "yinz-types",
  "yinz-web",
  "zeroize",
@@ -8087,6 +8089,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "sha2 0.11.0",
+ "tempfile",
  "tokio",
 ]
 

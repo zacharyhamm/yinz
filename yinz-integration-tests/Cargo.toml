@@ -54,3 +54,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 # binary ships and lets the suite reuse that build of libcurl, OpenSSL and every crate above them.
 openssl-sys = { workspace = true }
 curl-sys = { workspace = true, features = ["static-curl"] }
+# Unused in code, like the two above. The yinz binary links the tunnel, whose dependencies ask for
+# features of cc and libc that nothing else here does. Asking for them too lets the suite reuse the
+# binary's build of both.
+yinz-tunnel = { workspace = true }

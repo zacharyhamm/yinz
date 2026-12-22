@@ -8,8 +8,8 @@ description = "Mutually pinned QUIC endpoints for Yinz's remote connections"
 [lints]
 workspace = true
 
-# No workspace crates: the local relay and the remote helper live in different crates and both
-# link this one.
+# No workspace crates: whatever runs the local helper and the remote relay links this one, and
+# neither should bring the other's dependencies.
 [dependencies]
 anyhow = { workspace = true }
 quinn = { workspace = true }
@@ -17,7 +17,10 @@ quinn-proto = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 sha2 = { workspace = true }
+# Already in the graph through quinn's Tokio runtime.
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 # `test-util` pauses the clock, so that a test can cross a 300-second outage at once.
-tokio = { workspace = true, features = ["sync", "test-util"] }
+tokio = { workspace = true, features = ["test-util"] }

@@ -609,6 +609,21 @@ pub enum Command {
         #[clap(required_unless_present = "new")]
         session_name: Option<String>,
     },
+    /// Internal local end of a QUIC tunnel: connects to a relay and serves a private socket.
+    ///
+    /// The first line of stdin is the client's identity. The tunnel ends when stdin does.
+    #[clap(hide = true)]
+    RemoteTunnel {
+        /// Address and UDP port of the relay; host names are not resolved.
+        #[clap(long, value_name = "IP:PORT")]
+        relay: std::net::SocketAddr,
+        /// SHA-256 digest of the relay's certificate, as 64 hex digits.
+        #[clap(long, value_name = "HEX")]
+        relay_fingerprint: String,
+        /// Absolute path of the Unix socket to create. It must not exist yet.
+        #[clap(long, value_name = "PATH")]
+        socket: PathBuf,
+    },
     /// Prepare a persistent project Bubblewrap environment (Linux).
     #[clap(subcommand)]
     Bubblewrap(Bubblewrap),

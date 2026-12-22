@@ -43,7 +43,8 @@ yinz-process = { path = "yinz-process", version = "0.1.2-alpha.45" }
 yinz-codex = { workspace = true }
 yinz-muse = { workspace = true }
 yinz-web = { workspace = true }
-tokio = { workspace = true }
+yinz-tunnel = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 yinz-client = { path = "yinz-client/", version = "0.1.2-alpha.45" }
 yinz-server = { path = "yinz-server/", version = "0.1.2-alpha.45" }
 yinz-server-os = { path = "yinz-server-os", version = "0.1.2-alpha.45" }
@@ -87,6 +88,10 @@ required-features = ["native-terminal"]
 [[test]]
 name = "agent_report"
 path = "src/tests/agent_report.rs"
+
+[[test]]
+name = "remote_tunnel"
+path = "src/tests/remote_tunnel.rs"
 
 [dev-dependencies]
 yinz-plugin-sdk = { path = "yinz-plugin-sdk", default-features = false, features = ["test-support"] }
@@ -231,6 +236,7 @@ yinz-codex = { path = "yinz-codex", version = "0.1.2-alpha.45" }
 yinz-muse = { path = "yinz-muse", version = "0.1.2-alpha.45" }
 yinz-terminal-graphics = { path = "yinz-terminal-graphics", version = "0.1.2-alpha.45" }
 yinz-web = { path = "yinz-web", version = "0.1.2-alpha.45" }
+yinz-tunnel = { path = "yinz-tunnel", version = "0.1.2-alpha.45" }
 ansi_term = { version = "0.12.1", default-features = false }
 anyhow = { version = "1.0.70", default-features = false, features = ["backtrace", "std"] }
 async-trait = { version = "0.1", default-features = false }

@@ -1,3 +1,4 @@
+use std::io::Write;
 use yinz_runtime::errors::prelude::*;
 mod agent;
 mod agent_hooks;
@@ -14,6 +15,7 @@ mod portable_skills;
 mod recovery;
 mod remote_commands;
 mod remote_session;
+mod remote_tunnel;
 mod session_menu;
 mod set_password;
 #[cfg(test)]
@@ -427,6 +429,19 @@ fn main() {
         );
         if let Err(error) = result {
             yinz_client::remote_failure::report_bootstrap_error(&error);
+            remote_commands::exit(1);
+        }
+        return;
+    }
+    if let Some(Command::RemoteTunnel {
+        relay,
+        relay_fingerprint,
+        socket,
+    }) = &opts.command
+    {
+        if let Err(error) = remote_tunnel::run(*relay, relay_fingerprint, socket) {
+            // Unlike `eprintln!`, this does not panic if the parent and its pipe are gone.
+            let _ = writeln!(std::io::stderr(), "Error: {error:#}");
             remote_commands::exit(1);
         }
         return;

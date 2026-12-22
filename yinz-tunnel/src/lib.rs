@@ -1,11 +1,44 @@
-//! Mutually pinned QUIC endpoints for the local relay and the remote helper.
+//! Mutually pinned QUIC endpoints for the remote relay and the local helper, and the helper itself.
 //!
 //! Each side generates a one-time [`Identity`], learns the other's [`Fingerprint`] over a channel
 //! it already trusts, and builds its endpoint with [`server`] or [`client`]. Each endpoint accepts
 //! only a peer that presents the pinned certificate and proves it holds the private key. 0-RTT and
 //! session resumption are off, and the number of concurrent streams is limited.
 //!
-//! Nothing in Yinz links this crate yet.
+//! # The helper
+//!
+//! [`run_helper`] is the client's side, in the place of `ssh -L`: it connects to a relay and serves
+//! a Unix socket that only its user can reach. The hidden command `yinz remote-tunnel` runs it as a
+//! child process. Nothing launches that command yet, and the relay's side is not part of this crate.
+//!
+//! Each connection to the socket is one bidirectional stream of raw bytes. Ending one direction
+//! finishes it on the other side, and a failure resets the stream. The client has to write first,
+//! because QUIC does not announce a stream before it carries something. A client that closes with
+//! output unread still delivers all of its input.
+//!
+//! While the relay cannot take input, for example during an outage, the helper holds up to 1 MiB for
+//! each stream, besides what Quinn holds within the credit the relay has given. Then the client has
+//! to wait. Connections beyond [`MAX_BIDIRECTIONAL_STREAMS`] wait in the socket's backlog.
+//!
+//! The command's contract with its parent:
+//!
+//! - The first line of stdin is [`Identity::to_secret_line`]. The parent generates the identity,
+//!   because the relay needs its fingerprint before the helper starts. The tunnel ends when stdin
+//!   does, and also on SIGTERM, SIGINT and SIGHUP. It then removes the socket, closes the
+//!   connection, so that the relay learns of it, and exits with 0.
+//! - SIGKILL allows no cleanup. The relay then notices only at its idle timeout, so close stdin
+//!   first and give the helper a moment. It needs up to 1 s.
+//! - Stdout has one line for each [`HelperStatus`]: `ready`, `contact-lost` after 3 s without a
+//!   datagram, and `contact-restored`. The parent must read it.
+//! - Any other end is a failure: exit code 1 and one error on stderr, which tells a relay that did
+//!   not answer from a certificate that was refused.
+//!
+//! The relay has 3 s to accept the helper, because the caller then falls back to SSH. On a link like
+//! `Rtt500` below, 15% of the attempts to reach a working relay took longer: 89 of 600 (prototype).
+//! On `Rtt150` none did, and the slowest took 1.9 s (prototype).
+//!
+//! A relay that disappears without closing the connection is noticed only at the idle timeout of 10
+//! minutes. `contact-lost` is reported long before, but an outage looks the same.
 //!
 //! # Outages
 //!
@@ -58,8 +91,8 @@
 //!
 //! ## Limits
 //!
-//! Figures marked (prototype) come from the investigation before this crate changed. No committed
-//! test repeats them.
+//! Figures marked (prototype), here and above, come from investigations before this crate changed. No
+//! committed test repeats them.
 //!
 //! - With random loss, some recoveries take longer than 2 s, as the table shows. A lost probe costs
 //!   at least another 500 ms and a lost retransmission at least another round trip. The profiles
@@ -103,24 +136,28 @@
 //!
 //! # Binary size
 //!
-//! The shipped binary does not change until something links this crate. To measure the effect, the
-//! stripped release `yinz` was built on Linux x86_64 without the crate and with a temporary call
-//! to both constructors: 125,276,360 and 129,245,264 bytes, an increase of 3,968,904 (3.2%). Code
-//! that also connects and uses streams will add a little more.
+//! Before the binary linked this crate, the stripped release `yinz` was built on Linux x86_64
+//! without it and with a temporary call to both constructors: 125,276,360 and 129,245,264 bytes, an
+//! increase of 3,968,904 (3.2%). The helper adds a little more, which has not been measured.
 //!
 //! # Platforms
 //!
 //! Built and tested on Linux x86_64 only. For Linux aarch64 and macOS aarch64, only the dependency
 //! graph has been resolved, which does not show that the crate builds there. Release CI builds the
-//! `yinz` binary, so it does not cover this crate either. Before relying on macOS, run
-//! `cargo x test -- -p yinz-tunnel` on a Mac. The outage tests that give the client a new IP address
-//! run on Linux only.
+//! `yinz` binary, and so this crate, for both, but runs none of its tests there. Before relying on
+//! macOS, run `cargo x test -- -p yinz-tunnel` and `cargo x test -- -p yinz --test remote_tunnel` on
+//! a Mac. The outage tests that give the client a new IP address run on Linux only.
 
 mod endpoint;
+mod helper;
 mod identity;
+#[cfg(test)]
+#[path = "unit/proxy.rs"]
+mod proxy;
 mod recovery;
 
 pub use endpoint::{
     client, server, MAX_BIDIRECTIONAL_STREAMS, MAX_UNIDIRECTIONAL_STREAMS, SERVER_NAME,
 };
+pub use helper::{run_helper, HelperStatus};
 pub use identity::{Fingerprint, Identity};

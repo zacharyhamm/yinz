@@ -159,7 +159,7 @@ first attempt.
 | Path | Purpose |
 |---|---|
 | `yinz-web/` | Native HTTP/1 listener, request policy, frozen sites and private password storage |
-| `yinz-tunnel/` | QUIC server and client endpoints that pin each other's one-time certificate and resume within seconds after an outage or address change; no workspace dependencies and not linked by the product yet |
+| `yinz-tunnel/` | QUIC server and client endpoints that pin each other's one-time certificate and resume within seconds after an outage or address change; the local helper that forwards a private Unix socket over one connection, a stream per accepted client; no workspace dependencies; linked by the `yinz` binary for the hidden `yinz remote-tunnel` command (`src/remote_tunnel.rs`), which nothing launches yet |
 | `yinz-server/` | Session bootstrap, client routing, server thread |
 | `yinz-screen/` | Screen thread: tabs, focus, overlays, rendering to clients |
 | `yinz-pty/` | Pty thread: spawning and supervising pane processes |

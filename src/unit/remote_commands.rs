@@ -34,6 +34,18 @@ fn remote_is_global_and_routes_each_live_command_family() {
                 (vec!["skills", "list"], Route::Local),
                 (vec!["update"], Route::Local),
                 (vec!["web", "status"], Route::Local),
+                (
+                    vec![
+                        "remote-tunnel",
+                        "--relay",
+                        "192.0.2.1:4433",
+                        "--relay-fingerprint",
+                        "00",
+                        "--socket",
+                        "/tmp/tunnel.sock",
+                    ],
+                    Route::Local,
+                ),
             ] {
                 let before: Vec<_> = ["yinz", "--remote", "host"]
                     .into_iter()

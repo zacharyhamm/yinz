@@ -893,6 +893,43 @@ fn remote_bootstrap_names_are_optional_only_for_new_sessions() {
 }
 
 #[test]
+fn a_remote_tunnel_takes_a_numeric_relay_address_a_fingerprint_and_a_socket() {
+    let parse = |relay: &str| {
+        try_parse_cli([
+            "yinz",
+            "remote-tunnel",
+            "--relay",
+            relay,
+            "--relay-fingerprint",
+            "abcd",
+            "--socket",
+            "/run/tunnel.sock",
+        ])
+    };
+    for address in ["192.0.2.1:4433", "[2001:db8::1]:4433"] {
+        let Some(Command::RemoteTunnel {
+            relay,
+            relay_fingerprint,
+            socket,
+        }) = parse(address).unwrap().command
+        else {
+            panic!("expected a remote tunnel");
+        };
+        assert_eq!(relay.to_string(), address);
+        assert_eq!(relay_fingerprint, "abcd");
+        assert_eq!(socket, std::path::Path::new("/run/tunnel.sock"));
+    }
+    for address in ["example.com:4433", "192.0.2.1", "2001:db8::1"] {
+        assert!(parse(address).is_err(), "{address}");
+    }
+    let missing = ["--relay", "--relay-fingerprint", "--socket"];
+    let error = try_parse_cli(["yinz", "remote-tunnel"]).unwrap_err();
+    for flag in missing {
+        assert!(error.to_string().contains(flag), "{error}");
+    }
+}
+
+#[test]
 fn removed_startup_tips_flag_is_unknown() {
     let error = try_parse_cli(["yinz", "options", "--show-startup-tips", "true"]).unwrap_err();
     assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
