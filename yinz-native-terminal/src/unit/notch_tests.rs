@@ -4,7 +4,23 @@ fn band(width: u32, height: u32, window_width: u32) -> NotchBand {
     NotchBand {
         notch: NotchGeometry { width, height },
         window_width,
+        multirow: true,
     }
+}
+
+#[test]
+fn notch_band_holds_the_rows_that_fit() {
+    let band = band(330, 64, 2560);
+    for (cell, rows, first_row) in [(80, 1, 0), (64, 1, 0), (33, 1, 15), (32, 2, 0), (20, 3, 2)] {
+        assert_eq!(band.rows(cell), rows, "{cell}");
+        assert_eq!(band.first_row_y(cell), first_row, "{cell}");
+    }
+    // A session from before cutout rows keeps one row there.
+    let one_row = NotchBand {
+        multirow: false,
+        ..band
+    };
+    assert_eq!((one_row.rows(20), one_row.first_row_y(20)), (1, 22));
 }
 
 #[test]
@@ -159,10 +175,11 @@ fn detected_notch_follows_a_surface_the_compositor_shrinks() {
 }
 
 #[test]
-fn notch_band_is_at_least_one_cell_and_centres_the_first_row() {
+fn notch_band_is_at_least_one_cell_and_centres_its_rows() {
     let notch = band(330, 64, 2560);
     assert_eq!(notch.height(30), 64);
-    assert_eq!(notch.first_row_y(30), 17);
+    assert_eq!(notch.first_row_y(30), 2, "two rows");
+    assert_eq!(notch.first_row_y(40), 12, "one row");
     assert_eq!(notch.height(80), 80);
     assert_eq!(notch.first_row_y(80), 0);
 }

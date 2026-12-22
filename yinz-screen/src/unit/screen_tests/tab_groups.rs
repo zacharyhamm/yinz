@@ -172,6 +172,30 @@ fn tab_bar_expansion_keeps_valid_geometry_when_the_screen_is_too_short() {
     );
     tab.resize_whole_tab(Size { cols: 80, rows: 24 }).unwrap();
     assert_bar_height(&screen, 0, 2);
+
+    // The same goes for a cutout that crosses more rows than there are.
+    let _server = screen_wired_to_server(&mut screen);
+    let short = Size { cols: 80, rows: 3 };
+    screen.set_client_size(CLIENT, short).unwrap();
+    screen
+        .update_top_row_cutout(
+            CLIENT,
+            Some(yinz_types::data::CutoutColumns {
+                start: 30,
+                end: 50,
+                rows: 4,
+            }),
+        )
+        .unwrap();
+    screen.render_to_clients().unwrap();
+    while receiver.try_recv().is_ok() {}
+    screen.render_to_clients().unwrap();
+    let resized = std::iter::from_fn(|| receiver.try_recv().ok())
+        .any(|(instruction, _)| matches!(instruction, PluginInstruction::Resize(..)));
+    assert!(
+        !resized,
+        "a refused height must not be tried on every frame"
+    );
 }
 
 #[test]
@@ -239,6 +263,86 @@ fn collapsed_tab_bar_restores_its_configured_height_and_expands_after_restore() 
     );
     restored.sync_tab_bar_rows().unwrap();
     assert_bar_height(&restored, 0, 2);
+}
+
+/// The builtin tab bar covers the rows a viewer's cutout crosses, whatever its layout says, and
+/// goes back once the cutout is gone.
+#[test]
+fn tab_bar_height_follows_the_rows_of_a_viewers_cutout() {
+    use yinz_types::data::CutoutColumns;
+    let cutout = |rows| {
+        Some(CutoutColumns {
+            start: 30,
+            end: 50,
+            rows,
+        })
+    };
+    let bar_rows = |screen: &Screen| {
+        let tab = &screen.core.tabs[&TabId::new(0)];
+        let bar = tab.get_pane_with_id(PaneId::Plugin(PluginId::new(1)));
+        bar.unwrap().position_and_size().rows.as_usize()
+    };
+    for configured in [1, 2, 3] {
+        let size = Size { cols: 80, rows: 24 };
+        let mut screen = create_non_mirrored_screen(size);
+        let (sender, receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+        let _server = screen_wired_to_server(&mut screen);
+        tab_with_bar(&mut screen, 0, configured, false);
+        screen.render_to_clients().unwrap();
+        let usual = if configured == 2 { 1 } else { configured };
+        assert_bar_height(&screen, 0, usual);
+        for rows in [1, 2, 4, 2] {
+            screen.update_top_row_cutout(CLIENT, cutout(rows)).unwrap();
+            screen.render_to_clients().unwrap();
+            assert_bar_height(&screen, 0, usual.max(rows));
+            assert_eq!(
+                screen.core.tabs[&TabId::new(0)].plugin_top_cutout(PluginId::new(1), CLIENT),
+                cutout(rows)
+            );
+        }
+
+        // A saved layout keeps the configured height.
+        let (raw, _) = yinz_session::session_serialization::serialize_session_layout(
+            screen.get_layout_metadata(None, None).into(),
+        )
+        .unwrap();
+        let layout = yinz_config::kdl::layout::from_kdl(&raw, None, None, None)
+            .unwrap()
+            .tabs
+            .remove(0)
+            .1;
+        assert_eq!(
+            layout.children[0].split_size,
+            Some(yinz_types::geometry::SplitSize::Fixed(configured))
+        );
+
+        // A viewer without a cutout shares the taller bar. One with a shorter terminal leaves
+        // blank rows above the tab in the first one's, so nothing is behind the notch.
+        let other = ClientId::new(2);
+        screen.add_client(other).unwrap();
+        screen.set_client_size(other, size).unwrap();
+        screen.render_to_clients().unwrap();
+        assert_eq!(bar_rows(&screen), usual.max(2));
+        let shorter = Size { cols: 80, rows: 18 };
+        screen.set_client_size(other, shorter).unwrap();
+        screen.render_to_clients().unwrap();
+        assert_eq!(bar_rows(&screen), usual);
+        screen.remove_client(other).unwrap();
+        screen.render_to_clients().unwrap();
+        assert_eq!(bar_rows(&screen), usual.max(2));
+
+        // Frames that change nothing resize nothing.
+        while receiver.try_recv().is_ok() {}
+        screen.render_to_clients().unwrap();
+        let resized = std::iter::from_fn(|| receiver.try_recv().ok())
+            .any(|(instruction, _)| matches!(instruction, PluginInstruction::Resize(..)));
+        assert!(!resized);
+
+        screen.update_top_row_cutout(CLIENT, None).unwrap();
+        screen.render_to_clients().unwrap();
+        assert_bar_height(&screen, 0, usual);
+    }
 }
 
 fn grouped_screen() -> Screen {

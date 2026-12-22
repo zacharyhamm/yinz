@@ -494,9 +494,9 @@ impl Tab {
         self.tiled_panes.resize(display_area).non_fatal();
         // The layout may have restored the tab bar's configured height. Settle its
         // geometry now so the first render doesn't reapply the layout's focus hint.
-        let group_count = self.visible_tab_group_count();
-        if self.tiled_panes.tab_bar_needs_resize(group_count) {
-            self.tiled_panes.resize_tab_bar(group_count).non_fatal();
+        let rows = self.tab_bar_rows();
+        if self.tiled_panes.tab_bar_needs_resize(rows) {
+            self.tiled_panes.resize_tab_bar(rows).non_fatal();
             LayoutApplier::offset_viewport(
                 self.viewport.clone(),
                 self.display_area.clone(),

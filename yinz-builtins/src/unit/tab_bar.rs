@@ -275,10 +275,21 @@ fn fingerprint(frame: &str) -> u64 {
     })
 }
 
+/// A cutout that crosses several rows.
+fn tall_cutout(start: usize, end: usize, rows: usize) -> ModeInfo {
+    let mut mode = cutout(start, end);
+    mode.top_cutout = Some(CutoutColumns { start, end, rows });
+    mode
+}
+
 fn cutout(start: usize, end: usize) -> ModeInfo {
     let mut mode = mode(true);
     mode.session_name = Some(SessionName::from("s"));
-    mode.top_cutout = Some(yinz_plugin_sdk::types::data::CutoutColumns { start, end });
+    mode.top_cutout = Some(yinz_plugin_sdk::types::data::CutoutColumns {
+        start,
+        end,
+        rows: 1,
+    });
     mode
 }
 
@@ -1555,10 +1566,15 @@ fn plain_swap_frame_bytes() {
         m.top_cutout = Some(CutoutColumns {
             start: 99,
             end: 110,
+            rows: 1,
         });
         bar.mode(&m);
         assert_eq!(bar.raw(rows, 100), expected);
-        m.top_cutout = Some(CutoutColumns { start: 30, end: 50 });
+        m.top_cutout = Some(CutoutColumns {
+            start: 30,
+            end: 50,
+            rows: 1,
+        });
         bar.mode(&m);
         assert!(bar.raw(rows, 100).contains("\x1bPyribbon;"));
         m.top_cutout = None;
@@ -1572,7 +1588,7 @@ fn tab_bar_replay_cap_keeps_an_ordered_name_budget() {
     for cap in [0, 7, 8] {
         let mut bar = TabBar::with_name_cap(cap);
         bar.tabs_changed(vec![tab(0, "123456789", true)]);
-        assert!(bar.frame(false, 100).output.contains("1234567…"));
+        assert!(bar.frame(false, 1, 100).output.contains("1234567…"));
     }
 }
 
@@ -1584,7 +1600,11 @@ fn cutout_plus_hover_tracks_final_regions_after_expiry_and_resize() {
     ] {
         let mut bar = Bar::new();
         let mut m = mode(false);
-        m.top_cutout = Some(CutoutColumns { start: 30, end: 50 });
+        m.top_cutout = Some(CutoutColumns {
+            start: 30,
+            end: 50,
+            rows: 1,
+        });
         bar.mode(&m);
         bar.tabs(&[
             grouped(tab(0, "A", true), 0, "G"),
@@ -1616,7 +1636,11 @@ fn cutout_plus_hover_tracks_final_regions_after_expiry_and_resize() {
 fn cutout_hover_clears_when_a_title_moves_a_tab_or_a_group_moves_past_the_gap() {
     let mut bar = Bar::new();
     let mut m = mode(false);
-    m.top_cutout = Some(CutoutColumns { start: 30, end: 50 });
+    m.top_cutout = Some(CutoutColumns {
+        start: 30,
+        end: 50,
+        rows: 1,
+    });
     bar.mode(&m);
     // A label's column and cell. The labels are centered in tabs of any width.
     let label = |bar: &mut Bar, rows, name| {
@@ -1644,7 +1668,11 @@ fn cutout_hover_clears_when_a_title_moves_a_tab_or_a_group_moves_past_the_gap() 
     assert!(column < 30);
     assert!(bar.hover((0, column)));
     assert_ne!(label(&mut bar, 2, 'H').1, plain);
-    m.top_cutout = Some(CutoutColumns { start: 12, end: 30 });
+    m.top_cutout = Some(CutoutColumns {
+        start: 12,
+        end: 30,
+        rows: 1,
+    });
     bar.mode(&m);
     let (moved, cell) = label(&mut bar, 2, 'H');
     assert!(moved >= 30);
@@ -1793,6 +1821,21 @@ fn sides_of(bar: &Bar, gap: &Range<usize>) -> [Vec<Region>; 2] {
 
 #[test]
 fn cutout_tabs_fill_both_sides_and_controls_stay_right() {
+    check_filled_sides(1);
+}
+
+#[test]
+fn cutout_tabs_fill_two_rows_on_both_sides() {
+    check_filled_sides(2);
+}
+
+#[test]
+fn cutout_tabs_fill_three_rows_on_both_sides() {
+    check_filled_sides(3);
+}
+
+/// Checks tabs or groups beside a cutout that crosses this many rows.
+fn check_filled_sides(crossed: usize) {
     let mut bar = Bar::new();
     for (arrow_fonts, grouped_tabs, scroll) in (0..8).map(|i| (i & 1 == 1, i & 2 == 2, i & 4 == 4))
     {
@@ -1808,6 +1851,7 @@ fn cutout_tabs_fill_both_sides_and_controls_stay_right() {
             info.top_cutout = Some(CutoutColumns {
                 start: gap.start,
                 end: gap.end,
+                rows: crossed,
             });
             bar.mode(&info);
             for (count, length) in [1, 2, 3, 5, 9, 30]
@@ -1824,15 +1868,34 @@ fn cutout_tabs_fill_both_sides_and_controls_stay_right() {
                         })
                         .collect();
                     bar.tabs(&tabs);
-                    let rows = if grouped_tabs { 2 } else { 1 };
-                    let cells = &bar.cells(rows, columns)[0];
+                    let rows = crossed.max(if grouped_tabs { 2 } else { 1 });
+                    let drawn = bar.cells(rows, columns);
+                    let groups = grouped_tabs && count > 1;
+                    // Groups have one row. Whatever has one line is in the middle row.
+                    let height = if groups { 1 } else { crossed };
+                    let cells = &drawn[(height - 1) / 2];
                     let row = text(cells);
                     let case = format!(
-                        "{count} tabs of {length}, {active} active, {columns} columns: {row:?}"
+                        "{count} tabs of {length}, {active} active, {columns} columns, {crossed} rows: {row:?}"
                     );
-                    assert!(row.chars().take(gap.end).skip(gap.start).all(|c| c == ' '));
+                    for row in drawn.iter().take(crossed) {
+                        let row = text(row);
+                        assert!(row.chars().count() < columns, "{case}");
+                        let hidden: String = row.chars().take(gap.end).skip(gap.start).collect();
+                        assert!(hidden.trim().is_empty(), "{case}");
+                    }
+                    // Every tile and the button take all the rows of their strip.
+                    let regions = bar.regions();
+                    for region in regions.iter().filter(|region| region.row == 0) {
+                        assert!(
+                            (1..height).all(|row| regions.contains(&Region {
+                                row,
+                                ..region.clone()
+                            })),
+                            "{case}"
+                        );
+                    }
 
-                    let groups = grouped_tabs && count > 1;
                     let plus = if groups {
                         Target::NewGroup
                     } else {
@@ -2015,5 +2078,216 @@ fn cutout_drops_a_session_name_that_leaves_no_room_for_the_button() {
         let row = &bar.render(1, 127)[0];
         assert_eq!(row.contains(&name), shown, "{row}");
         assert_eq!(bar.at(Target::NewTab).1.end, 126, "{row}");
+    }
+}
+
+/// The text of a tab, line by line and without the space around it.
+fn title(bar: &Bar, rows: &[String], index: usize) -> Vec<String> {
+    let regions = bar.regions().iter();
+    regions
+        .filter(|region| region.target == Target::Tab(index))
+        .map(|region| {
+            let Range { start, end } = region.columns;
+            let text: String = rows[region.row].chars().take(end).skip(start).collect();
+            text.trim_matches([' ', ARROW]).to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn cutout_rows_wrap_only_the_titles_that_need_it() {
+    let mut bar = Bar::new();
+    bar.mode(&tall_cutout(40, 57, 2));
+    let long = "implement notch mode layout";
+    bar.tabs(&[
+        tab(0, "short", false),
+        tab(1, long, true),
+        tab(2, "review the pull request", false),
+        tab(3, "zsh", false),
+    ]);
+    // Everything fits on one line, so nothing wraps.
+    let rows = bar.render(2, 160);
+    assert_eq!(title(&bar, &rows, 1), [long, ""]);
+    assert_eq!(title(&bar, &rows, 2), ["review the pull request", ""]);
+    // Less room wraps the long titles between words, and the short ones stay whole.
+    let rows = bar.render(2, 90);
+    assert_eq!(title(&bar, &rows, 0), ["short", ""]);
+    assert_eq!(title(&bar, &rows, 1).join(" "), long);
+    assert_eq!(title(&bar, &rows, 2), ["review the", "pull request"]);
+    assert_eq!(title(&bar, &rows, 3), ["zsh", ""]);
+    assert!(rows.iter().all(|row| !row.contains('…')), "{rows:?}");
+    // One row has no room for all of them.
+    bar.mode(&cutout(40, 57));
+    let row = &bar.render(1, 90)[0];
+    assert!(row.contains(['…', '←', '→']), "{row}");
+}
+
+#[test]
+fn cutout_rows_give_free_columns_to_wrapped_titles_first() {
+    let mut bar = Bar::new();
+    bar.mode(&tall_cutout(56, 73, 2));
+    let long = "a rather long title here";
+    // The left side holds two titles only if one wraps. The right one has room to spare.
+    bar.tabs(&[
+        tab(0, "build the native window", false),
+        tab(1, "watch the test suite run", false),
+        tab(2, long, true),
+    ]);
+    let rows = bar.render(2, 110);
+    assert_eq!(title(&bar, &rows, 2), [long, ""], "{rows:?}");
+    let lines: Vec<_> = (0..2).map(|index| title(&bar, &rows, index)).collect();
+    assert!(
+        lines.iter().any(|lines| !lines[1].is_empty()),
+        "{lines:?} {rows:?}"
+    );
+}
+
+#[test]
+fn cutout_rows_react_over_the_whole_button() {
+    let mut bar = Bar::new();
+    let mut info = tall_cutout(55, 72, 2);
+    info.capabilities.arrow_fonts = false;
+    bar.mode(&info);
+    bar.tabs(&[
+        tab(0, "first", true),
+        tab(1, "second", false),
+        tab(2, "third", false),
+    ]);
+    bar.raw(2, 127);
+    for row in 0..2 {
+        let (_, columns) = bar.at(Target::Tab(1));
+        bar.click((row, columns.start), switch(2));
+        assert!(bar.hover((row, columns.end - 1)));
+        bar.raw(2, 127);
+        assert_eq!(bar.0.plugin().hovered, Some(Target::Tab(1)));
+        assert!(bar.hover((row, 60)));
+        bar.raw(2, 127);
+        let (_, plus) = bar.at(Target::NewTab);
+        bar.click((row, plus.start), NEW_TAB);
+        bar.click_does_nothing((row, 60));
+    }
+}
+
+#[test]
+fn groups_take_the_first_cutout_row_and_tabs_the_others() {
+    let mut bar = Bar::new();
+    let names = ["wrap these tab titles", "keep them beside it"];
+    let mut tabs: Vec<_> = (0..2)
+        .map(|index| grouped(tab(index, names[index], index == 0), 0, "work"))
+        .collect();
+    tabs.push(grouped(tab(2, "other", false), 1, "play"));
+    bar.tabs(&tabs);
+    for height in 1..=3 {
+        bar.mode(&tall_cutout(20, 37, height));
+        let rows = bar.render(height.max(2), 60);
+        assert_eq!(rows.len(), height.max(2));
+        let clear = |row: &String| row.chars().take(37).skip(20).all(|c| c == ' ');
+        assert!(rows.iter().take(height).all(clear), "{rows:?}");
+        assert_eq!(bar.at(Target::Group(0)).0, 0);
+        assert!(rows[0].contains(" work ") && rows[0].contains(" play "));
+        let titles = [title(&bar, &rows, 0), title(&bar, &rows, 1)];
+        // One line for each row below the groups, and only the first row has the host name.
+        assert_eq!(titles[0].len(), (height - 1).max(1), "{rows:?}");
+        assert!(rows[1..].iter().all(|row| !row.contains("host")));
+        if height == 3 {
+            assert_eq!(titles[0].join(" "), names[0], "{rows:?}");
+            assert_eq!(titles[1].join(" "), names[1], "{rows:?}");
+        }
+    }
+}
+
+#[test]
+fn wrapped_names_break_between_words_and_keep_their_flags() {
+    use Shown::{OneLine, Short, Wrapped};
+    /// A name, its flags, the budget, the rows, and what they should give.
+    type Case<'a> = (&'a str, &'a str, usize, usize, &'a [&'a str], Shown);
+    let cases: [Case; 11] = [
+        ("one line", " [!]", 12, 3, &["one line [!]"], OneLine),
+        ("two words", "", 8, 2, &["two", "words"], Wrapped),
+        (
+            "notch-mode-layout",
+            "",
+            12,
+            2,
+            &["notch-mode-", "layout"],
+            Wrapped,
+        ),
+        // A line is no wider than it has to be, whatever the budget.
+        (
+            "aaaa bbbb cccc",
+            "",
+            13,
+            3,
+            &["aaaa", "bbbb", "cccc"],
+            Wrapped,
+        ),
+        // A word is split only if nothing else holds the whole name.
+        ("abcdefghij", "", 8, 2, &["abcde", "fghij"], Wrapped),
+        (
+            "two words",
+            " (SYNC)",
+            9,
+            2,
+            &["two words", "(SYNC)"],
+            Wrapped,
+        ),
+        (
+            "two words",
+            " (SYNC)",
+            13,
+            2,
+            &["two words", "(SYNC)"],
+            Wrapped,
+        ),
+        ("界界界界", "", 5, 2, &["界界", "界界"], Wrapped),
+        (
+            "far too many words here",
+            "",
+            8,
+            2,
+            &["far too", "many wo…"],
+            Short,
+        ),
+        (
+            "far too many words",
+            " [!]",
+            8,
+            2,
+            &["far too", "man… [!]"],
+            Short,
+        ),
+        ("too long", "", 5, 1, &["too …"], Short),
+    ];
+    for (name, flags, budget, height, lines, shown) in cases {
+        let lines: Vec<_> = lines.iter().map(|line| String::from(*line)).collect();
+        assert_eq!(
+            wrap(name, flags, budget, height, SHORTEST_NAME),
+            (lines, shown),
+            "{name}{flags}"
+        );
+    }
+    // Every line fits, and a wrapped name loses nothing but blanks at its breaks.
+    let squeeze = |text: &str| text.replace(' ', "");
+    for name in [
+        "a bb ccc dddd eeeee",
+        "x/y.z:w_v-u",
+        "界 a界b 界界界",
+        "  padded  name  ",
+    ] {
+        for (budget, height) in
+            (1..24).flat_map(|budget| (1..5).map(move |height| (budget, height)))
+        {
+            let (lines, shown) = wrap(name, "", budget, height, SHORTEST_NAME);
+            assert!(lines.len() <= height);
+            for line in &lines {
+                assert!(
+                    room(line) <= budget.max(SHORTEST_NAME),
+                    "{lines:?} in {budget}"
+                );
+            }
+            if shown != Short {
+                assert_eq!(squeeze(&lines.concat()), squeeze(name));
+            }
+        }
     }
 }

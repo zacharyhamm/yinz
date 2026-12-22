@@ -11227,6 +11227,12 @@
               "minimum": 0,
               "type": "integer"
             },
+            "rows": {
+              "format": "uint",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
             "start": {
               "format": "uint",
               "maximum": 18446744073709551615,
@@ -11236,7 +11242,8 @@
           },
           "required": [
             "start",
-            "end"
+            "end",
+            "rows"
           ],
           "type": "object"
         }

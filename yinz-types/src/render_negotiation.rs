@@ -16,6 +16,9 @@ pub const PANE_ASSOCIATIONS: u32 = 64;
 /// marks no frame content; an older server leaves it out, so the window never
 /// sends it a message it cannot decode.
 pub const DISPLAY_CUTOUT: u32 = 128;
+/// The server lays its tab bar out over every row of a cutout, so the window may put
+/// several rows beside it. Without this the window keeps one row there.
+pub const DISPLAY_CUTOUT_ROWS: u32 = 512;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -24,7 +27,8 @@ pub const CHUNKED: u32 = 4;
 /// What a server selected before row shifts and scroll metadata were produced. The legacy
 /// boolean profile and older shipped readers reject scroll records, so they keep this set.
 const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
-const PRODUCED: u32 = LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT;
+const PRODUCED: u32 =
+    LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT | DISPLAY_CUTOUT_ROWS;
 const READABLE: u32 = PRODUCED | PANE_GRIDS;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

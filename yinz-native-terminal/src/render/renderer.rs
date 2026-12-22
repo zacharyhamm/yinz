@@ -34,12 +34,13 @@ const VERTICES_PER_QUAD: usize = 6;
 const SLOT_QUADS: usize = 4;
 const WHOLE_BUFFER_DIVISOR: usize = 2;
 
-/// Notch mode's top band: the first row is drawn at `origin` inside the band's
+/// Notch mode's top band: the first `rows` rows are drawn from `origin` inside the band's
 /// `height`, and every other row is drawn with the frame's own origin below it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Band {
     pub origin: (i32, i32),
     pub height: u32,
+    pub rows: u32,
     pub row_height: u32,
 }
 
@@ -327,9 +328,9 @@ impl Renderer {
             match frame.band {
                 Some(band) => {
                     let target_height = target.1 as i32;
+                    let rows_height = (band.rows * band.row_height) as i32;
                     let row_top = band.origin.1.clamp(0, target_height);
-                    let row_bottom =
-                        (band.origin.1 + band.row_height as i32).clamp(row_top, target_height);
+                    let row_bottom = (band.origin.1 + rows_height).clamp(row_top, target_height);
                     let band_bottom = (band.height as i32).clamp(0, target_height);
                     self.gl.enable(glow::SCISSOR_TEST);
                     // GL scissor boxes count rows from the bottom of the target.

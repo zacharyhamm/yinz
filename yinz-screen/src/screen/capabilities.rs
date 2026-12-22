@@ -247,10 +247,11 @@ impl Screen {
         }
     }
 
-    /// Records the screen columns of the first row that `client_id`'s display
+    /// Records the screen columns of the top rows that `client_id`'s display
     /// cutout hides, in the same per-client `ModeInfo` copies as the kitty
     /// capability above, and re-fans `ModeUpdate`. Each tab hands a plugin only
-    /// the part that falls in its own first row (`Tab::plugin_top_cutout`).
+    /// the part that falls in its own top rows (`Tab::plugin_top_cutout`). The next
+    /// frame fits the tab bar to the cutout's rows (`Tab::sync_top_cutouts`).
     pub fn update_top_row_cutout(
         &mut self,
         client_id: ClientId,
@@ -279,7 +280,8 @@ impl Screen {
             tab.update_input_modes()
                 .context("failed to push the top row cutout to plugins")?;
         }
-        Ok(())
+        self.schedule_render()
+            .context("failed to fit the tab bar to the top row cutout")
     }
 
     pub fn update_sixel_support(&mut self, client_id: ClientId, supported: bool) -> Result<()> {

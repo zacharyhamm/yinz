@@ -112,6 +112,15 @@ pub fn is_ui_pane(pane: &(impl TiledGridPane + ?Sized)) -> bool {
     !pane.selectable() || (pane.borderless() && matches!(pane.pid(), PaneId::Plugin(_)))
 }
 
+/// What decides how many rows the builtin tab bar takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabBarRows {
+    /// The number of visible tab groups. Several need a row of their own.
+    pub groups: usize,
+    /// The top rows a viewer's display cutout crosses, or 0. A bar at the top covers them all.
+    pub cutout: usize,
+}
+
 pub struct TiledPanes {
     panes: BTreeMap<PaneId, Box<dyn Pane>>,
     context: PaneManagerContext,
@@ -130,7 +139,7 @@ pub struct TiledPanes {
     client_id_to_boundaries: HashMap<ClientId, Boundaries>,
     tombstones_before_increase: Option<(PaneId, Vec<HashMap<PaneId, PaneGeom>>)>,
     tombstones_before_decrease: Option<(PaneId, Vec<HashMap<PaneId, PaneGeom>>)>,
-    failed_tab_bar_resize: Option<(usize, Vec<(PaneId, PaneGeom)>)>,
+    failed_tab_bar_resize: Option<(TabBarRows, Vec<(PaneId, PaneGeom)>)>,
     agent_width_input: Vec<(PaneId, PaneGeom, usize, usize)>,
     agent_width_ui: Vec<PaneGeom>,
     agent_widths: HashMap<PaneId, (usize, usize)>,
@@ -1854,26 +1863,39 @@ impl TiledPanes {
         self.resize(display_area).non_fatal();
     }
 
-    fn tab_bar_resizes(&self, group_count: usize) -> impl Iterator<Item = (PaneId, PaneGeom)> + '_ {
-        let rows = if group_count > 1 { 2 } else { 1 };
+    fn tab_bar_resizes(&self, wanted: TabBarRows) -> impl Iterator<Item = (PaneId, PaneGeom)> + '_ {
         self.panes.iter().filter_map(move |(id, pane)| {
             let mut geom = pane.position_and_size();
-            let resize = pane.is_builtin_tab_bar()
-                && pane.configured_rows().constraint == Constraint::Fixed(2)
-                && !geom.is_stacked()
-                && geom.rows.constraint != Constraint::Fixed(rows);
+            if !pane.is_builtin_tab_bar() || geom.is_stacked() {
+                return None;
+            }
+            let Constraint::Fixed(configured) = pane.configured_rows().constraint else {
+                return None;
+            };
+            // Only a bar of two rows has one for the groups, which it gives up without them.
+            let rows = if configured == 2 && wanted.groups <= 1 {
+                1
+            } else {
+                configured
+            };
+            let rows = if geom.y == 0 {
+                rows.max(wanted.cutout)
+            } else {
+                rows
+            };
+            let resize = geom.rows.constraint != Constraint::Fixed(rows);
             geom.rows.constraint = Constraint::Fixed(rows);
             resize.then_some((*id, geom))
         })
     }
 
-    pub fn tab_bar_needs_resize(&self, group_count: usize) -> bool {
+    pub fn tab_bar_needs_resize(&self, wanted: TabBarRows) -> bool {
         // A refused layout must not trigger another plugin resize on every render.
         if self
             .failed_tab_bar_resize
             .as_ref()
-            .is_some_and(|(count, geoms)| {
-                *count == group_count
+            .is_some_and(|(refused, geoms)| {
+                *refused == wanted
                     && geoms.len() == self.panes.len()
                     && geoms.iter().all(|(id, geom)| {
                         self.panes
@@ -1884,12 +1906,12 @@ impl TiledPanes {
         {
             return false;
         }
-        self.tab_bar_resizes(group_count).next().is_some()
+        self.tab_bar_resizes(wanted).next().is_some()
     }
 
-    pub fn resize_tab_bar(&mut self, group_count: usize) -> Result<()> {
+    pub fn resize_tab_bar(&mut self, wanted: TabBarRows) -> Result<()> {
         self.failed_tab_bar_resize = None;
-        let changes: Vec<_> = self.tab_bar_resizes(group_count).collect();
+        let changes: Vec<_> = self.tab_bar_resizes(wanted).collect();
         if changes.is_empty() {
             return Ok(());
         }
@@ -1919,9 +1941,9 @@ impl TiledPanes {
                     pane.set_geom(*geom);
                 }
             }
-            self.failed_tab_bar_resize = Some((group_count, previous));
+            self.failed_tab_bar_resize = Some((wanted, previous));
         }
-        result.context("resize tab bar for tab groups")
+        result.context("resize tab bar to the rows it needs")
     }
 
     pub fn resize(&mut self, new_screen_size: Size) -> Result<()> {

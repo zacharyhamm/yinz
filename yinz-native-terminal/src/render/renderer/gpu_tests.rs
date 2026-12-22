@@ -3078,6 +3078,7 @@ fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
                 band: Some(Band {
                     origin: (0, row_y),
                     height: band as u32,
+                    rows: 1,
                     row_height: cell as u32,
                 }),
                 ..Default::default()
@@ -3101,10 +3102,38 @@ fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
         assert_eq!(pixel(&banded, band + cell - 1), blue);
         assert_eq!(pixel(&banded, band + cell), background, "third row");
 
+        // Two rows fit in this band, so both are drawn in it and the third one below it.
+        let row_y = (band - 2 * cell) / 2;
+        renderer.draw_retained(
+            &retained,
+            cache.atlases(),
+            (768, 384),
+            Frame {
+                origin: (0, band - 2 * cell),
+                band: Some(Band {
+                    origin: (0, row_y),
+                    height: band as u32,
+                    rows: 2,
+                    row_height: cell as u32,
+                }),
+                ..Default::default()
+            },
+        );
+        let banded = read_framebuffer(renderer);
+        assert_eq!(pixel(&banded, row_y - 1), background, "above both rows");
+        assert_eq!(pixel(&banded, row_y), red);
+        assert_eq!(pixel(&banded, row_y + cell - 1), red);
+        assert_eq!(pixel(&banded, row_y + cell), blue);
+        assert_eq!(pixel(&banded, row_y + 2 * cell - 1), blue);
+        assert_eq!(pixel(&banded, band - 1), background, "below both rows");
+        assert_eq!(pixel(&banded, band), background, "third row");
+        let row_y = (band - cell) / 2;
+
         // A notice starts below the band, where the notch cannot hide its first line.
         let frame_band = Band {
             origin: (0, row_y),
             height: band as u32,
+            rows: 1,
             row_height: cell as u32,
         };
         let notice = crate::render::scene::notice_scene(
@@ -3445,6 +3474,7 @@ fn compact_pane_follows_the_first_row_into_a_notch_band() {
         let band = Band {
             origin: (0, 3),
             height: row + 9,
+            rows: 1,
             row_height: row,
         };
         // `draw` places a pane by `CONTENT`, one row lower than this one is.

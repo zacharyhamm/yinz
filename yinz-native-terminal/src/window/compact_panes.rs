@@ -35,8 +35,8 @@ pub(super) struct CursorArea {
     /// Its pixels from the grid's origin.
     pub place: (i32, i32),
     pub cell: (u32, u32),
-    /// Whether it is in the frame's first row, which a notch band moves on its own.
-    pub first_row: bool,
+    /// The frame's row it starts in. A notch band moves its rows on its own.
+    pub row: usize,
 }
 
 fn wire_size(metrics: CellMetrics) -> (u16, u16) {
@@ -373,7 +373,7 @@ impl App {
         Some(CursorArea {
             place,
             cell: (compact.width, compact.height),
-            first_row: place.1 < normal.height as i32,
+            row: place.1.max(0) as usize / normal.height.max(1) as usize,
         })
     }
 
@@ -382,6 +382,7 @@ impl App {
         let grids = self.state.pane_grids.as_ref()?;
         let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
         let origin = self.content_origin(window);
+        let pointer = self.grid_pointer(origin);
         let cell = self.cache.metrics();
         let (row, col) = (event.position.line() as usize, event.position.column());
         let offset = |v: f64, o: i32, i: usize, w: u32| {
@@ -393,8 +394,8 @@ impl App {
             epoch: grids.metrics.epoch,
             revision: grids.metrics.revision,
             token: grids.target(self.state.geometry(), col as u16, row as u16),
-            dx: offset(self.pointer.0, origin.0, col, cell.width),
-            dy: offset(self.pointer.1, origin.1, row, cell.height),
+            dx: offset(pointer.0, origin.0, col, cell.width),
+            dy: offset(pointer.1, origin.1, row, cell.height),
             event,
         })
     }

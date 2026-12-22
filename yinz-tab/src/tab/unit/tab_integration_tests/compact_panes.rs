@@ -658,6 +658,7 @@ fn compact_pane_under_a_notch_is_normal() {
         top_cutout: Some(yinz_types::data::CutoutColumns {
             start,
             end: start + 4,
+            rows: 1,
         }),
         ..Default::default()
     };

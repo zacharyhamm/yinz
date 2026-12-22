@@ -464,7 +464,7 @@ pub enum ScreenInstruction {
     PaneMouse(ClientId, yinz_types::structured_render::PaneMouse),
     /// The text size a native window wants for the pane it has focused.
     PaneTextSize(ClientId, yinz_types::structured_render::PaneTextSize),
-    /// The first-row columns the client's display cutout hides, if any.
+    /// The top-row columns the client's display cutout hides, if any.
     TopRowCutout(ClientId, Option<yinz_types::data::CutoutColumns>),
     TerminalBackgroundColor(ClientId, String),
     TerminalForegroundColor(ClientId, String),
