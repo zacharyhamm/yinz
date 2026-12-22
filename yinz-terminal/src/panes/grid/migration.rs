@@ -620,7 +620,8 @@ impl Grid {
         };
         self.debug = state.debug;
         self.arrow_fonts = state.arrow_fonts;
-        self.styled_underlines = state.styled_underlines;
+        // `styled_underlines` stays the receiving session's: its output renders the pane, and
+        // XTGETTCAP reports it to the application.
         self.osc8_hyperlinks = state.osc8_hyperlinks;
         self.supports_kitty_keyboard_protocol = state.supports_kitty_keyboard_protocol;
         self.explicitly_disable_kitty_keyboard_protocol =

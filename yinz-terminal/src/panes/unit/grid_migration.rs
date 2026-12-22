@@ -184,6 +184,25 @@ fn restore_keeps_the_receiving_grids_application_baseline() {
 }
 
 #[test]
+fn restore_reports_the_receiving_sessions_styled_underline_support() {
+    for supported in [false, true] {
+        let mut original = grid(b"");
+        original.update_render_options(!supported, true);
+        let mut replacement = grid(b"");
+        replacement.update_render_options(supported, true);
+        replacement
+            .restore_migration_state(original.migration_state().unwrap())
+            .unwrap();
+        // XTGETTCAP for `Su`.
+        vte::Parser::new().advance(&mut replacement, b"\x1bP+q5375\x1b\\");
+        assert_eq!(
+            replacement.take_pending_messages_to_pty(),
+            [format!("\x1bP{}+r5375\x1b\\", u8::from(supported)).into_bytes()]
+        );
+    }
+}
+
+#[test]
 fn a_restored_synchronized_frame_gets_a_fresh_deadline() {
     let mut original = grid(b"content");
     original.lock_renders();

@@ -9,6 +9,7 @@ mod row;
 mod selection;
 mod vt;
 mod web_terminal;
+mod xtgettcap;
 
 use agent_theme::AgentThemeTracker;
 use kitty::KittyState;
@@ -1016,30 +1017,6 @@ fn rgb_to_hex_string((r, g, b): (u8, u8, u8)) -> String {
 fn osc_color_reply_body((r, g, b): (u8, u8, u8)) -> String {
     let expand = |c: u8| (c as u16) * 0x0101;
     format!("rgb:{:04x}/{:04x}/{:04x}", expand(r), expand(g), expand(b))
-}
-
-fn decode_hex_ascii(hex: &[u8]) -> Option<String> {
-    if hex.is_empty() || !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = String::with_capacity(hex.len() / 2);
-    for pair in hex.chunks(2) {
-        let high = (pair[0] as char).to_digit(16)?;
-        let low = (pair[1] as char).to_digit(16)?;
-        let byte = (high * 16 + low) as u8;
-        if !byte.is_ascii_graphic() {
-            return None;
-        }
-        out.push(byte as char);
-    }
-    Some(out)
-}
-
-fn encode_hex_ascii(value: &str) -> String {
-    value
-        .bytes()
-        .map(|byte| format!("{:02X}", byte))
-        .collect::<String>()
 }
 
 const CLICK_TIME_THRESHOLD: u128 = 400; // Doherty Threshold
@@ -3646,19 +3623,6 @@ impl Grid {
         };
         self.pending_messages_to_pty
             .push(format!("\u{1b}[?997;{}n", code).into_bytes());
-    }
-    fn answer_xtgettcap(&mut self, payload: &[u8]) {
-        for name_hex in payload.split(|byte| *byte == b';') {
-            let reply = match decode_hex_ascii(name_hex).as_deref() {
-                Some("Ms") => format!(
-                    "\u{1b}P1+r{}={}\u{1b}\\",
-                    encode_hex_ascii("Ms"),
-                    encode_hex_ascii("\u{1b}]52;%p1%s;%p2%s\u{7}"),
-                ),
-                _ => "\u{1b}P0+r\u{1b}\\".to_owned(),
-            };
-            self.pending_messages_to_pty.push(reply.into_bytes());
-        }
     }
     pub fn lock_renders(&mut self) {
         let now = std::time::Instant::now();

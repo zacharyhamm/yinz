@@ -1115,6 +1115,12 @@ unknown terminal, install the entry on that host or use the setting above. Some 
 treat `xterm-kitty` as Kitty itself and may try features Yinz does not have. A running
 session keeps the environment it started with, so recreate it to pick up a change.
 
+Programs can also ask any Yinz pane about its features with XTGETTCAP
+(`DCS + q`), which needs no terminfo entry and works over `ssh`. Panes report
+truecolor, styled and colored underlines (unless `styled_underlines` is off),
+strikethrough, cursor styles, synchronized output, scrolling and clipboard
+writes. The terminal name (`TN`) is not answered; use `TERM` or XTVERSION.
+
 ### Clipboard publisher
 
 On Linux, a window's copies normally go through arboard, whose selection

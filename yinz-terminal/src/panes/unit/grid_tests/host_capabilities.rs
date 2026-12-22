@@ -95,36 +95,106 @@ fn osc_52_writes_queue_every_value_including_empty_and_repeated_content() {
     assert_eq!(grid.pending_forwarded_queries.len(), 1);
 }
 
-#[test]
-fn xtgettcap_answers_the_ms_capability() {
-    let mut grid = create_grid_with_content("");
-    let mut vte_parser = vte::Parser::new();
-    vte_parser.advance(&mut grid, b"\x1bP+q4d73\x1b\\");
-    assert_eq!(
-        grid.pending_messages_to_pty,
-        vec![b"\x1bP1+r4D73=1B5D35323B25703125733B257032257307\x1b\\".to_vec()]
-    );
+fn hex(value: &str) -> String {
+    value.bytes().map(|byte| format!("{byte:02X}")).collect()
+}
+
+/// The replies to one XTGETTCAP request for `names`.
+fn xtgettcap_replies(grid: &mut Grid, names: &[&str]) -> Vec<String> {
+    let names: Vec<_> = names.iter().map(|name| hex(name)).collect();
+    let request = format!("\x1bP+q{}\x1b\\", names.join(";"));
+    vte::Parser::new().advance(grid, request.as_bytes());
+    std::mem::take(&mut grid.pending_messages_to_pty)
+        .into_iter()
+        .map(|reply| String::from_utf8(reply).unwrap())
+        .collect()
 }
 
 #[test]
-fn xtgettcap_rejects_unknown_capabilities() {
+fn xtgettcap_answers_supported_capabilities() {
     let mut grid = create_grid_with_content("");
-    let mut vte_parser = vte::Parser::new();
-    vte_parser.advance(&mut grid, b"\x1bP+q62656c\x1b\\");
-    assert_eq!(
-        grid.pending_messages_to_pty,
-        vec![b"\x1bP0+r\x1b\\".to_vec()]
-    );
+    for (name, value) in [
+        ("Tc", None),
+        ("RGB", Some("8")),
+        ("Co", Some("256")),
+        ("colors", Some("256")),
+        ("setrgbf", Some("\x1b[38:2:%p1%d:%p2%d:%p3%dm")),
+        ("setrgbb", Some("\x1b[48:2:%p1%d:%p2%d:%p3%dm")),
+        ("Su", None),
+        ("Smulx", Some("\x1b[4:%p1%dm")),
+        (
+            "Setulc",
+            Some("\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%dm"),
+        ),
+        ("smxx", Some("\x1b[9m")),
+        ("rmxx", Some("\x1b[29m")),
+        ("Ss", Some("\x1b[%p1%d q")),
+        ("Se", Some("\x1b[0 q")),
+        ("Sync", Some("\x1b[?2026%?%p1%{1}%-%tl%eh%;")),
+        ("indn", Some("\x1b[%p1%dS")),
+        ("Ms", Some("\x1b]52;%p1%s;%p2%s\x07")),
+    ] {
+        let value = value.map_or_else(String::new, |value| format!("={}", hex(value)));
+        assert_eq!(
+            xtgettcap_replies(&mut grid, &[name]),
+            [format!("\x1bP1+r{}{value}\x1b\\", hex(name))],
+            "{name}"
+        );
+    }
 }
 
 #[test]
-fn xtgettcap_answers_each_requested_capability() {
+fn xtgettcap_rejects_unsupported_capabilities_by_name() {
     let mut grid = create_grid_with_content("");
-    let mut vte_parser = vte::Parser::new();
-    vte_parser.advance(&mut grid, b"\x1bP+q62656c;4d73\x1b\\");
-    assert_eq!(grid.pending_messages_to_pty.len(), 2);
-    assert_eq!(grid.pending_messages_to_pty[0], b"\x1bP0+r\x1b\\".to_vec());
-    assert!(String::from_utf8_lossy(&grid.pending_messages_to_pty[1]).starts_with("\x1bP1+r4D73="));
+    for name in ["bel", "TN", "name", "Cs"] {
+        assert_eq!(
+            xtgettcap_replies(&mut grid, &[name]),
+            [format!("\x1bP0+r{}\x1b\\", hex(name))],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn xtgettcap_answers_each_requested_capability_in_order() {
+    let mut grid = create_grid_with_content("");
+    // Neovim's truecolor query, with an unknown name that must not end the list.
+    let names = ["Tc", "bel", "RGB", "setrgbf", "setrgbb"];
+    let replies = xtgettcap_replies(&mut grid, &names);
+    assert_eq!(replies.len(), names.len());
+    for (reply, name) in replies.iter().zip(names) {
+        let status = if name == "bel" { 0 } else { 1 };
+        assert!(
+            reply.starts_with(&format!("\x1bP{status}+r{}", hex(name))),
+            "{name}: {reply:?}"
+        );
+    }
+}
+
+#[test]
+fn xtgettcap_repeats_the_name_as_requested() {
+    for name in ["696e646e", "696E646E"] {
+        let mut grid = create_grid_with_content("");
+        vte::Parser::new().advance(&mut grid, format!("\x1bP+q{name}\x1b\\").as_bytes());
+        assert_eq!(
+            grid.pending_messages_to_pty,
+            vec![format!("\x1bP1+r{name}=1B5B257031256453\x1b\\").into_bytes()]
+        );
+    }
+}
+
+#[test]
+fn xtgettcap_omits_styled_underlines_when_they_are_disabled() {
+    let mut grid = create_grid_with_content("");
+    grid.update_render_options(false, true);
+    for name in ["Su", "Smulx", "Setulc"] {
+        assert_eq!(
+            xtgettcap_replies(&mut grid, &[name]),
+            [format!("\x1bP0+r{}\x1b\\", hex(name))],
+            "{name}"
+        );
+    }
+    assert!(xtgettcap_replies(&mut grid, &["Tc"])[0].starts_with("\x1bP1+r"));
 }
 
 #[test]
