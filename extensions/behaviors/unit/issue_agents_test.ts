@@ -8,6 +8,7 @@ import {
 import {
   assignmentCore,
   evidenceDigest,
+  reviewPacket,
   submissionInstructions,
   SubmissionSchema,
   SubmitArgsSchema,
@@ -5357,6 +5358,73 @@ Deno.test("driver repairs adopted work after an explicit rollback to code review
     "review_code",
     "review_ux",
   ]);
+});
+
+Deno.test("a review_code rollback does not outlive its plan", async () => {
+  const changedIssue = {
+    ...issue,
+    note: "Changed criteria",
+    digest: "e".repeat(64),
+  };
+  async function refreshedAfterRollback() {
+    const h = harness(adoptedWork());
+    h.controls.evidenceForRole = driverEvidence;
+    await h.methods.rollback.execute({
+      step: "review_code",
+      request: "Review the amended commit",
+    }, h.context);
+    h.controls.agenda = changedIssue;
+    return {
+      h,
+      refreshed: refreshIssue(await loadState(h.context), changedIssue),
+    };
+  }
+  // A new adoption still blocks when its commit changed before review.
+  const again = await refreshedAfterRollback();
+  again.h.resources.set(
+    "state",
+    transition(again.refreshed, "adopt", {
+      request: "Adopt it for the new criteria",
+      worktree: "/repo/issue",
+      branch: "issue-85",
+      commit: head,
+      plan: driverPlan,
+    }),
+  );
+  again.h.controls.repo.head = "9".repeat(40);
+  await again.h.drive.execute({ agent: options }, again.h.context);
+  equal(result(again.h).decision, "blocked");
+  assert(result(again.h).reason.includes("Adopted work changed"));
+  equal(dispatchedRoles(again.h), []);
+
+  // A real plan for the new requirements is implemented before its review.
+  const { h, refreshed } = await refreshedAfterRollback();
+  let state = transition(refreshed, "plan", driverPlan);
+  state = transition(state, "review_plan", { planVersion: 2, findings: [] });
+  state = transition(state, "approve", {
+    planVersion: 2,
+    request: "Implement this plan",
+  });
+  h.resources.set(
+    "state",
+    transition(state, "implement", {
+      worktree: "/repo/issue",
+      branch: "issue-85",
+    }),
+  );
+  await h.drive.execute({ agent: options }, h.context);
+  equal(dispatchedRoles(h), ["implement", "review_code", "review_ux"]);
+});
+
+Deno.test("review packets report skipped stages only for the adopted, unreviewed plan", () => {
+  const state = adoptedWork();
+  equal(reviewPacket(state).adoption, state.adoption);
+  let restored = rollbackState(state, "review_plan", crypto.randomUUID());
+  restored = transition(restored, "review_plan", {
+    planVersion: 1,
+    findings: [],
+  });
+  assert(!("adoption" in reviewPacket(restored)));
 });
 
 Deno.test("driver re-adopts the kept implementation after a rollback is re-approved", async () => {

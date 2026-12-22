@@ -449,7 +449,7 @@ export async function assertNoPendingAgent(context: Context) {
   return state;
 }
 
-async function assertNoPendingRecovery(context: Context) {
+export async function assertNoPendingRecovery(context: Context) {
   const raw = await context.readResource("recovery");
   if (raw != null && RecoverySchema.parse(raw).status === "pending") {
     throw new Error(

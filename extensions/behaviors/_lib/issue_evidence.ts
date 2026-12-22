@@ -4,6 +4,7 @@ import { z } from "npm:zod@4.6.7";
 import {
   ActionSchemas,
   activeReviewFix,
+  adoptedPlan,
   blockingPlanFindings,
   implementationReviewFingerprint,
   initialPlanning,
@@ -294,6 +295,7 @@ export function reviewPacket(state: z.infer<typeof StateSchema>) {
       : {}),
   }));
   const fix = activeReviewFix(state);
+  const adoption = adoptedPlan(state);
   return {
     requirements: state.issue,
     currentPlan: state.plan,
@@ -302,8 +304,9 @@ export function reviewPacket(state: z.infer<typeof StateSchema>) {
       : undefined,
     planReview: state.planReview,
     planApproval: state.approval,
-    // Conditional, so packets saved without an adoption keep their digests.
-    ...(state.adoption ? { adoption: state.adoption } : {}),
+    // Conditional, so packets saved without an adoption keep their digests. A
+    // replaced or since reviewed plan did not skip the stages it records.
+    ...(adoption ? { adoption } : {}),
     planningContext: state.planningContext,
     workerProposedAcceptedDecisions: state.planningContext?.acceptedDecisions ??
       [],

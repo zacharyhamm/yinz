@@ -13,6 +13,7 @@ import {
   agentMethods,
   AgentTaskSchema,
   assertNoPendingAgent,
+  assertNoPendingRecovery,
   type IssueAgentContext,
   RecoverySchema,
 } from "./_lib/issue_agents.ts";
@@ -455,7 +456,7 @@ export const behavior = {
         context: Context,
       ) =>
         withIssue(context, async () => {
-          const state = await mutableState(context);
+          const state = await loadState(context);
           await currentIssue(state);
           const { focusedChecks, ...input } = AdoptArgs.parse(args);
           const worktree = await Deno.realPath(input.worktree);
@@ -477,12 +478,16 @@ export const behavior = {
                 `Commit ${recorded.commit} is already adopted with a different record; run drive to continue with it, or roll back to plan and run adopt again to replace it`,
               );
             }
+            // This changes nothing, so an interrupted drive may have left a
+            // worker running; the next drive resumes it.
+            await assertNoPendingRecovery(context);
             context.logger.info(
               "Commit {commit} is already adopted; continuing from phase {phase}",
               { commit: recorded.commit, phase: state.phase },
             );
             return { dataHandles: [] };
           }
+          await mutableState(context);
           assertCheckPolicy(input.plan.checks);
           // Validate the phase and evidence before claiming Git ownership.
           const next = transition(state, "adopt", {
@@ -508,7 +513,7 @@ export const behavior = {
             branch: input.branch,
             issueKey: `${state.issue.workspace}/${state.issue.itemId}`,
           });
-          return saveState(context, "adopt", next);
+          return saveApproval(context, next, "adopt");
         }),
     },
     implement: {

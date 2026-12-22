@@ -13,12 +13,13 @@ import {
   defaultDependencies,
   type IssueAgentContext,
 } from "../_lib/issue_agents.ts";
-import { HandoffSchema } from "../_lib/issue_driver.ts";
+import { DriverSchema, HandoffSchema } from "../_lib/issue_driver.ts";
 import {
   type Context,
   EventSchema,
   gitOperation,
   GitOperationError,
+  inspect,
   issueName,
   loadState,
   normalizeFailure,
@@ -648,6 +649,10 @@ Deno.test("a repeated adopt is a no-op only for the identical record", async () 
     const fixture = fakeContext(repo, state);
     const { adopt } = behavior.methods;
     equal(await adopt.execute(args, fixture.context), { dataHandles: [] });
+    // An interrupted drive leaves its worker running; the next drive resumes it.
+    fixture.resources.set("agent-task", { status: "running" });
+    equal(await adopt.execute(args, fixture.context), { dataHandles: [] });
+    fixture.resources.delete("agent-task");
     for (
       const changed of [
         { ...args, focusedChecks: true },
@@ -661,6 +666,78 @@ Deno.test("a repeated adopt is a no-op only for the identical record", async () 
       );
     }
     equal(await loadState(fixture.context), state);
+  } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
+Deno.test("adopt binds a pending auto-repair request to the adopted plan", async () => {
+  const repo = await Deno.realPath(await tempRepo());
+  const previousPath = Deno.env.get("PATH");
+  try {
+    Deno.env.set("PATH", `${await stubAgenda(repo)}:${previousPath ?? ""}`);
+    const worktree = join(repo, "adopted-worktree");
+    await git(repo, "worktree", "add", "-b", "issue-85", worktree, "main");
+    await git(
+      worktree,
+      "-c",
+      "user.name=Lifecycle Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "Finished work",
+    );
+    const state = createState(
+      { ...issue, digest: await digestIssue(issue) },
+      worktree,
+    );
+    const fixture = fakeContext(repo, state);
+    fixture.resources.set("driver", {
+      autoRepair: {
+        request: "Repair every blocking finding",
+        createdAt: "2026-12-21T00:00:00.000Z",
+        issueDigest: state.issue.digest,
+        generation: `${state.issue.digest}:0`,
+        planVersion: 0,
+        rounds: 0,
+      },
+    });
+    const { head } = await inspect(fixture.context, worktree);
+    await behavior.methods.adopt.execute({
+      request: "Adopt this work",
+      worktree,
+      branch: "issue-85",
+      commit: head,
+      plan: {
+        summary: "Finished behavior",
+        steps: [{ id: "fix", description: "Repair", files: [] }],
+        testingStrategy: "Focused tests",
+        checks: [{
+          id: "focused",
+          command: ["test", "-d", "scripts"],
+          covers: ["fix"],
+        }],
+      },
+      focusedChecks: false,
+    }, fixture.context);
+    const saved = await loadState(fixture.context);
+    equal(saved.phase, "implementing");
+    equal(saved.adoption?.commit, head);
+    // Bound before drive runs, so a replacement plan cannot inherit it.
+    equal(
+      DriverSchema.parse(fixture.resources.get("driver")).autoRepair
+        ?.planVersion,
+      1,
+    );
+    equal(
+      fixture.writes.map(({ spec }) => spec),
+      ["driver", "event", "state"],
+    );
+    equal(EventSchema.parse(fixture.writes[1].value).action, "adopt");
   } finally {
     if (previousPath === undefined) Deno.env.delete("PATH");
     else Deno.env.set("PATH", previousPath);

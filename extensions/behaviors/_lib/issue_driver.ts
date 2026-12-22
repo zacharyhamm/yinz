@@ -203,13 +203,18 @@ export const DriverSchema = z.object({
   autoRepair: AutoRepairSchema.optional(),
 }).strict();
 
-export async function saveApproval(context: Context, approved: LifecycleState) {
+/** Saves a state that approves its plan: `approve`, or an adoption's request. */
+export async function saveApproval(
+  context: Context,
+  approved: LifecycleState,
+  action: "approve" | "adopt" = "approve",
+) {
   const driver = DriverSchema.parse(await context.readResource("driver") ?? {});
   // Bind first so even an interrupted approve --no-drive cannot transfer the request.
   const binding = bindAutoRepair(driver.autoRepair, approved)
     ? await context.writeResource("driver", "driver", driver)
     : undefined;
-  const saved = await saveState(context, "approve", approved);
+  const saved = await saveState(context, action, approved);
   if (binding) saved.dataHandles.unshift(binding);
   return saved;
 }
@@ -1783,6 +1788,8 @@ async function drive(
             recovery?.status === "completed" &&
             recovery.id === state.rollbackId &&
             recovery.step === "review_code" &&
+            // Refresh and new plans keep the rollback ID, but not its scope.
+            recovery.next.plan?.version === state.plan.version &&
             // The rollback cleared lastFailure; a later repair sets it and
             // needs an implementer, not another review of the same commit.
             !state.lastFailure
