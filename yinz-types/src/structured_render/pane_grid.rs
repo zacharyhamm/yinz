@@ -43,6 +43,12 @@ impl TextScale {
     fn from_index(index: u8) -> Option<Self> {
         (usize::from(index) < Self::COUNT).then_some(Self(index))
     }
+    pub(super) fn wire_index(self) -> u8 {
+        self.0
+    }
+    pub(super) fn from_wire_index(index: u8) -> Option<Self> {
+        Self::from_index(index)
+    }
 }
 impl Default for TextScale {
     fn default() -> Self {
@@ -116,7 +122,7 @@ pub struct CellDensity {
     pub normal: (u16, u16),
     pub cell: (u16, u16),
 }
-fn measurable(cell: (u16, u16)) -> bool {
+pub(super) fn measurable(cell: (u16, u16)) -> bool {
     [cell.0, cell.1].iter().all(|v| (1..=4096).contains(v))
 }
 /// Whether `a` differs from `b` and is no larger on either axis.
@@ -159,6 +165,13 @@ impl CellDensity {
         let band = band.min(rows);
         let split = (across(band), across(rows - band));
         (split.0 + split.1 == across(rows)).then_some(split)
+    }
+    /// How many title cells fit whole in `cols` normal ones, and how many it takes to fill them.
+    /// A window cuts the last one off at the edge. `None` leaves the title in normal cells.
+    pub fn title_columns(self, cols: u16) -> Option<(u16, u16)> {
+        let (whole, _) = self.grid_size(cols, 1)?;
+        let filled = self.columns(0, cols.into()).1.min(4096);
+        Some((whole, u16::try_from(filled).ok()?.max(whole)))
     }
     /// The pane's own columns that the normal columns `start..end` touch.
     pub fn columns(self, start: usize, end: usize) -> (usize, usize) {
@@ -619,20 +632,25 @@ impl FrameBuilder {
 impl PaneGrids {
     /// Add after finalizing all mandatory records. Reserve space for the tagged IPC envelope.
     pub fn append(&self, frame: &mut Vec<u8>) -> bool {
-        let mut b = FrameBuilder::new(0, 0, 0);
-        b.push_pane_grids(self);
-        let len = b.graphics.len();
-        if len > MAX_BYTES || frame.len() + len > 64 * 1024 * 1024 - 1024 {
-            return false;
-        }
-        let graphics = take_u32(frame, 36).unwrap_or_default() as usize;
-        let sideband = take_u32(frame, 40).unwrap_or_default() as usize;
-        if sideband < HEADER_LEN || sideband > frame.len() || graphics > sideband {
-            return false;
-        }
-        frame.splice(sideband..sideband, b.graphics);
-        frame[36..40].copy_from_slice(&((graphics + len) as u32).to_le_bytes());
-        frame[40..44].copy_from_slice(&((sideband + len) as u32).to_le_bytes());
-        true
+        append_records(frame, |builder| builder.push_pane_grids(self))
     }
+}
+
+/// Put the records that `push` builds after those of a finished frame.
+pub(super) fn append_records(frame: &mut Vec<u8>, push: impl FnOnce(&mut FrameBuilder)) -> bool {
+    let mut b = FrameBuilder::new(0, 0, 0);
+    push(&mut b);
+    let len = b.graphics.len();
+    if len > MAX_BYTES || frame.len() + len > 64 * 1024 * 1024 - 1024 {
+        return false;
+    }
+    let graphics = take_u32(frame, 36).unwrap_or_default() as usize;
+    let sideband = take_u32(frame, 40).unwrap_or_default() as usize;
+    if sideband < HEADER_LEN || sideband > frame.len() || graphics > sideband {
+        return false;
+    }
+    frame.splice(sideband..sideband, b.graphics);
+    frame[36..40].copy_from_slice(&((graphics + len) as u32).to_le_bytes());
+    frame[40..44].copy_from_slice(&((sideband + len) as u32).to_le_bytes());
+    true
 }

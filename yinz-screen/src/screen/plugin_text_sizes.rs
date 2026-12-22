@@ -45,6 +45,20 @@ impl PluginTextDefaults {
     }
 }
 
+/// The location of the builtin bar that `run` launched.
+fn builtin_bar(run: &Option<Run>) -> Option<&RunPluginLocation> {
+    let Some(Run::Plugin(plugin)) = run else {
+        return None;
+    };
+    if !plugin.presentation().bar() {
+        return None;
+    }
+    match plugin {
+        RunPluginOrAlias::RunPlugin(run) => Some(&run.location),
+        RunPluginOrAlias::Alias(alias) => alias.run_plugin.as_ref().map(|run| &run.location),
+    }
+}
+
 impl Screen {
     pub(super) fn set_plugin_search_directories(
         &mut self,
@@ -75,8 +89,8 @@ impl ScreenCore {
         changed
     }
 
-    /// The builtin tab bars of every tab.
-    pub(super) fn tab_bars(&self) -> HashSet<PaneId> {
+    /// The builtin tab, status and compact bars of every tab.
+    pub(super) fn bars(&self) -> HashSet<PaneId> {
         self.tabs
             .values()
             .flat_map(|tab| {
@@ -85,19 +99,30 @@ impl ScreenCore {
                     .map(PaneId::Plugin)
                     .filter(|id| {
                         tab.get_pane_with_id(*id)
-                            .is_some_and(|pane| pane.is_builtin_tab_bar())
+                            .and_then(|pane| builtin_bar(pane.invoked_with()))
+                            .is_some()
                     })
             })
             .collect()
     }
 
-    /// Whether an entry sets the builtin tab bar's size. Without one it is compact in windows
-    /// that place its rows themselves.
-    pub(super) fn tab_bar_size_is_set(&self) -> bool {
+    /// The text size of the builtin tab bar, which pane titles and the other bars follow. Without
+    /// an entry it is compact in windows that place the rows of a bar themselves.
+    pub(super) fn tab_bar_scale(&self) -> TextScale {
         self.plugin_text_sizes
             .resolved
             .sizes
-            .contains_key(&RunPluginLocation::Yinz(PluginTag::new("tab-bar")))
+            .get(&RunPluginLocation::Yinz(PluginTag::new("tab-bar")))
+            .map_or(TextScale::COMPACT, |size| size.scale())
+    }
+
+    /// Whether an entry names this bar itself, so that it does not follow the tab bar.
+    pub(super) fn bar_size_is_set(&self, bar: PaneId) -> bool {
+        self.tabs
+            .values()
+            .find_map(|tab| tab.get_pane_with_id(bar))
+            .and_then(|pane| builtin_bar(pane.invoked_with()))
+            .is_some_and(|location| self.plugin_text_sizes.resolved.sizes.contains_key(location))
     }
 
     /// The text size of every plugin pane that has other text than normal unless its viewer chose

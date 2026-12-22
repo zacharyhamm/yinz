@@ -143,12 +143,13 @@ impl App {
                 shown.normal != now.normal || shown.cell(scale) != now.cell(scale)
             }));
         }
-        let surfaces = self.state.pane_surfaces();
-        let gone = |id: u64| !surfaces.iter().any(|surface| surface.id() == id);
-        self.scaled.scenes.retain(|(id, _)| !gone(*id));
+        let state = &self.state;
+        self.scaled
+            .scenes
+            .retain(|(id, _)| state.surfaces().any(|surface| surface.id() == *id));
         self.scaled
             .glyphs
-            .retain(|glyphs| surfaces.iter().any(|s| s.scale() == glyphs.scale));
+            .retain(|glyphs| state.surfaces().any(|s| s.scale() == glyphs.scale));
         self.retain_ended_selection(&ended);
     }
 
@@ -205,14 +206,17 @@ impl App {
     }
 
     fn surface(&self, id: u64) -> Option<&PaneSurface> {
-        self.state
-            .pane_surfaces()
-            .iter()
-            .find(|surface| surface.id() == id)
+        self.state.surfaces().find(|surface| surface.id() == id)
     }
 
-    /// The part of the frame a surface replaces, and what covers it.
+    /// The part of the frame a surface replaces, and what covers it. The index is that of its
+    /// pane in the geometry.
     fn surface_area(&self, surface: &PaneSurface) -> Option<(usize, HeldOut)> {
+        if let Some(title) = surface.title() {
+            let index = usize::from(title.pane);
+            let held = HeldOut::title(self.state.geometry(), title)?;
+            return Some((index, held));
+        }
         let index = self
             .state
             .pane_grids
@@ -290,15 +294,19 @@ impl App {
         self.prepare_pane_glyphs();
         let areas: Vec<(u64, usize, HeldOut)> = self
             .state
-            .pane_surfaces()
-            .iter()
+            .surfaces()
             .filter_map(|surface| {
                 let (index, held) = self.surface_area(surface)?;
                 Some((surface.id(), index, held))
             })
             .collect();
-        // An animation would hold a pane's header rows out of the frame too.
-        let animated: Vec<usize> = areas.iter().map(|(_, index, _)| *index).collect();
+        // An animation would hold a pane's header rows out of the frame too. A title is outside
+        // of what an animation moves.
+        let animated: Vec<usize> = areas
+            .iter()
+            .filter(|(id, ..)| self.surface(*id).is_some_and(|s| s.title().is_none()))
+            .map(|(_, index, _)| *index)
+            .collect();
         self.scroll_animations.cancel_panes(&animated);
         let mut held = self.scroll_animations.held_out(&self.state);
         held.extend(areas.iter().map(|(_, _, held)| held.clone()));
@@ -325,7 +333,7 @@ impl App {
                 Some((*id, places))
             })
             .collect();
-        for surface in self.state.pane_surfaces_mut() {
+        for surface in self.state.surfaces_mut() {
             let id = surface.id();
             let damage = surface.take_damage();
             let at = match self.scaled.scenes.iter().position(|(at, _)| *at == id) {
@@ -350,13 +358,13 @@ impl App {
                     .and_then(|(_, selection)| selection.range()),
             );
         }
-        let surfaces = self.state.pane_surfaces();
+        let state = &self.state;
         for glyphs in &mut self.scaled.glyphs {
             let scenes = self.scaled.scenes.iter_mut();
             let mut scenes: Vec<_> = scenes
                 .filter_map(|(id, scene)| {
-                    let surface = surfaces
-                        .iter()
+                    let surface = state
+                        .surfaces()
                         .find(|surface| surface.id() == *id && surface.scale() == glyphs.scale)?;
                     Some((
                         scene,
@@ -381,12 +389,7 @@ impl App {
     /// as normal text until the fonts are measured again: its panes show the frame's cells, and
     /// [`App::sync_pane_metrics`] tells the server, so input agrees with them.
     pub(super) fn prepare_pane_glyphs(&mut self) {
-        let mut shown: Vec<_> = self
-            .state
-            .pane_surfaces()
-            .iter()
-            .map(PaneSurface::scale)
-            .collect();
+        let mut shown: Vec<_> = self.state.surfaces().map(PaneSurface::scale).collect();
         shown.sort_unstable();
         shown.dedup();
         // The server sized the grids for these cells.
@@ -522,10 +525,27 @@ impl App {
                             &bar.places(size.cols, cell),
                         ));
                     }
+                    let lines = bar.parts.first().map(|part| {
+                        let row = held.content.y as u32;
+                        let top = match band.filter(|band| row < band.rows) {
+                            Some(band) => band.cell_y(row),
+                            None => origin.1 + (row * normal.height) as i32,
+                        };
+                        crate::render::scene::title_lines(
+                            surface.lines(),
+                            &self.paints,
+                            scene.contrast(),
+                            normal,
+                            cell,
+                            top,
+                            part.span.clone(),
+                        )
+                    });
                     return Some(PaneLayer {
                         atlas,
                         rows: scene.rows(),
                         fill,
+                        lines: lines.unwrap_or_default(),
                         origin: (area.left, area.top),
                         regions: vec![],
                         bar: Some(bar),
@@ -552,6 +572,7 @@ impl App {
                     rows: scene.rows(),
                     fill,
                     origin: (area.left, area.top),
+                    lines: vec![],
                     regions: held.regions(normal),
                     bar: None,
                 })
@@ -583,7 +604,7 @@ impl App {
         }
     }
 
-    /// Where this window draws the rows of a tab bar surface.
+    /// Where this window draws the rows of a bar or a pane title.
     fn bar_rows(
         &self,
         surface: &PaneSurface,
@@ -689,6 +710,14 @@ impl App {
     /// agree with what is drawn there. Popups, frames and header rows belong to the frame.
     pub(super) fn pointer_target(&self) -> PointerTarget {
         let (row, col) = self.cell();
+        // The frame's cells under a title are not what the window shows there.
+        let on_title = self.state.title_surfaces().iter().any(|surface| {
+            self.surface_area(surface)
+                .is_some_and(|(_, held)| held.holds(row, col))
+        });
+        if on_title {
+            return PointerTarget::Padding;
+        }
         let base = PointerTarget::Base(row, col);
         let event = MouseEvent::new_buttonless_motion(Position::new(row as i32, col as u16));
         let (Some(grids), Some(pointer)) =

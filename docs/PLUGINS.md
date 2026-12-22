@@ -78,8 +78,10 @@ size: `"50%"`, `"60%"`, `"70%"`, `"80%"`, `"90%"`, `"100%"`, `"110%"`, `"125%"`,
 `"150%"`, `"175%"`, `"200%"`, `"250%"` or `"300%"`. `"compact"` is another name for 80%
 and `"normal"` for 100%. Zooming the window keeps the proportion. The entry
 covers every pane of that plugin, whatever name the pane was launched by. Plugins
-without an entry are normal, except the builtin tab bar, which is compact in current
-windows. `tab-bar "normal"` changes that. Floating and overlay panes and ANSI terminals
+without an entry are normal, except the builtin bars. The tab bar is compact in current
+windows, and the status bar, the compact bar and pane titles take the size of the tab
+bar. `tab-bar "normal"` changes them all. An entry for `status-bar` or `compact-bar`
+sets that bar alone. Floating and overlay panes and ANSI terminals
 always use normal text, and native windows from before these percentages show only 80%. See
 [scaled panes](native-terminal.md#scaled-panes-928) for the other cases that stay
 normal.

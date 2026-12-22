@@ -52,7 +52,7 @@ use {
     yinz_types::input::layout::Run,
 };
 
-use crate::ui::pane_boundaries_frame::{FrameParams, PaneFrame};
+use crate::ui::pane_boundaries_frame::{FrameParams, PaneFrame, ScaledTitle};
 
 pub const SELECTION_SCROLL_INTERVAL_MS: u64 = 10;
 
@@ -2481,6 +2481,12 @@ impl Pane for TerminalPane {
             self.geom.is_pinned = should_be_pinned;
             self.set_should_render(true);
         }
+    }
+    fn scaled_titles(&self, client_id: ClientId) -> &[ScaledTitle] {
+        self.frame
+            .get(&client_id)
+            .filter(|_| !self.borderless)
+            .map_or(&[], PaneFrame::scaled_titles)
     }
     fn intercept_mouse_event_on_frame(&mut self, event: &MouseEvent, client_id: ClientId) -> bool {
         if self.position_is_on_frame(&event.position) {

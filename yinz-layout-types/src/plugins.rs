@@ -73,7 +73,15 @@ impl fmt::Display for PluginTag {
 pub struct PluginPresentation {
     pub tab_bar: bool,
     pub status_bar: bool,
+    pub compact_bar: bool,
     pub opening_ripple: bool,
+}
+
+impl PluginPresentation {
+    /// Whether this is one of the builtin bars, which share a text size.
+    pub fn bar(self) -> bool {
+        self.tab_bar || self.status_bar || self.compact_bar
+    }
 }
 
 impl RunPluginOrAlias {
@@ -96,6 +104,10 @@ impl RunPluginOrAlias {
             },
             "status-bar" => PluginPresentation {
                 status_bar: true,
+                ..Default::default()
+            },
+            "compact-bar" => PluginPresentation {
+                compact_bar: true,
                 ..Default::default()
             },
             "agents" => PluginPresentation {

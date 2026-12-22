@@ -1159,7 +1159,7 @@ impl Tab {
                 {
                     let rows = u16::try_from(pane.get_content_rows()).ok()?;
                     let band = u16::try_from(cutout.rows).ok()?;
-                    (scale == TextScale::COMPACT && inputs.tab_bars.contains(&entry.pane))
+                    (scale == TextScale::COMPACT && inputs.bars.contains(&entry.pane))
                         .then(|| inputs.metrics.density(scale)?.band_split(rows, band))
                         .flatten()?;
                 }

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use yinz_config::config::PluginTextSize;
 use yinz_types::internal_ids::{PluginId, TabNumber};
 use yinz_types::structured_render::{
-    PaneGrid, PaneGrids, PaneMetrics, PaneMouse, PaneTextSize, ScaledCells, TextScale,
+    PaneGrid, PaneGrids, PaneMetrics, PaneMouse, PaneTextSize, ScaledCells, TextScale, TitleRows,
 };
 
 const PLUGIN: PluginId = PluginId::new(7);
@@ -18,6 +18,8 @@ const COMPACT: (u16, u16) = (4, 8);
 pub(super) struct Window {
     pub(super) viewer: Viewer,
     pub(super) grids: PaneGrids,
+    /// The pane titles with cells of their own, as the window completes them.
+    titles: Option<TitleRows>,
 }
 
 impl Window {
@@ -28,12 +30,26 @@ impl Window {
                 metrics: PaneMetrics::default(),
                 panes: vec![],
             },
+            titles: None,
         }
     }
 
     pub(super) fn apply(&mut self, bytes: &[u8]) {
         self.viewer.apply(bytes);
-        let Some(mut next) = decode(bytes).unwrap().pane_grids else {
+        let view = decode(bytes).unwrap();
+        let kept = self
+            .titles
+            .take()
+            .filter(|_| !view.header().full_repaint() && !view.header().clear());
+        self.titles = match view.title_rows {
+            Some(titles) => Some(
+                titles
+                    .complete(kept.as_ref())
+                    .expect("an unchanged title was sent before"),
+            ),
+            None => kept,
+        };
+        let Some(mut next) = view.pane_grids else {
             return;
         };
         for pane in &mut next.panes {
@@ -61,6 +77,11 @@ struct Scene {
 impl Scene {
     /// A terminal beside a focused plugin pane, which `NATIVE` can show with compact text.
     fn new() -> Self {
+        Self::offering(0)
+    }
+
+    /// The same for a window with these extra features.
+    fn offering(features: u32) -> Self {
         let mut screen = create_non_mirrored_screen(SIZE);
         let receiver = screen_wired_to_server(&mut screen);
         let (sender, to_plugins) = channels::unbounded();
@@ -70,7 +91,7 @@ impl Scene {
         tab(&mut screen)
             .focus_pane_with_id(PANE, false, false, NATIVE)
             .unwrap();
-        enable_grid(&mut screen, NATIVE);
+        enable_grid_with(&mut screen, NATIVE, features);
         let mut scene = Scene {
             screen,
             receiver,
@@ -1701,4 +1722,168 @@ fn pane_text_size_is_kept_while_the_window_measures_other_cells() {
     scene.fill(NATIVE, 'a');
     scene.settle();
     assert_eq!(scene.entry(0).1.scale, scale(110));
+}
+
+/// The status and compact bars take the tab bar's size, unless an entry names them.
+#[test]
+fn compact_bars_follow_the_tab_bar() {
+    for name in ["status-bar", "compact-bar"] {
+        let url = format!("yinz:{name}");
+        let mut scene = builtin_scene(&url, caps::COMPACT_TAB_BAR | caps::PANE_TEXT_SCALES);
+        assert!(scene.is_compact(PLUGIN), "{name}");
+        scene.fill(NATIVE, 'a');
+        scene.settle();
+        let (_, entry) = scene.entry(0);
+        assert_eq!((entry.scale, entry.bar), (TextScale::COMPACT, true));
+        let aliases = [("tabs", "yinz:tab-bar"), ("bar", url.as_str())];
+        let (normal, compact) = (PluginTextSize::NORMAL, PluginTextSize::COMPACT);
+        for (sizes, is_compact) in [
+            (vec![("tabs", normal)], false),
+            (vec![("tabs", compact)], true),
+            (vec![("bar", normal)], false),
+            (vec![("tabs", compact), ("bar", normal)], false),
+            (vec![("tabs", normal), ("bar", compact)], true),
+            (vec![], true),
+        ] {
+            scene.configure(&sizes, &aliases);
+            assert_eq!(scene.is_compact(PLUGIN), is_compact, "{name} {sizes:?}");
+        }
+        // Windows that do not place a bar's rows keep it normal.
+        assert!(!builtin_scene(&url, 0).is_compact(PLUGIN), "{name}");
+    }
+}
+
+/// Each title the window has: its owner's place, its own row and columns, and its text.
+fn shown_titles(scene: &Scene) -> Vec<(PaneRect, (u16, u16, u16), String)> {
+    let window = &scene.windows[0];
+    let titles = window.titles.iter().flat_map(|titles| &titles.rows);
+    titles
+        .map(|title| {
+            assert_eq!(title.width, title.cols * 2);
+            let text = title.cells.iter().map(|cell| cell.text(&title.clusters));
+            (
+                window.viewer.geometry()[usize::from(title.pane)],
+                (title.x, title.y, title.cols),
+                text.collect(),
+            )
+        })
+        .collect()
+}
+
+fn frames(scene: &mut Scene, style: yinz_types::input::options::PaneFrameStyle) {
+    scene.tab().set_pane_frames(style);
+    scene.settle();
+}
+
+#[test]
+fn pane_titles_follow_the_tab_bar_in_every_frame_style() {
+    use yinz_types::input::options::PaneFrameStyle;
+    let aliases = [("tabs", "yinz:tab-bar")];
+    for (style, corners) in [(PaneFrameStyle::Titles, 0), (PaneFrameStyle::Full, 1)] {
+        let mut scene = Scene::offering(caps::PANE_TITLES);
+        frames(&mut scene, style);
+        let titles = shown_titles(&scene);
+        assert_eq!(titles.len(), 2, "{style:?} {titles:?}");
+        for (rect, (x, y, cols), text) in &titles {
+            assert_eq!((*x, *y), (rect.x + corners, rect.y), "{style:?}");
+            assert!(*cols + 2 * corners <= rect.cols && *cols + 2 * corners + 1 >= rect.cols);
+            // It says what the frame's own title says.
+            let viewer = &scene.windows[0].viewer;
+            let start = usize::from(*y) * viewer.cols + usize::from(*x);
+            let normal = &viewer.cells[start..start + usize::from(*cols)];
+            let normal: String = normal.iter().map(|cell| cell.character()).collect();
+            let words = |text: &str| text.trim_matches([' ', '─']).to_owned();
+            assert_eq!(words(text), words(&normal), "{style:?}");
+        }
+        assert!(titles.iter().any(|(.., text)| text.contains("Pane #")));
+        // Nothing changed: the window keeps them, and so does one more pass.
+        scene.step();
+        assert_eq!(shown_titles(&scene), titles);
+
+        // A reload of the configuration changes them, and only for the tab bar's entry.
+        let resize = |scene: &mut Scene, sizes: &[(&str, PluginTextSize)]| {
+            scene.configure(sizes, &aliases);
+            // The configuration of these tests has no frames.
+            frames(scene, style);
+            shown_titles(scene).len()
+        };
+        assert_eq!(resize(&mut scene, &[("tabs", PluginTextSize::NORMAL)]), 0);
+        assert_eq!(resize(&mut scene, &[]), 2);
+        // One row has no space for larger text.
+        let large = PluginTextSize::from_name("150%").unwrap();
+        assert_eq!(resize(&mut scene, &[("tabs", large)]), 0);
+
+        // An older window gets none.
+        let mut older = Scene::new();
+        frames(&mut older, style);
+        assert!(shown_titles(&older).is_empty());
+    }
+}
+
+#[test]
+fn pane_titles_name_the_floating_and_overlay_pane_that_owns_them() {
+    for overlay in [false, true] {
+        let mut scene = Scene::offering(caps::PANE_TITLES);
+        frames(&mut scene, yinz_types::input::options::PaneFrameStyle::Full);
+        let id = if overlay {
+            super::super::overlays::open_overlay_plugin(
+                &mut scene.screen,
+                PluginId::new(8),
+                TAB,
+                super::super::overlays::popup_coordinates(),
+            )
+            .1
+        } else {
+            scene
+                .tab()
+                .new_floating_pane(terminal(30), None, None, false, true, None, None)
+                .unwrap();
+            terminal(30)
+        };
+        scene.settle();
+        let (x, y, _, _) = pane_bounds(&mut scene.screen, id);
+        let titles = shown_titles(&scene);
+        let owned: Vec<_> = titles
+            .iter()
+            .filter(|(rect, ..)| (rect.x, rect.y) == (x, y))
+            .collect();
+        assert_eq!(owned.len(), 1, "{overlay} {titles:?}");
+        let (_, place, _) = owned[0];
+        assert_eq!((place.0, place.1), (x + 1, y));
+    }
+}
+
+#[test]
+fn stack_headers_are_titles_of_the_visible_member() {
+    let mut scene = Scene::offering(caps::PANE_TITLES);
+    scene.screen.core.stacked_pane_list.set(true);
+    for id in [20, 21] {
+        scene
+            .tab()
+            .new_pane(
+                terminal(id),
+                None,
+                None,
+                false,
+                true,
+                NewPanePlacement::Stacked {
+                    pane_id_to_stack_under: None,
+                    borderless: None,
+                },
+                Some(NATIVE),
+                None,
+            )
+            .unwrap();
+    }
+    scene.settle();
+    assert!(scene.tab().has_stack_lists());
+    let (x, y, _, _) = pane_bounds(&mut scene.screen, terminal(21));
+    let titles = shown_titles(&scene);
+    let stacked: Vec<_> = titles
+        .iter()
+        .filter(|(rect, ..)| (rect.x, rect.y) == (x, y))
+        .collect();
+    // One header for every member, each in a row of its own.
+    assert!(stacked.len() >= 3, "{titles:?}");
+    assert!(stacked.is_sorted_by(|a, b| a.1 .1 < b.1 .1), "{titles:?}");
 }

@@ -1,4 +1,6 @@
-use crate::output::{crop_to_rect, pad_to_rect, pan_to_rect, CharacterChunk, Output, PanePass};
+use crate::output::{
+    crop_to_rect, pad_to_rect, pan_to_rect, CharacterChunk, Output, PanePass, PaneTitle,
+};
 use crate::pane::{ClientView, Pane, RenderedPane};
 use crate::panes::terminal_character::{AnsiCode, EMPTY_TERMINAL_CHARACTER};
 use crate::panes::PaneId;
@@ -63,6 +65,7 @@ pub struct PaneContentsAndUi<'a> {
     mouse_scroll_resize: bool,
     dimmed_for_clients: HashSet<ClientId>,
     opening_ripple: Option<OpeningRipple>,
+    title_owner: Option<PaneId>,
 }
 
 impl<'a> PaneContentsAndUi<'a> {
@@ -113,6 +116,7 @@ impl<'a> PaneContentsAndUi<'a> {
             mouse_scroll_resize,
             dimmed_for_clients,
             opening_ripple: None,
+            title_owner: None,
         }
     }
     fn frame_is_dimmed_for_client(&self, client_id: ClientId) -> bool {
@@ -126,6 +130,10 @@ impl<'a> PaneContentsAndUi<'a> {
     }
     pub fn set_opening_ripple(&mut self, ripple: Option<OpeningRipple>) {
         self.opening_ripple = ripple;
+    }
+    /// The visible pane that the title of this one is drawn in, for a stack header.
+    pub fn set_title_owner(&mut self, owner: PaneId) {
+        self.title_owner = Some(owner);
     }
     pub fn set_frame_geom_override(&mut self, frame_geom_override: Option<PaneGeom>) {
         self.frame_geom_override = frame_geom_override;
@@ -689,6 +697,7 @@ impl<'a> PaneContentsAndUi<'a> {
             .and_then(|term| term.guest_choice_indicator(client_id));
         let show_group_tip =
             self.hover.effects.tips && self.hover.panes.get(&client_id) == Some(&self.pane.pid());
+        let title_density = self.output.title_density(client_id);
         let frame_params = if session_is_mirrored {
             FrameParams {
                 focused_client,
@@ -720,6 +729,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 dimmed: frame_is_dimmed,
                 guest_choice_indicator,
                 opening_ripple: self.opening_ripple,
+                title_density,
             }
         } else {
             FrameParams {
@@ -752,6 +762,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 dimmed: frame_is_dimmed,
                 guest_choice_indicator,
                 opening_ripple: self.opening_ripple,
+                title_density,
             }
         };
 
@@ -790,8 +801,42 @@ impl<'a> PaneContentsAndUi<'a> {
                     .add_post_vte_instruction_to_client(client_id, &vte_output);
             }
         }
+        if title_density.is_some() {
+            self.add_scaled_titles(client_id);
+        }
 
         Ok(())
+    }
+    /// Give the output the titles of the frame just rendered, also when it did not change: every
+    /// pass says which titles there are.
+    fn add_scaled_titles(&mut self, client_id: ClientId) {
+        let owner = self.title_owner.unwrap_or(self.pane.pid());
+        let dimmed = self.frame_is_dimmed_for_client(client_id);
+        for title in self.pane.scaled_titles(client_id) {
+            let inside = self.frame_geom_override.is_none_or(|outer| {
+                (outer.y..outer.y + outer.rows.as_usize()).contains(&title.y)
+                    && title.x >= outer.x
+                    && title.x + title.cols <= outer.x + outer.cols.as_usize()
+            });
+            if !inside {
+                continue;
+            }
+            let mut chunk = title.chunk.clone();
+            if dimmed {
+                dim_character_chunks(std::slice::from_mut(&mut chunk));
+            }
+            self.output.add_pane_title(
+                client_id,
+                PaneTitle {
+                    pane: owner,
+                    x: title.x,
+                    y: title.y,
+                    cols: title.cols,
+                    width: title.width,
+                    chunk,
+                },
+            );
+        }
     }
     pub fn render_floating_gutter_edges(
         &mut self,

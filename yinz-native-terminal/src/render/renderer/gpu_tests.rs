@@ -3345,6 +3345,7 @@ impl CompactPaneScene {
                     ),
                     origin: (left as i32, top as i32),
                     regions: held.regions(self.normal.metrics()),
+                    lines: vec![],
                     bar: None,
                 }],
             }
@@ -3561,6 +3562,7 @@ fn compact_pane_follows_the_first_row_into_a_notch_band() {
                     rows: cells.rows(),
                     fill: vec![],
                     origin: (left as i32, 0),
+                    lines: vec![],
                     regions: held.regions(scene.normal.metrics()),
                     bar: None,
                 }],
@@ -3630,6 +3632,19 @@ fn tab_bar_drawn(
     band: Option<Band>,
     popup: bool,
 ) -> (Vec<u8>, BarRows) {
+    title_drawn(renderer, scene, bar, height, band, popup, vec![])
+}
+
+/// The same with the lines of a pane title.
+fn title_drawn(
+    renderer: &mut Renderer,
+    scene: &mut CompactPaneScene,
+    bar: &crate::emulation::terminal::TerminalState,
+    height: u16,
+    band: Option<Band>,
+    popup: bool,
+    lines: Vec<crate::render::scene::Rect>,
+) -> (Vec<u8>, BarRows) {
     use crate::render::bar_rows::BarPlace;
     use crate::render::scene::{BlinkPhase, CursorOptions, HeldOut, SceneInputs};
     use yinz_types::structured_render::{PaneRect, PANE_POPUP};
@@ -3698,6 +3713,7 @@ fn tab_bar_drawn(
             rows: cells.rows(),
             fill,
             origin: (0, 0),
+            lines,
             regions: vec![],
             bar: Some(rows.clone()),
         }],
@@ -4091,6 +4107,7 @@ fn pane_text_sizes_in_one_pass_keep_their_own_glyphs() {
                     rows: scene.rows(),
                     fill: vec![],
                     origin: (left, 0),
+                    lines: vec![],
                     regions: vec![PixelRect {
                         left,
                         top: 0,
@@ -4121,5 +4138,30 @@ fn pane_text_sizes_in_one_pass_keep_their_own_glyphs() {
             assert!(changes.iter().all(|(x, _)| *x as usize / 200 == other));
         }
         assert_eq!(compact_pane_changes(&both, &draw(&[0, 1])), []);
+    });
+}
+
+/// A pane title with a colour of its own keeps its lines, from the top of its row to the bottom.
+#[test]
+fn title_lines_are_drawn_over_the_titles_background() {
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::new();
+        let (normal, compact) = (scene.normal.metrics(), scene.compact.metrics());
+        let cols = (14 * normal.width / compact.width) as usize;
+        let green = compact_pane_filled((cols, 1), |_, _| [0, 200, 0]);
+        let line = crate::render::scene::Rect {
+            x: 9,
+            y: 0,
+            width: 1,
+            height: normal.height,
+            color: [250, 0, 0],
+        };
+        let (drawn, _) = title_drawn(renderer, &mut scene, &green, 1, None, false, vec![line]);
+        for y in 0..normal.height {
+            let pixel = |x| baseline_offset_atlas_retry_pixel(&drawn, x, y);
+            assert_eq!(pixel(8), [0, 200, 0, 255], "{y}");
+            assert_eq!(pixel(9), [250, 0, 0, 255], "{y}");
+            assert_eq!(pixel(10), [0, 200, 0, 255], "{y}");
+        }
     });
 }

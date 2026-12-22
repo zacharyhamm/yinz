@@ -1141,7 +1141,7 @@ Host queries do not receive clipboard contents.
 A window can show a single tiled pane with smaller or larger text than the rest. The
 sizes are 50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 250 and 300% of the window's
 font size. The pane keeps its place, and its program gets more or fewer columns and rows.
-Borders, titles and the other panes do not change. Zooming the window scales every pane
+Borders, titles and the other panes do not change with it. Zooming the window scales every pane
 and keeps their proportions.
 
 `max_agent_width` limits an agent pane's width on screen, in columns of normal text. With a
@@ -1182,8 +1182,12 @@ plugin_text_sizes {
 See [default text size](PLUGINS.md#default-text-size) for what an entry can name. Shells
 have no default and start with normal text.
 
-The builtin tab bar is compact without an entry. It keeps its height, with its rows centred
-in it, and all of that height takes clicks. For normal text there:
+The builtin tab bar is compact without an entry. The status bar, the compact bar and the
+titles of all panes, with stack headers and subtitles, take the same size. An entry for
+`status-bar` or `compact-bar` gives that bar a size of its own. Bars and titles keep their
+height, with their rows centred in it, and all of a bar's height takes clicks. A title or a
+bar with one row has no space for larger text, so above 100% it stays normal. For normal text
+in all of them:
 
 ```kdl
 plugin_text_sizes {
@@ -1776,7 +1780,7 @@ already has in the same epoch. An entry also has these fields:
 | --- | --- |
 | Flag 1 | The grid has other cells than normal ones: compact ones, unless the tail says otherwise |
 | Flag 2 | This client can choose the pane's text size |
-| Flag 4 | The builtin tab bar, whose rows the window places. Only with flag 1, and only for windows that agreed to `COMPACT_TAB_BAR` (1024) |
+| Flag 4 | A builtin tab, status or compact bar, whose rows the window places. Only with flag 1, and only for windows that agreed to `COMPACT_TAB_BAR` (1024) |
 | Header rows | Rows at the top of the pane's content (a subtitle or pane tab bar) that belong to the frame. The grid starts below them |
 
 **Every text size.** `PANE_TEXT_SCALES` (bit 2048) needs `PANE_GRIDS`. A window with it
@@ -1787,6 +1791,22 @@ height of each size's cell as `u16`, and one byte per entry with the index of it
 Without the bit the window reports only the compact cell, and the record has no tail and
 the same bytes as before. Without it the server ignores a report of other cells and the
 Smaller and Larger choices, and the window rejects a record that has the tail.
+
+**Pane titles.** `PANE_TITLES` (bit 4096) needs `PANE_GRIDS`. The frame's own cells always
+have every title at normal size. With the bit, record 15 also has them laid out for smaller
+cells, and the window draws those over the frame's, centred in the row. Titles stay with the
+frame when the tab bar has normal text or when one row has no space for the size.
+
+The record has the index of the text size, the normal and title cell sizes that the server laid
+them out for, and an entry for each title: the geometry index of the pane it belongs to, its
+first column, row and number of columns in the frame, its number of title cells, and its cells
+with a cluster table. There are enough cells to fill the columns, and the window cuts off what
+the last one has beyond them. The window draws `─` and `│` in a title as thick as the
+frame's borders and in the frame's row, so that they meet. Panes and popups painted after the owner cover the title. A stack header
+belongs to the stack's visible pane. A frame without the record changes no title. A record lists
+every title there is; an entry without cells keeps those the window has at the same place. A
+full repaint drops them all. A decoder rejects an entry outside the frame or without a pane, one
+whose number of cells does not follow from the cell sizes, and cells with links.
 
 A decoder rejects unknown flags, a tail with another number of sizes or an unknown index, a popup with either flag, and a grid whose
 dimensions do not match the capacity of the pane's rectangle below its header.
@@ -1821,7 +1841,8 @@ also sizes the shell for every viewer, as described under
 
 **Defaults.** [`plugin_text_sizes`](PLUGINS.md#default-text-size) sets the size a
 plugin's panes start with. Without an entry the builtin tab bar is compact in windows that
-agreed to `COMPACT_TAB_BAR`, and other plugins are normal. The screen matches entries by the
+agreed to `COMPACT_TAB_BAR`, the other builtin bars take its size there, and other plugins
+are normal. The screen matches entries by the
 identity the plugin host gives the plugin, so a pane gets its default once that and the
 plugin directories are
 known. Shells start with normal text.

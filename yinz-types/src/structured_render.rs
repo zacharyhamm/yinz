@@ -26,7 +26,10 @@ const GRAPHICS_KIND_TRANSFER_CHUNK: u8 = 11;
 const GRAPHICS_KIND_TRANSFER_CANCEL: u8 = 12;
 mod pane_grid;
 pub use pane_grid::*;
+mod title_rows;
+pub use title_rows::*;
 const PANE_GRIDS: u8 = 14;
+const RECORD_KIND_TITLE_ROWS: u8 = 15;
 const RECORD_KIND_PANE_ASSOCIATIONS: u8 = 13;
 const TRANSFER_CHUNK_HEADER_LEN: usize = 24;
 
@@ -1668,6 +1671,7 @@ pub struct FrameView<'a> {
     buffer: &'a [u8],
     has_scroll_record: bool,
     pub pane_grids: Option<PaneGrids>,
+    pub title_rows: Option<TitleRows>,
     associations: Vec<PaneAssociation>,
 }
 
@@ -1755,6 +1759,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
     let mut at = graphics_offset;
     let mut has_scroll_record = false;
     let mut pane_grids = None;
+    let mut title_rows = None;
     let mut associations = None;
     while at < graphics_end {
         let header_end = at
@@ -1781,6 +1786,11 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
                 return Err(DecodeError::BadGraphicsRecord);
             }
             pane_grids = Some(PaneGrids::decode(payload).ok_or(DecodeError::BadGraphicsRecord)?);
+        } else if buffer[at] == RECORD_KIND_TITLE_ROWS {
+            if version < 4 || title_rows.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
+                return Err(DecodeError::BadGraphicsRecord);
+            }
+            title_rows = Some(TitleRows::decode(payload).ok_or(DecodeError::BadGraphicsRecord)?);
         } else if buffer[at] == RECORD_KIND_PANE_ASSOCIATIONS {
             if version < 4 || associations.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
                 return Err(DecodeError::BadGraphicsRecord);
@@ -1821,6 +1831,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         buffer,
         has_scroll_record,
         pane_grids,
+        title_rows,
         associations: associations.unwrap_or_default(),
     };
     let mut clusters: Option<ClusterRecord> = None;
@@ -1843,6 +1854,13 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         && !view
             .geometry()
             .is_some_and(|g| grids.fits(&g, view.header.cols, view.header.rows))
+    {
+        return Err(DecodeError::BadGraphicsRecord);
+    }
+    if let Some(titles) = &view.title_rows
+        && !view
+            .geometry()
+            .is_some_and(|g| titles.fits(&g, view.header.cols, view.header.rows))
     {
         return Err(DecodeError::BadGraphicsRecord);
     }

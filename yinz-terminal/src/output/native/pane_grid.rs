@@ -17,9 +17,26 @@ pub struct PaneGridInputs {
     /// The text size of each pane this client shows with other text than normal, where policy
     /// allows it.
     pub scales: HashMap<PaneId, TextScale>,
-    /// The builtin tab bars, if this client's window places the rows of one with its own cells
-    /// itself. Only then can one be compact under a display cutout.
-    pub tab_bars: HashSet<PaneId>,
+    /// The builtin tab, status and compact bars, if this client's window places the rows of one
+    /// with its own cells itself. Only then can one be compact under a display cutout.
+    pub bars: HashSet<PaneId>,
+    /// The text size of pane titles, for a window that draws them in cells of their own.
+    pub title_scale: Option<TextScale>,
+}
+
+/// A pane's title or subtitle in the cells that one native client's window draws titles in.
+#[derive(Clone, Debug)]
+pub struct PaneTitle {
+    /// The pane in the client's geometry that the title is painted with.
+    pub pane: PaneId,
+    /// The normal cells the title replaces, in tab space.
+    pub x: usize,
+    pub y: usize,
+    pub cols: usize,
+    /// How many of its own cells it has.
+    pub width: usize,
+    /// Those cells, from column and line zero.
+    pub chunk: CharacterChunk,
 }
 
 impl PaneGridInputs {
@@ -52,6 +69,8 @@ pub(in crate::output) struct PaneLocalPass {
     sizes: HashMap<PaneId, (TextScale, (u16, u16))>,
     pub(super) contents: Vec<PaneLocalContent>,
     cursor: Option<(PaneId, CursorState)>,
+    titles: Vec<PaneTitle>,
+    title_scale: Option<TextScale>,
 }
 
 impl PaneLocalPass {
@@ -192,6 +211,12 @@ pub(super) struct GridState {
     /// decides whether that frame can carry them.
     pub(super) panes: HashMap<PaneId, RetainedGrid>,
     cursor: Option<(PaneId, CursorState)>,
+    /// The titles as of the last pass, each with the pane it belongs to. Its index in the geometry
+    /// is filled in when a frame is written.
+    titles: Vec<(PaneId, TitleRow)>,
+    title_scale: Option<TextScale>,
+    /// What the client shows.
+    sent_titles: TitleRows,
     /// Tokens outlive the binding, so a client keeps a selection through a toast.
     tokens: HashMap<PaneId, u64>,
     next_token: u64,
@@ -371,6 +396,8 @@ impl GridState {
     /// Whether this pass changes a pane grid without writing any of its rows.
     pub(super) fn differs(&self, pass: &PaneLocalPass) -> bool {
         self.cursor != pass.cursor
+            || self.title_scale != pass.title_scale
+            || self.titles != encode_titles(&pass.titles)
             || self.panes.len() != pass.sizes.len()
             || pass.sizes.iter().any(|(pane, shape)| {
                 self.panes
@@ -389,6 +416,8 @@ impl GridState {
         // Without a pass the client's tab did not render, and nothing about it changed.
         let Some(pass) = pass else { return };
         self.cursor = pass.cursor;
+        self.titles = encode_titles(&pass.titles);
+        self.title_scale = pass.title_scale;
         self.panes.retain(|pane, _| pass.sizes.contains_key(pane));
         for (pane, (scale, size)) in &pass.sizes {
             let grid = self.panes.entry(*pane).or_default();
@@ -417,7 +446,7 @@ impl GridState {
         seq: u64,
         image_panes: &HashSet<PaneId>,
         changeable: &HashSet<PaneId>,
-        tab_bars: &HashSet<PaneId>,
+        bars: &HashSet<PaneId>,
     ) {
         let old = self.binding.take();
         let Some(g) = geometry.filter(|g| {
@@ -474,7 +503,7 @@ impl GridState {
                     clusters_left -= clusters;
                     entry = PaneGrid {
                         scale: grid.scale,
-                        bar: tab_bars.contains(&pane),
+                        bar: bars.contains(&pane),
                         header,
                         size: grid.size,
                         cursor: self
@@ -544,7 +573,91 @@ impl GridState {
         }
         self.metrics = grids.metrics;
         self.binding = Some(grids);
+        self.publish_titles(frame, full);
     }
+
+    /// Bring the client's titles up to date. One that its window cuts off keeps normal text.
+    fn publish_titles(&mut self, frame: &mut Vec<u8>, full: bool) {
+        if full {
+            self.sent_titles = TitleRows::default();
+        }
+        let titles = self.title_rows().unwrap_or_default();
+        if titles == self.sent_titles || titles.rows.is_empty() && self.sent_titles.rows.is_empty()
+        {
+            return;
+        }
+        let mut titles = titles;
+        if titles.rows.is_empty() {
+            // Only the list is empty: the record still needs cells to name.
+            (titles.scale, titles.normal, titles.cell) = (
+                self.sent_titles.scale,
+                self.sent_titles.normal,
+                self.sent_titles.cell,
+            );
+        }
+        if titles.since(&self.sent_titles).append(frame) {
+            self.sent_titles = titles;
+        }
+    }
+
+    fn title_rows(&self) -> Option<TitleRows> {
+        let scale = self.title_scale?;
+        let density = self.metrics.density(scale)?;
+        let (dx, dy) = self.presentation.map_or((0, 0), Presentation::offset);
+        let clip = native_clip(self.size, self.presentation);
+        let rows = self.titles.iter().filter_map(|(pane, title)| {
+            let index = self.visible.iter().position(|(id, _)| id == pane)?;
+            let shown = title.y < clip.1 && title.x.checked_add(title.cols)? <= clip.0;
+            // The pane can have rendered before the window measured these cells.
+            let current = density
+                .title_columns(title.cols)
+                .is_some_and(|(_, width)| width == title.width);
+            (shown && current).then(|| {
+                Some(TitleRow {
+                    pane: u16::try_from(index).ok()?,
+                    x: title.x + u16::try_from(dx).ok()?,
+                    y: title.y + u16::try_from(dy).ok()?,
+                    ..title.clone()
+                })
+            })?
+        });
+        Some(TitleRows {
+            scale,
+            normal: density.normal,
+            cell: density.cell,
+            rows: rows.collect(),
+        })
+    }
+}
+
+/// The titles' cells as the wire has them, still in tab space.
+fn encode_titles(titles: &[PaneTitle]) -> Vec<(PaneId, TitleRow)> {
+    // Titles have no hyperlinks.
+    let mut encoder = CellEncoder::new(None);
+    titles
+        .iter()
+        .filter_map(|title| {
+            let mut clusters = ClusterInterner::default();
+            let layout = native_layout(&title.chunk, title.width, 0);
+            let mut cells = encoder.encode(
+                &title.chunk,
+                &layout,
+                &mut |text| clusters.intern(text),
+                &mut |_| LINK_NONE,
+            );
+            cells.resize(title.width, WireCell::BLANK);
+            let row = TitleRow {
+                pane: 0,
+                x: u16::try_from(title.x).ok()?,
+                y: u16::try_from(title.y).ok()?,
+                cols: u16::try_from(title.cols).ok()?,
+                width: u16::try_from(title.width).ok()?,
+                cells,
+                clusters: clusters.take(),
+            };
+            Some((title.pane, row))
+        })
+        .collect()
 }
 
 impl Output {
@@ -569,10 +682,27 @@ impl Output {
             .get(&client)
             .filter(|_| self.collect_pane_local)
         {
-            self.pane_local.entry(client).or_default().sizes = sizes
+            let local = self.pane_local.entry(client).or_default();
+            local.title_scale = inputs.title_scale;
+            local.sizes = sizes
                 .into_iter()
                 .filter_map(|(pane, size)| Some((pane, (*inputs.scales.get(&pane)?, size))))
                 .collect();
+        }
+    }
+    /// The cells `client`'s window draws pane titles in, when they are not normal ones.
+    pub fn title_density(&self, client: ClientId) -> Option<CellDensity> {
+        let inputs = self.pane_grid_inputs.get(&client)?;
+        inputs.metrics.density(inputs.title_scale?)
+    }
+    /// A title that `client` shows in this pass, whether or not it changed.
+    pub fn add_pane_title(&mut self, client: ClientId, title: PaneTitle) {
+        if let Some(local) = self.pane_local.get_mut(&client) {
+            // A subtitle can take the place of a blank title.
+            local
+                .titles
+                .retain(|old| (old.pane, old.y) != (title.pane, title.y));
+            local.titles.push(title);
         }
     }
     /// Rows a pane rendered at its own grid size, before anything crops or covers them.

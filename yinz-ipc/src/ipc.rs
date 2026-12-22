@@ -23,7 +23,9 @@ use yinz_types::keys::KeyModifier;
 use yinz_types::keys::KeyWithModifier;
 use yinz_types::pane_size::Size;
 use yinz_types::pane_size::SizeInPixels;
-use yinz_types::render_negotiation::{AttachmentGeneration, Request, PANE_GRIDS, PANE_TEXT_SCALES};
+use yinz_types::render_negotiation::{
+    AttachmentGeneration, Request, PANE_GRIDS, PANE_TEXT_SCALES, PANE_TITLES,
+};
 use yinz_types::style::HostTerminalThemeMode;
 use yinz_types::style::Style;
 
@@ -1030,7 +1032,7 @@ where
                         | ClientToServerMsg::PaneMouse(_)
                         | ClientToServerMsg::PaneTextSize(_) => return Ok(None),
                         ClientToServerMsg::NativeRenderRequest(Request::Offer(o)) => {
-                            o.features &= !(PANE_GRIDS | PANE_TEXT_SCALES)
+                            o.features &= !(PANE_GRIDS | PANE_TEXT_SCALES | PANE_TITLES)
                         },
                         _ => {},
                     }
@@ -1058,7 +1060,7 @@ where
                 if let ClientToServerMsg::NativeRenderRequest(Request::Offer(offer)) = &mut msg
                     && (!*negotiation.received_offer.get_or_init(|| tag.is_some()) || tag.is_none())
                 {
-                    offer.features &= !(PANE_GRIDS | PANE_TEXT_SCALES);
+                    offer.features &= !(PANE_GRIDS | PANE_TEXT_SCALES | PANE_TITLES);
                 }
                 let grids = negotiation
                     .pane_grids

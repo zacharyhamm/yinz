@@ -17,9 +17,10 @@ pub struct RowPlace {
     /// The y of the top of the row's cells, which can be above what shows of them.
     pub cell: i32,
     pub span: Range<i32>,
-    /// The pixels before the first cell and after the last one.
+    /// The pixels before the first cell.
     pub left: u32,
-    pub right: u32,
+    /// The pixels after the last cell, or how much of that cell is cut off, as a negative number.
+    pub right: i32,
 }
 
 /// The places of rows drawn `pitch` apart from `first_row`, each without the `crop` pixels at the
@@ -29,7 +30,7 @@ pub fn row_places(
     first_row: i32,
     (pitch, crop): (u32, u32),
     span: Range<i32>,
-    (left, right): (u32, u32),
+    (left, right): (u32, i32),
 ) -> Vec<RowPlace> {
     rows.clone()
         .map(|row| RowPlace {
@@ -57,7 +58,7 @@ pub fn margin_places(
         y(first),
         (metrics.height, 0),
         y(first) - top..y(size.rows) + margins.bottom as i32,
-        (margins.left, margins.right),
+        (margins.left, margins.right as i32),
     );
     places.retain(|place| {
         (place.left, place.right) != (0, 0) || place.span != (y(place.row)..y(place.row + 1))
@@ -112,7 +113,7 @@ fn push_edges(
     metrics: CellMetrics,
     row: usize,
     span: Range<i32>,
-    (left, right): (u32, u32),
+    (left, right): (u32, i32),
     face: impl Fn(usize) -> Option<Srgb>,
 ) {
     let size = state.size();
@@ -143,7 +144,7 @@ fn push_edges(
         };
         let mut to = ((col as u32 + 1) * metrics.width) as i32;
         if col + 1 == size.cols {
-            to += right as i32;
+            to += right;
         }
         let ends_below = !button(row + 1, Some(col)).is_some_and(|below| below.joined);
         let sides = [

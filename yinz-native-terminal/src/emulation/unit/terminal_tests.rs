@@ -1312,7 +1312,7 @@ fn compact_pane_surface_lives_as_long_as_its_grid() {
     let first = grid(["aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd"]);
     show(&mut state, 1, first.clone()).unwrap();
     let id = state.pane_surfaces()[0].id();
-    let surface = &mut state.pane_surfaces_mut()[0];
+    let surface = state.surfaces_mut().next().unwrap();
     assert!(matches!(surface.take_damage(), Damage::Everything));
     assert_eq!(row_text(surface.state(), 3), "dddddddd");
 
@@ -1321,7 +1321,7 @@ fn compact_pane_surface_lives_as_long_as_its_grid() {
     show(&mut state, 2, second.clone()).unwrap();
     // Unchanged entries carry no cells and change nothing.
     show(&mut state, 2, second.unchanged()).unwrap();
-    let surface = &mut state.pane_surfaces_mut()[0];
+    let surface = state.surfaces_mut().next().unwrap();
     assert_eq!(surface.id(), id);
     assert_eq!(row_text(surface.state(), 2), "cccccccX");
     match surface.take_damage() {

@@ -15,6 +15,8 @@ struct Fixture {
     seq: u64,
     geometry: GeometryRecord,
     grids: PaneGrids,
+    /// Sent with the next frame.
+    titles: Option<TitleRows>,
     /// The text size of the pane's grid.
     scale: TextScale,
 }
@@ -76,6 +78,7 @@ impl Fixture {
                     PaneGrid::default(),
                 ],
             },
+            titles: None,
             scale,
         };
         fixture.fill(0);
@@ -147,7 +150,11 @@ impl Fixture {
         builder.push_links(&crate::testing::painter::link_record(&[(1, URI)]));
         builder.push_geometry(&self.geometry);
         builder.push_pane_grids(&self.grids);
-        self.apply(&builder.finish());
+        let mut frame = builder.finish();
+        if let Some(titles) = self.titles.take() {
+            assert!(titles.append(&mut frame));
+        }
+        self.apply(&frame);
         self.app.sync_pane_surfaces();
     }
 
@@ -1219,4 +1226,297 @@ fn a_text_size_without_usable_glyphs_is_reported_as_normal_text() {
     fixture.app.change_scale(1.5, 1.0).unwrap();
     let again = fixture.app.measured_metrics();
     assert!(again.cell(small).1 < again.normal.1);
+}
+
+/// A session with pane titles, whose first pane has the title `t…` over its top row.
+fn titled() -> Fixture {
+    let mut fixture = Fixture::open(caps::PANE_GRIDS | caps::PANE_TITLES, TextScale::COMPACT);
+    fixture.end_grid();
+    fixture.titles = Some(title_rows(&fixture, 't'));
+    fixture.frame();
+    fixture
+}
+
+fn title_rows(fixture: &Fixture, letter: char) -> TitleRows {
+    let metrics = &fixture.grids.metrics;
+    let density = CellDensity {
+        normal: metrics.normal,
+        cell: metrics.cell(TextScale::COMPACT),
+    };
+    let (_, width) = density.title_columns(10).unwrap();
+    let cell = WireCell {
+        ch: letter as u32,
+        ..WireCell::BLANK
+    };
+    TitleRows {
+        scale: TextScale::COMPACT,
+        normal: density.normal,
+        cell: density.cell,
+        rows: vec![TitleRow {
+            pane: 0,
+            x: 0,
+            y: 0,
+            cols: 10,
+            width,
+            cells: vec![cell; width.into()],
+            clusters: Default::default(),
+        }],
+    }
+}
+
+fn shown_title(fixture: &Fixture) -> Option<char> {
+    let [surface] = fixture.app.state.title_surfaces() else {
+        assert!(fixture.app.state.title_surfaces().is_empty());
+        return None;
+    };
+    Some(surface.state().screen().cell(0, 0).character())
+}
+
+#[test]
+fn pane_title_is_drawn_centred_from_its_own_cells() {
+    let mut fixture = titled();
+    assert_eq!(shown_title(&fixture), Some('t'));
+    // The first refresh makes the glyphs.
+    let areas = fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+    assert_eq!(areas.len(), 1);
+    let origin = fixture.app.content_origin((0, 0));
+    let pass = fixture
+        .app
+        .pane_pass(&areas, (900, 600), origin, None)
+        .unwrap();
+    let bar = pass.layers[0].bar.as_ref().unwrap();
+    let [part] = &bar.parts[..] else {
+        panic!("one row")
+    };
+    let cell = i32::from(fixture.grids.metrics.normal.1);
+    let above = part.first - origin.1;
+    let below = cell - above - part.pitch as i32;
+    assert!((above - below).abs() <= 1, "{above} {below}");
+
+    // The title takes no pointer of its own, and its pane the rest.
+    point_at(&mut fixture.app, 0, 4);
+    assert_eq!(fixture.app.pointer_target(), PointerTarget::Padding);
+    point_at(&mut fixture.app, 1, 4);
+    assert_eq!(fixture.app.pointer_target(), PointerTarget::Base(1, 4));
+
+    // A press there still reaches the session, for the pin and for moving a floating pane.
+    sent(&mut fixture);
+    point_at(&mut fixture.app, 0, 4);
+    left_button(&mut fixture.app, ElementState::Pressed);
+    let press = sent(&mut fixture).into_iter().find_map(|message| {
+        let ClientToServerMsg::PaneMouse(mouse) = message else {
+            return None;
+        };
+        mouse.event.left.then_some(mouse.event.position)
+    });
+    assert_eq!(press, Some(Position::new(0, 4)));
+    left_button(&mut fixture.app, ElementState::Released);
+
+    // The frame's text under it is not what the window shows, so none of it is selected.
+    fixture.app.modifiers = ModifiersState::SHIFT;
+    left_button(&mut fixture.app, ElementState::Pressed);
+    point_at(&mut fixture.app, 0, 8);
+    left_button(&mut fixture.app, ElementState::Released);
+    assert_eq!(fixture.app.selected_text().as_deref(), None);
+}
+
+/// The lines of a title meet those of the frame beside it: same place, same thickness.
+#[test]
+fn pane_title_lines_continue_the_frames_borders() {
+    for zoom in [1.0, 1.1, 1.3, 2.0] {
+        let mut fixture = titled();
+        fixture.app.change_scale(zoom, 1.0).unwrap();
+        fixture.app.sync_pane_surfaces();
+        fixture.measure_again();
+        fixture.end_grid();
+        let mut titles = title_rows(&fixture, 't');
+        let row = &mut titles.rows[0];
+        (row.x, row.y) = (2, 3);
+        row.cells[1].ch = '─' as u32;
+        row.cells[2].ch = '│' as u32;
+        fixture.titles = Some(titles);
+        fixture.frame();
+        let areas =
+            fixture
+                .app
+                .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+        let origin = (5, 7);
+        let pass = fixture
+            .app
+            .pane_pass(&areas, (900, 600), origin, None)
+            .unwrap();
+        let normal = fixture.app.cache.metrics();
+        let own = i32::from(fixture.grids.metrics.cell(TextScale::COMPACT).0);
+        let layer = &pass.layers[0];
+        assert_eq!(
+            layer.bar.as_ref().unwrap().left,
+            origin.0 + 2 * normal.width as i32
+        );
+        let [horizontal, vertical] = &layer.lines[..] else {
+            panic!("two lines: {:?}", layer.lines)
+        };
+        let top = origin.1 + 3 * normal.height as i32;
+        let stroke = normal.stroke;
+        assert_eq!(
+            (
+                horizontal.x,
+                horizontal.y,
+                horizontal.width,
+                horizontal.height
+            ),
+            (
+                own,
+                top + (normal.height as i32 - stroke as i32) / 2,
+                own as u32,
+                stroke
+            ),
+            "{zoom}"
+        );
+        assert_eq!(
+            (vertical.y, vertical.width, vertical.height),
+            (top, stroke, normal.height),
+            "{zoom}"
+        );
+        // The glyphs leave their place free.
+        let screen = fixture.app.state.title_surfaces()[0].state().screen();
+        let text: String = (0..4)
+            .map(|column| screen.cell(0, column).character())
+            .collect();
+        assert_eq!(text, "t  t");
+    }
+}
+
+/// A title's last cell can go past the end of its pane. The button ends where the pane does.
+#[test]
+fn pane_title_button_has_its_right_edge_where_the_title_is_cut() {
+    let dark = Some([60, 72, 84]);
+    let mut cut = 0;
+    for zoom in [1.0, 1.1, 1.3, 1.5, 2.0] {
+        let mut fixture = titled();
+        fixture.app.change_scale(zoom, 1.0).unwrap();
+        fixture.app.sync_pane_surfaces();
+        fixture.measure_again();
+        fixture.end_grid();
+        let mut titles = title_rows(&fixture, ' ');
+        for cell in &mut titles.rows[0].cells {
+            cell.bg = WireColor::Rgb(100, 120, 140).pack();
+            cell.attrs |= ButtonCell::default().attrs();
+        }
+        let cells = i32::from(titles.rows[0].width * titles.cell.0);
+        let end = i32::from(10 * titles.normal.0);
+        cut += usize::from(cells > end);
+        fixture.titles = Some(titles);
+        fixture.frame();
+        let areas =
+            fixture
+                .app
+                .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+        let pass = fixture
+            .app
+            .pane_pass(&areas, (900, 600), (0, 0), None)
+            .unwrap();
+        let layer = &pass.layers[0];
+        let part = &layer.bar.as_ref().unwrap().parts[0];
+        let middle = i32::midpoint(part.span.start, part.span.end);
+        assert_eq!(
+            padding_painted(&layer.fill, end - 1, middle),
+            dark,
+            "{zoom}"
+        );
+        // The row paints over the fill.
+        let within = middle - part.first + part.crop as i32;
+        let row = padding_painted(&layer.rows[0].rects, end - 1, within);
+        assert_eq!(row, dark, "{zoom}");
+    }
+    assert!(cut > 0, "no zoom cuts the last cell");
+}
+
+#[test]
+fn pane_title_leaves_room_for_what_is_painted_over_its_pane() {
+    let mut fixture = titled();
+    let rect = PaneRect {
+        x: 4,
+        cols: 2,
+        rows: 2,
+        ..Default::default()
+    };
+    for flags in [PANE_POPUP, 0] {
+        fixture.geometry.panes.truncate(2);
+        fixture.geometry.panes.push(PaneRect { flags, ..rect });
+        fixture.grids.panes.truncate(2);
+        fixture.grids.panes.push(PaneGrid {
+            token: if flags == 0 { 8 } else { 0 },
+            ..Default::default()
+        });
+        fixture.frame();
+        for (col, target) in [
+            (3, PointerTarget::Padding),
+            (4, PointerTarget::Base(0, 4)),
+            (5, PointerTarget::Base(0, 5)),
+            (6, PointerTarget::Padding),
+        ] {
+            point_at(&mut fixture.app, 0, col);
+            assert_eq!(fixture.app.pointer_target(), target, "{flags} {col}");
+        }
+    }
+}
+
+#[test]
+fn pane_title_stays_until_a_frame_replaces_or_drops_it() {
+    let mut fixture = titled();
+    let id = fixture.app.state.title_surfaces()[0].id();
+    fixture.frame();
+    assert_eq!(shown_title(&fixture), Some('t'));
+    let mut same = title_rows(&fixture, 't');
+    same.rows[0] = same.rows[0].unchanged();
+    fixture.titles = Some(same);
+    fixture.frame();
+    assert_eq!(shown_title(&fixture), Some('t'));
+    fixture.titles = Some(title_rows(&fixture, 'u'));
+    fixture.frame();
+    assert_eq!(shown_title(&fixture), Some('u'));
+    assert_eq!(fixture.app.state.title_surfaces()[0].id(), id);
+
+    // The window's cells have another size: the frame's title shows until the server follows.
+    fixture.app.change_scale(2.0, 1.0).unwrap();
+    fixture.app.sync_pane_surfaces();
+    assert_eq!(shown_title(&fixture), None);
+    fixture.measure_again();
+    fixture.titles = Some(title_rows(&fixture, 'v'));
+    fixture.frame();
+    assert_eq!(shown_title(&fixture), Some('v'));
+
+    let mut none = title_rows(&fixture, 'v');
+    none.rows.clear();
+    fixture.titles = Some(none);
+    fixture.frame();
+    assert_eq!(shown_title(&fixture), None);
+    let areas = fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+    assert!(areas.iter().all(|(id, ..)| fixture
+        .app
+        .state
+        .pane_surfaces()
+        .iter()
+        .any(|surface| surface.id() == *id)));
+}
+
+#[test]
+fn pane_titles_that_were_not_negotiated_end_the_session() {
+    let fixture = Fixture::new();
+    let mut frame = {
+        let mut builder = FrameBuilder::new(20, 6, 2);
+        builder.push_geometry(&fixture.geometry);
+        builder.finish()
+    };
+    assert!(title_rows(&fixture, 't').append(&mut frame));
+    let mut fixture = fixture;
+    let applied = fixture
+        .app
+        .selection
+        .apply_frame(&mut fixture.app.state, &frame);
+    assert!(applied.is_err());
 }

@@ -2776,6 +2776,7 @@ fn frame_params(is_main_client: bool) -> FrameParams {
         dimmed: false,
         guest_choice_indicator: None,
         opening_ripple: None,
+        title_density: None,
     }
 }
 

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use yinz_types::structured_render::{
-    GeometryRecord, WireCell, WireColor, ATTR_BOLD, ATTR_DIM, ATTR_GROUP_CONTINUE, ATTR_HIDDEN,
-    ATTR_ITALIC, ATTR_REVERSE, LINK_NONE, UNDERLINE_SHIFT, UNDERLINE_STRAIGHT,
+    GeometryRecord, TitleRow, WireCell, WireColor, ATTR_BOLD, ATTR_DIM, ATTR_GROUP_CONTINUE,
+    ATTR_HIDDEN, ATTR_ITALIC, ATTR_REVERSE, LINK_NONE, UNDERLINE_SHIFT, UNDERLINE_STRAIGHT,
 };
 
 use crate::emulation::color::{self, Contrast, Paints, Srgb};
@@ -39,7 +39,7 @@ pub use bevel::{margin_places, placed_edges, row_places, RowPlace};
 pub use images::{image_area, images_of, resident_images};
 pub(crate) use margins::cut_out;
 use margins::row_span;
-pub use margins::{band_rects, keep_below, padding_rects, Margins};
+pub use margins::{band_rects, keep_below, padding_rects, title_lines, Margins};
 
 const OPAQUE: Srgb = [255, 255, 255];
 const WHOLE_GRID: usize = usize::MAX;
@@ -701,6 +701,18 @@ impl HeldOut {
             CellRect::content_of(&content),
             &geometry.panes[index + 1..],
         ))
+    }
+
+    /// A pane title in the frame, under everything painted after its pane.
+    pub fn title(geometry: &GeometryRecord, title: &TitleRow) -> Option<Self> {
+        let above = geometry.panes.get(usize::from(title.pane) + 1..)?;
+        let place = CellRect {
+            x: title.x.into(),
+            y: title.y.into(),
+            cols: title.cols.into(),
+            rows: 1,
+        };
+        Some(Self::over(place, above))
     }
 
     fn over(content: CellRect, above: &[yinz_types::structured_render::PaneRect]) -> Self {

@@ -12,7 +12,7 @@ use crate::pty::VteBytes;
 use crate::route::NotificationEnd;
 use crate::ui::{
     loading_indication::LoadingIndication,
-    pane_boundaries_frame::{FrameParams, PaneFrame},
+    pane_boundaries_frame::{FrameParams, PaneFrame, ScaledTitle},
 };
 use crate::{ClientId, PluginId};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -858,6 +858,11 @@ pub trait Pane: TiledGridPane {
         })
     }
     fn intercept_mouse_event_on_frame(&mut self, event: &MouseEvent, client_id: ClientId) -> bool;
+    /// The titles of the frame last rendered for `client_id`, in the cells its window draws
+    /// titles in.
+    fn scaled_titles(&self, _client_id: ClientId) -> &[ScaledTitle] {
+        &[]
+    }
     fn store_pane_name(&mut self);
     fn load_pane_name(&mut self);
     fn set_borderless(&mut self, borderless: bool);

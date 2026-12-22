@@ -40,6 +40,7 @@ pub(super) fn frame_params() -> FrameParams {
         dimmed: false,
         guest_choice_indicator: None,
         opening_ripple: None,
+        title_density: None,
     }
 }
 

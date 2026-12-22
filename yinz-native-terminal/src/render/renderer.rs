@@ -95,7 +95,9 @@ pub struct PaneLayer<'a> {
     pub origin: (i32, i32),
     /// The visible parts of the pane, from the base grid's origin.
     pub regions: Vec<PixelRect>,
-    /// Where the rows of the tab bar are drawn. They then ignore `origin` and `regions`, and
+    /// The border lines of a pane title, over its rows. They are placed as `fill` is.
+    pub lines: Vec<crate::render::scene::Rect>,
+    /// Where the rows of a bar or a pane title are drawn. They then ignore `origin` and `regions`, and
     /// `fill` starts at the window's top and the bar's first cell.
     pub(crate) bar: Option<BarRows>,
 }
@@ -574,7 +576,7 @@ impl Renderer {
         }
     }
 
-    /// Draws the tab bar's rows where the window placed them, whatever the frame's rows do.
+    /// Draws the rows of bars and pane titles where the window placed them, whatever the frame's rows do.
     unsafe fn draw_bars(&mut self, panes: Option<&PanePass<'_>>, viewport: (f32, f32)) {
         let Some(panes) = panes else { return };
         let target = PixelRect {
@@ -639,6 +641,17 @@ impl Renderer {
                             atlases,
                             viewport,
                             (left, y as f32),
+                        );
+                    }
+                    if !pane.lines.is_empty() {
+                        self.scissor(region, viewport);
+                        self.draw_pane_cells(
+                            pane.atlas,
+                            &pane.lines,
+                            &[],
+                            atlases,
+                            viewport,
+                            (left, 0.0),
                         );
                     }
                 }

@@ -3608,7 +3608,7 @@ impl App {
             -origin.1..band.height as i32 - origin.1,
             (
                 left,
-                target.0.saturating_sub(left.saturating_add(grid_width)),
+                target.0.saturating_sub(left.saturating_add(grid_width)) as i32,
             ),
         )
     }

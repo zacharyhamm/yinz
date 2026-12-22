@@ -1,4 +1,6 @@
-use crate::emulation::color::{Paints, Srgb};
+use crate::emulation::color::{Contrast, Paints, Srgb};
+use crate::emulation::pane_surface::HORIZONTAL_LINE;
+use crate::emulation::screen_buffer::Occupancy;
 use crate::emulation::terminal::TerminalState;
 use crate::render::scene::paint_of;
 use crate::render::scene::shows_window_background;
@@ -7,7 +9,7 @@ use crate::render::scene::Rect;
 use crate::render::scene::Transparency;
 use crate::text::font::CellMetrics;
 use std::ops::Range;
-use yinz_types::structured_render::ATTR_REVERSE;
+use yinz_types::structured_render::{WireCell, ATTR_REVERSE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Margins {
@@ -126,6 +128,45 @@ pub fn band_rects(
         push((row, last_col), width * size.cols as i32, right);
     }
     rects
+}
+
+/// The border lines of a pane title, as thick as the frame's and where the frame has them. `own` is
+/// the title's cell. `top` is where the frame's row starts, and the vertical lines fill `span`.
+pub fn title_lines(
+    lines: &[(usize, WireCell)],
+    paints: &Paints,
+    contrast: &Contrast,
+    normal: CellMetrics,
+    own: CellMetrics,
+    top: i32,
+    span: Range<i32>,
+) -> Vec<Rect> {
+    let stroke = normal.stroke.max(1);
+    let centred = |extent: u32| (extent as i32 - stroke as i32) / 2;
+    lines
+        .iter()
+        .map(|(column, cell)| {
+            let color = paint_of(*cell, Occupancy::Single, paints, Some(contrast)).foreground;
+            let x = *column as i32 * own.width as i32;
+            if cell.ch == HORIZONTAL_LINE {
+                Rect {
+                    x,
+                    y: top + centred(normal.height),
+                    width: own.width,
+                    height: stroke,
+                    color,
+                }
+            } else {
+                Rect {
+                    x: x + centred(own.width),
+                    y: span.start,
+                    width: stroke,
+                    height: (span.end - span.start).max(0) as u32,
+                    color,
+                }
+            }
+        })
+        .collect()
 }
 
 /// Cuts off what the rects cover above `top`.

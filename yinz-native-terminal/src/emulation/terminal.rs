@@ -253,6 +253,8 @@ pub struct TerminalState {
     negotiation_generation: u64,
     pub(crate) pane_grids: Option<structured_render::PaneGrids>,
     pane_surfaces: Vec<PaneSurface>,
+    pub(crate) title_rows: Option<structured_render::TitleRows>,
+    title_surfaces: Vec<PaneSurface>,
     /// The surfaces the last applied frame ended. Each frame replaces them, so they stay
     /// bounded when nothing takes them.
     ended_pane_surfaces: Vec<PaneSurface>,
@@ -288,6 +290,8 @@ impl TerminalState {
             negotiation_generation: 0,
             pane_grids: None,
             pane_surfaces: Vec::new(),
+            title_rows: None,
+            title_surfaces: Vec::new(),
             ended_pane_surfaces: Vec::new(),
             pane_associations: Vec::new(),
             geometry_stamp: 0,
@@ -305,6 +309,8 @@ impl TerminalState {
         self.applied_seq = None;
         self.pane_grids = None;
         self.pane_surfaces.clear();
+        self.title_rows = None;
+        self.title_surfaces.clear();
         self.ended_pane_surfaces.clear();
         self.pane_associations.clear();
         // A new attachment starts its own transfers; nothing of the last one completes.
@@ -335,8 +341,20 @@ impl TerminalState {
         &self.pane_surfaces
     }
 
-    pub(crate) fn pane_surfaces_mut(&mut self) -> &mut [PaneSurface] {
-        &mut self.pane_surfaces
+    /// The pane titles drawn from cells of their own.
+    pub(crate) fn title_surfaces(&self) -> &[PaneSurface] {
+        &self.title_surfaces
+    }
+
+    /// Everything drawn from cells of its own: panes in paint order, then titles.
+    pub(crate) fn surfaces(&self) -> impl Iterator<Item = &PaneSurface> {
+        self.pane_surfaces.iter().chain(&self.title_surfaces)
+    }
+
+    pub(crate) fn surfaces_mut(&mut self) -> impl Iterator<Item = &mut PaneSurface> {
+        self.pane_surfaces
+            .iter_mut()
+            .chain(&mut self.title_surfaces)
     }
 
     /// The surfaces the last applied frame ended, handed over once.
@@ -351,6 +369,7 @@ impl TerminalState {
         &mut self,
         mut ends: impl FnMut(structured_render::TextScale) -> bool,
     ) -> Vec<PaneSurface> {
+        self.title_surfaces.retain(|surface| !ends(surface.scale()));
         self.pane_surfaces
             .extract_if(.., |surface| ends(surface.scale()))
             .collect()
@@ -424,6 +443,23 @@ impl TerminalState {
                 "unnegotiated pane text sizes".into(),
             ));
         }
+        if view.title_rows.is_some() && !self.negotiated(caps::PANE_TITLES) {
+            return Err(FrameError::Protocol(
+                h.seq,
+                "unnegotiated pane titles".into(),
+            ));
+        }
+        // A frame without the record keeps the titles, unless it starts over.
+        let kept_titles = self
+            .title_rows
+            .as_ref()
+            .filter(|_| !h.full_repaint() && !h.clear());
+        let titles = match view.title_rows.clone() {
+            Some(titles) => Some(titles.complete(kept_titles).ok_or_else(|| {
+                FrameError::Protocol(h.seq, "pane title without its cells".into())
+            })?),
+            None => kept_titles.cloned(),
+        };
         let mut grids = view.pane_grids.clone();
         let mut staged = None;
         if let Some((agreement, root)) = &self.live {
@@ -579,6 +615,12 @@ impl TerminalState {
         self.ended_pane_surfaces = pane_surface::sync(
             &mut self.pane_surfaces,
             self.pane_grids.as_ref(),
+            &self.screen,
+        );
+        self.title_rows = titles;
+        pane_surface::sync_titles(
+            &mut self.title_surfaces,
+            self.title_rows.as_ref(),
             &self.screen,
         );
         if applied.cleared {

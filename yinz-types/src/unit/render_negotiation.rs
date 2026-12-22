@@ -292,3 +292,21 @@ fn pane_text_scales_need_pane_grids_on_both_sides() {
     offer.features ^= both;
     assert_eq!(offer.select(None).unwrap().features & both, 0);
 }
+
+#[test]
+fn pane_titles_need_pane_grids_on_both_sides() {
+    let both = PANE_GRIDS | PANE_TITLES;
+    let mut offer = Offer::reader(None);
+    assert_eq!(offer.features & both, 0);
+    offer.features |= PANE_TITLES;
+    assert_eq!(offer.select(None).unwrap().features & both, 0);
+    offer.features |= PANE_GRIDS;
+    let agreement = offer.select(None).unwrap();
+    assert_eq!(agreement.features & both, both);
+    // An older server leaves it out.
+    let older = offer
+        .intersect(&[4], READABLE & !PANE_TITLES, None, true)
+        .unwrap();
+    assert_eq!(older.features & both, PANE_GRIDS);
+    assert!(offer.accepts(&older, None));
+}

@@ -928,6 +928,8 @@ impl Tab {
                 );
                 pane_contents_and_ui.set_titles_style(self.pane_frame_style.draws_titles());
                 pane_contents_and_ui.set_frame_geom_override(Some(header_geom));
+                // Hidden members are not in the geometry that a window gets.
+                pane_contents_and_ui.set_title_owner(list.visible);
                 for (client_id, client_mode) in &client_modes {
                     pane_contents_and_ui.set_same_worktree(
                         same_worktree_panes

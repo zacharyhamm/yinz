@@ -18,7 +18,7 @@ use crate::plugins::PluginInstruction;
 use crate::pty::VteBytes;
 use crate::ui::{
     loading_indication::LoadingIndication,
-    pane_boundaries_frame::{FrameParams, PaneFrame},
+    pane_boundaries_frame::{FrameParams, PaneFrame, ScaledTitle},
 };
 use crate::ClientId;
 use std::cell::RefCell;
@@ -1349,6 +1349,12 @@ impl Pane for PluginPane {
             self.geom.is_pinned = should_be_pinned;
             self.set_should_render(true);
         }
+    }
+    fn scaled_titles(&self, client_id: ClientId) -> &[ScaledTitle] {
+        self.frame
+            .get(&client_id)
+            .filter(|_| !self.borderless)
+            .map_or(&[], PaneFrame::scaled_titles)
     }
     fn intercept_mouse_event_on_frame(&mut self, event: &MouseEvent, client_id: ClientId) -> bool {
         if self.position_is_on_frame(&event.position) {

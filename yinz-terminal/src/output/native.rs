@@ -13,7 +13,7 @@ use yinz_types::{data::PaletteColor, structured_render::*};
 
 use pane_grid::PaneLocalContent;
 pub(super) use pane_grid::PaneLocalPass;
-pub use pane_grid::{native_clip, PaneGridInputs, PaneHit};
+pub use pane_grid::{native_clip, PaneGridInputs, PaneHit, PaneTitle};
 mod pane_grid;
 use shown::{EncodedRow, Repaint, ShownCells};
 mod shown;
@@ -2071,7 +2071,7 @@ impl Output {
                     &self.changeable_panes.remove(client).unwrap_or_default(),
                     self.pane_grid_inputs
                         .get(client)
-                        .map_or(&HashSet::new(), |inputs| &inputs.tab_bars),
+                        .map_or(&HashSet::new(), |inputs| &inputs.bars),
                 );
             }
             state.record_frame(frame.len());

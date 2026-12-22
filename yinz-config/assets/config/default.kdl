@@ -469,7 +469,8 @@ plugins {
 // "normal" (100%), or "50%", "60%", "70%", "80%", "90%", "100%", "110%", "125%", "150%",
 // "175%", "200%", "250%" or "300%" of the window's font size.
 // Each entry names a plugin alias or location. The tab bar is compact unless an entry says
-// otherwise. See docs/PLUGINS.md.
+// otherwise. The status bar, the compact bar and pane titles follow the tab bar.
+// See docs/PLUGINS.md.
 // plugin_text_sizes {
 //     strider "compact"
 //     tab-bar "normal"

@@ -43,6 +43,7 @@ fn pane_frame_with(mouse_scroll_resize: bool, is_floating: bool, cols: usize) ->
             dimmed: false,
             guest_choice_indicator: None,
             opening_ripple: None,
+            title_density: None,
         },
     )
 }
@@ -1052,5 +1053,141 @@ fn ribbon_statuses_fall_back_when_both_emphasis_and_base_are_unreadable() {
                 assert_ribbon_contrast(character);
             }
         }
+    }
+}
+
+/// Title cells of 8 by 16 pixels in a window with normal ones of 10 by 20.
+fn with_title_cells(mut frame: PaneFrame) -> PaneFrame {
+    frame.title_density = Some(CellDensity {
+        normal: (10, 20),
+        cell: (8, 16),
+    });
+    frame
+}
+
+fn title_text(title: &ScaledTitle) -> String {
+    let text = characters_to_string(&title.chunk.terminal_characters);
+    assert_eq!(text.width(), title.width, "{text:?}");
+    text
+}
+
+#[test]
+fn scaled_titles_fill_the_same_columns_with_more_text() {
+    let long = "a title that needs more columns than the pane has at normal size";
+    // Without borders, the title leaves a column for the divider.
+    for (offset, cols, width) in [(0, 40, 50), (1, 39, 49)] {
+        let mut frame = with_title_cells(pane_frame_with(false, false, 40));
+        frame.should_draw_pane_frames = false;
+        frame.titles_style = true;
+        frame.content_offset = Offset::shift_right_top_and_bottom(offset, 1, 0);
+        frame.title = long.into();
+        frame.geom.x = 3;
+        frame.geom.y = 2;
+        let normal = frame.render().unwrap().0;
+        let normal = characters_to_string(&normal[0].terminal_characters);
+        let [title] = frame.scaled_titles() else {
+            panic!("one title")
+        };
+        assert_eq!(
+            (title.x, title.y, title.cols, title.width),
+            (3, 2, cols, width)
+        );
+        assert!(title_text(title).trim().width() > normal.trim().width());
+        // Its ribbon goes from edge to edge.
+        assert!(title
+            .chunk
+            .terminal_characters
+            .iter()
+            .all(|character| character.styles.background.is_some()));
+    }
+
+    // In a border it goes from corner to corner, and has neither.
+    let mut frame = with_title_cells(pane_frame_with(false, false, 42));
+    frame.title = "pane".into();
+    let [title] = frame.scaled_titles() else {
+        panic!("one title")
+    };
+    assert_eq!((title.x, title.y, title.cols, title.width), (1, 0, 40, 50));
+    let text = title_text(title);
+    assert!(!text.contains(['┌', '┐', '╭', '╮']), "{text:?}");
+    assert!(text.contains(" pane ") && text.ends_with("──"), "{text:?}");
+
+    // Where whole cells end short of the corner, the border goes on in one that is cut off.
+    let mut frame = with_title_cells(pane_frame_with(false, false, 41));
+    frame.title = "pane".into();
+    let [title] = frame.scaled_titles() else {
+        panic!("one title")
+    };
+    assert_eq!((title.cols, title.width), (39, 49));
+    assert!(title_text(title).ends_with("──"));
+
+    // Normal cells, and an omitted title, need none.
+    assert!(pane_frame_with(false, false, 42).scaled_titles().is_empty());
+    let mut omitted = with_title_cells(pane_frame_with(false, false, 42));
+    omitted.omit_title = true;
+    assert!(omitted.scaled_titles().is_empty());
+    // One row has no room for larger text.
+    let mut large = pane_frame_with(false, false, 42);
+    large.title_density = Some(CellDensity {
+        normal: (8, 16),
+        cell: (10, 20),
+    });
+    assert!(large.scaled_titles().is_empty());
+}
+
+#[test]
+fn scaled_subtitles_and_stack_entries_have_rows_of_their_own() {
+    let mut frame = with_title_cells(pane_frame_with(false, false, 42));
+    frame.content_offset = Offset::frame(1);
+    frame.subtitle = Some(("review · running".into(), 1));
+    let [_, subtitle] = frame.scaled_titles() else {
+        panic!("a title and a subtitle")
+    };
+    assert_eq!(
+        (subtitle.x, subtitle.y, subtitle.cols, subtitle.width),
+        (1, 1, 40, 50)
+    );
+    assert_eq!(title_text(subtitle).trim(), "review · running");
+
+    let mut entry = with_title_cells(pane_frame_with(false, false, 40));
+    entry.stack_list_entry = Some(StackListEntry {
+        width: 6,
+        label: "member".into(),
+        is_selected: true,
+        is_emphasized: false,
+        stack_is_focused: true,
+        border_color: None,
+    });
+    let [title] = entry.scaled_titles() else {
+        panic!("one entry")
+    };
+    assert_eq!((title.cols, title.width), (40, 50));
+    assert!(title_text(title).contains("> │ member │"));
+}
+
+#[test]
+fn pin_hit_target_follows_a_scaled_title() {
+    for cols in [20, 41, 80] {
+        let mut frame = with_title_cells(pane_frame_with(false, true, cols));
+        frame.title = "pane".into();
+        frame.content_offset = Offset::frame(1);
+        let [title] = frame.scaled_titles() else {
+            panic!("one title")
+        };
+        let text = title_text(title);
+        let pin = text.rfind(" PIN [").map(|at| text[..at].width() + 5);
+        // Every normal cell that shows a pixel of the checkbox takes the click.
+        let hit = pin.map(|start| start * 8..(start + 3) * 8);
+        for column in 0..cols - 2 {
+            let shown = hit
+                .as_ref()
+                .is_some_and(|hit| column * 10 < hit.end && hit.start < (column + 1) * 10);
+            assert_eq!(
+                frame.clicked_on_pinned(Position::new(-1, column as u16)),
+                shown,
+                "column {column} of {text:?}"
+            );
+        }
+        assert!(cols < 41 || hit.is_some());
     }
 }

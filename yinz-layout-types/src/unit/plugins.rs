@@ -19,6 +19,11 @@ fn presentation_uses_the_resolved_location_not_the_alias_name() {
             false,
             false,
         ),
+        (
+            RunPluginLocation::Yinz(PluginTag::new("compact-bar")),
+            false,
+            false,
+        ),
         (RunPluginLocation::File("tab-bar".into()), false, false),
         (RunPluginLocation::File("agents".into()), false, false),
     ] {
@@ -26,11 +31,18 @@ fn presentation_uses_the_resolved_location_not_the_alias_name() {
             location,
             ..Default::default()
         };
+        let is =
+            |name| matches!(&plugin.location, RunPluginLocation::Yinz(tag) if tag.as_str() == name);
         let expected = PluginPresentation {
             tab_bar,
-            status_bar: matches!(&plugin.location, RunPluginLocation::Yinz(tag) if tag.as_str() == "status-bar"),
+            status_bar: is("status-bar"),
+            compact_bar: is("compact-bar"),
             opening_ripple,
         };
+        assert_eq!(
+            expected.bar(),
+            is("tab-bar") || is("status-bar") || is("compact-bar")
+        );
         assert_eq!(
             RunPluginOrAlias::RunPlugin(plugin.clone()).presentation(),
             expected

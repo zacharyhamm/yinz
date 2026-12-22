@@ -15,7 +15,7 @@ use yinz_types::data::PaletteColor;
 use yinz_types::multiplayer::ColorSlot;
 use yinz_types::pane_size::{Offset, PaneGeom, Viewport};
 use yinz_types::position::Position;
-use yinz_types::structured_render::ButtonCell;
+use yinz_types::structured_render::{ButtonCell, CellDensity};
 use yinz_types::style::Style;
 
 use std::iter::repeat_n;
@@ -245,6 +245,32 @@ pub struct FrameParams {
     pub dimmed: bool,
     pub guest_choice_indicator: Option<GuestChoiceIndicator>,
     pub opening_ripple: Option<OpeningRipple>,
+    /// The cells this client's window draws titles in, when they are not normal ones.
+    pub title_density: Option<CellDensity>,
+}
+
+/// One row of a frame's title or subtitle in the window's title cells.
+#[derive(Clone, Debug)]
+pub struct ScaledTitle {
+    /// The normal cells it replaces.
+    pub x: usize,
+    pub y: usize,
+    pub cols: usize,
+    /// How many of its own cells the row has. The window can cut off the last one.
+    pub width: usize,
+    /// The row itself, from column and line zero.
+    pub chunk: CharacterChunk,
+}
+
+/// The scaled titles of a frame once something asked for them. They follow from the rest of the
+/// frame, so they take no part in comparing it.
+#[derive(Clone, Default)]
+struct ScaledTitles(std::cell::OnceCell<Vec<ScaledTitle>>);
+
+impl PartialEq for ScaledTitles {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -289,6 +315,10 @@ pub struct PaneFrame {
     dimmed: bool,
     guest_choice_indicator: Option<GuestChoiceIndicator>,
     opening_ripple: Option<OpeningRipple>,
+    title_density: Option<CellDensity>,
+    /// The columns of `geom` are title cells and not normal ones.
+    in_title_cells: bool,
+    scaled_titles: ScaledTitles,
 }
 
 impl PaneFrame {
@@ -340,6 +370,9 @@ impl PaneFrame {
             dimmed: frame_params.dimmed,
             guest_choice_indicator: frame_params.guest_choice_indicator,
             opening_ripple: frame_params.opening_ripple,
+            title_density: frame_params.title_density,
+            in_title_cells: false,
+            scaled_titles: Default::default(),
         }
     }
     fn title_colors(&self) -> yinz_types::style::StyleDeclaration {
@@ -427,6 +460,15 @@ impl PaneFrame {
         }
     }
     fn horizontal(&self, column: usize) -> &'static str {
+        // The ripple moves over normal columns.
+        let column = match self.title_density.filter(|_| self.in_title_cells) {
+            Some(density) => {
+                let (normal, own) = (density.normal.0.max(1), density.cell.0);
+                self.geom.x
+                    + column.saturating_sub(self.geom.x) * usize::from(own) / usize::from(normal)
+            },
+            None => column,
+        };
         self.opening_ripple
             .filter(|_| self.should_draw_pane_frames && self.geom.rows > 1 && self.geom.cols > 2)
             .map(|ripple| ripple.stroke(column))
@@ -1666,6 +1708,26 @@ impl PaneFrame {
         {
             return false;
         }
+        let column = position.column() + self.content_offset.left;
+        match self.title_cells(self.geom.cols.saturating_sub(2)) {
+            Some(width) => {
+                let Some(density) = self.title_density else {
+                    return false;
+                };
+                // A normal cell can touch two title cells. Either counts as clicked.
+                let Some(inside) = column.checked_sub(1) else {
+                    return false;
+                };
+                let (start, end) = density.columns(inside, inside + 1);
+                self.in_title_cells(width + 2)
+                    .pin_columns()
+                    .is_some_and(|pin| pin.start < end + 1 && start + 1 < pin.end)
+            },
+            None => self.pin_columns().is_some_and(|pin| pin.contains(&column)),
+        }
+    }
+    /// The columns of the pin checkbox, from the frame's left corner.
+    fn pin_columns(&self) -> Option<std::ops::Range<usize>> {
         // Match the space assigned to the right side by the title layout. A title
         // that consumes it all has no pin control to click.
         let total_title_length = self.geom.cols.saturating_sub(2);
@@ -1683,27 +1745,196 @@ impl PaneFrame {
                 .render_title_left_side(total_title_length)
                 .map(|(_, length)| total_title_length.saturating_sub(length + 1)),
         };
-        let Some(right_side_space) = right_side_space else {
-            return false;
-        };
-        if self.render_pinned_indication(right_side_space).is_none() {
-            return false;
-        }
+        self.render_pinned_indication(right_side_space?)?;
         // The checkbox is followed by one space and the right border.
-        // Mouse positions are relative to the pane's content.
-        let start = self.geom.cols - 5 - self.content_offset.left;
-        (start..start + 3).contains(&position.column())
+        let start = self.geom.cols.checked_sub(5)?;
+        Some(start..start + 3)
     }
     pub fn render(&self) -> Result<(Vec<CharacterChunk>, Option<String>)> {
         let (mut chunks, output) = self
             .render_frame()
             .context("failed to render themed pane frame")?;
-        if let Some((foreground, background)) = self.style.chrome_colors() {
-            for chunk in &mut chunks {
-                chunk.add_pane_defaults(Some(foreground.into()), Some(background.into()));
-            }
+        for chunk in &mut chunks {
+            self.add_chrome_colors(chunk);
         }
         Ok((chunks, output))
+    }
+
+    /// The title line of a frame without borders, or with no room for them.
+    fn one_line_title(&self) -> Result<Vec<TerminalCharacter>> {
+        let mut title = self.render_one_line_title()?;
+        for _ in 0..self.columns_kept_for_divider() {
+            title.pop();
+        }
+        self.fill_titlebar(&mut title);
+        Ok(title)
+    }
+    /// The title is offset to the right to give room to the boundary drawn between the panes.
+    fn columns_kept_for_divider(&self) -> usize {
+        usize::from(self.content_offset.right != 0 && !self.should_draw_pane_frames)
+    }
+    fn one_line_title_y(&self) -> usize {
+        if self.pane_is_stacked_under && !self.should_draw_pane_frames {
+            // we only want to use the bottom offset in this case because panes that are
+            // stacked above the flexible pane should actually appear exactly where they are on
+            // screen, the content offset being "absorbed" by the flexible pane below them
+            self.geom.y.saturating_sub(self.content_offset.bottom)
+        } else {
+            self.geom.y
+        }
+    }
+    fn subtitle_columns(&self) -> usize {
+        self.geom
+            .cols
+            .saturating_sub(self.content_offset.left + self.content_offset.right)
+    }
+    fn subtitle_line(&self, subtitle: &str, width: usize) -> Vec<TerminalCharacter> {
+        let mut characters = dimmed_foreground_color(subtitle, self.color);
+        let mut used: usize = characters.iter().map(|c| c.width()).sum();
+        if used > width {
+            used = 0;
+            characters = characters
+                .into_iter()
+                .take_while(|c| {
+                    if used + c.width() > width.saturating_sub(1) {
+                        return false;
+                    }
+                    used += c.width();
+                    true
+                })
+                .collect();
+            if width > 0 {
+                characters.extend(dimmed_foreground_color("…", self.color));
+                used += 1;
+            }
+        }
+        characters.extend(std::iter::repeat_n(
+            EMPTY_TERMINAL_CHARACTER,
+            width.saturating_sub(used),
+        ));
+        characters
+    }
+    /// Whether the title is in a border, between two corners.
+    fn title_is_in_border(&self) -> bool {
+        self.stack_list_entry.is_none() && self.should_draw_pane_frames
+    }
+    /// How many whole title cells `cols` normal ones have space for, if a row of them has any.
+    fn title_cells(&self, cols: usize) -> Option<usize> {
+        let (whole, _) = self
+            .title_density?
+            .title_columns(u16::try_from(cols).ok()?)?;
+        Some(whole.into())
+    }
+    /// This frame as wide as `cols` title cells.
+    fn in_title_cells(&self, cols: usize) -> Self {
+        let mut frame = self.clone();
+        frame.geom.cols = cols;
+        frame.in_title_cells = true;
+        frame
+    }
+    /// The title and the subtitle laid out in the window's title cells. Borders stay out of them:
+    /// a title in one goes from corner to corner.
+    pub fn scaled_titles(&self) -> &[ScaledTitle] {
+        self.scaled_titles.0.get_or_init(|| {
+            if self.omit_title || self.title_density.is_none() {
+                return Vec::new();
+            }
+            let mut titles = Vec::new();
+            match self.scaled_title() {
+                Ok(title) => titles.extend(title),
+                Err(error) => Err::<(), _>(error)
+                    .context("failed to lay out a scaled pane title")
+                    .non_fatal(),
+            }
+            if let Some((subtitle, y)) = &self.subtitle
+                && self.stack_list_entry.is_none()
+                && let cols = self.subtitle_columns()
+                && let Some(width) = self.title_cells(cols)
+            {
+                let line = self.subtitle_line(subtitle, width);
+                let x = self.geom.x + self.content_offset.left;
+                titles.extend(self.scaled_row(x, *y, cols, line, EMPTY_TERMINAL_CHARACTER));
+            }
+            titles
+        })
+    }
+    fn scaled_title(&self) -> Result<Option<ScaledTitle>> {
+        let (x, y, cols) = if self.title_is_in_border() {
+            (
+                self.geom.x + 1,
+                self.geom.y,
+                self.geom.cols.saturating_sub(2),
+            )
+        } else if self.stack_list_entry.is_some() {
+            (self.geom.x, self.geom.y, self.geom.cols)
+        } else {
+            let kept = self.columns_kept_for_divider();
+            (
+                self.geom.x,
+                self.one_line_title_y(),
+                self.geom.cols.saturating_sub(kept),
+            )
+        };
+        let Some(width) = self.title_cells(cols) else {
+            return Ok(None);
+        };
+        let line = if let Some(entry) = &self.stack_list_entry {
+            let frame = self.in_title_cells(width);
+            let mut line = frame.render_stack_list_entry(entry);
+            frame.fill_titlebar(&mut line);
+            line
+        } else if self.title_is_in_border() {
+            let mut line = self.in_title_cells(width + 2).render_title()?;
+            // The corners, which are borders.
+            line.pop();
+            if !line.is_empty() {
+                line.remove(0);
+            }
+            if self.geom.rows == 1 {
+                self.fill_titlebar(&mut line);
+            }
+            line
+        } else {
+            self.in_title_cells(width + self.columns_kept_for_divider())
+                .one_line_title()?
+        };
+        // A border goes on up to the corner, and a title bar's colours up to its edge.
+        let in_border = self.title_is_in_border();
+        let filler = match line.last() {
+            Some(last) if in_border => last.clone(),
+            Some(last) => TerminalCharacter::new_styled(' ', last.styles.clone()),
+            None => EMPTY_TERMINAL_CHARACTER,
+        };
+        Ok(self.scaled_row(x, y, cols, line, filler))
+    }
+    fn scaled_row(
+        &self,
+        x: usize,
+        y: usize,
+        cols: usize,
+        mut line: Vec<TerminalCharacter>,
+        filler: TerminalCharacter,
+    ) -> Option<ScaledTitle> {
+        let (whole, width) = self
+            .title_density?
+            .title_columns(u16::try_from(cols).ok()?)?;
+        if width > whole {
+            line.push(filler);
+        }
+        let mut chunk = CharacterChunk::new(line, 0, 0);
+        self.add_chrome_colors(&mut chunk);
+        Some(ScaledTitle {
+            x,
+            y,
+            cols,
+            width: width.into(),
+            chunk,
+        })
+    }
+    fn add_chrome_colors(&self, chunk: &mut CharacterChunk) {
+        if let Some((foreground, background)) = self.style.chrome_colors() {
+            chunk.add_pane_defaults(Some(foreground.into()), Some(background.into()));
+        }
     }
 
     fn render_frame(&self) -> Result<(Vec<CharacterChunk>, Option<String>)> {
@@ -1723,22 +1954,8 @@ impl PaneFrame {
             // if this is a stacked pane with pane frames off (and it doesn't necessarily have only
             // 1 row because it could also be a flexible stacked pane)
             // in this case we should always draw the pane title line, and only the title line
-            let mut one_line_title = self.render_one_line_title().with_context(err_context)?;
-
-            if self.content_offset.right != 0 && !self.should_draw_pane_frames {
-                // here what happens is that the title should be offset to the right
-                // in order to give room to the boundaries between the panes to be drawn
-                one_line_title.pop();
-            }
-            self.fill_titlebar(&mut one_line_title);
-            let y_coords_of_title = if self.pane_is_stacked_under && !self.should_draw_pane_frames {
-                // we only want to use the bottom offset in this case because panes that are
-                // stacked above the flexible pane should actually appear exactly where they are on
-                // screen, the content offset being "absorbed" by the flexible pane below them
-                self.geom.y.saturating_sub(self.content_offset.bottom)
-            } else {
-                self.geom.y
-            };
+            let one_line_title = self.one_line_title().with_context(err_context)?;
+            let y_coords_of_title = self.one_line_title_y();
 
             character_chunks.push(CharacterChunk::new(
                 one_line_title,
@@ -1836,33 +2053,7 @@ impl PaneFrame {
             }
         }
         if let Some((subtitle, y)) = &self.subtitle {
-            let width = self
-                .geom
-                .cols
-                .saturating_sub(self.content_offset.left + self.content_offset.right);
-            let mut characters = dimmed_foreground_color(subtitle, self.color);
-            let mut used: usize = characters.iter().map(|c| c.width()).sum();
-            if used > width {
-                used = 0;
-                characters = characters
-                    .into_iter()
-                    .take_while(|c| {
-                        if used + c.width() > width.saturating_sub(1) {
-                            return false;
-                        }
-                        used += c.width();
-                        true
-                    })
-                    .collect();
-                if width > 0 {
-                    characters.extend(dimmed_foreground_color("…", self.color));
-                    used += 1;
-                }
-            }
-            characters.extend(std::iter::repeat_n(
-                EMPTY_TERMINAL_CHARACTER,
-                width.saturating_sub(used),
-            ));
+            let characters = self.subtitle_line(subtitle, self.subtitle_columns());
             character_chunks.push(CharacterChunk::new(
                 characters,
                 self.geom.x + self.content_offset.left,

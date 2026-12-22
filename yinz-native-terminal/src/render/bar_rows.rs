@@ -1,4 +1,4 @@
-//! Where the window draws the rows of a tab bar with cells of its own.
+//! Where the window draws the rows of a bar, or of a pane title, with cells of its own.
 //!
 //! The bar is laid out in rows of the frame, which are usually higher than its own. The window centres
 //! the bar's rows in that height. Beside a notch it spaces them by their own height, not by that
@@ -44,7 +44,7 @@ pub(crate) struct BarPart {
     /// How much is cut off the top of each row, as in [`Band`].
     pub crop: u32,
     /// The window's pixels this part paints, with the padding that continues its colours.
-    span: Range<i32>,
+    pub span: Range<i32>,
     pub regions: Vec<PixelRect>,
 }
 
@@ -52,6 +52,9 @@ pub(crate) struct BarPart {
 pub(crate) struct BarRows {
     /// The window's x of the bar's first cell.
     pub left: i32,
+    /// The window's x where the frame's columns under the bar end. A pane title's last cell can go
+    /// past it.
+    right: i32,
     /// The height of the bar's cells.
     pub cell: u32,
     pub parts: Vec<BarPart>,
@@ -152,8 +155,10 @@ impl BarPlace<'_> {
         .min(self.rows);
         // With nothing of the pane below the band, every row is in it.
         let inside = if edge == end { self.rows } else { inside };
+        let column = |col: usize| self.origin.0 + (col as u32 * self.normal.width) as i32;
         BarRows {
-            left: self.origin.0 + (content.x as u32 * self.normal.width) as i32,
+            left: column(content.x),
+            right: column(content.x + content.cols),
             cell: self.own.height.max(1),
             parts: [
                 self.part(content.y..edge, 0..inside),
@@ -216,6 +221,7 @@ impl BarRows {
             .flat_map(|part| {
                 let left = part.regions.iter().map(|region| region.left).min();
                 let right = part.regions.iter().map(|region| region.right).max();
+                let right = right.map_or(self.right, |right| right.max(self.right));
                 row_places(
                     part.rows.clone(),
                     part.first,
@@ -223,7 +229,7 @@ impl BarRows {
                     part.span.clone(),
                     (
                         (self.left - left.unwrap_or(self.left)).max(0) as u32,
-                        (right.unwrap_or(end) - end).max(0) as u32,
+                        (right - end).max(1 - compact.width as i32),
                     ),
                 )
             })

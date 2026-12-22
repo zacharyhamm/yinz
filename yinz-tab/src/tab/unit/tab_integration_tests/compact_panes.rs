@@ -42,7 +42,8 @@ fn inputs(size: Size) -> PaneGridInputs {
         },
         clip: native_clip(size, None),
         scales: HashMap::from([(PANE, TextScale::COMPACT)]),
-        tab_bars: HashSet::new(),
+        bars: HashSet::new(),
+        title_scale: None,
     }
 }
 
@@ -728,7 +729,7 @@ fn compact_tab_bar_under_a_notch_is_told_the_cutout_in_its_own_cells() {
         });
         inputs.scales = HashMap::from([(PANE, scale)]);
         if places_rows {
-            inputs.tab_bars.insert(PANE);
+            inputs.bars.insert(PANE);
         }
         let mut output = Output::default();
         output.set_pane_grid_inputs(HashMap::from([(CLIENT, inputs)]), true);

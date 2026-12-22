@@ -26,6 +26,9 @@ struct Scene {
     scales: HashMap<PaneId, TextScale>,
     popup: Option<PaneRect>,
     cursor: Option<(PaneId, (usize, usize))>,
+    title_scale: Option<TextScale>,
+    titles: Vec<PaneTitle>,
+    last_titles: Option<TitleRows>,
     links: Rc<RefCell<LinkHandler>>,
     /// When frames are sent and acknowledged.
     now: Instant,
@@ -50,6 +53,9 @@ impl Scene {
             panes,
             popup: None,
             cursor: None,
+            title_scale: None,
+            titles: vec![],
+            last_titles: None,
             links: Rc::new(RefCell::new(LinkHandler::new())),
             now,
             shown_links: HashMap::new(),
@@ -89,7 +95,8 @@ impl Scene {
             metrics: self.state().pane_metrics(),
             clip: native_clip(self.size, self.presentation),
             scales: self.scales.clone(),
-            tab_bars: HashSet::new(),
+            bars: HashSet::new(),
+            title_scale: self.title_scale,
         };
         let sizes = self
             .panes
@@ -120,6 +127,9 @@ impl Scene {
             );
             let chunk = CharacterChunk::new(characters.clone(), origin.0 + x, origin.1 + y);
             output.add_pane_local_content(CLIENT, *id, origin, vec![chunk]);
+        }
+        for title in &self.titles {
+            output.add_pane_title(CLIENT, title.clone());
         }
         if let Some((id, at)) = self.cursor {
             output.set_pane_local_cursor(CLIENT, id, at, "\u{1b}[5 q");
@@ -175,6 +185,7 @@ impl Scene {
         let links = view.links().entries.into_iter();
         self.shown_links
             .extend(links.map(|entry| (entry.id, entry.uri)));
+        self.last_titles = view.title_rows;
         view.pane_grids.unwrap()
     }
 
@@ -642,4 +653,88 @@ fn cells_beyond_compact_need_the_feature_that_carries_them() {
     scene.state().agreement.features |= caps::PANE_TEXT_SCALES;
     assert!(scene.state().accept_metrics(metrics, Some(CELL)));
     assert!(scene.state().cell_density(double).is_some());
+}
+
+/// A title over whole normal cells, in cells half as wide.
+fn title(id: PaneId, x: usize, y: usize, cols: usize, text: &str) -> PaneTitle {
+    let characters = text.chars().map(TerminalCharacter::new).collect();
+    PaneTitle {
+        pane: id,
+        x,
+        y,
+        cols,
+        width: cols * 2,
+        chunk: CharacterChunk::new(characters, 0, 0),
+    }
+}
+
+fn title_texts(titles: &TitleRows) -> Vec<String> {
+    let text = |row: &TitleRow| {
+        row.cells
+            .iter()
+            .map(|cell| cell.text(&row.clusters))
+            .collect()
+    };
+    titles.rows.iter().map(text).collect()
+}
+
+#[test]
+fn pane_titles_are_sent_when_they_change() {
+    let mut scene = two_panes();
+    scene.title_scale = Some(TextScale::COMPACT);
+    scene.titles = vec![
+        title(pane(1), 0, 0, 4, "one"),
+        title(pane(2), 4, 0, 4, "two界"),
+    ];
+    scene.frame(&[]);
+    let sent = scene.last_titles.take().unwrap();
+    assert_eq!((sent.normal, sent.cell), ((8, 16), (4, 8)));
+    assert_eq!(title_texts(&sent), ["one     ", "two界    "]);
+    assert_eq!((sent.rows[1].pane, sent.rows[1].x), (1, 4));
+
+    // The window keeps them.
+    scene.frame(&[]);
+    assert_eq!(scene.last_titles, None);
+
+    // The cells of the other title stay out of the record.
+    scene.titles[1] = title(pane(2), 4, 0, 4, "2");
+    let output = scene.output(&[]);
+    assert!(output.pane_grids_differ(CLIENT, scene.state()));
+    scene.serialize(output);
+    let sent = scene.last_titles.take().unwrap();
+    assert_eq!(title_texts(&sent), ["", "2       "]);
+
+    // A repaint starts over.
+    scene.state().force_repaint();
+    scene.frame(&[]);
+    let sent = scene.last_titles.take().unwrap();
+    assert_eq!(title_texts(&sent), ["one     ", "2       "]);
+
+    // Normal text again: the record drops them all, once.
+    scene.title_scale = None;
+    scene.titles.clear();
+    scene.frame(&[]);
+    assert_eq!(scene.last_titles.take().unwrap().rows, []);
+    scene.frame(&[]);
+    assert_eq!(scene.last_titles, None);
+}
+
+#[test]
+fn pane_titles_that_the_window_cuts_off_stay_with_the_frame() {
+    let mut scene = two_panes();
+    scene.title_scale = Some(TextScale::COMPACT);
+    scene.titles = vec![
+        title(pane(1), 0, 0, 4, "one"),
+        title(pane(2), 4, 0, 4, "two"),
+        // Laid out before the window measured its cells again.
+        PaneTitle {
+            width: 5,
+            ..title(pane(2), 4, 1, 4, "old")
+        },
+        title(pane(3), 0, 1, 4, "gone"),
+    ];
+    scene.size.cols = 7;
+    scene.frame(&[]);
+    let sent = scene.last_titles.take().unwrap();
+    assert_eq!(title_texts(&sent), ["one     "]);
 }

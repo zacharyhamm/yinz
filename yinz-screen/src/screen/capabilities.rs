@@ -590,8 +590,14 @@ impl Screen {
     /// A client that is missing here gets the normal grid in every pane.
     pub(super) fn pane_grid_inputs(&self) -> HashMap<ClientId, PaneGridInputs> {
         let defaults = self.core.default_text_scales();
-        let tab_bars = self.core.tab_bars();
-        let tab_bar_size_is_set = self.core.tab_bar_size_is_set();
+        let bars = self.core.bars();
+        let tab_bar_scale = self.core.tab_bar_scale();
+        // The bars without a size of their own take that of the tab bar.
+        let followers: Vec<_> = bars
+            .iter()
+            .copied()
+            .filter(|bar| !self.core.bar_size_is_set(*bar))
+            .collect();
         self.core
             .native_render_clients
             .iter()
@@ -602,10 +608,7 @@ impl Screen {
                 }
                 let size = *self.core.client_sizes.get(client)?;
                 let presentation = self.core.client_presentations.get(client).map(|(_, p)| *p);
-                let tab_bars = match state.agreement.features & caps::COMPACT_TAB_BAR {
-                    0 => HashSet::new(),
-                    _ => tab_bars.clone(),
-                };
+                let places_bars = state.agreement.features & caps::COMPACT_TAB_BAR != 0;
                 Some((
                     *client,
                     PaneGridInputs {
@@ -615,10 +618,10 @@ impl Screen {
                             .iter()
                             .map(|(pane, scale)| (*pane, *scale))
                             .chain(
-                                tab_bars
+                                followers
                                     .iter()
-                                    .filter(|_| !tab_bar_size_is_set)
-                                    .map(|pane| (*pane, TextScale::COMPACT)),
+                                    .filter(|_| places_bars)
+                                    .map(|pane| (*pane, tab_bar_scale)),
                             )
                             // A choice replaces the default, also when it is for normal text.
                             .chain(state.text_sizes())
@@ -626,7 +629,15 @@ impl Screen {
                             .into_iter()
                             .filter(|(_, scale)| *scale != TextScale::NORMAL)
                             .collect(),
-                        tab_bars,
+                        bars: if places_bars {
+                            bars.clone()
+                        } else {
+                            HashSet::new()
+                        },
+                        title_scale: Some(tab_bar_scale).filter(|scale| {
+                            *scale != TextScale::NORMAL
+                                && state.agreement.features & caps::PANE_TITLES != 0
+                        }),
                     },
                 ))
             })

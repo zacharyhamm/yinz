@@ -25,6 +25,9 @@ pub const COMPACT_TAB_BAR: u32 = 1024;
 /// With `PANE_GRIDS`: the server steps a pane through every `structured_render::TextScale`. A
 /// server without it knows compact and normal text alone, and rejects a request for a step.
 pub const PANE_TEXT_SCALES: u32 = 2048;
+/// With `PANE_GRIDS`: the window draws pane titles from `structured_render::TitleRows`, in cells
+/// of the tab bar's text size.
+pub const PANE_TITLES: u32 = 4096;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -35,7 +38,7 @@ pub const CHUNKED: u32 = 4;
 const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
 const PRODUCED: u32 =
     LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT | DISPLAY_CUTOUT_ROWS;
-const READABLE: u32 = PRODUCED | PANE_GRIDS | COMPACT_TAB_BAR | PANE_TEXT_SCALES;
+const READABLE: u32 = PRODUCED | PANE_GRIDS | COMPACT_TAB_BAR | PANE_TEXT_SCALES | PANE_TITLES;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -143,7 +146,7 @@ impl Offer {
             features &= !(PANE_ASSOCIATIONS | PANE_GRIDS);
         }
         if features & PANE_GRIDS == 0 {
-            features &= !(COMPACT_TAB_BAR | PANE_TEXT_SCALES);
+            features &= !(COMPACT_TAB_BAR | PANE_TEXT_SCALES | PANE_TITLES);
         }
         let mut media = if features & (KITTY | SIXEL) != 0 {
             INLINE

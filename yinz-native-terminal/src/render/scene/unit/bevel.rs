@@ -207,7 +207,7 @@ fn only_rows_that_continue_into_margins_are_placed() {
             .into_iter()
             .map(|place| {
                 assert_eq!(place.cell, place.row as i32 * height);
-                assert_eq!((place.left, place.right), (left, right));
+                assert_eq!((place.left, place.right), (left, right as i32));
                 (place.row, place.span)
             })
             .collect()

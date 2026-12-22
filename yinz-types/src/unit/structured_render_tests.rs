@@ -2302,3 +2302,122 @@ fn button_marks_round_trip_beside_the_other_attributes() {
     }
     assert_eq!(seen.len(), 7);
 }
+
+mod title_rows {
+    use super::*;
+
+    fn geometry() -> GeometryRecord {
+        GeometryRecord {
+            panes: vec![
+                PaneRect {
+                    cols: 20,
+                    rows: 4,
+                    ..Default::default()
+                },
+                PaneRect {
+                    x: 2,
+                    y: 2,
+                    cols: 4,
+                    rows: 1,
+                    flags: PANE_POPUP,
+                    ..Default::default()
+                },
+            ],
+        }
+    }
+
+    fn titles() -> TitleRows {
+        let mut clusters = ClusterInterner::default();
+        let mut cells = vec![WireCell::BLANK; 20];
+        cells[0].ch = 't' as u32;
+        cells[1].ch = clusters.intern("e\u{301}").unwrap();
+        TitleRows {
+            scale: TextScale::COMPACT,
+            normal: (10, 20),
+            cell: (8, 16),
+            rows: vec![TitleRow {
+                pane: 0,
+                x: 1,
+                y: 1,
+                cols: 16,
+                width: 20,
+                cells,
+                clusters: clusters.take(),
+            }],
+        }
+    }
+
+    fn frame(titles: &TitleRows) -> Vec<u8> {
+        let mut builder = FrameBuilder::new(20, 4, 1);
+        builder.push_geometry(&geometry());
+        let mut bytes = builder.finish();
+        assert!(titles.append(&mut bytes));
+        bytes
+    }
+
+    #[test]
+    fn titles_round_trip_and_leave_out_what_the_window_has() {
+        let all = titles();
+        let bytes = frame(&all);
+        assert_eq!(decode(&bytes).unwrap().title_rows, Some(all.clone()));
+
+        // Two rows of these cells would fit in the frame's row. A title still has one.
+        let mut half = all.clone();
+        (half.scale, half.cell) = (TextScale::from_percent(50).unwrap(), (5, 10));
+        half.rows[0].width = 32;
+        half.rows[0].cells.resize(32, WireCell::BLANK);
+        assert_eq!(decode(&frame(&half)).unwrap().title_rows, Some(half));
+
+        let mut next = all.clone();
+        next.rows.push(TitleRow {
+            y: 2,
+            ..all.rows[0].clone()
+        });
+        let delta = next.since(&all);
+        assert!(delta.rows[0].cells.is_empty() && !delta.rows[1].cells.is_empty());
+        let received = decode(&frame(&delta)).unwrap().title_rows.unwrap();
+        assert_eq!(received.clone().complete(Some(&all)), Some(next.clone()));
+        // The window has nothing to complete these from.
+        assert_eq!(received.clone().complete(None), None);
+        let other_cells = TitleRows {
+            cell: (9, 18),
+            ..all.clone()
+        };
+        assert_eq!(received.complete(Some(&other_cells)), None);
+        // Cells of another size are all new.
+        assert_eq!(next.since(&other_cells), next);
+    }
+
+    #[test]
+    fn titles_that_do_not_fit_the_frame_are_rejected() {
+        type Change = fn(&mut TitleRows);
+        let changes: [(&str, Change); 9] = [
+            ("unknown pane", |t| t.rows[0].pane = 2),
+            ("popup", |t| t.rows[0].pane = 1),
+            ("below the frame", |t| t.rows[0].y = 4),
+            ("past the right edge", |t| t.rows[0].x = 5),
+            ("overflowing", |t| t.rows[0].x = u16::MAX),
+            ("other width", |t| t.cell = (9, 16)),
+            ("cell without a size", |t| t.cell = (0, 0)),
+            ("unknown cluster", |t| {
+                t.rows[0].clusters = Default::default()
+            }),
+            ("link", |t| t.rows[0].cells[3].link = 1),
+        ];
+        for (what, change) in changes {
+            let mut titles = titles();
+            change(&mut titles);
+            assert!(decode(&frame(&titles)).is_err(), "{what}");
+        }
+        // Cut short anywhere, the record does not decode.
+        let bytes = {
+            let mut builder = FrameBuilder::new(0, 0, 0);
+            builder.push_title_rows(&titles());
+            builder.graphics[GRAPHICS_RECORD_HEADER_LEN..].to_vec()
+        };
+        let whole = (0..bytes.len())
+            .filter(|len| super::super::TitleRows::decode(&bytes[..*len]).is_some())
+            .count();
+        assert!(whole <= 3, "only the padding can be missing");
+    }
+}
