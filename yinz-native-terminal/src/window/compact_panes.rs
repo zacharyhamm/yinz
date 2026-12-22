@@ -208,6 +208,9 @@ impl App {
     pub(super) fn refresh_pane_surfaces(
         &mut self,
         preedit: Option<&Preedit>,
+        window: (u32, u32),
+        origin: (i32, i32),
+        band: Option<Band>,
         now: Instant,
     ) -> Vec<(u64, HeldOut)> {
         self.sync_pane_surfaces();
@@ -233,7 +236,17 @@ impl App {
         let cursor_surface = self.cursor_surface().map(PaneSurface::id);
         let cursor = self.cursor_options();
         let transparency = self.effective_transparency();
+        let depth = self.settings.button_depth_enabled();
         let contrast = self.settings.minimum_contrast_ratio();
+        let mut places: Vec<_> = areas
+            .iter()
+            .filter_map(|(id, _, held)| {
+                let surface = self.surface(*id)?;
+                let bar = self.bar_rows(surface, held, window, origin, band)?;
+                let compact = self.compact.cache.get()?.metrics();
+                Some((*id, bar.places(surface.state().size().cols, compact)))
+            })
+            .collect();
         for surface in self.state.pane_surfaces_mut() {
             let id = surface.id();
             let damage = surface.take_damage();
@@ -248,6 +261,9 @@ impl App {
             scene.mark(&damage);
             scene.set_transparency(transparency);
             scene.set_contrast(contrast);
+            let places = places.iter_mut().find(|(at, _)| *at == id);
+            let places = places.map(|(_, places)| std::mem::take(places));
+            scene.set_buttons(depth.then(|| places.unwrap_or_default()));
             scene.set_selection(
                 self.compact
                     .selection
@@ -338,15 +354,24 @@ impl App {
                 let area = held.content.pixels(normal);
                 let size = surface.state().size();
                 if let Some(bar) = self.bar_rows(surface, held, window, origin, band) {
-                    return Some(PaneLayer {
-                        rows: scene.rows(),
-                        fill: bar.fill(
+                    let mut fill = bar.fill(
+                        surface.state(),
+                        &self.paints,
+                        compact,
+                        self.effective_transparency(),
+                        window.0,
+                    );
+                    if self.settings.button_depth_enabled() {
+                        fill.extend(crate::render::scene::placed_edges(
                             surface.state(),
                             &self.paints,
                             compact,
-                            self.effective_transparency(),
-                            window.0,
-                        ),
+                            &bar.places(size.cols, compact),
+                        ));
+                    }
+                    return Some(PaneLayer {
+                        rows: scene.rows(),
+                        fill,
                         origin: (area.left, area.top),
                         regions: vec![],
                         bar: Some(bar),

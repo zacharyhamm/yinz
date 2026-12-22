@@ -4,6 +4,7 @@ use std::ops::Range;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use yinz_bus::command_palette::{HistoryEvent, HistoryHeader};
 use yinz_tile_markdown::{self as md, MdBlock, MdLine, MdStyle, Options};
+use yinz_types::structured_render::ButtonCell;
 
 struct Document {
     blocks: Vec<MdBlock>,
@@ -1433,14 +1434,17 @@ pub(super) fn chunks(
                         } else {
                             (declaration.base, declaration.background)
                         };
-                        chars.push(TerminalCharacter::new_styled(
-                            c,
-                            RESET_STYLES
-                                .foreground(Some(foreground.into()))
-                                .background(Some(background.into()))
-                                .bold(Some(AnsiCode::On))
-                                .into(),
-                        ));
+                        let mut styles = RESET_STYLES
+                            .foreground(Some(foreground.into()))
+                            .background(Some(background.into()))
+                            .bold(Some(AnsiCode::On));
+                        // The right arrow is beside the button's face.
+                        styles.button =
+                            (!arrows || x + 1 != widget.rect.cols).then_some(ButtonCell {
+                                pressed: widget.focused,
+                                ..Default::default()
+                            });
+                        chars.push(TerminalCharacter::new_styled(c, styles.into()));
                         column += c.width().unwrap_or(0);
                         continue;
                     }

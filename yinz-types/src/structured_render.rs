@@ -91,6 +91,9 @@ pub const ATTR_GROUP_CONTINUE: u16 = 1 << 11;
 /// see-through background (native `opacity_mode "background"`) treats the cell like
 /// one with [`WireColor::Default`]. Receivers that ignore the bit draw it solid.
 pub const ATTR_THEME_BACKGROUND: u16 = 1 << 12;
+/// The three bits of a cell's [`ButtonCell`]. Receivers that ignore them draw the cell flat.
+const BUTTON_SHIFT: u32 = 13;
+const BUTTON_MASK: u16 = 0b111 << BUTTON_SHIFT;
 pub const UNDERLINE_SHIFT: u32 = 8;
 const UNDERLINE_MASK: u16 = 0b111 << UNDERLINE_SHIFT;
 
@@ -107,6 +110,43 @@ pub const CURSOR_SHAPE_BEAM: u8 = 2;
 pub const CURSOR_SHAPE_DEFAULT: u8 = 3;
 const CURSOR_SHAPE_MASK: u8 = 0b0111_1111;
 pub const CURSOR_BLINKING: u8 = 1 << 7;
+
+/// Marks a cell as part of a button's face, so that a native window can draw the button's edges.
+/// A button is every touching cell of a row with the same mark, and the `joined` rows below it.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct ButtonCell {
+    /// The button looks pressed in instead of raised.
+    pub pressed: bool,
+    /// Differs between two buttons that touch in a row. Not kept for a pressed, joined cell,
+    /// whose neighbors are raised.
+    pub alternate: bool,
+    /// The cell continues the button in the row above.
+    pub joined: bool,
+}
+
+impl ButtonCell {
+    /// The mark's bits in [`WireCell::attrs`], which are never zero.
+    pub fn attrs(self) -> u16 {
+        let bits = match (self.pressed, self.joined) {
+            (false, false) => 1 + u16::from(self.alternate),
+            (true, false) => 3 + u16::from(self.alternate),
+            (false, true) => 5 + u16::from(self.alternate),
+            (true, true) => 7,
+        };
+        bits << BUTTON_SHIFT
+    }
+
+    fn from_attrs(attrs: u16) -> Option<Self> {
+        let bits = (attrs & BUTTON_MASK) >> BUTTON_SHIFT;
+        (bits != 0).then_some(Self {
+            pressed: matches!(bits, 3 | 4 | 7),
+            alternate: matches!(bits, 2 | 4 | 6),
+            joined: bits >= 5,
+        })
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -150,6 +190,11 @@ impl WireCell {
         } else {
             None
         }
+    }
+
+    /// The button this cell is part of.
+    pub fn button(&self) -> Option<ButtonCell> {
+        ButtonCell::from_attrs(self.attrs)
     }
 
     pub fn is_group_continuation(&self) -> bool {

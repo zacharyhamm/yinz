@@ -7,8 +7,8 @@ use crate::input::links::LinkRun;
 use crate::render::atlas::GlyphCache;
 use crate::render::scene::SceneInputs;
 use crate::render::scene::{
-    self, CursorOptions, HeldOut, ImageKey, ImageQuad, PixelRect, Rect, RowContext, RowScene,
-    RowScratch, Transparency, UnderlineSpan,
+    self, CursorOptions, HeldOut, ImageKey, ImageQuad, PixelRect, Rect, RowContext, RowPlace,
+    RowScene, RowScratch, Transparency, UnderlineSpan,
 };
 use crate::text::font::CellMetrics;
 use std::time::Instant;
@@ -40,6 +40,7 @@ pub struct RetainedScene {
     held: Vec<HeldOut>,
     held_changed: bool,
     selection: Option<Selection>,
+    buttons: Option<Vec<RowPlace>>,
     generation: u64,
     scratch: RowScratch,
     rebuilt_everything: bool,
@@ -76,6 +77,7 @@ impl RetainedScene {
             held: Vec::new(),
             held_changed: false,
             selection: None,
+            buttons: None,
             generation: 0,
             scratch: RowScratch::default(),
             rebuilt_everything: true,
@@ -163,6 +165,28 @@ impl RetainedScene {
             self.mark_row(row);
         }
         self.selection = selection;
+    }
+
+    /// Sets whether buttons get edges, and where the rows are that the window places itself.
+    pub fn set_buttons(&mut self, buttons: Option<Vec<RowPlace>>) {
+        if buttons == self.buttons {
+            return;
+        }
+        match (&self.buttons, &buttons) {
+            (Some(before), Some(after)) => {
+                let rows: Vec<usize> = before
+                    .iter()
+                    .filter(|place| !after.contains(place))
+                    .chain(after.iter().filter(|place| !before.contains(place)))
+                    .map(|place| place.row)
+                    .collect();
+                for row in rows {
+                    self.mark_row(row);
+                }
+            },
+            _ => self.everything = true,
+        }
+        self.buttons = buttons;
     }
 
     pub fn resident_images(&self) -> &[ImageKey] {
@@ -272,7 +296,8 @@ impl RetainedScene {
             .with_transparency(self.transparency)
             .with_contrast(&self.contrast)
             .with_held_out(&self.held)
-            .with_selection(self.selection.as_ref());
+            .with_selection(self.selection.as_ref())
+            .with_buttons(self.buttons.as_deref());
         let (width, height) = (context.width(), context.height());
         if self.generation != cache.generation()
             || self.rows.len() != context.size.rows
@@ -310,6 +335,15 @@ impl RetainedScene {
             self.held_images = held_images(&self.images, &self.held, context.metrics);
             self.replaced_images = true;
             self.held_changed = false;
+        }
+
+        if self.buttons.is_some() && !self.everything {
+            // Whether a button has a bottom edge depends on the row below it.
+            for row in 1..self.rows.len() {
+                if self.dirty[row] && !self.dirty[row - 1] && scene::has_buttons(state, row - 1) {
+                    self.dirty[row - 1] = true;
+                }
+            }
         }
 
         self.rebuilt_rows.clear();

@@ -8,6 +8,7 @@ use unicode_width::UnicodeWidthStr;
 use vte::ParamsIter;
 use yinz_types::data::PaletteColor;
 use yinz_types::input::command::RunCommand;
+use yinz_types::structured_render::ButtonCell;
 use yinz_types::style::Style;
 use yinz_types::style::StyleDeclaration;
 
@@ -53,6 +54,7 @@ pub const RESET_STYLES: CharacterStyles = CharacterStyles {
     dim: Some(AnsiCode::Reset),
     italic: Some(AnsiCode::Reset),
     link_anchor: Some(LinkAnchor::End),
+    button: None,
     styled_underlines_enabled: false,
 };
 
@@ -72,6 +74,7 @@ pub const DEFAULT_STYLES: CharacterStyles = CharacterStyles {
     dim: None,
     italic: None,
     link_anchor: None,
+    button: None,
     styled_underlines_enabled: false,
 };
 
@@ -256,6 +259,9 @@ pub struct CharacterStyles {
     pub dim: Option<AnsiCode>,
     pub italic: Option<AnsiCode>,
     pub link_anchor: Option<LinkAnchor>,
+    /// The button this character is part of. Only native windows show it.
+    #[serde(default)]
+    pub button: Option<ButtonCell>,
     pub styled_underlines_enabled: bool,
 }
 
@@ -274,6 +280,7 @@ impl PartialEq for CharacterStyles {
             && self.dim == other.dim
             && self.italic == other.italic
             && self.link_anchor == other.link_anchor
+            && self.button == other.button
     }
 }
 
@@ -348,6 +355,7 @@ impl CharacterStyles {
         self.dim = None;
         self.italic = None;
         self.link_anchor = None;
+        self.button = None;
     }
     pub fn update_and_return_diff(
         &mut self,
@@ -449,7 +457,7 @@ impl CharacterStyles {
         self.reverse = Some(AnsiCode::Reset);
         self.hidden = Some(AnsiCode::Reset);
         self.strike = Some(AnsiCode::Reset);
-        // Deliberately don't end link anchor
+        // Deliberately don't end link anchor or button
     }
     pub fn add_style_from_ansi_params(&mut self, params: &mut ParamsIter) {
         while let Some(param) = params.next() {

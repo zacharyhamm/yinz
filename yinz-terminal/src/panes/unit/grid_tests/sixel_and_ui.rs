@@ -1463,3 +1463,58 @@ fn a_replayed_render_repeats_only_the_lines_the_last_render_read() {
     feed_bytes(&mut grid, b"\x1b[?2026l");
     assert!(rows(&mut grid).contains(&7));
 }
+
+fn button_marks(grid: &Grid) -> Vec<Option<(bool, bool, bool)>> {
+    grid.viewport[0]
+        .columns
+        .iter()
+        .map(|character| {
+            let button = character.styles.button?;
+            Some((button.pressed, button.alternate, button.joined))
+        })
+        .collect()
+}
+
+#[test]
+fn button_mark_outlasts_style_resets_and_ends_explicitly() {
+    let grid = create_grid_with_content("a\x1b[=1;0mb\x1b[0mc\x1b[=2;1md\x1b[=0me");
+    assert_eq!(
+        button_marks(&grid),
+        [
+            None,
+            Some((false, false, false)),
+            Some((false, false, false)),
+            // It touches the button before it.
+            Some((true, true, true)),
+            None
+        ]
+    );
+    let grid = create_grid_with_content("\x1b[=1ma\x1bcb");
+    assert_eq!(button_marks(&grid), [None]);
+}
+
+#[test]
+fn ribbon_components_are_buttons_without_their_right_arrow() {
+    let ribbons = |arrows, texts: &[&str]| {
+        let mut grid = create_grid_with_content("");
+        for text in texts {
+            crate::ui::components::UiComponentParser::new(&mut grid, Style::default(), arrows)
+                .parse(format!("ribbon;{text}").into_bytes())
+                .unwrap();
+        }
+        button_marks(&grid)
+    };
+    let raised = Some((false, false, false));
+    assert_eq!(
+        ribbons(true, &["65"]),
+        [raised, raised, raised, raised, None]
+    );
+    assert_eq!(ribbons(false, &["x65"]), [Some((true, false, false)); 3]);
+    assert_eq!(ribbons(false, &["d65"]), [raised; 3]);
+    // Without arrows, ribbons touch.
+    let next = Some((false, true, false));
+    assert_eq!(
+        ribbons(false, &["65", "66", "67"]),
+        [[raised; 3], [next; 3], [raised; 3]].concat()
+    );
+}

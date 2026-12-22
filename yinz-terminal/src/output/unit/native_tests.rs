@@ -1,7 +1,7 @@
 use super::super::native::ShiftLinks;
 use super::super::*;
 use yinz_types::structured_render::{
-    decode, WireCell, WireColor, ATTR_BOLD, ATTR_THEME_BACKGROUND,
+    decode, ButtonCell, WireCell, WireColor, ATTR_BOLD, ATTR_THEME_BACKGROUND,
 };
 
 fn set_image_pane(output: &mut Output, client: ClientId, pane: PaneId, cols: u16, rows: u16) {
@@ -1039,6 +1039,29 @@ fn native_row(cells: Vec<TerminalCharacter>, size: Size) -> (Vec<WireCell>, Vec<
         })
         .collect();
     (row, texts)
+}
+
+#[test]
+fn button_marks_reach_native_cells_and_never_ansi_output() {
+    let mark = ButtonCell {
+        pressed: true,
+        ..Default::default()
+    };
+    let plain = grid_cells("ab");
+    let mut marked = plain.clone();
+    marked[0].styles.update(|styles| styles.button = Some(mark));
+    let (row, _) = native_row(marked.clone(), WIDE);
+    assert_eq!((row[0].button(), row[1].button()), (Some(mark), None));
+
+    let ansi = |cells: Vec<TerminalCharacter>| {
+        let client = ClientId::new(1);
+        let mut output = Output::default();
+        output
+            .client_character_chunks
+            .insert(client, vec![CharacterChunk::new(cells, 0, 0)]);
+        output.serialize().unwrap()
+    };
+    assert_eq!(ansi(marked), ansi(plain));
 }
 
 const FAMILY: &str = "\u{1F469}\u{200D}\u{1F467}";

@@ -17,6 +17,7 @@ use yinz_plugin_sdk::{
         internal_ids::{PluginId, TabNumber, TabPosition},
         multiplayer::ColorSlot,
         tab_bar::cell_width,
+        ui_components::mark_button,
     },
     ui::{serialize_text, Text},
     Capabilities, Event, Host, PipeMessage, Plugin, PluginCommand,
@@ -146,10 +147,18 @@ pub(super) fn edge(mode: &ModeInfo) -> &'static str {
     }
 }
 
-fn tile(mode: &ModeInfo, body: Run, background: PaletteColor, edge_attrs: &[u8]) -> Run {
+/// A button between its two arrows. Everything before the right arrow is its face.
+fn tile(
+    mode: &ModeInfo,
+    body: Run,
+    background: PaletteColor,
+    edge_attrs: &[u8],
+    pressed: bool,
+) -> Run {
     let outer = mode.style.colors.text_unselected.background;
     let mut run = paint(edge(mode), Some(outer), background, edge_attrs);
     run.append(body);
+    run.text = mark_button(&run.text, pressed, false);
     run.append(paint(edge(mode), Some(background), outer, edge_attrs));
     run
 }
@@ -171,6 +180,7 @@ fn ribbon(mode: &ModeInfo, label: &str, selected: bool) -> Run {
         ),
         palette.background,
         &[1],
+        selected,
     )
 }
 
@@ -346,7 +356,7 @@ fn tab(mode: &ModeInfo, tab: &TabInfo, alternate: bool, title_budget: usize, col
     }
     let mut body = paint(&format!(" {title}{flags} "), Some(fg), bg, &attrs);
     body.append(players);
-    tile(mode, body, bg, &[])
+    tile(mode, body, bg, &[], tab.active && !dim)
 }
 
 pub(super) fn marker_label(count: usize, left: bool) -> String {
@@ -519,10 +529,11 @@ fn right_hints(
         if cell_width(&name) + 2 * cell_width(edge(mode)) <= cols - right.width {
             let colors = mode.style.colors;
             let locked = mode.mode == InputMode::Locked;
-            let palette = if locked || active.is_swap_layout_dirty {
-                colors.ribbon_unselected
-            } else {
+            let selected = !locked && !active.is_swap_layout_dirty;
+            let palette = if selected {
                 colors.ribbon_selected
+            } else {
+                colors.ribbon_unselected
             };
             let body = paint(
                 &name,
@@ -530,7 +541,7 @@ fn right_hints(
                 palette.background,
                 if locked { &[3] } else { &[1] },
             );
-            right.append(tile(mode, body, palette.background, &[]));
+            right.append(tile(mode, body, palette.background, &[], selected));
         }
     }
     right
@@ -705,7 +716,7 @@ pub fn render_bar(
                 bg,
                 if dimmed(mode) { &[3] } else { &[1] },
             );
-            tile(mode, body, bg, &[])
+            tile(mode, body, bg, &[], false)
         };
         if markers && visible.start > 0 {
             row.target(

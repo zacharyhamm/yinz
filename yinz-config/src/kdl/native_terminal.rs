@@ -256,7 +256,7 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
         }
         if matches!(
             name,
-            "cursor_trail" | "cursor_unfocused_hollow" | "smooth_scrolling"
+            "cursor_trail" | "cursor_unfocused_hollow" | "smooth_scrolling" | "button_depth"
         ) && (value.as_bool().is_none()
             || node.ty().is_some()
             || node.entries()[0].ty().is_some())

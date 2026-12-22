@@ -815,6 +815,9 @@ background_opacity "85%"
 //     // while the window is not focused (the default). false keeps the
 //     // configured cursor_style and cursor_blink while unfocused.
 //     cursor_unfocused_hollow true
+//     // Whether tabs, key hints and pane titles get light and dark edges in the
+//     // theme's colors, like 3D buttons (the default).
+//     button_depth true
 // }
 
 // Enable or disable writing of session metadata to disk (if disabled, other sessions might not know

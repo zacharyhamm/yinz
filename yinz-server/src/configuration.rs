@@ -152,6 +152,10 @@ fn changed_saved_terminal_settings(
         .smooth_scrolling
         .filter(|value| *value != current.smooth_scrolling_enabled())
         .map(|_| "smooth_scrolling");
+    let button_depth = requested
+        .button_depth
+        .filter(|value| *value != current.button_depth_enabled())
+        .map(|_| "button_depth");
     let scroll_animation_duration = requested
         .scroll_animation_duration
         .filter(|value| *value != current.scroll_animation_duration_ms())
@@ -178,6 +182,7 @@ fn changed_saved_terminal_settings(
     .chain(cursor_unfocused_hollow)
     .chain(smooth_scrolling)
     .chain(scroll_animation_duration)
+    .chain(button_depth)
 }
 
 struct SavedTerminalReconfigure {
@@ -201,6 +206,7 @@ impl SavedTerminalReconfigure {
             requested
                 .scroll_animation_duration
                 .map(|_| "scroll_animation_duration"),
+            requested.button_depth.map(|_| "button_depth"),
         ];
         let saved_changes = if names.iter().any(Option::is_some) {
             let (file, dir, search) = with_session(session_data, |session| {
@@ -1856,7 +1862,8 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         notch_height, minimum_contrast, opacity,
         opacity_mode, blur, startup_mode, initial_columns, initial_rows, cursor_style,
         macos_option_as_alt, cursor_blink, cursor_trail, cursor_unfocused_hollow,
-        smooth_scrolling, scroll_animation_duration, open_links, middle_click_paste,
+        smooth_scrolling, scroll_animation_duration, button_depth, open_links,
+        middle_click_paste,
         clipboard_publisher, remote_transport,
     });
     fields!(web: WebConfig {

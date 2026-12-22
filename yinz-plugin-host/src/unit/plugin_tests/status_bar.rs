@@ -647,7 +647,8 @@ fn status_row_cells(mode: &ModeInfo, row: &str, cols: usize) -> (StatusCells, bo
     // A full row can leave the cursor one column past the edge.
     parser.advance(&mut grid, b"\r");
     let wrapped = grid.cursor_coordinates().unwrap().1 != 0;
-    (grid.as_character_lines().remove(0), wrapped)
+    let mut lines = super::runtime_parity::without_buttons(grid.as_character_lines());
+    (lines.remove(0), wrapped)
 }
 
 fn status_cell_text(cells: &StatusCells) -> String {
@@ -1503,7 +1504,7 @@ impl Replay {
                 false,
             );
             vte::Parser::new().advance(&mut grid, text.as_bytes());
-            grid.as_character_lines()
+            super::runtime_parity::without_buttons(grid.as_character_lines())
         };
         let left = cells(expected);
         let right = cells(&actual);

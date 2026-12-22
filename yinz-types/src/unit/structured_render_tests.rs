@@ -2004,3 +2004,30 @@ mod compact_panes {
         assert_eq!((local(stale), project(stale)), (None, None));
     }
 }
+
+#[test]
+fn button_marks_round_trip_beside_the_other_attributes() {
+    let others = !BUTTON_MASK;
+    let mut seen = std::collections::HashSet::new();
+    for bits in 0..8 {
+        let mark = ButtonCell {
+            pressed: bits & 1 != 0,
+            alternate: bits & 2 != 0,
+            joined: bits & 4 != 0,
+        };
+        assert_eq!(mark.attrs() & others, 0);
+        let mut cell = cell('a');
+        cell.attrs = others;
+        assert_eq!(cell.button(), None);
+        cell.attrs |= mark.attrs();
+        // A pressed, joined cell does not tell its neighbors apart.
+        let expected = ButtonCell {
+            alternate: mark.alternate && !(mark.pressed && mark.joined),
+            ..mark
+        };
+        assert_eq!(cell.button(), Some(expected));
+        assert!(cell.is_group_continuation() && cell.has(ATTR_THEME_BACKGROUND));
+        seen.insert(mark.attrs());
+    }
+    assert_eq!(seen.len(), 7);
+}

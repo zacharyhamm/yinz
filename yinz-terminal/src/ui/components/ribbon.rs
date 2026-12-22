@@ -2,6 +2,7 @@ use super::{text::stringify_text, Coordinates, Text};
 use crate::panes::terminal_character::{AnsiCode, CharacterStyles, RESET_STYLES};
 use yinz_types::data::PaletteColor;
 use yinz_types::style::Style;
+use yinz_types::ui_components::mark_button;
 
 static ARROW_SEPARATOR: &str = "";
 
@@ -41,12 +42,13 @@ pub fn ribbon(
             .map(|c| c.to_string())
             .unwrap_or_default();
         stringified.push_str(&format!(
-            "{}{}{}{} {} {}{}{}",
+            "{}{}{}{}{}",
             RESET_STYLES,
-            first_arrow_styles,
-            arrow,
-            text_style,
-            text,
+            mark_button(
+                &format!("{first_arrow_styles}{arrow}{text_style} {text} "),
+                false,
+                false
+            ),
             last_arrow_styles,
             arrow,
             RESET_STYLES
@@ -82,12 +84,13 @@ pub fn ribbon(
         .map(|c| c.to_string())
         .unwrap_or_default();
     stringified.push_str(&format!(
-        "{}{}{}{} {} {}{}{}",
+        "{}{}{}{}{}",
         RESET_STYLES,
-        first_arrow_styles,
-        arrow,
-        text_style,
-        text,
+        mark_button(
+            &format!("{first_arrow_styles}{arrow}{text_style} {text} "),
+            content.selected,
+            false
+        ),
         last_arrow_styles,
         arrow,
         RESET_STYLES

@@ -268,7 +268,8 @@ impl Replay {
         {
             let original =
                 super::runtime_parity::cells(recorded.as_str().unwrap(), rows, cols, &self.mode);
-            assert_eq!(cells[..rows], original, "{:?}", self.mode.mode);
+            let shown = super::runtime_parity::without_buttons(cells[..rows].to_vec());
+            assert_eq!(shown, original, "{:?}", self.mode.mode);
         }
         if !self.tooltip && !self.feedback {
             let expected = render_bar(

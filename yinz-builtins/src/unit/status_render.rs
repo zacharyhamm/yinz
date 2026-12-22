@@ -112,3 +112,55 @@ fn clipped_lines_keep_styles_and_whole_characters_within_both_widths() {
     assert_eq!(heart.clone().clip(1).ansi, "");
     assert_eq!(heart.clone().clip(2).ansi, heart.ansi);
 }
+
+#[test]
+fn mode_tiles_are_buttons_and_the_current_mode_looks_pressed() {
+    let bind = |key: &str, mode| {
+        (
+            key.parse().unwrap(),
+            vec![Action::SwitchToMode { input_mode: mode }],
+        )
+    };
+    for arrows in [false, true] {
+        let mut mode = ModeInfo {
+            mode: InputMode::Pane,
+            keybinds: vec![(
+                InputMode::Pane,
+                vec![
+                    bind("Ctrl p", InputMode::Normal),
+                    bind("Ctrl t", InputMode::Tab),
+                ],
+            )],
+            ..ModeInfo::default()
+        };
+        mode.capabilities.arrow_fonts = !arrows;
+        let snapshot = StatusSnapshot {
+            mode_info: &mode,
+            tabs: &[],
+            classic: true,
+            hint_revealed: false,
+            tip_name: "quicknav",
+            counts: AgentCounts::default(),
+            time: "00:00",
+            date: "Mon",
+            usage: None,
+            usage_stale: false,
+            copied: None,
+            clipboard_failure: false,
+            new_pane_hovered: false,
+            floating_hovered: false,
+        };
+        for cols in [200, 40, 9] {
+            let row = &render(&snapshot, 2, cols).rows[0];
+            let started = |mark: &str| row.matches(mark).count();
+            assert_eq!(
+                started("\x1b[=1;0m") + started("\x1b[=2;0m"),
+                started("\x1b[=0m"),
+                "{row:?}"
+            );
+        }
+        let row = &render(&snapshot, 2, 200).rows[0];
+        assert_eq!(row.matches("\x1b[=2;0m").count(), 1, "{row:?}");
+        assert!(row.contains("\x1b[=1;0m"), "{row:?}");
+    }
+}

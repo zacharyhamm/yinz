@@ -13,6 +13,7 @@ use yinz_plugin_sdk::{
         input::actions::Action,
         internal_ids::{TabId, TabNumber, TabPosition},
         tab_bar::TabGroupInfo,
+        ui_components::mark_button,
         units::FractionalSeconds,
     },
     ui::{serialize_ribbon, serialize_text, text::width, Text},
@@ -179,6 +180,8 @@ struct Tile {
     name: Shown,
     /// Whether it was cut to fit, which leaves only a body.
     cut: bool,
+    /// Whether it is drawn as a pressed button, as the active one is.
+    pressed: bool,
 }
 
 impl Tile {
@@ -191,13 +194,19 @@ impl Tile {
             .max(self.left.len + self.body.len() + self.right.len)
     }
 
+    /// The lines as they are drawn. Everything before the right arrow is the button's face.
     fn block(self) -> Block {
         let Self {
-            left, body, right, ..
+            left,
+            body,
+            right,
+            pressed,
+            ..
         } = self;
-        let lines = body.0.into_iter().map(|body| {
+        let lines = body.0.into_iter().enumerate().map(|(row, body)| {
             let mut line = left.clone();
             line.add(body);
+            line.ansi = mark_button(&line.ansi, pressed, row > 0);
             line.add(right.clone());
             line
         });
@@ -208,14 +217,23 @@ impl Tile {
         if self.room() <= cols {
             return self;
         }
-        let background = self.background;
-        let lines = self.block().0.into_iter().map(|line| line.clip(cols));
+        let (background, pressed) = (self.background, self.pressed);
+        let Self {
+            left, body, right, ..
+        } = self;
+        let lines = body.0.into_iter().map(|body| {
+            let mut line = left.clone();
+            line.add(body);
+            line.add(right.clone());
+            line.clip(cols)
+        });
         Self {
             left: Line::default(),
             right: Line::default(),
             background,
             name: Shown::Short,
             cut: true,
+            pressed,
             body: center(lines.collect(), background),
         }
     }
@@ -1555,7 +1573,10 @@ impl TabBar {
         };
         let name = ellipsize(&strip_control_characters(&group.name), budget);
         let label = self.label(&format!(" {name} "), palette.base, background);
-        self.tile(label.into(), Shown::OneLine, background, flat, false)
+        Tile {
+            pressed: selected && !dim,
+            ..self.tile(label.into(), Shown::OneLine, background, flat, false)
+        }
     }
 
     fn tab_tile(
@@ -1623,7 +1644,10 @@ impl TabBar {
             last.add(label("]"));
         }
         let body = self.body(lines, height, background);
-        self.tile(body, shown, background, flat, below_groups && index == 0)
+        Tile {
+            pressed: tab.active && !dim,
+            ..self.tile(body, shown, background, flat, below_groups && index == 0)
+        }
     }
 
     /// Stands for the hidden tiles on one side, of which `nearest` is next to the visible ones.
@@ -1677,6 +1701,7 @@ impl TabBar {
             background,
             name,
             cut: false,
+            pressed: false,
         }
     }
 

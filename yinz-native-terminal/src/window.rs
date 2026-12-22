@@ -1393,6 +1393,8 @@ pub(crate) fn apply_settings(
     // reload-time cursor trail observation consistent before the next draw,
     // which also syncs it.
     comparison.minimum_contrast = next_settings.minimum_contrast;
+    // The next draw passes this to set_buttons, which rebuilds rows on a change.
+    comparison.button_depth = next_settings.button_depth;
     retained.set_contrast(next_settings.minimum_contrast_ratio());
     // The next draw passes the effective transparency to set_transparency,
     // which rebuilds every row once when it changed, and only then: marking
@@ -3583,6 +3585,28 @@ impl App {
         )
     }
 
+    /// Where notch mode's rows are and what [`Self::band_fill`] colours for each.
+    fn band_places(
+        &self,
+        band: Band,
+        target: (u32, u32),
+        origin: (i32, i32),
+    ) -> Vec<crate::render::scene::RowPlace> {
+        let size = self.state.size();
+        let grid_width = self.cache.metrics().width.saturating_mul(size.cols as u32);
+        let left = origin.0.max(0) as u32;
+        crate::render::scene::row_places(
+            0..(band.rows as usize).min(size.rows),
+            band.origin.1 - origin.1,
+            (band.pitch, band.crop),
+            -origin.1..band.height as i32 - origin.1,
+            (
+                left,
+                target.0.saturating_sub(left.saturating_add(grid_width)),
+            ),
+        )
+    }
+
     /// Padding fill for one frame, from the drawn grid at `origin` inside a
     /// `target`-sized surface (pinned source `draw.rs`). The right and bottom
     /// margins include the partial-cell remainder and balancing offset.
@@ -4457,8 +4481,16 @@ impl App {
         let size = self.surfaces.as_ref().map(Surfaces::size);
         // Rows an animation or a pane surface draws in its own layer stay out of the retained
         // scene meanwhile. A window without pixels draws nothing and keeps its damage.
-        let panes = if drawable_size(size).is_some() {
-            self.refresh_pane_surfaces(preedit.as_ref(), Instant::now())
+        let panes = if let Some(size) = drawable_size(size) {
+            let origin = self.content_origin(size);
+            let band = self
+                .padding_layout()
+                .band_origin(origin, self.cache.metrics());
+            let places = band.map(|band| self.band_places(band, size, origin));
+            let depth = self.settings.button_depth_enabled();
+            self.retained
+                .set_buttons(depth.then(|| places.unwrap_or_default()));
+            self.refresh_pane_surfaces(preedit.as_ref(), size, origin, band, Instant::now())
         } else {
             Vec::new()
         };
@@ -4486,6 +4518,14 @@ impl App {
         let mut margins = self.padding_margins(size, origin);
         if let Some(band) = band {
             margins.extend(self.band_fill(band, size, origin));
+            if self.settings.button_depth_enabled() {
+                margins.extend(crate::render::scene::placed_edges(
+                    &self.state,
+                    &self.paints,
+                    self.cache.metrics(),
+                    &self.band_places(band, size, origin),
+                ));
+            }
         }
         let splash = self.splash_scene(
             Instant::now(),

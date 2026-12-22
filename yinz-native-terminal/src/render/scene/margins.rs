@@ -5,6 +5,7 @@ use crate::render::scene::shows_window_background;
 use crate::render::scene::Rect;
 use crate::render::scene::Transparency;
 use crate::text::font::CellMetrics;
+use std::ops::Range;
 use yinz_types::structured_render::ATTR_REVERSE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,6 +36,29 @@ fn edge_fill(
     fills.then_some(paint.background)
 }
 
+/// What one of the rows drawn `pitch` apart from `first_row` fills. The first one continues up to
+/// the start of `span` and the last one down to its end.
+pub(super) fn row_span(
+    rows: &Range<usize>,
+    row: usize,
+    first_row: i32,
+    pitch: i32,
+    span: &Range<i32>,
+) -> Range<i32> {
+    let slot = (row - rows.start) as i32;
+    let top = if slot == 0 {
+        span.start
+    } else {
+        first_row + slot * pitch
+    };
+    let bottom = if row + 1 == rows.end {
+        span.end
+    } else {
+        first_row + (slot + 1) * pitch
+    };
+    top..bottom
+}
+
 /// Fills notch mode's band with its rows' colours, column by column, whatever
 /// the padding colour mode. `span` is the band's top and bottom relative to the
 /// grid origin, which can be above the window when the band's rows are closer
@@ -51,10 +75,10 @@ pub fn band_rects(
     paints: &Paints,
     metrics: CellMetrics,
     transparency: Transparency,
-    rows: std::ops::Range<usize>,
+    rows: Range<usize>,
     first_row: i32,
     pitch: u32,
-    span: std::ops::Range<i32>,
+    span: Range<i32>,
     (left, right): (u32, u32),
 ) -> Vec<Rect> {
     let size = state.size();
@@ -68,17 +92,10 @@ pub fn band_rects(
         let Some(color) = edge_fill(state, paints, transparency, row, col) else {
             return;
         };
-        let slot = (row - rows.start) as i32;
-        let y = if slot == 0 {
-            span.start
-        } else {
-            first_row + slot * pitch
-        };
-        let bottom = if row + 1 == rows.end {
-            span.end
-        } else {
-            first_row + (slot + 1) * pitch
-        };
+        let Range {
+            start: y,
+            end: bottom,
+        } = row_span(&rows, row, first_row, pitch, &span);
         let height = (bottom - y).max(0) as u32;
         if w == 0 || height == 0 {
             return;
