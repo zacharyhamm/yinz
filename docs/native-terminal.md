@@ -1548,7 +1548,8 @@ For an agreed shared transfer the server stages a Kitty upload of at least
 256 KiB as a file when the viewer's media budget has room. A chunked viewer
 without shared media receives such an upload as a chunked transfer. Smaller
 uploads travel inline. For a chunked viewer they travel inline only while they
-fit the frame's media allowance; the rest become transfers. Viewers with
+fit the frame's media allowance, which adapts to a portable viewer's link (see
+[Pacing, budgets and cleanup](#pacing-budgets-and-cleanup)); the rest become transfers. Viewers with
 neither shared nor chunked media receive inline bytes. The reader requires a generated image basename directly
 beneath its pinned directory. It opens without following symlinks and verifies
 ownership, private mode, regular-file type and exact RGBA length before copying.
@@ -2092,8 +2093,9 @@ others is not sent or recorded, so it does not count towards the limit.
 - **32 KiB** is the limit on a slow link, whose ACKs take longer than 200 ms. A
   larger fixed limit queues more output there: without compression, 256 KiB doubled
   the wait after a Ctrl-C at 80x24.
-- **256 KiB** is the size at which an image becomes a chunked transfer, so a frame
-  with a whole transfer still fills the window by itself.
+- **256 KiB** is the size from which an image is never sent inline. A frame that
+  carries the whole of such an image fills the window by itself. One with a smaller
+  image, or with one chunk for a slow link, may leave room for text.
 - **4 frames** bounds small updates, and limits a 100 ms link to about 40 updates
   a second.
 
@@ -2151,6 +2153,54 @@ lose no controls. A bell rings once with the repaint, which also carries the
 current title and directory. Clipboard writes and desktop notifications are
 separate messages and are sent while the viewer is held.
 
+A portable viewer, which agreed chunked media and has no shared directory, also has
+a media allowance: the inline images and chunk bytes one frame may carry. It is what
+the viewer acknowledges in 500 ms, from 16 KiB to 2 MiB, and starts at 256 KiB for
+each attachment. An ACK that covers frames with media sets it from the newest of
+them, by the frame window's rule: the bytes outstanding once that frame was sent,
+scaled from the time its ACK took to 500 ms. An ACK within 500 ms never lowers it,
+because the ACK time of a small frame is mostly round trip. Frames without media,
+and stale, duplicate and future ACKs, leave it alone. A viewer with a shared
+directory keeps a fixed 8 MiB, also when a file write fails and the image travels as
+a transfer. Viewers without chunked media have no allowance: their inline images
+travel whole. Sixel output does not count towards it.
+
+- **500 ms** bounds how long text waits behind an image frame once the link has been
+  measured.
+- **16 KiB** is the allowance on a link slower than about 32 KB/s, or with a round
+  trip over 500 ms.
+- **2 MiB** is as low as the ceiling can be while two images of 1 MiB, redrawn
+  together, still fit in one frame. The images of a frame share its allowance in a
+  fixed order, so with 1 MiB the second would never appear while the redraws outpace
+  the ACKs. A higher ceiling lengthens the wait described below.
+
+Measured for #945 through a remote session's own forward, on the `Rtt150`
+[slow link](REMOTE_SESSIONS.md#slow-links), one run: while a 2 MiB image of random
+pixels loaded, 12 typed keys appeared after 583 to 715 ms, with a median of 588 ms.
+The prompt after the command that showed the image took 4.7 s, behind the first
+256 KiB chunk. With a fixed 8 MiB the whole image would be one frame, which is about
+33 s at this rate.
+
+The limits of this rule, with figures from a simulation of the link rather than
+measurements unless stated:
+
+- An image that compresses well makes a slow link look fast, because the allowance
+  counts bytes before SSH compresses them. One following image that does not compress
+  can then hold back text for one frame of up to 2 MiB. At 512 kbit/s that is about
+  33 s, against 131 s with the earlier fixed 8 MiB. The ACK of that frame corrects
+  the allowance. The wait can recur with each such pair of images.
+- An image over 2 MiB, or images that total more in one frame, always load in several
+  frames. On a long-distance link they, or those past the first 2 MiB, stay blank
+  while they are redrawn faster than that. Static ones take longer: 100 MiB at
+  1 Gbit/s and a 150 ms round trip takes 8.6 s, against 2.7 s with a fixed 8 MiB.
+- Images that together take more than about 500 ms to send stay blank while they are
+  redrawn faster than they load, for example 1 MiB at 10 Mbit/s or 196 KiB at
+  512 kbit/s. The latest version appears once the redraws pause.
+- Static images load more slowly on slow links, because each chunk waits for an ACK:
+  2 MiB at 512 kbit/s takes 45 s, against 33 s in one frame.
+- With a round trip over 500 ms the allowance always ends at 16 KiB, and 7 MiB at
+  1 Gbit/s and 600 ms takes 263 s. Just below 500 ms it grows slowly.
+
 Shared and chunked media are paced by ACKs. Every negotiated viewer has its own
 media budget: at most 32 retained entries and 128 MiB, including any withdrawn
 or sealed prefix that viewer still holds. Staging reserves from the budget
@@ -2163,7 +2213,7 @@ When the budget is exhausted, the image is deferred. That frame omits the
 image's residency and placement and takes down any placement that showed
 another image at the same position. Cells, links, cursor, geometry, sideband
 and deletes are still delivered in order. The server logs one warning per
-overload episode. When the viewer's next ACK releases media, the screen
+overload episode, which ends when the viewer's budget has drained. When the viewer's next ACK releases media, the screen
 re-renders the deferred panes and the image arrives as a shared file or
 transfer. A transfer abandoned before its first chunk returns its share at
 once, and the next ACK re-renders the deferred panes as if it had released
@@ -2174,20 +2224,21 @@ viewers with neither shared nor chunked media, images below 256 KiB and a
 failed file write without chunked media.
 
 A chunked transfer holds one lease for its whole image. One frame carries at
-most 8 MiB of media to a chunked viewer, counting inline residencies and chunk
-bytes, so a 100 MiB image takes 13 frames. A transfer that spans frames
-sends new chunk bytes only after the viewer ACKs the last frame that carried
-chunks, or that ran out of allowance for them. At most one such frame is
-unacknowledged. Throughput for those transfers is about 8 MiB per round trip.
+most the viewer's current media allowance, counting inline residencies and chunk
+bytes, so a 100 MiB image takes at least 50 frames on a portable viewer. A
+transfer that spans frames sends new chunk bytes only after the viewer ACKs the
+last frame that carried chunks, or that ran out of allowance for them. At most one
+such frame is unacknowledged. Throughput for those transfers is therefore one
+allowance, at most 2 MiB, per round trip.
 A transfer that fits what remains of the frame's allowance is sent whole in
 that frame without waiting, as long as whole transfers in unacknowledged frames
-stay within one more 8 MiB allowance. A replacement of up to 8 MiB therefore
+stay within one more current allowance. A replacement that fits therefore
 arrives in the frame that deletes the image it replaces, without a blank gap. A
-frame with a whole transfer also fills the frame window. A program that redraws
-such an image faster than the round trip has its replacements shown one per round
-trip, and the viewer sees only the latest, with or without healthier viewers of
-its tab. Each lease counts against the viewer's budget until its frame's ACK.
-Unacknowledged chunk bytes never exceed two allowances, well below the writer's
+frame with a whole transfer of 256 KiB or more also fills the frame window. A
+program that redraws such an image faster than the round trip has its replacements
+shown one per round trip, and the viewer sees only the latest, with or without
+healthier viewers of its tab. Each lease counts against the viewer's budget until its frame's ACK.
+Unacknowledged chunk bytes never exceed twice the largest allowance, well below the writer's
 64 MiB limit. A placement whose transfer
 is incomplete is withheld like a deferred one, without a warning, and the ACK
 that opens the window re-renders its pane. A larger replacement leaves its

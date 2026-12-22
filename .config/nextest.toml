@@ -226,9 +226,10 @@ filter = 'binary(remote_pane_ssh) & test(/^link_profiles_ssh::/)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 # Ten floods and interrupts over a 512 kbit/s link take 25 to 50 seconds, and took 83 when each
-# prompt needed several. Leave a slow run time to report its samples.
+# prompt needed several. The image test types for some ten seconds on the same link. Leave a slow
+# run time to report its samples.
 [[profile.unit.overrides]]
-filter = 'binary(yinz) & test(/^tests::native_pacing_ssh::sequential_ssh::ctrl_c_/)'
+filter = 'binary(yinz) & test(/^tests::native_pacing_ssh::sequential_ssh::(ctrl_c|typed_text)_/)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 # One tunnel test cuts its path for 300 seconds of real time, and the other measures 600 cuts on a

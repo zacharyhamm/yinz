@@ -314,6 +314,15 @@ cargo x remote-test --build
 cargo x remote-test --test -- --exact tests::native_pacing_ssh::sequential_ssh::ctrl_c_during_a_flood_shows_the_prompt_within_two_seconds
 ```
 
+Another shows a 2 MiB image of random pixels on that link and types while it loads.
+It prints how long each key took to appear, and fails if the image completes before
+one of them does:
+
+```sh
+cargo x remote-test --build
+cargo x remote-test --test -- --exact tests::native_pacing_ssh::sequential_ssh::typed_text_appears_while_an_image_loads
+```
+
 Through nextest, every test in `remote_pane_ssh` takes the fixture lease itself
 and fails unless the fixture was built from the current clean commit, so rebuild
 after each commit. While developing on a dirty tree, use

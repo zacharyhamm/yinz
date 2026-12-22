@@ -1,9 +1,11 @@
-//! How long a prompt takes to appear after a Ctrl-C that interrupts a flood, on a slow link and
-//! through Yinz's own remote bootstrap and forward. Run with:
+//! How long new text takes to appear on a slow link, through Yinz's own remote bootstrap and
+//! forward: a prompt after a Ctrl-C that interrupts a flood, and typed text while an image loads.
+//! Run with:
 //! cargo x remote-test --build
 //! cargo x remote-test --test -- --exact tests::native_pacing_ssh::sequential_ssh::ctrl_c_during_a_flood_shows_the_prompt_within_two_seconds
+//! cargo x remote-test --test -- --exact tests::native_pacing_ssh::sequential_ssh::typed_text_appears_while_an_image_loads
 //!
-//! The `sequential_ssh` module name routes the test to the root binary's remote suite.
+//! The `sequential_ssh` module name routes the tests to the root binary's remote suite.
 
 pub(super) mod sequential_ssh {
     use prost::Message;
@@ -16,24 +18,29 @@ pub(super) mod sequential_ssh {
     use std::time::{Duration, Instant};
     use yinz_ipc::{
         client_server_contract::client_server_contract as wire,
-        ipc::{ClientToServerMsg as Client, ServerToClientMsg as Server},
+        ipc::{ClientToServerMsg as Client, PixelDimensions, ServerToClientMsg as Server},
     };
     use yinz_native_terminal::emulation::terminal::TerminalState;
+    use yinz_process::ssh::HostForward;
     use yinz_test_support::{
         remote_fixture::{Identity, Lease},
         remote_link::{LinkProfile, Profile},
         Watched,
     };
     use yinz_types::{
+        envs::EnvironmentVariables,
         input::cli_assets::CliAssets,
         keys::{BareKey, KeyWithModifier},
-        pane_size::Size,
+        pane_size::{Size, SizeInPixels},
         render_negotiation as caps,
+        structured_render::{decode, GraphicsRecord},
     };
 
     const HOST: &str = "yinz-remote-pane";
-    /// The ignored test's path as `cargo x remote-test --test -- --exact` selects it.
+    /// The ignored tests' paths as `cargo x remote-test --test -- --exact` selects them.
     const LATENCY_TEST: &str = "tests::native_pacing_ssh::sequential_ssh::ctrl_c_during_a_flood_shows_the_prompt_within_two_seconds";
+    const IMAGE_TEST: &str =
+        "tests::native_pacing_ssh::sequential_ssh::typed_text_appears_while_an_image_loads";
     const TIMEOUT: Duration = Duration::from_secs(60);
     const TARGET: Duration = Duration::from_secs(2);
     const SIZES: [Size; 2] = [
@@ -61,11 +68,16 @@ pub(super) mod sequential_ssh {
         // `cargo x remote-test --test` sends tests whose path contains this marker to
         // `-p yinz --bin yinz`, where the module path drops the crate name.
         let (_, path) = module_path!().split_once("::").unwrap();
-        assert_eq!(
-            format!("{path}::ctrl_c_during_a_flood_shows_the_prompt_within_two_seconds"),
-            LATENCY_TEST
-        );
-        assert!(LATENCY_TEST.contains("::sequential_ssh::"));
+        for (name, test) in [
+            (
+                "ctrl_c_during_a_flood_shows_the_prompt_within_two_seconds",
+                LATENCY_TEST,
+            ),
+            ("typed_text_appears_while_an_image_loads", IMAGE_TEST),
+        ] {
+            assert_eq!(format!("{path}::{name}"), test);
+            assert!(test.contains("::sequential_ssh::"));
+        }
     }
 
     fn repo() -> PathBuf {
@@ -155,6 +167,10 @@ pub(super) mod sequential_ssh {
     #[derive(Debug)]
     struct Shown {
         rows: Vec<String>,
+        /// Bytes of chunked images received so far.
+        chunk_bytes: usize,
+        /// Images placed, each of them complete.
+        images: usize,
         at: Instant,
         ended: Option<String>,
     }
@@ -193,8 +209,21 @@ pub(super) mod sequential_ssh {
             let offer =
                 Client::NativeRenderRequest(caps::Request::Offer(caps::Offer::reader(None)));
             send(&mut stream, Some(&tag), offer).unwrap();
+            // Programs can show images only in a session that knows its cell size.
+            let pixels = Client::TerminalPixelDimensions {
+                pixel_dimensions: PixelDimensions {
+                    character_cell_size: Some(SizeInPixels {
+                        width: 8,
+                        height: 16,
+                    }),
+                    ..Default::default()
+                },
+            };
+            send(&mut stream, Some(&tag), pixels).unwrap();
             let shown = Watched::new(Shown {
                 rows: vec![],
+                chunk_bytes: 0,
+                images: 0,
                 at: Instant::now(),
                 ended: None,
             });
@@ -220,11 +249,15 @@ pub(super) mod sequential_ssh {
 
         /// When the frame that made `rows` satisfy `done` was applied.
         fn wait(&self, what: &str, done: impl Fn(&[String]) -> bool) -> Instant {
+            self.wait_shown(what, |shown| done(&shown.rows).then_some(shown.at))
+        }
+
+        fn wait_shown<T>(&self, what: &str, ready: impl Fn(&Shown) -> Option<T>) -> T {
             self.shown.wait_until(what, TIMEOUT, |shown| {
                 if let Some(ended) = &shown.ended {
                     panic!("the viewer ended before {what}: {ended}");
                 }
-                done(&shown.rows).then_some(shown.at)
+                ready(shown)
             })
         }
 
@@ -268,6 +301,15 @@ pub(super) mod sequential_ssh {
                     if let Err(error) = send(stream, Some(tag), Client::RenderFrameAck { seq }) {
                         return format!("acknowledge: {error}");
                     }
+                    let chunk_bytes: usize = decode(&frame)
+                        .unwrap()
+                        .graphics()
+                        .iter()
+                        .map(|record| match record {
+                            GraphicsRecord::TransferChunk { data, .. } => data.len(),
+                            _ => 0,
+                        })
+                        .sum();
                     let size = state.size();
                     let rows = (0..size.rows)
                         .map(|row| {
@@ -278,6 +320,8 @@ pub(super) mod sequential_ssh {
                         .collect();
                     let mut shown = shown.lock();
                     shown.rows = rows;
+                    shown.chunk_bytes += chunk_bytes;
+                    shown.images = state.graphics().placements().count();
                     shown.at = at;
                 },
                 _ => {},
@@ -303,9 +347,9 @@ pub(super) mod sequential_ssh {
         viewer.wait_for_prompt(number + 1) - pressed
     }
 
-    #[test]
-    #[ignore = "requires the Docker SSH fixture"]
-    fn ctrl_c_during_a_flood_shows_the_prompt_within_two_seconds() {
+    /// Takes the fixture, which has to be built from this commit, and returns the environment
+    /// that reaches it.
+    fn fixture() -> (Option<Lease>, EnvironmentVariables) {
         assert!(
             shim().exists(),
             "no ssh shim; run 'cargo x remote-test --build' first"
@@ -321,21 +365,33 @@ pub(super) mod sequential_ssh {
             shim().parent().unwrap().display(),
             std::env::var("PATH").unwrap()
         );
-        let env = yinz_types::envs::EnvironmentVariables::from_data([("PATH".into(), path)].into());
+        let env = EnvironmentVariables::from_data([("PATH".into(), path)].into());
+        (lease, env)
+    }
+
+    /// Forwards the session through Yinz's own remote bootstrap.
+    fn forward(session: &FarSession, env: &EnvironmentVariables) -> HostForward {
+        yinz_client::remote_sessions::connect(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            HOST,
+            &session.name,
+            false,
+            &std::sync::atomic::AtomicBool::new(false),
+            env,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn ctrl_c_during_a_flood_shows_the_prompt_within_two_seconds() {
+        let (_lease, env) = fixture();
         let mut medians = vec![];
         for size in SIZES {
             let session = FarSession::start();
-            let forward = yinz_client::remote_sessions::connect(
-                yinz_runtime::RuntimePaths::from_process()
-                    .unwrap()
-                    .socket_dir(),
-                HOST,
-                &session.name,
-                false,
-                &std::sync::atomic::AtomicBool::new(false),
-                &env,
-            )
-            .unwrap();
+            let forward = forward(&session, &env);
             let mut viewer = Viewer::attach(forward.socket(), size);
             viewer.wait_for_prompt(1);
             // Declared last, so the link is clean again before anything else is taken down.
@@ -355,5 +411,70 @@ pub(super) mod sequential_ssh {
             medians.iter().all(|(_, median)| *median < TARGET),
             "{medians:?}"
         );
+    }
+
+    /// The far shell shows a 2 MiB image of random pixels, which the forward cannot compress, and
+    /// keys are typed while it loads. Each has to appear before the image does.
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn typed_text_appears_while_an_image_loads() {
+        const BYTES: usize = 1024 * 512 * 4;
+        const TYPED: &str = "abcdefghijkl";
+        let (_lease, env) = fixture();
+        let session = FarSession::start();
+        let image = format!("{}/image", session.root);
+        // Written beforehand, so that `cat` shows it without the time to encode it.
+        let script = format!(
+            "import base64, os\n\
+             data = base64.b64encode(os.urandom({BYTES}))\n\
+             with open('{image}', 'wb') as out:\n\
+             \x20   for at in range(0, len(data), 4096):\n\
+             \x20       more = int(at + 4096 < len(data))\n\
+             \x20       head = 'a=T,f=32,s=1024,v=512,i=1,x=0,y=0,w=64,h=64,C=1,' if at == 0 else ''\n\
+             \x20       out.write(f'\\033_G{{head}}q=2,m={{more}};'.encode() + data[at:at + 4096] + b'\\033\\\\')\n"
+        );
+        let output = far(&format!("python3 -c {}", quote(&script)));
+        assert!(output.status.success(), "{output:?}");
+        let forward = forward(&session, &env);
+        let mut viewer = Viewer::attach(forward.socket(), SIZES[0]);
+        viewer.wait_for_prompt(1);
+        // Declared last, so the link is clean again before anything else is taken down.
+        let mut link = LinkProfile::apply(&repo(), Profile::Rtt150).unwrap();
+        let started = Instant::now();
+        viewer.send(Client::Text(format!("cat {image}\r")));
+        viewer.wait_shown("the first chunk", |shown| {
+            (shown.chunk_bytes > 0).then_some(())
+        });
+        let prompt = viewer.wait_for_prompt(2) - started;
+        println!("command to the first chunk and the prompt: {prompt:?}");
+        let mut echoes = vec![];
+        for typed in 1..=TYPED.len() {
+            let pressed = Instant::now();
+            let key = TYPED.as_bytes()[typed - 1];
+            viewer.send(Client::Key {
+                key: KeyWithModifier::new(BareKey::Char(key.into())),
+                raw_bytes: vec![key],
+                is_kitty_keyboard_protocol: false,
+            });
+            let line = format!("READY-2> {}", &TYPED[..typed]);
+            let (at, received, images) = viewer.wait_shown(&line, |shown| {
+                let echoed = shown.rows.iter().any(|row| row.starts_with(&line));
+                echoed.then_some((shown.at, shown.chunk_bytes, shown.images))
+            });
+            echoes.push(at - pressed);
+            assert!(
+                images == 0 && received < BYTES,
+                "the image was complete before {line:?} appeared: {echoes:?}"
+            );
+        }
+        let received = viewer.shown.lock().chunk_bytes;
+        println!("key to echo: {echoes:?}, with {received} of {BYTES} image bytes received");
+        echoes.sort();
+        println!("median {:?}", echoes[echoes.len() / 2]);
+        link.set(Profile::Clean).unwrap();
+        let received = viewer.wait_shown("the complete image", |shown| {
+            (shown.images == 1).then_some(shown.chunk_bytes)
+        });
+        assert_eq!(received, BYTES);
     }
 }
