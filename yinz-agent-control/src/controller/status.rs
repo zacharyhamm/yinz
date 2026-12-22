@@ -1,5 +1,8 @@
 use super::*;
 
+/// How long after a wait was reported its dialog may still be missing from the screen.
+const DIALOG_DRAW_TIME: Duration = Duration::from_secs(1);
+
 impl super::AgentController {
     pub fn agent_status(
         &self,
@@ -25,19 +28,24 @@ impl super::AgentController {
         let status_available = readiness.status_available();
         let prompt_supported = readiness.prompt_supported();
         let cwd = agent.cwd.clone().or_else(|| host.terminal_cwd(pane_id));
+        let works_in_editor = agent.state == AgentState::Busy
+            && Provider::for_kind(&agent.kind).accepts_input_while_busy();
+        // An accepted turn has its own identity. While the agent works, its unknown outcome
+        // does not keep anyone from steering; once idle, it still needs attention.
+        let claims_editor =
+            |reason: &NotReadyReason| !works_in_editor || *reason != NotReadyReason::UnresolvedTurn;
         let not_ready_reason = if self.agent_draft_clears.contains_key(&pane_id) {
             Some(NotReadyReason::ClearingDraft)
         } else if !prompt_supported {
             Some(NotReadyReason::PromptUnsupported)
-        } else if agent.state != AgentState::Idle
-            && !(agent.kind == "claude" && agent.state == AgentState::Busy)
-        {
+        } else if agent.state != AgentState::Idle && !works_in_editor {
             Some(NotReadyReason::NotIdle)
-        } else if let Some(reason) = pending_claim.or_else(|| {
+        } else if let Some(reason) = pending_claim.filter(claims_editor).or_else(|| {
             self.agent_controls
                 .iter()
                 .filter(|pending| pending.pane == pane_id)
-                .find_map(Pending::not_ready_reason)
+                .filter_map(Pending::not_ready_reason)
+                .find(claims_editor)
         }) {
             Some(reason)
         } else if self.claude_steering(pane_id, &agent) {
@@ -204,6 +212,28 @@ impl super::AgentController {
             ),
             agent,
         })
+    }
+
+    /// Whether text typed now reaches a prompt editor beside unfinished work. A wait counts
+    /// only while its editor is visibly open and empty: a dialog replaces the editor, and one
+    /// reported just now may not be drawn yet.
+    pub(in crate::controller) fn can_steer(
+        &self,
+        host: &impl AgentHost,
+        pane: PaneId,
+        agent: &AgentInfo,
+        now: Instant,
+    ) -> bool {
+        Provider::for_kind(&agent.kind).accepts_input_while_busy()
+            && match agent.state {
+                AgentState::Busy => true,
+                AgentState::Waiting => {
+                    self.agent_lifecycle.get(&pane).is_some_and(|lifecycle| {
+                        now.saturating_duration_since(lifecycle.last_report) >= DIALOG_DRAW_TIME
+                    }) && crate::providers::empty_composer(host, pane, &agent.kind)
+                },
+                _ => false,
+            }
     }
 
     pub(super) fn claude_steering_composer(&self, host: &impl AgentHost, pane: PaneId) -> bool {

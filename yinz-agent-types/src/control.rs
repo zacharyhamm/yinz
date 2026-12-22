@@ -379,6 +379,7 @@ impl WebAgentAction {
                 prompt: text,
                 wait: false,
                 timeout_ms: 30_000,
+                accept_steered: true,
             },
             Self::Read { lines } => AgentRequest::Read {
                 pane_id,
@@ -515,6 +516,10 @@ pub enum AgentRequest {
         prompt: String,
         wait: bool,
         timeout_ms: u64,
+        /// Answer `steered` once a working agent has the text and submit key, instead of
+        /// waiting for its acknowledgement. Ignored with `wait`.
+        #[serde(default)]
+        accept_steered: bool,
     },
     Wait {
         pane_id: PaneId,
@@ -585,6 +590,9 @@ pub enum AgentOutcome {
     TargetExited,
     /// Command input and submit key delivered; provider acceptance/completion is not verified.
     CommandSent,
+    /// Text and submit key delivered to a working agent, which takes them up at its next
+    /// opportunity. Acceptance is not acknowledged yet, and some providers never report it.
+    Steered,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

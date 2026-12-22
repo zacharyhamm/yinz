@@ -4165,6 +4165,10 @@
         {
           "const": "command_sent",
           "type": "string"
+        },
+        {
+          "const": "steered",
+          "type": "string"
         }
       ]
     },
@@ -27246,6 +27250,9 @@
               "type": "null"
             }
           ]
+        },
+        "steered": {
+          "type": "boolean"
         },
         "turn_id": {
           "type": [

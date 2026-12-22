@@ -1,6 +1,6 @@
 // Bottom composer and submission retry UI, driven by submission.js.
 import { describeError } from '../api.js';
-import { recordView, UNKNOWN_TEXT } from '../submission.js';
+import { recordView, STEERED_TEXT, UNKNOWN_TEXT } from '../submission.js';
 import { html, useState, useEffect, useLayoutEffect, useMemo, useRef, cx } from './ui.js';
 import { Sheet } from './sheets.js';
 
@@ -140,17 +140,21 @@ export function Composer({ env, live, target, enabled, onTargetChanged, inspecto
   const sending = view.state === 'sending';
   const draft = rec ? rec.draft : '';
 
+  function settled(state) {
+    if (state === 'steered') env.toast(STEERED_TEXT);
+    else if (state === 'incompatible' || state === 'command_sent') onTargetChanged(state);
+  }
   async function send() {
     setProblem(null);
     const r = await env.submissions.send(target, { canPrompt: canPrompt && enabled, reason });
     if (!r.ok) setProblem(r.reason);
-    else if (r.classification && ['incompatible', 'command_sent'].includes(r.classification.state)) onTargetChanged(r.classification.state);
+    else settled(r.classification?.state);
   }
   async function retry() {
     setProblem(null);
     const r = await env.submissions.retry(target);
     if (r.classification?.verificationLost) onTargetChanged('incompatible');
-    else if (r.classification && ['incompatible', 'command_sent'].includes(r.classification.state)) onTargetChanged(r.classification.state);
+    else settled(r.classification?.state);
   }
   async function discardUnconfirmed() {
     setProblem(null);

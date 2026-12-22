@@ -647,7 +647,7 @@ impl Context<'_> {
             });
         }
         match r["outcome"].as_str() {
-            Some("submitted" | "command_sent") => {},
+            Some("submitted" | "steered" | "command_sent") => {},
             _ if recovering && r["acknowledged"] == true => {},
             // A prompt whose delivery started may have reached the agent before it changed.
             Some(

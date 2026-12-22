@@ -24,6 +24,7 @@ pub(in crate::controller) struct PromptRequest {
     pub submission_id: Option<String>,
     /// The blocker a held prompt waited behind; `None` for a new request.
     pub released: Option<String>,
+    pub accept_steered: bool,
 }
 
 pub(in crate::controller) struct PromptOrigin {
@@ -51,6 +52,8 @@ pub(in crate::controller) struct ParkedPrompt {
     pub submission_id: String,
     pub prompt: String,
     pub preserve_draft: bool,
+    pub web_command: bool,
+    pub accept_steered: bool,
     pub wait: bool,
     pub deadline: Instant,
     /// The pane's input revision when the prompt was held.
@@ -67,14 +70,13 @@ pub(in crate::controller) struct ParkedQueue {
     yinz_revision: u64,
 }
 
-/// A text prompt that still owns the pane's input before its acknowledgement. Commands and
-/// conversation resets are never waited behind: once delivered they leave a prompt held
-/// behind them nothing to be released into but a refusal or a different conversation.
+/// A prompt that still owns the pane's input before its acknowledgement, or a web command
+/// before its delivery. A conversation reset is never waited behind: once delivered it leaves
+/// nothing to release into but a different conversation.
 fn live_prompt(pending: &Pending) -> bool {
     !pending.abandoned
-        && !pending.command
         && !pending.clear
-        && pending.prompt.is_some()
+        && (pending.command || pending.prompt.is_some())
         && pending.not_ready_reason() == Some(NotReadyReason::PendingSubmission)
 }
 
@@ -97,16 +99,22 @@ pub(in crate::controller) fn not_ready_refusal(
 impl super::AgentController {
     /// Decide whether a prompt may be written now, must wait behind a live claim, or is
     /// refused. Unconfirmed claims never block a prompt with different text.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one admission decision over the pane, the prompt and its place in the queue"
+    )]
     pub(in crate::controller) fn prompt_gate(
         &self,
+        host: &impl AgentHost,
+        now: Instant,
         pane: PaneId,
         status: &AgentStatus,
         observation: &PromptObservation,
-        reset_or_command: bool,
+        reset: bool,
         timeout_ms: u64,
         released: Option<&str>,
     ) -> PromptGate {
-        let can_park = !reset_or_command && Duration::from_millis(timeout_ms) > PARK_RELEASE_BUDGET;
+        let can_park = !reset && Duration::from_millis(timeout_ms) > PARK_RELEASE_BUDGET;
         let reject = |reason| {
             let (outcome, message) = not_ready_refusal(reason);
             PromptGate::Reject {
@@ -123,15 +131,9 @@ impl super::AgentController {
             })
         };
         let mut live_blocker = None;
-        match status
-            .not_ready_reason
-            .filter(|reason| *reason != NotReadyReason::UnconsumedInput)
-        {
-            None => {},
+        match status.not_ready_reason {
             Some(NotReadyReason::ClearingDraft) => {
-                // A prompt held behind a command would be refused once the command is
-                // delivered, and one held behind a reset would find another conversation,
-                // so only a text prompt's preparation can be waited behind.
+                // A prompt held behind a reset would find another conversation.
                 let preparing = self.preparing_prompt(pane);
                 return match preparing {
                     // Identical text could never be released; holding it would also block
@@ -142,11 +144,32 @@ impl super::AgentController {
                     _ => reject(NotReadyReason::ClearingDraft),
                 };
             },
-            Some(NotReadyReason::PendingSubmission) => {
+            Some(reason @ (NotReadyReason::PromptUnsupported | NotReadyReason::Unmanaged)) => {
+                return reject(reason)
+            },
+            _ if status.agent.state != AgentState::Idle
+                && !self.can_steer(host, pane, &status.agent, now) =>
+            {
+                if released.is_some() && status.agent.state == AgentState::Busy {
+                    return PromptGate::Reject {
+                        outcome: AgentOutcome::Rejected,
+                        message: "agent is busy with the earlier submission; this provider accepts one prompt at a time, so send again when it is idle".into(),
+                        unconfirmed: None,
+                    };
+                }
+                return reject(NotReadyReason::NotIdle);
+            },
+            // Every remaining reason is a claim or leftover input. An accepted turn with an
+            // unknown outcome is no obstacle: its identity is known, so it cannot be confused
+            // with this prompt. Leftover input is replaced.
+            _ => {
                 let blocking: Vec<&Pending> = self
                     .agent_controls
                     .iter()
-                    .filter(|pending| pending.pane == pane && pending.not_ready_reason().is_some())
+                    .filter(|pending| {
+                        pending.pane == pane
+                            && pending.not_ready_reason() == Some(NotReadyReason::PendingSubmission)
+                    })
                     .collect();
                 // An unconfirmed reset still blocks: its late acceptance would start another
                 // conversation under any prompt admitted past it. It can still settle or be
@@ -176,16 +199,6 @@ impl super::AgentController {
                 }
                 // Otherwise only unconfirmed claims remain: different text supersedes them.
             },
-            Some(NotReadyReason::NotIdle)
-                if released.is_some() && status.agent.kind != "claude" =>
-            {
-                return PromptGate::Reject {
-                    outcome: AgentOutcome::Rejected,
-                    message: "agent is busy with the earlier submission; this provider accepts one prompt at a time, so send again when it is idle".into(),
-                    unconfirmed: None,
-                };
-            },
-            Some(reason) => return reject(reason),
         }
         if let Some(refusal) = identical() {
             return refusal;
@@ -260,12 +273,12 @@ impl super::AgentController {
         self.agent_reply(host, &origin.client, response);
     }
 
-    /// The text prompt whose draft is being cleared before delivery, if any.
+    /// The prompt or web command whose draft is being cleared before delivery, if any.
     fn preparing_prompt(&self, pane: PaneId) -> Option<String> {
         self.agent_draft_clears
             .get(&pane)
             .and_then(|operation| operation.prompt.as_ref())
-            .filter(|(pending, _, _)| !pending.command && !pending.clear)
+            .filter(|(pending, _, _)| !pending.clear)
             .and_then(|(pending, _, _)| pending.submission_id.clone())
     }
 
@@ -332,6 +345,7 @@ impl super::AgentController {
                 acknowledged: false,
                 turn_id: None,
                 result: None,
+                steered: false,
             });
             prune_submissions(submissions, protected.get(&pane));
         }
@@ -636,6 +650,8 @@ impl super::AgentController {
         );
         let remaining = head.deadline.saturating_duration_since(now);
         if let PromptGate::Park { blocker } = self.prompt_gate(
+            host,
+            now,
             pane,
             &status,
             &observation,
@@ -673,7 +689,8 @@ impl super::AgentController {
             PromptRequest {
                 client: parked.client,
                 now,
-                web_command: false,
+                web_command: parked.web_command,
+                accept_steered: parked.accept_steered,
                 preserve_draft: parked.preserve_draft,
                 prompt: parked.prompt,
                 wait: parked.wait,

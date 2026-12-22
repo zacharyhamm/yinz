@@ -88,6 +88,12 @@ export default function (pi: ExtensionAPI): void {
     lastAssistant = undefined;
     report(ctx, { ...base("UserPromptSubmit", ctx), prompt: event.prompt });
   });
+  // Text entered while Pi works joins the running turn without another before_agent_start.
+  // Extensions send input too, so only a person's or Yinz's typed text is reported.
+  pi.on("input", (event, ctx) => {
+    if (!busy || !event.streamingBehavior || event.source !== "interactive") return;
+    report(ctx, { ...base("UserPromptSubmit", ctx), prompt: event.text });
+  });
   pi.on("tool_execution_start", (event, ctx) => {
     report(ctx, { ...base("PreToolUse", ctx), tool_name: event.toolName,
       tool_use_id: event.toolCallId, parent_tool_use_id: event.parentToolCallId, tool_input: event.args });

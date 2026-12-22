@@ -6,8 +6,9 @@
 //   sessionStorage and read back BEFORE any prompt fetch. If that fails, Send is
 //   blocked and the draft stays in memory for copying.
 // - A pending submission is immutable; edits change only the separate draft.
-// - Only native outcomes "submitted" (prompt hook) or "command_sent" (command
-//   delivery) for the matching target and id clear the attempt and unchanged draft.
+// - Only native outcomes "submitted" (prompt hook), "steered" (text and Enter
+//   delivered to a working agent) or "command_sent" (command delivery) for the
+//   matching target and id clear the attempt and unchanged draft.
 //   HTTP 2xx, `acknowledged` and
 //   `prompt_delivery: "started"` are never success.
 // - Uncertain outcomes keep the exact identity, text and id with an explicit
@@ -22,8 +23,10 @@
 import { KEYS, describeError, utf8Length } from './api.js';
 
 export const UNKNOWN_TEXT = 'Outcome unknown — check the timeline';
+export const STEERED_TEXT = 'Sent. The agent will pick it up at its next opportunity.';
 export const MAX_PROMPT_BYTES = 32768;
 export const DISCARDED_TEXT = 'Discarded the unconfirmed submission. Send again when ready.';
+const DELIVERED = new Set(['submitted', 'steered', 'command_sent']);
 const RECORD_VERSION = 1;
 const HTTP_TARGET_CHANGED = 'The agent changed or disappeared. This prompt was not sent to any replacement.';
 const TARGET_OUTCOMES = new Set(['target_changed', 'target_closed', 'target_not_found', 'not_agent', 'target_exited']);
@@ -135,7 +138,7 @@ export function classifyPromptResult(result, id) {
     return { state: 'unknown', message: `${UNKNOWN_TEXT}. The reply did not match this submission.` };
   }
   const { outcome } = response;
-  if (outcome === 'submitted' || outcome === 'command_sent') return { state: outcome, message: null, outcome };
+  if (DELIVERED.has(outcome)) return { state: outcome, message: null, outcome };
   // Native names an earlier unconfirmed submission that caused the refusal.
   const unconfirmed = submissionId(response.unconfirmed_submission);
   const blocker = unconfirmed ? { unconfirmed } : {};
@@ -238,7 +241,7 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
       ? { state: 'unknown', message: UNKNOWN_TEXT, verificationLost: true }
       : classifyPromptResult(result, id);
     const record = update(target, (rec) => {
-      if (c.state === 'submitted' || c.state === 'command_sent') {
+      if (DELIVERED.has(c.state)) {
         rec.pending = null;
         rec.lastFailure = null;
         if (rec.draft === text) rec.draft = '';

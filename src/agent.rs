@@ -638,6 +638,7 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
                     expected_session_id: conversation,
                     submission_id: submission,
                     preserve_draft: false,
+                    accept_steered: false,
                 },
                 json,
             )

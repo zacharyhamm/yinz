@@ -1136,7 +1136,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     return env.submissions.subscribe((target, classification) => {
       if (!sameTarget(target, scope.target)) return;
       setSending(env.submissions.view(target).state === 'sending' ? scope : null);
-      if (classification?.state === 'submitted') {
+      if (['submitted', 'steered'].includes(classification?.state)) {
         const row = liveRow.current;
         if (!sameTarget(controlTarget(row), target)) return;
         const peerActivity = row.current_session === false ? {

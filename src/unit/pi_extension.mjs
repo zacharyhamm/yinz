@@ -115,6 +115,18 @@ const preTurnResult = await next();
 assert.equal(preTurnResult.source, 'busy');
 assert.equal(preTurnResult.turn_id, submit.turn_id);
 idle = false;
+// Text entered mid-turn joins it; each message is reported, including repeats.
+for (const text of ['also check tests', 'also check tests']) {
+  emit('input', { text, source: 'interactive', streamingBehavior: 'steer' });
+  const steered = await next();
+  assert.equal(steered.hook_event_name, 'UserPromptSubmit');
+  assert.equal(steered.prompt, text);
+  assert.equal(steered.turn_id, submit.turn_id);
+}
+emit('input', { text: 'starts a turn', source: 'interactive' });
+emit('input', { text: 'from an extension', source: 'extension', streamingBehavior: 'steer' });
+await flush();
+assert.equal(children.length, consumed, 'only text typed into a running turn is reported');
 const input = { command: 'original' };
 emit('tool_execution_start', { toolName: 'bash', toolCallId: 'tool', args: input });
 input.command = 'changed';

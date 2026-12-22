@@ -250,6 +250,7 @@ pub(crate) fn execute(
                 prompt: prompt.clone(),
                 wait: false,
                 timeout_ms: 30_000,
+                accept_steered: true,
             };
             let response = if let Some(session) = target_session {
                 prompt_peer(

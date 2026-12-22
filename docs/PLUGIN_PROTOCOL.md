@@ -2031,6 +2031,7 @@ as unsupported. `command_sent` confirms the input and submit-key writes only;
 pane output for provider rejection or dialogs. Retrying the same ID returns its
 retained command delivery result without another write. Conversation changes
 after the submit key do not turn delivery into prompt completion.
+Commands are delivered to idle and working agents alike.
 
 History pages contain `run`, `retargeted`, `agent_gone`, `live` (row or null),
 `header` (`name,status,location,started,task,project,branch,session_id,details`),
@@ -2096,8 +2097,13 @@ Prompt delivery reuses `wait:false`, a 30000 ms timeout and the existing retry
 state machine. Keep the same submission ID after uncertain delivery; there is
 no automatic resubmission. A retained rejection remains a rejection on retry.
 The read-only `submission_status` operation looks up the ID on the guarded local or peer agent. An acknowledged receipt carries the turn ID when available. An unknown or expired ID returns `status_unavailable`, which leaves delivery uncertain.
-A prompt sent while an earlier prompt to the same agent awaits acknowledgement is
-held and delivered after that acknowledgement. A refusal caused by an unconfirmed
+Prompts to a working built-in agent return `steered` once the text and submit key are
+written. `acknowledged` remains false; the agent takes the text up later, and
+`submission_status` then reports `submitted` or the turn's outcome if the agent
+acknowledges it. Retrying the ID returns `steered`, or `submitted` once
+acknowledged, without another write. A prompt sent
+while an earlier one is still being delivered, or awaits an idle agent's
+acknowledgement, is held and then delivered. A refusal caused by an unconfirmed
 earlier submission carries `unconfirmed_submission`, that submission's ID; the
 field is omitted otherwise. The `discard_submission` operation asks the guarded
 local or peer agent to release that unconfirmed claim and never sends terminal

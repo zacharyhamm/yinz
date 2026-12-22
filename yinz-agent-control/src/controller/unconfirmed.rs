@@ -6,6 +6,7 @@
 use super::*;
 
 const SETTLED_MESSAGE: &str = "Unconfirmed: the agent settled without acknowledging this prompt. It may have run without a report; check the timeline before resending.";
+const STEERED_SETTLED_MESSAGE: &str = "Sent while the agent was working. It settled without reporting that it took the message up; check the timeline.";
 const DISCARDED_MESSAGE: &str = "Discarded without confirmation. If the agent runs it later, that turn appears in the timeline without a submission.";
 
 impl super::AgentController {
@@ -69,12 +70,25 @@ impl super::AgentController {
             })
     }
 
-    /// Wake when an unconfirmed claim's settling proof may complete. Only future instants:
+    /// Whether an agent that reports idle may be about to take up text entered mid-turn. Quiet
+    /// after its last report ends the doubt, because some agents never acknowledge such text.
+    pub(in crate::controller) fn may_take_up_queued(&self, pane: PaneId, now: Instant) -> bool {
+        self.agent_controls
+            .iter()
+            .any(|pending| pending.pane == pane && pending.awaits_take_up())
+            && self
+                .agent_lifecycle
+                .get(&pane)
+                .is_some_and(|lifecycle| now < lifecycle.last_report + RECOVER_QUIET)
+    }
+
+    /// Wake when an unconfirmed claim's settling proof may complete, or when queued text can no
+    /// longer be taken up. Only future instants:
     /// a passed one that did not retire the claim waits for the next report or input.
     pub(in crate::controller) fn unconfirmed_deadlines(&self, now: Instant) -> Option<Duration> {
         self.agent_controls
             .iter()
-            .filter(|pending| pending.unconfirmed())
+            .filter(|pending| pending.unconfirmed() || pending.awaits_take_up())
             .filter_map(|pending| {
                 let lifecycle = self.agent_lifecycle.get(&pending.pane)?;
                 (lifecycle.last_report > pending.last_write_at?)
@@ -105,10 +119,18 @@ impl super::AgentController {
             let pending = self.agent_controls.remove(index);
             self.record_submission(
                 &pending,
-                Some(SubmissionResult {
-                    outcome: AgentOutcome::Interrupted,
-                    message: Some(SETTLED_MESSAGE.into()),
-                    background: false,
+                Some(if pending.queued {
+                    SubmissionResult {
+                        outcome: AgentOutcome::Steered,
+                        message: Some(STEERED_SETTLED_MESSAGE.into()),
+                        background: false,
+                    }
+                } else {
+                    SubmissionResult {
+                        outcome: AgentOutcome::Interrupted,
+                        message: Some(SETTLED_MESSAGE.into()),
+                        background: false,
+                    }
                 }),
             );
             log::info!(
@@ -131,7 +153,8 @@ impl super::AgentController {
     ) -> Option<String> {
         self.agent_controls
             .iter()
-            .filter(|pending| pending.pane == pane && pending.unconfirmed())
+            // Queued text is acknowledged in order, so identical copies can be told apart.
+            .filter(|pending| pending.pane == pane && pending.unconfirmed() && !pending.queued)
             .find(|pending| {
                 pending
                     .prompt

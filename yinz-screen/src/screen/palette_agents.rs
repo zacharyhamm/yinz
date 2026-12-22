@@ -594,7 +594,10 @@ impl Screen {
         state.widget.set_busy(false);
         match reply {
             Ok(AgentReply::Prompted(response)) => {
-                if response.outcome == AgentOutcome::Ok {
+                if matches!(
+                    response.outcome,
+                    AgentOutcome::Ok | AgentOutcome::Submitted | AgentOutcome::Steered
+                ) {
                     if let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) {
                         browser.clear_prompt();
                     }

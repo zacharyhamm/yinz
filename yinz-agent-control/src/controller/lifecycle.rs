@@ -104,15 +104,19 @@ impl super::AgentController {
             .and_then(|hook| {
                 // A superseded claim's late acceptance predates newer input; it must not
                 // roll consumption back to its own revision.
-                self.agent_controls.iter().find(|pending| {
-                    pending.pane == pane
-                        && pending.kind == event.kind
-                        && !pending.superseded
-                        && pending.prompt.as_ref().is_some_and(|p| {
-                            p.matches_submission(hook)
-                                && (!p.acknowledged() || p.acknowledges(hook))
-                        })
-                })
+                self.agent_controls
+                    .iter()
+                    .filter(|pending| {
+                        pending.pane == pane
+                            && pending.kind == event.kind
+                            && (!pending.superseded || pending.queued)
+                            && pending.prompt.as_ref().is_some_and(|p| {
+                                p.matches_submission(hook)
+                                    && (!p.acknowledged() || p.acknowledges(hook))
+                            })
+                    })
+                    // The same owner that submission correlation picks.
+                    .min_by_key(|pending| pending.queued)
             })
             .map(|pending| pending.input_revision);
         if parent {

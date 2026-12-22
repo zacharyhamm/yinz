@@ -515,10 +515,10 @@ When several conditions block readiness, the first matching reason applies:
 | Reason | Meaning |
 | --- | --- |
 | `prompt_unsupported` | Lifecycle, process or terminal evidence does not permit prompt submission |
-| `not_idle` | The agent is busy, waiting or exited |
+| `not_idle` | The agent is waiting or exited, or it is a busy agent from a plugin provider. Built-in agents stay ready while busy |
 | `pending_submission` | An earlier submission still owns the input and has not been acknowledged. A prompt sent now waits behind a live submission; an unconfirmed one does not block different text (see [Unconfirmed and held submissions](#unconfirmed-and-held-submissions)) |
 | `clearing_draft` | Draft clearing owns the composer until verification or queued writes finish |
-| `unresolved_turn` | An accepted turn still owns the input after an interruption or an unconfirmed outcome; inspect the pane and recover only after it has stopped and its draft is empty |
+| `unresolved_turn` | The agent is idle, but an accepted turn ended without a confirmed outcome. A prompt is still accepted; recover only to clear the record, after the agent has stopped and its draft is empty |
 | `unconsumed_input` | Input consumption is unknown. An explicit prompt clears it before delivery, and `close-completed` discards it; neither needs recovery |
 
 A ready agent has no reason (`null` in JSON). Older responses without the field
@@ -606,7 +606,7 @@ Codex and Muse speak no session lifecycle until the first turn begins, so
 their launchers announce a verified startup instead: Codex from the selected
 conversation's idle status and hook capability check, Muse from the hook
 wiring on disk. Muse hook verification establishes reporting capability only.
-Before the first prompt, Yinz must also detect an empty Muse 1.4.2 composer
+Before the first prompt, Yinz must also detect an empty Muse composer
 with its cursor immediately after `❯ `. Dialogs, drafts, hidden cursors,
 scrolled views, and unknown layouts remain unready. An explicit prompt can replace a draft in that composer.
 Before Muse binds its first conversation, its composer must be visible to distinguish input from setup dialogs.
@@ -622,16 +622,41 @@ and key input require a verified agent command pane. An agent started manually
 inside a shell can appear in listings without satisfying that requirement.
 
 Use `ready` to decide whether a text prompt can be submitted; activity and readiness
-are independent. Claude can be `busy` and `ready` while its parent turn, background
-agents, or background Bash commands are running. Steering requires a visible empty composer
-and uses bracketed paste and Enter without interrupting work. It submits input for
-Claude to consume at its supported opportunity; it does not promise immediate execution.
-Waiting dialogs still block prompts. A prompt sent while an earlier one is still
-being delivered or awaiting acknowledgement is held briefly and then admitted
-through the same checks, so Claude receives it as steering and queues it itself.
-Other providers require idle state, so a held prompt for them is refused as busy.
-Yinz holds such prompts only until the earlier one is acknowledged; it keeps no
-longer-lived prompt queue.
+are independent. Claude, Codex, Pi, Muse and agy can be `busy` and `ready`: their
+prompt editors stay usable during a turn, so a prompt sent then *steers* the agent.
+Agents from plugin providers must be idle. Steering uses bracketed paste and Enter
+without interrupting work, and the agent decides when to take the text up:
+
+| Agent | Text entered during a turn | Acknowledgement |
+| --- | --- | --- |
+| Claude | Queued, taken up during or after the turn | When Claude takes it up. A repeat of the same text in one turn is not acknowledged |
+| Codex | Joins the running turn | At once, with the running turn's ID |
+| Pi | Joins the running turn after the current response's tools | At once, with the running turn's ID. Requires the current reporting extension |
+| Muse | Joins the running turn | None |
+| agy | Queued until the turn ends. Several queued messages become one | Only for a single queued message |
+
+An open dialog replaces the prompt editor, so a prompt sent then is refused with
+nothing written. A waiting agent whose empty editor is still on screen accepts
+prompts. Yinz checks again before Enter, so a dialog that opens after the text was
+typed is not answered.
+
+An existing draft is replaced without interrupting the turn. Yinz sends nothing to
+clear an editor that is visibly empty, and no clear key to a working Codex, Pi or Muse
+whose editor it cannot read. A working Claude never receives Ctrl-C, which
+interrupts its turn even over a draft; Yinz sends Ctrl-U and Ctrl-K until the draft is
+gone, for up to about 128 lines on each side of the cursor. Codex, Pi and Muse receive
+their clear key behind a pasted space. agy receives no clear key, so a draft in its
+editor is sent together with the prompt.
+
+A prompt sent while an earlier one is still being cleared, pasted or submitted is
+held for those few seconds and then admitted through the same checks. Prompts
+already submitted to a working agent hold nothing back, even with identical text.
+
+`agent prompt` waits for the acknowledgement as before, so a steered prompt can
+report `timed_out` although it was delivered; the message says so. The web app and
+the command palette instead take `steered` as the answer: the text and Enter were
+delivered to a working agent, and `acknowledged` stays false. A later acknowledgement
+is still credited to that submission.
 
 The server registers observation before it writes the prompt. Each acknowledged
 Claude submission keeps its own identity and result waiter when another prompt is
@@ -677,7 +702,9 @@ the pending operation. An unrelated conversation cannot complete the wait.
 
 Agent state and operation outcome are separate. An idle agent can have finished,
 failed or been interrupted. For Claude Code, Codex, Muse, Pi, and Antigravity (agy), `agent wait --until idle`
-requires reported idle state and prompt readiness. `unconsumed_input` alone does
+requires reported idle state and prompt readiness. An agent can report idle before it
+takes up text sent during its turn, so unacknowledged text holds the wait until the
+agent has been quiet for three seconds. `unconsumed_input` alone does
 not hold the wait, because the prompt that follows replaces that input; the reply
 still reports the reason. An unpinned Muse pane without its visible composer
 remains pending. For other agents, matching lifecycle reports of idle state
@@ -850,9 +877,7 @@ Yinz keeps an unresolved submission claim until lifecycle reports resolve it or
 the target changes. An unacknowledged claim also ends when the agent provably
 settles past it, when a prompt with different text supersedes it, or when it is
 discarded; see [Unconfirmed and held submissions](#unconfirmed-and-held-submissions).
-Accepted turns with an uncertain outcome block new prompts until resolved.
-An acknowledged Claude turn whose completion waiter timed out can still accept
-steering when `ready` is true. Manual
+Accepted turns with an uncertain outcome do not block new prompts. Manual
 input ends the caller's wait as `interrupted`, but it cannot recall a submission
 already in transit. Its claim can remain until the original turn is resolved.
 A retry cannot take ownership of that turn's completion. For an acknowledged turn
@@ -875,13 +900,16 @@ newer prompt. It no longer blocks the agent indefinitely:
   its late acceptance would start another conversation, so every prompt is refused
   behind it, naming it in `unconfirmed_submission`, until it settles or is discarded.
 - **Identical text** is refused, because its acceptance could not be told apart.
+  Text submitted to a working agent is exempt: agents take it up in order, so the
+  oldest matching submission owns each acknowledgement.
   The refusal names the earlier submission in `unconfirmed_submission`. Change the
   text, wait for it with `agent wait TARGET --submission ID`, or discard it.
 - **Settling releases it.** Once a report arrives after the claim's last write,
   no input follows that report, and the agent then stays idle with no background
   work for three seconds, the claim is released. Its result becomes `interrupted`
   with a message that starts `Unconfirmed:`. The prompt may still have run without
-  a report, so check the timeline before resending. Claude reports Stop before it
+  a report, so check the timeline before resending. A prompt submitted to a working
+  agent ends as `steered` instead. Claude reports Stop before it
   dequeues prompts queued during the turn, which is why idle quiet, not the report
   alone, is required.
 - **Discard.** The web app's "Discard unconfirmed submission" action drops one
@@ -900,14 +928,15 @@ timeout and all checks run again. A held prompt is refused with
 
 - less than 5 seconds of its timeout remain (prompts with a timeout of 5 seconds
   or less are never held and are refused immediately, as before);
-- the earlier prompt's provider is not Claude and is now busy;
+- the earlier prompt leaves a plugin provider's agent busy, or a dialog is open;
 - terminal input from a person arrives, since admitting it would clear their text;
 - the agent changes, closes or is recovered.
 
 A retry with the same submission ID takes over the held prompt's reply; the earlier
 caller is told it was replaced. If the caller disconnects, its held prompts are
-dropped unsent. Conversation resets and web slash commands are never held, and
-no prompt is held behind one: it is refused at once.
+dropped unsent. Web slash commands are held like prompts. Conversation resets sent
+with `agent prompt` are never held and need an idle agent, and no prompt is held
+behind one: it is refused at once.
 
 Codex's bridge observes the final `turn/completed` notification with status `failed`
 and reports it through the existing `StopFailure` lifecycle path.
@@ -1331,20 +1360,20 @@ Use the Rust SDK Harness to test provider hooks. Verify agent registration in a 
 
 ## Automatic draft replacement
 
-An authorized `agent prompt` also authorizes replacement of an idle draft. Do not request separate discard permission.
+An authorized `agent prompt` also authorizes replacement of a draft. Do not request separate discard permission.
 CLI and plugin prompts use the same behavior. No additional flag or recovery command is required.
 Automatic clearing captures the input revision internally and does not require three seconds of quiet.
-Every provider supporting prompts clears before delivery, even when the composer is hidden or its layout is unrecognized.
+An idle agent's composer is cleared before delivery, even when it is hidden or its layout is unrecognized. A working agent's composer is left alone when it is visibly empty, when it cannot be read (Codex, Pi and Muse), and always for agy.
 The legacy `--preserve-draft` flag is accepted but ignored.
-Active work and dialogs still prevent prompt delivery; a prompt sent behind a pending submission is held.
+Dialogs still prevent prompt delivery, and so does active work for conversation resets and plugin providers; a prompt sent behind a pending submission is held.
 
 The prompt validates all arguments and reserves its submission ID before writing.
-It pastes a single space and waits for the write to complete. Then it sends the provider’s clear key.
+It pastes a single space and waits for the write to complete. Then it sends the provider’s clear key, or for a working Claude the keys described in [Readiness and identity](#readiness-and-identity).
 After that write completes, it waits 250ms before delivering the requested text.
 The space gives the clear key something to remove without adding a random prefix to the prompt. Clearing does not require visual verification.
 Providers must bind `clear_key` to clear the whole composer.
 One timeout covers clearing and submission. Clearing failures are available through `wait --submission`, with acknowledgement false.
-New input, conversation replacement, agent activity, caller disconnection, or writer failure cancels further delivery.
+New input, conversation replacement, a dialog, caller disconnection, or writer failure cancels further delivery. So does agent activity for conversation resets and plugin providers.
 During preparation, the first run ID may bind from absent to the derived
 `<provider>:<already-bound conversation>` (for example `claude:<id>` or `codex:<id>`)
 when provider and conversation are unchanged.

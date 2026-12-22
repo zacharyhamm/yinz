@@ -625,6 +625,7 @@ fn agent_control_routes_explicit_targets_replies_and_removes_the_client_once() {
             prompt: "Review this diff.\nExplain the result.".into(),
             wait: true,
             timeout_ms: 60_000,
+            accept_steered: false,
         };
         let clear = AgentRequest::ClearDraft {
             pane_id: PaneId::Terminal(TerminalId::new(2)),

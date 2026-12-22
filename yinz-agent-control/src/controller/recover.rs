@@ -137,6 +137,9 @@ impl super::AgentController {
     }
 }
 
+/// Together with the first write this kills about 128 lines on each side of the cursor.
+const DRAFT_CLEAR_REPEATS: u8 = 7;
+
 impl super::AgentController {
     pub(super) fn clearing_panes(&self) -> Vec<PaneId> {
         self.agent_draft_clears.keys().copied().collect()
@@ -165,11 +168,12 @@ impl super::AgentController {
         }
         let status = self.agent_status(host, pane, None);
         // Prompt preparation is not recovery. Workers and same-conversation
-        // progress may continue while we replace the steering draft.
-        let steering = operation
-            .prompt
-            .as_ref()
-            .is_some_and(|(pending, _, _)| pending.steering);
+        // progress may continue while we replace the steering draft, and a turn may start
+        // or end under it. Only a conversation reset needs the agent to stay as it was.
+        let steering = operation.prompt.as_ref().is_some_and(|(pending, _, _)| {
+            pending.steering
+                || (!pending.clear && Provider::for_kind(&pending.kind).accepts_input_while_busy())
+        });
         // A freshly started agent's run record is bound asynchronously: the plugin
         // keeping its history publishes `<kind>:<conversation>` (`session_run_id`)
         // for the already bound conversation after the agent has reported ready, so
@@ -256,20 +260,54 @@ impl super::AgentController {
                         || now.saturating_duration_since(*since) >= Duration::from_millis(600)
                     {
                         let key = clear_key.clone();
-                        operation.stage = DraftStage::PromptCleared { since: None };
-                        self.write_draft_stage(
-                            host,
-                            pane,
-                            &mut operation,
-                            Some(key),
-                            Vec::new(),
-                            now,
-                        );
+                        // Claude reports idle before it takes up queued text, so a clear key
+                        // sent while some is outstanding could interrupt that turn.
+                        let idle = status
+                            .as_ref()
+                            .is_some_and(|status| status.agent.state == AgentState::Idle)
+                            && !(operation.agent.kind == "claude"
+                                && self.agent_controls.iter().any(|pending| {
+                                    pending.pane == pane
+                                        && pending.queued
+                                        && pending
+                                            .prompt
+                                            .as_ref()
+                                            .is_some_and(|prompt| !prompt.acknowledged())
+                                }));
+                        let (key, bytes) = match crate::providers::busy_clear(&operation.agent.kind)
+                        {
+                            crate::providers::BusyClear::Bytes(bytes) if !idle => (None, bytes),
+                            crate::providers::BusyClear::Keep if !idle => (None, Vec::new()),
+                            _ => (Some(key), Vec::new()),
+                        };
+                        // The clear key empties the editor at once, and pressing it again there
+                        // could do something else.
+                        operation.stage = DraftStage::PromptCleared {
+                            since: None,
+                            repeats: if key.is_none() {
+                                DRAFT_CLEAR_REPEATS
+                            } else {
+                                0
+                            },
+                        };
+                        if key.is_some() || !bytes.is_empty() {
+                            self.write_draft_stage(host, pane, &mut operation, key, bytes, now);
+                        }
                     }
                 },
-                (DraftStage::PromptCleared { since }, _) => {
-                    let since = since.get_or_insert(now);
-                    if now.saturating_duration_since(*since) >= Duration::from_millis(250)
+                (DraftStage::PromptCleared { since, repeats }, composer) => {
+                    let settled = now.saturating_duration_since(*since.get_or_insert(now))
+                        >= Duration::from_millis(250);
+                    if settled
+                        && *repeats > 0
+                        && composer.is_some_and(|composer| !composer.empty)
+                        && let crate::providers::BusyClear::Bytes(bytes) =
+                            crate::providers::busy_clear(&operation.agent.kind)
+                    {
+                        *repeats -= 1;
+                        *since = None;
+                        self.write_draft_stage(host, pane, &mut operation, None, bytes, now);
+                    } else if settled
                         && let Some((mut pending, prefix, paste)) = operation.prompt.take()
                     {
                         pending.input_revision = operation.revision;

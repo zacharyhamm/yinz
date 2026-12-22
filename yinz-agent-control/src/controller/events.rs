@@ -467,6 +467,7 @@ impl super::AgentController {
                 turns.iter().any(|turn| {
                     provider.turn_key(turn.identity.0.as_deref(), turn.identity.1.as_deref())
                         == primary
+                        && (submission.is_none() || turn.submission == submission)
                 })
             });
             if !repeated
@@ -507,7 +508,11 @@ impl super::AgentController {
         let turns = self.agent_events.turns.entry(pane).or_default();
         let same_turn = |turn: &Turn| provider.turn_key(&turn.identity.0, &turn.identity.1) == key;
         if hook.hook_event_name() == "UserPromptSubmit" {
-            if turns.iter().any(same_turn) {
+            // Text that steers a running turn is accepted under that turn's identity, and
+            // each submission still gets its own acknowledgement and completion.
+            if turns.iter().any(|turn| {
+                same_turn(turn) && (submission.is_none() || turn.submission == submission)
+            }) {
                 return;
             }
             turns.push_back(Turn {

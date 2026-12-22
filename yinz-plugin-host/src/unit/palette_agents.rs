@@ -2944,6 +2944,7 @@ fn palette_prompt_peer_uses_owning_session_socket_and_submission_identity() {
         prompt: "continue".into(),
         wait: false,
         timeout_ms: 30_000,
+        accept_steered: false,
     };
     thread::scope(|scope| {
         let expected = request.clone();
@@ -2998,6 +2999,7 @@ fn palette_prompt_peer_bounds_sending_and_cleanup_when_peer_does_not_read() {
         prompt: "x".repeat(8 * 1024 * 1024),
         wait: false,
         timeout_ms: 30_000,
+        accept_steered: false,
     };
     thread::scope(|scope| {
         let (done, result) = crossbeam::channel::bounded(1);

@@ -215,18 +215,50 @@ struct Pending {
     superseded: bool,
     /// Why the claim was kept after its observation ended.
     abandon: Option<AgentOutcome>,
+    /// The caller takes `steered` as its answer.
+    accept_steered: bool,
+    /// The submit key was written while the agent worked. The provider queues such text and
+    /// acknowledges it when it takes it up, possibly much later or never, so the claim keeps
+    /// observing its own submit but neither blocks nor is ended by other prompts.
+    queued: bool,
+    /// `delivery` tracks the submit key of a queued prompt, not its text.
+    submit_receipt: bool,
+    /// Admitted during a wait that left the prompt editor usable: the report that began it.
+    /// A later report may have opened a dialog, which must never receive the submit key.
+    waiting_report: Option<Instant>,
 }
 
 impl Pending {
+    /// Later input on the pane belongs to another prompt, not to this one's composer.
+    fn past_composer(&self) -> bool {
+        Provider::for_kind(&self.kind).accepts_input_while_busy()
+            && (self.queued
+                || self
+                    .prompt
+                    .as_ref()
+                    .is_some_and(PromptObservation::acknowledged))
+    }
+
+    /// Submitted to a working agent that has not reported taking it up. The agent may report
+    /// idle first: Claude reports Stop before it dequeues text entered during the turn.
+    fn awaits_take_up(&self) -> bool {
+        self.queued
+            && self
+                .prompt
+                .as_ref()
+                .is_some_and(|prompt| !prompt.acknowledged())
+    }
+
     /// Abandoned before acknowledgement with nothing left to write: only a late hook can
-    /// still resolve it. Claims kept for a person (`NeedsInput`) remain live.
+    /// still resolve it. Claims kept for a person (`NeedsInput`) remain live, unless their
+    /// submit key was already written to a working agent.
     fn unconfirmed(&self) -> bool {
         self.abandoned
             && !self.command
             && !self.resolved
             && self.delivery.is_none()
             && self.enter_at.is_none()
-            && self.abandon != Some(AgentOutcome::NeedsInput)
+            && (self.queued || self.abandon != Some(AgentOutcome::NeedsInput))
             && self
                 .prompt
                 .as_ref()
@@ -260,6 +292,9 @@ impl Pending {
             return None;
         }
         self.prompt.as_ref().and_then(|prompt| {
+            if self.awaits_take_up() {
+                return None;
+            }
             if !prompt.acknowledged() || self.delivery.is_some() || self.enter_at.is_some() {
                 Some(NotReadyReason::PendingSubmission)
             } else if self.kind == "claude" && !self.blocks_steering {
@@ -303,6 +338,8 @@ enum DraftStage {
     },
     PromptCleared {
         since: Option<Instant>,
+        /// How often the clearing bytes may be written again while the draft is still visible.
+        repeats: u8,
     },
 }
 
@@ -492,6 +529,8 @@ impl AgentController {
                     _ if pending.resolved && !prompt.acknowledged() => "",
                     AgentOutcome::TimedOut if prompt.acknowledged() =>
                         "The agent accepted this turn, but completion was not observed before the timeout. The turn may still be running.",
+                    AgentOutcome::TimedOut if pending.queued =>
+                        "The prompt was delivered to the working agent, which has not reported taking it up; acceptance is uncertain. It may do so later, and some agents never report it.",
                     AgentOutcome::TimedOut =>
                         "Prompt acceptance was not acknowledged; acceptance is uncertain.",
                     AgentOutcome::Interrupted if prompt.acknowledged() =>
@@ -518,6 +557,7 @@ impl AgentController {
                     if !prompt.acknowledged()
                         && !pending.resolved
                         && !pending.clear
+                        && !pending.queued
                         && (pending.delivery.is_none() || outcome == AgentOutcome::Failed)
                         && matches!(
                             outcome,

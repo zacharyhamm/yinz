@@ -43,7 +43,7 @@ Use the actual `spawned.pane_id`, `spawned.tab_id`, `spawned.cwd`, and `spawned.
 `spawned.created_tab_id` identifies a tab created by this launch, including automatic overflow.
 If spawn fails, inspect `spawned` and `launch_resources`: a pane, tab, branch, or worktree may already exist. Reconcile those resources before retrying.
 The idle wait returns status in `agents`. Use its `agent.session_id` as the conversation guard and check `status_available` and `prompt_supported`.
-For Claude, `busy` and `ready` can both be true: send an ordinary prompt to steer active work without interrupting it. Wait for acknowledgement before another submission, and retain each submission ID for its own result. Busy steering requires a visible empty composer; inspect and resolve drafts or dialogs instead of discarding them while work runs.
+For Claude, Codex, Pi, Muse and agy, `busy` and `ready` can both be true: send an ordinary prompt to steer active work without interrupting it, and check `agent.state` first if you want an idle agent instead. Retain each submission ID for its own result. The agent takes the text up at its next opportunity, so a steering prompt can report `timed_out` although it was delivered; Muse never acknowledges one, and agy merges several into one turn. Do not resend it: use `read` or the submission wait. Resolve an open dialog before steering, and do not steer over a person's draft, which the prompt replaces.
 If the agent is idle and `ready` is false only because of `unconsumed_input`, send the requested prompt directly. Do not wait for draft removal or request recovery.
 `unconsumed_input` alone never requires recovery or terminal verification: `prompt` replaces the draft, and `close-completed` closes a completed worker and discards it.
 Other readiness failures still require attention. Muse’s first prompt also requires its visible composer after setup.
@@ -57,7 +57,7 @@ Fix the failing test in calc.py, then run the tests.
 EOF
 ```
 
-Muse hook verification alone does not establish readiness. Before the first prompt, Yinz requires a visible Muse 1.4.2 composer to distinguish input from setup dialogs. An explicit prompt replaces its draft. Yinz never changes workspace trust automatically.
+Muse hook verification alone does not establish readiness. Before the first prompt, Yinz requires a visible Muse composer to distinguish input from setup dialogs. An explicit prompt replaces its draft. Yinz never changes workspace trust automatically.
 
 A fresh Muse pane reports no conversation until its first turn binds one: submit that first prompt unpinned, then pin `--conversation` afterwards.
 An idle state alone does not establish readiness or prove task success.
@@ -199,9 +199,9 @@ Agent plugins and servers together for schema v4. Refresh Pi hooks on remote hos
 See [the agent CLI guide](../../../docs/AGENT_CLI.md#durable-tool-history) for payload fields, limits, redaction caveats, provider gaps,
 and adapter refresh commands. No historical import is performed.
 
-An authorized `agent prompt` already authorizes replacing an idle draft. Do not ask for separate discard permission.
-Submit the guarded prompt directly. Every prompt provider clears the composer before delivery, including unrecognized layouts.
-The command sends a marker paste and the provider’s clear key before the requested prompt. It does not interrupt active work or answer dialogs.
+An authorized `agent prompt` already authorizes replacing a draft. Do not ask for separate discard permission.
+Submit the guarded prompt directly. An idle agent's composer is cleared before delivery, including unrecognized layouts; a working agent's is cleared only when it holds text, and never for agy.
+The command sends a marker paste and the provider’s clear key before the requested prompt. A working Claude gets line-kill keys instead of Ctrl-C. It does not interrupt active work or answer dialogs.
 One timeout covers clearing and submission. Inspect failures with `wait --submission`; clearing failures have acknowledgement false.
 Clearing does not depend on rendered composer text. Status and idle waits are read-only.
 

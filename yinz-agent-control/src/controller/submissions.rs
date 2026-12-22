@@ -2,9 +2,11 @@ use super::*;
 
 impl super::AgentController {
     pub(super) fn event_submission(&self, pane: PaneId, hook: &AgentHook) -> Option<String> {
+        // Prompts that steer one turn share its identity; the newest acknowledgement is the one
+        // this hook just made.
         self.agent_controls
             .iter()
-            .find(|pending| {
+            .rfind(|pending| {
                 pending.pane == pane
                     && pending
                         .prompt

@@ -146,6 +146,9 @@ pub struct Submission {
     pub acknowledged: bool,
     pub turn_id: Option<String>,
     pub result: Option<SubmissionResult>,
+    /// The text and submit key reached a working agent; its acknowledgement may never come.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steered: bool,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

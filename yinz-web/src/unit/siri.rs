@@ -708,6 +708,10 @@ async fn siri_recovers_persisted_sends_by_receipt_without_resending() {
             "The requested tests passed.",
         ),
         (
+            json!({"outcome":"steered","acknowledged":false,"prompt_delivery":"started"}),
+            "The latest message from",
+        ),
+        (
             json!({"outcome":"status_unavailable"}),
             "Delivery is uncertain",
         ),

@@ -8808,7 +8808,9 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
             opening: prompt_request.opening,
             step: prompt_request.step,
             reply: if conversation.is_some() {
-                Ok(AgentReply::Prompted(AgentResponse::new(AgentOutcome::Ok)))
+                Ok(AgentReply::Prompted(AgentResponse::new(
+                    AgentOutcome::Submitted,
+                )))
             } else {
                 Err(
                     "Agent has no conversation ID; refresh agent info before sending a prompt"
@@ -8827,7 +8829,7 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
             assert!(frame.contains("continue"), "{frame}");
             assert!(frame.contains("with tests"), "{frame}");
             // A provider-level rejection also retains the draft, and a later success clears it.
-            for outcome in [AgentOutcome::Rejected, AgentOutcome::Ok] {
+            for outcome in [AgentOutcome::Rejected, AgentOutcome::Steered] {
                 palette_key(&mut screen, BareKey::Enter);
                 let retry = loop {
                     let (instruction, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -8849,7 +8851,7 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
                 assert!(retried.contains("Agent info"), "{retried}");
                 assert_eq!(
                     retried.contains("continue"),
-                    outcome != AgentOutcome::Ok,
+                    outcome != AgentOutcome::Steered,
                     "{retried}"
                 );
                 if outcome == AgentOutcome::Rejected {

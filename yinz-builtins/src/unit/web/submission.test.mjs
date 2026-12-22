@@ -380,6 +380,18 @@ test('command delivery returns the composer to idle and preserves edits made whi
   assert.equal(mismatch.state, 'unknown');
 });
 
+test('steering a working agent clears the attempt so the next message can be sent', async () => {
+  const { subs, fetch } = setup();
+  for (const id of ['uuid-1', 'uuid-2']) {
+    subs.setDraft(A, 'continue');
+    fetch.push(ok('steered', id, { acknowledged: false, prompt_delivery: 'started', message: 'Sent to the working agent.' }));
+    const result = await subs.send(A);
+    assert.equal(result.classification.state, 'steered');
+    assert.equal(subs.get(A).draft, '');
+    assert.deepEqual(subs.view(A), { state: 'idle' });
+  }
+});
+
 const BLOCKED = 'Agent has an unresolved pending submission';
 
 async function refusedByUnconfirmed(extra = {}) {

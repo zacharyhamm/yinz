@@ -1,3 +1,4 @@
+use super::wait::STEERED_MESSAGE;
 use super::*;
 use yinz_types::agent::control::{valid_web_identity, WebAgentAction, WebTerminalInput};
 
@@ -295,6 +296,9 @@ impl super::AgentController {
                                 response.message.clone_from(&result.message);
                             } else if receipt.acknowledged {
                                 response.outcome = AgentOutcome::Submitted;
+                            } else if receipt.steered {
+                                response.outcome = AgentOutcome::Steered;
+                                response.message = Some(STEERED_MESSAGE.into());
                             } else if let Some(blocker) =
                                 self.parked_blocker(pane_id, &submission_id)
                             {
@@ -644,6 +648,10 @@ impl super::AgentController {
                         last_write_at: None,
                         superseded: false,
                         abandon: None,
+                        accept_steered: false,
+                        queued: false,
+                        submit_receipt: false,
+                        waiting_report: None,
                     });
                     return None;
                 }
@@ -699,6 +707,8 @@ impl super::AgentController {
                 ..
             } = &request
             && let Some(submission) = self.submission(pane, submission_id)
+            // A retry of a held command takes over its reply, as for a held prompt.
+            && self.parked_blocker(pane, submission_id).is_none()
         {
             let mut response = self.agent_result(
                 host,
@@ -786,6 +796,7 @@ impl super::AgentController {
                 wait,
                 timeout_ms,
                 submission_id,
+                accept_steered,
                 ..
             } => {
                 let provider = yinz_types::agent::provider::registered_provider(&status.agent.kind);
@@ -804,6 +815,7 @@ impl super::AgentController {
                         timeout_ms,
                         submission_id,
                         released: None,
+                        accept_steered,
                     },
                 );
             },

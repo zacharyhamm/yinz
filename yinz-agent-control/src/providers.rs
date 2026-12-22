@@ -87,6 +87,13 @@ impl Provider {
         }
     }
 
+    /// Whether the prompt editor stays usable while a turn runs, so Enter steers the turn or
+    /// queues the text. Checked with Claude 2.1, Codex 0.179, Pi 1.0, Muse 1.5 and agy 1.6;
+    /// nothing is known about plugin-registered providers.
+    pub fn accepts_input_while_busy(self) -> bool {
+        self != Self::Other
+    }
+
     pub fn default_submit_delay_ms(self) -> u64 {
         match self {
             Self::Claude => 500,
@@ -124,6 +131,13 @@ pub fn encode_prompt(kind: &str, input: Option<&AgentInput>, prompt: String) -> 
     }
 }
 
+fn pi_status_border(row: &str, columns: usize) -> bool {
+    row.chars().count() == columns
+        && row.starts_with("── ")
+        && row.ends_with("──")
+        && row.contains(" Working ")
+}
+
 pub fn draft_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> Option<Composer> {
     let provider = Provider::for_kind(kind);
     if !matches!(provider, Provider::Claude | Provider::Codex | Provider::Pi) {
@@ -138,7 +152,13 @@ pub fn draft_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> Option
     let separator = |row: &String| row.chars().count() == columns && row.chars().all(|c| c == '─');
     let (top, bottom, prefix) = match provider {
         Provider::Claude | Provider::Pi => {
-            let top = rows[..y].iter().rposition(separator)? + 1;
+            // While Pi works, its top border carries the status: `── ⠹ Working ───`.
+            let labelled =
+                |row: &String| provider == Provider::Pi && pi_status_border(row, columns);
+            let top = rows[..y]
+                .iter()
+                .rposition(|row| separator(row) || labelled(row))?
+                + 1;
             let bottom = y + 1 + rows[y + 1..].iter().position(separator)?;
             let prefix = if provider == Provider::Claude { 2 } else { 0 };
             if provider == Provider::Pi {
@@ -146,8 +166,11 @@ pub fn draft_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> Option
                 // editor from full-width rules typed into a multiline draft.
                 let ansi = host.viewport(pane, true)?.1;
                 let top_rule = ansi.viewport.get(top - 1)?;
-                if !top_rule.starts_with("\x1b[38;5;6m")
-                    || ansi.viewport.get(bottom) != Some(top_rule)
+                let bottom_rule = ansi.viewport.get(bottom)?;
+                let cyan = "\x1b[38;5;6m";
+                if !top_rule.starts_with(cyan)
+                    || !bottom_rule.starts_with(cyan)
+                    || (!pi_status_border(&rows[top - 1], columns) && bottom_rule != top_rule)
                 {
                     return None;
                 }
@@ -181,11 +204,16 @@ pub fn draft_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> Option
                 .iter()
                 .filter(|row| !row.trim().is_empty());
             let extra_footer = footer.next();
+            // Codex 0.179 keeps a hint row under the status row; it changes with the draft.
+            let hint_footer = extra_footer.is_some_and(|row| {
+                row.starts_with("  ")
+                    && (row.contains("? for shortcuts") || row.contains("tab to queue message"))
+            });
             let two_row_mode = mode_footer && extra_footer.is_some_and(is_footer);
             if top == 0
                 || !rows[top - 1].trim().is_empty()
                 || (!two_row_mode && (bottom <= y + 1 || !rows[bottom - 1].trim().is_empty()))
-                || (extra_footer.is_some() && !two_row_mode)
+                || (extra_footer.is_some() && !two_row_mode && !hint_footer)
                 || footer.next().is_some()
                 || rows[top + 1..bottom]
                     .iter()
@@ -224,7 +252,10 @@ pub fn draft_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> Option
     let hint = hint.trim_end();
     let known_hint = match provider {
         Provider::Codex => hint == "Ask Codex to do anything",
-        Provider::Claude => hint.starts_with("Try \"") && hint.ends_with('"'),
+        Provider::Claude => {
+            (hint.starts_with("Try \"") && hint.ends_with('"'))
+                || hint == "Press up to edit queued messages"
+        },
         _ => false,
     };
     let placeholder = known_hint
@@ -264,6 +295,44 @@ pub fn draft_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> Option
         empty,
         before_cursor,
     })
+}
+
+/// How to clear the editor of an agent whose turn may be running.
+pub enum BusyClear {
+    /// The ordinary clear key, sent behind text that keeps the editor from being empty.
+    ClearKey,
+    /// Bytes that edit the draft and nothing else.
+    Bytes(Vec<u8>),
+    /// No safe input is known; the prompt joins the draft.
+    Keep,
+}
+
+pub fn busy_clear(kind: &str) -> BusyClear {
+    match Provider::for_kind(kind) {
+        // Claude 2.1.354 interrupts its turn on Ctrl-C even while the editor holds text.
+        // Ctrl-U and Ctrl-K kill the lines before and after the cursor, one per key, and do
+        // nothing in an empty editor. It reads a burst of 128 control bytes as pasted text,
+        // so a longer draft takes several of these writes.
+        Provider::Claude => BusyClear::Bytes([[0x15; 16], [0x0b; 16]].concat()),
+        Provider::Agy => BusyClear::Keep,
+        _ => BusyClear::ClearKey,
+    }
+}
+
+/// Whether the prompt editor is on screen and provably holds no text.
+pub fn empty_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> bool {
+    match Provider::for_kind(kind) {
+        Provider::Muse => muse_composer(host, pane, true),
+        _ => draft_composer(host, pane, kind).is_some_and(|composer| composer.empty),
+    }
+}
+
+/// Whether the prompt editor is on screen, with or without text.
+pub fn visible_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> bool {
+    match Provider::for_kind(kind) {
+        Provider::Muse => muse_composer(host, pane, false),
+        _ => draft_composer(host, pane, kind).is_some(),
+    }
 }
 
 pub fn muse_composer(host: &impl AgentHost, pane_id: PaneId, require_empty: bool) -> bool {

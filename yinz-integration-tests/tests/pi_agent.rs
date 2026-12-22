@@ -179,6 +179,7 @@ fn exercise_pi_launch(suppressed: bool) {
             prompt: "review".into(),
             wait: true,
             timeout_ms: 30_000,
+            accept_steered: false,
         }))
         .unwrap();
     agent.wait_for_stdin(

@@ -124,6 +124,7 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
             preserve_draft: false,
             wait: false,
             timeout_ms: 30_000,
+            accept_steered: false,
         }))
         .unwrap();
     // Include draft preparation in the initial baseline; preserving steering adds
@@ -163,6 +164,7 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
             preserve_draft: true,
             wait: true,
             timeout_ms: 30_000,
+            accept_steered: false,
         }))
         .unwrap();
     let bytes = agent.wait_for_stdin("steering paste and Enter reach Claude", |bytes| {

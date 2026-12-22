@@ -1932,6 +1932,7 @@ fn codex_control_survives_pane_tab_and_failed_adoption_without_reinitialization(
                     prompt: "review".into(),
                     wait: false,
                     timeout_ms: 30_000,
+                    accept_steered: false,
                 }))
                 .unwrap();
             travelling.wait_for_stdin("first prompt is delivered", |bytes| {
@@ -2015,6 +2016,7 @@ fn codex_control_survives_pane_tab_and_failed_adoption_without_reinitialization(
                     prompt: "next".into(),
                     wait: false,
                     timeout_ms: 30_000,
+                    accept_steered: false,
                 }))
                 .unwrap();
             arrived.wait_for_stdin("next prompt reaches the same process", |bytes| {

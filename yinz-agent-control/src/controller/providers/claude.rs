@@ -52,7 +52,12 @@ impl super::super::AgentController {
                     && lifecycle.conversation == hook.session_id()
                     && hook
                         .prompt_id()
-                        .is_some_and(|prompt| lifecycle.claude.activity.turns.contains_key(prompt))
+                        .and_then(|prompt| lifecycle.claude.activity.turns.get(prompt))
+                        .is_some_and(|turn| {
+                            turn.confirmation.is_some()
+                                || turn.awaiting_native_submit
+                                || !self.accepts_claude_steer(pane, hook)
+                        })
             });
         }
         hook.hook_event_name() == "Stop"
@@ -65,6 +70,20 @@ impl super::super::AgentController {
 }
 
 impl super::super::AgentController {
+    /// Claude 2.1.354 reports text taken up mid-turn under the running turn's prompt ID.
+    /// Only a claim still waiting for this text tells that apart from the same hook repeated
+    /// by a second registration.
+    fn accepts_claude_steer(&self, pane: PaneId, hook: &AgentHook) -> bool {
+        let mut matching = self
+            .agent_controls
+            .iter()
+            .filter(|pending| pending.pane == pane && pending.kind == "claude")
+            .filter_map(|pending| pending.prompt.as_ref())
+            .filter(|prompt| prompt.matches_submission(hook))
+            .peekable();
+        matching.peek().is_some() && matching.all(|prompt| !prompt.acknowledged())
+    }
+
     /// Recovery may extend only the current conversation's accepted prompt chain.
     /// Check before state, input consumption, or event publication can be changed.
     pub(in crate::controller) fn ignore_claude_recovery(
@@ -240,21 +259,14 @@ impl super::super::AgentController {
 }
 
 impl super::super::AgentController {
-    pub(in crate::controller) fn advance_claude_observers(
+    pub(in crate::controller) fn advance_prompt_observers(
         &mut self,
         pane: PaneId,
         from: u64,
         to: u64,
     ) {
         for pending in &mut self.agent_controls {
-            if pending.pane == pane
-                && pending.kind == "claude"
-                && pending.input_revision == from
-                && pending
-                    .prompt
-                    .as_ref()
-                    .is_some_and(PromptObservation::acknowledged)
-            {
+            if pending.pane == pane && pending.input_revision == from && pending.past_composer() {
                 pending.input_revision = to;
             }
         }

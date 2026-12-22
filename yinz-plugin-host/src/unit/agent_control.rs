@@ -83,6 +83,7 @@ fn lost_host_control_replies_keep_the_submission_identity_sent_to_screen() {
         prompt: "Review the checkout".into(),
         wait: true,
         timeout_ms: 30_000,
+        accept_steered: false,
     };
     for (request, expected_id) in [
         (prompt(None), None),
@@ -146,6 +147,7 @@ fn host_control_routing_rejection_keeps_the_prompt_submission_identity() {
             prompt: "Review the checkout".into(),
             wait: false,
             timeout_ms: 30_000,
+            accept_steered: false,
         },
         crate::ClientId::new(1),
         &ThreadSenders {

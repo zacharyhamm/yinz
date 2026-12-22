@@ -47,7 +47,7 @@ impl super::AgentController {
             }
         };
         let revision = host.agent_input_revision(pane);
-        self.advance_claude_observers(pane, previous_revision, revision);
+        self.advance_prompt_observers(pane, previous_revision, revision);
         // Even a failed write may have delivered bytes, so it still dates the claim.
         let written = host.agent_input_at(pane).unwrap_or_else(Instant::now);
         if let Some(pending) = self.agent_controls.last_mut() {
@@ -246,12 +246,10 @@ impl super::AgentController {
             operation.failure = Some((AgentOutcome::Failed, error.to_string()));
         }
         operation.revision = host.agent_input_revision(pane);
-        if operation
-            .prompt
-            .as_ref()
-            .is_some_and(|(pending, _, _)| pending.steering)
-        {
-            self.advance_claude_observers(pane, previous_revision, operation.revision);
+        // Queued claims outlive the turn they steered, so preparation for an idle agent must
+        // not look like someone else's input to them either.
+        if operation.prompt.is_some() {
+            self.advance_prompt_observers(pane, previous_revision, operation.revision);
         }
     }
 
@@ -432,6 +430,7 @@ impl super::AgentController {
             timeout_ms,
             submission_id,
             released,
+            accept_steered,
         } = request;
         let submission_id = submission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         if let Err(message) = validate_submission_id(&submission_id) {
@@ -447,7 +446,37 @@ impl super::AgentController {
             if self.take_over_parked(host, pane, &client, &submission_id, &prompt) {
                 return;
             }
-            if self.submission(pane, &submission_id).is_some() {
+            if let Some(receipt) = self.submission(pane, &submission_id) {
+                if accept_steered && receipt.steered && receipt.acknowledged {
+                    // Taken up since the lost reply: a refusal would invite sending it again.
+                    let mut response = self.agent_result(host, pane, AgentOutcome::Submitted, None);
+                    response.acknowledged = true;
+                    response.turn_id.clone_from(&receipt.turn_id);
+                    response.submission_id = Some(submission_id);
+                    response.prompt_delivery = Some(PromptDelivery::Started);
+                    self.agent_reply(host, &client, response);
+                    return;
+                }
+                if accept_steered
+                    && receipt.steered
+                    && !receipt.acknowledged
+                    && receipt
+                        .result
+                        .as_ref()
+                        .is_none_or(|result| result.outcome == AgentOutcome::Steered)
+                {
+                    let message = receipt
+                        .result
+                        .as_ref()
+                        .and_then(|result| result.message.clone())
+                        .unwrap_or_else(|| super::wait::STEERED_MESSAGE.into());
+                    let mut response =
+                        self.agent_result(host, pane, AgentOutcome::Steered, Some(message));
+                    response.submission_id = Some(submission_id);
+                    response.prompt_delivery = Some(PromptDelivery::Started);
+                    self.agent_reply(host, &client, response);
+                    return;
+                }
                 let mut response = self.agent_result(host, pane, AgentOutcome::Rejected,
             Some(format!("submission ID is already retained; inspect its outcome with agent wait {pane} --submission {submission_id}; no input was sent")));
                 response.submission_id = Some(submission_id);
@@ -474,16 +503,18 @@ impl super::AgentController {
         );
         // Match the reset check below, which sees Claude's normalized text: a reset spelled
         // with format controls must not be held either.
-        let reset_or_command = web_command
-            || yinz_types::agent::control::is_conversation_reset(
+        let conversation_reset = !web_command
+            && yinz_types::agent::control::is_conversation_reset(
                 &status.agent.kind,
                 &Provider::for_kind(&status.agent.kind).normalize(prompt.clone()),
             );
         let admission = match self.prompt_gate(
+            host,
+            now,
             pane,
             &status,
             &observation,
-            reset_or_command,
+            conversation_reset,
             timeout_ms,
             released.as_deref(),
         ) {
@@ -587,8 +618,9 @@ impl super::AgentController {
             );
             return;
         }
-        let reset = yinz_types::agent::control::is_conversation_reset(&status.agent.kind, &prompt);
-        if (reset || web_command)
+        let reset = !web_command
+            && yinz_types::agent::control::is_conversation_reset(&status.agent.kind, &prompt);
+        if reset
             && (status.agent.state != AgentState::Idle
                 || self.claude_background_pending(pane)
                 || self.parked_on(pane)
@@ -609,14 +641,22 @@ impl super::AgentController {
             let unconfirmed = only_unconfirmed
                 .then(|| self.oldest_unconfirmed(pane))
                 .flatten();
-            self.refuse_prompt(host, &origin, pane, AgentOutcome::Rejected, "commands and conversation resets require an inactive agent with no outstanding submissions", unconfirmed);
+            self.refuse_prompt(
+                host,
+                &origin,
+                pane,
+                AgentOutcome::Rejected,
+                "conversation resets require an inactive agent with no outstanding submissions",
+                unconfirmed,
+            );
             return;
         }
-        let steering = self.claude_steering(pane, &status.agent);
+        let claude_steering = self.claude_steering(pane, &status.agent);
+        let steering = claude_steering || self.can_steer(host, pane, &status.agent, now);
         // A held prompt's composer is checked at release: the earlier prompt's paste may
         // still occupy it now.
         if !matches!(admission, PromptGate::Park { .. })
-            && steering
+            && claude_steering
             && preserve_draft
             && !self.claude_steering_composer(host, pane)
         {
@@ -649,6 +689,8 @@ impl super::AgentController {
                     submission_id,
                     prompt: raw_prompt,
                     preserve_draft,
+                    web_command,
+                    accept_steered,
                     wait,
                     deadline,
                     parked_revision: host.agent_input_revision(pane),
@@ -675,6 +717,7 @@ impl super::AgentController {
                 acknowledged: false,
                 turn_id: None,
                 result: None,
+                steered: false,
             });
         }
         prune_submissions(submissions, protected.get(&pane));
@@ -690,7 +733,7 @@ impl super::AgentController {
             command: web_command,
             command_enter_sent: false,
             submission_id: Some(submission_id),
-            clear: !web_command && reset,
+            clear: reset,
             steering,
             wait,
             until: AgentState::Idle,
@@ -705,13 +748,30 @@ impl super::AgentController {
             last_write_at: None,
             superseded: false,
             abandon: None,
+            accept_steered,
+            queued: false,
+            submit_receipt: false,
+            waiting_report: (status.agent.state == AgentState::Waiting)
+                .then(|| self.agent_lifecycle.get(&pane).map(|l| l.last_report))
+                .flatten(),
         };
         // Expose Claude's slash command before its arguments can collapse into a chip,
         // and type Codex's `/new`: a pasted command is draft text, not a command.
         // Keep whitespace in the paste: typing a newline or tab would send a key.
         let (prefix, paste) = command_input
             .unwrap_or_else(|| providers::encode_prompt(&status.agent.kind, input, prompt));
-        if steering && preserve_draft {
+        // Clearing an empty editor can interrupt the running turn, so an editor that is
+        // already empty is left alone, and so is one that cannot be read or safely cleared.
+        // Claude's clearing bytes only edit text, so they need no visible editor.
+        let keep_editor = steering
+            && ((claude_steering && preserve_draft)
+                || adapter == Provider::Agy
+                || (matches!(
+                    crate::providers::busy_clear(&status.agent.kind),
+                    crate::providers::BusyClear::ClearKey
+                ) && !crate::providers::visible_composer(host, pane, &status.agent.kind))
+                || crate::providers::empty_composer(host, pane, &status.agent.kind));
+        if keep_editor {
             self.deliver_agent_prompt(host, pending, prefix, paste);
             return;
         }

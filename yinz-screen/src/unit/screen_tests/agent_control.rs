@@ -230,6 +230,7 @@ fn prompt(wait: bool) -> AgentRequest {
         prompt: "review".into(),
         wait,
         timeout_ms: 30_000,
+        accept_steered: false,
     }
 }
 
@@ -1355,7 +1356,7 @@ fn agy_native_turn_bootstraps_readiness_and_allows_prompt() {
     assert_eq!(status_busy.agent.state, AgentState::Busy);
     assert!(status_busy.status_available);
     assert!(status_busy.prompt_supported);
-    assert!(!status_busy.ready);
+    assert!(status_busy.ready, "a working agent can be steered");
 
     startup.envelope.hook_event_name = "Stop".into();
     startup.agy_mut().turn_complete = (Some(true)).into();
@@ -2064,10 +2065,12 @@ fn worker_reports_preserve_parent_identity_claims_and_plugin_broadcasts() {
                 screen.get_pane_info(PANE).unwrap().process.agent.as_ref(),
                 Some(&parent)
             );
-            screen.agent_control_with_clear(unheld_prompt(true), ClientId::new(2), &writes);
-            let rejected = replies(&messages, ClientId::new(2)).pop().unwrap();
-            assert_eq!(rejected.outcome, AgentOutcome::Rejected);
-            assert!(rejected.agents[0].status_available);
+            if !acknowledged {
+                screen.agent_control_with_clear(unheld_prompt(true), ClientId::new(2), &writes);
+                let rejected = replies(&messages, ClientId::new(2)).pop().unwrap();
+                assert_eq!(rejected.outcome, AgentOutcome::Rejected);
+                assert!(rejected.agents[0].status_available);
+            }
             assert!(writes
                 .try_iter()
                 .all(|(instruction, _)| !matches!(instruction, PtyWriteInstruction::Write(..))));
@@ -2157,22 +2160,8 @@ fn prompt_claim_precedes_input_and_acknowledgement_does_not_release_it() {
         replies(&messages, ClientId::new(2)).is_empty(),
         "a prompt behind an unacknowledged claim waits"
     );
+    screen.detach_agent_controls(ClientId::new(2));
     report(&mut screen, hook("UserPromptSubmit"));
-    let held = replies(&messages, ClientId::new(2)).pop().unwrap();
-    assert_eq!(held.outcome, AgentOutcome::Rejected);
-    assert_eq!(held.prompt_delivery, Some(PromptDelivery::NotSent));
-    assert!(held.submission_id.is_some());
-    assert!(
-        held.message
-            .as_deref()
-            .unwrap()
-            .contains("one prompt at a time"),
-        "{:?}",
-        held.message
-    );
-    assert!(writes
-        .try_iter()
-        .all(|(instruction, _)| !matches!(instruction, PtyWriteInstruction::Write(..))));
     let submitted = replies(&messages, CLIENT).pop().unwrap();
     assert_eq!(submitted.outcome, AgentOutcome::Submitted);
     assert!(submitted.acknowledged);
@@ -2182,11 +2171,6 @@ fn prompt_claim_precedes_input_and_acknowledgement_does_not_release_it() {
     let mut old_stop = hook("Stop");
     old_stop.envelope.turn_id = (Some("old-turn".into())).into();
     report(&mut screen, old_stop);
-    screen.agent_control_with_clear(prompt(true), ClientId::new(2), &writes);
-    assert_eq!(
-        replies(&messages, ClientId::new(2))[0].outcome,
-        AgentOutcome::Rejected
-    );
     report(&mut screen, hook("Stop"));
     assert!(
         replies(&messages, CLIENT).is_empty(),
@@ -2675,9 +2659,8 @@ fn timeout_keeps_the_claim_until_the_original_submission_is_resolved() {
 }
 
 #[test]
-fn prompt_rejects_busy_waiting_and_unprepared_terminals_without_writing() {
+fn prompt_rejects_waiting_and_unprepared_terminals_without_writing() {
     for (phase, outcome) in [
-        ("UserPromptSubmit", AgentOutcome::Rejected),
         ("PermissionRequest", AgentOutcome::Rejected),
         ("no-paste", AgentOutcome::StatusUnavailable),
         ("sync-excluded", AgentOutcome::StatusUnavailable),
@@ -2770,11 +2753,13 @@ fn delayed_and_duplicate_acknowledgements_do_not_clear_a_manual_draft() {
             .agents
             .agent_control_deadline_at(std::time::Instant::now())
             .is_none());
-        screen.agent_control_with_clear(prompt(true), ClientId::new(2), &writes);
-        assert_eq!(
-            replies(&messages, ClientId::new(2))[0].outcome,
-            AgentOutcome::Rejected
-        );
+        if !acknowledged_before_draft {
+            screen.agent_control_with_clear(prompt(true), ClientId::new(2), &writes);
+            assert_eq!(
+                replies(&messages, ClientId::new(2))[0].outcome,
+                AgentOutcome::Rejected
+            );
+        }
         report(&mut screen, hook("UserPromptSubmit"));
         report(&mut screen, hook("UserPromptSubmit"));
         report(&mut screen, hook("Stop"));
@@ -2980,7 +2965,8 @@ impl Screen {
             self.refresh_agent_controls_at(now - Duration::from_millis(250 + delay));
             self.refresh_agent_controls_at(now - Duration::from_millis(250));
             let clear = finish_paste(writes);
-            let kind = self.agent_status(pane, None).unwrap().agent.kind;
+            let agent = self.agent_status(pane, None).unwrap().agent;
+            let (kind, idle) = (agent.kind, agent.state == AgentState::Idle);
             let provider = yinz_types::agent::provider::provider(&kind);
             let key = provider
                 .as_ref()
@@ -2989,6 +2975,7 @@ impl Screen {
             assert_eq!(
                 clear,
                 match key {
+                    "Ctrl c" if kind == "claude" && !idle => kill_lines(),
                     "Ctrl c" => vec![3],
                     "Ctrl u" => vec![21],
                     _ => panic!("unexpected test clear key: {key}"),
@@ -3018,6 +3005,7 @@ fn clear_prompt() -> AgentRequest {
         prompt: "/clear".into(),
         wait: true,
         timeout_ms: 30_000,
+        accept_steered: false,
     }
 }
 
@@ -3124,6 +3112,7 @@ fn cli_codex_new_restores_readiness_like_claude_clear() {
                 prompt: "/new".into(),
                 wait: true,
                 timeout_ms: 30_000,
+                accept_steered: false,
             },
             CLIENT,
             &writes,
@@ -3264,6 +3253,7 @@ fn failed_or_unsubmitted_clear_cannot_restore_readiness() {
                     prompt: "/clear extra".into(),
                     wait: true,
                     timeout_ms: 30_000,
+                    accept_steered: false,
                 }
             } else {
                 clear_prompt()
@@ -4656,6 +4646,7 @@ fn collapsed_claude_pastes_acknowledge_the_prompt_they_wrap() {
             prompt: text.clone(),
             wait: true,
             timeout_ms: 30_000,
+            accept_steered: false,
         },
         CLIENT,
         &writes,
@@ -4713,6 +4704,7 @@ fn prompt_delivery_normalizes_only_claude_format_controls() {
                     prompt: text.clone(),
                     wait: true,
                     timeout_ms: 30_000,
+                    accept_steered: false,
                 },
                 CLIENT,
                 &writes,
@@ -4784,6 +4776,7 @@ fn commands_are_rejected_before_claiming_or_writing_input() {
                     prompt: command.into(),
                     wait: true,
                     timeout_ms: 30_000,
+                    accept_steered: false,
                 },
                 CLIENT,
                 &writes,
@@ -5076,7 +5069,6 @@ fn interrupted_accepted_turn_reports_unresolved_until_recovery() {
             expected_session_id: None,
         },
         AgentRequest::List { project: None },
-        prompt(true),
     ] {
         screen.agent_control_with_clear(request, CLIENT, &writes);
         let response = replies(&messages, CLIENT).pop().unwrap();
@@ -5085,12 +5077,6 @@ fn interrupted_accepted_turn_reports_unresolved_until_recovery() {
             response.agents[0].not_ready_reason,
             Some(NotReadyReason::UnresolvedTurn)
         );
-        if response.outcome == AgentOutcome::Rejected {
-            assert!(response
-                .message
-                .unwrap()
-                .contains("unresolved accepted turn"));
-        }
     }
     screen.agent_control(wait(AgentState::Idle), CLIENT);
     assert!(replies(&messages, CLIENT).is_empty());
@@ -5152,6 +5138,7 @@ fn claude_pastes_wait_for_settling_and_quiet_output_and_enter_only_once() {
                     prompt: text.clone(),
                     wait: true,
                     timeout_ms: 30_000,
+                    accept_steered: false,
                 },
                 CLIENT,
                 &writes,
@@ -5303,12 +5290,6 @@ fn claude_confirmation_failure_retains_the_uncertain_submission_claim() {
     assert_eq!(response.outcome, AgentOutcome::StatusUnavailable);
     assert!(response.acknowledged);
     assert!(!response.agents[0].ready);
-    screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
-    assert_eq!(
-        replies(&messages, CLIENT)[0].outcome,
-        AgentOutcome::Rejected
-    );
-    assert!(finish_paste(&writes).is_empty());
     // A second observer can supply valid late evidence after the first was unavailable.
     report_kind(&mut screen, "claude", hook("Stop"));
     assert!(
@@ -5354,6 +5335,7 @@ fn readiness_reasons_follow_priority_in_status_list_and_prompt_rejections() {
             Some(NotReadyReason::PromptUnsupported | NotReadyReason::NotIdle)
         ) {
             report(&mut screen, hook("UserPromptSubmit"));
+            report(&mut screen, hook("PermissionRequest"));
         }
         if reason.is_some() {
             screen.agent_write_for_test();
@@ -5421,11 +5403,11 @@ fn timeout_and_input_interruption_explain_acceptance_and_conditional_recovery() 
             assert_eq!(response.acknowledged, acknowledged);
             assert_eq!(
                 response.agents[0].not_ready_reason,
-                Some(if acknowledged {
-                    NotReadyReason::NotIdle
-                } else {
-                    NotReadyReason::PendingSubmission
-                })
+                match (acknowledged, interrupted) {
+                    (true, true) => Some(NotReadyReason::UnconsumedInput),
+                    (true, false) => None,
+                    (false, _) => Some(NotReadyReason::PendingSubmission),
+                }
             );
             let message = response.message.unwrap();
             assert_eq!(
@@ -6510,12 +6492,7 @@ fn agy_blocking_stop_and_continuation_cannot_finish_a_prompt() {
             AgentReportState::Set(old_idle),
         );
         assert!(replies(&messages, CLIENT).is_empty());
-        screen.agent_control_with_clear(prompt(true), ClientId::new(2), &writes);
-        let rejected = replies(&messages, ClientId::new(2)).pop().unwrap();
-        assert_eq!(rejected.outcome, AgentOutcome::Rejected);
-        assert!(!rejected.agents[0].ready);
-        assert_eq!(rejected.agents[0].agent.state, AgentState::Busy);
-        assert!(finish_paste(&writes).is_empty());
+        assert_eq!(pane_state(&screen), AgentState::Busy);
         report_kind(&mut screen, "agy", hook("PreInvocation"));
         report_kind(&mut screen, "agy", hook("PostToolUse"));
         let mut confirmation = hook("Stop");
@@ -6561,13 +6538,6 @@ fn agy_confirmation_failure_retains_the_uncertain_submission_claim() {
     let response = replies(&messages, CLIENT).pop().unwrap();
     assert_eq!(response.outcome, AgentOutcome::StatusUnavailable);
     assert!(response.acknowledged);
-    assert!(!response.agents[0].ready);
-    screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
-    assert_eq!(
-        replies(&messages, CLIENT)[0].outcome,
-        AgentOutcome::Rejected
-    );
-    assert!(finish_paste(&writes).is_empty());
     // A second observer can supply valid late evidence after the first was unavailable.
     report_kind(&mut screen, "agy", hook("Stop"));
     assert!(
@@ -6761,6 +6731,7 @@ fn cli_pi_new_restores_readiness() {
                 prompt: "/new".into(),
                 wait: true,
                 timeout_ms: 30_000,
+                accept_steered: false,
             },
             CLIENT,
             &writes,
@@ -6834,6 +6805,7 @@ fn pi_normalized_prompt_completes_and_allows_another_prompt() {
                 prompt: text.into(),
                 wait: true,
                 timeout_ms: 30_000,
+                accept_steered: false,
             },
             CLIENT,
             &writes,
@@ -6887,6 +6859,7 @@ fn pi_rejects_commands_and_empty_text_after_trimming() {
                 prompt: text.into(),
                 wait: false,
                 timeout_ms: 30_000,
+                accept_steered: false,
             },
             CLIENT,
             &writes,
@@ -7752,6 +7725,7 @@ fn plugin_agent_input_uses_declared_bytes_delay_and_correlated_hooks() {
             submission_id: None,
             wait: true,
             timeout_ms: 30_000,
+            accept_steered: false,
         },
         CLIENT,
         &writes,
@@ -7840,6 +7814,7 @@ fn plugin_agent_capability_and_command_prefixes_refuse_unsafe_prompt_input() {
                 submission_id: None,
                 wait: true,
                 timeout_ms: 30_000,
+                accept_steered: false,
             },
             CLIENT,
             &writes,
@@ -8172,7 +8147,8 @@ fn clear_draft_cancellation_drains_writes_and_preserves_new_input() {
         );
         assert_eq!(
             screen.agent_status_for_test().ready,
-            matches!(race, "typing" | "disconnect" | "timeout"),
+            // The accepted prompt leaves a working agent, which can be steered.
+            matches!(race, "typing" | "report" | "disconnect" | "timeout"),
             "{race}"
         );
     }
@@ -8935,6 +8911,11 @@ fn warp_replay_restores_paste_mode_and_buffered_output_wins() {
 
 const PROMPT_CLEAR_SPACE: &[u8] = b"\x1b[200~ \x1b[201~";
 
+/// Clears a working Claude's draft without the Ctrl-C that would interrupt it.
+fn kill_lines() -> Vec<u8> {
+    [[0x15; 16], [0x0b; 16]].concat()
+}
+
 #[test]
 fn prompt_automatically_replaces_idle_drafts() {
     for kind in ["claude", "codex", "pi", "agy", "muse"] {
@@ -9392,14 +9373,7 @@ fn automatic_draft_clear_validates_before_writing() {
 
 #[test]
 fn automatic_draft_clear_cancellation_retains_result_and_drains_writer() {
-    for race in [
-        "typing",
-        "report",
-        "disconnect",
-        "timeout",
-        "replacement",
-        "writer",
-    ] {
+    for race in ["typing", "disconnect", "timeout", "replacement", "writer"] {
         let (mut screen, messages, writes) = setup("codex");
         report(&mut screen, hook("SessionStart"));
         let now = Instant::now();
@@ -9420,7 +9394,6 @@ fn automatic_draft_clear_cancellation_retains_result_and_drains_writer() {
         );
         match race {
             "typing" => screen.agent_control(send_keys(vec![BareKey::Char('x')]), ClientId::new(2)),
-            "report" => report(&mut screen, hook("UserPromptSubmit")),
             "disconnect" => screen.detach_agent_controls(CLIENT),
             "replacement" => screen.invalidate_agent_lifecycle(PANE, "test"),
             "writer" => {
@@ -11215,6 +11188,7 @@ fn steering_prompt(id: &str) -> AgentRequest {
         expected_session_id: Some("conversation".into()),
         wait: true,
         timeout_ms: 30_000,
+        accept_steered: false,
     }
 }
 
@@ -11412,13 +11386,6 @@ fn claude_sequential_steering_keeps_each_completion_and_ignores_old_acknowledgem
             }
             report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
             deliver_steering(&mut screen, &writes, "one", ClientId::new(2));
-            screen.agent_control(steering_prompt("blocked"), ClientId::new(3));
-            assert!(
-                replies(&messages, ClientId::new(3)).is_empty(),
-                "a prompt behind unacknowledged steering waits"
-            );
-            // A disconnected caller's held prompt is dropped unsent.
-            screen.detach_agent_controls(ClientId::new(3));
             report_kind(&mut screen, "claude", steering_ack("one"));
             assert!(
                 replies(&messages, CLIENT).is_empty(),
@@ -11426,9 +11393,9 @@ fn claude_sequential_steering_keeps_each_completion_and_ignores_old_acknowledgem
             );
             deliver_steering(&mut screen, &writes, "two", ClientId::new(3));
             report_kind(&mut screen, "claude", steering_ack("one"));
-            assert_eq!(
-                screen.agent_status_for_test().not_ready_reason,
-                Some(NotReadyReason::PendingSubmission)
+            assert!(
+                replies(&messages, ClientId::new(3)).is_empty(),
+                "a repeated hook does not acknowledge the next identical prompt"
             );
             report_kind(
                 &mut screen,
@@ -11438,10 +11405,6 @@ fn claude_sequential_steering_keeps_each_completion_and_ignores_old_acknowledgem
             let first = replies(&messages, ClientId::new(2));
             assert_eq!(first[0].submission_id.as_deref(), Some("one"));
             assert_eq!(first[0].outcome, AgentOutcome::Completed);
-            assert!(
-                !first[0].agents[0].ready,
-                "the next submission still owns the composer"
-            );
             assert!(replies(&messages, ClientId::new(3)).is_empty());
             report_kind(&mut screen, "claude", steering_ack("two"));
             // Latest confirmation can beat the first parent confirmation.
@@ -11694,10 +11657,6 @@ fn claude_background_notifications_cannot_acknowledge_steering_or_hide_permissio
         claude_stop("notification", "background answer", false),
     );
     assert!(replies(&messages, CLIENT).is_empty());
-    assert_eq!(
-        screen.agent_status_for_test().not_ready_reason,
-        Some(NotReadyReason::PendingSubmission)
-    );
     report_kind(&mut screen, "claude", steering_ack("next"));
     report_kind(
         &mut screen,
@@ -12604,7 +12563,10 @@ fn claude_steering_delivery_is_bounded_during_continuous_background_output() {
         screen.refresh_agent_controls_at(at);
         delivered.extend(finish_paste(&writes));
     }
-    assert_eq!(delivered, b"\x03\x1b[200~steer\x1b[201~\r");
+    assert_eq!(
+        delivered,
+        [&kill_lines()[..], b"\x1b[200~steer\x1b[201~\r"].concat()
+    );
     assert!(replies(&messages, CLIENT).is_empty());
     assert!(replies(&messages, ClientId::new(2)).is_empty());
     report_kind(&mut screen, "claude", steering_ack("next"));
@@ -12716,7 +12678,7 @@ fn claude_steering_preparation_stops_when_permission_or_question_hooks_arrive() 
                 panic!("preparation must have a pending write");
             };
             if stage != "marker" {
-                assert_eq!(bytes, b"\x03");
+                assert_eq!(bytes, &kill_lines());
             } else {
                 assert_eq!(bytes, PROMPT_CLEAR_SPACE);
             }
@@ -12811,7 +12773,7 @@ fn claude_steering_preparation_reports_failures_without_sending_the_prompt() {
         assert_eq!(
             finish_paste(&writes),
             if failure == "conversation" {
-                vec![3]
+                kill_lines()
             } else {
                 vec![]
             },
@@ -12934,11 +12896,21 @@ fn claude_steering_attempts_replacement_for_full_and_hidden_composers() {
                 .unwrap();
         }
         screen.agent_control_with_clear(steering_prompt("next"), CLIENT, &writes);
-        assert_eq!(finish_paste(&writes), b"\x1b[200~steer\x1b[201~");
+        // A draft that stays on screen is killed again; one that cannot be read is not.
+        let mut written = finish_paste(&writes);
         let now = Instant::now();
-        screen.refresh_agent_controls_at(now);
-        screen.refresh_agent_controls_at(now + Duration::from_millis(600));
-        assert_eq!(finish_paste(&writes), b"\r");
+        for tick in 0..=40 {
+            screen.refresh_agent_controls_at(now + Duration::from_millis(tick * 100));
+            written.extend(finish_paste(&writes));
+        }
+        assert_eq!(
+            written,
+            [
+                &kill_lines().repeat(if hidden { 0 } else { 7 })[..],
+                b"\x1b[200~steer\x1b[201~\r"
+            ]
+            .concat()
+        );
         assert!(replies(&messages, CLIENT).is_empty());
         report_kind(&mut screen, "claude", steering_ack("next"));
         report_kind(
@@ -20766,6 +20738,7 @@ fn issue85_prompt_at(pane: PaneId, id: &str) -> AgentRequest {
         wait,
         timeout_ms,
         preserve_draft,
+        accept_steered: false,
     }
 }
 
@@ -22630,13 +22603,15 @@ fn settled_agent_releases_an_unconfirmed_claim_after_quiet() {
 const RECOVER_QUIET_FOR_TEST: Duration = Duration::from_secs(3);
 
 #[test]
-fn held_prompt_is_released_as_claude_steering_after_acknowledgement() {
+fn held_prompt_is_released_once_the_steering_prompt_ahead_of_it_is_submitted() {
     let (mut screen, messages, writes) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     screen.agent_control_with_clear(identified_prompt("parent", true), CLIENT, &writes);
     finish_paste(&writes);
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
-    deliver_steering(&mut screen, &writes, "one", ClientId::new(2));
+    draft_frame(&mut screen, "claude", "", 0, Instant::now());
+    screen.agent_control_with_clear(steering_prompt("one"), ClientId::new(2), &writes);
+    assert_eq!(finish_paste(&writes), b"\x1b[200~steer\x1b[201~");
     let mut held = text_prompt("two", "second", true);
     if let AgentRequest::Prompt {
         expected_session_id,
@@ -22673,20 +22648,11 @@ fn held_prompt_is_released_as_claude_steering_after_acknowledgement() {
         status.message
     );
 
-    report_kind(&mut screen, "claude", steering_ack("one"));
-    assert!(replies(&messages, ClientId::new(3)).is_empty());
-    assert!(
-        screen.clearing_draft(PANE),
-        "the held prompt is being prepared"
-    );
-    let marker = finish_paste(&writes);
-    assert_eq!(marker, PROMPT_CLEAR_SPACE);
     let now = Instant::now();
-    screen.refresh_agent_controls_at(now + Duration::from_millis(300));
-    assert_eq!(finish_paste(&writes), vec![3]);
+    screen.refresh_agent_controls_at(now);
     screen.refresh_agent_controls_at(now + Duration::from_millis(600));
-    screen.refresh_agent_controls_at(now + Duration::from_millis(900));
-    assert_eq!(finish_paste(&writes), b"\x1b[200~second\x1b[201~");
+    assert!(replies(&messages, ClientId::new(3)).is_empty());
+    assert_eq!(finish_paste(&writes), b"\r\x1b[200~second\x1b[201~");
     report_kind(&mut screen, "claude", submit_hook("second", "two"));
     report_kind(
         &mut screen,
@@ -22930,11 +22896,13 @@ fn a_held_prompt_refused_unsent_does_not_block_closing_the_completed_turn() {
     report(&mut screen, hook("SessionStart"));
     screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
     finish_paste(&writes);
-    screen.agent_control(text_prompt("held", "other", true), ClientId::new(2));
+    screen.agent_control(timed_prompt("held", "other", 6_000), ClientId::new(2));
     assert!(replies(&messages, ClientId::new(2)).is_empty(), "held");
-    report(&mut screen, hook("UserPromptSubmit"));
+    screen.refresh_agent_controls_at(Instant::now() + Duration::from_secs(2));
     let refused = replies(&messages, ClientId::new(2)).pop().unwrap();
     assert_eq!(refused.prompt_delivery, Some(PromptDelivery::NotSent));
+    finish_paste(&writes);
+    report(&mut screen, hook("UserPromptSubmit"));
     report(&mut screen, hook("Stop"));
     let completed = replies(&messages, CLIENT).pop().unwrap();
     assert_eq!(completed.outcome, AgentOutcome::Completed);
@@ -23085,16 +23053,18 @@ fn timed_prompt(id: &str, text: &str, timeout: u64) -> AgentRequest {
 }
 
 #[test]
-fn a_dialog_before_the_blockers_acknowledgement_keeps_the_held_prompt() {
+fn a_dialog_before_the_blocker_is_submitted_keeps_the_held_prompt() {
     let (mut screen, messages, writes) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     screen.agent_control_with_clear(identified_prompt("parent", true), CLIENT, &writes);
     finish_paste(&writes);
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
-    deliver_steering(&mut screen, &writes, "one", ClientId::new(2));
+    draft_frame(&mut screen, "claude", "", 0, Instant::now());
+    screen.agent_control_with_clear(steering_prompt("one"), ClientId::new(2), &writes);
+    assert_eq!(finish_paste(&writes), b"\x1b[200~steer\x1b[201~");
     screen.agent_control(timed_prompt("two", "second", 30_000), ClientId::new(3));
     assert!(replies(&messages, ClientId::new(3)).is_empty(), "held");
-    // The running turn asks for permission while the steering prompt is still queued.
+    // The running turn asks for permission before the steering prompt's Enter is due.
     report_kind(
         &mut screen,
         "claude",
@@ -23120,18 +23090,21 @@ fn a_dialog_before_the_blockers_acknowledgement_keeps_the_held_prompt() {
     screen.refresh_agent_controls();
     assert!(
         replies(&messages, ClientId::new(3)).is_empty(),
-        "a dialog before the blocker's acknowledgement does not refuse the held prompt"
+        "a dialog before the blocker is submitted does not refuse the held prompt"
     );
     assert!(
         finish_paste(&writes).is_empty(),
         "nothing is written while held"
     );
     report_kind(&mut screen, "claude", hook("PostToolUse"));
-    report_kind(&mut screen, "claude", steering_ack("one"));
+    let now = Instant::now();
+    screen.refresh_agent_controls_at(now);
+    screen.refresh_agent_controls_at(now + Duration::from_millis(600));
     assert!(replies(&messages, ClientId::new(3)).is_empty());
-    assert!(
-        screen.clearing_draft(PANE),
-        "the held prompt is released after the acknowledgement"
+    assert_eq!(
+        finish_paste(&writes),
+        b"\r\x1b[200~second\x1b[201~",
+        "the held prompt is released after the blocker's Enter"
     );
 }
 
@@ -23376,5 +23349,832 @@ fn recorded_kind_controls_direct_and_parked_prompts() {
                 }
             );
         });
+    }
+}
+
+/// The prompt editor as each provider draws it while a turn runs.
+fn working_frame(screen: &mut Screen, kind: &str, text: &str) {
+    let columns = screen.core.tabs[&TabId::new(0)]
+        .get_pane_with_id(PANE)
+        .unwrap()
+        .get_content_columns();
+    let rule = "─".repeat(columns);
+    let cyan = |row: &str| format!("\x1b[38;5;6m{row}\x1b[m");
+    let cursor = text.chars().count() + 1;
+    let frame = match kind {
+        "codex" => format!(
+            "• Working (3s • esc to interrupt)\r\n\r\n› {text}\r\n\r\n  GPT-6.2-Sol low · /work\r\n  {}\x1b[3;{}H",
+            if text.is_empty() { "← for agents · ? for shortcuts" } else { "tab to queue message" },
+            cursor + 2
+        ),
+        "pi" => {
+            let label = "── ⠹ Working ";
+            let top = format!("{label}{}", "─".repeat(columns - label.chars().count()));
+            format!(
+                "running\r\n\r\n{}\r\n{text}\r\n{}\r\n/work\r\n0% (openai) gpt-5.5\x1b[4;{cursor}H",
+                cyan(&top),
+                cyan(&rule)
+            )
+        },
+        "claude" => format!(
+            "running\r\n\r\n{rule}\r\n❯ {text}\r\n{rule}\r\n  auto mode on\x1b[4;{}H",
+            cursor + 2
+        ),
+        "muse" => format!(
+            "running\r\n\r\n{rule}\r\n❯ {text}\r\n{rule}\r\n  muse\x1b[4;{}H",
+            cursor + 2
+        ),
+        _ => format!(
+            "running\r\n\r\n{rule}\r\n> {text}\r\n{rule}\r\n  esc to cancel\x1b[4;{}H",
+            cursor + 2
+        ),
+    };
+    screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(0))
+        .unwrap()
+        .handle_pty_bytes(
+            TerminalId::new(7),
+            format!("\x1b[2J\x1b[H{frame}\x1b[?25h").into_bytes(),
+        )
+        .unwrap();
+}
+
+fn working(
+    kind: &str,
+) -> (
+    Screen,
+    CapturedClientMessages,
+    Receiver<(PtyWriteInstruction, ErrorContext)>,
+) {
+    let (mut screen, messages, writes) = setup(kind);
+    report_kind(&mut screen, kind, hook("SessionStart"));
+    report_kind(
+        &mut screen,
+        kind,
+        submit_hook("typed by a person", "running"),
+    );
+    working_frame(&mut screen, kind, "");
+    writes.try_iter().for_each(drop);
+    (screen, messages, writes)
+}
+
+fn opened_dialog(kind: &str) -> AgentHook {
+    if kind == "claude" {
+        claude_permission_prompt()
+    } else {
+        hook("PermissionRequest")
+    }
+}
+
+fn web_prompt(kind: &str, id: &str, text: &str) -> AgentRequest {
+    AgentRequest::WebGuarded {
+        pane_id: PANE,
+        expected_kind: kind.into(),
+        expected_session_id: "conversation".into(),
+        action: yinz_types::agent::control::WebAgentAction::Prompt {
+            text: text.into(),
+            submission_id: id.into(),
+        },
+    }
+}
+
+/// Send one web prompt to a working agent and return its answer and every byte written.
+fn steer(
+    screen: &mut Screen,
+    messages: &CapturedClientMessages,
+    writes: &Receiver<(PtyWriteInstruction, ErrorContext)>,
+    request: AgentRequest,
+) -> (Option<AgentResponse>, Vec<u8>) {
+    let client = ClientId::new(5);
+    let start = Instant::now();
+    screen.agent_control_at(
+        request,
+        crate::screen::agent_control::Reply::Client(client),
+        start,
+    );
+    let mut written = finish_paste(writes);
+    for step in 1..=20 {
+        screen.refresh_agent_controls_at(start + Duration::from_millis(step * 250));
+        written.extend(finish_paste(writes));
+    }
+    (replies(messages, client).pop(), written)
+}
+
+#[test]
+fn a_working_agent_receives_web_prompts_without_a_clear_key() {
+    for kind in ["claude", "codex", "pi", "muse", "agy"] {
+        let (mut screen, messages, writes) = working(kind);
+        assert_eq!(pane_state(&screen), AgentState::Busy, "{kind}");
+        for (id, text) in [("one", "first"), ("two", "second"), ("three", "second")] {
+            let (answer, written) =
+                steer(&mut screen, &messages, &writes, web_prompt(kind, id, text));
+            let answer = answer.unwrap_or_else(|| panic!("{kind}: no answer to {id}"));
+            assert_eq!(answer.outcome, AgentOutcome::Steered, "{kind}: {answer:?}");
+            assert!(!answer.acknowledged);
+            assert_eq!(answer.submission_id.as_deref(), Some(id));
+            assert_eq!(
+                written,
+                format!("\x1b[200~{text}\x1b[201~\r").into_bytes(),
+                "{kind}: exactly the text and Enter"
+            );
+        }
+        let (retry, written) = steer(
+            &mut screen,
+            &messages,
+            &writes,
+            web_prompt(kind, "one", "first"),
+        );
+        assert_eq!(retry.unwrap().outcome, AgentOutcome::Steered, "{kind}");
+        assert!(written.is_empty(), "{kind}: a retry never resends");
+    }
+}
+
+#[test]
+fn a_working_agents_draft_is_cleared_only_behind_the_marker() {
+    for kind in ["codex", "pi"] {
+        let (mut screen, messages, writes) = working(kind);
+        working_frame(&mut screen, kind, "draft");
+        let (answer, written) = steer(
+            &mut screen,
+            &messages,
+            &writes,
+            web_prompt(kind, "one", "first"),
+        );
+        assert_eq!(answer.unwrap().outcome, AgentOutcome::Steered, "{kind}");
+        assert_eq!(
+            written,
+            [PROMPT_CLEAR_SPACE, &[3], b"\x1b[200~first\x1b[201~\r"].concat(),
+            "{kind}"
+        );
+    }
+}
+
+/// Claude interrupts its turn on Ctrl-C whatever its editor holds.
+#[test]
+fn a_working_claudes_draft_is_killed_line_by_line_until_it_is_gone() {
+    // The draft is gone after this many writes, or never seen to go.
+    for (gone_after, expected) in [(1, 1), (3, 3), (usize::MAX, 8)] {
+        let (mut screen, messages, writes) = working("claude");
+        working_frame(&mut screen, "claude", "draft");
+        let client = ClientId::new(5);
+        let start = Instant::now();
+        screen.agent_control_at(
+            web_prompt("claude", "one", "first"),
+            crate::screen::agent_control::Reply::Client(client),
+            start,
+        );
+        let mut written = finish_paste(&writes);
+        let mut kills = 0;
+        for tick in 1..=80 {
+            screen.refresh_agent_controls_at(start + Duration::from_millis(tick * 100));
+            let bytes = finish_paste(&writes);
+            if bytes == kill_lines() {
+                kills += 1;
+                if kills == gone_after {
+                    working_frame(&mut screen, "claude", "");
+                }
+            }
+            written.extend(bytes);
+        }
+        assert_eq!(kills, expected);
+        assert_eq!(
+            written,
+            [
+                PROMPT_CLEAR_SPACE,
+                &kill_lines().repeat(expected),
+                b"\x1b[200~first\x1b[201~\r"
+            ]
+            .concat(),
+            "gone after {gone_after}"
+        );
+        assert_eq!(
+            replies(&messages, client).pop().unwrap().outcome,
+            AgentOutcome::Steered
+        );
+    }
+}
+
+/// Claude 2.1.354 reports text taken up mid-turn under the running turn's prompt ID, and
+/// repeats every hook once per registration.
+#[test]
+fn claude_steers_are_acknowledged_under_the_running_turn() {
+    let (mut screen, messages, writes) = working("claude");
+    for (id, text) in [("one", "first"), ("two", "second"), ("three", "second")] {
+        steer(
+            &mut screen,
+            &messages,
+            &writes,
+            web_prompt("claude", id, text),
+        )
+        .0
+        .unwrap();
+    }
+    for text in ["first", "first", "second", "second"] {
+        report_kind(&mut screen, "claude", submit_hook(text, "running"));
+    }
+    report_kind(&mut screen, "claude", claude_stop("running", "done", false));
+    let mut outcome = |id: &str| {
+        screen.agent_control(
+            AgentRequest::WebGuarded {
+                pane_id: PANE,
+                expected_kind: "claude".into(),
+                expected_session_id: "conversation".into(),
+                action: yinz_types::agent::control::WebAgentAction::SubmissionStatus {
+                    submission_id: id.into(),
+                },
+            },
+            CLIENT,
+        );
+        replies(&messages, CLIENT).pop().unwrap().outcome
+    };
+    assert_eq!(outcome("one"), AgentOutcome::Completed);
+    assert_eq!(outcome("two"), AgentOutcome::Completed);
+    // A second copy of the same text cannot be told from a repeated hook.
+    assert_eq!(outcome("three"), AgentOutcome::Steered);
+}
+
+#[test]
+fn late_acknowledgements_credit_steered_prompts_in_order() {
+    let (mut screen, messages, writes) = working("codex");
+    for (id, text) in [("one", "same"), ("two", "same"), ("three", "other")] {
+        steer(
+            &mut screen,
+            &messages,
+            &writes,
+            web_prompt("codex", id, text),
+        )
+        .0
+        .unwrap();
+    }
+    let status = |screen: &mut Screen, id: &str| {
+        screen.agent_control(
+            AgentRequest::WebGuarded {
+                pane_id: PANE,
+                expected_kind: "codex".into(),
+                expected_session_id: "conversation".into(),
+                action: yinz_types::agent::control::WebAgentAction::SubmissionStatus {
+                    submission_id: id.into(),
+                },
+            },
+            CLIENT,
+        );
+        replies(&messages, CLIENT).pop().unwrap()
+    };
+    // Codex accepts every steer under the running turn.
+    let accepted = |text: &str| submit_hook(text, "running");
+    for (text, outcomes) in [
+        ("typed in the terminal", [AgentOutcome::Steered; 3]),
+        (
+            "same",
+            [
+                AgentOutcome::Submitted,
+                AgentOutcome::Steered,
+                AgentOutcome::Steered,
+            ],
+        ),
+        (
+            "same",
+            [
+                AgentOutcome::Submitted,
+                AgentOutcome::Submitted,
+                AgentOutcome::Steered,
+            ],
+        ),
+        ("other", [AgentOutcome::Submitted; 3]),
+    ] {
+        report(&mut screen, accepted(text));
+        for (id, outcome) in ["one", "two", "three"].into_iter().zip(outcomes) {
+            let answer = status(&mut screen, id);
+            assert_eq!(answer.outcome, outcome, "{id} after {text}: {answer:?}");
+        }
+    }
+    report(
+        &mut screen,
+        with_fields(&hook("Stop"), json!({"prompt_id": "running"})),
+    );
+    for id in ["one", "two", "three"] {
+        assert_eq!(
+            status(&mut screen, id).outcome,
+            AgentOutcome::Completed,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn an_unacknowledged_steer_ends_once_the_agent_settles() {
+    // agy merges queued messages into one turn, so no hook matches either of them.
+    let (mut screen, messages, writes) = working("agy");
+    for id in ["one", "two"] {
+        steer(
+            &mut screen,
+            &messages,
+            &writes,
+            web_prompt("agy", id, "same"),
+        )
+        .0
+        .unwrap();
+    }
+    report_kind(&mut screen, "agy", submit_hook("same\nsame", "merged"));
+    let mut stop = with_fields(&hook("Stop"), json!({"prompt_id": "merged"}));
+    stop.agy_mut().turn_complete = (Some(true)).into();
+    report_kind(&mut screen, "agy", stop);
+    screen.refresh_agent_controls_at(Instant::now() + Duration::from_secs(10));
+    let status = screen.agent_status_for_test();
+    assert_eq!(status.agent.state, AgentState::Idle);
+    assert_ne!(
+        status.not_ready_reason,
+        Some(NotReadyReason::PendingSubmission)
+    );
+    screen.agent_control(wait_submission("one"), CLIENT);
+    let settled = replies(&messages, CLIENT).pop().unwrap();
+    assert_eq!(settled.outcome, AgentOutcome::Steered);
+    assert!(settled
+        .message
+        .unwrap()
+        .contains("settled without reporting"));
+    let (retry, written) = steer(
+        &mut screen,
+        &messages,
+        &writes,
+        web_prompt("agy", "one", "same"),
+    );
+    assert_eq!(retry.unwrap().outcome, AgentOutcome::Steered);
+    assert!(written.is_empty(), "a retry after settling never resends");
+}
+
+#[test]
+fn an_unacknowledged_steer_is_not_ended_or_credited_by_the_next_idle_prompt() {
+    let (mut screen, messages, writes) = working("muse");
+    let observer = ClientId::new(2);
+    screen.agent_control(text_prompt("one", "same", true), observer);
+    assert_eq!(finish_paste(&writes), b"\x1b[200~same\x1b[201~");
+    let now = Instant::now();
+    screen.refresh_agent_controls_at(now);
+    screen.refresh_agent_controls_at(now + Duration::from_millis(600));
+    assert_eq!(finish_paste(&writes), b"\r");
+    // Muse never reports text taken up during a turn.
+    report_kind(&mut screen, "muse", hook("Stop"));
+    assert_eq!(pane_state(&screen), AgentState::Idle);
+    screen.agent_control_with_clear(text_prompt("two", "same", true), CLIENT, &writes);
+    finish_paste(&writes);
+    screen.refresh_agent_controls();
+    assert!(
+        replies(&messages, observer).is_empty(),
+        "preparing the next prompt is not input that interrupts the steer"
+    );
+    report_kind(&mut screen, "muse", submit_hook("same", "next"));
+    assert!(screen.agent_status_for_test().ready);
+    report_kind(&mut screen, "muse", hook("Stop"));
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::Completed
+    );
+    assert!(
+        replies(&messages, observer).is_empty(),
+        "the later turn belongs to the prompt that started it"
+    );
+}
+
+#[test]
+fn an_idle_claude_with_queued_text_never_receives_ctrl_c() {
+    let (mut screen, messages, writes) = working("claude");
+    steer(
+        &mut screen,
+        &messages,
+        &writes,
+        web_prompt("claude", "one", "first"),
+    )
+    .0
+    .unwrap();
+    // Claude reports the end of its turn before it takes up the queued text.
+    report_kind(&mut screen, "claude", claude_stop("running", "done", false));
+    assert_eq!(pane_state(&screen), AgentState::Idle);
+    working_frame(&mut screen, "claude", "draft");
+    let now = Instant::now();
+    screen.agent_control_at(
+        web_prompt("claude", "two", "second"),
+        crate::screen::agent_control::Reply::Client(CLIENT),
+        now,
+    );
+    assert_eq!(finish_paste(&writes), PROMPT_CLEAR_SPACE);
+    screen.refresh_agent_controls_at(now + Duration::from_millis(250));
+    assert_eq!(finish_paste(&writes), kill_lines());
+}
+
+#[test]
+fn a_worker_wait_does_not_keep_an_unacknowledged_steer_forever() {
+    let (mut screen, messages, writes) = working("codex");
+    steer(
+        &mut screen,
+        &messages,
+        &writes,
+        web_prompt("codex", "one", "first"),
+    )
+    .0
+    .unwrap();
+    for name in ["PermissionRequest", "PostToolUse"] {
+        let mut worker = hook(name);
+        worker.envelope.agent_id = (Some("worker".into())).into();
+        report(&mut screen, worker);
+    }
+    report(&mut screen, hook("Stop"));
+    assert_eq!(pane_state(&screen), AgentState::Idle);
+    screen.refresh_agent_controls_at(Instant::now() + Duration::from_secs(10));
+    screen.agent_control(wait_submission("one"), CLIENT);
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::Steered
+    );
+}
+
+#[test]
+fn a_retry_of_a_held_web_command_takes_over_its_reply() {
+    let (mut screen, messages, writes) = working("codex");
+    let now = Instant::now();
+    let send = |screen: &mut Screen, id: &str, text: &str, client: ClientId| {
+        screen.agent_control_at(
+            web_prompt("codex", id, text),
+            crate::screen::agent_control::Reply::Client(client),
+            now,
+        );
+    };
+    send(&mut screen, "one", "first", CLIENT);
+    send(&mut screen, "two", "/compact", ClientId::new(2));
+    send(&mut screen, "two", "/compact", ClientId::new(3));
+    assert!(replies(&messages, ClientId::new(3)).is_empty(), "held");
+    assert!(replies(&messages, ClientId::new(2))[0]
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("still queued"));
+    let mut written = finish_paste(&writes);
+    for step in 1..=20 {
+        screen.refresh_agent_controls_at(now + Duration::from_millis(step * 250));
+        written.extend(finish_paste(&writes));
+    }
+    assert_eq!(
+        replies(&messages, ClientId::new(3)).pop().unwrap().outcome,
+        AgentOutcome::CommandSent
+    );
+    assert_eq!(written, b"\x1b[200~first\x1b[201~\r/compact\r");
+}
+
+#[test]
+fn typing_in_the_terminal_does_not_block_later_prompts() {
+    for kind in ["codex", "claude", "pi", "muse", "agy"] {
+        let (mut screen, messages, writes) = setup(kind);
+        report_kind(&mut screen, kind, hook("SessionStart"));
+        screen.agent_control_with_clear(text_prompt("one", "review", true), CLIENT, &writes);
+        finish_paste(&writes);
+        report_kind(&mut screen, kind, submit_hook("review", "running"));
+        screen.agent_write_for_test();
+        screen.refresh_agent_controls();
+        assert_eq!(
+            replies(&messages, CLIENT).pop().unwrap().outcome,
+            AgentOutcome::Interrupted
+        );
+        finish_paste(&writes);
+        working_frame(&mut screen, kind, "");
+        let (answer, written) = steer(
+            &mut screen,
+            &messages,
+            &writes,
+            web_prompt(kind, "two", "more"),
+        );
+        assert_eq!(answer.unwrap().outcome, AgentOutcome::Steered, "{kind}");
+        assert!(written.ends_with(b"\x1b[200~more\x1b[201~\r"), "{kind}");
+    }
+}
+
+#[test]
+fn a_dialog_that_opens_after_the_paste_never_receives_enter() {
+    for kind in ["codex", "claude", "pi", "muse", "agy"] {
+        let (mut screen, messages, writes) = working(kind);
+        let client = ClientId::new(5);
+        screen.agent_control_with_clear(web_prompt(kind, "one", "first"), client, &writes);
+        let now = Instant::now();
+        for step in 1..=8 {
+            if finish_paste(&writes).ends_with(b"\x1b[200~first\x1b[201~") {
+                break;
+            }
+            assert!(step < 8, "{kind}: the text is never pasted");
+            screen.refresh_agent_controls_at(now + Duration::from_millis(step * 250));
+        }
+        report_kind(&mut screen, kind, opened_dialog(kind));
+        assert_eq!(pane_state(&screen), AgentState::Waiting, "{kind}");
+        for step in 1..=8 {
+            screen.refresh_agent_controls_at(now + Duration::from_secs(2 + step));
+            assert!(finish_paste(&writes).is_empty(), "{kind}");
+        }
+        assert_eq!(
+            replies(&messages, client).pop().unwrap().outcome,
+            AgentOutcome::Interrupted,
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn a_waiting_agent_is_steered_only_through_its_visible_editor() {
+    for kind in ["codex", "claude", "pi", "muse"] {
+        for editor in [true, false] {
+            let (mut screen, messages, writes) = working(kind);
+            report_kind(&mut screen, kind, opened_dialog(kind));
+            assert_eq!(pane_state(&screen), AgentState::Waiting, "{kind}");
+            if !editor {
+                screen
+                    .core
+                    .tabs
+                    .get_mut(&TabId::new(0))
+                    .unwrap()
+                    .handle_pty_bytes(
+                        TerminalId::new(7),
+                        b"\x1b[2J\x1b[HAllow Bash?\r\n> 1. Yes\r\n  2. No".to_vec(),
+                    )
+                    .unwrap();
+            }
+            let later = Instant::now() + Duration::from_secs(2);
+            let client = ClientId::new(5);
+            screen.agent_control_at(
+                web_prompt(kind, "one", "first"),
+                crate::screen::agent_control::Reply::Client(client),
+                later,
+            );
+            let mut written = finish_paste(&writes);
+            for step in 1..=8 {
+                screen.refresh_agent_controls_at(later + Duration::from_millis(step * 250));
+                written.extend(finish_paste(&writes));
+            }
+            let answer = replies(&messages, client).pop().unwrap();
+            if editor {
+                assert_eq!(answer.outcome, AgentOutcome::Steered, "{kind}: {answer:?}");
+                assert_eq!(written, b"\x1b[200~first\x1b[201~\r", "{kind}");
+            } else {
+                assert_eq!(answer.outcome, AgentOutcome::Rejected, "{kind}");
+                assert!(written.is_empty(), "{kind}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wait_reported_just_now_may_still_hide_its_dialog() {
+    let (mut screen, messages, writes) = working("codex");
+    report(&mut screen, hook("PermissionRequest"));
+    screen.agent_control(web_prompt("codex", "one", "first"), CLIENT);
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::Rejected
+    );
+    assert!(finish_paste(&writes).is_empty());
+}
+
+#[test]
+fn web_commands_reach_a_working_agent_and_cli_resets_do_not() {
+    for kind in ["codex", "claude", "pi"] {
+        for text in ["/compact", "/clear", "/new"] {
+            let (mut screen, messages, writes) = working(kind);
+            // An earlier steer nobody acknowledged does not hold the command back.
+            steer(
+                &mut screen,
+                &messages,
+                &writes,
+                web_prompt(kind, "one", "first"),
+            )
+            .0
+            .unwrap();
+            let (answer, written) = steer(
+                &mut screen,
+                &messages,
+                &writes,
+                web_prompt(kind, "two", text),
+            );
+            assert_eq!(
+                answer.unwrap().outcome,
+                AgentOutcome::CommandSent,
+                "{kind}: {text}"
+            );
+            assert!(written.ends_with(b"\r"), "{kind}: {text}");
+        }
+        let (mut screen, messages, writes) = working(kind);
+        let reset = if kind == "claude" { "/clear" } else { "/new" };
+        screen.agent_control(text_prompt("reset", reset, true), CLIENT);
+        let refused = replies(&messages, CLIENT).pop().unwrap();
+        assert_eq!(refused.outcome, AgentOutcome::Rejected, "{kind}");
+        assert!(finish_paste(&writes).is_empty());
+    }
+}
+
+#[test]
+fn a_prompt_sent_while_a_command_is_prepared_follows_it() {
+    let (mut screen, messages, writes) = working("codex");
+    let now = Instant::now();
+    screen.agent_control_at(
+        web_prompt("codex", "one", "/compact"),
+        crate::screen::agent_control::Reply::Client(CLIENT),
+        now,
+    );
+    let mut written = finish_paste(&writes);
+    screen.agent_control_at(
+        web_prompt("codex", "two", "next"),
+        crate::screen::agent_control::Reply::Client(ClientId::new(2)),
+        now,
+    );
+    for step in 1..=20 {
+        screen.refresh_agent_controls_at(now + Duration::from_millis(step * 250));
+        written.extend(finish_paste(&writes));
+    }
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::CommandSent
+    );
+    assert_eq!(
+        replies(&messages, ClientId::new(2)).pop().unwrap().outcome,
+        AgentOutcome::Steered
+    );
+    assert_eq!(written, b"/compact\r\x1b[200~next\x1b[201~\r");
+}
+
+#[test]
+fn a_turn_that_starts_while_the_draft_is_cleared_does_not_stop_the_prompt() {
+    let (mut screen, messages, writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    let now = Instant::now();
+    draft_frame(&mut screen, "codex", "draft", 5, now);
+    screen.agent_control_at(
+        web_prompt("codex", "one", "first"),
+        crate::screen::agent_control::Reply::Client(CLIENT),
+        now,
+    );
+    assert_eq!(finish_paste(&writes), PROMPT_CLEAR_SPACE);
+    report(&mut screen, submit_hook("typed by a person", "running"));
+    let mut written = Vec::new();
+    for step in 1..=12 {
+        screen.refresh_agent_controls_at(now + Duration::from_millis(step * 250));
+        written.extend(finish_paste(&writes));
+    }
+    assert_eq!(written, b"\x03\x1b[200~first\x1b[201~\r");
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::Steered
+    );
+}
+
+#[test]
+fn an_idle_wait_covers_text_the_agent_has_yet_to_take_up() {
+    for taken_up in [true, false] {
+        let (mut screen, messages, writes) = working("claude");
+        steer(
+            &mut screen,
+            &messages,
+            &writes,
+            web_prompt("claude", "one", "first"),
+        )
+        .0
+        .unwrap();
+        // Claude reports the end of its turn before it takes up the queued text.
+        report_kind(&mut screen, "claude", claude_stop("running", "old", false));
+        assert_eq!(pane_state(&screen), AgentState::Idle);
+        screen.agent_control(wait(AgentState::Idle), CLIENT);
+        assert!(
+            replies(&messages, CLIENT).is_empty(),
+            "the queued text may still start a turn"
+        );
+        assert!(screen
+            .agents
+            .agent_control_deadline_at(Instant::now())
+            .is_some_and(|wake| wake <= RECOVER_QUIET_FOR_TEST));
+        if taken_up {
+            report_kind(&mut screen, "claude", submit_hook("first", "next"));
+            assert!(replies(&messages, CLIENT).is_empty());
+            report_kind(&mut screen, "claude", claude_stop("next", "new", false));
+            screen.refresh_agent_controls();
+        } else {
+            screen.refresh_agent_controls_at(Instant::now() + RECOVER_QUIET_FOR_TEST);
+        }
+        let idle = replies(&messages, CLIENT).pop().unwrap();
+        assert_eq!(idle.outcome, AgentOutcome::Ok);
+        assert_eq!(
+            idle.message.as_deref(),
+            Some(if taken_up { "new" } else { "old" })
+        );
+    }
+}
+
+#[test]
+fn a_failed_submit_key_is_never_reported_as_steered() {
+    let (mut screen, messages, writes) = working("codex");
+    let now = Instant::now();
+    screen.agent_control_at(
+        web_prompt("codex", "one", "first"),
+        crate::screen::agent_control::Reply::Client(CLIENT),
+        now,
+    );
+    assert_eq!(finish_paste(&writes), b"\x1b[200~first\x1b[201~");
+    screen.refresh_agent_controls_at(now);
+    screen.refresh_agent_controls_at(now + Duration::from_millis(600));
+    for (instruction, _) in writes.try_iter() {
+        if let PtyWriteInstruction::Write(_, _, Some(mut completion)) = instruction {
+            completion.set_error_message("test writer failure".into());
+        }
+    }
+    screen.refresh_agent_controls_at(now + Duration::from_millis(700));
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::Failed
+    );
+    let (retry, written) = steer(
+        &mut screen,
+        &messages,
+        &writes,
+        web_prompt("codex", "one", "first"),
+    );
+    assert_eq!(retry.unwrap().outcome, AgentOutcome::Rejected);
+    assert!(written.is_empty());
+}
+
+#[test]
+fn a_retry_after_the_agent_took_the_text_up_reports_it_submitted() {
+    let (mut screen, messages, writes) = working("codex");
+    let request = || web_prompt("codex", "one", "first");
+    steer(&mut screen, &messages, &writes, request()).0.unwrap();
+    report(&mut screen, submit_hook("first", "running"));
+    for finished in [false, true] {
+        if finished {
+            report(&mut screen, hook("Stop"));
+        }
+        let (retry, written) = steer(&mut screen, &messages, &writes, request());
+        let retry = retry.unwrap();
+        assert_eq!(retry.outcome, AgentOutcome::Submitted);
+        assert!(retry.acknowledged);
+        assert!(written.is_empty(), "a retry never resends");
+    }
+}
+
+#[test]
+fn a_working_agent_whose_editor_cannot_be_read_gets_no_clear_key() {
+    for kind in ["codex", "pi", "muse"] {
+        let (mut screen, messages, writes) = working(kind);
+        screen
+            .core
+            .tabs
+            .get_mut(&TabId::new(0))
+            .unwrap()
+            .handle_pty_bytes(TerminalId::new(7), b"\x1b[2J\x1b[Htranscript".to_vec())
+            .unwrap();
+        let (answer, written) = steer(
+            &mut screen,
+            &messages,
+            &writes,
+            web_prompt(kind, "one", "first"),
+        );
+        assert_eq!(answer.unwrap().outcome, AgentOutcome::Steered, "{kind}");
+        assert_eq!(written, b"\x1b[200~first\x1b[201~\r", "{kind}");
+    }
+}
+
+/// A skill or template command joins the running turn and is reported like other text.
+#[test]
+fn a_command_taken_up_mid_turn_does_not_interrupt_an_accepted_prompt() {
+    for kind in ["codex", "pi"] {
+        let (mut screen, messages, writes) = working(kind);
+        let mut request = steering_prompt("one");
+        if let AgentRequest::Prompt { prompt, wait, .. } = &mut request {
+            *prompt = "first".into();
+            *wait = true;
+        }
+        let start = Instant::now();
+        screen.agent_control_at(
+            request,
+            crate::screen::agent_control::Reply::Client(CLIENT),
+            start,
+        );
+        finish_paste(&writes);
+        for step in 1..=4 {
+            screen.refresh_agent_controls_at(start + Duration::from_millis(step * 250));
+            finish_paste(&writes);
+        }
+        report_kind(&mut screen, kind, submit_hook("first", "running"));
+        let (answer, _) = steer(
+            &mut screen,
+            &messages,
+            &writes,
+            web_prompt(kind, "two", "/skill:review"),
+        );
+        assert_eq!(answer.unwrap().outcome, AgentOutcome::CommandSent, "{kind}");
+        report_kind(&mut screen, kind, submit_hook("/skill:review", "running"));
+        assert!(
+            replies(&messages, CLIENT).is_empty(),
+            "{kind}: the accepted prompt is still running"
+        );
+        report_kind(&mut screen, kind, hook("Stop"));
+        assert_eq!(
+            replies(&messages, CLIENT).pop().unwrap().outcome,
+            AgentOutcome::Completed,
+            "{kind}"
+        );
     }
 }

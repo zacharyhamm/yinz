@@ -687,8 +687,10 @@ plugin configuration or secrets.
   to send the draft or **Shift+Enter** to insert a newline. **Ctrl+Enter** or
   **Cmd+Enter** also sends, with the same checks; in Term they go to the pane. Prompting is hidden
   when no live agent is bound and disabled with the native reason when
-  `can_prompt` is false. A message sent while an earlier prompt to the same agent
-  still awaits acknowledgement stays at "Sending…" until native releases it. A
+  `can_prompt` is false. You can send to a working agent: the message goes to its
+  prompt editor and the page confirms "Sent. The agent will pick it up at its next
+  opportunity." It appears in the timeline once the agent takes it up. An open
+  dialog replaces the editor, so answer it first. A
   refusal caused by an unconfirmed earlier submission offers **Discard
   unconfirmed submission** (see [Prompt safety](#prompt-safety)).
   When a scoped peer is unavailable, its exact Detail link still offers its
@@ -772,7 +774,8 @@ argument syntax depend on the target provider and its installed commands.
 Other providers currently reject web slash input with an unsupported message.
 Ordinary messages continue to use prompt submission.
 
-Commands require an idle agent with no outstanding submissions. The composer
+Commands are delivered whether the agent is idle or working, including `/clear`
+and `/new`; the agent decides what a command does during a turn. The composer
 returns to idle once Yinz delivers the input and submit key. Check **Term**
 for unknown-command errors, argument validation,
 mode changes or dialogs; use the key controls to answer dialogs. Commands such
@@ -792,7 +795,8 @@ stores the target, the frozen text and a new submission ID, then reads the
 record back. If that write fails, **Send** is blocked and the draft stays on
 screen for copying.
 
-Only native `submitted` (prompt acceptance) or `command_sent` (command delivery)
+Only native `submitted` (prompt acceptance), `steered` (text and Enter delivered
+to a working agent, not yet acknowledged) or `command_sent` (command delivery)
 for the same target and submission ID
 clears the attempt, and the draft if it was not edited meanwhile. An HTTP `200`
 is not success on its own: native outcomes such as `timed_out` or
@@ -805,14 +809,14 @@ sending, unreadable replies, or a reload during sending) show "Outcome unknown �
 Nothing is resent automatically, including after sign-in, reload or reopening
 the agent.
 
-A message sent while an earlier prompt to the same agent still awaits
-acknowledgement is held. The earlier prompt may come from another tab, the CLI
-or an attempt discarded on this page. The held message stays at "Sending…" and
-is delivered after the earlier prompt is acknowledged. Claude takes it as
-steering and queues it internally. Other providers refuse it explicitly as busy,
-with `rejected` and `prompt_delivery: "not_sent"`. A second message with the same
-text as an unconfirmed earlier submission is refused. A message with different
-text replaces that submission's claim.
+A message sent while an earlier prompt to the same agent is still being delivered
+is held, shows "Sending…", and follows it. The earlier prompt may come from another
+tab, the CLI or an attempt discarded on this page. An idle agent must also
+acknowledge the earlier prompt first; a working agent need not, because it may take
+text up much later. Agents from plugin providers do not accept messages while they
+work and refuse them with `rejected`. A second message with the same text as an
+unconfirmed earlier submission is refused, unless the earlier one was sent to a
+working agent. A message with different text replaces that submission's claim.
 
 When a refusal names an unconfirmed earlier submission, the failure panel offers
 **Discard unconfirmed submission**. It asks native to release that claim and

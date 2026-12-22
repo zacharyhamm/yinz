@@ -485,6 +485,7 @@ fn test_client_messages() {
                 prompt: "Review this diff:\n+added line".into(),
                 wait: true,
                 timeout_ms: 600_000,
+                accept_steered: false,
             },
             AgentRequest::Wait {
                 pane_id,
@@ -5187,6 +5188,7 @@ fn test_server_messages() {
     };
     for outcome in [
         AgentOutcome::Ok,
+        AgentOutcome::Steered,
         AgentOutcome::Submitted,
         AgentOutcome::Completed,
         AgentOutcome::NeedsInput,
@@ -6692,6 +6694,7 @@ fn warp_agent_tracking_roundtrip_preserves_provider_evidence() {
                     message: None,
                     background: true,
                 }),
+                steered: false,
             }]
             .into(),
         };

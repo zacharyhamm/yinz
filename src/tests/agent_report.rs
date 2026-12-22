@@ -1187,6 +1187,7 @@ fn delivered_agent_prompts_keep_their_submission_id_after_transport_disconnect()
                 prompt,
                 wait,
                 timeout_ms,
+                accept_steered: false,
             }),
             _,
         ) = receiver.recv_client_msg()

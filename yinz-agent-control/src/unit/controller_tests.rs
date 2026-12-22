@@ -397,6 +397,7 @@ fn restart_prepares_refreshes_and_retires_only_on_acceptance() {
                 turn_id: Some("turn".into()),
                 prompt_delivery: None,
                 result: None,
+                steered: false,
             });
         let now = Instant::now();
         assert!(matches!(
@@ -906,6 +907,7 @@ fn held_completion_freezes_one_proof_and_its_original_expiry() {
                 message: Some("DONE".into()),
                 background: false,
             }),
+            steered: false,
         });
     let now = Instant::now();
     agents.retain_closed_agent(&host, pane, now);
@@ -940,6 +942,7 @@ fn recent_history_keeps_old_pending_submissions_and_live_waiters() {
         prompt_delivery: None,
         turn_id: Some("turn".into()),
         result: None,
+        steered: false,
     };
     let history = agents.agent_submissions.entry(pane).or_default();
     history.push_back(submission("waited"));
@@ -1123,6 +1126,7 @@ fn prompt_claim_and_event_identity_follow_delivery_acceptance_and_completion() {
             submission_id: Some("work".into()),
             wait: true,
             timeout_ms: 30000,
+            accept_steered: false,
         },
         Reply::Client(ClientId::new(1)),
         now,
@@ -1445,6 +1449,7 @@ fn prompt_preparation_pins_the_provider_before_command_detection() {
         submission_id: Some(id.into()),
         wait: false,
         timeout_ms: 30000,
+        accept_steered: false,
     };
     let client = Reply::Client(ClientId::new(1));
     agents.handle(&mut host, request("first"), client.clone(), now);
