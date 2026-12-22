@@ -9,7 +9,9 @@
 //!
 //! - `source --session S [--fail-execs N]` runs the production source window: surface-free
 //!   (`headless`) or a real winit window (`desktop`), chosen by `YINZ_TEST_NATIVE_RESTART_SURFACE`.
-//!   Its first N execs fail with the retryable `exec-failed`; later ones exec for real.
+//!   Its first N execs fail with the retryable `exec-failed`; later ones exec for real. With
+//!   `--remote HOST [--transport ssh|quic]` it is a remote window, whose tunnel's helper is the
+//!   real `yinz`. A successor takes both from the record.
 //! - `--resume-client ...` runs the production `resume::entry` (argument parsing, `open_input`
 //!   with its running-image check) and admits through the production admission: the
 //!   surface-free successor (`headless`) or `admit_native_input` with a winit window (`desktop`).

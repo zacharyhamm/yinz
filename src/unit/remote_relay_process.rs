@@ -1,9 +1,10 @@
 //! `yinz remote-relay` with the real binary, a real session and a real QUIC client.
+use super::stub_ssh_host::processes;
 use super::*;
-use nix::sys::signal::{killpg, Signal};
+use nix::sys::signal::{kill, killpg, Signal};
 use nix::unistd::{getsid, Pid};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, UdpSocket},
     os::unix::{net::UnixStream, process::CommandExt},
     time::Instant,
@@ -43,25 +44,6 @@ impl Session {
 /// The processes with this client's fingerprint in their arguments. No other test has it.
 pub(super) fn relays(fingerprint: &str) -> Vec<Pid> {
     processes(|arg| arg == fingerprint)
-}
-
-/// The processes with such an argument.
-pub(super) fn processes(matches: impl Fn(&std::ffi::OsStr) -> bool) -> Vec<Pid> {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .without_tasks(),
-    );
-    system
-        .processes()
-        .iter()
-        .filter(|(_, process)| process.cmd().iter().any(|arg| matches(arg)))
-        .map(|(pid, _)| Pid::from_raw(pid.as_u32() as i32))
-        .collect()
 }
 
 /// Runs a relay command as a client that keeps the relay, until the command ends.
@@ -270,6 +252,8 @@ struct Tunnel {
     fingerprint: String,
     socket: PathBuf,
     helper: std::process::Child,
+    /// The helper's reports after `ready`.
+    status: BufReader<std::process::ChildStdout>,
     /// The helper ends with it, so a test that fails leaves neither process behind.
     stdin: std::process::ChildStdin,
 }
@@ -306,8 +290,17 @@ impl Tunnel {
             fingerprint,
             socket,
             helper,
+            status: stdout,
             stdin,
         }
+    }
+
+    fn signal_relay(&self, signal: Signal) {
+        let running = relays(&self.fingerprint);
+        let [relay] = running[..] else {
+            panic!("expected one relay, found {running:?}");
+        };
+        kill(relay, signal).unwrap();
     }
 
     /// Ends the helper's stdin. The relay must then exit far sooner than its idle timeout, which
@@ -335,6 +328,65 @@ fn the_real_helper_reaches_the_session_through_the_real_relay() {
 
     tunnel.stop();
     assert!(session.list_panes().is_some(), "the session is gone");
+}
+
+#[test]
+fn a_relay_that_is_stopped_ends_the_helper_and_not_the_session() {
+    let session = Session::new();
+    session.success(&["attach", "--create-background", NAME]);
+    session.wait_for_panes(false);
+    let server = server_pid(&session);
+    for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+        let tunnel = Tunnel::start(&session);
+        assert_session_answers(UnixStream::connect(&tunnel.socket).unwrap());
+        let stopped = Instant::now();
+        tunnel.signal_relay(signal);
+        // Its stdin stays open, so nothing else ends it.
+        let output = tunnel.helper.wait_with_output().unwrap();
+        let took = stopped.elapsed();
+        drop(tunnel.stdin);
+        assert_eq!(output.status.code(), Some(1), "{signal}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("the relay was stopped"),
+            "{signal}: {stderr}"
+        );
+        assert!(took < Duration::from_secs(20), "{signal}: {took:?}");
+        assert!(!tunnel.socket.exists());
+        wait_for("the relay to exit", || {
+            relays(&tunnel.fingerprint).is_empty()
+        });
+        assert!(session.list_panes().is_some(), "the session is gone");
+        assert_eq!(server_pid(&session), server, "the server was replaced");
+    }
+}
+
+/// Nothing can tell the helper, so it only reports the silence. docs/REMOTE_SESSIONS.md describes
+/// what that means for a window.
+#[test]
+fn a_relay_that_is_killed_leaves_the_helper_waiting_and_the_session_reachable() {
+    let session = Session::new();
+    session.success(&["attach", "--create-background", NAME]);
+    session.wait_for_panes(false);
+    let server = server_pid(&session);
+    let mut tunnel = Tunnel::start(&session);
+    let mut idle = UnixStream::connect(&tunnel.socket).unwrap();
+    tunnel.signal_relay(Signal::SIGKILL);
+
+    let mut status = String::new();
+    // Ends at the latest when the helper gives up on the relay.
+    tunnel.status.read_line(&mut status).unwrap();
+    assert_eq!(status, "contact-lost\n");
+    assert!(tunnel.helper.try_wait().unwrap().is_none());
+    idle.set_nonblocking(true).unwrap();
+    let read = idle.read(&mut [0]).map_err(|error| error.kind());
+    assert_eq!(read, Err(std::io::ErrorKind::WouldBlock));
+    tunnel.stop();
+
+    let tunnel = Tunnel::start(&session);
+    assert_session_answers(UnixStream::connect(&tunnel.socket).unwrap());
+    assert_eq!(server_pid(&session), server, "the server was replaced");
+    tunnel.stop();
 }
 
 /// The helper is stopped while it still has far more input than the congestion window lets out.

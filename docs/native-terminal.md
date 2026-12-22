@@ -2921,9 +2921,11 @@ against the session on HOST. The server sees the window as a remote native parti
 `--native-remote-target-support` (`{"remote_target":1}`), probed before the window
 replies `NativePrepared`, so an executable that could not reach the host refuses while
 the window is still attached. After `Restarting`, the window sends its detach, waits up
-to 2 seconds (within the launch limit) for the session to close the attachment, so ssh
-carries the reply and the detach, and then ends its forward's ssh before the exec. The
-coordinator therefore receives `Restarting` without waiting out the server's 30-second
+to 2 seconds for the session to close the attachment, so the forward carries the reply and
+the detach, and then ends its forward before the exec: `ssh`, or the local end of a
+[QUIC tunnel](REMOTE_SESSIONS.md#quic-tunnel), which gets up to 1.5 seconds to tell its relay. The
+launch limit of 5 seconds covers both, so after a slow start the wait is shorter, but never under 1
+second. The coordinator therefore receives `Restarting` without waiting out the server's 30-second
 request window.
 
 The successor runs the leased entry on the window's host. It prepares a fresh forward to
@@ -2987,7 +2989,8 @@ The Docker SSH acceptance (`src/unit/sequential_update_ssh_native.rs`) runs the 
 window surface-free from the `native_restart` shim against a session in the SSH container,
 beside a same-named local session, and lets the remote server's own coordinator update it:
 stable and prerelease restarts in place (each followed by a second update of the promoted
-successor), the untouched local session, a forward lost before the successor's promotion
+successor), a prerelease one over QUIC (`prerelease_update_restarts_quic_window_in_place`),
+the untouched local session, a forward lost before the successor's promotion
 (the `before-promotion` hold) and while the source's restart is held (`source-held`), and
 a failed exec. The coordinator must record the restart within 20 seconds of the window's
 launch, so a `Restarting` reply lost in the forward, which leaves the coordinator waiting
@@ -3119,6 +3122,11 @@ them. A case that acts after readiness defers the successor at the consume gate 
 the coordinator to completion first: the worker has exited with the journal Complete
 and the original restarted, so its session update lock is free for a later
 `--resume-client`.
+
+The `native_restart_remote_*` cases need no Docker. Their window reaches the session through a stub
+`ssh`, a real relay and a real tunnel helper. They check that the helper is gone when the successor
+enters, that the successor starts its own, that a second update restarts it again, and that a window
+whose helper ends while its restart is held reconnects as a participant.
 
 Both enablements reuse the shim staging (`ShimInstall`), the JSON progress events
 (`Proc`), the screen and typed-input hooks and the channel-parameterised `Restart`:

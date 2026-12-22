@@ -20,6 +20,7 @@ use super::capture::CaptureIdentity;
 use super::*;
 use crate::resume::NativeResume;
 use std::path::{Path, PathBuf};
+use yinz_client::remote_sessions::TUNNEL_CLOSE_LIMIT;
 use yinz_client::update::resume::{
     input_error, AttemptTicket, BoundRecord, Direction, ExecutableIdentity, Executables,
     PinnedExecutable,
@@ -36,14 +37,18 @@ pub(super) const PREPARE_LIMIT: Duration = Duration::from_secs(20);
 /// plus round trips.
 pub(super) const HOLD_LIMIT: Duration = Duration::from_secs(10);
 /// From receipt of the launch to exec, so at least 25 s of the destination's 30 s attempt
-/// remain for the successor.
+/// remain for the successor. Only a clipboard lease release that takes most of this can exceed
+/// it, by the [`DETACH_FLOOR`] and [`TUNNEL_CLOSE_LIMIT`] that still follow.
 pub(super) const LAUNCH_LIMIT: Duration = Duration::from_secs(5);
 /// How long a launch waits for a superseded holder to release the record.
 const UNCLAIMED_LIMIT: Duration = Duration::from_secs(2);
 /// How long a remote window waits for its session to close the detached attachment before it
-/// ends its forward's ssh and execs (#260), so the `Restarting` reply and the detach reach the
-/// session first. Within [`LAUNCH_LIMIT`].
+/// ends its forward and execs (#260), so the `Restarting` reply and the detach reach the
+/// session first. Before an exec, [`detach_limit`] may shorten it.
 pub(super) const FORWARD_RELEASE_LIMIT: Duration = Duration::from_secs(2);
+/// What that wait keeps even when nothing is left of [`LAUNCH_LIMIT`]. A successor that starts
+/// late is better than a launch request that is never answered.
+const DETACH_FLOOR: Duration = Duration::from_secs(1);
 
 /// What a remote window's reconnect reports after an exec failed, once its forward was
 /// released for that exec: a neutral line that names no SSH failure.
@@ -432,6 +437,15 @@ fn probe(forward: &PinnedExecutable, lease: &Lease, remote: bool, deadline: Inst
         "the native restart preparation timed out"
     );
     Ok(())
+}
+
+/// How long the detach before an exec may take, for a launch that has until `launch`. It leaves a
+/// tunnel's helper, which ends after it, its whole [`TUNNEL_CLOSE_LIMIT`].
+pub(super) fn detach_limit(now: Instant, launch: Instant) -> Instant {
+    let floor = now + DETACH_FLOOR;
+    launch
+        .checked_sub(TUNNEL_CLOSE_LIMIT)
+        .map_or(floor, |limit| limit.max(floor))
 }
 
 fn log_cleanup(what: &str, outcome: yinz_client::update::resume::CleanupOutcome) {
@@ -951,7 +965,7 @@ impl App {
     }
 
     /// A reconnect attempt beside the source failed transiently: release the source's forward
-    /// gracefully, as before an exec, so ssh carries what was written to it, then continue
+    /// gracefully, as before an exec, so it carries what was written to it, then continue
     /// with recovery's backoff.
     pub(super) fn leave_source_for_recovery(&mut self, diagnostic: &str, now: Instant) {
         self.detach_for_exec(Instant::now() + FORWARD_RELEASE_LIMIT);
@@ -1078,7 +1092,7 @@ impl App {
             },
             _ => false,
         };
-        self.detach_for_exec(deadline);
+        self.detach_for_exec(detach_limit(Instant::now(), deadline));
         // The new image could not reap what an earlier recovery is still releasing.
         self.teardowns.join();
         mark_close_on_exec()
@@ -1109,12 +1123,12 @@ impl App {
     }
 
     /// Detach before exec: the source session hears ClientExited before the image is replaced.
-    /// A remote window then ends its forward (#260), whose ssh is this process's child and
-    /// would otherwise outlive the exec. A failed restart's reconnect releases a source it
-    /// staged beside the same way. It first waits, within [`FORWARD_RELEASE_LIMIT`], for
-    /// the session to close the detached attachment, so ssh has carried the `Restarting` reply
-    /// and the detach: killing it with them unsent would leave the coordinator's launch request
-    /// unanswered until the server's request window ends. The successor prepares its own.
+    /// A remote window then ends its forward (#260), whose ssh or tunnel helper is this process's
+    /// child and would otherwise outlive the exec. A failed restart's reconnect releases a source
+    /// it staged beside the same way. It first waits, within [`FORWARD_RELEASE_LIMIT`], for
+    /// the session to close the detached attachment, so the forward has carried the `Restarting`
+    /// reply and the detach: ending it with them unsent would leave the coordinator's launch
+    /// request unanswered until the server's request window ends. The successor prepares its own.
     fn detach_for_exec(&mut self, deadline: Instant) {
         self.requests.detach();
         self.release_source(deadline);

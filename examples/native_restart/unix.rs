@@ -11,6 +11,7 @@ use yinz_client::update::resume::{
 };
 use yinz_native_terminal::restart_fixture::{self as fx, HoldPoint, Launch, Observed};
 use yinz_runtime::RuntimePaths;
+use yinz_types::input::native_terminal::RemoteTransport;
 use yinz_types::update_client::{
     NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG, NATIVE_EXPECT_ARG, NATIVE_INPUT_SUPPORT_ARG,
     NATIVE_REMOTE_TARGET_SUPPORT_ARG, RESUME_ARG,
@@ -227,14 +228,35 @@ fn process_paths() -> anyhow::Result<RuntimePaths> {
     Ok(paths)
 }
 
-/// The settings of a remote source and its successor: this process's `PATH`, which names the
-/// fixture's ssh, as the launcher's configured environment would, and the default transport.
-fn remote_settings() -> yinz_native_terminal::RemoteSettings {
+/// The children of this process, ended or not, that nobody has reaped.
+fn children() -> Vec<u32> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        false,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+    system
+        .processes()
+        .iter()
+        .filter(|(_, process)| {
+            process
+                .parent()
+                .is_some_and(|parent| parent.as_u32() == pid())
+        })
+        .map(|(child, _)| child.as_u32())
+        .collect()
+}
+
+/// The settings of a remote source, which its successor takes from the record: this process's
+/// `PATH`, which names the fixture's ssh, as the launcher's configured environment would.
+fn remote_settings(transport: RemoteTransport) -> yinz_native_terminal::RemoteSettings {
     yinz_native_terminal::RemoteSettings {
         env: yinz_types::envs::EnvironmentVariables::from_data(std::collections::HashMap::from([
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
         ])),
-        ..Default::default()
+        transport,
     }
 }
 
@@ -246,13 +268,17 @@ fn remote_reattach(
     settings: yinz_native_terminal::RemoteSettings,
 ) -> yinz_native_terminal::Reattach {
     let sockets = paths.socket_dir().to_owned();
+    // This process is not `yinz`, which runs its own image as the tunnel's helper.
+    let helper = match settings.transport {
+        RemoteTransport::Ssh => None,
+        RemoteTransport::Quic => std::env::var_os(YINZ_ENV).map(std::path::PathBuf::from),
+    };
     Arc::new(move |name, cancelled, deadline| {
         yinz_client::remote_sessions::prepare_remote(
             &sockets,
             &host,
             yinz_client::remote_sessions::RemoteTarget::Attach(name.to_owned()),
-            // This process is not `yinz`, and the fixture's settings ask for SSH.
-            None,
+            helper.as_deref(),
             &settings.env,
             deadline,
             cancelled,
@@ -275,12 +301,20 @@ fn remote_hooks() -> yinz_native_terminal::RemoteHooks {
 fn source(args: &[OsString]) -> anyhow::Result<i32> {
     let mut session = None;
     let mut host = None;
+    let mut transport = RemoteTransport::Ssh;
     let mut failures = 0;
     let mut args = args.iter().map(|arg| arg.to_string_lossy().into_owned());
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--session" => session = args.next(),
             "--remote" => host = args.next(),
+            "--transport" => {
+                transport = match args.next().as_deref() {
+                    Some("ssh") => RemoteTransport::Ssh,
+                    Some("quic") => RemoteTransport::Quic,
+                    other => anyhow::bail!("unknown transport {other:?}"),
+                };
+            },
             "--fail-execs" => {
                 failures = args
                     .next()
@@ -304,7 +338,7 @@ fn source(args: &[OsString]) -> anyhow::Result<i32> {
     };
     if let Some(host) = host {
         anyhow::ensure!(!desktop(), "a remote source window runs surface-free");
-        let settings = remote_settings();
+        let settings = remote_settings(transport);
         let reattach = remote_reattach(&paths, host.clone(), settings.clone());
         let participant = fx::NativeParticipant::attach_remote(
             paths, &host, &session, reattach, settings, options,
@@ -391,6 +425,7 @@ fn resume_entry(args: &[OsString]) -> i32 {
     report(serde_json::json!({
         "event": "entered",
         "pid": pid(),
+        "children": children(),
         "running": ExecutableIdentity::current().ok(),
         "sequence": sequence,
     }));

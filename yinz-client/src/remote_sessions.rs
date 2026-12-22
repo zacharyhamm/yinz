@@ -14,8 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
-pub use yinz_process::ssh::TunnelStatus;
 use yinz_process::ssh::{self, Compression, HostForward, SshOptions};
+pub use yinz_process::ssh::{TunnelStatus, TUNNEL_CLOSE_LIMIT};
 use yinz_runtime::{
     consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION},
     errors::prelude::*,

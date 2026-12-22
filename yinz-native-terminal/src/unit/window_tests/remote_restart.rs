@@ -5,7 +5,9 @@
 //! source is retired.
 use super::*;
 use crate::prepared_tests::{stub_ssh, Fixture, Mode};
-use crate::window::restart::{FailedRestart, FORWARD_RELEASE_LIMIT, PREPARE_LIMIT};
+use crate::window::restart::{
+    detach_limit, FailedRestart, FORWARD_RELEASE_LIMIT, LAUNCH_LIMIT, PREPARE_LIMIT,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use yinz_client::update::resume::{AttemptTicket, BoundRecord, NativeInputError, PinnedExecutable};
@@ -86,6 +88,19 @@ fn exec_after_teardown(
     grant: &NativeGrant,
 ) -> anyhow::Error {
     EXEC_WAITED.store(TORN_DOWN.load(Ordering::Acquire), Ordering::Release);
+    refuse_exec(record, image, ticket, grant)
+}
+
+/// When [`timed_exec`] ran.
+static EXECUTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn timed_exec(
+    record: &BoundRecord,
+    image: &PinnedExecutable,
+    ticket: &AttemptTicket,
+    grant: &NativeGrant,
+) -> anyhow::Error {
+    EXECUTED.get_or_init(Instant::now);
     refuse_exec(record, image, ticket, grant)
 }
 
@@ -485,20 +500,21 @@ fn remote_native_restart_records_its_host_and_releases_the_forward_after_the_rep
         "the successor reattaches with the launch's SSH environment"
     );
     assert_eq!(state["remote"]["transport"], "quic");
-    participant.window.app.exec = refuse_exec;
+    participant.window.app.exec = timed_exec;
     let launch = participant.launch();
     let session = session_end(participant.window.peer.take().unwrap(), true);
-    let started = Instant::now();
+    let closing = std::thread::spawn(move || (session.join().unwrap(), Instant::now()));
     participant.send("launch", launch);
-    let elapsed = started.elapsed();
-    let (replies, _peer) = session.join().unwrap();
+    let ((replies, _peer), closed) = closing.join().unwrap();
     assert_eq!(
         replies,
         [("launch".to_owned(), Ok(ClientReply::Restarting))],
         "Restarting reached the session through the forward before the detach"
     );
+    // Not from the launch, which first syncs the record to a disk that may be busy.
+    let elapsed = EXECUTED.get().unwrap().saturating_duration_since(closed);
     assert!(
-        elapsed < FORWARD_RELEASE_LIMIT,
+        elapsed < FORWARD_RELEASE_LIMIT / 2,
         "the window ended its forward once the session closed, after {elapsed:?}"
     );
     assert!(participant.window.app.prepared.is_none());
@@ -542,8 +558,7 @@ fn remote_native_restart_releases_the_forward_within_its_bound_when_the_session_
         [("launch".to_owned(), Ok(ClientReply::Restarting))]
     );
     assert!(
-        elapsed >= FORWARD_RELEASE_LIMIT
-            && elapsed < LAUNCH_LIMIT_FOR_TESTS + Duration::from_secs(1),
+        elapsed >= FORWARD_RELEASE_LIMIT && elapsed < LAUNCH_LIMIT + Duration::from_secs(1),
         "the window waited out its release bound, no longer: {elapsed:?}"
     );
     assert!(participant.window.fixture.reaped());
@@ -551,7 +566,49 @@ fn remote_native_restart_releases_the_forward_within_its_bound_when_the_session_
     participant.window.finish();
 }
 
-const LAUNCH_LIMIT_FOR_TESTS: Duration = crate::window::restart::LAUNCH_LIMIT;
+/// Whatever came before it, the detach gets some time, and a tunnel's helper gets its own.
+#[test]
+fn remote_native_restart_shares_the_launch_limit_with_the_helpers_close() {
+    let received = Instant::now();
+    let launch = received + LAUNCH_LIMIT;
+    let left = |spent: u64| {
+        let now = received + Duration::from_millis(spent);
+        (detach_limit(now, launch) - now).as_millis()
+    };
+    assert_eq!(left(0), 3500);
+    // After an authorization that took its whole limit.
+    assert_eq!(left(2000), 1500);
+    // After a clipboard lease release that took most of the rest, all of it, or more.
+    assert_eq!([left(3500), left(5000), left(7000)], [1000; 3]);
+}
+
+/// With a limit in the past, the detach would not be sent and the forward would end at once.
+#[test]
+fn remote_native_restart_still_detaches_when_the_launch_limit_has_passed() {
+    const TEST: &str = "window::tests::remote_restart::remote_native_restart_still_detaches_when_the_launch_limit_has_passed";
+    if stub_ssh() {
+        return;
+    }
+    let mut participant = Participant::attach(TEST);
+    let app = &mut participant.window.app;
+    app.send_update_reply("launch".into(), Ok(ClientReply::Restarting))
+        .unwrap();
+    let started = Instant::now();
+    app.release_source(detach_limit(started, started));
+    let elapsed = started.elapsed();
+    let session = session_end(participant.window.peer.take().unwrap(), false);
+    let (replies, _peer) = session.join().unwrap();
+    assert_eq!(
+        replies,
+        [("launch".to_owned(), Ok(ClientReply::Restarting))]
+    );
+    assert!(
+        (Duration::from_secs(1)..FORWARD_RELEASE_LIMIT).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    assert!(participant.window.fixture.reaped());
+    participant.window.finish();
+}
 
 #[test]
 fn remote_native_restart_denied_exec_still_reconnects() {

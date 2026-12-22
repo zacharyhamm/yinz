@@ -12365,12 +12365,12 @@ fn remote_recovery_displays_definitive_active_protocol_faults() {
 
 #[cfg(unix)]
 fn assert_live_attachment_ended_notice(app: &App) {
-    assert_eq!(app.error_title, "Yinz: SSH attachment ended");
+    assert_eq!(app.error_title, "Yinz: remote attachment ended");
     let notice = app.startup_error.as_deref().unwrap();
     assert_eq!(
         notice.lines().nth(1).unwrap(),
         format!(
-            "The SSH attachment to host / {} ended.",
+            "The remote attachment to host / {} ended.",
             app.session_label()
         )
     );

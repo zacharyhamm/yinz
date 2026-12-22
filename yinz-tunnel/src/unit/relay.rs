@@ -3,14 +3,15 @@ use crate::{
     bridge::tests::{input, read_after_the_client_left, INPUT_LEN},
     client,
     endpoint::tests::{within, LOOPBACK},
-    proxy::{Proxy, Shape},
-    server_on, Fingerprint, Identity, SERVER_NAME,
+    listen,
+    proxy::{ticker, Proxy, Shape},
+    Fingerprint, Identity, SERVER_NAME,
 };
 use quinn::{ReadError, TransportErrorCode};
 use std::net::SocketAddr;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, Notify},
     task::JoinHandle,
     time::{sleep, Instant},
 };
@@ -29,6 +30,7 @@ struct Relay {
     client_id: Identity,
     /// The session side of each connection the relay makes.
     sessions: mpsc::UnboundedReceiver<UnixStream>,
+    stop: Arc<Notify>,
     task: JoinHandle<Exit>,
 }
 
@@ -42,19 +44,26 @@ impl Relay {
         let pin = server_id.fingerprint();
         let socket = bind(Some(LOOPBACK.ip()), 0..=0).unwrap();
         let address = socket.local_addr().unwrap();
-        let endpoint = server_on(socket, server_id, client_id.fingerprint()).unwrap();
+        let listener = listen(socket, server_id, client_id.fingerprint()).unwrap();
         let (connected, sessions) = mpsc::unbounded_channel();
         let connect = wrap(Box::new(move || {
             let (session, socket) = UnixStream::pair()?;
             connected.send(session).map_err(io::Error::other)?;
             Ok(socket)
         }));
+        let stop = Arc::new(Notify::new());
+        let stopped = stop.clone();
         Self {
             address,
             pin,
             client_id,
             sessions,
-            task: tokio::spawn(serve(endpoint, connect)),
+            stop,
+            task: tokio::spawn(serve(
+                listener,
+                connect,
+                async move { stopped.notified().await },
+            )),
         }
     }
 
@@ -473,6 +482,83 @@ async fn the_relay_exits_when_the_client_closes_the_connection() {
         "{exit:?}"
     );
     assert_session_ended(&mut idle).await;
+}
+
+/// The client's view of a relay that was told to stop.
+async fn assert_closed_by_the_stop(connection: &Connection) {
+    let closed = within("the close", connection.closed()).await;
+    assert!(
+        matches!(&closed, ConnectionError::ApplicationClosed(close)
+            if close.reason == b"the relay was stopped"[..]),
+        "{closed:?}"
+    );
+}
+
+/// The session reads only after its own write has failed, so the relay has closed by then.
+#[tokio::test]
+async fn a_stopped_relay_closes_the_connection_and_still_delivers_the_input_it_has() {
+    let mut relay = Relay::start();
+    let (_client, connection) = relay.connect().await;
+    let (_send, _recv, mut idle) = relay.open(&connection).await;
+    let sent = input(INPUT_LEN);
+    let (mut send, _recv) = connection.open_bi().await.unwrap();
+    within("the input", send.write_all(&sent)).await.unwrap();
+    let session = relay.blocking_session().await;
+    let session = tokio::task::spawn_blocking(move || read_after_the_client_left(session));
+    acknowledged(&mut send).await;
+
+    relay.stop.notify_one();
+    assert_closed_by_the_stop(&connection).await;
+    let received = within("the session", session).await.unwrap();
+    assert!(received == sent, "received {} bytes", received.len());
+    assert_session_ended(&mut idle).await;
+    let (exit, _) = within("the relay", relay.ended()).await;
+    assert!(matches!(exit, Exit::Stopped), "{exit:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relay_stops_while_it_waits_for_a_client() {
+    let relay = Relay::start();
+    let _silent = SilentPeer::start(&relay).await;
+    let stopped = Instant::now();
+    relay.stop.notify_one();
+    let (exit, ended) = relay.ended().await;
+    assert!(matches!(exit, Exit::Stopped), "{exit:?}");
+    let elapsed = ended - stopped;
+    assert!(elapsed < 2 * CLOSE_LIMIT, "{elapsed:?}");
+}
+
+/// The mirror of the helper's `stopping_with_queued_input_still_closes_the_connection`, which
+/// explains the cut: it leaves the congestion window full, with output waiting behind it.
+#[tokio::test(start_paused = true)]
+async fn stopping_with_queued_output_still_closes_the_connection() {
+    // Before the handshake, whose round trips decide when Quinn gives up.
+    let _ticker = ticker();
+    let mut relay = Relay::start();
+    let proxy = Proxy::new(relay.address, Shape::lossless(10), 0);
+    let client = relay.client();
+    let connection = within(
+        "the handshake",
+        client.connect(proxy.address(), SERVER_NAME).unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_send, _recv, mut session) = relay.open(&connection).await;
+    proxy.cut();
+    within(
+        "the relay to take the output",
+        session.write_all(&input(1024 * 1024)),
+    )
+    .await
+    .unwrap();
+    // Long enough for pacing to fill the window, and well short of the 500 ms without an ACK after
+    // which the window opens by itself.
+    sleep(Duration::from_millis(100)).await;
+    proxy.restore(0);
+    relay.stop.notify_one();
+    assert_closed_by_the_stop(&connection).await;
+    let (exit, _) = relay.ended().await;
+    assert!(matches!(exit, Exit::Stopped), "{exit:?}");
 }
 
 #[tokio::test(start_paused = true)]

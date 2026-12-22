@@ -7,7 +7,8 @@
 //! Until the client confirms that it reached the relay, the command and its SSH connection hold it:
 //! the line `keep` on stdin lets go of the relay, which then outlives the connection. End of input
 //! without it means that the client gave up, and the command ends the relay. A relay that has been
-//! let go ends by itself; see [`yinz_tunnel::serve`].
+//! let go ends by itself; see [`yinz_tunnel::serve`]. SIGTERM, SIGINT and SIGHUP make it close the
+//! connection first, so that the client reconnects at once instead of after its idle timeout.
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, UdpSocket},
@@ -126,18 +127,21 @@ pub(crate) fn serve(paths: &RuntimePaths, request: &Request) -> Result<()> {
         .enable_all()
         .build()
         .context("start the relay's runtime")?;
-    let server = {
+    // The signals are taken before a client can know of the relay.
+    let (listener, stop) = {
         let _context = runtime.enter();
-        yinz_tunnel::server_on(udp, identity, client)?
+        (
+            yinz_tunnel::listen(udp, identity, client)?,
+            crate::remote_tunnel::termination()?,
+        )
     };
     report_ready(&endpoint)?;
     log::info!(
         "Relay for session {:?} listens on {bound} for client {client}",
         request.session_name
     );
-    let exit = runtime.block_on(yinz_tunnel::serve(server, move || {
-        yinz_ipc::consts::ipc_connect_unix(&socket)
-    }));
+    let connect = move || yinz_ipc::consts::ipc_connect_unix(&socket);
+    let exit = runtime.block_on(yinz_tunnel::serve(listener, connect, stop));
     log::info!("Relay for session {:?} ends: {exit}", request.session_name);
     Ok(())
 }

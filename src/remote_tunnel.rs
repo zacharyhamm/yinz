@@ -39,18 +39,24 @@ pub(crate) fn run(relay: SocketAddr, relay_fingerprint: &str, socket: &Path) -> 
         .block_on(serve(relay, relay_fingerprint, socket))
 }
 
-async fn serve(relay: SocketAddr, relay_fingerprint: Fingerprint, socket: &Path) -> Result<()> {
+/// Take SIGTERM, SIGINT and SIGHUP from here on. The future resolves at the first of them. Must be
+/// called within a Tokio runtime.
+pub(crate) fn termination() -> Result<impl Future<Output = ()>> {
     let handler = |kind| signal(kind).context("install a signal handler");
     let mut terminate = handler(SignalKind::terminate())?;
     let mut interrupt = handler(SignalKind::interrupt())?;
     let mut hangup = handler(SignalKind::hangup())?;
-    let signalled = async move {
+    Ok(async move {
         tokio::select! {
             _ = terminate.recv() => {},
             _ = interrupt.recv() => {},
             _ = hangup.recv() => {},
         }
-    };
+    })
+}
+
+async fn serve(relay: SocketAddr, relay_fingerprint: Fingerprint, socket: &Path) -> Result<()> {
+    let signalled = termination()?;
     tokio::pin!(signalled);
 
     let (identity, parent_gone) = read_stdin()?;

@@ -29,6 +29,8 @@ mod remote_startup;
 mod remote_tunnel_attach;
 #[path = "session_update_real.rs"]
 mod session_update_real;
+#[path = "stub_ssh_host.rs"]
+mod stub_ssh_host;
 
 #[path = "real_fixture.rs"]
 mod real_fixture;

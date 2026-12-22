@@ -50,6 +50,9 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 ///
 /// Put a time limit on that await too. Only the idle timeout ends a handshake whose client has gone
 /// silent, so without a limit it can last 10 minutes. Dropping the timed-out future ends it.
+///
+/// Closing a connection has the same limits as with [`client`]. [`listen`] is for a relay, which
+/// closes one with output queued.
 pub fn server(
     bind: SocketAddr,
     identity: Identity,
@@ -66,6 +69,25 @@ pub fn server_on(
     client_fingerprint: Fingerprint,
 ) -> anyhow::Result<Endpoint> {
     server_endpoint(socket, server_tls(identity, client_fingerprint)?)
+}
+
+/// The endpoint of a relay that is ready to be [served](crate::serve).
+pub struct Listener {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) closing: Closing,
+}
+
+/// Like [`server_on`], for [`serve`](crate::serve), which may close its connection while output is
+/// still queued.
+pub fn listen(
+    socket: UdpSocket,
+    identity: Identity,
+    client_fingerprint: Fingerprint,
+) -> anyhow::Result<Listener> {
+    let closing = Closing::default();
+    let tls = server_tls(identity, client_fingerprint)?;
+    let endpoint = server_endpoint_with(socket, tls, ProbingCubicConfig::new(closing.clone()))?;
+    Ok(Listener { endpoint, closing })
 }
 
 /// Binds an endpoint whose connections accept only the server whose certificate has
@@ -155,9 +177,19 @@ fn bind_server(bind: SocketAddr) -> anyhow::Result<UdpSocket> {
 }
 
 fn server_endpoint(socket: UdpSocket, tls: rustls::ServerConfig) -> anyhow::Result<Endpoint> {
+    server_endpoint_with(socket, tls, ProbingCubicConfig::default())
+}
+
+fn server_endpoint_with(
+    socket: UdpSocket,
+    tls: rustls::ServerConfig,
+    controller: ProbingCubicConfig,
+) -> anyhow::Result<Endpoint> {
+    let mut transport = transport()?;
+    transport.congestion_controller_factory(Arc::new(controller));
     Endpoint::new(
         EndpointConfig::default(),
-        Some(server_config(tls, transport()?)?),
+        Some(server_config(tls, transport)?),
         socket,
         Arc::new(TokioRuntime),
     )

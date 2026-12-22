@@ -1489,6 +1489,76 @@ while True:
         tunnel_released(&local, &name);
     }
 
+    /// End the tunnel of an attached window with `lose`, which gets the session's name, and expect
+    /// the same session again through a new tunnel.
+    fn quic_recovers_from(label: &str, lose: impl FnOnce(&Local, &str)) {
+        /// The fixture passes on few ports, and a relay whose helper was killed keeps one for 10
+        /// minutes.
+        struct EndRelays<'a>(&'a str);
+        impl Drop for EndRelays<'_> {
+            fn drop(&mut self) {
+                let _ = far_output(
+                    &format!("pkill -f '[r]emote-relay .*{}'; true", self.0),
+                    None,
+                );
+            }
+        }
+        let far = Far::new();
+        let local = Local::new();
+        let name = unique(label);
+        let script = far.upload("input.py", INPUT);
+        far.create(&name, "python3", &[&script]);
+        let _relays = EndRelays(&name);
+        let mut window = recovering_window(&local, &name, "quic");
+        window
+            .pump_until("the pane to be ready", TIMEOUT, |w| w.shows("INPUT-READY"))
+            .unwrap();
+        window.key("a").unwrap();
+        window
+            .pump_until("the marker", TIMEOUT, |w| w.shows("GOT-61"))
+            .unwrap();
+        let first = window.forward_socket().unwrap();
+        lose(&local, &name);
+        window
+            .pump_until("the recovery", TIMEOUT, |w| {
+                !w.recovering() && w.forward_socket().is_some_and(|socket| socket != first)
+            })
+            .unwrap();
+        // The pane counts what it has received since it started.
+        window.key("b").unwrap();
+        window
+            .pump_until("input after recovery", TIMEOUT, |w| w.shows("BYTES-"))
+            .unwrap();
+        assert_eq!(window.row_with("BYTES-").unwrap().trim(), "BYTES-2");
+        assert!(window.shows("GOT-61"));
+        assert_eq!(listed_times(&local, &name), 1, "the session was recreated");
+        assert_eq!(local.forwards(), Vec::<i32>::new(), "SSH took over");
+        wait_until("the lost local end to be released", || {
+            !first.exists() && helpers(&local).len() == 1
+        });
+        drop(window);
+        assert_eq!(helpers(&local), []);
+        local.released();
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_recovers_after_the_helper_is_killed() {
+        quic_recovers_from("ynt-quic-helper", |local, _| {
+            let helpers = helpers(local);
+            assert_eq!(helpers.len(), 1);
+            kill(Pid::from_raw(helpers[0].as_u32() as i32), Signal::SIGKILL).unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_recovers_after_the_relay_is_stopped() {
+        quic_recovers_from("ynt-quic-relay", |_, name| {
+            far(&format!("pkill -TERM -f '[r]emote-relay .*{name}'"), None);
+        });
+    }
+
     #[test]
     #[ignore = "requires the Docker SSH fixture"]
     fn quic_blocked_udp_uses_one_ssh_forward() {

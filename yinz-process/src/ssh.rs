@@ -15,7 +15,7 @@ pub const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const SSH_OUTPUT_CAPACITY: usize = 64 * 1024;
 /// How long a tunnel's helper may take to close its connection and exit once its stdin has ended.
 /// It gives up on a dead path after 1 s.
-const TUNNEL_CLOSE_LIMIT: Duration = Duration::from_millis(1500);
+pub const TUNNEL_CLOSE_LIMIT: Duration = Duration::from_millis(1500);
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// The line with which a client lets go of what a [`HeldSsh`] holds.
 const KEEP: &[u8] = b"keep\n";

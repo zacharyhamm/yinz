@@ -12,7 +12,8 @@
 //! streams a connection of its own to the session, through [`bridge`]. The hidden command
 //! `yinz remote-relay`, which is meant to be run over SSH, starts it as a detached process, prints
 //! its port and fingerprint, and holds it until the client keeps it. [`serve`] says when it ends and
-//! what its client has to do.
+//! what its client has to do. On SIGTERM, SIGINT and SIGHUP the relay closes the connection, so that
+//! the helper learns of it and ends, and exits after at most about 11 s. SIGKILL allows no close.
 //!
 //! # The helper
 //!
@@ -50,9 +51,10 @@
 //! `Rtt500` below, 15% of the attempts to reach a working relay took longer: 89 of 600 (prototype).
 //! On `Rtt150` none did, and the slowest took 1.9 s (prototype).
 //!
-//! A relay that disappears without closing the connection is noticed only after 10 minutes, by the
-//! idle timeout or, if the machine slept, by the wall clock (see Sleep). `contact-lost` is reported
-//! long before, but an outage looks the same.
+//! A relay that closes the connection, as it does when it is stopped, ends the helper at once. One
+//! that was killed by SIGKILL, crashed or ran out of memory cannot do that, and a close can be lost on
+//! the way. That is noticed only after 10 minutes, by the idle timeout or, if the machine slept, by
+//! the wall clock (see Sleep). `contact-lost` is reported long before, but an outage looks the same.
 //!
 //! # Outages
 //!
@@ -206,7 +208,8 @@ mod relay;
 
 pub use bridge::bridge;
 pub use endpoint::{
-    client, server, server_on, MAX_BIDIRECTIONAL_STREAMS, MAX_UNIDIRECTIONAL_STREAMS, SERVER_NAME,
+    client, listen, server, server_on, Listener, MAX_BIDIRECTIONAL_STREAMS,
+    MAX_UNIDIRECTIONAL_STREAMS, SERVER_NAME,
 };
 pub use helper::{run_helper, HelperStatus, CONTACT_LOST_AFTER};
 pub use identity::{Fingerprint, Identity};

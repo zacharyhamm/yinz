@@ -3,11 +3,12 @@
 
 use std::{
     fmt,
-    future::IntoFuture,
+    future::{Future, IntoFuture},
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
     ops::RangeInclusive,
     os::unix::net::UnixStream,
+    pin::{pin, Pin},
     sync::Arc,
     time::Duration,
 };
@@ -16,7 +17,7 @@ use anyhow::Context;
 use quinn::{Connection, ConnectionError, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::{task::JoinSet, time::timeout};
 
-use crate::bridge::bridge;
+use crate::{bridge::bridge, endpoint::Listener};
 
 /// The code with which the relay resets and stops a stream that it cannot connect to the session,
 /// and stops one whose session has closed its connection. Other streams are not affected.
@@ -41,6 +42,8 @@ pub enum Exit {
     NoClient,
     /// The client closed the connection, or nothing was heard from it for the idle timeout.
     ConnectionEnded(ConnectionError),
+    /// It was told to stop, and closed the connection if there was one.
+    Stopped,
 }
 
 impl fmt::Display for Exit {
@@ -48,6 +51,7 @@ impl fmt::Display for Exit {
         match self {
             Exit::NoClient => write!(f, "no client connected within {CLIENT_LIMIT:?}"),
             Exit::ConnectionEnded(reason) => write!(f, "the connection ended: {reason}"),
+            Exit::Stopped => write!(f, "it was told to stop"),
         }
     }
 }
@@ -95,17 +99,21 @@ fn bind_on(address: IpAddr, ports: RangeInclusive<u16>) -> io::Result<Option<Udp
     Ok(None)
 }
 
-/// Serves one client for the life of its connection, and returns why that ended. By then every
-/// connection made by `connect` is closed. Quinn may hold the port for a few more round trips, until
-/// the runtime is dropped at the latest.
+/// Serves one client for the life of its connection or until `stop` resolves, and returns why that
+/// ended. By then every connection made by `connect` is closed. Quinn may hold the port for a few
+/// more round trips, until the runtime is dropped at the latest.
 ///
-/// `endpoint` comes from [`server`](crate::server) or [`server_on`](crate::server_on). The first
-/// client that authenticates itself within 30 s is the only one: every later one is refused, even
-/// with the right certificate. A client whose path fails keeps its connection; see the crate docs on
-/// outages.
+/// `listener` comes from [`listen`](crate::listen). The first client that authenticates itself
+/// within 30 s is the only one: every later one is refused, even with the right certificate. A client
+/// whose path fails keeps its connection; see the crate docs on outages.
 ///
 /// `connect` opens a new connection to the session. It runs once for each stream and may block. If
 /// it fails, only that stream ends, with [`SESSION_UNAVAILABLE`].
+///
+/// `stop` closes the connection at once, so that the client learns of it. Output that the client has
+/// not received by then is lost. Input that the relay has received still reaches the session, within
+/// the same 10 s as after any other end. If the close is lost on the way, the client notices only at
+/// its idle timeout.
 ///
 /// # What the client must do
 ///
@@ -119,19 +127,31 @@ fn bind_on(address: IpAddr, ports: RangeInclusive<u16>) -> io::Result<Option<Udp
 ///   connection ends, the relay has up to 10 s to write them; a session that does not read them in
 ///   that time loses them, and the relay logs it. A client that needs proof keeps the connection open
 ///   until the session's reply or the end of its output arrives.
-pub async fn serve<C>(endpoint: Endpoint, connect: C) -> Exit
+pub async fn serve<C>(listener: Listener, connect: C, stop: impl Future<Output = ()>) -> Exit
 where
     C: Fn() -> io::Result<UnixStream> + Send + Sync + 'static,
 {
-    let exit = match first_client(&endpoint).await {
-        Some(connection) => serve_client(&endpoint, connection, Arc::new(connect)).await,
-        None => {
-            endpoint.close(VarInt::from_u32(0), b"");
-            Exit::NoClient
+    let mut stop = pin!(stop);
+    let first = tokio::select! {
+        biased;
+        () = &mut stop => Err(Exit::Stopped),
+        client = first_client(&listener.endpoint) => client.ok_or(Exit::NoClient),
+    };
+    let exit = match first {
+        Ok(connection) => serve_client(&listener, connection, Arc::new(connect), stop).await,
+        Err(exit) => {
+            close(&listener, b"");
+            exit
         },
     };
-    let _ = timeout(CLOSE_LIMIT, endpoint.wait_idle()).await;
+    let _ = timeout(CLOSE_LIMIT, listener.endpoint.wait_idle()).await;
     exit
+}
+
+/// Closes every connection. Output that is still queued is lost, but it does not hold back the close.
+fn close(listener: &Listener, reason: &[u8]) {
+    listener.closing.begin();
+    listener.endpoint.close(VarInt::from_u32(0), reason);
 }
 
 /// The handshakes run side by side, so a peer that is silent or has the wrong certificate does not
@@ -155,13 +175,24 @@ async fn first_client(endpoint: &Endpoint) -> Option<Connection> {
     timeout(CLIENT_LIMIT, authenticated).await.ok().flatten()
 }
 
-async fn serve_client<C>(endpoint: &Endpoint, connection: Connection, connect: Arc<C>) -> Exit
+async fn serve_client<C>(
+    listener: &Listener,
+    connection: Connection,
+    connect: Arc<C>,
+    mut stop: Pin<&mut impl Future<Output = ()>>,
+) -> Exit
 where
     C: Fn() -> io::Result<UnixStream> + Send + Sync + 'static,
 {
     let mut streams = JoinSet::new();
+    let mut stopped = false;
     let reason = loop {
         tokio::select! {
+            // The loop goes on, because the streams that had arrived are still to be served.
+            () = &mut stop, if !stopped => {
+                stopped = true;
+                close(listener, b"the relay was stopped");
+            },
             // This also reports the end of the connection, but only after it has returned every
             // stream that had arrived. `closed()` could win over those.
             stream = connection.accept_bi() => match stream {
@@ -171,10 +202,12 @@ where
                 Err(reason) => break reason,
             },
             Some(_) = streams.join_next() => {},
-            Some(later) = endpoint.accept() => later.refuse(),
+            Some(later) = listener.endpoint.accept() => later.refuse(),
         }
     };
-    endpoint.close(VarInt::from_u32(0), b"");
+    if !stopped {
+        close(listener, b"");
+    }
 
     // Each stream now writes what the relay has already received and then ends. The client may have
     // been told that those bytes arrived, so they must not be dropped while the session reads.
@@ -190,7 +223,11 @@ where
         );
         streams.shutdown().await;
     }
-    Exit::ConnectionEnded(reason)
+    if stopped {
+        Exit::Stopped
+    } else {
+        Exit::ConnectionEnded(reason)
+    }
 }
 
 async fn serve_stream<C>(connect: Arc<C>, mut send: SendStream, mut recv: RecvStream)

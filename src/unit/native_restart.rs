@@ -25,6 +25,10 @@
 //!
 //! The headless cases are lease-free. The Linux lease cases are in `restart_desktop.rs`.
 //!
+//! Remote windows: the `native_restart_remote_*` cases attach the source to the same session through
+//! a stub `ssh` and a real relay and helper. `sequential_update_ssh_native.rs` has the cases over a
+//! real SSH server.
+//!
 //! Release updates (#258): the mixed-session cases update a terminal client and a native
 //! window together on each channel and follow the pane through the windows' `screen` reports
 //! and the terminal's output, typing into the successor through the shim's `type:` lines.
@@ -47,6 +51,10 @@ use yinz_client::update::resume::{
     ExecutableIdentity,
 };
 use yinz_types::session_update::ReleaseChannel;
+
+#[path = "stub_ssh_host.rs"]
+mod stub_ssh_host;
+use stub_ssh_host::StubHost;
 
 /// The real `yinz` the shim forwards everything else to.
 pub(super) const YINZ_ENV: &str = "YINZ_TEST_NATIVE_RESTART_YINZ";
@@ -323,15 +331,33 @@ impl ShimInstall {
         release_image: &Path,
     ) -> Self {
         let install = Self::install(fixture);
-        let data = install.data();
-        let prepared = fixture.executables().join("window-release");
+        install.prepare(fixture, operation, release, release_image);
+        install
+    }
+
+    /// Where the window's release for `operation` is prepared.
+    fn prepared(fixture: &Fixture, operation: &str) -> PathBuf {
+        fixture
+            .executables()
+            .join(format!("window-release-{operation}"))
+    }
+
+    /// Prepare `release_image` as this installation's release for `operation`.
+    fn prepare(
+        &self,
+        fixture: &Fixture,
+        operation: &str,
+        release: &crate::update::Release,
+        release_image: &Path,
+    ) {
+        let data = self.data();
+        let prepared = Self::prepared(fixture, operation);
         fs::create_dir(&prepared).unwrap();
         yinz_test_support::copy_executable(release_image, &prepared.join("yinz"));
         yinz_runtime::builtin_generation::install(&prepared).unwrap();
         // Drop process locks while retaining the durable prepared installation.
-        drop(Transaction::prepare(&prepared, &install.executable, &data, operation).unwrap());
-        write_receipt(&data, &install.executable, operation, release);
-        install
+        drop(Transaction::prepare(&prepared, &self.executable, &data, operation).unwrap());
+        write_receipt(&data, &self.executable, operation, release);
     }
 }
 
@@ -364,6 +390,8 @@ pub(super) struct Restart {
     spawned: std::cell::Cell<usize>,
     /// The ordinary terminal client, attached to the first tab.
     pub(super) first: Attached,
+    /// How the windows reach the session, unless they attach to it directly.
+    remote: Option<StubHost>,
 }
 
 impl Restart {
@@ -399,6 +427,20 @@ impl Restart {
         )
     }
 
+    /// A headless update whose window reaches the session through a QUIC tunnel.
+    fn start_remote(holds: &str) -> Self {
+        let mut restart = Self::staged(
+            "headless",
+            ReleaseChannel::Prerelease,
+            Stage::Release(&shim_binary()),
+            |_| {},
+            |_: &mut Command| {},
+        );
+        restart.remote = Some(StubHost::new(&restart.fixture.command(), "127.0.0.1"));
+        restart.attach_source(holds, 0);
+        restart
+    }
+
     /// Start on a `surface` for an update on `channel`, with `configure` adjusting the fixture
     /// before the session starts and `environment` every shim process's command.
     pub(super) fn start_on(
@@ -406,6 +448,19 @@ impl Restart {
         channel: ReleaseChannel,
         holds: &str,
         failures: usize,
+        stage: Stage<'_>,
+        configure: impl FnOnce(&Fixture),
+        environment: impl Fn(&mut Command) + 'static,
+    ) -> Self {
+        let mut restart = Self::staged(surface, channel, stage, configure, environment);
+        restart.attach_source(holds, failures);
+        restart
+    }
+
+    /// [`Self::start_on`] without the source window.
+    fn staged(
+        surface: &'static str,
+        channel: ReleaseChannel,
         stage: Stage<'_>,
         configure: impl FnOnce(&Fixture),
         environment: impl Fn(&mut Command) + 'static,
@@ -446,7 +501,7 @@ impl Restart {
         };
         let environment: ShimEnvironment = Box::new(environment);
         ENVIRONMENT.with(|slot| *slot.borrow_mut() = Some(environment));
-        let mut restart = Self {
+        Self {
             source: Proc::spawn(
                 "placeholder",
                 Command::new("/usr/bin/true"),
@@ -462,12 +517,36 @@ impl Restart {
             processes: RefCell::new(Vec::new()),
             spawned: std::cell::Cell::new(0),
             first,
-        };
-        restart.source = restart.spawn_source("source", holds, failures);
-        restart.source.event("attached");
-        let mut peer = Peer::connect(&restart.fixture.socket());
-        restart.native = wait_for_native(&mut peer, &restart.operation, true, |_| true);
-        restart
+            remote: None,
+        }
+    }
+
+    fn attach_source(&mut self, holds: &str, failures: usize) {
+        self.source = self.spawn_source("source", holds, failures);
+        self.source.event("attached");
+        let mut peer = Peer::connect(&self.fixture.socket());
+        self.native = wait_for_native(&mut peer, &self.operation, true, |_| true);
+    }
+
+    /// Stage another update to the same release after a finished one, for the window whose client
+    /// is now `native`.
+    fn stage_again(&mut self, native: ClientId) {
+        self.operation = uuid::Uuid::new_v4().to_string();
+        self.native = native;
+        fs::remove_dir_all(self.fixture.release()).unwrap();
+        self.fixture.prepare(&self.operation);
+        write_receipt(
+            &self.fixture.data,
+            &self.fixture.binary,
+            &self.operation,
+            &self.release,
+        );
+        self.window.prepare(
+            &self.fixture,
+            &self.operation,
+            &self.release,
+            &shim_binary(),
+        );
     }
 
     /// A shim command in this fixture's isolated environment with the window's data
@@ -479,6 +558,10 @@ impl Restart {
             .env(YINZ_ENV, &self.fixture.binary)
             .env(SURFACE_ENV, self.surface)
             .env(HOLDS_ENV, holds);
+        if let Some(remote) = &self.remote {
+            let path = std::env::var("PATH").unwrap_or_default();
+            command.env("PATH", format!("{}:{path}", remote.root().display()));
+        }
         ENVIRONMENT.with(|slot| {
             if let Some(environment) = slot.borrow().as_ref() {
                 environment(&mut command);
@@ -507,6 +590,9 @@ impl Restart {
             "--fail-execs",
             &failures.to_string(),
         ]);
+        if self.remote.is_some() {
+            command.args(["--remote", "box", "--transport", "quic"]);
+        }
         self.spawn(name, command)
     }
 
@@ -790,6 +876,108 @@ fn native_restart_replaces_the_window_through_a_real_exec() {
     restart.coordinate(Some((restart.native, restart.native)), false);
     assert_eq!(source.named("launch").len(), launches);
     assert_eq!(restart.journal().phase, Phase::Complete);
+}
+
+impl Restart {
+    /// The window's one tunnel helper. Nothing else may serve it, such as an `ssh -L`.
+    fn helper(&self) -> nix::unistd::Pid {
+        let sockets = self.fixture.root.socket_dir().join("client");
+        let ends = StubHost::local_ends(&sockets);
+        assert_eq!(ends.len(), 1, "the window has one forward: {ends:?}");
+        ends[0]
+    }
+
+    /// What each `ssh` of the window was for.
+    fn ssh_calls(&self) -> Vec<&'static str> {
+        self.remote.as_ref().expect("a remote window").kinds()
+    }
+
+    /// The one remote native participant that `accept` picks.
+    fn remote_participant(
+        &self,
+        accept: impl Fn(&yinz_types::session_update::Client) -> bool,
+    ) -> ClientId {
+        let clients = self.inventory().clients;
+        let accepted: Vec<_> = clients
+            .iter()
+            .filter(|client| client.native_update && client.native_remote && accept(client))
+            .collect();
+        assert_eq!(accepted.len(), 1, "{clients:?}");
+        accepted[0].id
+    }
+}
+
+/// The `ssh` calls of one attachment through a tunnel. A fallback would add a forward.
+const TUNNELLED: [&str; 3] = ["bootstrap", "configuration", "relay"];
+
+/// A remote window on a QUIC tunnel restarts in place: its helper ends before the exec, and the
+/// successor starts one of its own from the recorded transport and stays a participant, which a
+/// second update restarts again.
+#[test]
+fn native_restart_remote_window_restarts_over_quic() {
+    let mut restart = Restart::start_remote("");
+    assert_eq!(restart.remote_participant(|_| true), restart.native);
+    for update in 0..2 {
+        let calls = restart.ssh_calls().len();
+        let helper = restart.helper();
+        restart.coordinate(None, false);
+        let source = &restart.source;
+        let entered = source.nth("entered", update, |_| true);
+        assert_eq!(entered.value["pid"], source.pid(), "a real execve");
+        // An earlier image's child would still be this process's child, dead or alive.
+        assert_eq!(entered.value["children"], serde_json::json!([]));
+        source.nth("promoted", update, |_| true);
+        source.nth("retired", update, |value| value["complete"] == true);
+        assert!(source.named("fallback").is_empty());
+
+        assert_ne!(restart.helper(), helper);
+        assert_eq!(restart.ssh_calls()[calls..], TUNNELLED);
+        let journal = restart.journal();
+        assert_eq!(journal.phase, Phase::Complete, "{journal:?}");
+        assert!(journal.restarted_clients.contains(&restart.native));
+        let resumed = (restart.operation.clone(), restart.native);
+        let successor =
+            restart.remote_participant(|client| client.resumed.as_ref() == Some(&resumed));
+        if update == 0 {
+            restart.stage_again(successor);
+        }
+    }
+    restart.source.type_text("THROUGH-THE-NEW-TUNNEL");
+    restart
+        .source
+        .screen_showing(None, &["ECHO-first:THROUGH-THE-NEW-TUNNEL"]);
+}
+
+/// The helper ends by SIGTERM, which tells the relay, so the session drops the lost client at once.
+/// After a SIGKILL the coordinator would first wait for it.
+#[test]
+fn native_restart_remote_window_that_loses_its_tunnel_while_held_reconnects() {
+    let mut restart = Restart::start_remote("source-held");
+    let helper = restart.helper();
+    let events = restart.source.events.clone();
+    let mut input = restart.source.stdin.take().unwrap();
+    std::thread::scope(|scope| {
+        let input = &mut input;
+        scope.spawn(move || {
+            events.wait_until("the held restart", TIMEOUT, |events| {
+                events
+                    .iter()
+                    .any(|event| event.name() == "hold")
+                    .then_some(())
+            });
+            nix::sys::signal::kill(helper, nix::sys::signal::Signal::SIGTERM).unwrap();
+            input.write_all(b"\n").unwrap();
+        });
+        restart.coordinate(None, true);
+    });
+    let failed = restart.source.event("restart-failed");
+    let error = failed.value["error"].as_str().unwrap();
+    assert!(error.contains("lost during the native restart"), "{error}");
+    assert!(restart.source.named("launch").is_empty());
+    let current = restart.participant_except(&[restart.native]);
+    assert_eq!(restart.remote_participant(|_| true), current);
+    assert_ne!(restart.helper(), helper);
+    assert_eq!(restart.ssh_calls(), [TUNNELLED, TUNNELLED].concat());
 }
 
 /// A2: an injected retryable exec failure reconnects the window to the replacement as a
@@ -1280,7 +1468,8 @@ fn check_mixed_release_update(channel: ReleaseChannel) {
     let installed_server = ExecutableIdentity::of_path(&restart.fixture.binary).unwrap();
     let installed_window = ExecutableIdentity::of_path(&restart.window.executable).unwrap();
     let prepared_server = digest(&restart.fixture.release().join("yinz"));
-    let prepared_window = digest(&restart.fixture.executables().join("window-release/yinz"));
+    let prepared_window =
+        digest(&ShimInstall::prepared(&restart.fixture, &restart.operation).join("yinz"));
 
     restart.coordinate(None, false);
 

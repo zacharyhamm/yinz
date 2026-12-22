@@ -986,8 +986,8 @@ impl App {
             )
         } else {
             (
-                "Yinz: SSH attachment ended",
-                format!("The SSH attachment to {host} / {session} ended"),
+                "Yinz: remote attachment ended",
+                format!("The remote attachment to {host} / {session} ended"),
             )
         };
         log::error!("{status}: {diagnostic}");

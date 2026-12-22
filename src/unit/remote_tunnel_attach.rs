@@ -1,8 +1,12 @@
-//! A native window's preparation with the real binary, session, relay and helper. A stub `ssh` runs
-//! the remote commands on this machine and serves `-L` itself.
-use super::remote_relay_process::{assert_session_answers, processes, relays, wait_for};
+//! A native window's preparation and recovery with the real binary, session, relay and helper, over a
+//! stub `ssh`.
+use super::remote_relay_process::{assert_session_answers, relays, wait_for};
+use super::stub_ssh_host::{processes, StubHost};
 use super::*;
-use nix::unistd::Pid;
+use nix::{
+    sys::signal::{kill, Signal},
+    unistd::Pid,
+};
 use std::{
     net::{SocketAddr, UdpSocket},
     os::unix::net::UnixStream,
@@ -15,21 +19,44 @@ use std::{
 };
 use yinz_client::remote_sessions::{prepare_remote, PreparedRemote, RemoteTarget};
 use yinz_native_terminal::ForwardedWindow;
-use yinz_test_support::{default_timeout, python_executable, write_warm_script};
+use yinz_test_support::{default_timeout, python_executable};
 use yinz_tunnel::Identity;
 use yinz_types::envs::EnvironmentVariables;
 
 /// The relay's own limit without a client is 30 s.
 const RELEASED_BY_THE_CLIENT: Duration = Duration::from_secs(20);
 
+/// The answer of 0.1.0-alpha.45, which has no relay.
+const NO_RELAY: &str = r#"relay() {
+  cat >&2 <<'END'
+error: unrecognized subcommand 'remote-relay'
+
+Usage: yinz [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+END
+  return 2
+}"#;
+
+/// The `ssh` calls of an attempt that ends with a tunnel.
+const TUNNELLED: [&str; 3] = ["bootstrap", "configuration", "relay"];
+
 /// A session, and the `ssh` that reaches it.
 struct Host {
+    stub: StubHost,
     session: Session,
-    dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for Host {
+    type Target = StubHost;
+
+    fn deref(&self) -> &StubHost {
+        &self.stub
+    }
 }
 
 impl Host {
-    /// A host whose relay listens on 127.0.0.1 and to whose name `ssh -G` gives `address`.
+    /// A host with a session, to whose name `ssh -G` gives `address`. Its relay listens on 127.0.0.1.
     fn new(address: &str) -> Self {
         let session = Session::new();
         session.success(&["attach", "--create-background", NAME]);
@@ -39,83 +66,8 @@ impl Host {
 
     /// The same for a session that runs already.
     fn reaching(session: Session, address: &str) -> Self {
-        // Short enough for the client's sockets.
-        let dir = tempfile::Builder::new()
-            .prefix("yta-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let host = Self { session, dir };
-        let root = host.root();
-        let quote = |text: &std::ffi::OsStr| format!("'{}'", text.to_str().unwrap());
-
-        // The remote `yinz`, in the session's environment.
-        let command = host.session.command();
-        let mut far = String::from("exec env -i SSH_CONNECTION='127.0.0.1 50000 127.0.0.1 22'");
-        for (key, value) in command.get_envs() {
-            far.push_str(&format!(
-                " {}={}",
-                key.to_str().unwrap(),
-                quote(value.unwrap())
-            ));
-        }
-        far.push_str(&format!(" {}", quote(command.get_program())));
-        for arg in command.get_args() {
-            far.push_str(&format!(" {}", quote(arg)));
-        }
-        fs::create_dir(root.join("far")).unwrap();
-        write_warm_script(&root.join("far/yinz"), &format!("{far} \"$@\""));
-
-        fs::write(
-            root.join("forward.py"),
-            r#"
-import socket, sys, threading
-local, remote = sys.argv[1].split(":", 1)
-def pump(source, sink):
-    try:
-        while data := source.recv(65536):
-            sink.sendall(data)
-        sink.shutdown(socket.SHUT_WR)
-    except OSError:
-        pass
-listener = socket.socket(socket.AF_UNIX)
-listener.bind(local)
-listener.listen()
-while True:
-    near = listener.accept()[0]
-    far = socket.socket(socket.AF_UNIX)
-    far.connect(remote)
-    for ends in [(near, far), (far, near)]:
-        threading.Thread(target=pump, args=ends, daemon=True).start()
-"#,
-        )
-        .unwrap();
-        // As with sshd, the remote command outlives a killed `ssh` and only sees its input end.
-        write_warm_script(
-            &root.join("ssh"),
-            &format!(
-                r#"PATH='{root}/far':/usr/bin:/bin
-dir='{root}'
-printf '%s\n' "$*" >> "$dir/calls"
-case " $* " in
-  *" -G "*) printf 'hostname {address}\naddressfamily any\n'; exit ;;
-  *" -L "*)
-    while [ "$1" != -L ]; do shift; done
-    exec '{python}' "$dir/forward.py" "$2" ;;
-esac
-for command; do :; done
-relay() {{ sh -c "$command"; }}
-case "$command" in
-  *"'remote-relay'"*) [ ! -e "$dir/relay" ] || . "$dir/relay" ;;
-esac
-# A background job's own input is /dev/null.
-exec 3<&0
-relay <&3 3<&- &
-wait $!"#,
-                root = root.display(),
-                python = python_executable(),
-            ),
-        );
-        host
+        let stub = StubHost::new(&session.command(), address);
+        Self { stub, session }
     }
 
     /// Replace how the stub runs the relay command. `relay` is a shell function.
@@ -123,23 +75,9 @@ wait $!"#,
         fs::write(self.root().join("relay"), function).unwrap();
     }
 
-    fn root(&self) -> PathBuf {
-        self.dir.path().canonicalize().unwrap()
-    }
-
     fn prepare(&self, cancelled: &AtomicBool) -> anyhow::Result<PreparedRemote> {
-        let env = EnvironmentVariables::from_data(
-            [("PATH".into(), self.root().to_str().unwrap().into())].into(),
-        );
-        prepare_remote(
-            &self.root().join("sessions"),
-            "box",
-            RemoteTarget::Attach(NAME.into()),
-            Some(Path::new(env!("CARGO_BIN_EXE_yinz"))),
-            &env,
-            Instant::now() + default_timeout(),
-            cancelled,
-        )
+        let deadline = Instant::now() + default_timeout();
+        prepare_through(&self.root(), NAME, deadline, cancelled)
     }
 
     /// Prepare, and cancel it as soon as `begun`.
@@ -154,38 +92,14 @@ wait $!"#,
         format!("{error:#}")
     }
 
-    fn calls(&self) -> Vec<String> {
-        let calls = fs::read_to_string(self.root().join("calls")).unwrap_or_default();
-        calls.lines().map(str::to_owned).collect()
-    }
-
-    /// What each `ssh` was for.
-    fn kinds(&self) -> Vec<&'static str> {
-        let kind = |call: &String| match call {
-            call if call.contains(" -G ") => "configuration",
-            call if call.contains(" -L ") => "forward",
-            call if call.contains("'remote-relay'") => "relay",
-            call if call.contains("'remote-session'") => "bootstrap",
-            _ => "other",
-        };
-        self.calls().iter().map(kind).collect()
-    }
-
-    /// This attempt's one-time fingerprint, which no other process has.
+    /// The latest attempt's one-time fingerprint.
     fn fingerprint(&self) -> String {
-        let calls = self.calls();
-        let relay = calls
-            .iter()
-            .find(|call| call.contains("'remote-relay'"))
-            .expect("no relay was started");
-        let (_, rest) = relay.split_once("'--client-fingerprint' '").unwrap();
-        rest.split_once('\'').unwrap().0.to_owned()
+        self.fingerprints().pop().expect("no relay was started")
     }
 
     /// The local ends, which have a socket of this host in their arguments.
     fn helpers(&self) -> Vec<Pid> {
-        let sockets = self.root().join("client");
-        processes(|arg| Path::new(arg).starts_with(&sockets))
+        StubHost::local_ends(&self.root().join("client"))
     }
 
     fn assert_no_local_end(&self) {
@@ -207,6 +121,26 @@ wait $!"#,
     fn assert_session_remains(&self) {
         assert!(self.session.list_panes().is_some(), "the session is gone");
     }
+}
+
+/// Prepares as a native window with `remote_transport "quic"` does, over the stub in `root`.
+fn prepare_through(
+    root: &Path,
+    name: &str,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> anyhow::Result<PreparedRemote> {
+    let env =
+        EnvironmentVariables::from_data([("PATH".into(), root.to_str().unwrap().into())].into());
+    prepare_remote(
+        &root.join("sessions"),
+        "box",
+        RemoteTarget::Attach(name.into()),
+        Some(Path::new(env!("CARGO_BIN_EXE_yinz"))),
+        &env,
+        deadline,
+        cancelled,
+    )
 }
 
 fn never() -> AtomicBool {
@@ -252,19 +186,7 @@ fn blocked_udp_falls_back_to_ssh_and_releases_the_relay() {
 #[test]
 fn a_host_without_the_relay_command_is_reached_over_ssh() {
     let host = Host::new("127.0.0.1");
-    // The answer of 0.1.0-alpha.45.
-    host.relay(
-        r#"relay() {
-  cat >&2 <<'END'
-error: unrecognized subcommand 'remote-relay'
-
-Usage: yinz [OPTIONS] [COMMAND]
-
-For more information, try '--help'.
-END
-  return 2
-}"#,
-    );
+    host.relay(NO_RELAY);
     let prepared = host.prepare(&never()).unwrap();
     assert_eq!(
         host.kinds(),
@@ -512,4 +434,173 @@ fn a_window_delivers_input_typed_during_a_cut_once_and_in_order() {
     assert_eq!(window.forward_socket(), socket);
     drop(window);
     host.assert_no_local_end();
+}
+
+/// The production window without a surface, attached over QUIC to a pane that shows what is typed. It
+/// prepares its first attachment and every replacement as the launcher does.
+struct AttachedWindow {
+    window: ForwardedWindow,
+    host: Host,
+    server: Option<i32>,
+    typed: String,
+}
+
+impl AttachedWindow {
+    fn open() -> Self {
+        let session = Session::new();
+        session.success(&[
+            "--layout-string",
+            r#"layout { pane command="/bin/sh" { args "-c" "echo READY; exec cat"; }; }"#,
+            "attach",
+            "--create-background",
+            NAME,
+        ]);
+        session.wait_for_panes(false);
+        let host = Host::reaching(session, "127.0.0.1");
+        let directory = |name: &str| Some(host.session.0.path().join(name));
+        let (launch, recovery) = (host.root(), host.root());
+        let window = ForwardedWindow::start_remote(
+            yinz_cli::args::CliArgs {
+                config: directory("config.kdl"),
+                config_dir: directory("config"),
+                data_dir: directory("data"),
+                ..Default::default()
+            },
+            yinz_cli::args::TerminalArgs {
+                rows: Some(16),
+                cols: Some(60),
+                ..Default::default()
+            },
+            "box".into(),
+            Box::new(move |cancelled, _| {
+                prepare_through(&launch, NAME, Instant::now() + default_timeout(), cancelled)
+            }),
+            Some(Arc::new(move |name, cancelled, deadline| {
+                prepare_through(&recovery, name, deadline, cancelled)
+            })),
+            default_timeout(),
+        )
+        .unwrap();
+        let server = server_pid(&host.session);
+        let mut attached = Self {
+            window,
+            host,
+            server,
+            typed: String::new(),
+        };
+        attached.pump("the pane", |window| window.shows("READY"));
+        attached.type_key('a');
+        assert_eq!(attached.host.kinds(), TUNNELLED);
+        attached
+    }
+
+    fn pump(&mut self, what: &str, done: impl FnMut(&ForwardedWindow) -> bool) {
+        self.window
+            .pump_until(what, default_timeout(), done)
+            .unwrap();
+    }
+
+    /// The pane still has everything typed before.
+    fn type_key(&mut self, key: char) {
+        self.window.key(&key.to_string()).unwrap();
+        self.typed.push(key);
+        let typed = self.typed.clone();
+        self.pump("the typed text", |window| window.shows(&typed));
+    }
+
+    /// End the attachment with `lose`, and wait until the window has another one to the same
+    /// session, after one attempt that ran `expected`. Nothing of the old one is left here.
+    fn recovers_from(&mut self, lose: impl FnOnce(&Host), expected: &[&str]) {
+        let lost = self.window.forward_socket().unwrap();
+        let before = self.host.kinds().len();
+        lose(&self.host);
+        self.pump("the recovery", |window| {
+            !window.recovering()
+                && window
+                    .forward_socket()
+                    .is_some_and(|current| current != lost)
+        });
+        assert_eq!(self.host.kinds()[before..], *expected);
+        // Released on a thread of its own.
+        wait_for("the lost local end to be released", || {
+            !lost.exists() && self.host.helpers().len() == 1
+        });
+        assert_eq!(server_pid(&self.host.session), self.server);
+        assert!(self.window.shows("READY"));
+        self.type_key(char::from(b'a' + self.typed.len() as u8));
+    }
+
+    /// No bootstrap could have created a session, and there is only the one.
+    fn close(self) {
+        let calls = self.host.calls();
+        for call in calls
+            .iter()
+            .filter(|call| call.contains("'remote-session'"))
+        {
+            assert!(
+                !call.contains("'--create'") && !call.contains("'--new'"),
+                "{call}"
+            );
+        }
+        let listed = self.host.session.success(&["list-sessions", "--short"]);
+        assert_eq!(String::from_utf8(listed.stdout).unwrap().trim(), NAME);
+        drop(self.window);
+        self.host.assert_no_local_end();
+        self.host.assert_session_remains();
+    }
+}
+
+/// The session may still list the client of the killed helper, because its relay waits for it.
+#[test]
+fn a_window_recovers_through_a_new_tunnel_after_its_helper_is_killed() {
+    let mut attached = AttachedWindow::open();
+    attached.recovers_from(
+        |host| {
+            let helpers = host.helpers();
+            assert_eq!(helpers.len(), 1);
+            kill(helpers[0], Signal::SIGKILL).unwrap();
+        },
+        &TUNNELLED,
+    );
+    attached.close();
+}
+
+fn stop_relay(host: &Host) {
+    let fingerprint = host.fingerprint();
+    // Its launcher has the same arguments and exits once the client keeps the relay.
+    wait_for("the relay to be on its own", || {
+        relays(&fingerprint).len() == 1
+    });
+    kill(relays(&fingerprint)[0], Signal::SIGTERM).unwrap();
+}
+
+#[test]
+fn a_window_recovers_through_a_new_tunnel_after_its_relay_is_stopped() {
+    let mut attached = AttachedWindow::open();
+    let stopped = attached.host.fingerprint();
+    attached.recovers_from(stop_relay, &TUNNELLED);
+    wait_for("the stopped relay to exit", || relays(&stopped).is_empty());
+    attached.close();
+}
+
+/// Each attempt tries the configured transport first, whatever the last one ended with.
+#[test]
+fn a_window_recovers_over_ssh_without_a_relay_and_returns_to_a_tunnel() {
+    let mut attached = AttachedWindow::open();
+    attached.host.relay(NO_RELAY);
+    attached.recovers_from(
+        stop_relay,
+        &["bootstrap", "configuration", "relay", "forward"],
+    );
+    attached.recovers_from(
+        |host| {
+            fs::remove_file(host.root().join("relay")).unwrap();
+            let script = host.forwarder();
+            let forwards = processes(|arg| arg == script);
+            assert_eq!(forwards.len(), 1);
+            kill(forwards[0], Signal::SIGKILL).unwrap();
+        },
+        &TUNNELLED,
+    );
+    attached.close();
 }

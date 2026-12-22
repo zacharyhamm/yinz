@@ -24,7 +24,9 @@ use yinz_types::{
     input::{actions::Action, cli_assets::CliAssets},
     pane_size::{Size, SizeInPixels},
     render_negotiation as caps,
-    structured_render::{FrameBuilder, GraphicsMedium, GraphicsRecord, GRAPHICS_FORMAT_RGBA8},
+    structured_render::{
+        FrameBuilder, GraphicsMedium, GraphicsRecord, PaneRect, GRAPHICS_FORMAT_RGBA8,
+    },
 };
 
 /// One relayed message, in the order the relay forwarded it.
@@ -73,8 +75,8 @@ struct View {
     /// Each placed image's size, first pixel and whether every pixel equals it.
     images: Vec<(u32, u32, [u8; 4], bool)>,
     sixels: bool,
-    /// Each pane's origin in the presentation.
-    panes: Vec<(u16, u16)>,
+    /// Each pane's rectangle in the presentation.
+    panes: Vec<PaneRect>,
 }
 
 impl View {
@@ -103,7 +105,7 @@ impl View {
             placed_shade: placed_shade(state),
             images,
             sixels: state.sixels().chunks().next().is_some(),
-            panes: state.geometry().panes.iter().map(|p| (p.x, p.y)).collect(),
+            panes: state.geometry().panes.clone(),
         }
     }
 
@@ -1518,14 +1520,21 @@ fn forwarded_clients_keep_geometry_acks_and_media_apart_while_one_stalls() {
     };
     let (small, a) = consumer(30, 100);
     let (large, b) = consumer(50, 140);
+    // The larger viewer can attach first. Its first frames then show the session at the text
+    // viewer's size, until the smaller viewer shrinks it, so wait for that size on both.
     for relay in [&a, &b] {
-        relay.wait("a first frame", |log| log.caught_up().then_some(()));
+        relay.wait("the pane at the smaller viewer's size", |log| {
+            (log.caught_up()
+                && matches!(log.view().panes[..], [pane] if pane.cols <= 100 && pane.rows <= 30))
+            .then_some(())
+        });
     }
     let generation = |relay: &Relay| relay.log.lock().generation.clone().unwrap();
     assert_ne!(generation(&a), generation(&b));
     let pane = |relay: &Relay| {
         let log = relay.log.lock();
-        log.view().panes[0]
+        let pane = log.view().panes[0];
+        (pane.x, pane.y)
     };
     let (ax, ay) = pane(&a);
     assert_eq!(pane(&b), (ax + 20, ay + 10), "the larger view is centered");

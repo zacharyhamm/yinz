@@ -19,8 +19,8 @@
 //! lease only on the destination's authorized decisions.
 //!
 //! A remote window's successor (#260) admits over a forward it prepares to the recorded host
-//! with the recorded SSH environment, attach-only, and promotes over the same forward, which it
-//! then keeps as its own and replaces through recovery when it is lost. Its fallback reattaches
+//! with the recorded SSH environment and transport, attach-only, and promotes over the same
+//! forward, which it then keeps as its own and replaces through recovery when it is lost. Its fallback reattaches
 //! to the recorded host, never to a same-named local session.
 use super::*;
 use crate::emulation::selection::SourceSelection;

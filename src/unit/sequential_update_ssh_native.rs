@@ -24,6 +24,8 @@ struct RemoteWindow {
     operation: String,
     release: crate::update::Release,
     source: Proc,
+    /// The window's `remote_transport`.
+    transport: &'static str,
     /// The window's original client on the remote server.
     native: ClientId,
     /// The local session's server before the update.
@@ -37,6 +39,16 @@ impl RemoteWindow {
     /// update on `channel`, and attach the remote window with the ordering points `holds`,
     /// whose first `failures` execs fail.
     fn start(channel: ReleaseChannel, holds: &str, failures: usize) -> Self {
+        Self::start_over("ssh", channel, holds, failures)
+    }
+
+    /// [`Self::start`] with this `remote_transport`.
+    fn start_over(
+        transport: &'static str,
+        channel: ReleaseChannel,
+        holds: &str,
+        failures: usize,
+    ) -> Self {
         let sessions = Sessions::new();
         let executable = {
             let directory = sessions.local.executables().join("window");
@@ -66,6 +78,7 @@ impl RemoteWindow {
             xdg,
             operation,
             release,
+            transport,
             native: ClientId::new(0),
             local_before,
             staged: 0,
@@ -131,6 +144,8 @@ impl RemoteWindow {
                 "source",
                 "--remote",
                 HOST,
+                "--transport",
+                self.transport,
                 "--session",
                 SESSION,
                 "--fail-execs",
@@ -236,9 +251,10 @@ impl RemoteWindow {
         launch
     }
 
-    /// The SSH forwards of `pid`'s children, which a test kills to interrupt a forward.
-    fn kill_forwards_of(pid: u32) -> usize {
-        let mut killed = 0;
+    /// The children of `pid` that serve a forward: `ssh`, or the helper of a tunnel. Each comes with
+    /// its name.
+    fn forwards_of(pid: u32) -> Vec<(nix::unistd::Pid, String)> {
+        let mut forwards = Vec::new();
         for entry in fs::read_dir("/proc").unwrap().flatten() {
             let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
                 continue;
@@ -256,22 +272,46 @@ impl RemoteWindow {
                 .nth(1)
                 .and_then(|ppid| ppid.parse().ok())
                 .unwrap_or_default();
-            if ppid == pid && comm == "ssh" {
+            let arguments = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+            let helper = arguments
+                .split(|byte| *byte == 0)
+                .any(|argument| argument == b"remote-tunnel");
+            if ppid == pid && (comm == "ssh" || helper) {
                 let child: i32 = entry.file_name().to_string_lossy().parse().unwrap();
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(child),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-                killed += 1;
+                let name = if helper { "remote-tunnel" } else { "ssh" };
+                forwards.push((nix::unistd::Pid::from_raw(child), name.to_owned()));
             }
         }
-        killed
+        forwards
+    }
+
+    /// Interrupt every forward of `pid`.
+    fn kill_forwards_of(pid: u32) -> usize {
+        let forwards = Self::forwards_of(pid);
+        for (forward, _) in &forwards {
+            let _ = nix::sys::signal::kill(*forward, nix::sys::signal::Signal::SIGKILL);
+        }
+        forwards.len()
+    }
+
+    /// The window's one forward, which its transport serves.
+    fn forward(&self) -> nix::unistd::Pid {
+        let forwards = Self::forwards_of(self.source.pid());
+        let name = match self.transport {
+            "quic" => "remote-tunnel",
+            _ => "ssh",
+        };
+        assert_eq!(forwards.len(), 1, "{forwards:?}");
+        assert_eq!(forwards[0].1, name);
+        forwards[0].0
     }
 }
 
-/// The full in-place update on `channel`, then a repeat update of the promoted successor.
-fn restarts_remote_window_in_place(channel: ReleaseChannel) {
-    let mut window = RemoteWindow::start(channel, "", 0);
+/// The full in-place update on `channel` over `transport`, then a repeat update of the promoted
+/// successor.
+fn restarts_remote_window_in_place(transport: &'static str, channel: ReleaseChannel) {
+    let mut window = RemoteWindow::start_over(transport, channel, "", 0);
+    let forward = window.forward();
     assert_eq!(
         window.local_before.clients.len(),
         0,
@@ -286,6 +326,7 @@ fn restarts_remote_window_in_place(channel: ReleaseChannel) {
     assert_eq!(journal.restarted_clients, vec![window.native]);
     assert!(journal.disconnected_clients.is_empty(), "{journal:?}");
     let launch = window.restarted_in_place();
+    assert_ne!(window.forward(), forward, "the successor has its own");
     // The window ended its forward once the session had its reply, so the coordinator's
     // `NativeLaunch` request returned with `Restarting`: it did not wait out the server's
     // 30-second request window before recording the restart. The successor's promotion cannot
@@ -331,19 +372,26 @@ fn restarts_remote_window_in_place(channel: ReleaseChannel) {
         .source
         .nth("retired", 1, |value| value["complete"] == true);
     window.remote_native(|client| client.resumed == Some((window.operation.clone(), successor)));
+    window.forward();
     window.local_untouched();
 }
 
 #[test]
 #[ignore = "requires Docker SSH fixture, --build --update-fixtures and the native_restart example"]
 fn stable_update_restarts_remote_window_in_place() {
-    restarts_remote_window_in_place(ReleaseChannel::Stable);
+    restarts_remote_window_in_place("ssh", ReleaseChannel::Stable);
 }
 
 #[test]
 #[ignore = "requires Docker SSH fixture, --build --update-fixtures and the native_restart example"]
 fn prerelease_update_restarts_remote_window_in_place() {
-    restarts_remote_window_in_place(ReleaseChannel::Prerelease);
+    restarts_remote_window_in_place("ssh", ReleaseChannel::Prerelease);
+}
+
+#[test]
+#[ignore = "requires Docker SSH fixture, --build --update-fixtures and the native_restart example"]
+fn prerelease_update_restarts_quic_window_in_place() {
+    restarts_remote_window_in_place("quic", ReleaseChannel::Prerelease);
 }
 
 #[test]

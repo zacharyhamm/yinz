@@ -256,8 +256,22 @@ its own limits.
 
 The relay accepts one client and connects each of its QUIC streams to the session's socket. It
 exits when its client closes the connection, after 10 minutes without contact, or after 30 seconds
-if no client connects. It first gives the session up to 10 seconds to read input that has already
-arrived. The session keeps running.
+if no client connects. SIGTERM, SIGINT and SIGHUP also end it, and it then closes the connection, so
+the window reconnects at once if the network works. It first gives the session up to 10 seconds to
+read input that has already arrived. The session keeps running.
+
+**If the relay does not hear the close.** The relay cannot tell that its client is gone when:
+
+- the window's own `yinz remote-tunnel` process crashes or gets SIGKILL, although the window
+  reconnects at once;
+- you close the window during a network outage;
+- the window starts reconnecting during an outage because a write to the tunnel stalled for 3 seconds.
+
+The host then keeps the dead client attached for up to 10 minutes:
+
+- `yinz update` of that session fails for every client, after waiting 30 seconds for the dead one. It
+  works again once the relay has given up.
+- The dead client can still count when the session chooses its size.
 
 `yinz remote-relay` was added without a new bootstrap version, so a host whose bootstrap
 version matches can predate it. Such a host answers `unrecognized subcommand`. For this
@@ -331,7 +345,10 @@ Typing will be sent when the link returns.
 The number counts up from there and is accurate to about half a second. In a small window, the
 notice shortens its second line and then leaves out the host. It disappears when contact returns.
 The client log has the warning `the tunnel to HOST lost contact`, and later
-`the tunnel to HOST has contact again`. A network outage and a relay that is gone look the same.
+`the tunnel to HOST has contact again`.
+
+A relay that is gone looks the same as a network outage if it could not close the connection: it got
+SIGKILL, it crashed, the host ran out of memory or lost power, or the close was lost on the way.
 
 The window accepts input while the notice shows, and Esc goes to the session like any other key:
 
@@ -583,7 +600,8 @@ cargo x remote-test --build
 cargo x remote-test --test -- --exact tests::native_terminal_remote_ssh::sequential_ssh::quic_create_attach_detach_and_reattach
 ```
 
-The others are `quic_type_and_resize_in_a_window`, `quic_blocked_udp_uses_one_ssh_forward`,
+The others are `quic_type_and_resize_in_a_window`, `quic_recovers_after_the_helper_is_killed`,
+`quic_recovers_after_the_relay_is_stopped`, `quic_blocked_udp_uses_one_ssh_forward`,
 `quic_without_a_free_port_uses_one_ssh_forward`, `quic_on_an_older_host_uses_one_ssh_forward` and
 `quic_cancelled_during_the_helpers_attempt_leaves_nothing`. This one checks the relay command's hold
 and release through a real SSH server, and that an unused relay ends by itself:

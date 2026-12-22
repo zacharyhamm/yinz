@@ -18,8 +18,9 @@
 //!
 //! A full window also blocks the close of a connection that has data queued. Quinn gives up on the
 //! close after three probe timeouts, which on a short path is before a stall opens the window. The
-//! peer would then keep the connection for its idle timeout. [`Closing`] therefore opens the window
-//! for good. Quinn sends no more data once a connection is closed, so only the close uses it.
+//! peer would then keep the connection for its idle timeout. The helper and the relay can both be told
+//! to stop at such a moment. [`Closing`] therefore opens the window for good. Quinn sends no more data
+//! once a connection is closed, so only the close uses it.
 
 use std::{
     any::Any,

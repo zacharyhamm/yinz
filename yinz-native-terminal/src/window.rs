@@ -4413,8 +4413,8 @@ impl App {
         if pending.attempt.is_some() {
             // A recovery attempt brings its own forward. A source still attached beside it,
             // after a failed restart (#260), is detached and its forward released only once
-            // the session closed the attachment, so its ssh carries the detach rather than
-            // dying with it unsent.
+            // the session closed the attachment, so the forward carries the detach rather
+            // than ending with it unsent.
             self.release_source(Instant::now() + restart::FORWARD_RELEASE_LIMIT);
         }
         self.connection_id = pending.id;
