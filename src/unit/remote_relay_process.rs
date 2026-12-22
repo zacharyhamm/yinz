@@ -74,6 +74,17 @@ fn wait_for(what: &str, condition: impl Fn() -> bool + Sync) {
     });
 }
 
+/// The inodes of this host's IPv4 UDP sockets, each with its local address in the kernel's notation.
+#[cfg(target_os = "linux")]
+fn udp_sockets() -> Vec<(String, String)> {
+    let table = fs::read_to_string("/proc/net/udp").unwrap();
+    let sockets = table.lines().skip(1).map(|line| {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        (fields[1].to_owned(), fields[9].to_owned())
+    });
+    sockets.collect()
+}
+
 /// Asks the session for its connection status over `stream`.
 fn assert_session_answers(stream: UnixStream) {
     use interprocess::local_socket::traits::Stream;
@@ -136,6 +147,21 @@ fn the_relay_outlives_its_launcher_and_leaves_nothing_behind() {
 
     let address = SocketAddr::from(([127, 0, 0, 1], endpoint.port));
     assert!(UdpSocket::bind(address).is_err());
+    // Only on the address from SSH_CONNECTION: a wildcard socket would hold the port on every
+    // loopback address. macOS has only 127.0.0.1, and no /proc.
+    #[cfg(target_os = "linux")]
+    let socket = {
+        UdpSocket::bind(("127.0.0.2", endpoint.port)).unwrap();
+        // The kernel prints the address as a number in its own byte order.
+        let local = format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes([127, 0, 0, 1]),
+            endpoint.port
+        );
+        let sockets = udp_sockets();
+        let own = sockets.iter().find(|(address, _)| *address == local);
+        own.expect("the relay's socket is not listed").1.clone()
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -172,7 +198,12 @@ fn the_relay_outlives_its_launcher_and_leaves_nothing_behind() {
             .expect("the tunnel did not close");
     });
     wait_for("the relay to exit", || relays(&fingerprint).is_empty());
-    UdpSocket::bind(address).unwrap();
+    // The relay's own socket, because another relay on this host may take the port at once. A process
+    // loses its arguments shortly before its sockets, hence the wait.
+    #[cfg(target_os = "linux")]
+    wait_for("the relay's socket to close", || {
+        udp_sockets().iter().all(|(_, inode)| *inode != socket)
+    });
     assert!(session.list_panes().is_some(), "the session is gone");
 }
 
