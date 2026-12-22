@@ -132,9 +132,20 @@ pub struct PluginProcess {
     cleanup_probe: Option<peer::CleanupProbe>,
     label: String,
     disposed: bool,
-    render_owners: std::collections::HashSet<crate::ClientId>,
+    /// Every client the plugin keeps render state for, with its last frame.
+    render_owners: HashMap<crate::ClientId, Option<KeptFrame>>,
     first_render_started: Option<Instant>,
     // The tab bar measures ribbon edges using its last delivered mode, even for shared renders.
+    pub(crate) ribbon_arrows: Option<bool>,
+}
+
+/// A client's last frame. The pane can drop or crop a frame when the client's size changes, and a
+/// plugin that has nothing new to draw answers the resize with `Unchanged`; the host sends this
+/// one again then.
+pub(crate) struct KeptFrame {
+    /// (rows, columns)
+    size: (usize, usize),
+    pub(crate) bytes: Vec<u8>,
     pub(crate) ribbon_arrows: Option<bool>,
 }
 
@@ -749,7 +760,8 @@ impl PluginProcess {
         let session = self.env().senders.session.clone();
         let retired: Vec<_> = self
             .render_owners
-            .extract_if(|owner| !session.has_render_recipient(*owner))
+            .extract_if(|owner, _| !session.has_render_recipient(*owner))
+            .map(|(owner, _)| owner)
             .collect();
         let _scope = ActiveScope(self.active.clone());
         #[cfg(test)]
@@ -1013,7 +1025,7 @@ impl PluginProcess {
 
     pub(crate) fn retire_render(&mut self, client: crate::ClientId) -> Result<()> {
         if self.env().senders.session.watched_source() != Some(client)
-            && self.render_owners.remove(&client)
+            && self.render_owners.remove(&client).is_some()
         {
             self.with_runtime(false, |runtime| {
                 runtime.retire_client(client)?;
@@ -1028,7 +1040,7 @@ impl PluginProcess {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Render");
         let client = self.env().client_id;
-        self.render_owners.insert(client);
+        self.render_owners.entry(client).or_default();
         let started = Instant::now();
         let frame = self
             .with_lifecycle(|runtime| runtime.render(rows, columns))?
@@ -1043,7 +1055,27 @@ impl PluginProcess {
                     self.generation, started.elapsed(), startup.elapsed()
                 );
         }
+        if let (Some(bytes), Some(kept)) = (&frame, self.render_owners.get_mut(&client)) {
+            *kept = Some(KeptFrame {
+                size: (rows, columns),
+                bytes: bytes.clone(),
+                ribbon_arrows: self.ribbon_arrows,
+            });
+        }
         Ok(frame)
+    }
+
+    /// The last frame rendered for `client`, if it had this size.
+    pub(crate) fn kept_frame(
+        &self,
+        client: crate::ClientId,
+        rows: usize,
+        columns: usize,
+    ) -> Option<&KeptFrame> {
+        self.render_owners
+            .get(&client)?
+            .as_ref()
+            .filter(|frame| frame.size == (rows, columns))
     }
 
     pub(crate) fn cleanup_eligible(&self) -> bool {

@@ -1,0 +1,111 @@
+//! The default text size of tiled plugin panes, resolved with the host's plugin directories.
+use std::path::PathBuf;
+
+use yinz_config::config::{PluginTextSize, PluginTextSizes};
+use yinz_config::kdl::plugin_text_sizes::{resolve, ResolvedPluginTextSizes};
+use yinz_runtime::errors::prelude::*;
+use yinz_types::input::layout::{Run, RunPluginLocation, RunPluginOrAlias};
+use yinz_types::input::plugins::PluginAliases;
+
+use super::{Screen, ScreenCore};
+use crate::panes::PaneId;
+
+/// The declared entries and what they resolved to last. The filesystem is read only by
+/// `ScreenCore::resolve_plugin_text_sizes`, never while rendering.
+#[derive(Default)]
+pub(super) struct PluginTextDefaults {
+    pub(super) declared: PluginTextSizes,
+    resolved: ResolvedPluginTextSizes,
+    logged: Vec<String>,
+}
+
+impl PluginTextDefaults {
+    /// The entries at startup. The host publishes its directories before it loads a plugin, and
+    /// only then is it known what stays unresolved, so nothing is logged here.
+    pub(super) fn new(declared: PluginTextSizes, aliases: &PluginAliases) -> Self {
+        let mut defaults = Self {
+            declared,
+            ..Default::default()
+        };
+        defaults.resolve(aliases, &[]);
+        defaults
+    }
+
+    fn resolve(&mut self, aliases: &PluginAliases, directories: &[PathBuf]) -> bool {
+        let resolved = resolve(
+            &self.declared,
+            aliases,
+            directories.iter().map(PathBuf::as_path),
+        );
+        let changed = self.resolved.sizes != resolved.sizes;
+        self.resolved = resolved;
+        changed
+    }
+}
+
+impl Screen {
+    pub(super) fn set_plugin_search_directories(
+        &mut self,
+        directories: Vec<PathBuf>,
+    ) -> Result<()> {
+        self.core.plugin_search_directories = directories;
+        if self.core.resolve_plugin_text_sizes() {
+            self.render()
+                .context("render the plugins' new default text sizes")?;
+        }
+        Ok(())
+    }
+}
+
+impl ScreenCore {
+    /// Look the entries up again, after the entries, the aliases or the plugin directories
+    /// changed. A reload delivers them in either order, so each arrival resolves again.
+    /// Returns whether any default changed.
+    pub(super) fn resolve_plugin_text_sizes(&mut self) -> bool {
+        let defaults = &mut self.plugin_text_sizes;
+        let changed = defaults.resolve(&self.plugin_aliases, &self.plugin_search_directories);
+        if defaults.logged != defaults.resolved.warnings {
+            defaults.logged.clone_from(&defaults.resolved.warnings);
+            for warning in &defaults.logged {
+                log::warn!("{warning}");
+            }
+        }
+        changed
+    }
+
+    /// Every plugin pane that is compact unless its viewer chose otherwise.
+    pub(super) fn default_compact_panes(&self) -> Vec<PaneId> {
+        let sizes = &self.plugin_text_sizes.resolved.sizes;
+        if !sizes.values().any(|size| *size == PluginTextSize::Compact) {
+            return vec![];
+        }
+        let is_compact = |location: &RunPluginLocation| {
+            sizes.get(location).copied() == Some(PluginTextSize::Compact)
+        };
+        self.tabs
+            .values()
+            .flat_map(|tab| {
+                tab.get_plugin_ids()
+                    .into_iter()
+                    .filter_map(move |id| Some((id, tab.get_pane_with_id(PaneId::Plugin(id))?)))
+            })
+            .filter(|(id, pane)| {
+                // The host publishes which manifest a file location selected.
+                if let Some(manifest) = self.manifest_identities.get(id) {
+                    return is_compact(&RunPluginLocation::File(manifest.clone()));
+                }
+                match pane.invoked_with() {
+                    Some(Run::Plugin(RunPluginOrAlias::RunPlugin(run))) => {
+                        is_compact(&run.location)
+                    },
+                    Some(Run::Plugin(RunPluginOrAlias::Alias(alias))) => alias
+                        .run_plugin
+                        .as_ref()
+                        .is_some_and(|run| is_compact(&run.location)),
+                    _ => false,
+                }
+            })
+            .map(|(id, _)| PaneId::Plugin(id))
+            .collect()
+    }
+}

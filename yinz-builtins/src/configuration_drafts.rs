@@ -1088,7 +1088,7 @@ fn projected(document: &[Node], name: &str) -> Result<Option<Node>> {
 // Host map sections have a canonical display order independent of edit-record order.
 fn ordered(parent: &[String]) -> bool {
     match parent.first().map(String::as_str) {
-        None | Some("env" | "themes" | "plugins" | "ui" | "web") => false,
+        None | Some("env" | "themes" | "plugins" | "plugin_text_sizes" | "ui" | "web") => false,
         Some("load_plugins") if parent.len() == 1 => false,
         Some("hooks" | "keybinds") => parent.len() > 2,
         _ => true,

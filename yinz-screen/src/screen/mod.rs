@@ -144,6 +144,7 @@ mod notifications;
 mod panes;
 mod permission_modal;
 mod plugin_state;
+mod plugin_text_sizes;
 mod plugins;
 mod render;
 mod session;
@@ -717,6 +718,7 @@ struct ScreenCore {
     managed_reservations: HashMap<TerminalId, ManagedReservation>,
     overlay_tab_plugins: Vec<yinz_types::pane_tabs::PaneTabDescriptor>,
     plugin_aliases: yinz_types::input::plugins::PluginAliases,
+    plugin_text_sizes: plugin_text_sizes::PluginTextDefaults,
     pending_overlay_tabs: Option<plugins::PendingOverlayTabs>,
     overlay_tab_completions: Vec<(yinz_types::pane_tabs::PaneTabsId, usize, NotificationEnd)>,
     reported_pane_tabs: Vec<yinz_types::pane_tabs::PaneTabsInfo>,
@@ -791,9 +793,6 @@ struct ScreenCore {
     sixel_probe_answers: HashMap<ClientId, bool>,
     grid_press_epochs: HashMap<ClientId, HashMap<crate::tab::MouseButton, u64>>,
     grid_surfaces: HashMap<ClientId, mouse::GridSurfaces>,
-    /// Lets tests choose compact text for plugin panes, which no pane kind supports yet.
-    #[cfg(test)]
-    compact_plugin_panes: bool,
     native_render_clients: HashMap<ClientId, yinz_terminal::output::NativeRenderState>,
     client_presentations: HashMap<ClientId, (TabId, crate::output::Presentation)>,
     /// Shells with a request for compact text, or still sized by one nobody replaced.
@@ -1384,6 +1383,7 @@ impl Screen {
         let ScreenConfig {
             overlay_tab_plugins,
             plugin_aliases,
+            plugin_text_sizes,
             // Painted from `client_attributes.style`, which the first client resolved against its
             // command line as well as the config; see the field's doc. Same for the two chrome
             // flags.
@@ -1562,6 +1562,10 @@ impl Screen {
                 instance_id: uuid::Uuid::new_v4(),
                 managed_reservations: HashMap::new(),
                 overlay_tab_plugins,
+                plugin_text_sizes: plugin_text_sizes::PluginTextDefaults::new(
+                    plugin_text_sizes,
+                    &plugin_aliases,
+                ),
                 plugin_aliases,
                 pending_overlay_tabs: None,
                 overlay_tab_completions: vec![],
@@ -1591,8 +1595,6 @@ impl Screen {
                 sixel_probe_answers: HashMap::new(),
                 grid_press_epochs: HashMap::new(),
                 grid_surfaces: HashMap::new(),
-                #[cfg(test)]
-                compact_plugin_panes: false,
                 native_render_clients: HashMap::new(),
                 client_presentations: HashMap::new(),
                 shell_density: HashMap::new(),
@@ -4499,6 +4501,7 @@ impl Screen {
                             client_id,
                             vte_bytes.take().unwrap(),
                             plugin_render_asset.ribbon_arrows,
+                            plugin_render_asset.client_size,
                         )
                         .context("failed to process plugin bytes")?;
                         found_plugin = true;

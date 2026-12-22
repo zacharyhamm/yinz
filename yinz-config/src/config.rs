@@ -54,6 +54,31 @@ pub struct ReconfigurationFragment {
     pub has_load_plugins: bool,
 }
 
+/// The text size a tiled plugin pane starts with in a native window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PluginTextSize {
+    Normal,
+    Compact,
+}
+
+impl PluginTextSize {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Normal, Self::Compact]
+            .into_iter()
+            .find(|size| size.name() == name)
+    }
+}
+
+/// Default sizes by plugin alias or location, as declared.
+pub type PluginTextSizes = BTreeMap<String, PluginTextSize>;
+
 pub type PluginRunners = BTreeMap<String, PluginRunner>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +152,9 @@ pub struct Config {
     pub overlay_tab_plugins: Option<Vec<PaneTabDescriptor>>,
     #[serde(skip)]
     pub overlay_tab_fallback: Option<Box<OverlayTabFallback>>,
+    /// Entries can name one plugin twice and disagree; see `kdl::plugin_text_sizes`.
+    #[serde(default)]
+    pub plugin_text_sizes: PluginTextSizes,
     /// The plugin bound to each hook point. Defaults to the shipped `agent_exit` screen; see
     /// `input::hooks`.
     pub hooks: Hooks,

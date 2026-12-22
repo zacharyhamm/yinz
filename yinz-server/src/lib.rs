@@ -4426,3 +4426,7 @@ mod native_update_tests;
 #[cfg(all(test, unix))]
 #[path = "unit/shell_density.rs"]
 mod shell_density_tests;
+
+#[cfg(all(test, unix))]
+#[path = "unit/plugin_text_size.rs"]
+mod plugin_text_size_tests;

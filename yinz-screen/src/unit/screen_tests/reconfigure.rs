@@ -1,5 +1,6 @@
 use super::*;
 use std::path::PathBuf;
+use yinz_config::config::PluginTextSize;
 use yinz_types::colors::PaletteColor;
 use yinz_types::data::{ContextMenuItem, InputMode};
 use yinz_types::input::options::{
@@ -22,6 +23,7 @@ fn every_field_changed() -> ScreenConfig {
     ScreenConfig {
         overlay_tab_plugins: vec![],
         plugin_aliases: Default::default(),
+        plugin_text_sizes: [("strider".to_owned(), PluginTextSize::Compact)].into(),
         agent_theme_mapping: yinz_types::agent::theme::AgentThemeMapping::Off,
         terminal_theme: Some(yinz_types::style::TerminalTheme {
             foreground: (1, 2, 3),
@@ -369,6 +371,7 @@ fn a_reload_applies_every_field_of_the_screen_config() {
     let ScreenConfig {
         overlay_tab_plugins,
         plugin_aliases,
+        plugin_text_sizes,
         agent_theme_mapping,
         terminal_theme,
         terminal_themes,
@@ -430,6 +433,7 @@ fn a_reload_applies_every_field_of_the_screen_config() {
     } = applied;
     assert_eq!(screen.core.overlay_tab_plugins, overlay_tab_plugins);
     assert_eq!(screen.core.plugin_aliases, plugin_aliases);
+    assert_eq!(screen.core.plugin_text_sizes.declared, plugin_text_sizes);
 
     // an explicit light hue paints the pair's light theme over `theme`; the test below covers
     // `theme` on its own

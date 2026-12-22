@@ -1,6 +1,5 @@
 ---
 source: yinz-cli/src/unit/setup_setup_test.rs
-assertion_line: 235
 expression: "format!(\"{:#?}\", config)"
 ---
 Config {
@@ -10795,6 +10794,7 @@ Config {
     background_plugins_cleared: false,
     overlay_tab_plugins: None,
     overlay_tab_fallback: None,
+    plugin_text_sizes: {},
     hooks: Hooks {
         hooks: {
             AgentExit: RunPlugin(

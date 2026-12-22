@@ -1,6 +1,8 @@
 //! A plugin pane shown with compact text: its own grid beside the frame that every other client
 //! and watcher sees, and every way back to the normal grid.
 use super::*;
+use std::path::{Path, PathBuf};
+use yinz_config::config::PluginTextSize;
 use yinz_types::internal_ids::{PluginId, TabNumber};
 use yinz_types::structured_render::{PaneGrid, PaneGrids, PaneMetrics, PaneMouse, PaneTextSize};
 
@@ -47,6 +49,7 @@ impl Window {
 struct Scene {
     screen: Screen,
     receiver: channels::Receiver<(ServerInstruction, ErrorContext)>,
+    to_plugins: channels::Receiver<(PluginInstruction, ErrorContext)>,
     windows: Vec<Window>,
     ansi: Option<AnsiView>,
 }
@@ -56,9 +59,10 @@ impl Scene {
     fn new() -> Self {
         let mut screen = create_non_mirrored_screen(SIZE);
         let receiver = screen_wired_to_server(&mut screen);
+        let (sender, to_plugins) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
         new_tab(&mut screen, 1, TAB);
         add_pane_to_tab(&mut screen, TAB, PANE, false);
-        screen.core.compact_plugin_panes = true;
         tab(&mut screen)
             .focus_pane_with_id(PANE, false, false, NATIVE)
             .unwrap();
@@ -66,6 +70,7 @@ impl Scene {
         let mut scene = Scene {
             screen,
             receiver,
+            to_plugins,
             windows: vec![Window::new(NATIVE)],
             ansi: None,
         };
@@ -84,6 +89,86 @@ impl Scene {
         scene.settle();
         scene.assert_compact('a');
         scene
+    }
+
+    /// Apply a configuration with these default sizes and these aliases for `file:` locations.
+    fn configure(&mut self, sizes: &[(&str, PluginTextSize)], aliases: &[(&str, &str)]) {
+        let mut config = test_screen_config();
+        config.plugin_text_sizes = sizes
+            .iter()
+            .map(|(name, size)| ((*name).to_owned(), *size))
+            .collect();
+        for (alias, location) in aliases {
+            let run = yinz_runtime::plugin_location::run_plugin_from_url(location).unwrap();
+            config
+                .plugin_aliases
+                .aliases
+                .insert((*alias).to_owned(), run);
+        }
+        self.screen
+            .reconfigure(config, Keybinds::default(), NATIVE)
+            .unwrap();
+        self.settle();
+    }
+
+    /// What the plugin host publishes once it has selected a plugin's manifest.
+    fn publish(&mut self, plugin: PluginId, manifest: &Path) {
+        let identities = &mut self.screen.core.manifest_identities;
+        identities.insert(plugin, manifest.to_owned());
+        self.settle();
+    }
+
+    fn directories(&mut self, directories: &[&Path]) {
+        let directories = directories.iter().map(|path| (*path).to_owned()).collect();
+        self.screen
+            .set_plugin_search_directories(directories)
+            .unwrap();
+        self.settle();
+    }
+
+    fn is_compact(&self, plugin: PluginId) -> bool {
+        let mut tabs = self.screen.core.tabs.values();
+        tabs.find_map(|tab| tab.get_pane_with_id(PaneId::Plugin(plugin)))
+            .unwrap()
+            .client_grid_size(NATIVE)
+            .is_some()
+    }
+
+    /// The sizes sent to the host since the last call for `client` in the pane.
+    fn sizes_sent(&self, client: ClientId) -> Vec<Option<(usize, usize)>> {
+        self.to_plugins
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                PluginInstruction::ResizeClient {
+                    plugin_id: PLUGIN,
+                    client_id,
+                    size,
+                } if client_id == client => Some(size),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A frame from the host, full of `letter`, laid out for `size`.
+    fn frame(
+        &mut self,
+        client: ClientId,
+        letter: char,
+        size: Option<(usize, usize)>,
+    ) -> PluginRenderAsset {
+        let (cols, rows) = size.unwrap_or(self.content_size());
+        let line = letter.to_string().repeat(cols);
+        let lines = vec![line; rows].join("\r\n");
+        let bytes = format!("\x1b[?7l{lines}\x1b[{rows};{cols}HZ").into_bytes();
+        let mut asset = PluginRenderAsset::new(PLUGIN, client, bytes);
+        asset.client_size = size;
+        asset
+    }
+
+    fn receive(&mut self, assets: Vec<PluginRenderAsset>) {
+        let unhandled = self.screen.handle_plugin_render_assets(assets).unwrap();
+        assert!(unhandled.is_empty());
+        self.settle();
     }
 
     fn accept_metrics(&mut self, window: usize, compact: (u16, u16)) {
@@ -408,8 +493,14 @@ fn compact_pane_followed_client_leaves_a_whole_pane_to_its_watchers() {
         };
         assert_eq!(shown(&scene, 'a'), (cols * rows, 0));
 
+        let before = scene.ansi.as_ref().unwrap().rows();
         scene.screen.remove_client(NATIVE).unwrap();
         assert_eq!(scene.grid_size(NATIVE), None);
+        if !successor {
+            // Nobody may draw for this pane again, so what the watcher saw has to last.
+            scene.settle();
+            assert_eq!(scene.ansi.as_ref().unwrap().rows(), before);
+        }
         let drawn_for = if successor { SECOND_NATIVE } else { NATIVE };
         scene.fill(drawn_for, 'w');
         scene.settle();
@@ -563,7 +654,8 @@ fn compact_pane_clipped_by_a_refused_reflow_returns_when_it_fits() {
     for hidden in [false, true] {
         let mut screen = create_non_mirrored_screen(SIZE);
         let receiver = screen_wired_to_server(&mut screen);
-        screen.core.compact_plugin_panes = true;
+        let (sender, to_plugins) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
         let strip = super::super::pane_tab_layouts::strip(0);
         let run = super::super::pane_tab_layouts::plugin_run(&strip.tabs[0]);
         // The plugin is the first member, or the last one, wholly below two rows.
@@ -593,6 +685,7 @@ fn compact_pane_clipped_by_a_refused_reflow_returns_when_it_fits() {
         let mut scene = Scene {
             screen,
             receiver,
+            to_plugins,
             windows: vec![Window::new(NATIVE)],
             ansi: None,
         };
@@ -783,15 +876,6 @@ fn compact_pane_choice_is_refused_where_it_cannot_apply() {
     assert_eq!(scene.screen.get_active_pane_id(&NATIVE), Some(floating));
     scene.choose(PaneTextSize::Compact);
     assert_eq!(chosen(&scene), 0);
-
-    // No pane kind supports it outside these tests.
-    let mut scene = Scene::new();
-    scene.screen.core.compact_plugin_panes = false;
-    scene.screen.force_client_repaint(NATIVE);
-    scene.settle();
-    assert!(!scene.entry(0).1.changeable);
-    scene.choose(PaneTextSize::Compact);
-    assert_eq!(chosen(&scene), 0);
 }
 
 #[test]
@@ -910,4 +994,293 @@ fn compact_pane_header_rows_stay_with_the_frame() {
     press.event.position = Position::new(rect.content_y().into(), rect.content_x());
     scene.screen.pane_mouse(NATIVE, press);
     assert!(scene.tab().selecting_with_mouse_in_pane().is_empty());
+}
+
+fn install(directory: &Path, name: &str) -> PathBuf {
+    let plugin = directory.join(name);
+    std::fs::create_dir_all(&plugin).unwrap();
+    let manifest = plugin.join("plugin.kdl");
+    std::fs::write(&manifest, "runner \"exec\"\ncommand \"./peer\"\n").unwrap();
+    manifest
+}
+
+/// A directory without symlinks in its path, as published identities are canonical.
+fn plugin_root() -> (tempfile::TempDir, PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    (directory, root)
+}
+
+fn url(manifest: &Path) -> String {
+    format!("file:{}", manifest.display())
+}
+
+#[test]
+fn plugin_default_applies_to_the_matching_plugin_only() {
+    let (_directory, root) = plugin_root();
+    let (panel, other) = (install(&root, "panel"), install(&root, "other"));
+    let second = PluginId::new(8);
+    let mut scene = Scene::new();
+    add_pane_to_tab(&mut scene.screen, TAB, PaneId::Plugin(second), false);
+    scene.publish(second, &other);
+    scene.configure(&[(&url(&panel), PluginTextSize::Compact)], &[]);
+    assert!(!scene.is_compact(PLUGIN) && !scene.is_compact(second));
+    // The host can publish which manifest a pane runs after the pane is there.
+    scene.publish(PLUGIN, &panel);
+    assert!(scene.is_compact(PLUGIN) && !scene.is_compact(second));
+    scene.fill(NATIVE, 'a');
+    scene.settle();
+    scene.assert_compact('a');
+
+    scene.configure(&[(&url(&panel), PluginTextSize::Normal)], &[]);
+    scene.assert_normal();
+    scene.configure(&[(&url(&other), PluginTextSize::Compact)], &[]);
+    assert!(!scene.is_compact(PLUGIN) && scene.is_compact(second));
+    scene.configure(&[], &[]);
+    assert!(!scene.is_compact(PLUGIN) && !scene.is_compact(second));
+}
+
+#[test]
+fn plugin_default_matches_a_builtin_by_its_resolved_location() {
+    let mut screen = create_non_mirrored_screen(SIZE);
+    let (sender, to_plugins) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    let run = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+        "yinz:strider",
+        &None,
+        None,
+        None,
+    )
+    .unwrap();
+    screen
+        .new_tab(TAB, (vec![], vec![]), None, Some(NATIVE))
+        .unwrap();
+    screen
+        .apply_layout(
+            TiledPaneLayout {
+                children: vec![TiledPaneLayout {
+                    run: Some(Run::Plugin(run.clone())),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            vec![],
+            vec![],
+            vec![],
+            HashMap::from([(run, vec![PLUGIN])]),
+            TAB,
+            true,
+            NATIVE,
+            None,
+        )
+        .unwrap();
+    let receiver = screen_wired_to_server(&mut screen);
+    enable_grid(&mut screen, NATIVE);
+    let mut scene = Scene {
+        screen,
+        receiver,
+        to_plugins,
+        windows: vec![Window::new(NATIVE)],
+        ansi: None,
+    };
+    scene.screen.force_client_repaint(NATIVE);
+    scene.settle();
+    scene.accept_metrics(0, COMPACT);
+    let aliases = [("files", "yinz:strider"), ("bar", "yinz:tab-bar")];
+    scene.configure(&[("bar", PluginTextSize::Compact)], &aliases);
+    assert!(!scene.is_compact(PLUGIN));
+    scene.configure(&[("files", PluginTextSize::Compact)], &aliases);
+    assert!(scene.is_compact(PLUGIN));
+}
+
+/// Only the plugin directories can tell what this alias names. A reload sends the configuration
+/// and the directories separately, in either order.
+#[test]
+fn plugin_default_finds_a_plugin_in_the_plugin_directories() {
+    let (_directory, root) = plugin_root();
+    let (user, moved) = (root.join("user"), root.join("moved"));
+    let manifest = install(&user, "size-panel");
+    let moved_manifest = install(&moved, "size-panel");
+    let sizes = [("panel", PluginTextSize::Compact)];
+    let aliases = [("panel", "file:size-panel")];
+
+    let mut scene = Scene::new();
+    scene.publish(PLUGIN, &manifest);
+    scene.configure(&sizes, &aliases);
+    assert!(!scene.is_compact(PLUGIN));
+    scene.directories(&[&user]);
+    assert!(scene.is_compact(PLUGIN));
+
+    scene.configure(&[], &aliases);
+    assert!(!scene.is_compact(PLUGIN));
+    scene.configure(&sizes, &aliases);
+    assert!(scene.is_compact(PLUGIN));
+
+    for directories_first in [false, true] {
+        let mut scene = Scene::new();
+        scene.publish(PLUGIN, &moved_manifest);
+        scene.directories(&[&user]);
+        if directories_first {
+            scene.directories(&[&moved]);
+            scene.configure(&sizes, &aliases);
+        } else {
+            scene.configure(&sizes, &aliases);
+            assert!(!scene.is_compact(PLUGIN));
+            scene.directories(&[&moved]);
+        }
+        assert!(scene.is_compact(PLUGIN), "{directories_first}");
+    }
+}
+
+#[test]
+fn plugin_default_gives_way_to_a_choice_for_one_instance() {
+    let (_directory, root) = plugin_root();
+    let (panel, other) = (install(&root, "panel"), install(&root, "other"));
+    let (twin, third) = (PluginId::new(8), PluginId::new(9));
+    let mut scene = Scene::new();
+    // Both in a tab with fewer panes, so that every pane keeps some rows.
+    for plugin in [twin, third] {
+        add_pane_to_tab(&mut scene.screen, TAB, PaneId::Plugin(plugin), false);
+    }
+    scene
+        .tab()
+        .focus_pane_with_id(PANE, false, false, NATIVE)
+        .unwrap();
+    scene.publish(PLUGIN, &panel);
+    scene.publish(twin, &panel);
+    scene.publish(third, &other);
+    scene.configure(&[(&url(&panel), PluginTextSize::Compact)], &[]);
+    let compact = |scene: &Scene| [PLUGIN, twin, third].map(|plugin| scene.is_compact(plugin));
+    assert_eq!(compact(&scene), [true, true, false]);
+
+    scene.choose(PaneTextSize::Normal);
+    scene.settle();
+    assert_eq!(compact(&scene), [false, true, false]);
+    scene.choose(PaneTextSize::Reset);
+    scene.settle();
+    assert_eq!(compact(&scene), [true, true, false]);
+
+    scene.configure(&[], &[]);
+    scene.choose(PaneTextSize::Compact);
+    scene.settle();
+    assert_eq!(compact(&scene), [true, false, false]);
+    scene.choose(PaneTextSize::Reset);
+    scene.settle();
+    assert_eq!(compact(&scene), [false; 3]);
+}
+
+#[test]
+fn plugin_default_size_ignores_a_frame_for_another_size() {
+    let mut scene = Scene::compact();
+    let size = scene.grid_size(NATIVE);
+    assert_eq!(scene.sizes_sent(NATIVE), [size]);
+    let older = size.map(|(cols, rows)| (cols - 2, rows));
+    for stale in [None, older] {
+        let frame = scene.frame(NATIVE, 's', stale);
+        scene.receive(vec![frame]);
+        scene.assert_compact('a');
+        // The host may not know the size, so it hears it again.
+        assert_eq!(scene.sizes_sent(NATIVE), [size]);
+    }
+    let frame = scene.frame(NATIVE, 'b', size);
+    scene.receive(vec![frame]);
+    scene.assert_compact('b');
+    assert!(scene.sizes_sent(NATIVE).is_empty());
+
+    scene.choose(PaneTextSize::Reset);
+    scene.settle();
+    assert_eq!(scene.sizes_sent(NATIVE), [None]);
+    let frame = scene.frame(NATIVE, 's', size);
+    scene.receive(vec![frame]);
+    assert_eq!(scene.sizes_sent(NATIVE), [None]);
+    assert!(!scene.base(0).contains('s'));
+    scene.assert_normal();
+}
+
+#[test]
+fn plugin_default_size_leaves_an_ansi_viewer_the_normal_frame() {
+    for native_first in [false, true] {
+        let mut scene = Scene::compact();
+        scene.screen.add_client(ANSI).unwrap();
+        scene.screen.set_client_size(ANSI, SIZE).unwrap();
+        scene.ansi = Some(AnsiView::new(ANSI, SIZE));
+        scene.screen.force_client_repaint(ANSI);
+        scene.settle();
+        let size = scene.grid_size(NATIVE);
+        assert_eq!(scene.grid_size(ANSI), None);
+        let mut frames = vec![scene.frame(NATIVE, 'b', size), scene.frame(ANSI, 'm', None)];
+        if !native_first {
+            frames.reverse();
+        }
+        scene.receive(frames);
+        scene.assert_compact('b');
+        let (cols, rows) = scene.content_size();
+        let shown = scene.ansi.as_ref().unwrap().rows().join("\n");
+        assert_eq!(shown.matches('m').count(), cols * rows - 1, "{shown}");
+        assert_eq!(shown.matches('Z').count(), 1);
+        assert!(!shown.contains('b'));
+        assert!(!scene.sizes_sent(ANSI).iter().any(Option::is_some));
+    }
+}
+
+/// Nothing draws an unshared plugin for a viewer that left, so its watchers keep the part of the
+/// last frame they were shown, cell for cell.
+#[test]
+fn plugin_default_size_leaves_watchers_what_they_were_shown() {
+    let watcher = ClientId::new(9);
+    let mut scene = Scene::compact();
+    scene.screen.set_followed_client(NATIVE).unwrap();
+    scene.screen.add_watcher_client(watcher).unwrap();
+    scene.screen.set_watcher_size(watcher, SIZE);
+    scene.ansi = Some(AnsiView::new(watcher, SIZE));
+    let (cols, rows) = scene.content_size();
+    let lines: String = (1..=rows * 2)
+        .map(|row| {
+            // The wide character starts in the last column that the frame shows.
+            let start = format!("{row:02}{}", "x".repeat(cols - 3));
+            let end = "y".repeat(cols - 1);
+            format!("\x1b[{row};1H{start}界{end}")
+        })
+        .collect();
+    scene.plugin(NATIVE, &format!("\x1b[?7l{lines}"));
+    scene.settle();
+    let rows_of = |scene: &Scene| scene.ansi.as_ref().unwrap().rows();
+    let before = rows_of(&scene);
+    assert!(before
+        .iter()
+        .any(|row| row.contains(&format!("{rows:02}xx"))));
+    assert!(!before.join("").contains(['y', '界']));
+
+    scene.screen.remove_client(NATIVE).unwrap();
+    scene.settle();
+    assert_eq!(rows_of(&scene), before);
+    // Also in a window that has to be drawn from nothing.
+    scene.ansi = Some(AnsiView::new(watcher, SIZE));
+    let watchers = scene.screen.core.watcher_clients.values_mut();
+    watchers.for_each(|state| state.set_force_render());
+    scene.settle();
+    assert_eq!(rows_of(&scene), before);
+
+    let frame = scene.frame(NATIVE, 'n', None);
+    scene.receive(vec![frame]);
+    let shown = rows_of(&scene).join("\n");
+    assert_eq!(shown.matches('n').count(), cols * rows - 1, "{shown}");
+}
+
+#[test]
+fn plugin_default_size_is_withdrawn_once_when_its_viewer_leaves() {
+    for watched in [false, true] {
+        let mut scene = Scene::compact();
+        if watched {
+            let watcher = ClientId::new(9);
+            scene.screen.set_followed_client(NATIVE).unwrap();
+            scene.screen.add_watcher_client(watcher).unwrap();
+            scene.screen.set_watcher_size(watcher, SIZE);
+        }
+        scene.settle();
+        assert_eq!(scene.sizes_sent(NATIVE).len(), 1);
+        scene.screen.remove_client(NATIVE).unwrap();
+        scene.settle();
+        assert_eq!(scene.sizes_sent(NATIVE), [None], "{watched}");
+    }
 }

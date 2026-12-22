@@ -1909,6 +1909,28 @@ impl Grid {
         self.search_results.unset_active_selection_if_nonexistent();
         self.output_buffer.update_all_lines();
     }
+    /// Take the size `new_rows` by `new_columns` by keeping the top left of the viewport, as a
+    /// viewer cropped to that size sees it. Unlike `change_size` this wraps and joins nothing and
+    /// moves no row to or from the scrollback, which is dropped with the rows below the viewport.
+    pub fn crop_to_size(&mut self, new_rows: usize, new_columns: usize) {
+        if new_columns == 0 || new_rows == 0 {
+            return;
+        }
+        self.lines_above.clear();
+        self.lines_below.clear();
+        self.is_scrolled = false;
+        self.viewport.truncate(new_rows);
+        for row in &mut self.viewport {
+            row.crop_columns(new_columns);
+            row.is_canonical = true;
+        }
+        for cursor in std::iter::once(&mut self.cursor).chain(&mut self.saved_cursor_position) {
+            cursor.y = cursor.y.min(new_rows - 1);
+            cursor.x = cursor.x.min(new_columns - 1);
+        }
+        // Every row fits already, so this only updates what depends on the size.
+        self.change_size(new_rows, new_columns);
+    }
     pub fn as_character_lines(&self) -> Vec<Vec<TerminalCharacter>> {
         // this is only used in the tests
         // it's not part of testing the app, but rather is used to interpret the snapshots created

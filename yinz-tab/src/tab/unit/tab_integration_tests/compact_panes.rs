@@ -502,3 +502,102 @@ fn compact_pane_context_menu_reports_the_logical_cell() {
         assert_eq!(menu.click, (outer.column(), outer.line() as usize));
     }
 }
+
+/// The sizes the plugin host was told for `client` since the last call.
+fn sizes_sent(
+    receiver: &Receiver<(PluginInstruction, ErrorContext)>,
+    client: ClientId,
+) -> Vec<Option<(usize, usize)>> {
+    receiver
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            PluginInstruction::ResizeClient {
+                plugin_id: PLUGIN,
+                client_id,
+                size,
+            } if client_id == client => Some(size),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn compact_pane_tells_the_host_each_size_once() {
+    let (mut tab, receiver) = compact_tab();
+    let size = grid_size(&tab, CLIENT);
+    assert_eq!(sizes_sent(&receiver, CLIENT), [size]);
+    pass(&mut tab, SIZE, None);
+    assert!(sizes_sent(&receiver, CLIENT).is_empty());
+    let wider = Size {
+        cols: 100,
+        rows: 30,
+    };
+    tab.resize_whole_tab(wider).unwrap();
+    pass(&mut tab, wider, None);
+    let wide = grid_size(&tab, CLIENT);
+    assert_ne!(wide, size);
+    assert_eq!(sizes_sent(&receiver, CLIENT), [wide]);
+    // The client goes to another tab, and comes back.
+    tab.drain_single_client(CLIENT);
+    assert_eq!(sizes_sent(&receiver, CLIENT), [None]);
+    tab.add_client(CLIENT, None).unwrap();
+    pass(&mut tab, wider, None);
+    assert_eq!(sizes_sent(&receiver, CLIENT), [wide]);
+}
+
+/// A detach forgets the panes' state first; a client that is still followed is only removed.
+#[test]
+fn compact_pane_leaving_client_withdraws_its_size_once() {
+    for forget_first in [true, false] {
+        let (mut tab, receiver) = compact_tab();
+        tab.add_client(ClientId::new(2), None).unwrap();
+        sizes_sent(&receiver, CLIENT);
+        if forget_first {
+            tab.remove_client_pane_state(CLIENT);
+        }
+        tab.remove_client(CLIENT);
+        assert_eq!(sizes_sent(&receiver, CLIENT), [None], "{forget_first}");
+    }
+}
+
+/// Cutouts are measured in frame columns, so a pane laid out in other columns would avoid the
+/// wrong ones.
+#[test]
+fn compact_pane_under_a_notch_is_normal() {
+    let (mut tab, _receiver) = create_new_tab_with_plugin_receiver(SIZE, ModeInfo::default());
+    // A pane on the window's top row, without a frame above its content.
+    tab.new_pane(
+        PANE,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::Tiled {
+            direction: None,
+            borderless: Some(true),
+        },
+        Some(CLIENT),
+        None,
+    )
+    .unwrap();
+    tab.toggle_pane_fullscreen(PANE);
+    pass(&mut tab, SIZE, None);
+    assert_compact(&tab);
+    let pane = tab.get_pane_with_id(PANE).unwrap();
+    assert_eq!(pane.get_content_y(), 0);
+    let start = pane.get_content_x() + 2;
+    let mode_info = ModeInfo {
+        top_cutout: Some(yinz_types::data::CutoutColumns {
+            start,
+            end: start + 4,
+        }),
+        ..Default::default()
+    };
+    tab.change_mode_info(mode_info, CLIENT);
+    assert!(tab.plugin_top_cutout(PLUGIN, CLIENT).is_some());
+    pass(&mut tab, SIZE, None);
+    assert_normal(&mut tab, true);
+    tab.change_mode_info(ModeInfo::default(), CLIENT);
+    pass(&mut tab, SIZE, None);
+    assert_compact(&tab);
+}

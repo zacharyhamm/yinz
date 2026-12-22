@@ -455,6 +455,12 @@ plugins {
 //     strider label="Files"
 // }
 
+// The text size that tiled plugin panes start with in native windows: "compact" or "normal".
+// Each entry names a plugin alias or location. See docs/PLUGINS.md.
+// plugin_text_sizes {
+//     strider "compact"
+// }
+
 load_plugins {
     // Watches for coding agents from session start, rather than only while a
     // panel is open. Named by alias, not by "yinz:agent-service", so the

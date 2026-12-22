@@ -2,11 +2,12 @@ use super::*;
 
 /// The top-level config blocks that `Config::from_kdl` reads by name. A second block of the
 /// same name in one file used to be silently ignored, because the lookup returned the first.
-const BLOCKS: [&str; 9] = [
+const BLOCKS: [&str; 10] = [
     "keybinds",
     "themes",
     "plugins",
     "load_plugins",
+    "plugin_text_sizes",
     "context_menu",
     "hooks",
     "ui",

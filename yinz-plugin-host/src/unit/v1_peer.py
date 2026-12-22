@@ -23,7 +23,11 @@ def read():
     return message
 
 
-caps = sys.argv[1:]
+# A sized peer draws each client's size once, and answers Unchanged until that size changes.
+# At 77 columns it has nothing new either.
+sized = "--sized" in sys.argv
+caps = [arg for arg in sys.argv[1:] if arg != "--sized"]
+drawn = {}
 hello = read()["Hello"]
 assert hello["versions"] == [1] and hello["exchange_id"] == 1
 assert "extensions" not in hello["host"]
@@ -49,7 +53,14 @@ for grant in range(3, 80):
         result = {"Pane": "render" in caps}
     if kind == "DescribeNames":
         result = {"Names": []}
-    if kind == "Render":
+    if kind == "Render" and sized:
+        size = operation["Render"]
+        client = call["actor"]["id"]
+        result = "Unchanged"
+        if size["columns"] != 77 and drawn.get(client) != size:
+            drawn[client] = size
+            result = {"Frame": "size {rows}x{columns};".format(**size)}
+    elif kind == "Render":
         assert operation["Render"] == {"rows": 5, "columns": 20}
         client = 1 + render % 2
         assert call["actor"] == {"id": client, "generation": ("0%d" % client * 4 + "-" +

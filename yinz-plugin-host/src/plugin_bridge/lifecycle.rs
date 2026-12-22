@@ -2091,6 +2091,19 @@ impl PluginBridge {
             }
         }
 
+        // After the jobs above, so an instance that leaves with the client draws nothing more. A
+        // shared plugin still draws a client that is watched, at the pane's size from here on.
+        let sized = self
+            .plugin_map
+            .lock()
+            .unwrap()
+            .plugins_with_client_size(client_id);
+        for plugin_id in sized {
+            self.resize_client(plugin_id, client_id, None, None)
+                .context("forget the departed client's size")
+                .non_fatal();
+        }
+
         // Remove client from cached pane render report
         if let Some(ref mut prev_report) = self.previous_pane_render_report {
             prev_report.all_pane_contents.remove(&client_id);

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use yinz_runtime::shared::make_terminal_title;
 use yinz_types::internal_ids::{PluginId, SessionName};
@@ -111,6 +111,9 @@ pub struct PluginPane {
     grids: HashMap<ClientId, Grid>,
     /// Clients whose grid has its own columns and rows; see `Pane::set_client_grid_size`.
     grid_sizes: HashMap<ClientId, (usize, usize)>,
+    /// Clients whose grid holds the pane's own loading or error text instead of a plugin frame.
+    /// Nothing draws that text again when the grid's size changes.
+    own_text: HashSet<ClientId>,
     cursor_visibility: HashMap<ClientId, Option<(usize, usize)>>,
     prev_pane_name: String,
     frame: HashMap<ClientId, PaneFrame>,
@@ -209,6 +212,7 @@ impl PluginPane {
             kitty_host_support: KittyHostSupport::Supported,
             grids: HashMap::new(),
             grid_sizes: HashMap::new(),
+            own_text: HashSet::new(),
             cursor_visibility: HashMap::new(),
             style,
             pane_frame_color_override: None,
@@ -272,6 +276,10 @@ impl PluginPaneControl for PluginPane {
         Ok(())
     }
 
+    fn handle_plugin_bytes(&mut self, client_id: ClientId, bytes: VteBytes) {
+        self.handle_plugin_frame(client_id, bytes, None);
+        self.own_text.insert(client_id);
+    }
     fn handle_plugin_frame(
         &mut self,
         client_id: ClientId,
@@ -279,6 +287,7 @@ impl PluginPaneControl for PluginPane {
         ribbon_arrows: Option<bool>,
     ) {
         self.set_client_should_render(client_id, true);
+        self.own_text.remove(&client_id);
 
         let vte_bytes = bytes;
 
@@ -686,7 +695,11 @@ impl Pane for PluginPane {
         };
         let (columns, rows) = self.client_logical_size(client);
         if let Some(grid) = self.grids.get_mut(&client) {
-            grid.change_size(rows, columns);
+            if size.is_none() && !self.own_text.contains(&client) && !grid.has_images() {
+                grid.crop_to_size(rows, columns);
+            } else {
+                grid.change_size(rows, columns);
+            }
             grid.render_full_viewport();
             self.should_render.insert(client, true);
         }
@@ -731,6 +744,7 @@ impl Pane for PluginPane {
         self.end_client_loading_indication(client_id);
         self.grids.remove(&client_id);
         self.grid_sizes.remove(&client_id);
+        self.own_text.remove(&client_id);
         self.vte_parsers.remove(&client_id);
         self.kitty_interceptors.remove(&client_id);
         self.should_render.remove(&client_id);

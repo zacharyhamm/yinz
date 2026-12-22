@@ -911,13 +911,13 @@ fn visible_loading(name: &str) -> LoadingIndication {
         .with_started_at(Instant::now() - std::time::Duration::from_secs(1))
 }
 
-/// What `Tab::handle_plugin_bytes` does with a frame a client's instance rendered.
+/// What `Tab::handle_plugin_frame` does with a frame a client's instance rendered.
 fn plugin_frame(pane: &mut PluginPane, client: ClientId, bytes: &[u8]) {
     let mut ended = LoadingIndication::default();
     ended.ended = true;
     pane.update_loading_indication(ended);
     pane.end_client_loading_indication(client);
-    pane.handle_plugin_bytes(client, bytes.to_vec());
+    pane.handle_plugin_frame(client, bytes.to_vec(), None);
 }
 
 fn screen_of(pane: &PluginPane, client: ClientId) -> String {
@@ -1257,4 +1257,57 @@ fn compact_pane_tab_states_fill_the_logical_size() {
     // It is drawn over a blank screen of the logical size.
     let blank: Vec<_> = (0..8).map(|row| (row, " ".repeat(20))).collect();
     assert_eq!(loading, blank);
+}
+
+/// Withdrawing a size keeps the visible part of a plugin's frame, because no other may follow.
+/// The pane's own text is wrapped again instead, as nothing draws it a second time.
+#[test]
+fn compact_pane_withdrawal_crops_frames_and_wraps_own_text() {
+    let client = ClientId::new(1);
+    let lines: Vec<_> = (0..10)
+        .map(|n| format!("{n}123456789abcdefghij")[..20].to_owned())
+        .collect();
+    let mut pane = compact_pane(Offset::default());
+    plugin_frame(&mut pane, client, lines.join("\r\n").as_bytes());
+    assert!(pane.set_client_grid_size(client, None));
+    let cropped: Vec<_> = lines[..5]
+        .iter()
+        .map(|line| line[..10].to_owned())
+        .collect();
+    assert_eq!(
+        screen_of(&pane, client).lines().collect::<Vec<_>>(),
+        cropped
+    );
+
+    let mut pane = compact_pane(Offset::default());
+    plugin_frame(&mut pane, client, b"frame");
+    let error = "cannot start: it broke";
+    pane.handle_plugin_bytes(client, error.as_bytes().to_vec());
+    assert!(pane.set_client_grid_size(client, None));
+    assert_eq!(screen_of(&pane, client).replace('\n', ""), error);
+
+    // A frame after the text is a frame again, also for a client that left and came back.
+    pane.set_client_grid_size(client, Some((20, 10)));
+    plugin_frame(&mut pane, client, lines[0].as_bytes());
+    pane.set_client_grid_size(client, None);
+    assert_eq!(screen_of(&pane, client).trim_end(), &lines[0][..10]);
+}
+
+/// Watchers were never shown a crop of a grid with images, so it is resized like any other.
+#[test]
+fn compact_pane_withdrawal_resizes_a_grid_with_an_image() {
+    let client = ClientId::new(1);
+    let mut pane = compact_pane(Offset::default());
+    pane.handle_plugin_frame(
+        client,
+        [
+            b"0123456789abcdef".to_vec(),
+            image_frame(42, 2, &tiny_png()),
+        ]
+        .concat(),
+        None,
+    );
+    assert!(pane.client_grid_has_images(client));
+    assert!(pane.set_client_grid_size(client, None));
+    assert!(screen_of(&pane, client).contains("abcdef"));
 }

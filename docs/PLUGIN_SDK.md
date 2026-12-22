@@ -231,6 +231,13 @@ for a fallback or bind a fresh task with `Frame::Pending` and call
 fallback for that attachment and size or `Unchanged`. Resize supersedes
 pending work except an open picker. Save its selection for a fresh render.
 
+`render` receives the size of the pane for `host.actor()`. Viewers of a shared plugin
+can have different sizes, because a window can show the pane with
+[compact text](PLUGINS.md#default-text-size). Key layout caches by actor, as the
+tab bar does with its hit regions, and drop them in `retire_client`.
+`GetCellPixelSize` reports the cell of the client's frame, which is larger than a
+compact cell.
+
 ### Porting Scheme plugins
 
 Move initialization to `Plugin::load` and event handling to `Plugin::update`.

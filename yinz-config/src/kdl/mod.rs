@@ -1,6 +1,7 @@
 mod kdl_layout_parser;
 pub(crate) mod native_terminal;
 mod overlay_tab_plugins;
+pub mod plugin_text_sizes;
 pub(crate) mod runners;
 mod web;
 use kdl_layout_parser::KdlLayoutParser;
@@ -1227,6 +1228,11 @@ impl Config {
         if let Some(block) = single_top_level_block(&kdl_config, "overlay_tab_plugins")? {
             config.overlay_tab_plugins = Some(overlay_tab_plugins::from_kdl(block)?);
         }
+        if let Some(block) = single_top_level_block(&kdl_config, "plugin_text_sizes")? {
+            config
+                .plugin_text_sizes
+                .extend(plugin_text_sizes::from_kdl(block)?);
+        }
         if let Some(kdl_load_plugins) = single_top_level_block(&kdl_config, "load_plugins")? {
             // Additive, like every other block here: a config written before a
             // default background plugin existed must still get it, otherwise the
@@ -1344,6 +1350,9 @@ impl Config {
         document.nodes_mut().push(load_plugins);
         if let Some(tabs) = &self.overlay_tab_plugins {
             document.nodes_mut().push(overlay_tab_plugins::to_kdl(tabs));
+        }
+        if let Some(sizes) = plugin_text_sizes::to_kdl(&self.plugin_text_sizes) {
+            document.nodes_mut().push(sizes);
         }
 
         document.nodes_mut().push(hooks_to_kdl(&self.hooks));

@@ -151,7 +151,18 @@ pixels, or `null` until a valid report is available. It requires no permission.
 terminal reports and reconnects. Text-area reports carry the grid observed by
 the reporting client, so a resize alone cannot reinterpret stale pixel data.
 Shared plugins receive each report in the reporting client's context.
-No default dimensions are invented.
+No default dimensions are invented. The value is the cell of the client's frame. The
+smaller cells of a pane shown with [compact text](PLUGINS.md#default-text-size) are
+not reported.
+
+Render carries the size of the pane for the acting client. Viewers of a shared plugin
+can have different sizes, and one resize can render them one after another. Key cached
+layouts, such as rows and hit regions, by actor. Before a pointer or key event the
+host renders a shared plugin for the event's client again if it last rendered another
+client at another size, so a single cache also matches that event.
+
+`"Unchanged"` keeps what the client was shown. After a size change the host sends the
+client's last frame again if it had the size that is now asked for.
 
 `SaveLayout` and `RenameLayout` write the layout directory, whose `default.kdl`
 the next plain `yinz` start loads without a prompt. Besides

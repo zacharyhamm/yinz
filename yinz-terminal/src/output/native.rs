@@ -757,7 +757,7 @@ impl<'a> CellEncoder<'a> {
 impl CharacterChunk {
     /// Cut this chunk before column `end`, on whole wide-character and cluster boundaries.
     /// A column whose glyph does not fit becomes a blank with that glyph's background.
-    pub(super) fn crop_columns(&mut self, end: usize) {
+    pub(crate) fn crop_columns(&mut self, end: usize) {
         let layout = native_layout(self, end, 0);
         let kept = layout.units.last().map_or(0, |unit| unit.end);
         let mut visible = layout.cells[..kept].to_vec();

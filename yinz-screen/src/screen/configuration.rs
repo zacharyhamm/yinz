@@ -93,6 +93,7 @@ impl Screen {
         let ScreenConfig {
             overlay_tab_plugins,
             plugin_aliases,
+            plugin_text_sizes,
             agent_theme_mapping,
             // Per-client configs must not change what shared applications are told
             // or the pane palette they are painted on. The session baseline arrives
@@ -181,6 +182,9 @@ impl Screen {
 
         self.core.overlay_tab_plugins = overlay_tab_plugins;
         self.core.plugin_aliases = plugin_aliases;
+        self.core.plugin_text_sizes.declared = plugin_text_sizes;
+        // The render at the end applies the new defaults.
+        self.core.resolve_plugin_text_sizes();
         // global configuration
         self.core.style.colors = theme;
         self.core.default_mode_info.max_agent_width = Some(max_agent_width);

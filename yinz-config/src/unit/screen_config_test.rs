@@ -11,7 +11,7 @@ use yinz_types::input::options::{
 use yinz_types::style::{default_palette, Styling, ThemeHue};
 use yinz_types::units::ElapsedSeconds;
 
-use crate::config::Config;
+use crate::config::{Config, PluginTextSize};
 use crate::screen_config::{ApplicationThemeConfig, ScreenConfig};
 use crate::theme::{FrameConfig, Theme, Themes, UiConfig};
 
@@ -87,6 +87,7 @@ fn every_option_set() -> Config {
             ..Default::default()
         },
         themes,
+        plugin_text_sizes: [("strider".into(), PluginTextSize::Compact)].into(),
         ui: UiConfig {
             pane_frames: FrameConfig {
                 rounded_corners: true,
@@ -107,6 +108,7 @@ fn defaults_match_the_documented_fallbacks() {
     let ScreenConfig {
         overlay_tab_plugins: _,
         plugin_aliases: _,
+        plugin_text_sizes,
         agent_theme_mapping: _,
         theme,
         terminal_theme: _,
@@ -166,6 +168,7 @@ fn defaults_match_the_documented_fallbacks() {
         notification_position,
         notification_timeout_secs,
     } = ScreenConfig::from_config(&Config::default());
+    assert!(plugin_text_sizes.is_empty());
 
     assert_eq!(theme, default_palette().into());
     assert_eq!(host_theme_dark, None);
@@ -248,6 +251,7 @@ fn every_option_reaches_its_field() {
     let ScreenConfig {
         overlay_tab_plugins: _,
         plugin_aliases: _,
+        plugin_text_sizes,
         agent_theme_mapping: _,
         theme,
         terminal_theme: _,
@@ -307,6 +311,7 @@ fn every_option_reaches_its_field() {
         notification_position,
         notification_timeout_secs,
     } = ScreenConfig::from_config(&config);
+    assert_eq!(plugin_text_sizes, config.plugin_text_sizes);
 
     assert_eq!(theme, styling(1));
     assert_eq!(host_theme_dark, Some(styling(2)));

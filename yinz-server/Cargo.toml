@@ -51,6 +51,7 @@ criterion = { workspace = true }
 prost = { workspace = true }
 yinz-test-support = { path = "../yinz-test-support", features = ["remote-fixture"] }
 tempfile = "3.2.0"
+vte = { workspace = true }
 
 # `test = false` keeps `cargo test` (and therefore `cargo x test`) from building and running the
 # bench binary in test mode, which would slow the test command down for no coverage gain.

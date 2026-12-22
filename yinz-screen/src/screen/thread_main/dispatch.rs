@@ -1560,7 +1560,7 @@ pub(super) fn dispatch(
             screen.give_up_slot(slot, &mut state.pending)?;
         },
         ScreenInstruction::PluginSearchDirectories(directories) => {
-            screen.core.plugin_search_directories = directories;
+            screen.set_plugin_search_directories(directories)?;
         },
         ScreenInstruction::ManifestIdentity(pid, path) => {
             screen.core.manifest_identities.insert(pid, path);

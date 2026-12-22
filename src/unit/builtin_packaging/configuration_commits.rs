@@ -97,6 +97,15 @@ const PLUGINS: Kind = Kind {
     nested_ordered: false,
 };
 
+const PLUGIN_TEXT_SIZES: Kind = Kind {
+    root: "plugin_text_sizes",
+    names: &["a", "yinz:strider", "yinz:tab-bar", "file:/a/plugin.kdl"],
+    fields: &["\"compact\"", "\"normal\""],
+    nested: &[],
+    ordered: false,
+    nested_ordered: false,
+};
+
 const LOAD_PLUGINS: Kind = Kind {
     root: "load_plugins",
     names: &["yinz:strider", "yinz:tab-bar", "file:/a/plugin.kdl"],
@@ -672,6 +681,7 @@ seeded! {
     context_menu: CONTEXT_MENU,
     plugin_aliases: PLUGINS,
     background_plugins: LOAD_PLUGINS,
+    plugin_text_sizes: PLUGIN_TEXT_SIZES,
     hooks: HOOKS,
     key_bindings: KEYBINDS,
     environment: ENV,

@@ -16,6 +16,7 @@ use std::time::Duration;
 use std::time::Instant;
 use yinz_panes::resize_pty;
 use yinz_runtime::errors::prelude::*;
+use yinz_types::internal_ids::PluginId;
 use yinz_types::pane_size::PaneGeom;
 use yinz_types::structured_render::PaneRect;
 
@@ -907,13 +908,14 @@ impl Tab {
     /// - the client is connected to this tab;
     /// - `inputs` has an entry for it: a native window that agreed to pane grids, with usable
     ///   measurements and a known size;
-    /// - the client chose compact text for the pane, and policy allows it;
+    /// - the pane is compact for the client, by its choice or the plugin's default;
     /// - the pane is tiled and its contents are drawn;
     /// - its content holds no images;
+    /// - no display cutout covers its top row, because cutouts are measured in frame columns;
     /// - the client's window shows all of its content;
     /// - the window's grids fit the wire's cell budget, counted in pane order.
     ///
-    /// Returns the clients for which a size changed.
+    /// Tells the plugin host about every change, and returns the clients that had one.
     pub fn sync_pane_grids(
         &mut self,
         clients: &[ClientId],
@@ -928,7 +930,13 @@ impl Tab {
                     .get(&id)
                     .map(|size| (usize::from(size.0), usize::from(size.1)));
                 if let Some(pane) = self.get_pane_with_id_mut(id) {
-                    changed |= pane.set_client_grid_size(client, size);
+                    if !pane.set_client_grid_size(client, size) {
+                        continue;
+                    }
+                    changed = true;
+                }
+                if let PaneId::Plugin(plugin_id) = id {
+                    self.send_client_size(plugin_id, client, size);
                 }
             }
             if changed {
@@ -936,6 +944,24 @@ impl Tab {
             }
         }
         resized
+    }
+
+    /// Tell the plugin host the size a client's frames must have now; `None` is the pane's own.
+    /// Rendering goes on if that fails.
+    pub(super) fn send_client_size(
+        &self,
+        plugin_id: PluginId,
+        client_id: ClientId,
+        size: Option<(usize, usize)>,
+    ) {
+        self.senders
+            .send_to_plugin(PluginInstruction::ResizeClient {
+                plugin_id,
+                client_id,
+                size,
+            })
+            .with_context(|| format!("send client {client_id}'s size to plugin {plugin_id}"))
+            .non_fatal();
     }
 
     fn wanted_pane_grids(
@@ -958,6 +984,11 @@ impl Tab {
             .filter_map(|(rect, entry)| {
                 let pane = self.tiled_panes.get_pane(entry.pane)?;
                 if pane.client_grid_has_images(client) {
+                    return None;
+                }
+                if let PaneId::Plugin(plugin_id) = entry.pane
+                    && self.plugin_top_cutout(plugin_id, client).is_some()
+                {
                     return None;
                 }
                 let size = inputs.compact_size(&rect, pane.content_header_rows())?;

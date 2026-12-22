@@ -156,6 +156,29 @@ fn restored_clients_from_older_sources_reread_the_theme_directory() {
     assert_eq!(base(&restored, "inline"), Some(PaletteColor::EightBit(2)));
 }
 
+/// A shared alias can leave a running session with entries that disagree about one plugin.
+#[test]
+fn restored_clients_keep_plugin_text_sizes_that_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Config::from_kdl(
+        r#"plugins { panel location="yinz:strider"; }
+        plugin_text_sizes { panel "compact"; "yinz:strider" "normal"; }"#,
+        None,
+    )
+    .unwrap();
+    let restored = restore_one(dir.path(), &source, None);
+    assert_eq!(source.plugin_text_sizes.len(), 2);
+    assert_eq!(restored.plugin_text_sizes, source.plugin_text_sizes);
+
+    let assets = CliAssets {
+        config_dir: Some(dir.path().into()),
+        update_configuration: Some(restored.to_string(false).unwrap()),
+        ..Default::default()
+    };
+    let session = restore_configuration(&assets, &yinz_runtime::ConfigSearch::empty()).unwrap();
+    assert_eq!(session.plugin_text_sizes, source.plugin_text_sizes);
+}
+
 #[test]
 fn restoration_for_another_update_is_refused_before_recording_clients() {
     let dir = tempfile::tempdir().unwrap();

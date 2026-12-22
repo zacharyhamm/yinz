@@ -509,6 +509,27 @@ impl Row {
         self.placeholder_marks.retain(|mark| mark.column < x);
         self.invalidate_width_cache();
     }
+    /// Keep what a viewer cropped to `columns` sees of this row: whole wide characters and
+    /// clusters, and blanks with its background where one crosses the edge. Unlike `truncate`,
+    /// this counts screen columns.
+    pub(super) fn crop_columns(&mut self, columns: usize) {
+        if self.width_cached() > columns {
+            let cells = std::mem::take(&mut self.columns).into();
+            for mut chunk in self.split_palette_chunks(CharacterChunk::new(cells, 0, 0)) {
+                if chunk.x >= columns {
+                    break;
+                }
+                if chunk.x + chunk.width() > columns {
+                    chunk.crop_columns(columns);
+                }
+                self.columns.extend(chunk.terminal_characters);
+            }
+            self.invalidate_width_cache();
+        }
+        self.palettes.set(columns..usize::MAX, None);
+        self.osc133_markers.retain(|marker| marker.column < columns);
+        self.placeholder_marks.retain(|mark| mark.column < columns);
+    }
     pub fn position_accounting_for_widechars(&self, x: usize) -> usize {
         self.character_index_and_start_column(x).0
     }

@@ -11,8 +11,8 @@ use crate::pipes::{
 };
 use crate::plugin_loader::PluginLoader;
 use crate::plugin_map::{
-    AtomicEvent, PluginConfiguration, PluginEnv, PluginMap, RunningPlugin, RunningPluginEntry,
-    Subscriptions,
+    AtomicEvent, ClientSize, PluginConfiguration, PluginEnv, PluginMap, RenderSizes, ResizeTarget,
+    RunningPlugin, RunningPluginEntry, Subscriptions,
 };
 use crate::plugin_panes::{
     send_effects, Failure, PaneEffect, PaneRequest, PluginPanes, Prepared, Surface,
@@ -511,23 +511,67 @@ impl PluginBridge {
     ) -> Result<()> {
         let err_context = move || format!("failed to resize plugin {pid}");
 
-        let plugins_to_resize = if self.cached_resizes_for_pending_plugins.contains_key(&pid) {
-            vec![]
-        } else {
-            self.plugin_map
-                .lock()
-                .map_err(|_| anyhow!("plugin map lock poisoned"))
-                .with_context(err_context)?
-                .resize_targets(pid)
-        };
         if let Some(current_size) = self.cached_resizes_for_pending_plugins.get_mut(&pid) {
             *current_size = (new_rows, new_columns);
+            return Ok(());
         }
-        for (client_id, running_plugin, slot) in plugins_to_resize {
-            // Asked here, on the plugin thread, before the executor gets to any queued job: it
-            // is how a queued resize learns a newer size is wanted. A job already queued will
-            // draw it, so none is queued behind it. See `ResizeSlot`.
-            if !slot.request(new_rows, new_columns) {
+        let plugins_to_resize = self
+            .plugin_map
+            .lock()
+            .map_err(|_| anyhow!("plugin map lock poisoned"))
+            .with_context(err_context)?
+            .resize_targets(pid);
+        // Recorded here, on the plugin thread, before the executor gets to any queued job: it
+        // is how a queued resize learns a newer size is wanted. See `ResizeSlot`.
+        for (_, _, slot) in &plugins_to_resize {
+            slot.record_pane(new_rows, new_columns);
+        }
+        self.queue_resizes(pid, plugins_to_resize, Some(shutdown_sender));
+        Ok(())
+    }
+
+    /// Keep the columns and rows one client's frames of a plugin must have; `None` is the pane's
+    /// size again. A change owes a frame if anybody receives this client's frames.
+    ///
+    /// The screen can send a size before this thread has added the client, or after it removed
+    /// it, so neither is checked. A `None` always follows the last size of a client that left.
+    pub fn resize_client(
+        &mut self,
+        pid: PluginId,
+        client_id: ClientId,
+        size: Option<ClientSize>,
+        shutdown_sender: Option<Sender<()>>,
+    ) -> Result<()> {
+        let targets = {
+            let mut map = self
+                .plugin_map
+                .lock()
+                .map_err(|_| anyhow!("plugin map lock poisoned"))
+                .with_context(|| format!("failed to resize plugin {pid} for client {client_id}"))?;
+            if !self.cancel_tokens.contains_key(&pid) && map.cached_metadata(pid).is_none() {
+                return Ok(());
+            }
+            let draws = self.senders.session.has_render_recipient(client_id);
+            map.set_client_size(pid, client_id, size, draws)
+        };
+        // A pending plugin gets a resize once it is ready, which draws at this size too.
+        if !self.cached_resizes_for_pending_plugins.contains_key(&pid) {
+            self.queue_resizes(pid, targets, shutdown_sender);
+        }
+        Ok(())
+    }
+
+    /// Queue a job for each of these instances that owes a frame and has none queued. The job
+    /// draws every size recorded by the time it runs.
+    fn queue_resizes(
+        &self,
+        pid: PluginId,
+        targets: Vec<ResizeTarget>,
+        shutdown_sender: Option<Sender<()>>,
+    ) {
+        let err_context = move || format!("failed to resize plugin {pid}");
+        for (client_id, running_plugin, slot) in targets {
+            if !slot.claim_job() {
                 continue;
             }
             let shared = self.plugin_is_shared(&pid);
@@ -615,7 +659,6 @@ impl PluginBridge {
                 queued_slot.cancel_job();
             }
         }
-        Ok(())
     }
     pub(crate) fn resolve_agent_event_projects(
         &self,
@@ -3815,10 +3858,10 @@ pub fn render_plugin_for_clients(
     if running_plugin.is_disposed() || running_plugin.env().surface == Surface::Headless {
         return Ok(vec![]);
     }
-    let err_context = || format!("Failed to render plugin {plugin_id}");
-    // The newest size the screen asked for, not the last one a resize job applied: a resize
-    // can still be queued behind this render, or have been skipped for a newer one.
-    let (rows, columns) = running_plugin.take_size_for_render();
+    // The newest sizes the screen asked for, not the last ones a resize job applied: a resize
+    // can still be queued behind this render, or have been skipped for a newer one. Read once,
+    // so that all frames of this render belong together.
+    let sizes = running_plugin.take_sizes_for_render();
     let owner_client_id = running_plugin.env().owner_client_id;
     // Guest rendering still runs while detached: it may issue host commands.
     let mut clients_to_render = vec![owner_client_id];
@@ -3833,29 +3876,84 @@ pub fn render_plugin_for_clients(
 
     let mut plugin_render_assets = vec![];
     for client_id in clients_to_render {
-        // A watcher still following a disconnected owner uses that exact viewport.
-        if !running_plugin
-            .env()
-            .senders
-            .session
-            .has_render_recipient(client_id)
-        {
-            continue;
-        }
-        let previous = std::mem::replace(&mut running_plugin.env_mut().client_id, client_id);
-        let rendered = running_plugin.render_optional(rows, columns);
-        running_plugin.env_mut().client_id = previous;
-        let Some(rendered_bytes) = rendered.with_context(err_context)? else {
-            continue;
-        };
-        plugin_render_assets.push(PluginRenderAsset {
+        plugin_render_assets.extend(render_plugin_for_client(
             plugin_id,
+            running_plugin,
             client_id,
-            bytes: rendered_bytes,
-            ribbon_arrows: running_plugin.ribbon_arrows(),
-        });
+            &sizes,
+        )?);
     }
     Ok(plugin_render_assets)
+}
+
+/// Call the plugin's `render` as `client_id` and at that client's size. Nothing if nobody would
+/// receive the frame, or if the plugin has no new one.
+fn render_plugin_for_client(
+    plugin_id: PluginId,
+    running_plugin: &mut RunningPlugin,
+    client_id: ClientId,
+    sizes: &RenderSizes,
+) -> Result<Option<PluginRenderAsset>> {
+    // A watcher still following a disconnected owner uses that exact viewport.
+    if !running_plugin
+        .env()
+        .senders
+        .session
+        .has_render_recipient(client_id)
+    {
+        return Ok(None);
+    }
+    let (rows, columns) = sizes.of(client_id);
+    let previous = std::mem::replace(&mut running_plugin.env_mut().client_id, client_id);
+    let rendered = running_plugin.render_optional(rows, columns);
+    running_plugin.env_mut().client_id = previous;
+    let rendered = rendered.with_context(|| format!("Failed to render plugin {plugin_id}"))?;
+    running_plugin.last_render = Some((client_id, (rows, columns)));
+    let (bytes, ribbon_arrows) = match rendered {
+        Some(bytes) => (bytes, running_plugin.ribbon_arrows()),
+        // The pane may no longer have the frame this plugin says is unchanged: it drops or crops
+        // frames as sizes change. A kept frame of another size would be dropped as well.
+        None if sizes.owed => match running_plugin.kept_frame(client_id, rows, columns) {
+            Some(kept) => (kept.bytes.clone(), kept.ribbon_arrows),
+            None => return Ok(None),
+        },
+        None => return Ok(None),
+    };
+    Ok(Some(PluginRenderAsset {
+        plugin_id,
+        client_id,
+        bytes,
+        ribbon_arrows,
+        client_size: sizes.clients.get(&client_id).copied(),
+    }))
+}
+
+/// Lay a shared plugin out for the client whose pointer or key event comes next, if its last
+/// render was for another client at another size: the rows and hit regions a plugin caches while
+/// rendering must be the ones this client sees. An owed resize stays owed, for the other clients.
+fn render_for_acting_client(
+    plugin_id: PluginId,
+    running_plugin: &mut RunningPlugin,
+    client_id: ClientId,
+    event: &Event,
+) -> Result<Option<PluginRenderAsset>> {
+    if !matches!(event, Event::Mouse(_) | Event::Key(_))
+        || !running_plugin.env().plugin_config.is_shared()
+        || !running_plugin.has_area()
+    {
+        return Ok(None);
+    }
+    let sizes = RenderSizes {
+        owed: false,
+        ..running_plugin.resize.sizes()
+    };
+    if running_plugin
+        .last_render
+        .is_none_or(|(client, size)| client == client_id || size == sizes.of(client_id))
+    {
+        return Ok(None);
+    }
+    render_plugin_for_client(plugin_id, running_plugin, client_id, &sizes)
 }
 
 fn queue_initial_keybinds(
@@ -3958,6 +4056,13 @@ pub(crate) fn apply_events_to_plugin(
                         .non_fatal();
                 }
                 handled_any = true;
+                match render_for_acting_client(plugin_id, running_plugin, *client_id, &event) {
+                    Ok(frame) => plugin_render_assets.extend(frame),
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    },
+                }
                 let updated = running_plugin
                     .update_with_admission(&event, *admission)
                     .with_context(err_context);

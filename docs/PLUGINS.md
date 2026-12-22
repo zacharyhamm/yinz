@@ -60,6 +60,38 @@ Reloading configuration leaves an existing group's descriptors and running plugi
 unchanged. Hiding and revealing the group preserves it. Close the group and launch
 it again, or restart the session, to apply a changed list.
 
+## Default text size
+
+`plugin_text_sizes` in `config.kdl` picks the text size that a plugin's tiled panes
+start with in a native window:
+
+```kdl
+plugin_text_sizes {
+    files "compact"
+    "file:my-panel" "compact"
+    "yinz:strider" "normal"
+}
+```
+
+An entry names a plugin alias or location and takes `"compact"` or `"normal"`. It
+covers every pane of that plugin, whatever name the pane was launched by. Plugins
+without an entry are normal. Floating and overlay panes and ANSI terminals always use
+normal text. See [compact panes](native-terminal.md#compact-panes-928)
+for the other cases that stay normal.
+
+Each window can choose another size for a pane with the
+[text size shortcut](native-terminal.md#compact-panes-928). The choice wins over
+the default until the window resets it, the pane closes or the window detaches.
+
+Yinz looks a relative `file:` entry up as it does a launch: at its declared path,
+then in the user and the site plugin directory. It does this at startup and on each
+configuration reload. After installing or moving a plugin, reload the configuration
+to give it its default.
+
+Two entries can name one plugin, for example by its alias and its path. If they
+disagree, the plugin is normal, whatever their order. An entry that matches no
+plugin is skipped. Both leave a warning in the log, and the other entries still apply.
+
 ## File locations and manifests
 
 Yinz tries the declared path first. For a missing relative path it then tries

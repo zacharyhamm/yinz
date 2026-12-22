@@ -211,9 +211,198 @@ fn a_notification_click_names_the_raiser_only_when_that_is_what_reaches_it() {
     );
 }
 
+/// A builtin plugin that has loaded, for `client`.
+fn start_builtin(
+    root: &std::path::Path,
+    tag: &'static str,
+    client: ClientId,
+    shared: bool,
+) -> RunningPlugin {
+    use crate::plugin_process::{PluginProcess, Recipe, RunnerSpec};
+
+    let mut env = crate::test_env::test_env();
+    env.client_id = client;
+    env.owner_client_id = client;
+    env.senders.session.register_attachment(client);
+    env.plugin_own_data_dir = root.canonicalize().unwrap();
+    env.worker_image = Some(
+        crate::plugin_authoring::worker::pin_server_executable()
+            .unwrap()
+            .into_test_companion(),
+    );
+    env.plugin_config = plugin_config(if shared { &[("shared", "true")] } else { &[] });
+    env.plugin_config.location = RunPluginLocation::Yinz(yinz_types::data::PluginTag::new(tag));
+    let spec = RunnerSpec {
+        path: tag.into(),
+        label: tag.into(),
+        required: &[],
+        recipe: Recipe::BuiltinSdk {
+            tag,
+            server_environment: std::env::vars_os,
+        },
+    };
+    let mut running = RunningPlugin::new(
+        PluginProcess::start(spec, env, Arc::default()).unwrap(),
+        1,
+        100,
+    );
+    running.load(&PluginUserConfiguration::default()).unwrap();
+    running
+}
+
+/// The builtin at each viewer's own size, shared by both, with `owner` drawn first. The viewer
+/// drawn last is the other one.
+fn shared_builtin(
+    root: &std::path::Path,
+    tag: &'static str,
+    (owner, own): (ClientId, ClientSize),
+    (other, size): (ClientId, ClientSize),
+) -> RunningPlugin {
+    let running = start_builtin(root, tag, owner, true);
+    running.env().senders.session.register_attachment(other);
+    running
+        .resize
+        .start_with_clients(HashMap::from([(owner, own), (other, size)]));
+    running
+}
+
+fn deliver(plugin: &mut RunningPlugin, client: ClientId, event: Event) -> Vec<PluginRenderAsset> {
+    let mut assets = vec![];
+    let senders = plugin.env().senders.clone();
+    apply_events_to_plugin(
+        plugin.env().plugin_id,
+        &[],
+        plugin,
+        &[(client, event, EventAdmission::Standard)],
+        &mut assets,
+        senders,
+    )
+    .unwrap();
+    assets
+}
+
+/// Every tab that `client`'s clicks along the first columns switch to. `between` is another
+/// viewer whose click comes before each of them.
+fn clicked_tabs(
+    plugin: &mut RunningPlugin,
+    client: ClientId,
+    between: Option<ClientId>,
+) -> Vec<String> {
+    let (sender, screen) = yinz_runtime::channels::unbounded();
+    plugin.env_mut().senders.to_screen =
+        Some(yinz_runtime::channels::SenderWithContext::new(sender));
+    (8..20)
+        .map(|column| {
+            let click = Event::Mouse(yinz_types::data::Mouse::LeftClick(0, column));
+            if let Some(other) = between {
+                deliver(plugin, other, click.clone());
+                let _ = screen.try_iter().count();
+            }
+            deliver(plugin, client, click);
+            screen
+                .try_iter()
+                .filter(|(sent, _)| matches!(sent, ScreenInstruction::GoToTab { .. }))
+                .map(|(sent, _)| format!("{sent:?}"))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn client_size_tab_bar_clicks_use_the_clicking_viewers_layout() {
+    use yinz_types::data::{ModeInfo, TabInfo};
+
+    let _owner = crate::reply_verifier::direct();
+    let root = tempfile::tempdir().unwrap();
+    let wide = (ClientId::new(1), (100, 1));
+    let narrow = (ClientId::new(2), (30, 1));
+    // The last tab is active, so the narrow bar starts at a later tab than the wide one.
+    let tabs = (0..8)
+        .map(|index| TabInfo {
+            position: yinz_types::internal_ids::TabPosition::new(index),
+            name: format!("tab{index}"),
+            active: index == 7,
+            ..Default::default()
+        })
+        .collect();
+    let events = [
+        Event::ModeUpdate(ModeInfo::default()),
+        Event::TabUpdate(tabs),
+    ];
+    let mut reached = vec![];
+    for (client, other) in [(wide, narrow), (narrow, wide)] {
+        let mut shared = shared_builtin(root.path(), "tab-bar", client, other);
+        let mut alone = start_builtin(root.path(), "tab-bar", client.0, false);
+        alone.resize.start_with_clients(HashMap::from([client]));
+        for (plugin, clients) in [
+            (&mut shared, &[client.0, other.0][..]),
+            (&mut alone, &[client.0][..]),
+        ] {
+            for event in &events {
+                plugin.update(event).unwrap();
+            }
+            render_plugin_for_clients(plugin.env().plugin_id, plugin, clients).unwrap();
+        }
+        let expected = clicked_tabs(&mut alone, client.0, None);
+        assert!(expected.iter().any(|sent| !sent.is_empty()));
+        assert_eq!(clicked_tabs(&mut shared, client.0, None), expected);
+        assert_eq!(clicked_tabs(&mut shared, client.0, Some(other.0)), expected);
+        reached.push(expected);
+    }
+    assert_ne!(reached[0], reached[1]);
+}
+
+#[test]
+fn client_size_strider_clicks_use_the_clicking_viewers_layout() {
+    let _owner = crate::reply_verifier::direct();
+    let root = tempfile::tempdir().unwrap();
+    let tall = (ClientId::new(1), (80, 24));
+    let short = (ClientId::new(2), (40, 9));
+    let files = (0..12)
+        .map(|index| (PathBuf::from(format!("/host/file{index:02}")), None))
+        .collect();
+    let listing = Event::FileSystemUpdate(files);
+    let draw = |plugin: &mut RunningPlugin, client: ClientId| {
+        let id = plugin.env().plugin_id;
+        let frames = render_plugin_for_clients(id, plugin, &[client]).unwrap();
+        let frame = frames.into_iter().find(|frame| frame.client_id == client);
+        String::from_utf8(frame.unwrap().bytes).unwrap()
+    };
+    let mut selected = vec![];
+    for (client, other) in [(tall, short), (short, tall)] {
+        let mut shared = shared_builtin(root.path(), "strider", client, other);
+        let mut alone = start_builtin(root.path(), "strider", client.0, false);
+        alone.resize.start_with_clients(HashMap::from([client]));
+        for plugin in [&mut shared, &mut alone] {
+            plugin.update(&listing).unwrap();
+            // Far enough down that the short list has scrolled.
+            for _ in 0..10 {
+                plugin
+                    .update(&Event::Mouse(yinz_types::data::Mouse::ScrollDown(1)))
+                    .unwrap();
+            }
+        }
+        // The owner is drawn first, so the cached layout is the other viewer's.
+        draw(&mut shared, other.0);
+        draw(&mut alone, client.0);
+        assert_eq!(shared.last_render.map(|(client, _)| client), Some(other.0));
+        let click = Event::Mouse(yinz_types::data::Mouse::LeftClick(5, 0));
+        let relaid = deliver(&mut shared, client.0, click.clone());
+        assert_eq!(relaid[0].client_id, client.0);
+        assert_eq!(relaid[0].client_size, Some(client.1));
+        assert!(deliver(&mut alone, client.0, click)
+            .iter()
+            .all(|frame| frame.client_id == client.0));
+        let expected = draw(&mut alone, client.0);
+        assert_eq!(draw(&mut shared, client.0), expected);
+        selected.push(expected);
+    }
+    // The same line is another entry in each layout.
+    assert_ne!(selected[0], selected[1]);
+}
+
 #[test]
 fn tab_bar_ribbon_assets_follow_the_rendering_generation() {
-    use crate::plugin_process::{PluginProcess, Recipe, RunnerSpec};
     use yinz_types::data::{ModeInfo, TabInfo};
 
     let _owner = crate::reply_verifier::direct();
@@ -221,36 +410,7 @@ fn tab_bar_ribbon_assets_follow_the_rendering_generation() {
     let a = ClientId::new(1);
     let b = ClientId::new(2);
     let watched = ClientId::new(3);
-    let start = |tag: &'static str, client, shared| {
-        let mut env = crate::test_env::test_env();
-        env.client_id = client;
-        env.owner_client_id = client;
-        env.senders.session.register_attachment(client);
-        env.plugin_own_data_dir = root.path().canonicalize().unwrap();
-        env.worker_image = Some(
-            crate::plugin_authoring::worker::pin_server_executable()
-                .unwrap()
-                .into_test_companion(),
-        );
-        env.plugin_config = plugin_config(if shared { &[("shared", "true")] } else { &[] });
-        env.plugin_config.location = RunPluginLocation::Yinz(yinz_types::data::PluginTag::new(tag));
-        let spec = RunnerSpec {
-            path: tag.into(),
-            label: tag.into(),
-            required: &[],
-            recipe: Recipe::BuiltinSdk {
-                tag,
-                server_environment: std::env::vars_os,
-            },
-        };
-        let mut running = RunningPlugin::new(
-            PluginProcess::start(spec, env, Arc::default()).unwrap(),
-            1,
-            100,
-        );
-        running.load(&PluginUserConfiguration::default()).unwrap();
-        running
-    };
+    let start = |tag, client, shared| start_builtin(root.path(), tag, client, shared);
     let mode = |arrows| {
         let mut mode = ModeInfo::default();
         mode.update_arrow_fonts(arrows);

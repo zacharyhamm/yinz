@@ -1,4 +1,4 @@
-use crate::plugin_process::{EventAdmission, PluginProcess};
+use crate::plugin_process::{EventAdmission, KeptFrame, PluginProcess};
 use crate::{PaneId, PluginId};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -44,6 +44,10 @@ pub struct PluginMap {
     /// Each instance's [`ResizeSlot`], held here too so a resize can be asked of an instance
     /// without waiting for its guest lock.
     resize_slots: HashMap<(PluginId, ClientId), Arc<ResizeSlot>>,
+    /// The size each client's frames of a plugin must have, where that is not the pane's. Kept
+    /// from before the plugin loads until it is unloaded, and copied into every new instance's
+    /// [`ResizeSlot`]. The screen withdraws a size before or after the client itself leaves.
+    client_sizes: HashMap<PluginId, ClientSizes>,
     client_cancellations: HashMap<(PluginId, ClientId), (Option<u64>, Arc<AtomicBool>)>,
     workers: HashMap<(PluginId, ClientId), Arc<crate::background_worker::Workers>>,
     /// Each instance's [`InstanceHost`]: what the plugin thread reads and changes of it without
@@ -446,6 +450,7 @@ impl PluginMap {
         self.instance_cwds.retain(|(id, _), _| *id != pid);
         self.availability.retain(|(id, _), _| *id != pid);
         self.resize_slots.retain(|(id, _), _| *id != pid);
+        self.client_sizes.remove(&pid);
         self.plugin_metadata.remove(&pid);
         self.workers.retain(|(id, _), _| *id != pid);
         self.instance_hosts.retain(|(id, _), _| *id != pid);
@@ -540,10 +545,7 @@ impl PluginMap {
             .collect()
     }
     /// Every instance of `plugin_id`, with the [`ResizeSlot`] a resize is asked of it through.
-    pub fn resize_targets(
-        &self,
-        plugin_id: PluginId,
-    ) -> Vec<(ClientId, Arc<Mutex<RunningPlugin>>, Arc<ResizeSlot>)> {
+    pub fn resize_targets(&self, plugin_id: PluginId) -> Vec<ResizeTarget> {
         self.plugin_assets
             .iter()
             .filter(|((id, _), _)| *id == plugin_id)
@@ -552,6 +554,50 @@ impl PluginMap {
                 Some((key.1, running_plugin.clone(), slot.clone()))
             })
             .collect()
+    }
+    /// Keep the size `client`'s frames must have, or with `None` forget it, here and in every
+    /// instance that draws for the client. `draws` is whether the change owes the client a
+    /// frame. Returns the instances that owe one.
+    pub fn set_client_size(
+        &mut self,
+        plugin_id: PluginId,
+        client: ClientId,
+        size: Option<ClientSize>,
+        draws: bool,
+    ) -> Vec<ResizeTarget> {
+        let sizes = self.client_sizes.entry(plugin_id).or_default();
+        match size {
+            Some(size) => sizes.insert(client, size),
+            None => sizes.remove(&client),
+        };
+        if sizes.is_empty() {
+            self.client_sizes.remove(&plugin_id);
+        }
+        let mut targets = self.resize_targets(plugin_id);
+        targets.retain(|(owner, _, slot)| {
+            let serves = *owner == client
+                || self
+                    .instance_hosts
+                    .get(&(plugin_id, *owner))
+                    .is_some_and(|host| host.shared);
+            serves && slot.record_client(client, size, draws)
+        });
+        targets
+    }
+    /// The plugins that keep a size for `client`.
+    pub fn plugins_with_client_size(&self, client: ClientId) -> Vec<PluginId> {
+        self.client_sizes
+            .iter()
+            .filter(|(_, sizes)| sizes.contains_key(&client))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+    #[cfg(test)]
+    pub fn client_sizes(&self, plugin_id: PluginId) -> ClientSizes {
+        self.client_sizes
+            .get(&plugin_id)
+            .cloned()
+            .unwrap_or_default()
     }
     #[cfg(test)]
     pub fn has_resize_slots(&self, plugin_id: PluginId) -> bool {
@@ -774,6 +820,16 @@ impl PluginMap {
                 .insert((plugin_id, client_id), plugin.env().unavailable.clone());
             self.instance_ids
                 .insert((plugin_id, client_id), plugin.instance_id);
+            // Before `load` runs, and under the lock a size change takes, so neither a load, an
+            // attach nor a reload can miss one.
+            let shared = plugin.env().plugin_config.is_shared();
+            let mut sizes = self
+                .client_sizes
+                .get(&plugin_id)
+                .cloned()
+                .unwrap_or_default();
+            sizes.retain(|client, _| shared || *client == client_id);
+            plugin.resize.start_with_clients(sizes);
             self.resize_slots
                 .insert((plugin_id, client_id), plugin.resize.clone());
             self.instance_cwds
@@ -1334,6 +1390,31 @@ impl PluginEnv {
     }
 }
 
+/// Columns and rows, as the screen names a client's own size.
+pub type ClientSize = (usize, usize);
+type ClientSizes = HashMap<ClientId, ClientSize>;
+/// An instance, the client it is mapped under, and the slot a resize is asked of it through.
+pub type ResizeTarget = (ClientId, Arc<Mutex<RunningPlugin>>, Arc<ResizeSlot>);
+
+/// Every size one render draws at, read from a [`ResizeSlot`] at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderSizes {
+    /// (rows, columns)
+    pub pane: (usize, usize),
+    pub clients: ClientSizes,
+    /// This render pays off a frame that a resize owed.
+    pub owed: bool,
+}
+
+impl RenderSizes {
+    /// The rows and columns `client`'s frame has.
+    pub fn of(&self, client: ClientId) -> (usize, usize) {
+        self.clients
+            .get(&client)
+            .map_or(self.pane, |(columns, rows)| (*rows, *columns))
+    }
+}
+
 #[derive(Eq, PartialEq, Hash)]
 pub enum AtomicEvent {
     Resize,
@@ -1357,11 +1438,15 @@ pub enum AtomicEvent {
 /// A job is queued only when a request finds none queued already: the one in the queue draws
 /// whatever size is newest when it runs, so a second would only find nothing owed. A drag over
 /// a busy plugin therefore queues one job, not one per cell the edge crosses.
+///
+/// A client whose own size differs from the pane's has it here too. Changing one owes a frame
+/// like any resize, and the same job draws every client at its newest size.
 pub struct ResizeSlot(Mutex<ResizeState>);
 
 struct ResizeState {
     /// (rows, columns)
     wanted: (usize, usize),
+    clients: ClientSizes,
     render_owed: bool,
     first_resize_ran: bool,
     /// The instance has no pane: nothing is ever drawn, so no resize is ever due.
@@ -1374,6 +1459,7 @@ impl ResizeSlot {
     pub fn new(rows: usize, columns: usize) -> Self {
         Self(Mutex::new(ResizeState {
             wanted: (rows, columns),
+            clients: HashMap::new(),
             render_owed: false,
             first_resize_ran: false,
             headless: false,
@@ -1388,17 +1474,46 @@ impl ResizeSlot {
         slot
     }
 
-    /// Ask for `rows` x `columns`; asking again for the size already asked owes nothing.
-    ///
-    /// Answers whether the caller should queue a resize job: one is due, and none is queued to
-    /// draw it. A `true` counts the caller's job as queued until it calls [`Self::begin_job`],
-    /// or the caller calls [`Self::cancel_job`] because the executor refused it.
+    /// Ask for one pane size, as `PluginBridge::resize_plugin` does.
+    #[cfg(test)]
     pub fn request(&self, rows: usize, columns: usize) -> bool {
+        self.record_pane(rows, columns);
+        self.claim_job()
+    }
+
+    /// Ask for `rows` x `columns`; asking again for the size already asked owes nothing.
+    pub fn record_pane(&self, rows: usize, columns: usize) {
         let mut state = self.state();
         if state.wanted != (rows, columns) {
             state.wanted = (rows, columns);
             state.render_owed = true;
         }
+    }
+
+    /// Keep `client`'s own size, or with `None` forget it. Answers whether that owes a frame: the
+    /// size changed, and `draws` says somebody receives the client's frames.
+    fn record_client(&self, client: ClientId, size: Option<ClientSize>, draws: bool) -> bool {
+        let mut state = self.state();
+        let previous = match size {
+            Some(size) => state.clients.insert(client, size),
+            None => state.clients.remove(&client),
+        };
+        let owes = draws && previous != size;
+        state.render_owed |= owes;
+        owes
+    }
+
+    /// The clients' sizes a new instance starts with. Its first render draws at them.
+    pub(crate) fn start_with_clients(&self, sizes: ClientSizes) {
+        self.state().clients = sizes;
+    }
+
+    /// Whether the caller should queue a resize job for the sizes recorded so far: one is due,
+    /// and none is queued to draw it. A `true` counts the caller's job as queued until it calls
+    /// [`Self::begin_job`], or the caller calls [`Self::cancel_job`] because the executor
+    /// refused it.
+    pub fn claim_job(&self) -> bool {
+        let mut state = self.state();
         let enqueue = state.due() && !state.job_queued;
         if enqueue {
             state.job_queued = true;
@@ -1414,7 +1529,7 @@ impl ResizeSlot {
         state.due()
     }
 
-    /// The job a `true` from [`Self::request`] counted as queued was refused by the executor:
+    /// The job a `true` from [`Self::claim_job`] counted as queued was refused by the executor:
     /// the next request queues another rather than waiting on one that will never begin. The
     /// frame stays owed.
     pub fn cancel_job(&self) {
@@ -1431,12 +1546,18 @@ impl ResizeSlot {
         self.state().first_resize_ran = true;
     }
 
-    /// The size to draw at, clearing the frame owed. A request that lands after this owes a
+    /// The sizes to draw at, clearing the frame owed. A request that lands after this owes a
     /// new one, and the job queued with it draws it.
-    pub fn take_for_render(&self) -> (usize, usize) {
+    pub fn take_for_render(&self) -> RenderSizes {
         let mut state = self.state();
+        let sizes = state.sizes();
         state.render_owed = false;
-        state.wanted
+        sizes
+    }
+
+    /// The sizes `take_for_render` would answer, leaving any frame owed in place.
+    pub fn sizes(&self) -> RenderSizes {
+        self.state().sizes()
     }
 
     /// The newest size asked, leaving any frame owed in place.
@@ -1452,6 +1573,14 @@ impl ResizeSlot {
 }
 
 impl ResizeState {
+    fn sizes(&self) -> RenderSizes {
+        RenderSizes {
+            pane: self.wanted,
+            clients: self.clients.clone(),
+            owed: self.render_owed,
+        }
+    }
+
     fn due(&self) -> bool {
         !self.headless && (self.render_owed || !self.first_resize_ran)
     }
@@ -1470,6 +1599,9 @@ pub struct RunningPlugin {
     /// The size the screen last asked of this instance, which `rows` and `columns` catch up to
     /// at the next render. See [`ResizeSlot`].
     pub resize: Arc<ResizeSlot>,
+    /// Whom the last render was for, and its rows and columns. A shared plugin's cached layout
+    /// is that client's.
+    pub last_render: Option<(ClientId, (usize, usize))>,
     /// Event types this plugin has already been told it lacks the permission for. A denial is a
     /// standing misconfiguration, not an incident: subscribing to a high-frequency event without
     /// its permission would otherwise log once per keystroke and blow the log's 100KB cap in
@@ -1499,6 +1631,7 @@ impl RunningPlugin {
             next_event_ids: HashMap::new(),
             last_applied_event_ids: HashMap::new(),
             resize: Arc::new(resize),
+            last_render: None,
             denied_events_logged: HashSet::new(),
         }
     }
@@ -1567,13 +1700,13 @@ impl RunningPlugin {
         let (rows, columns) = self.resize.wanted();
         self.env().surface == crate::plugin_panes::Surface::Pane && rows > 0 && columns > 0
     }
-    /// Bring `rows` and `columns` up to the newest size asked of this instance, as a render is
-    /// about to draw at them, and return them. That render pays off the frame the resize owed.
-    pub fn take_size_for_render(&mut self) -> (usize, usize) {
-        let (rows, columns) = self.resize.take_for_render();
-        self.rows = rows;
-        self.columns = columns;
-        (rows, columns)
+    /// Bring `rows` and `columns` up to the newest pane size asked of this instance, as a render
+    /// is about to draw at it, and return every size it draws at. That render pays off the frame
+    /// the resize owed.
+    pub fn take_sizes_for_render(&mut self) -> RenderSizes {
+        let sizes = self.resize.take_for_render();
+        (self.rows, self.columns) = sizes.pane;
+        sizes
     }
     /// Record that an event of this type was denied to this plugin, returning whether it is the
     /// first of its type - which is the only one worth logging.
@@ -1628,6 +1761,15 @@ impl RunningPlugin {
     /// A rendered ANSI frame replaces the pane’s whole viewport.
     pub fn render_optional(&mut self, rows: usize, columns: usize) -> Result<Option<Vec<u8>>> {
         self.runtime.render_optional(rows, columns)
+    }
+
+    pub(crate) fn kept_frame(
+        &self,
+        client: ClientId,
+        rows: usize,
+        columns: usize,
+    ) -> Option<&KeptFrame> {
+        self.runtime.kept_frame(client, rows, columns)
     }
 
     pub fn next_event_id(&mut self, atomic_event: AtomicEvent) -> usize {

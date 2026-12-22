@@ -7636,6 +7636,7 @@ dependencies = [
  "percent-encoding",
  "serde_json",
  "shellexpand",
+ "tempfile",
  "url",
  "yinz-layout-types",
 ]
@@ -7880,6 +7881,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "vte 0.15.0",
  "yinz-agent-runtime",
  "yinz-bus",
  "yinz-client",

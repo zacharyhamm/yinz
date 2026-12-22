@@ -316,15 +316,12 @@ pub fn a_shared_plugin_sees_each_event_under_its_acting_client() {
     );
 }
 
-/// One instance, one size, every client.
+/// One instance draws every client at the pane's size, unless the screen gave a client a size of
+/// its own.
 ///
-/// `render_plugin_for_clients` reads `rows`/`columns` off the instance once and then loops the
-/// clients, and the session itself is reflowed to the *smallest* attached client
-/// (`screen/sizing.rs`), so two terminals of different sizes do not give one plugin two
-/// viewports. agent leans on exactly this: it keeps a single `transcript_rows` and a single
-/// measured `max_offset` for every client, and per-client state there would be dead weight.
-/// If that ever stops being true, agent's viewport bookkeeping is silently wrong — so fail
-/// here, next to the host code that decides it, rather than there.
+/// The session itself is reflowed to the *smallest* attached client (`screen/sizing.rs`), so two
+/// terminals of different sizes do not by themselves give one plugin two viewports. Only a text
+/// size of the client's own does, and `client_size_tests.rs` covers those.
 #[test]
 #[serial(plugin_tests)]
 pub fn a_shared_plugin_renders_every_client_at_one_size() {
@@ -355,7 +352,7 @@ pub fn a_shared_plugin_renders_every_client_at_one_size() {
     assert_eq!(
         sizes,
         vec!["size 20x80"; 2],
-        "rendered at the instance's one size, not at a size of their own"
+        "rendered at the pane's size, as no client has a size of its own"
     );
     drop(harness);
     let r = w.snapshot();

@@ -2328,3 +2328,67 @@ fn configuration_previews_tell_managed_values_from_other_files() {
         Some(json!(true))
     );
 }
+
+#[test]
+fn plugin_text_sizes_are_saved_for_the_session_and_then_permanently() {
+    use yinz_config::config::PluginTextSize::{Compact, Normal};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.kdl");
+    let source = "plugin_text_sizes {\n    \"yinz:tab-bar\" \"compact\"\n}\n";
+    std::fs::write(&path, source).unwrap();
+    let load = || {
+        let search = yinz_runtime::ConfigSearch::empty();
+        Config::load(None, Some(dir.path()), false, &search).unwrap()
+    };
+    let (mut session, _screen) = session(dir.path());
+    let client = ClientId::new(1);
+    session
+        .session_configuration
+        .set_saved_configuration(load());
+    session
+        .session_configuration
+        .set_client_runtime_configuration(client, load());
+    let patch = || Patch {
+        reset: false,
+        path: vec!["plugin_text_sizes".into(), "yinz:strider".into()],
+        node: Some(yinz_types::configuration::Node {
+            name: "yinz:strider".into(),
+            arguments: vec![json!("compact")],
+            properties: Default::default(),
+            children: vec![],
+        }),
+    };
+    let expected: BTreeMap<_, _> = [
+        ("yinz:strider".to_owned(), Compact),
+        ("yinz:tab-bar".to_owned(), Compact),
+    ]
+    .into();
+    let live = |session: &SessionMetaData| {
+        let configuration = &session.session_configuration;
+        configuration
+            .get_client_configuration(&client)
+            .plugin_text_sizes
+    };
+
+    submit(&mut session, Destination::Session, vec![patch()], vec![]).unwrap();
+    assert_eq!(live(&session), expected);
+    assert_eq!(load().plugin_text_sizes.len(), 1);
+
+    submit(&mut session, Destination::Permanent, vec![patch()], vec![]).unwrap();
+    assert_eq!(live(&session), expected);
+    assert_eq!(load().plugin_text_sizes, expected);
+    assert!(session.session_configuration.editor_overrides.is_empty());
+
+    // The saved entry is in the managed file, beside the user's own.
+    std::fs::write(&path, source.replace("compact", "normal")).unwrap();
+    let reloaded = load();
+    session.session_configuration.change_saved_config(reloaded);
+    assert_eq!(
+        live(&session),
+        [
+            ("yinz:strider".to_owned(), Compact),
+            ("yinz:tab-bar".to_owned(), Normal)
+        ]
+        .into()
+    );
+}

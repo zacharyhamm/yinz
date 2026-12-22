@@ -6,7 +6,7 @@ use yinz_plugin_sdk::{
         internal_ids::SessionName,
         multiplayer::ColorSlot,
     },
-    v1::Value,
+    v1::{Operation, Retire, Value},
     Actor, TypedReply,
 };
 
@@ -139,8 +139,9 @@ impl Bar {
 
     /// Where the last frame drew a target.
     fn at(&self, target: Target) -> (usize, Range<usize>) {
-        let mut regions = self.0.plugin().regions.iter();
-        let region = regions
+        let region = self
+            .regions()
+            .iter()
             .find(|region| region.target == target)
             .unwrap_or_else(|| panic!("{target:?} is not drawn"));
         (region.row, region.columns.clone())
@@ -152,8 +153,14 @@ impl Bar {
     }
 
     fn drawn(&self, target: Target) -> bool {
-        let regions = &self.0.plugin().regions;
-        regions.iter().any(|region| region.target == target)
+        let mut regions = self.regions().iter();
+        regions.any(|region| region.target == target)
+    }
+
+    /// What `CLIENT` was shown last.
+    fn regions(&self) -> &[Region] {
+        let regions = self.0.plugin().regions.get(&viewer(&CLIENT));
+        regions.map_or(&[], Vec::as_slice)
     }
 }
 
@@ -317,12 +324,7 @@ fn tab_bar_flows_its_parts_around_a_top_row_cutout() {
             assert!(cells.len() < width);
             assert!(cells.iter().take(end).skip(start).all(|c| c.0 == ' '));
             if start == 0 && width <= end {
-                assert!(bar
-                    .0
-                    .plugin()
-                    .regions
-                    .iter()
-                    .all(|region| region.columns.is_empty()));
+                assert!(bar.regions().iter().all(|region| region.columns.is_empty()));
             }
         }
     }
@@ -602,7 +604,7 @@ fn tab_bar_fits_joined_emoji_by_the_columns_the_terminal_fills() {
                 let filled = row.chars().count();
                 assert!(filled < columns, "{filled} of {columns}: {row}");
             }
-            let regions = &bar.0.plugin().regions;
+            let regions = bar.regions();
             assert!(regions.iter().all(|region| region.columns.end < columns));
         }
     }
@@ -908,7 +910,7 @@ fn tab_bar_gives_up_space_in_order_and_keeps_targets_inside_the_row() {
         assert_eq!(bar.render(2, 9).pop().unwrap(), " deplo… ");
         for columns in 1..=80 {
             for (index, row) in bar.render(2, columns).iter().enumerate() {
-                let regions = bar.0.plugin().regions.iter();
+                let regions = bar.regions().iter();
                 let end = regions
                     .filter(|region| region.row == index)
                     .map(|region| region.columns.end)
@@ -1642,5 +1644,127 @@ fn cutout_hover_clears_when_a_title_moves_a_tab_or_a_group_moves_past_the_gap() 
     m.capabilities.arrow_fonts = true;
     bar.mode(&m);
     bar.raw(2, 100);
+    assert_eq!(bar.0.plugin().hovered, None);
+}
+
+const OTHER: Actor = Actor {
+    id: 2,
+    generation: None,
+};
+
+/// Eight tabs, all of which fit in 100 columns while 30 hide the last ones.
+fn eight_tabs() -> Vec<TabInfo> {
+    (0..8)
+        .map(|index| tab(index, &format!("tab{index}"), index == 0))
+        .collect()
+}
+
+impl Bar {
+    fn retire(&mut self, client: Actor) {
+        let retire = Operation::RetireClient(Retire { client });
+        self.0.call(None, retire).unwrap();
+    }
+
+    fn draw_for(&mut self, actor: Actor, columns: usize) -> String {
+        let done = self.0.render(actor, 1, columns).unwrap();
+        self.0.verify().unwrap();
+        let Ok(Value::Frame(frame)) = done.value else {
+            panic!("missing frame: {done:?}")
+        };
+        frame
+    }
+}
+
+#[test]
+fn tab_bar_keeps_a_hover_while_other_viewers_are_drawn() {
+    // The other bar hides the tab, or is as wide. It is drawn before the hover or only after it.
+    for columns in [30, 100] {
+        for drawn_before in [false, true] {
+            let mut bar = Bar::new();
+            bar.mode(&mode(false));
+            bar.tabs(&eight_tabs());
+            let plain = bar.raw(1, 100);
+            let target = Target::Tab(6);
+            let at = bar.start(target);
+            if drawn_before {
+                bar.draw_for(OTHER, columns);
+            }
+            let other_plain = {
+                let mut fresh = Bar::new();
+                fresh.mode(&mode(false));
+                fresh.tabs(&eight_tabs());
+                fresh.draw_for(OTHER, columns)
+            };
+            assert!(bar.hover(at));
+            let other = bar.draw_for(OTHER, columns);
+            // The highlight is shared where the tab is shown at all.
+            assert_eq!(other == other_plain, columns == 30);
+            assert_eq!(bar.0.plugin().hovered, Some(target));
+            let highlighted = bar.raw(1, 100);
+            assert_ne!(highlighted, plain);
+            bar.draw_for(OTHER, columns);
+            assert_eq!(bar.raw(1, 100), highlighted);
+        }
+    }
+}
+
+#[test]
+fn tab_bar_clears_a_hover_when_the_tile_moves_for_the_hovering_viewer() {
+    let mut bar = Bar::new();
+    bar.mode(&mode(false));
+    bar.tabs(&eight_tabs());
+    let plain = bar.raw(1, 100);
+    bar.draw_for(OTHER, 100);
+    let at = bar.start(Target::Tab(6));
+    assert!(bar.hover(at));
+    bar.draw_for(OTHER, 30);
+    bar.raw(1, 100);
+    assert_eq!(bar.0.plugin().hovered, Some(Target::Tab(6)));
+    bar.raw(1, 30);
+    assert_eq!(bar.0.plugin().hovered, None);
+    assert_eq!(bar.raw(1, 100), plain);
+}
+
+#[test]
+fn tab_bar_clicks_use_the_clicking_viewers_regions() {
+    let mut bar = Bar::new();
+    bar.mode(&mode(false));
+    bar.tabs(&eight_tabs());
+    let last = bar.raw(1, 100);
+    assert!(!last.is_empty());
+    let (row, column) = bar.start(Target::Tab(6));
+    // The narrow bar is drawn last and ends before that column.
+    bar.draw_for(OTHER, 30);
+    let click = Event::Mouse(Mouse::LeftClick(row as isize, column));
+    bar.0.update(OTHER, click.clone()).unwrap();
+    bar.0.verify().unwrap();
+    bar.click((row, column), switch(7));
+    // The other viewer's own layout decides what its clicks reach.
+    bar.draw_for(OTHER, 100);
+    bar.raw(1, 30);
+    bar.click_does_nothing((row, column));
+    bar.0.expect(switch(7), TypedReply::Unit(())).unwrap();
+    bar.0.update(OTHER, click).unwrap();
+    bar.0.verify().unwrap();
+}
+
+#[test]
+fn tab_bar_forgets_a_retired_viewer_and_its_hover() {
+    let mut bar = Bar::new();
+    bar.mode(&mode(false));
+    bar.tabs(&eight_tabs());
+    bar.raw(1, 100);
+    bar.draw_for(OTHER, 100);
+    let at = bar.start(Target::Tab(6));
+    let hover = Event::Mouse(Mouse::Hover(at.0 as isize, at.1));
+    // The hover of a viewer that stays is kept.
+    assert!(bar.hover(at));
+    bar.retire(OTHER);
+    assert_eq!(bar.0.plugin().hovered, Some(Target::Tab(6)));
+    assert!(!bar.0.plugin().regions.contains_key(&viewer(&OTHER)));
+    assert!(bar.0.plugin().regions.contains_key(&viewer(&CLIENT)));
+    bar.draw_for(OTHER, 100);
+    bar.0.update(OTHER, hover).unwrap();
+    bar.retire(OTHER);
     assert_eq!(bar.0.plugin().hovered, None);
 }

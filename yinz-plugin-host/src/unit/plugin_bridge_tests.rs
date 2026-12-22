@@ -36,6 +36,8 @@ use tempfile::tempdir;
 use yinz_runtime::channels::{self, SenderWithContext};
 use yinz_types::data::PluginTag;
 
+#[path = "client_size_tests.rs"]
+mod client_size_tests;
 #[path = "plugin_loader_tests.rs"]
 mod loader_tests;
 
@@ -4444,21 +4446,21 @@ fn a_resize_after_unload_leaves_no_resize_slot_behind() {
 #[test]
 fn a_resize_slot_owes_a_frame_for_each_change_of_size() {
     let slot = crate::plugin_map::ResizeSlot::new(10, 80);
-    assert_eq!(slot.take_for_render(), (10, 80));
+    assert_eq!(slot.take_for_render().pane, (10, 80));
     assert!(
         slot.request(10, 80),
         "an instance's first resize queues a job even at the size it has"
     );
     assert!(slot.begin_job(), "and that job draws");
     slot.note_resize();
-    assert_eq!(slot.take_for_render(), (10, 80));
+    assert_eq!(slot.take_for_render().pane, (10, 80));
     assert!(!slot.request(10, 80), "the same size owes nothing");
     assert!(!slot.resize_due());
 
     assert!(slot.request(10, 40));
     assert!(!slot.request(10, 80), "one job is queued already");
     assert!(slot.begin_job(), "a drag that ends where it began");
-    assert_eq!(slot.take_for_render(), (10, 80));
+    assert_eq!(slot.take_for_render().pane, (10, 80));
     assert!(!slot.resize_due());
 
     assert!(slot.request(12, 80));
@@ -4466,10 +4468,10 @@ fn a_resize_slot_owes_a_frame_for_each_change_of_size() {
     assert!(slot.resize_due(), "reading the size is not drawing it");
     // A render that is not a resize job pays the frame off, and the queued job is still
     // counted until it begins - when it finds nothing to draw.
-    assert_eq!(slot.take_for_render(), (12, 80));
+    assert_eq!(slot.take_for_render().pane, (12, 80));
     assert!(!slot.request(14, 80), "the queued job will draw this");
     assert!(slot.begin_job());
-    assert_eq!(slot.take_for_render(), (14, 80));
+    assert_eq!(slot.take_for_render().pane, (14, 80));
     assert!(
         slot.request(16, 80),
         "nothing is queued once the job has begun"

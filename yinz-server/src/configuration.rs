@@ -1921,6 +1921,17 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
             alias.initial_cwd.clone_from(&winner.initial_cwd);
         }
     }
+    if replayed.plugin_text_sizes != disk.plugin_text_sizes {
+        live.plugin_text_sizes.retain(|name, _| {
+            disk.plugin_text_sizes.contains_key(name)
+                || !replayed.plugin_text_sizes.contains_key(name)
+        });
+        for (name, winner) in &disk.plugin_text_sizes {
+            if replayed.plugin_text_sizes.get(name) != Some(winner) {
+                live.plugin_text_sizes.insert(name.clone(), *winner);
+            }
+        }
+    }
     entries!(env, EnvironmentVariables, inner());
     entries!(themes, Themes, inner());
     entries!(hooks, Hooks, inner());

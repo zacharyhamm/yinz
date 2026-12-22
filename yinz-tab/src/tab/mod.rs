@@ -2100,7 +2100,10 @@ impl Tab {
             };
         }
     }
+    /// Forget what the panes keep for a client. This returns its panes to their normal grids
+    /// first: the plugin host must get a `None` after the last size it was sent for the client.
     pub fn remove_client_pane_state(&mut self, client_id: ClientId) {
+        self.sync_pane_grids(&[client_id], &HashMap::new());
         self.tiled_panes.forget_client(client_id);
         self.floating_panes.forget_client(client_id);
         self.overlay_panes.forget_client(client_id);

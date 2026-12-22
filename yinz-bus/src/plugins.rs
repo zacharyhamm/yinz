@@ -214,6 +214,13 @@ pub enum PluginInstruction {
     /// Reload every running instance at a location in place; nothing if none is running.
     ReloadPluginByUrl(RunPluginOrAlias),
     Resize(PluginId, usize, usize), // plugin_id, columns, rows
+    /// The columns and rows one client's frames must have; `None` is the pane's own size again.
+    /// The screen sends a `None` after the last `Some` for every client.
+    ResizeClient {
+        plugin_id: PluginId,
+        client_id: ClientId,
+        size: Option<(usize, usize)>,
+    },
     /// Register an attaching client's attachment token before anything can be loaded for it:
     /// the server sends it before the client counts as attached, so that a `Load` for the
     /// client always comes after it. Its `RemoveClient` cancels and forgets the token.
@@ -560,6 +567,8 @@ pub struct PluginRenderAsset {
     pub bytes: Vec<u8>,
     /// Arrow support used to measure this frame's ribbons. None uses the pane default.
     pub ribbon_arrows: Option<bool>,
+    /// The client's own columns and rows this frame was laid out for; `None` is the pane's size.
+    pub client_size: Option<(usize, usize)>,
 }
 
 impl Default for PluginRenderAsset {
@@ -569,6 +578,7 @@ impl Default for PluginRenderAsset {
             plugin_id: PluginId::new(0),
             bytes: Vec::new(),
             ribbon_arrows: None,
+            client_size: None,
         }
     }
 }
@@ -580,6 +590,7 @@ impl PluginRenderAsset {
             plugin_id,
             bytes,
             ribbon_arrows: None,
+            client_size: None,
         }
     }
 }

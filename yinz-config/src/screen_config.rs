@@ -73,6 +73,9 @@ impl ApplicationThemeConfig {
 pub struct ScreenConfig {
     pub overlay_tab_plugins: Vec<yinz_types::pane_tabs::PaneTabDescriptor>,
     pub plugin_aliases: yinz_types::input::plugins::PluginAliases,
+    /// As declared. `Screen` resolves them, because the configuration does not know the
+    /// session's plugin directories; see `kdl::plugin_text_sizes::resolve`.
+    pub plugin_text_sizes: crate::config::PluginTextSizes,
     pub agent_theme_mapping: yinz_types::agent::theme::AgentThemeMapping,
     // theme and chrome
     /// Applied on a reload only. At startup `Screen` paints with the first client's
@@ -185,6 +188,7 @@ impl ScreenConfig {
         Self {
             overlay_tab_plugins: config.resolved_overlay_tab_plugins().unwrap_or_default(),
             plugin_aliases: config.plugins.clone(),
+            plugin_text_sizes: config.plugin_text_sizes.clone(),
             terminal_theme: config.terminal_theme_config(options.theme.as_ref()),
             terminal_themes: config
                 .themes

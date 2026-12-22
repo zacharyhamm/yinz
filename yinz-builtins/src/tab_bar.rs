@@ -15,7 +15,7 @@ use yinz_plugin_sdk::{
         units::FractionalSeconds,
     },
     ui::{serialize_ribbon, serialize_text, text::width, Text},
-    Capabilities, Event, Host, Plugin, PluginCommand,
+    Actor, Capabilities, Event, Host, Plugin, PluginCommand,
 };
 
 use crate::{
@@ -217,8 +217,18 @@ pub struct TabBar {
     hint: Option<BTreeMap<usize, StyledText>>,
     /// Hint timers still to fire. Only the last one clears the hint.
     hint_timers: usize,
+    /// The highlighted target and the client that pointed at it last. Every client sees it.
     hovered: Option<Target>,
-    regions: Vec<Region>,
+    hovered_by: Viewer,
+    /// What each client was shown last. Clients can have bars of different widths.
+    regions: BTreeMap<Viewer, Vec<Region>>,
+}
+
+/// A client attachment: its ID and generation.
+type Viewer = (u32, Option<String>);
+
+fn viewer(actor: &Actor) -> Viewer {
+    (actor.id, actor.generation.clone())
 }
 
 impl Default for TabBar {
@@ -295,21 +305,33 @@ impl Plugin for TabBar {
         changed && !self.tabs.is_empty()
     }
 
-    fn render(&mut self, rows: usize, columns: usize, _: &mut Host<'_>) -> String {
+    fn render(&mut self, rows: usize, columns: usize, host: &mut Host<'_>) -> String {
+        let viewer = viewer(host.actor());
         let group_row = self.group_row_visible(rows);
         let mut frame = self.frame(group_row, columns);
+        let shown = self.regions.get(&viewer);
+        // A bar the pointer is not over can be too narrow for the target, or not drawn yet.
+        // That says nothing about the bar it is over.
         if let Some(target) = self.hovered
             && (self.mode.capabilities.arrow_fonts
-                || !frame
-                    .regions
-                    .iter()
-                    .any(|region| region.target == target && self.regions.contains(region)))
+                || (self.hovered_by == viewer
+                    && !frame.regions.iter().any(|region| {
+                        region.target == target && shown.is_some_and(|shown| shown.contains(region))
+                    })))
         {
             self.hovered = None;
             frame = self.frame(group_row, columns);
         }
-        self.regions = frame.regions;
+        self.regions.insert(viewer, frame.regions);
         frame.output
+    }
+
+    fn retire_client(&mut self, actor: Actor) {
+        let viewer = viewer(&actor);
+        self.regions.remove(&viewer);
+        if self.hovered_by == viewer {
+            self.hovered = None;
+        }
     }
 }
 
@@ -332,7 +354,8 @@ impl TabBar {
             hint: None,
             hint_timers: 0,
             hovered: None,
-            regions: vec![],
+            hovered_by: Viewer::default(),
+            regions: BTreeMap::new(),
         }
     }
 
@@ -419,12 +442,14 @@ impl TabBar {
 
     fn mouse(&mut self, mouse: Mouse, host: &mut Host<'_>) -> bool {
         let previous = self.hovered;
-        let at = |row: isize, column| self.target_at(row, column);
+        let viewer = viewer(host.actor());
+        let at = |row: isize, column| self.target_at(&viewer, row, column);
         match mouse {
             Mouse::Hover(row, column) => {
                 self.hovered = at(row, column).filter(|target| {
                     !self.mode.capabilities.arrow_fonts && *target != Target::HostSession
                 });
+                self.hovered_by = viewer;
                 return self.hovered != previous;
             },
             Mouse::LeftClick(row, column) => {
@@ -449,9 +474,10 @@ impl TabBar {
         self.hovered != previous
     }
 
-    fn target_at(&self, row: isize, column: usize) -> Option<Target> {
+    fn target_at(&self, viewer: &Viewer, row: isize, column: usize) -> Option<Target> {
         let row = usize::try_from(row).ok()?;
         self.regions
+            .get(viewer)?
             .iter()
             .find(|region| region.row == row && region.columns.contains(&column))
             .map(|region| region.target)

@@ -779,6 +779,18 @@ pub fn plugin_thread_main(
             PluginInstruction::Resize(pid, new_columns, new_rows) => {
                 plugin_bridge.resize_plugin(pid, new_columns, new_rows, shutdown_send.clone())?;
             },
+            PluginInstruction::ResizeClient {
+                plugin_id,
+                client_id,
+                size,
+            } => {
+                plugin_bridge.resize_client(
+                    plugin_id,
+                    client_id,
+                    size,
+                    Some(shutdown_send.clone()),
+                )?;
+            },
             PluginInstruction::ReserveClient(client_id, keybinds, mode) => {
                 plugin_bridge.reserve_client_with_settings(client_id, keybinds, mode);
             },

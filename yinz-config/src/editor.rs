@@ -640,6 +640,7 @@ fn to_kdl(node: &Node, depth: usize, parent: Option<&str>) -> Result<KdlNode, St
                 | "plugins"
                 | "load_plugins"
                 | "overlay_tab_plugins"
+                | "plugin_text_sizes"
                 | "hooks"
                 | "keybinds"
                 | "bind"
@@ -864,6 +865,7 @@ pub(crate) fn apply_with(
             "overlay_tab_plugins" => {
                 section.overlay_tab_plugins = config.overlay_tab_plugins.clone()
             },
+            "plugin_text_sizes" => section.plugin_text_sizes = config.plugin_text_sizes.clone(),
             "hooks" => section.hooks = config.hooks.clone(),
             "context_menu" => section.context_menu = config.context_menu.clone(),
             "env" => section.env = config.env.clone(),
@@ -963,6 +965,7 @@ pub(crate) fn apply_with(
                 result.background_plugins_cleared = parsed.background_plugins_cleared;
             },
             "overlay_tab_plugins" => result.overlay_tab_plugins = parsed.overlay_tab_plugins,
+            "plugin_text_sizes" => result.plugin_text_sizes = parsed.plugin_text_sizes,
             "hooks" => result.hooks = parsed.hooks,
             "context_menu" => result.context_menu = parsed.context_menu,
             "env" => result.env = parsed.env,
@@ -1670,6 +1673,7 @@ pub const SECTIONS: &[&str] = &[
     "plugins",
     "load_plugins",
     "overlay_tab_plugins",
+    "plugin_text_sizes",
     "hooks",
     "context_menu",
     "ui",
@@ -1718,6 +1722,13 @@ pub fn templates(config: &Config) -> Result<std::collections::BTreeMap<String, V
                     .keys()
                     .map(|name| node(name, vec![], vec![])),
             )
+            .collect(),
+    );
+    result.insert(
+        "plugin_text_sizes".into(),
+        std::iter::once("file:/path/to/plugin.kdl")
+            .chain(config.plugins.aliases.keys().map(String::as_str))
+            .map(|name| node(name, vec![Value::from("compact")], vec![]))
             .collect(),
     );
     result.insert(

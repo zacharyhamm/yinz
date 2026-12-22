@@ -130,9 +130,11 @@ pub trait PluginPaneControl {
     /// `client_id`'s instance rendered: its own loading indication, if any, is over.
     fn end_client_loading_indication(&mut self, client_id: ClientId);
     fn progress_animation_offset(&mut self);
+    /// Write the pane's own text, such as a loading indication or an error.
     fn handle_plugin_bytes(&mut self, client_id: ClientId, bytes: VteBytes) {
         self.handle_plugin_frame(client_id, bytes, None);
     }
+    /// Draw a frame the plugin rendered for this client.
     fn handle_plugin_frame(
         &mut self,
         client_id: ClientId,
@@ -615,7 +617,12 @@ pub trait Pane: TiledGridPane {
     fn cursor_coordinates(&self, client_id: Option<ClientId>) -> Option<(usize, usize, bool)>;
     /// Give `client`'s content its own logical columns and rows, independent of the content
     /// rect, or return it to that rect with `None`. Returns whether the size changed. Only
-    /// `Tab::sync_pane_grids` calls this: it derives the size in every render pass.
+    /// `Tab::sync_pane_grids` calls this: it derives the size in every render pass, and tells
+    /// the plugin host about every change. For each client a `None` follows the last `Some`,
+    /// before the pane forgets the client, so the host keeps no size for one that left.
+    ///
+    /// `None` crops a plugin's frame to what viewers of the content rect were already shown,
+    /// because no frame may follow. The pane's own text and grids with images are resized.
     fn set_client_grid_size(&mut self, _client: ClientId, _size: Option<(usize, usize)>) -> bool {
         false
     }

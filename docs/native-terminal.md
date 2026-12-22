@@ -1630,16 +1630,22 @@ row and column the pointer projects to, which can be outside the grid.
 #### Compact panes (#928)
 
 A window can show one pane with smaller text while its frame, the other panes and
-every other client stay as they are. No pane kind supports this yet: a shell, whose
-grid every viewer shares, needs pan first (#923), and plugins need per-client layout
-(#925). Until then no entry has flag 2, and the shortcut below zooms the window.
+every other client stay as they are. Plugin panes support this: the plugin renders
+each viewer at that viewer's own size (#925). A shell, whose grid every viewer
+shares, needs pan first (#923). Its entry has no flag 2, and the shortcut below zooms
+the window.
+
+**Defaults.** [`plugin_text_sizes`](PLUGINS.md#default-text-size) sets the size a
+plugin's panes start with. The screen matches entries by the identity the plugin host
+gives the plugin, so a pane becomes compact once that and the plugin directories are
+known.
 
 **Choosing.** `PaneTextSize` (Normal, Compact or Reset) applies to the pane the
 client has focused when the server reaches the message, in order with its keys and
 clicks. The server ignores it while the command palette or a permission modal has
 the keyboard, for floating and overlay panes, and for unsupported panes. The choice
 is kept per attachment and pane until the pane closes, the client resets it, or
-the attachment ends. The window keeps no copy.
+the attachment ends. Reset returns to the plugin's default. The window keeps no copy.
 
 Ctrl+Alt+Shift, or Command+Option, with minus, plus or zero sends Compact, Normal
 or Reset when the focused pane has flag 2. Otherwise the same keys zoom the window,
@@ -1653,16 +1659,28 @@ its content rectangle otherwise:
 - the client is connected to the pane's tab and has it on screen;
 - the client agreed to pane grids, reported measurements whose compact cell
   is smaller than its normal one, and has a known window size;
-- the client chose Compact and the pane supports it;
+- the pane supports it, and the client chose Compact, or made no choice and it is the
+  plugin's default;
 - the pane is tiled and its content is drawn (not suppressed, behind a fullscreen
   neighbour, a collapsed stack member or an inactive pane tab);
 - its content has no Kitty, placeholder or Sixel images;
+- it is not under the display cutout of the window, whose hidden columns are
+  measured in normal cells;
 - the window shows all of its content;
 - the window's grids fit the 524288 cell budget, in pane order.
 
 A state that ends a condition needs no reset of its own, only a render pass.
 Detaching and switching tabs run the same rule at once, because no later pass draws
 that tab for the client.
+
+**Plugin sizes.** The tab sends `PluginInstruction::ResizeClient` when a client's grid
+changes, and once with no size when it ends. The host renders each client at its own
+size and labels the frame with it. The pane drops a frame with another label, which a
+resize can leave in flight, and states the size again.
+
+**Departure.** When a viewer with a compact pane leaves, its watchers keep the visible
+part of an unshared plugin's last compact frame, because the plugin's instance leaves
+too. A shared plugin is drawn again for them at the normal size.
 
 **The frame.** The frame always has complete cells for the pane: the top left part
 of the compact grid that fits, without splitting a wide character. Other clients,

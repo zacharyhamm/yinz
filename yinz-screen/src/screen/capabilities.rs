@@ -449,14 +449,10 @@ impl Screen {
         Ok(())
     }
 
-    /// Whether a client can choose this pane's text size. No pane kind supports it yet: a
-    /// shell needs its own sizing and panning first, and a plugin a layout per client.
-    pub(super) fn supports_text_size(&self, _pane: PaneId) -> bool {
-        #[cfg(test)]
-        if self.core.compact_plugin_panes {
-            return matches!(_pane, PaneId::Plugin(_));
-        }
-        false
+    /// Whether a client can choose this pane's text size. The plugin host lays a plugin out
+    /// for each client. A shell has one size for all of them.
+    pub(super) fn supports_text_size(&self, pane: PaneId) -> bool {
+        matches!(pane, PaneId::Plugin(_))
     }
 
     /// Apply a window's text size choice to the pane it has focused now, like a key. The router
@@ -501,6 +497,7 @@ impl Screen {
     /// What decides each native client's pane grids in this frame, for every output it builds.
     /// A client that is missing here gets the normal grid in every pane.
     pub(super) fn pane_grid_inputs(&self) -> HashMap<ClientId, PaneGridInputs> {
+        let defaults = self.core.default_compact_panes();
         self.core
             .native_render_clients
             .iter()
@@ -516,6 +513,12 @@ impl Screen {
                         compact: state
                             .compact_panes()
                             .filter(|pane| self.supports_text_size(*pane))
+                            .chain(
+                                defaults
+                                    .iter()
+                                    .copied()
+                                    .filter(|pane| state.text_size(*pane).is_none()),
+                            )
                             .collect(),
                     },
                 ))

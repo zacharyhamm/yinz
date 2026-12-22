@@ -34,6 +34,12 @@ pub fn validate_selector(name: &str) -> Result<(), PluginsConfigError> {
     check_selector(name, true)
 }
 
+/// [`validate_selector`] by the text alone. The filesystem and the environment are not read, so
+/// the same text gets the same answer on every host.
+pub fn validate_selector_text(name: &str) -> Result<(), PluginsConfigError> {
+    check_selector(name, false)
+}
+
 fn check_selector(name: &str, resolve: bool) -> Result<(), PluginsConfigError> {
     if is_git_descriptor(name) {
         return git_location(name).map(|_| ());

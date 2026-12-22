@@ -77,16 +77,32 @@ impl Tab {
         client_id: ClientId,
         bytes: VteBytes,
     ) -> Result<()> {
-        self.handle_plugin_frame(pid, client_id, bytes, None)
+        let client_size = self
+            .get_pane_with_id(PaneId::Plugin(pid))
+            .and_then(|pane| pane.client_grid_size(client_id));
+        self.handle_plugin_frame(pid, client_id, bytes, None, client_size)
     }
 
+    /// Draw a frame that the plugin laid out for `client_size`, the client's own size, or for
+    /// the pane's with `None`. A frame for another client size is stale and is not drawn. The
+    /// host is told the current size again then: if it knows that size the right frame is on its
+    /// way, and otherwise it draws one.
     pub fn handle_plugin_frame(
         &mut self,
         pid: PluginId,
         client_id: ClientId,
         bytes: VteBytes,
         ribbon_arrows: Option<bool>,
+        client_size: Option<(usize, usize)>,
     ) -> Result<()> {
+        let Some(pane) = self.get_pane_with_id(PaneId::Plugin(pid)) else {
+            return Ok(());
+        };
+        let wanted = pane.client_grid_size(client_id);
+        if wanted != client_size {
+            self.send_client_size(pid, client_id, wanted);
+            return Ok(());
+        }
         if let Some(control) = self
             .get_pane_with_id_mut(PaneId::Plugin(pid))
             .and_then(|pane| pane.plugin_control_mut())

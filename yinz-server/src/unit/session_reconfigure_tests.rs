@@ -961,6 +961,45 @@ fn unsaved_background_aliases_survive_attachment_and_staged_reconfiguration() {
     }
 }
 
+/// The session's background aliases replace a client's own, which can leave two of its entries
+/// for one plugin. A live update must still be able to carry that configuration.
+#[test]
+fn plugin_text_sizes_that_conflict_through_a_shared_alias_survive_the_update_inventory() {
+    use yinz_config::{config::PluginTextSize, kdl::plugin_text_sizes::resolve};
+    let parse = |text: &str| Config::from_kdl(text, None).unwrap();
+    let mut configuration = SessionConfiguration::default();
+    configuration.set_saved_configuration(Config::default());
+    configuration.set_client_runtime_configuration(CLIENT, Config::default());
+    configuration
+        .reconfigure_runtime_config(
+            &CLIENT,
+            "plugins { panel location=\"yinz:compact-bar\"; }\nload_plugins { panel; }".into(),
+            None,
+            None,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
+    let attached = parse(
+        r#"plugins { panel location="yinz:strider"; }
+        plugin_text_sizes { panel "compact"; "yinz:compact-bar" "normal"; }"#,
+    );
+    let resolved = |config: &Config| resolve(&config.plugin_text_sizes, &config.plugins, []);
+    assert!(resolved(&attached).warnings.is_empty());
+    let other = ClientId::new(2);
+    configuration.set_client_runtime_configuration(other, attached.clone());
+
+    let carried = configuration.get_client_configuration(&other);
+    let conflict = resolved(&carried);
+    assert_eq!(conflict.warnings.len(), 1);
+    assert_eq!(
+        conflict.sizes.into_values().collect::<Vec<_>>(),
+        [PluginTextSize::Normal]
+    );
+    let decoded = parse(&carried.to_string(false).unwrap());
+    assert_eq!(decoded.plugin_text_sizes, attached.plugin_text_sizes);
+    assert_eq!(resolved(&decoded), resolved(&carried));
+}
+
 #[test]
 fn background_aliases_keep_overrides_when_rebinding_and_reset_on_saved_replacement() {
     let saved = Config::from_kdl(

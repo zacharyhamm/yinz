@@ -191,6 +191,7 @@ fn plugin_cursor_show_move_and_hide_render_without_session_reports() {
             client_id,
             bytes: b"workflow".to_vec(),
             ribbon_arrows: None,
+            client_size: None,
         }]))
         .unwrap();
 
