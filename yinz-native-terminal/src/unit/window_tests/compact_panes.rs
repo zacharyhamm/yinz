@@ -212,7 +212,7 @@ impl Fixture {
         self.assert_retained(text);
         assert!(self
             .app
-            .refresh_pane_surfaces(None, Instant::now())
+            .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now())
             .is_empty());
         point_at(&mut self.app, 2, 12);
         assert!(matches!(self.app.pointer_target(), PointerTarget::Base(..)));
@@ -409,7 +409,10 @@ fn compact_pane_leaves_only_its_selected_text_when_its_grid_ends() {
     for (name, end) in ends {
         for held in [false, true] {
             let mut fixture = Fixture::new();
-            let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+            let areas =
+                fixture
+                    .app
+                    .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
             assert_eq!(areas.len(), 1, "{name}");
             assert!(fixture.app.cursor_surface().is_some(), "{name}");
             fixture.select((0, 0), (0, 3));
@@ -467,7 +470,7 @@ fn compact_pane_selection_keeps_its_text_when_its_glyphs_are_unusable() {
     assert_eq!(fixture.app.state.pane_surfaces().len(), 1);
     assert!(fixture
         .app
-        .refresh_pane_surfaces(None, Instant::now())
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now())
         .is_empty());
     fixture.assert_frame_only(Some("cccc"));
 }
@@ -486,7 +489,9 @@ fn compact_pane_selection_is_copied_after_a_zoom_and_a_new_grid() {
     // The new grid shows the same text, which is not highlighted again.
     fixture.measure_again();
     fixture.surface();
-    fixture.app.refresh_pane_surfaces(None, Instant::now());
+    fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
     fixture.assert_retained(Some("cab界"));
 
     sent(&mut fixture);
@@ -582,7 +587,9 @@ fn compact_pane_returns_with_grids_for_the_new_measurements() {
     assert!(fixture.app.state.pane_surfaces().is_empty());
     fixture.measure_again();
     assert_ne!(fixture.surface(), old);
-    let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+    let areas = fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
     let pass = fixture.app.pane_pass(&areas, (0, 0), (0, 0), None).unwrap();
     assert_eq!(pass.layers[0].rows.len(), fixture.size().1);
 }
@@ -606,7 +613,10 @@ fn compact_pane_layer_covers_the_content_below_its_header() {
             fixture.grids.panes.push(PaneGrid::default());
         }
         fixture.frame();
-        let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+        let areas =
+            fixture
+                .app
+                .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
         let pass = fixture.app.pane_pass(&areas, (0, 0), (0, 0), None).unwrap();
         let layer = &pass.layers[0];
         let (width, height) = fixture.grids.metrics.normal;
@@ -741,7 +751,10 @@ fn compact_tab_bar_takes_the_pointer_over_its_whole_height() {
         fixture.frame();
         let id = fixture.surface();
         // The first refresh makes the glyphs that say where the rows go.
-        let areas = fixture.app.refresh_pane_surfaces(None, Instant::now());
+        let areas =
+            fixture
+                .app
+                .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
         let origin = fixture.app.content_origin((0, 0));
         let pass = fixture
             .app
@@ -826,7 +839,9 @@ fn compact_tab_bar_at_the_bottom_takes_the_pointer_below_it() {
         fixture.grids.panes[PANE].cursor = None;
         fixture.frame();
         let id = fixture.surface();
-        fixture.app.refresh_pane_surfaces(None, Instant::now());
+        fixture
+            .app
+            .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
         let last = fixture.size().1 - 1;
         let bottom = i32::from(rows * fixture.grids.metrics.normal.1);
         for y in [bottom - 1, bottom, bottom + 3, bottom + 200] {

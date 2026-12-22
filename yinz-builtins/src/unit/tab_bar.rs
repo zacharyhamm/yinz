@@ -268,6 +268,26 @@ const NEW_TAB: PluginCommand = PluginCommand::NewTab {
     cwd: None,
 };
 
+/// A frame without its button marks, which change neither text nor colors.
+fn unmarked(frame: &str) -> String {
+    let mut pieces = frame.split("\x1b[=");
+    let mut plain = pieces.next().unwrap_or_default().to_owned();
+    for piece in pieces {
+        plain.push_str(piece.split_once('m').unwrap().1);
+    }
+    plain
+}
+
+/// The mark and text of each marked face in a row.
+fn faces(row: &str) -> Vec<(&str, String)> {
+    row.split("\x1b[=")
+        .skip(1)
+        .map(|piece| piece.split_once('m').unwrap())
+        .filter(|(mark, _)| *mark != "0")
+        .map(|(mark, face)| (mark, yinz_plugin_sdk::types::text::sanitize(face)))
+        .collect()
+}
+
 // Fingerprints of the raw ANSI frames before cutout support.
 fn fingerprint(frame: &str) -> u64 {
     frame.bytes().fold(0xcbf29ce484222325, |hash, byte| {
@@ -309,7 +329,7 @@ fn tab_bar_flows_its_parts_around_a_top_row_cutout() {
     );
     bar.hint(4, "HINT");
     let original = bar.raw(1, 100);
-    assert_eq!(fingerprint(&original), 17995623865387972878);
+    assert_eq!(fingerprint(&unmarked(&original)), 17995623865387972878);
     assert_eq!(bar.render(1, 100)[0].find("HINT"), Some(95));
     bar.mode(&cutout(30, 50));
     let row = &bar.render(1, 100)[0];
@@ -375,7 +395,7 @@ fn top_row_cutout_applies_to_groups_only() {
         grouped(tab(1, "second", false), 1, "Other"),
     ]);
     let original = bar.raw(2, 100);
-    assert_eq!(fingerprint(&original), 6152978277530256148);
+    assert_eq!(fingerprint(&unmarked(&original)), 6152978277530256148);
     bar.mode(&cutout(12, 30));
     let rows = bar.render(2, 100);
     assert!(rows[0][12..30].trim().is_empty());
@@ -1562,14 +1582,14 @@ fn plain_swap_frame_bytes() {
             m.keybinds = swap_keybinds();
         }
         bar.mode(&m);
-        assert_eq!(bar.raw(rows, 100), expected);
+        assert_eq!(unmarked(&bar.raw(rows, 100)), expected);
         m.top_cutout = Some(CutoutColumns {
             start: 99,
             end: 110,
             rows: 1,
         });
         bar.mode(&m);
-        assert_eq!(bar.raw(rows, 100), expected);
+        assert_eq!(unmarked(&bar.raw(rows, 100)), expected);
         m.top_cutout = Some(CutoutColumns {
             start: 30,
             end: 50,
@@ -1579,7 +1599,72 @@ fn plain_swap_frame_bytes() {
         assert!(bar.raw(rows, 100).contains("\x1bPyribbon;"));
         m.top_cutout = None;
         bar.mode(&m);
-        assert_eq!(bar.raw(rows, 100), expected);
+        assert_eq!(unmarked(&bar.raw(rows, 100)), expected);
+    }
+}
+
+#[test]
+fn tabs_are_marked_as_buttons_without_their_right_arrows() {
+    let mut bar = Bar::new();
+    bar.mode(&mode(false));
+    bar.tabs(&[
+        grouped(tab(0, "one", false), 0, "G"),
+        grouped(tab(1, "two", true), 0, "G"),
+        grouped(tab(2, "other", false), 1, "H"),
+    ]);
+    let marked = |marks: &[(&'static str, &str)]| -> Vec<_> {
+        marks
+            .iter()
+            .map(|(mark, face)| (*mark, format!("{}{face}", edge(&mode(false)))))
+            .collect()
+    };
+    let frame = bar.raw(2, 60);
+    let rows: Vec<_> = frame.split("\r\n").collect();
+    assert_eq!(
+        faces(rows[0]),
+        marked(&[("2;0", " G "), ("1;0", " H "), ("1;0", " + ")])
+    );
+    assert_eq!(
+        faces(rows[1]),
+        marked(&[("1;0", " one "), ("2;0", " two "), ("1;0", " + ")])
+    );
+
+    // A dimmed session does not show which tab is active.
+    let mut dimmed = mode(false);
+    dimmed.session_dimmed = Some(true);
+    bar.mode(&dimmed);
+    assert!(!bar.raw(2, 60).contains("\x1b[=2"));
+
+    // A cut tile is a face too, and still ends its mark.
+    let mut bar = Bar::new();
+    bar.mode(&mode(false));
+    bar.tabs(&[tab(0, "a-long-name", true)]);
+    for columns in 1..12 {
+        let frame = bar.raw(1, columns);
+        assert_eq!(
+            frame.matches("\x1b[=2;0m").count() + frame.matches("\x1b[=1;0m").count(),
+            frame.matches("\x1b[=0m").count(),
+            "{columns}: {frame:?}"
+        );
+    }
+}
+
+#[test]
+fn tall_tabs_beside_a_cutout_are_one_button() {
+    let mut bar = Bar::new();
+    bar.mode(&tall_cutout(30, 50, 3));
+    bar.tabs(&[tab(0, "one", true), tab(1, "two", false)]);
+    let frame = bar.raw(3, 80);
+    let rows: Vec<_> = frame.split("\r\n").collect();
+    assert_eq!(rows.len(), 3);
+    for (index, row) in rows.iter().enumerate() {
+        let marks: Vec<_> = faces(row).into_iter().map(|(mark, _)| mark).collect();
+        let expected = if index == 0 {
+            ["2;0", "1;0", "1;0"]
+        } else {
+            ["2;1", "1;1", "1;1"]
+        };
+        assert_eq!(marks, expected, "row {index}");
     }
 }
 

@@ -15,6 +15,7 @@ use yinz_types::data::PaletteColor;
 use yinz_types::multiplayer::ColorSlot;
 use yinz_types::pane_size::{Offset, PaneGeom, Viewport};
 use yinz_types::position::Position;
+use yinz_types::structured_render::ButtonCell;
 use yinz_types::style::Style;
 
 use std::iter::repeat_n;
@@ -382,8 +383,14 @@ impl PaneFrame {
         }
         let colors = self.title_colors();
         let foreground = self.title_foreground().unwrap_or(colors.base);
+        // The whole row is one raised button. A floating pane's title can touch a tiled one's.
+        let button = ButtonCell {
+            alternate: self.is_floating,
+            ..Default::default()
+        };
         for character in characters {
             character.styles.update(|styles| {
+                styles.button = Some(button);
                 // Multiplayer cursor swatches carry an explicit background of their own.
                 let uses_ribbon_background =
                     styles.background.is_none() || styles.background == Some(AnsiCode::Reset);

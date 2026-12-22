@@ -136,6 +136,9 @@ pub struct TerminalConfig {
     /// [`MIN_SCROLL_ANIMATION_MS`]`..=`[`MAX_SCROLL_ANIMATION_MS`]. Unset means
     /// [`DEFAULT_SCROLL_ANIMATION_MS`], see [`TerminalConfig::scroll_animation_duration_ms`].
     pub scroll_animation_duration: Option<u16>,
+    /// Whether tabs, key hints and pane titles look like raised buttons; unset means true,
+    /// see [`TerminalConfig::button_depth_enabled`].
+    pub button_depth: Option<bool>,
     pub open_links: Option<bool>,
     pub middle_click_paste: Option<bool>,
     /// Serves copies from a separate Linux clipboard publisher process instead of the
@@ -227,6 +230,11 @@ impl TerminalConfig {
     /// Whether reported scrollback scrolls animate; unset means true.
     pub fn smooth_scrolling_enabled(&self) -> bool {
         self.smooth_scrolling.unwrap_or(true)
+    }
+
+    /// Whether buttons get light and dark edges; unset means true.
+    pub fn button_depth_enabled(&self) -> bool {
+        self.button_depth.unwrap_or(true)
     }
 
     /// The scroll animation length in milliseconds; unset means

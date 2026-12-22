@@ -10,6 +10,8 @@ use std::collections::VecDeque;
 use vte::{Params, ParamsIter};
 use yinz_runtime::consts::VERSION;
 use yinz_runtime::shared::version_number;
+use yinz_types::structured_render::ButtonCell;
+use yinz_types::ui_components::{BUTTON_MARK_END, BUTTON_MARK_PRESSED, BUTTON_MARK_RAISED};
 
 /// The next CSI parameter, or `default` when it is missing or 0: the rule most CSI sequences
 /// read their numeric parameters by.
@@ -22,6 +24,34 @@ fn next_param_or(params_iter: &mut ParamsIter<'_>, default: u16) -> usize {
 }
 
 impl Grid {
+    /// Marks the text after the cursor as part of a button, or ends the mark. See
+    /// [`yinz_types::ui_components::mark_button`].
+    fn mark_button(&mut self, params: &mut ParamsIter<'_>) {
+        let pressed = match next_param_or(params, BUTTON_MARK_END) as u16 {
+            BUTTON_MARK_RAISED => Some(false),
+            BUTTON_MARK_PRESSED => Some(true),
+            _ => None,
+        };
+        let joined = next_param_or(params, 0) == 1;
+        let button = pressed.map(|pressed| {
+            // A button that touches this one must not look like a part of it.
+            let left = self
+                .cursor
+                .x
+                .checked_sub(1)
+                .and_then(|x| self.get_character_at(x, self.cursor.y))
+                .and_then(|character| character.styles.button);
+            ButtonCell {
+                pressed,
+                alternate: left.is_some_and(|left| !left.alternate),
+                joined,
+            }
+        });
+        self.cursor
+            .pending_styles
+            .update(|styles| styles.button = button);
+    }
+
     pub(super) fn dispatch_csi(
         &mut self,
         params: &Params,
@@ -36,6 +66,8 @@ impl Grid {
                     self.cursor
                         .pending_styles
                         .update(|styles| styles.add_style_from_ansi_params(&mut params_iter))
+                } else if intermediates == b"=" {
+                    self.mark_button(&mut params_iter);
                 }
             },
             'C' | 'a' => {

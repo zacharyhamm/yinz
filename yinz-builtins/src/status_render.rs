@@ -12,6 +12,7 @@ use yinz_plugin_sdk::{
         graphemes::{cluster_width, clusters, strip_control_characters},
         input::actions::Action,
         text::{ansi_len, sanitize},
+        ui_components::mark_button,
     },
     ui::{serialize_ribbon, serialize_text, Text},
 };
@@ -446,9 +447,10 @@ impl Bar<'_> {
                 ),
                 _ => base(&format!(" {label} ")),
             };
+            let face = format!("{}{body}", paint_ansi(self.arrow, outer, bg, ""));
             format!(
-                "{}{body}{}",
-                paint_ansi(self.arrow, outer, bg, ""),
+                "{}{}",
+                mark_button(&face, selected, false),
                 paint_ansi(self.arrow, bg, outer, "")
             )
         } else {
@@ -531,6 +533,7 @@ impl Bar<'_> {
             };
             line.add(paint(&text, Some(ribbon.base), bg, attrs));
         }
+        line.ansi = mark_button(&line.ansi, style == TileStyle::Selected, false);
         line.add(paint(
             self.arrow,
             bg,

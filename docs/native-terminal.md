@@ -206,6 +206,7 @@ terminal {
     cursor_trail true
     cursor_unfocused_hollow true
     smooth_scrolling true
+    button_depth true
     scroll_animation_duration 100
     startup_mode "remember"
     macos_option_as_alt "none"
@@ -736,10 +737,10 @@ side's own key. Before this change, unsaved padding was accepted but never
 reached native windows, which read padding only from files.
 `cursor_unfocused_hollow` also requires `--write` or a saved edit. It is compared
 with the session's effective saved files, where omission means `true`, so an
-explicit `true` against an unset saved value is equivalent. `smooth_scrolling`
-and `scroll_animation_duration` work the same way: each requires `--write` or a
-saved edit and is compared with the effective saved files, where omission means
-`true` and 100 milliseconds respectively. An invalid fragment, with or without `--write`, is refused with
+explicit `true` against an unset saved value is equivalent. `smooth_scrolling`,
+`button_depth` and `scroll_animation_duration` work the same way: each requires
+`--write` or a saved edit and is compared with the effective saved files, where
+omission means `true`, `true` and 100 milliseconds respectively. An invalid fragment, with or without `--write`, is refused with
 the same per-entry message as file validation, such as the `"ss1"` error above; it
 names the entry rather than drawing the source pointer that `yinz setup --check`
 shows. For example, disable and then restore ligatures:
@@ -1076,6 +1077,19 @@ jumps immediately. A full repaint, a clear, a geometry change, a frame error, a
 session switch, a font or cell metric change, and a reload that changes either
 setting cancel running slides. Headless capture applies the same frames but
 never draws. Touchpad momentum is not provided.
+
+`button_depth` takes a plain boolean, `true` by default. The server marks the cells
+of tabs, tab groups, key hints, other ribbons, command palette buttons and, with
+`pane_frame_style "titles"`, pane titles. The window draws a light edge at the top
+and left of each button and a dark one at the bottom and right, or the reverse for
+a selected button, which looks pressed in. Pane titles are always raised. The
+shades come from each button's own color, by the rules of Tk's 3D borders. Where a
+button ends in an arrow, the arrow stays and that side gets no edge. A tab that
+takes several rows beside a notch is one button, and the edges follow the rows
+where the window spaces or crops them. `false` draws buttons flat. A reload that
+changes the setting rebuilds rows only, without font or geometry work. The mark is
+three bits of a cell's attributes, needs no negotiated feature, and is ignored by
+older windows. ANSI clients never receive it.
 
 Issue #115 observations (2026-11-24): this worktree's debug binary ran in
 bounded foreground headless Sway 1.12 sessions (GLES2 renderer) on a

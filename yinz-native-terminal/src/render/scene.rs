@@ -20,6 +20,7 @@ use crate::render::cursor_trail::CursorSnapshot;
 use crate::text::font::{CellMetrics, FaceStyle, FontId};
 use yinz_types::input::native_terminal::OpacityMode;
 
+mod bevel;
 mod decorations;
 mod glyphs;
 mod images;
@@ -33,7 +34,10 @@ use glyphs::{push_glyphs, spill_room};
 use runs::{next_run, push_run, run_key, ShapedRun};
 use units::{mark_units, push_unit, UnitCols};
 
+pub(crate) use bevel::has_buttons;
+pub use bevel::{placed_edges, row_places, RowPlace};
 pub use images::{image_area, images_of, resident_images};
+use margins::row_span;
 pub use margins::{band_rects, keep_below, padding_rects, Margins};
 
 const OPAQUE: Srgb = [255, 255, 255];
@@ -811,9 +815,16 @@ pub struct RowContext<'a> {
     held_out: &'a [HeldOut],
     only: Option<&'a HeldOut>,
     selection: Option<&'a Selection>,
+    /// Whether buttons get edges, and the rows whose colours cover more or less than their cells.
+    buttons: Option<&'a [RowPlace]>,
 }
 
 impl<'a> RowContext<'a> {
+    pub fn with_buttons(mut self, buttons: Option<&'a [RowPlace]>) -> Self {
+        self.buttons = buttons;
+        self
+    }
+
     pub fn with_held_out(mut self, held_out: &'a [HeldOut]) -> Self {
         self.held_out = held_out;
         self
@@ -926,6 +937,7 @@ impl<'a> RowContext<'a> {
             held_out: &[],
             only: None,
             selection: None,
+            buttons: None,
         }
     }
 
@@ -1224,6 +1236,7 @@ pub(crate) fn build_row_with_underlines(
             );
         }
     }
+    bevel::push_row_edges(out, context, row_paints, row);
 }
 
 /// Whether a cell's background stands for the window's own default background,

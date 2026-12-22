@@ -117,6 +117,17 @@ impl WasmReference {
     }
 }
 
+/// The cells without their button marks, which the recorded frames predate and terminals do not
+/// show.
+pub(crate) fn without_buttons(
+    mut lines: Vec<Vec<TerminalCharacter>>,
+) -> Vec<Vec<TerminalCharacter>> {
+    for cell in lines.iter_mut().flatten() {
+        cell.styles.update(|styles| styles.button = None);
+    }
+    lines
+}
+
 /// The terminal cells, with styles, that a pane of this size shows for a rendered frame.
 pub(crate) fn cells(
     frame: &str,
@@ -144,7 +155,7 @@ pub(crate) fn cells(
         &mut grid,
         frame.replace("\n\r", "\n").replace('\n', "\n\r").as_bytes(),
     );
-    grid.as_character_lines()
+    without_buttons(grid.as_character_lines())
 }
 
 pub(crate) fn assert_same_cells(

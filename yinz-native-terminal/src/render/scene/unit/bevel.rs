@@ -1,0 +1,288 @@
+use super::*;
+use crate::render::atlas::GlyphCache;
+use crate::render::retained::RetainedScene;
+use crate::render::scene::test_helpers::build;
+use crate::render::scene::tests::cache;
+use crate::render::scene::{BlinkPhase, CursorOptions, SceneInputs};
+use crate::testing::painter::Painter;
+use yinz_types::structured_render::{ButtonCell, WireCell, WireColor};
+
+const FACE: Srgb = [100, 120, 140];
+const RAISED: ButtonCell = ButtonCell {
+    pressed: false,
+    alternate: false,
+    joined: false,
+};
+const PRESSED: ButtonCell = ButtonCell {
+    pressed: true,
+    ..RAISED
+};
+const NEXT: ButtonCell = ButtonCell {
+    alternate: true,
+    ..RAISED
+};
+const JOINED: ButtonCell = ButtonCell {
+    joined: true,
+    ..RAISED
+};
+
+fn face(mark: ButtonCell) -> impl Fn(&mut WireCell) {
+    move |cell| {
+        cell.bg = WireColor::Rgb(FACE[0], FACE[1], FACE[2]).pack();
+        cell.attrs |= mark.attrs();
+    }
+}
+
+fn metrics() -> CellMetrics {
+    cache().metrics()
+}
+
+/// The edges of placed rows, or of whole cells without places.
+fn edges(state: &TerminalState, places: Option<Vec<RowPlace>>) -> Vec<Rect> {
+    let metrics = metrics();
+    let whole = || {
+        let height = metrics.height as i32;
+        let rows = state.size().rows;
+        row_places(
+            0..rows,
+            0,
+            (metrics.height, 0),
+            0..rows as i32 * height,
+            (0, 0),
+        )
+    };
+    placed_edges(
+        state,
+        &Paints::default(),
+        metrics,
+        &places.unwrap_or_else(whole),
+    )
+}
+
+fn rect(x: i32, y: i32, width: u32, height: u32, color: Srgb) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+        color,
+    }
+}
+
+/// The four edges of a button over these pixels: top, left, bottom and right.
+fn frame(x: i32, y: i32, width: u32, height: u32, (upper, lower): (Srgb, Srgb)) -> [Rect; 4] {
+    let stroke = metrics().stroke;
+    let (right, bottom) = (x + (width - stroke) as i32, y + (height - stroke) as i32);
+    [
+        rect(x, y, width, stroke, upper),
+        rect(x, y, stroke, height, upper),
+        rect(x, bottom, width, stroke, lower),
+        rect(right, y, stroke, height, lower),
+    ]
+}
+
+fn assert_same(mut actual: Vec<Rect>, mut expected: Vec<Rect>) {
+    let key = |rect: &Rect| (rect.y, rect.x, rect.width, rect.height);
+    actual.sort_by_key(key);
+    expected.sort_by_key(key);
+    assert_eq!(actual, expected);
+}
+
+fn refresh(scene: &mut RetainedScene, state: &TerminalState, cache: &mut GlyphCache) {
+    scene.refresh(
+        SceneInputs {
+            state,
+            phase: BlinkPhase::On,
+            paints: &Paints::default(),
+            cursor: CursorOptions::default(),
+            hovered_link: None,
+            preedit: None,
+        },
+        cache,
+    );
+}
+
+#[test]
+fn shades_stand_out_from_every_face() {
+    assert_eq!(shades(FACE), ([177, 187, 197], [60, 72, 84]));
+    // Both shades of black are lighter, and both of white darker.
+    assert_eq!(shades([0; 3]), ([127; 3], [63; 3]));
+    assert_eq!(shades([255; 3]), ([229; 3], [153; 3]));
+    for level in 0..=255u8 {
+        let (light, dark) = shades([level; 3]);
+        assert!(light[0] > dark[0], "{level}");
+        assert!(light[0].abs_diff(level) >= 10, "{level}: {light:?}");
+        assert!(dark[0].abs_diff(level) >= 10, "{level}: {dark:?}");
+    }
+}
+
+#[test]
+fn raised_and_pressed_buttons_have_opposite_edges() {
+    let CellMetrics { width, height, .. } = metrics();
+    let (light, dark) = shades(FACE);
+    for (mark, colors) in [(RAISED, (light, dark)), (PRESSED, (dark, light))] {
+        let state = Painter::state(1, 8, |painter| painter.styled(0, 2, " ab ", face(mark)));
+        let button = frame(2 * width as i32, 0, 4 * width, height, colors);
+        assert_same(edges(&state, None), button.to_vec());
+    }
+}
+
+#[test]
+fn touching_buttons_keep_their_own_edges() {
+    let CellMetrics { width, height, .. } = metrics();
+    let state = Painter::state(1, 6, |painter| {
+        painter.styled(0, 0, "abc", face(RAISED));
+        painter.styled(0, 3, "def", face(NEXT));
+    });
+    let edges = edges(&state, None);
+    let stroke = metrics().stroke;
+    let (light, dark) = shades(FACE);
+    let between = 3 * width as i32;
+    assert!(edges.contains(&rect(between - stroke as i32, 0, stroke, height, dark)));
+    assert!(edges.contains(&rect(between, 0, stroke, height, light)));
+}
+
+#[test]
+fn an_arrow_replaces_the_edge_on_its_side() {
+    let CellMetrics {
+        width,
+        height,
+        stroke,
+        ..
+    } = metrics();
+    let state = Painter::state(1, 8, |painter| {
+        painter.styled(0, 1, "\u{e0b0} a ", face(RAISED));
+        painter.text(0, 5, "\u{e0b0}");
+    });
+    let (light, dark) = shades(FACE);
+    let (x, bottom) = (width as i32, (height - stroke) as i32);
+    assert_same(
+        edges(&state, None),
+        vec![
+            rect(x, 0, 4 * width, stroke, light),
+            rect(x, bottom, 4 * width, stroke, dark),
+        ],
+    );
+}
+
+#[test]
+fn joined_rows_are_one_button_where_the_window_places_them() {
+    let CellMetrics {
+        width,
+        height,
+        stroke,
+        ..
+    } = metrics();
+    let state = Painter::state(3, 4, |painter| {
+        painter.styled(0, 0, "ab", face(RAISED));
+        painter.styled(1, 0, "cd", face(JOINED));
+        // A button right below is another one.
+        painter.styled(2, 0, "ef", face(RAISED));
+    });
+    let (light, dark) = shades(FACE);
+    // Rows 4 pixels closer than cells, in a strip that is 3 pixels higher on both sides.
+    let pitch = height - 4;
+    let end = 3 + 2 * pitch as i32 + 3;
+    let places = row_places(0..2, 3, (pitch, 2), 0..end, (5, 7));
+    assert_eq!(
+        (places[0].cell, places[0].span.clone()),
+        (1, 0..3 + pitch as i32)
+    );
+    assert_eq!(
+        (places[1].cell, places[1].span.clone()),
+        (1 + pitch as i32, 3 + pitch as i32..end)
+    );
+    let middle = 3 + pitch;
+    let right = (2 * width - stroke) as i32;
+    assert_same(
+        edges(&state, Some(places)),
+        vec![
+            rect(-5, 0, 2 * width + 5, stroke, light),
+            rect(-5, 0, stroke, middle, light),
+            rect(right, 0, stroke, middle, dark),
+            rect(-5, middle as i32, stroke, end as u32 - middle, light),
+            rect(right, middle as i32, stroke, end as u32 - middle, dark),
+            rect(-5, end - stroke as i32, 2 * width + 5, stroke, dark),
+        ],
+    );
+}
+
+#[test]
+fn a_scene_draws_edges_only_if_asked_and_where_its_rows_are_placed() {
+    let mut cache = cache();
+    let state = Painter::state(2, 6, |painter| {
+        painter.styled(0, 0, " tab ", face(RAISED));
+    });
+    let mut scene = RetainedScene::new();
+    refresh(&mut scene, &state, &mut cache);
+    let flat = build(&state, &mut cache);
+    assert_eq!(scene.flatten(), flat);
+
+    scene.set_buttons(Some(vec![]));
+    refresh(&mut scene, &state, &mut cache);
+    let bevelled = scene.flatten();
+    assert_eq!(bevelled.glyphs, flat.glyphs);
+    assert_eq!(bevelled.rects[..flat.rects.len()], flat.rects);
+    assert_same(
+        bevelled.rects[flat.rects.len()..].to_vec(),
+        edges(&state, None),
+    );
+
+    // Edges that the window crops cells to are inside them, relative to the row's own cells.
+    let CellMetrics {
+        width,
+        height,
+        stroke,
+        ..
+    } = metrics();
+    let colors = shades(FACE);
+    let cropped = row_places(0..1, 10, (height - 4, 2), 10..6 + height as i32, (0, 0));
+    scene.set_buttons(Some(cropped));
+    refresh(&mut scene, &state, &mut cache);
+    assert!(!scene.rebuilt_everything());
+    assert_eq!(scene.rebuilt_rows(), [0]);
+    assert_same(
+        scene.flatten().rects[flat.rects.len()..].to_vec(),
+        frame(0, 2, 5 * width, height - 4, colors).to_vec(),
+    );
+
+    // Edges beyond the cells are not the row's to draw, because it is drawn in the grid too.
+    let stretched = row_places(0..1, 10, (height, 0), 4..height as i32 + 20, (3, 3));
+    scene.set_buttons(Some(stretched));
+    refresh(&mut scene, &state, &mut cache);
+    let right = (5 * width - stroke) as i32;
+    assert_same(
+        scene.flatten().rects[flat.rects.len()..].to_vec(),
+        vec![rect(right, 0, stroke, height, colors.1)],
+    );
+
+    scene.set_buttons(None);
+    refresh(&mut scene, &state, &mut cache);
+    assert_eq!(scene.flatten(), flat);
+}
+
+#[test]
+fn a_changed_row_updates_the_bottom_edge_above_it() {
+    let mut cache = cache();
+    let mut state = Painter::state(4, 4, |painter| {
+        painter.styled(1, 0, "ab", face(RAISED));
+    });
+    let mut scene = RetainedScene::new();
+    scene.set_buttons(Some(vec![]));
+    refresh(&mut scene, &state, &mut cache);
+    Painter::apply(&mut state, |painter| {
+        painter.styled(2, 0, "cd", face(JOINED));
+    });
+    scene.mark_row(2);
+    refresh(&mut scene, &state, &mut cache);
+    assert_eq!(scene.rebuilt_rows(), [1, 2]);
+    let mut whole = RetainedScene::new();
+    whole.set_buttons(Some(vec![]));
+    refresh(&mut whole, &state, &mut cache);
+    assert_eq!(scene.flatten(), whole.flatten());
+
+    // Rows without buttons above stay as they are.
+    scene.mark_row(1);
+    refresh(&mut scene, &state, &mut cache);
+    assert_eq!(scene.rebuilt_rows(), [1]);
+}

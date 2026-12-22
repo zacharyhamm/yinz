@@ -256,6 +256,11 @@ fn write_changed_styles(
     vte_output: &mut String,
 ) -> Result<()> {
     let err_context = "failed to format changed styles to VTE string";
+    // An ANSI terminal has no use for buttons, and a change of them alone must write nothing.
+    let current_character_styles = CharacterStyles {
+        button: None,
+        ..current_character_styles
+    };
 
     if let Some(new_styles) =
         character_styles.update_and_return_diff(&current_character_styles, chunk_changed_colors)

@@ -2580,7 +2580,7 @@ pub enum CliAction {
     /// Changing effective native terminal cell_width,
     /// line_height, baseline_offset, underline_offset, underline_thickness,
     /// cursor_trail, cursor_unfocused_hollow, smooth_scrolling, scroll_animation_duration,
-    /// ligatures/font_ligatures, font_features, padding
+    /// button_depth, ligatures/font_ligatures, font_features, padding
     /// (padding, padding_top, padding_right, padding_bottom, padding_left), padding_balance,
     /// padding_color, notch_mode, notch_width, notch_height, minimum_contrast, opacity, opacity_mode
     /// or blur requires --write or editing the saved
@@ -2600,7 +2600,7 @@ pub enum CliAction {
         /// effective native cell_width, line_height,
         /// baseline_offset, underline_offset, underline_thickness, cursor_trail,
         /// cursor_unfocused_hollow, smooth_scrolling, scroll_animation_duration,
-        /// ligatures/font_ligatures, font_features, padding (padding,
+        /// button_depth, ligatures/font_ligatures, font_features, padding (padding,
         /// padding_top, padding_right, padding_bottom, padding_left), padding_balance,
         /// padding_color, notch_mode, notch_width, notch_height, minimum_contrast, opacity,
         /// opacity_mode or blur changes. Writes the session's managed drop-in.

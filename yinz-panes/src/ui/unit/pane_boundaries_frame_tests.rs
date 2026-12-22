@@ -1,5 +1,6 @@
 use super::*;
 use yinz_types::pane_size::{Offset, Viewport};
+use yinz_types::structured_render::ButtonCell;
 use yinz_types::style::Style;
 
 fn pane_frame_with(mouse_scroll_resize: bool, is_floating: bool, cols: usize) -> PaneFrame {
@@ -745,9 +746,37 @@ fn titles_style_preserves_multiplayer_cursor_swatches() {
         styles.foreground = styles.background;
         styles.dim = Some(AnsiCode::On);
     });
-    let before = swatch.clone();
+    let mut before = swatch.clone();
+    for character in &mut before {
+        // It is a part of the title's button all the same.
+        character
+            .styles
+            .update(|styles| styles.button = Some(ButtonCell::default()));
+    }
     frame.fill_titlebar(&mut swatch);
     assert_eq!(swatch, before);
+}
+
+#[test]
+fn only_titles_style_makes_the_whole_title_a_raised_button() {
+    for (titles, floating) in [(false, false), (true, false), (true, true)] {
+        for focused in [false, true] {
+            let mut frame = pane_frame_with(false, false, 40);
+            frame.titles_style = titles;
+            frame.is_floating = floating;
+            frame.is_main_client = focused;
+            frame.should_draw_pane_frames = false;
+            let expected = titles.then_some(ButtonCell {
+                alternate: floating,
+                ..Default::default()
+            });
+            let (chunks, _) = frame.render().unwrap();
+            assert!(chunks[0]
+                .terminal_characters
+                .iter()
+                .all(|character| character.styles.button == expected));
+        }
+    }
 }
 
 #[test]

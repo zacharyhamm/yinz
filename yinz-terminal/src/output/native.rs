@@ -853,6 +853,7 @@ impl<'a> CellEncoder<'a> {
                 )),
                 ..WireCell::BLANK
             };
+            blank.attrs |= styles.button.map_or(0, ButtonCell::attrs);
             if default_background && WireColor::unpack(blank.bg) != WireColor::Default {
                 blank.attrs |= ATTR_THEME_BACKGROUND;
             }
@@ -2354,7 +2355,7 @@ fn wire_attrs(styles: &CharacterStyles, styled_underlines: bool) -> u16 {
         _ => UNDERLINE_NONE,
     };
     attrs |= underline << UNDERLINE_SHIFT;
-    attrs
+    attrs | styles.button.map_or(0, ButtonCell::attrs)
 }
 
 #[inline]

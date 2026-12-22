@@ -480,3 +480,32 @@ fn transferred_alternate_screen_overflow_never_enters_normal_history() {
     assert_eq!(restored.dump_screen(true), normal);
     assert_eq!(restored.cursor_coordinates(), cursor);
 }
+
+#[test]
+fn snapshot_keeps_buttons_and_loads_without_them() {
+    let original = grid(b"\x1b[=2mab\x1b[=0mc");
+    let mut state = original.migration_state().unwrap();
+    let mut replacement = grid(b"");
+    replacement.restore_migration_state(state.clone()).unwrap();
+    let buttons = |grid: &Grid| -> Vec<_> {
+        let columns = grid.viewport[0].columns.iter();
+        columns.map(|c| c.styles.button.is_some()).collect()
+    };
+    assert_eq!(buttons(&replacement), [true, true, false]);
+
+    // An older server's snapshot has no such field.
+    fn remove(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields.remove("button");
+                fields.values_mut().for_each(remove);
+            },
+            serde_json::Value::Array(values) => values.iter_mut().for_each(remove),
+            _ => {},
+        }
+    }
+    remove(&mut state);
+    replacement.restore_migration_state(state).unwrap();
+    assert_eq!(buttons(&replacement), [false; 3]);
+    assert_eq!(replacement.dump_screen(false), original.dump_screen(false));
+}

@@ -4,7 +4,9 @@
 //! the bar's rows in that height. Beside a notch it spaces them by their own height, not by that
 //! of the frame's rows, whose edges would cut through the bar's letters.
 use crate::render::renderer::Band;
-use crate::render::scene::{band_rects, HeldOut, PixelRect, Rect, Transparency};
+use crate::render::scene::{
+    band_rects, row_places, HeldOut, PixelRect, Rect, RowPlace, Transparency,
+};
 use crate::text::font::{CellMetrics, TextSpan};
 use std::ops::Range;
 use yinz_types::structured_render::CellDensity;
@@ -199,6 +201,29 @@ impl BarRows {
                     part.pitch,
                     part.span.clone(),
                     (left, window_width.saturating_sub(left + cells)),
+                )
+            })
+            .collect()
+    }
+
+    /// Where the rows are, from the window's top and the bar's first cell. Their colours reach as
+    /// far as the bar shows them.
+    pub(crate) fn places(&self, cols: usize, compact: CellMetrics) -> Vec<RowPlace> {
+        let end = self.left + (cols as u32 * compact.width) as i32;
+        self.parts
+            .iter()
+            .flat_map(|part| {
+                let left = part.regions.iter().map(|region| region.left).min();
+                let right = part.regions.iter().map(|region| region.right).max();
+                row_places(
+                    part.rows.clone(),
+                    part.first,
+                    (part.pitch, part.crop),
+                    part.span.clone(),
+                    (
+                        (self.left - left.unwrap_or(self.left)).max(0) as u32,
+                        (right.unwrap_or(end) - end).max(0) as u32,
+                    ),
                 )
             })
             .collect()

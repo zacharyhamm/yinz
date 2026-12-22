@@ -1283,6 +1283,7 @@ fn reconfigure_help_explains_saved_native_settings_and_atomic_refusal() {
         "cursor_unfocused_hollow",
         "smooth_scrolling",
         "scroll_animation_duration",
+        "button_depth",
         "ligatures/font_ligatures",
         "font_features",
         "padding_balance, padding_color, notch_mode, notch_width, notch_height, minimum_contrast",

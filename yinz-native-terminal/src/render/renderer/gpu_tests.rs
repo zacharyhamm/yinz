@@ -3661,7 +3661,6 @@ fn tab_bar_drawn(
     retained.refresh(inputs(&scene.base), &mut scene.normal);
     let mut cells = RetainedScene::new();
     cells.set_transparency(scene.transparency);
-    cells.refresh(inputs(bar), &mut scene.compact);
     let origin = band.map_or((0, 0), |band| {
         (0, band.height as i32 - (band.rows * band.cell) as i32)
     });
@@ -3679,11 +3678,22 @@ fn tab_bar_drawn(
         extend: false,
     }
     .rows();
+    let bevelled = (0..bar.size().rows).any(|row| crate::render::scene::has_buttons(bar, row));
+    let places = bevelled.then(|| rows.places(bar.size().cols, compact));
+    cells.set_buttons(places.clone());
+    cells.refresh(inputs(bar), &mut scene.compact);
+    let mut fill = rows.fill(bar, &paints, compact, scene.transparency, 768);
+    fill.extend(crate::render::scene::placed_edges(
+        bar,
+        &paints,
+        compact,
+        &places.unwrap_or_default(),
+    ));
     let pass = PanePass {
         atlases: scene.compact.atlases(),
         layers: vec![PaneLayer {
             rows: cells.rows(),
-            fill: rows.fill(bar, &paints, compact, scene.transparency, 768),
+            fill,
             origin: (0, 0),
             regions: vec![],
             bar: Some(rows.clone()),
@@ -3701,6 +3711,167 @@ fn tab_bar_drawn(
         },
     );
     (read_framebuffer(renderer), rows)
+}
+
+/// A tab over every row of the bar has edges where its colour ends on screen and nowhere inside,
+/// whether the window stretches or crops the rows.
+#[test]
+fn tall_tab_is_one_button_beside_a_notch_and_without_one() {
+    use crate::testing::painter::Painter;
+    use yinz_types::structured_render::{ButtonCell, WireColor};
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::sized(crate::text::font::FontOptions::default().size);
+        let (normal, compact) = (scene.normal.metrics(), scene.compact.metrics());
+        let row = normal.height;
+        let band = |height: u32, pitch: u32| Band {
+            origin: (0, ((height - 2 * pitch) / 2) as i32),
+            height,
+            rows: 2,
+            cell: row,
+            pitch,
+            crop: (row - pitch) / 2,
+        };
+        let text = scene.compact.text_span().height;
+        let count = (2 * row / compact.height) as usize;
+        let cols = (14 * normal.width / compact.width) as usize;
+        let face = [100, 120, 140];
+        let bar = Painter::state(count, cols, |painter| {
+            for line in 0..count {
+                painter.styled(line, 2, "    ", |cell| {
+                    cell.bg = WireColor::Rgb(face[0], face[1], face[2]).pack();
+                    cell.attrs |= ButtonCell {
+                        joined: line > 0,
+                        ..Default::default()
+                    }
+                    .attrs();
+                });
+            }
+        });
+        let tight = (count as u32 * (text + 1)).div_ceil(2).min(row);
+        for band in [
+            None,
+            Some(band(2 * row + 6, row)),
+            Some(band(2 * tight, tight)),
+        ] {
+            let (picture, _) = tab_bar_drawn(renderer, &mut scene, &bar, 2, band, false);
+            let pixel = |x: u32, y: u32| {
+                let [r, g, b, _] = baseline_offset_atlas_retry_pixel(&picture, x, y);
+                [r, g, b]
+            };
+            let (light, dark) = ([177, 187, 197], [60, 72, 84]);
+            let stroke = compact.stroke;
+            let bottom = band.map_or(2 * row, |band| band.height);
+            let (left, right) = (2 * compact.width, 6 * compact.width);
+            for y in 0..bottom {
+                let inner = if y < stroke {
+                    light
+                } else if y >= bottom - stroke {
+                    dark
+                } else {
+                    face
+                };
+                assert_eq!(pixel((left + right) / 2, y), inner, "{band:?} at {y}");
+                if y >= stroke && y < bottom - stroke {
+                    assert_eq!(pixel(left, y), light, "{band:?} at {y}");
+                    assert_eq!(pixel(right - 1, y), dark, "{band:?} at {y}");
+                }
+            }
+        }
+    });
+}
+
+/// Buttons in a frame row of a notch band reach the band's top and bottom, and none of their edges
+/// show in the rows below it.
+#[test]
+fn notch_band_button_edges_stay_in_the_band() {
+    use crate::render::scene::{band_rects, placed_edges, row_places};
+    use crate::render::scene::{BlinkPhase, CursorOptions, SceneInputs, Transparency};
+    use crate::testing::painter::Painter;
+    use yinz_types::structured_render::{ButtonCell, WireColor};
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::sized(crate::text::font::FontOptions::default().size);
+        let metrics = scene.normal.metrics();
+        let paints = crate::emulation::color::Paints::default();
+        let face = [100, 120, 140];
+        let state = Painter::state(3, 8, |painter| {
+            painter.styled(0, 2, "    ", |cell| {
+                cell.bg = WireColor::Rgb(face[0], face[1], face[2]).pack();
+                cell.attrs |= ButtonCell::default().attrs();
+            });
+        });
+        let band = Band {
+            origin: (0, 5),
+            height: metrics.height + 10,
+            rows: 1,
+            cell: metrics.height,
+            pitch: metrics.height,
+            crop: 0,
+        };
+        let origin = (0, 10);
+        let span = -origin.1..band.height as i32 - origin.1;
+        let first = band.origin.1 - origin.1;
+        let places = row_places(0..1, first, (band.pitch, 0), span.clone(), (0, 0));
+        let mut margins = band_rects(
+            &state,
+            &paints,
+            metrics,
+            Transparency::default(),
+            0..1,
+            first,
+            band.pitch,
+            span,
+            (0, 0),
+        );
+        margins.extend(placed_edges(&state, &paints, metrics, &places));
+        let mut retained = RetainedScene::new();
+        retained.set_buttons(Some(places));
+        retained.refresh(
+            SceneInputs {
+                state: &state,
+                phase: BlinkPhase::On,
+                paints: &paints,
+                cursor: CursorOptions::default(),
+                hovered_link: None,
+                preedit: None,
+            },
+            &mut scene.normal,
+        );
+        renderer.draw_retained(
+            &retained,
+            scene.normal.atlases(),
+            (768, 384),
+            Frame {
+                origin,
+                band: Some(band),
+                margins: &margins,
+                ..Default::default()
+            },
+        );
+        let picture = read_framebuffer(renderer);
+        let pixel = |x: u32, y: u32| {
+            let [r, g, b, _] = baseline_offset_atlas_retry_pixel(&picture, x, y);
+            [r, g, b]
+        };
+        let (light, dark) = ([177, 187, 197], [60, 72, 84]);
+        let (left, right) = (2 * metrics.width, 6 * metrics.width - 1);
+        let below = pixel(0, band.height + 1);
+        for y in 0..band.height + 2 * metrics.height {
+            let expected = if y < metrics.stroke {
+                [light, light]
+            } else if y < band.height - metrics.stroke {
+                [face, dark]
+            } else if y < band.height {
+                [dark, dark]
+            } else {
+                [below, below]
+            };
+            let middle = pixel((left + right) / 2, y);
+            assert_eq!(middle, expected[0], "middle at {y}");
+            if y >= metrics.stroke {
+                assert_eq!(pixel(right, y), expected[1], "right at {y}");
+            }
+        }
+    });
 }
 
 /// Bands that hold the bar's rows whole, tightly, and only in part, and no band at all.

@@ -143,6 +143,7 @@ fn documented_native_terminal_example_loads() {
     assert_eq!(config.terminal.cursor_trail, Some(true));
     assert_eq!(config.terminal.cursor_unfocused_hollow, Some(true));
     assert_eq!(config.terminal.smooth_scrolling, Some(true));
+    assert_eq!(config.terminal.button_depth, Some(true));
     assert_eq!(config.terminal.scroll_animation_duration, Some(100));
     assert_eq!(config.terminal.cell_width, Some(1.0));
     assert_eq!(config.terminal.line_height, Some(1.0));
@@ -1509,6 +1510,34 @@ fn opacity_boundaries_are_validated_at_the_node() {
         panic!("expected KdlError");
     };
     assert!(input[error.offset.unwrap()..].starts_with("opacity 0.6"));
+}
+
+#[test]
+fn button_depth_validates_and_roundtrips() {
+    let unset = Config::from_kdl("terminal { padding 2; }", None).unwrap();
+    assert_eq!(unset.terminal.button_depth, None);
+    assert!(unset.terminal.button_depth_enabled());
+    for enabled in [false, true] {
+        let input = format!("terminal {{ button_depth {enabled}; }}");
+        let config = Config::from_kdl(&input, None).unwrap();
+        assert_eq!(config.terminal.button_depth_enabled(), enabled);
+        let text = config.to_string(false).unwrap();
+        assert!(text.contains(&format!("button_depth {enabled}")), "{text}");
+        assert_eq!(
+            Config::from_kdl(&text, None).unwrap().terminal,
+            config.terminal
+        );
+    }
+    for bad in ["button_depth 1", "button_depth \"true\""] {
+        let input = format!("terminal {{ {bad}; }}");
+        let ConfigError::KdlError(error) = Config::from_kdl(&input, None).unwrap_err() else {
+            panic!("{input}: expected KdlError");
+        };
+        assert_eq!(
+            error.error_message,
+            "terminal button_depth must be a plain boolean true or false"
+        );
+    }
 }
 
 #[test]

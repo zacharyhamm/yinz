@@ -12219,6 +12219,25 @@ mod smooth_scrolling_reconfigure {
     }
 }
 
+mod button_depth_reconfigure {
+    use super::cursor_trail_reconfigure::{self as shared, SavedBoolean};
+
+    const BUTTON_DEPTH: SavedBoolean = SavedBoolean {
+        name: "button_depth",
+        field: |terminal| &mut terminal.button_depth,
+    };
+
+    #[test]
+    fn failed_save_leaves_runtime_intact_and_unsaved_retry_is_refused() {
+        shared::failed_save_leaves_runtime_intact_and_unsaved_retry_is_refused(BUTTON_DEPTH);
+    }
+
+    #[test]
+    fn unsaved_changes_refuse_whole_fragment_and_write_persists() {
+        shared::unsaved_changes_refuse_whole_fragment_and_write_persists(BUTTON_DEPTH);
+    }
+}
+
 mod scroll_animation_duration_reconfigure {
     use super::ligature_reconfigure::Fixture;
     use super::*;
