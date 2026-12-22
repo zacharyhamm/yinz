@@ -245,9 +245,11 @@ pub struct TerminalPane {
     agent_hook_flash: bool,
     max_content_width: usize,
     render_width: Option<(usize, usize)>,
-    /// Set while a viewer's compact cell sizes the grid. Session state: never saved or moved
+    /// Set while a viewer's own text size sizes the grid. Session state: never saved or moved
     /// to another session.
     density: Option<CellDensity>,
+    /// The density whose cell the grid has now; see [`Self::fitting_density`].
+    grid_density: Option<CellDensity>,
     /// What each client sees of the grid. A client without an entry sees its first cells.
     views: HashMap<ClientId, view::View>,
     /// The search match or prompt last jumped to, which views follow instead of the cursor.
@@ -1714,18 +1716,13 @@ impl Pane for TerminalPane {
             .map_or(visible, |(cols, rows)| (cols.into(), rows.into()))
     }
     fn pty_cell(&self, shared: Option<SizeInPixels>) -> Option<SizeInPixels> {
-        self.density.map(compact_cell).or(shared)
+        self.fitting_density().map(density_cell).or(shared)
     }
     fn set_density(&mut self, density: Option<CellDensity>) -> bool {
         if self.density == density {
             return false;
         }
         self.density = density;
-        // Its own handle, so another viewer's pixel report cannot rescale this pane.
-        self.grid.set_character_cell_size(match density {
-            Some(density) => Rc::new(RefCell::new(Some(compact_cell(density)))),
-            None => self.shared_cell_size.clone(),
-        });
         self.reflow_lines();
         self.render_full_viewport();
         true
@@ -2576,10 +2573,10 @@ fn agent_from_run(invoked_with: Option<&Run>) -> Option<AgentInfo> {
     })
 }
 
-fn compact_cell(density: CellDensity) -> SizeInPixels {
+fn density_cell(density: CellDensity) -> SizeInPixels {
     SizeInPixels {
-        width: density.compact.0.into(),
-        height: density.compact.1.into(),
+        width: density.cell.0.into(),
+        height: density.cell.1.into(),
     }
 }
 
@@ -2758,6 +2755,7 @@ impl TerminalPane {
             max_content_width: 0,
             render_width: None,
             density: None,
+            grid_density: None,
             views: HashMap::new(),
             jump: None,
             jumps: 0,
@@ -2820,6 +2818,20 @@ impl TerminalPane {
             kitty_interceptor: KittyApcInterceptor::new(),
         }
     }
+    /// The density, unless the pane is too small for a whole cell of it. The grid and the process
+    /// then have normal cells, like the frame that shows them. A pane with no room at all, such
+    /// as a collapsed stack member, keeps it.
+    fn fitting_density(&self) -> Option<CellDensity> {
+        let (cols, rows) = (self.get_content_columns(), self.get_content_rows());
+        self.density.filter(|density| {
+            cols == 0
+                || rows == 0
+                || u16::try_from(cols)
+                    .ok()
+                    .zip(u16::try_from(rows).ok())
+                    .is_some_and(|(cols, rows)| density.grid_size(cols, rows).is_some())
+        })
+    }
     /// Resizes the grid to the pane's logical size, and only the grid. The pty gets its size
     /// separately: the pane's container or the tab sends `resize_pty!` through the pty writer,
     /// where the screen thread's `ResizeCache` collapses a burst of resizes into one per pane, and
@@ -2827,6 +2839,15 @@ impl TerminalPane {
     /// Resizing the pty from here would signal the child at every intermediate size.
     fn reflow_lines(&mut self) {
         let (cols, rows) = self.logical_size();
+        let density = self.fitting_density();
+        if self.grid_density != density {
+            self.grid_density = density;
+            // Its own handle, so another viewer's pixel report cannot rescale this pane.
+            self.grid.set_character_cell_size(match density {
+                Some(density) => Rc::new(RefCell::new(Some(density_cell(density)))),
+                None => self.shared_cell_size.clone(),
+            });
+        }
         self.web_terminal = None;
         let before = self.grid.selection_cursor_coordinates();
         self.grid.force_change_size(rows, cols);

@@ -2,7 +2,7 @@
 use super::*;
 use crate::output::{native_clip, PaneGridInputs};
 use yinz_types::geometry::Direction;
-use yinz_types::structured_render::{CellDensity, PaneMetrics};
+use yinz_types::structured_render::{CellDensity, PaneMetrics, ScaledCells, TextScale};
 
 const CLIENT: ClientId = TEST_TAB_CLIENT;
 const SHELL: PaneId = PaneId::Terminal(TerminalId::new(1));
@@ -12,7 +12,7 @@ const VIEW: (usize, usize) = (39, 10);
 const GRID: (usize, usize) = (78, 20);
 const DENSITY: CellDensity = CellDensity {
     normal: (8, 16),
-    compact: (4, 8),
+    cell: (4, 8),
 };
 
 type Writes = Receiver<(PtyWriteInstruction, ErrorContext)>;
@@ -50,10 +50,10 @@ fn pass(tab: &mut Tab, compact: Option<(u16, u16)>) -> Vec<String> {
                 epoch: 1,
                 revision: 1,
                 normal: DENSITY.normal,
-                compact,
+                scaled: ScaledCells::compact(compact),
             },
             clip: native_clip(SIZE, None),
-            compact: HashSet::from([SHELL]),
+            scales: HashMap::from([(SHELL, TextScale::COMPACT)]),
             tab_bars: HashSet::new(),
         };
         output.set_pane_grid_inputs(HashMap::from([(CLIENT, inputs)]), true);

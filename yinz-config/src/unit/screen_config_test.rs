@@ -87,7 +87,7 @@ fn every_option_set() -> Config {
             ..Default::default()
         },
         themes,
-        plugin_text_sizes: [("strider".into(), PluginTextSize::Compact)].into(),
+        plugin_text_sizes: [("strider".into(), PluginTextSize::COMPACT)].into(),
         ui: UiConfig {
             pane_frames: FrameConfig {
                 rounded_corners: true,

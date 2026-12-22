@@ -30,7 +30,7 @@ impl Screen {
             return STARTUP_SENTINEL_TOKEN; // sentinel: no real forward happened
         }
         // The host would answer with its normal cell and whole window, contradicting the PTY.
-        if let Some(reply) = self.compact_pane_pixel_reply(pane_id, &query) {
+        if let Some(reply) = self.scaled_pane_pixel_reply(pane_id, &query) {
             let _ = self.resume_pane_after_forward(pane_id, reply);
             return STARTUP_SENTINEL_TOKEN;
         }
@@ -60,9 +60,9 @@ impl Screen {
         token
     }
 
-    /// The pixel sizes of a pane sized by a compact cell; `None` for ordinary panes and for
+    /// The pixel sizes of a shell sized by a scaled cell; `None` for ordinary panes and for
     /// every other query.
-    fn compact_pane_pixel_reply(
+    fn scaled_pane_pixel_reply(
         &self,
         pane_id: PaneId,
         query: &crate::host_query::HostQuery,
@@ -71,7 +71,7 @@ impl Screen {
         let pane = self
             .tab_containing_pane(pane_id)?
             .get_pane_with_id(pane_id)?;
-        // Without a shared cell to fall back on, only a compact pane has one.
+        // Without a shared cell to fall back on, only a scaled shell has one.
         let cell = pane.pty_cell(None)?;
         let (cols, rows) = pane.logical_size();
         let (code, height, width) = match query {

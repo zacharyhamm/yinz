@@ -732,8 +732,9 @@ impl Pane for PluginPane {
             .filter(|(x, y)| *x < columns && *y < rows)
     }
     fn cropped_content_overlay(&self, client: ClientId) -> Vec<CharacterChunk> {
-        // The grid's own copy of the hint is on its last row, outside the crop.
+        // The grid's own copy of the hint is on its last row, outside the crop of a taller grid.
         self.client_grid_size(client)
+            .filter(|(_, rows)| *rows > self.get_content_rows())
             .and_then(|_| self.retry_hint(self.get_content_columns(), self.get_content_rows()))
             .into_iter()
             .collect()

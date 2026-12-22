@@ -1250,6 +1250,12 @@ fn compact_pane_tab_states_fill_the_logical_size() {
     );
     assert_eq!(overlay[0].terminal_characters.len(), 10);
     assert!(pane.cropped_content_overlay(ClientId::new(2)).is_empty());
+    // A grid of larger text ends inside the frame, which then has its hint already.
+    pane.set_client_grid_size(client, Some((5, 2)));
+    let failed = rows(&mut pane);
+    assert_eq!(failed.last(), Some(&(1, "r: re".to_owned())));
+    assert!(pane.cropped_content_overlay(client).is_empty());
+    pane.set_client_grid_size(client, Some((20, 8)));
 
     pane.set_pane_tabs(Some(tabs(1, PaneTabLoadState::Ready)));
     let mut loading = rows(&mut pane);
@@ -1310,4 +1316,26 @@ fn compact_pane_withdrawal_resizes_a_grid_with_an_image() {
     assert!(pane.client_grid_has_images(client));
     assert!(pane.set_client_grid_size(client, None));
     assert!(screen_of(&pane, client).contains("abcdef"));
+}
+
+/// The part of the pane that larger text did not reach is blank until the next frame.
+#[test]
+fn enlarged_pane_withdrawal_keeps_its_frame_and_adds_blanks() {
+    let client = ClientId::new(1);
+    let mut pane = compact_pane(Offset::default());
+    assert!(pane.set_client_grid_size(client, Some((5, 2))));
+    plugin_frame(&mut pane, client, b"01234\r\n56789");
+    assert!(pane.set_client_grid_size(client, None));
+    let (chunks, ..) = pane.render(Some(client)).unwrap().unwrap();
+    let rows: Vec<String> = chunks
+        .iter()
+        .map(|chunk| {
+            let characters = chunk.terminal_characters.iter();
+            characters.map(|c| c.character).collect()
+        })
+        .collect();
+    let blank = " ".repeat(10);
+    let expected = [format!("{:10}", "01234"), format!("{:10}", "56789")];
+    assert_eq!(rows[..2], expected);
+    assert_eq!(rows[2..], [blank.clone(), blank.clone(), blank]);
 }

@@ -843,7 +843,7 @@ fn multiplayer_cursors_are_painted_after_shared_pane_contents() {
 const DENSITY: yinz_types::structured_render::CellDensity =
     yinz_types::structured_render::CellDensity {
         normal: (8, 16),
-        compact: (4, 8),
+        cell: (4, 8),
     };
 
 /// The size the emulator reports, as an application would ask for it.

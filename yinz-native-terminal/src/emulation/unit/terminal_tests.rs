@@ -1,5 +1,7 @@
 use super::*;
-use yinz_types::structured_render::{CursorState, FrameBuilder, WireCell, CURSOR_SHAPE_BEAM};
+use yinz_types::structured_render::{
+    CursorState, FrameBuilder, ScaledCells, TextScale, WireCell, CURSOR_SHAPE_BEAM,
+};
 
 fn run(text: &str) -> Vec<WireCell> {
     text.chars()
@@ -1284,7 +1286,7 @@ fn compact_pane_surface_lives_as_long_as_its_grid() {
     };
     let grid = |lines: [&str; 4]| PaneGrid {
         token: 7,
-        compact: true,
+        scale: TextScale::COMPACT,
         changeable: true,
         size: (8, 4),
         cells: lines.iter().flat_map(|line| run(line)).collect(),
@@ -1301,7 +1303,7 @@ fn compact_pane_surface_lives_as_long_as_its_grid() {
                 epoch,
                 revision: 1,
                 normal: (8, 16),
-                compact: (4, 8),
+                scaled: ScaledCells::compact((4, 8)),
             },
             panes: vec![pane],
         });

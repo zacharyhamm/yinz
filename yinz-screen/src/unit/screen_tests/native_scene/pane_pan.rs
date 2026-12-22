@@ -6,7 +6,9 @@ use crate::screen::thread_main::{process_instruction, EventLoopState};
 use yinz_types::geometry::Direction;
 use yinz_types::internal_ids::TabNumber;
 use yinz_types::keys::{BareKey, KeyWithModifier};
-use yinz_types::structured_render::{PaneGrid, PaneMetrics, PaneMouse, PaneTextSize};
+use yinz_types::structured_render::{
+    PaneGrid, PaneMetrics, PaneMouse, PaneTextSize, ScaledCells, TextScale,
+};
 
 const SHELL: PaneId = PaneId::Terminal(TerminalId::new(1));
 const NEIGHBOUR: PaneId = PaneId::Terminal(TerminalId::new(2));
@@ -18,6 +20,8 @@ const CELL: (u16, u16) = (8, 16);
 /// Cells of half the width and height, and of three quarters.
 const HALF: (u16, u16) = (4, 8);
 const LARGER: (u16, u16) = (6, 12);
+/// The only cell larger than a normal one that windows measure here.
+const DOUBLE: (u16, u16) = (16, 32);
 /// The shell's content rect, and its grid once `NATIVE` has compact text.
 const FRAME: (usize, usize) = (39, 20);
 const GRID: (usize, usize) = (78, 40);
@@ -258,10 +262,17 @@ impl Rig {
                 epoch: last.epoch,
                 revision: last.revision + 1,
                 normal: CELL,
-                compact,
+                scaled: ScaledCells::measure(|scale| match scale.percent() {
+                    80 => compact,
+                    200 => DOUBLE,
+                    _ => (0, 0),
+                }),
             },
         ));
-        assert_eq!(self.windows[index].grids.metrics.compact, compact);
+        assert_eq!(
+            self.windows[index].grids.metrics.cell(TextScale::COMPACT),
+            compact
+        );
     }
 
     fn watch(&mut self) {
@@ -440,8 +451,7 @@ impl Rig {
         let window = self.windows.iter().find(|w| w.viewer.client == client);
         let window = window.unwrap();
         let metrics = window.grids.metrics;
-        let compact = self.entry(client).1.has_grid();
-        let cell = if compact { metrics.compact } else { CELL };
+        let cell = metrics.cell(self.entry(client).1.scale);
         let (px, py) = (x as u16 * cell.0, y as u16 * cell.1);
         let (column, line) = (origin.0 as u16 + px / CELL.0, origin.1 as u16 + py / CELL.1);
         let window = self.windows.iter().find(|w| w.viewer.client == client);
@@ -1107,5 +1117,85 @@ fn a_slow_window_recovers_without_changing_what_the_others_see() {
         rig.screen.force_client_repaint(slow);
         rig.settle();
         assert!(recovered == picture(&mut rig), "a fresh repaint differs");
+    }
+}
+
+/// The part of a frame a smaller grid does not reach is blank.
+fn padded(size: (usize, usize)) -> Vec<String> {
+    let mut rows = pattern((0, 0), size);
+    rows.resize(FRAME.1, String::new());
+    rows.iter()
+        .map(|row| format!("{row:width$}", width = FRAME.0))
+        .collect()
+}
+
+#[test]
+fn an_enlarged_shell_is_smaller_for_everybody_and_blank_around() {
+    let mut rig = Rig::new();
+    rig.attach(ANSI);
+    rig.attach_window(SECOND_NATIVE, LARGER);
+    rig.fill();
+    rig.assert_sees(ANSI, (0, 0), FRAME);
+    rig.resized.clear();
+
+    rig.text_size(NATIVE, PaneTextSize::Larger);
+    let small = (FRAME.0 / 2, FRAME.1 / 2);
+    assert_eq!(rig.pane(SHELL).logical_size(), small);
+    assert_eq!(rig.resized, [SHELL]);
+    // Nothing of the larger screen is left before the program draws again.
+    for client in [ANSI, NATIVE, SECOND_NATIVE] {
+        for (y, row) in rig.frame(client).iter().enumerate() {
+            let past: String = row
+                .chars()
+                .skip(if y < small.1 { small.0 } else { 0 })
+                .collect();
+            assert_eq!(past.trim(), "", "{client:?} row {y}");
+        }
+    }
+    rig.fill();
+    rig.assert_sees(NATIVE, (0, 0), small);
+    for client in [ANSI, NATIVE, SECOND_NATIVE] {
+        assert_eq!(rig.frame(client), padded(small), "{client:?}");
+    }
+    // One changed row leaves the blanks alone.
+    rig.output("\x1b[2;1H\x1b[2Kchanged\x1b[H");
+    let changed = format!("{:width$}", "changed", width = FRAME.0);
+    assert_eq!(rig.frame(ANSI)[1], changed);
+    assert_eq!(rig.frame(ANSI)[2..], padded(small)[2..]);
+    assert_eq!(rig.frame_cursor(ANSI), Some((0, 0)));
+
+    // A press beside the shell is not its program's, and one on its last cell is.
+    rig.output("\x1b[?1000h\x1b[?1006h");
+    rig.input.clear();
+    rig.mouse(ANSI, (small.0, 0), MouseEvent::new_left_press_event);
+    rig.mouse(ANSI, (small.0, 0), MouseEvent::new_left_release_event);
+    rig.mouse(ANSI, (0, small.1), MouseEvent::new_left_press_event);
+    rig.mouse(ANSI, (0, small.1), MouseEvent::new_left_release_event);
+    assert_eq!(rig.input, "");
+    for client in [ANSI, NATIVE] {
+        rig.input.clear();
+        let last = (small.0 - 1, small.1 - 1);
+        rig.mouse(client, last, MouseEvent::new_left_press_event);
+        let press = format!("\x1b[<0;{};{}M", small.0, small.1);
+        assert_eq!(rig.input, press, "{client:?}");
+        rig.mouse(client, last, MouseEvent::new_left_release_event);
+    }
+
+    // A viewer with smaller text sees all of it, with blanks in its own grid as well.
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Smaller);
+    rig.fill();
+    let own = rig.own(SECOND_NATIVE).unwrap();
+    assert_eq!((own[0].len(), own.len()), LARGER_GRID);
+    assert_eq!(own[0].trim_end(), pattern((0, 0), small)[0]);
+    assert_eq!(own[small.1].trim(), "");
+
+    // It takes the size over once the first viewer gives it up.
+    rig.text_size(NATIVE, PaneTextSize::Reset);
+    assert_eq!(rig.pane(SHELL).logical_size(), LARGER_GRID);
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Reset);
+    assert_eq!(rig.pane(SHELL).logical_size(), FRAME);
+    rig.fill();
+    for client in [ANSI, NATIVE, SECOND_NATIVE] {
+        rig.assert_sees(client, (0, 0), FRAME);
     }
 }

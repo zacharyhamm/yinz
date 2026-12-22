@@ -253,6 +253,8 @@ message PaneMetricsMsg {
   uint32 height = 4;
   uint32 compact_width = 5;
   uint32 compact_height = 6;
+  // Width and height at each text size in ascending order, or empty for compact alone.
+  repeated uint32 scaled_cells = 7;
 }
 message PaneMouseMsg {
   uint64 epoch = 1;
@@ -267,6 +269,8 @@ enum PaneTextSizeChoice {
   PANE_TEXT_SIZE_CHOICE_NORMAL = 1;
   PANE_TEXT_SIZE_CHOICE_COMPACT = 2;
   PANE_TEXT_SIZE_CHOICE_RESET = 3;
+  PANE_TEXT_SIZE_CHOICE_SMALLER = 4;
+  PANE_TEXT_SIZE_CHOICE_LARGER = 5;
 }
 message PaneTextSizeMsg {
   PaneTextSizeChoice choice = 1;

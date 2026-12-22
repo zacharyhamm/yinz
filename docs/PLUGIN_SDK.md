@@ -233,10 +233,10 @@ pending work except an open picker. Save its selection for a fresh render.
 
 `render` receives the size of the pane for `host.actor()`. Viewers of a shared plugin
 can have different sizes, because a window can show the pane with
-[compact text](PLUGINS.md#default-text-size). Key layout caches by actor, as the
+[smaller or larger text](PLUGINS.md#default-text-size). Key layout caches by actor, as the
 tab bar does with its hit regions, and drop them in `retire_client`.
-`GetCellPixelSize` reports the cell of the client's frame, which is larger than a
-compact cell.
+`GetCellPixelSize` reports the cell of the client's frame, not the pane's scaled
+cell.
 
 ### Porting Scheme plugins
 

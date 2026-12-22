@@ -339,7 +339,7 @@ impl Native {
             epoch: metrics.epoch,
             revision: self.reports,
             normal: NORMAL,
-            compact: COMPACT,
+            scaled: yinz_types::structured_render::ScaledCells::compact(COMPACT),
         }));
     }
 
@@ -372,7 +372,8 @@ impl Native {
     }
 
     fn compact(&self, nth: usize) -> bool {
-        self.grid(nth).is_some_and(|grid| grid.compact)
+        self.grid(nth)
+            .is_some_and(|grid| grid.scale == yinz_types::structured_render::TextScale::COMPACT)
     }
 
     fn focuses(&self, nth: usize) -> bool {

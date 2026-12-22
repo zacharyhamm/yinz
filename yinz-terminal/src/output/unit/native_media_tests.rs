@@ -2391,7 +2391,7 @@ fn pane_grid_frame_pressure_revokes_and_recovers_once() {
             epoch: initial.metrics.epoch,
             revision: 1,
             normal: (8, 20),
-            compact: (6, 16)
+            scaled: yinz_types::structured_render::ScaledCells::compact((6, 16))
         },
         Some(SizeInPixels {
             width: 8,
@@ -2403,6 +2403,7 @@ fn pane_grid_frame_pressure_revokes_and_recovers_once() {
     state.grid.panes.insert(
         id,
         pane_grid::RetainedGrid {
+            scale: TextScale::COMPACT,
             size: grid_size,
             cells: vec![WireCell::BLANK; 3180],
             ..Default::default()
@@ -2465,15 +2466,17 @@ fn pane_grid_supplied_compact_content_uses_the_live_target_and_padding_checks() 
         epoch: 1,
         revision: 1,
         normal: (8, 20),
-        compact: (6, 16),
+        scaled: yinz_types::structured_render::ScaledCells::compact((6, 16)),
     };
     let mut b = FrameBuilder::new(2, 1, 2);
     b.push_geometry(&geometry);
     let mut frame = b.finish();
     let pane = PaneGrid {
         token: 1,
-        compact: true,
-        size: metrics.capacity(&geometry.panes[0], true).unwrap(),
+        scale: yinz_types::structured_render::TextScale::COMPACT,
+        size: metrics
+            .capacity(&geometry.panes[0], TextScale::COMPACT)
+            .unwrap(),
         cells: vec![WireCell::BLANK; 2],
         ..Default::default()
     };
@@ -2558,13 +2561,14 @@ fn compact_pane_images_fall_back_for_their_own_pane() {
         epoch: 1,
         revision: 1,
         normal: (8, 16),
-        compact: (4, 8),
+        scaled: yinz_types::structured_render::ScaledCells::compact((4, 8)),
     };
     assert!(state.accept_metrics(metrics, Some(cell)));
     for id in ids {
         state.grid.panes.insert(
             id,
             pane_grid::RetainedGrid {
+                scale: TextScale::COMPACT,
                 size: (8, 2),
                 cells: vec![WireCell::BLANK; 16],
                 ..Default::default()

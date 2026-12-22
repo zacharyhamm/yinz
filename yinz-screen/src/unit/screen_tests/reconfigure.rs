@@ -23,7 +23,7 @@ fn every_field_changed() -> ScreenConfig {
     ScreenConfig {
         overlay_tab_plugins: vec![],
         plugin_aliases: Default::default(),
-        plugin_text_sizes: [("strider".to_owned(), PluginTextSize::Compact)].into(),
+        plugin_text_sizes: [("strider".to_owned(), PluginTextSize::COMPACT)].into(),
         agent_theme_mapping: yinz_types::agent::theme::AgentThemeMapping::Off,
         terminal_theme: Some(yinz_types::style::TerminalTheme {
             foreground: (1, 2, 3),

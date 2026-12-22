@@ -347,6 +347,8 @@ impl<'a> PaneContentsAndUi<'a> {
             );
         }
         pan_to_rect(&mut text, &mut sixel, &mut kitty, content, view.frame, cell);
+        // Larger text can leave the shared grid smaller than the pane.
+        pad_to_rect(&mut text, content, view.logical, whole);
         (text, raw_vte_output, sixel, kitty)
     }
     fn add_rendered_contents(
@@ -441,25 +443,29 @@ impl<'a> PaneContentsAndUi<'a> {
         client_id: ClientId,
         (chunks, raw_vte_output, mut sixel, mut kitty): RenderedPane,
     ) -> RenderedPane {
-        if self.pane.client_grid_size(client_id).is_none() {
+        let Some(size) = self.pane.client_grid_size(client_id) else {
             return (chunks, raw_vte_output, sixel, kitty);
-        }
+        };
         let origin = (self.pane.get_content_x(), self.pane.get_content_y());
         let (mut outer, local): (Vec<_>, Vec<_>) =
             chunks.into_iter().partition(|chunk| chunk.y < origin.1);
+        let content = CellRect {
+            x: origin.0,
+            y: origin.1,
+            cols: self.pane.get_content_columns(),
+            rows: self.pane.get_content_rows(),
+        };
         let mut cropped = local.clone();
         crop_to_rect(
             &mut cropped,
             &mut sixel,
             &mut kitty,
-            CellRect {
-                x: origin.0,
-                y: origin.1,
-                cols: self.pane.get_content_columns(),
-                rows: self.pane.get_content_rows(),
-            },
+            content,
             self.output.character_cell_size(),
         );
+        // Larger text leaves the client's grid smaller than the pane.
+        let rows: HashSet<_> = local.iter().map(|chunk| chunk.y).collect();
+        pad_to_rect(&mut cropped, content, size, rows.len() >= size.1);
         outer.extend(cropped);
         outer.extend(self.pane.cropped_content_overlay(client_id));
         self.output

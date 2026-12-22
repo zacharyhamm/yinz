@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 use yinz_bus::plugins::PluginInstruction;
 use yinz_ipc::ipc::PixelDimensions;
 use yinz_runtime::errors::prelude::*;
-use yinz_terminal::output::{native_clip, ChosenTextSize, NativeRenderState, PaneGridInputs};
+use yinz_terminal::output::{native_clip, NativeRenderState, PaneGridInputs};
 use yinz_types::colors::PaletteColor;
 use yinz_types::data::{Event, PluginCapabilities};
 use yinz_types::internal_ids::PluginId;
 use yinz_types::pane_size::SizeInPixels;
 use yinz_types::render_negotiation as caps;
-use yinz_types::structured_render::PaneTextSize;
+use yinz_types::structured_render::{PaneTextSize, TextScale};
 
 /// How long an attached client has to report its display cutout.
 const CUTOUT_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -531,7 +531,7 @@ impl Screen {
     }
 
     /// Apply a window's text size choice to the pane it has focused now, like a key. For a shell
-    /// it also asks to size the shell by the window's compact cell. The router keeps one client's
+    /// it also asks to size the shell by the window's cell at that size. The router keeps one client's
     /// input in order, so the choice follows any focus change made before it.
     pub(super) fn choose_pane_text_size(
         &mut self,
@@ -548,21 +548,33 @@ impl Screen {
         }) else {
             return Ok(());
         };
-        let choice = match choice {
-            PaneTextSize::Normal => Some(ChosenTextSize::Normal),
-            PaneTextSize::Compact => Some(ChosenTextSize::Compact),
-            PaneTextSize::Reset => None,
-        };
-        let Some(changed) = self
+        let default = self.core.default_text_scales().get(&pane).copied();
+        let Some(state) = self
             .core
             .native_render_clients
             .get_mut(&client)
             .filter(|state| state.agreement.features & caps::PANE_GRIDS != 0)
-            .map(|state| state.set_text_size(pane, choice))
         else {
             return Ok(());
         };
-        self.request_shell_density(client, pane, choice == Some(ChosenTextSize::Compact));
+        let step = |larger| {
+            let now = state.text_size(pane).or(default).unwrap_or_default();
+            state.pane_metrics().next_scale(now, larger)
+        };
+        let choice = match choice {
+            PaneTextSize::Normal => Some(TextScale::NORMAL),
+            PaneTextSize::Compact => Some(TextScale::COMPACT),
+            PaneTextSize::Reset => None,
+            PaneTextSize::Smaller | PaneTextSize::Larger => {
+                match step(choice == PaneTextSize::Larger) {
+                    Some(next) => Some(next),
+                    // The last size this window's cells can show, or none are measured yet.
+                    None => return Ok(()),
+                }
+            },
+        };
+        let changed = state.set_text_size(pane, choice);
+        self.request_shell_density(client, pane, choice.unwrap_or_default());
         if changed {
             self.render().context("render a pane's new text size")?;
         }
@@ -572,14 +584,17 @@ impl Screen {
     /// What decides each native client's pane grids in this frame, for every output it builds.
     /// A client that is missing here gets the normal grid in every pane.
     pub(super) fn pane_grid_inputs(&self) -> HashMap<ClientId, PaneGridInputs> {
-        let defaults = self.core.default_compact_panes();
+        let defaults = self.core.default_text_scales();
         let tab_bars = self.core.tab_bars();
         let tab_bar_size_is_set = self.core.tab_bar_size_is_set();
         self.core
             .native_render_clients
             .iter()
             .filter_map(|(client, state)| {
-                state.compact_density()?;
+                if state.agreement.features & caps::PANE_GRIDS == 0 || !state.pane_metrics().valid()
+                {
+                    return None;
+                }
                 let size = *self.core.client_sizes.get(client)?;
                 let presentation = self.core.client_presentations.get(client).map(|(_, p)| *p);
                 let tab_bars = match state.agreement.features & caps::COMPACT_TAB_BAR {
@@ -591,15 +606,20 @@ impl Screen {
                     PaneGridInputs {
                         metrics: state.pane_metrics(),
                         clip: native_clip(size, presentation),
-                        compact: state
-                            .compact_panes()
+                        scales: defaults
+                            .iter()
+                            .map(|(pane, scale)| (*pane, *scale))
                             .chain(
-                                defaults
+                                tab_bars
                                     .iter()
-                                    .chain(tab_bars.iter().filter(|_| !tab_bar_size_is_set))
-                                    .copied()
-                                    .filter(|pane| state.text_size(*pane).is_none()),
+                                    .filter(|_| !tab_bar_size_is_set)
+                                    .map(|pane| (*pane, TextScale::COMPACT)),
                             )
+                            // A choice replaces the default, also when it is for normal text.
+                            .chain(state.text_sizes())
+                            .collect::<HashMap<_, _>>()
+                            .into_iter()
+                            .filter(|(_, scale)| *scale != TextScale::NORMAL)
                             .collect(),
                         tab_bars,
                     },

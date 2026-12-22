@@ -80,11 +80,14 @@ pub struct Frame<'a> {
 
 /// Panes drawn from their own cells over the base grid, with their own glyph cache.
 pub struct PanePass<'a> {
-    pub atlases: Atlases<'a>,
+    /// The glyphs of each text size the layers use.
+    pub atlases: Vec<Atlases<'a>>,
     pub layers: Vec<PaneLayer<'a>>,
 }
 
 pub struct PaneLayer<'a> {
+    /// Which of the pass's atlases has this pane's glyphs.
+    pub atlas: usize,
     pub rows: &'a [crate::render::scene::RowScene],
     /// The pane's pixels right of and below its last whole cell.
     pub fill: Vec<crate::render::scene::Rect>,
@@ -120,9 +123,8 @@ pub struct Renderer {
     layer_vertices: Vec<f32>,
     mask_atlas: AtlasTexture,
     color_atlas: AtlasTexture,
-    /// The atlases of [`PanePass`], whose glyphs have another size.
-    pane_mask_atlas: AtlasTexture,
-    pane_color_atlas: AtlasTexture,
+    /// The mask and color textures of each of [`PanePass::atlases`].
+    pane_atlases: Vec<(AtlasTexture, AtlasTexture)>,
     images: HashMap<ImageKey, ImageTexture>,
     image_vertices: Vec<f32>,
     image_batches: Vec<ImageBatch>,
@@ -219,8 +221,6 @@ impl Renderer {
 
             let mask_atlas = atlas_texture(&gl, glow::RED, glow::R8 as i32)?;
             let color_atlas = atlas_texture(&gl, glow::RGBA, glow::RGBA8 as i32)?;
-            let pane_mask_atlas = atlas_texture(&gl, glow::RED, glow::R8 as i32)?;
-            let pane_color_atlas = atlas_texture(&gl, glow::RGBA, glow::RGBA8 as i32)?;
 
             gl.bind_vertex_array(None);
             gl.disable(glow::DEPTH_TEST);
@@ -243,8 +243,7 @@ impl Renderer {
                 layer_vertices: Vec::new(),
                 mask_atlas,
                 color_atlas,
-                pane_mask_atlas,
-                pane_color_atlas,
+                pane_atlases: Vec::new(),
                 images: HashMap::new(),
                 image_vertices: Vec::new(),
                 image_batches: Vec::new(),
@@ -271,10 +270,7 @@ impl Renderer {
         upload_atlas(&self.gl, &mut self.mask_atlas, atlases.mask);
         upload_atlas(&self.gl, &mut self.color_atlas, atlases.color);
 
-        if let Some(panes) = frame.panes {
-            upload_atlas(&self.gl, &mut self.pane_mask_atlas, panes.atlases.mask);
-            upload_atlas(&self.gl, &mut self.pane_color_atlas, panes.atlases.color);
-        }
+        self.upload_pane_atlases(frame.panes.map_or(&[], |panes| &panes.atlases));
 
         let scene_changed = self.retained != Some(scene.identity());
         let everything = scene_changed || scene.rebuilt_everything();
@@ -492,6 +488,44 @@ impl Renderer {
         }
     }
 
+    /// Keep one pair of textures for each text size on screen. A pane whose textures cannot be
+    /// made is drawn without its glyphs.
+    fn upload_pane_atlases(&mut self, atlases: &[Atlases<'_>]) {
+        for (mask, color) in self
+            .pane_atlases
+            .drain(atlases.len().min(self.pane_atlases.len())..)
+        {
+            unsafe {
+                self.gl.delete_texture(mask.texture);
+                self.gl.delete_texture(color.texture);
+            }
+        }
+        while self.pane_atlases.len() < atlases.len() {
+            let pair = unsafe {
+                atlas_texture(&self.gl, glow::RED, glow::R8 as i32).and_then(|mask| {
+                    match atlas_texture(&self.gl, glow::RGBA, glow::RGBA8 as i32) {
+                        Ok(color) => Ok((mask, color)),
+                        Err(error) => {
+                            self.gl.delete_texture(mask.texture);
+                            Err(error)
+                        },
+                    }
+                })
+            };
+            match pair {
+                Ok(pair) => self.pane_atlases.push(pair),
+                Err(error) => {
+                    log::error!("no texture for the glyphs of a pane's text size: {error:#}");
+                    break;
+                },
+            }
+        }
+        for ((mask, color), atlases) in self.pane_atlases.iter_mut().zip(atlases) {
+            upload_atlas(&self.gl, mask, atlases.mask);
+            upload_atlas(&self.gl, color, atlases.color);
+        }
+    }
+
     /// Draws each pane's own cells inside its visible regions, for the base grid at `origin` and
     /// between the target rows `clip`. Leaves the scissor test disabled.
     unsafe fn draw_panes(
@@ -526,7 +560,14 @@ impl Renderer {
                     };
                     self.gl.enable(glow::SCISSOR_TEST);
                     self.scissor(region, viewport);
-                    self.draw_pane_cells(&pane.fill, pane.rows, &panes.atlases, viewport, at);
+                    self.draw_pane_cells(
+                        pane.atlas,
+                        &pane.fill,
+                        pane.rows,
+                        panes.atlases.get(pane.atlas),
+                        viewport,
+                        at,
+                    );
                 }
             }
             self.gl.disable(glow::SCISSOR_TEST);
@@ -559,7 +600,15 @@ impl Renderer {
                     let left = bar.left as f32;
                     self.gl.enable(glow::SCISSOR_TEST);
                     self.scissor(region, viewport);
-                    self.draw_pane_cells(&pane.fill, &[], &panes.atlases, viewport, (left, 0.0));
+                    let atlases = panes.atlases.get(pane.atlas);
+                    self.draw_pane_cells(
+                        pane.atlas,
+                        &pane.fill,
+                        &[],
+                        atlases,
+                        viewport,
+                        (left, 0.0),
+                    );
                     // Whole cells are drawn together. Rows closer than that take a pass each.
                     let count = part.rows.len() as i32;
                     let (passes, rows) = if part.pitch == bar.cell {
@@ -584,9 +633,10 @@ impl Renderer {
                         // of a row beyond the scissor box through.
                         let shown = row as usize..((row + rows) as usize).min(pane.rows.len());
                         self.draw_pane_cells(
+                            pane.atlas,
                             &[],
                             pane.rows.get(shown).unwrap_or_default(),
-                            &panes.atlases,
+                            atlases,
                             viewport,
                             (left, y as f32),
                         );
@@ -611,12 +661,17 @@ impl Renderer {
 
     unsafe fn draw_pane_cells(
         &mut self,
+        atlas: usize,
         fill: &[crate::render::scene::Rect],
         rows: &[crate::render::scene::RowScene],
-        atlases: &Atlases<'_>,
+        atlases: Option<&Atlases<'_>>,
         viewport: (f32, f32),
         origin: (f32, f32),
     ) {
+        let textures = self
+            .pane_atlases
+            .get(atlas)
+            .map(|(mask, color)| (mask.texture, color.texture));
         unsafe {
             self.gl.active_texture(glow::TEXTURE0);
             self.layer_vertices.clear();
@@ -632,12 +687,14 @@ impl Renderer {
                 viewport,
                 origin,
             );
+            let Some((atlases, (mask, color))) = atlases.zip(textures) else {
+                return;
+            };
             self.layer_vertices.clear();
             for row in rows {
                 push_glyph_vertices(&mut self.layer_vertices, &row.glyphs, atlases.mask);
             }
-            self.gl
-                .bind_texture(glow::TEXTURE_2D, Some(self.pane_mask_atlas.texture));
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(mask));
             draw_pass(
                 &self.gl,
                 &self.layer_glyph,
@@ -650,8 +707,7 @@ impl Renderer {
             for row in rows {
                 push_glyph_vertices(&mut self.layer_vertices, &row.color_glyphs, atlases.color);
             }
-            self.gl
-                .bind_texture(glow::TEXTURE_2D, Some(self.pane_color_atlas.texture));
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(color));
             draw_pass(
                 &self.gl,
                 &self.layer_color,

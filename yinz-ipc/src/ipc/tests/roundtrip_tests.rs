@@ -7266,10 +7266,12 @@ fn compact_pane_text_size_round_trips_and_rejects_unknown_choices() {
         PaneTextSize::Normal,
         PaneTextSize::Compact,
         PaneTextSize::Reset,
+        PaneTextSize::Smaller,
+        PaneTextSize::Larger,
     ] {
         test_client_roundtrip!(ClientToServerMsg::PaneTextSize(choice));
     }
-    for choice in [0, 4, -1] {
+    for choice in [0, 6, -1] {
         let message = proto::ClientToServerMsg {
             message: Some(Message::PaneTextSize(proto::PaneTextSizeMsg { choice })),
             ..Default::default()
@@ -7280,13 +7282,44 @@ fn compact_pane_text_size_round_trips_and_rejects_unknown_choices() {
 
 #[test]
 fn pane_grid_reports_and_mouse_roundtrip() {
-    use yinz_types::structured_render::{PaneMetrics, PaneMouse};
+    use yinz_types::structured_render::{PaneMetrics, PaneMouse, ScaledCells};
     test_client_roundtrip!(ClientToServerMsg::PaneMetrics(PaneMetrics {
         epoch: 4,
         revision: 2,
         normal: (8, 20),
-        compact: (6, 16)
+        scaled: ScaledCells::compact((6, 16))
     }));
+    test_client_roundtrip!(ClientToServerMsg::PaneMetrics(PaneMetrics {
+        epoch: 4,
+        revision: 2,
+        normal: (10, 20),
+        scaled: ScaledCells::measure(|scale| (scale.percent() / 10, scale.percent() / 5))
+    }));
+    // A count this version does not know, a length no cell has, and a compact cell that is not
+    // the one the older fields give.
+    for (cells, compact) in [
+        (vec![8; 24], 8),
+        (vec![70_000; 26], 8),
+        (vec![5000; 26], 5000),
+        (vec![9; 26], 8),
+    ] {
+        use crate::client_server_contract::client_server_contract as proto;
+        let message = proto::ClientToServerMsg {
+            message: Some(proto::client_to_server_msg::Message::PaneMetrics(
+                proto::PaneMetricsMsg {
+                    epoch: 1,
+                    revision: 1,
+                    width: 10,
+                    height: 10,
+                    compact_width: compact,
+                    compact_height: compact,
+                    scaled_cells: cells,
+                },
+            )),
+            ..Default::default()
+        };
+        assert!(ClientToServerMsg::try_from(message).is_err());
+    }
     test_client_roundtrip!(ClientToServerMsg::PaneMouse(PaneMouse {
         epoch: 4,
         revision: 2,

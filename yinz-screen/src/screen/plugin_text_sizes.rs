@@ -1,12 +1,13 @@
 //! The default text size of tiled plugin panes, resolved with the host's plugin directories.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use yinz_config::config::{PluginTextSize, PluginTextSizes};
+use yinz_config::config::PluginTextSizes;
 use yinz_config::kdl::plugin_text_sizes::{resolve, ResolvedPluginTextSizes};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::input::layout::{Run, RunPluginLocation, RunPluginOrAlias};
 use yinz_types::input::plugins::{PluginAliases, PluginTag};
+use yinz_types::structured_render::TextScale;
 
 use super::{Screen, ScreenCore};
 use crate::panes::PaneId;
@@ -99,14 +100,16 @@ impl ScreenCore {
             .contains_key(&RunPluginLocation::Yinz(PluginTag::new("tab-bar")))
     }
 
-    /// Every plugin pane that an entry makes compact unless its viewer chose otherwise.
-    pub(super) fn default_compact_panes(&self) -> Vec<PaneId> {
+    /// The text size of every plugin pane that has other text than normal unless its viewer chose
+    /// otherwise.
+    pub(super) fn default_text_scales(&self) -> HashMap<PaneId, TextScale> {
         let sizes = &self.plugin_text_sizes.resolved.sizes;
-        if !sizes.values().any(|size| *size == PluginTextSize::Compact) {
-            return vec![];
+        if sizes.values().all(|size| size.scale() == TextScale::NORMAL) {
+            return HashMap::new();
         }
-        let is_compact = |location: &RunPluginLocation| {
-            sizes.get(location).copied() == Some(PluginTextSize::Compact)
+        let scale_of = |location: &RunPluginLocation| {
+            let scale = sizes.get(location)?.scale();
+            (scale != TextScale::NORMAL).then_some(scale)
         };
         self.tabs
             .values()
@@ -115,23 +118,24 @@ impl ScreenCore {
                     .into_iter()
                     .filter_map(move |id| Some((id, tab.get_pane_with_id(PaneId::Plugin(id))?)))
             })
-            .filter(|(id, pane)| {
+            .filter_map(|(id, pane)| {
                 // The host publishes which manifest a file location selected.
-                if let Some(manifest) = self.manifest_identities.get(id) {
-                    return is_compact(&RunPluginLocation::File(manifest.clone()));
-                }
-                match pane.invoked_with() {
-                    Some(Run::Plugin(RunPluginOrAlias::RunPlugin(run))) => {
-                        is_compact(&run.location)
-                    },
-                    Some(Run::Plugin(RunPluginOrAlias::Alias(alias))) => alias
-                        .run_plugin
-                        .as_ref()
-                        .is_some_and(|run| is_compact(&run.location)),
-                    _ => false,
-                }
+                let scale = if let Some(manifest) = self.manifest_identities.get(&id) {
+                    scale_of(&RunPluginLocation::File(manifest.clone()))
+                } else {
+                    match pane.invoked_with() {
+                        Some(Run::Plugin(RunPluginOrAlias::RunPlugin(run))) => {
+                            scale_of(&run.location)
+                        },
+                        Some(Run::Plugin(RunPluginOrAlias::Alias(alias))) => alias
+                            .run_plugin
+                            .as_ref()
+                            .and_then(|run| scale_of(&run.location)),
+                        _ => None,
+                    }
+                };
+                Some((PaneId::Plugin(id), scale?))
             })
-            .map(|(id, _)| PaneId::Plugin(id))
             .collect()
     }
 }

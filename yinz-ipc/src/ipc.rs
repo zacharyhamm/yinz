@@ -23,7 +23,7 @@ use yinz_types::keys::KeyModifier;
 use yinz_types::keys::KeyWithModifier;
 use yinz_types::pane_size::Size;
 use yinz_types::pane_size::SizeInPixels;
-use yinz_types::render_negotiation::{AttachmentGeneration, Request};
+use yinz_types::render_negotiation::{AttachmentGeneration, Request, PANE_GRIDS, PANE_TEXT_SCALES};
 use yinz_types::style::HostTerminalThemeMode;
 use yinz_types::style::Style;
 
@@ -628,7 +628,7 @@ impl<T: Serialize> IpcSenderWithContext<T> {
 
     fn server_envelope(&mut self, msg: ServerToClientMsg) -> ProtoServerToClientMsg {
         use crate::client_server_contract::client_server_contract::server_to_client_msg::Message;
-        use yinz_types::render_negotiation::{Decision, PANE_GRIDS};
+        use yinz_types::render_negotiation::Decision;
         if let ServerToClientMsg::NativeRenderResult(decision) = &msg {
             let enabled = match decision {
                 Decision::Selected(a) => Some(a.features & PANE_GRIDS != 0),
@@ -1030,7 +1030,7 @@ where
                         | ClientToServerMsg::PaneMouse(_)
                         | ClientToServerMsg::PaneTextSize(_) => return Ok(None),
                         ClientToServerMsg::NativeRenderRequest(Request::Offer(o)) => {
-                            o.features &= !yinz_types::render_negotiation::PANE_GRIDS
+                            o.features &= !(PANE_GRIDS | PANE_TEXT_SCALES)
                         },
                         _ => {},
                     }
@@ -1058,7 +1058,7 @@ where
                 if let ClientToServerMsg::NativeRenderRequest(Request::Offer(offer)) = &mut msg
                     && (!*negotiation.received_offer.get_or_init(|| tag.is_some()) || tag.is_none())
                 {
-                    offer.features &= !yinz_types::render_negotiation::PANE_GRIDS;
+                    offer.features &= !(PANE_GRIDS | PANE_TEXT_SCALES);
                 }
                 let grids = negotiation
                     .pane_grids

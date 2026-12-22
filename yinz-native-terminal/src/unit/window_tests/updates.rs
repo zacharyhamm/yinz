@@ -2541,12 +2541,12 @@ fn pane_grid_motion_distinguishes_compact_hits_and_revokes_fallback() {
             epoch: 1,
             revision: 1,
             normal: (8, 20),
-            compact: (6, 16),
+            scaled: ScaledCells::compact((6, 16)),
         },
         panes: vec![PaneGrid {
             token: 7,
             size: (4, 1),
-            compact: true,
+            scale: TextScale::COMPACT,
             cells: vec![WireCell::BLANK; 4],
             ..Default::default()
         }],
@@ -2609,7 +2609,7 @@ fn pane_grid_motion_distinguishes_compact_hits_and_revokes_fallback() {
         })
     ));
     grids.panes[0].size = (4, 1);
-    grids.panes[0].compact = true;
+    grids.panes[0].scale = yinz_types::structured_render::TextScale::COMPACT;
     assert!(app.state.apply_frame(&frame(3, Some(&grids))).is_err());
     app.state.apply_frame(&frame(3, None)).unwrap();
     point_at_pixel(&mut app, 0., 0.);
@@ -2663,7 +2663,10 @@ fn pane_grid_metrics_resend_on_stale_epoch_and_stop_on_echo() {
     let ClientToServerMsg::PaneMetrics(clamped) = peer.receive() else {
         panic!("missing clamped metrics")
     };
-    assert_eq!(clamped.compact, clamped.normal);
+    assert_eq!(
+        clamped.cell(yinz_types::structured_render::TextScale::COMPACT),
+        clamped.normal
+    );
     assert!(sent_mouse(&mut app, &mut peer).is_empty());
     apply(
         &mut app,

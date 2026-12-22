@@ -994,7 +994,7 @@ fn plugin_text_sizes_that_conflict_through_a_shared_alias_survive_the_update_inv
     assert_eq!(conflict.warnings.len(), 1);
     assert_eq!(
         conflict.sizes.into_values().collect::<Vec<_>>(),
-        [PluginTextSize::Normal]
+        [PluginTextSize::NORMAL]
     );
     let decoded = parse(&carried.to_string(false).unwrap());
     assert_eq!(decoded.plugin_text_sizes, attached.plugin_text_sizes);

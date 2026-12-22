@@ -14,18 +14,25 @@ pub struct PaneGridInputs {
     pub metrics: PaneMetrics,
     /// See [`native_clip`].
     pub clip: (u16, u16),
-    /// Panes this client shows with compact text, where policy allows it.
-    pub compact: HashSet<PaneId>,
-    /// The builtin tab bars, if this client's window places their compact rows itself. Only
-    /// then can one be compact under a display cutout.
+    /// The text size of each pane this client shows with other text than normal, where policy
+    /// allows it.
+    pub scales: HashMap<PaneId, TextScale>,
+    /// The builtin tab bars, if this client's window places the rows of one with its own cells
+    /// itself. Only then can one be compact under a display cutout.
     pub tab_bars: HashSet<PaneId>,
 }
 
 impl PaneGridInputs {
-    /// The compact grid size of a pane whose content starts `header` rows below its frame.
+    /// The size of a pane's own grid with text of `scale`, when the pane's content starts
+    /// `header` rows below its frame.
     /// `None` when the window cuts off any of that content: a grid for the visible part would
     /// be unrelated to the pane, and the window rejects one that does not fit its rect.
-    pub fn compact_size(&self, rect: &PaneRect, header: usize) -> Option<(u16, u16)> {
+    pub fn scaled_size(
+        &self,
+        scale: TextScale,
+        rect: &PaneRect,
+        header: usize,
+    ) -> Option<(u16, u16)> {
         let header = u8::try_from(header).ok()?;
         let whole = rect.below_header(header)?;
         let shown = rect
@@ -33,7 +40,7 @@ impl PaneGridInputs {
             .below_header(header)?;
         ((whole.content_cols(), whole.content_rows())
             == (shown.content_cols(), shown.content_rows()))
-            .then(|| self.metrics.capacity(&shown, true))
+            .then(|| self.metrics.capacity(&shown, scale))
             .flatten()
     }
 }
@@ -42,7 +49,7 @@ impl PaneGridInputs {
 #[derive(Clone, Debug, Default)]
 pub(in crate::output) struct PaneLocalPass {
     /// Every pane with its own grid for this client, whether or not it rendered.
-    sizes: HashMap<PaneId, (u16, u16)>,
+    sizes: HashMap<PaneId, (TextScale, (u16, u16))>,
     pub(super) contents: Vec<PaneLocalContent>,
     cursor: Option<(PaneId, CursorState)>,
 }
@@ -81,6 +88,7 @@ impl PaneLocalContent {
 /// One pane's own cells as this client last received them.
 #[derive(Default)]
 pub(super) struct RetainedGrid {
+    pub(super) scale: TextScale,
     pub(super) size: (u16, u16),
     pub(super) cells: Vec<WireCell>,
     pub(super) clusters: ClusterRecord,
@@ -90,9 +98,10 @@ pub(super) struct RetainedGrid {
 }
 
 impl RetainedGrid {
-    fn new(size: (u16, u16)) -> Self {
+    fn new(scale: TextScale, size: (u16, u16)) -> Self {
         let cells = usize::from(size.0) * usize::from(size.1);
         Self {
+            scale,
             size,
             cells: vec![WireCell::BLANK; cells],
             clusters: ClusterRecord::default(),
@@ -211,18 +220,15 @@ impl NativeRenderState {
     pub fn pane_metrics(&self) -> PaneMetrics {
         self.grid.metrics
     }
-    pub fn text_size(&self, pane: PaneId) -> Option<ChosenTextSize> {
+    pub fn text_size(&self, pane: PaneId) -> Option<TextScale> {
         self.text_sizes.get(&pane).copied()
     }
-    /// Panes this client chose compact text for.
-    pub fn compact_panes(&self) -> impl Iterator<Item = PaneId> + '_ {
-        self.text_sizes
-            .iter()
-            .filter(|(_, size)| **size == ChosenTextSize::Compact)
-            .map(|(pane, _)| *pane)
+    /// The text size this client chose for each pane it made a choice for.
+    pub fn text_sizes(&self) -> impl Iterator<Item = (PaneId, TextScale)> + '_ {
+        self.text_sizes.iter().map(|(pane, size)| (*pane, *size))
     }
     /// Record this client's choice for a pane, or forget it. Returns whether it changed.
-    pub fn set_text_size(&mut self, pane: PaneId, size: Option<ChosenTextSize>) -> bool {
+    pub fn set_text_size(&mut self, pane: PaneId, size: Option<TextScale>) -> bool {
         let previous = match size {
             Some(size) => self.text_sizes.insert(pane, size),
             None => self.text_sizes.remove(&pane),
@@ -246,10 +252,10 @@ impl NativeRenderState {
         self.force_repaint();
         true
     }
-    /// The cells this viewer measured, while it can negotiate compact panes.
-    pub fn compact_density(&self) -> Option<CellDensity> {
+    /// The cells this viewer measured for text of `scale`, while it can negotiate pane grids.
+    pub fn cell_density(&self, scale: TextScale) -> Option<CellDensity> {
         (self.agreement.features & caps::PANE_GRIDS != 0)
-            .then(|| self.grid.metrics.density())
+            .then(|| self.grid.metrics.density(scale))
             .flatten()
     }
     pub fn retry_grid(&mut self, seq: u64) -> bool {
@@ -360,28 +366,30 @@ impl GridState {
     pub(super) fn differs(&self, pass: &PaneLocalPass) -> bool {
         self.cursor != pass.cursor
             || self.panes.len() != pass.sizes.len()
-            || pass
-                .sizes
-                .iter()
-                .any(|(pane, size)| self.panes.get(pane).is_none_or(|grid| grid.size != *size))
+            || pass.sizes.iter().any(|(pane, shape)| {
+                self.panes
+                    .get(pane)
+                    .is_none_or(|grid| (grid.scale, grid.size) != *shape)
+            })
     }
     /// Take this pass's sizes and cursor, dropping the cells of every pane that lost its grid
-    /// or changed its size. `cleared` also resets the client's links, which the cells name.
+    /// or changed its size. Another text size with as many cells keeps them. `cleared` also resets the client's links, which the cells name.
     pub(super) fn begin(&mut self, pass: Option<&PaneLocalPass>, cleared: bool) {
         if cleared {
             for grid in self.panes.values_mut() {
-                *grid = RetainedGrid::new(grid.size);
+                *grid = RetainedGrid::new(grid.scale, grid.size);
             }
         }
         // Without a pass the client's tab did not render, and nothing about it changed.
         let Some(pass) = pass else { return };
         self.cursor = pass.cursor;
         self.panes.retain(|pane, _| pass.sizes.contains_key(pane));
-        for (pane, size) in &pass.sizes {
+        for (pane, (scale, size)) in &pass.sizes {
             let grid = self.panes.entry(*pane).or_default();
             if grid.size != *size {
-                *grid = RetainedGrid::new(*size);
+                *grid = RetainedGrid::new(*scale, *size);
             }
+            grid.scale = *scale;
         }
     }
     /// Ask for a repaint once the client acknowledges `seq`, unless one already failed to
@@ -446,7 +454,7 @@ impl GridState {
                 // The client decodes the frame only if the grid fits the rect it receives.
                 let fits = r
                     .below_header(header)
-                    .and_then(|r| self.metrics.capacity(&r, true))
+                    .and_then(|r| self.metrics.capacity(&r, grid.scale))
                     == Some(grid.size);
                 let clusters = grid.clusters.entries_len();
                 if !fits || !grid.complete() {
@@ -459,7 +467,7 @@ impl GridState {
                     cells_left -= grid.cells.len();
                     clusters_left -= clusters;
                     entry = PaneGrid {
-                        compact: true,
+                        scale: grid.scale,
                         bar: tab_bars.contains(&pane),
                         header,
                         size: grid.size,
@@ -547,10 +555,18 @@ impl Output {
     pub fn pane_grid_inputs(&self) -> &HashMap<ClientId, PaneGridInputs> {
         &self.pane_grid_inputs
     }
-    /// The panes with their own grid for `client`, from the pass that renders its tab.
+    /// The panes with their own grid for `client`, from the pass that renders its tab. Their
+    /// text sizes are in the client's inputs.
     pub fn set_pane_grid_sizes(&mut self, client: ClientId, sizes: HashMap<PaneId, (u16, u16)>) {
-        if self.collect_pane_local && self.pane_grid_inputs.contains_key(&client) {
-            self.pane_local.entry(client).or_default().sizes = sizes;
+        if let Some(inputs) = self
+            .pane_grid_inputs
+            .get(&client)
+            .filter(|_| self.collect_pane_local)
+        {
+            self.pane_local.entry(client).or_default().sizes = sizes
+                .into_iter()
+                .filter_map(|(pane, size)| Some((pane, (*inputs.scales.get(&pane)?, size))))
+                .collect();
         }
     }
     /// Rows a pane rendered at its own grid size, before anything crops or covers them.
@@ -566,7 +582,7 @@ impl Output {
             return;
         }
         if let Some(local) = self.pane_local.get_mut(&client)
-            && let Some(size) = local.sizes.get(&pane).copied()
+            && let Some((_, size)) = local.sizes.get(&pane).copied()
         {
             local.contents.push(PaneLocalContent {
                 pane,

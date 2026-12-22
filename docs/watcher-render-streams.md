@@ -46,9 +46,10 @@ passes in the same tick, over the same set of tabs (`Screen::deferred_tabs`):
 
 ### Views of a shell larger than its pane
 
-Another viewer's compact cell can make a shell's grid larger than the pane. The
-pane then renders the whole grid once, and `pane_contents_and_ui.rs` crops that
-output for each client to the client's own view (`Pane::client_view`).
+Another viewer's text size can make a shell's grid larger or smaller than the pane.
+The pane then renders the whole grid once, and `pane_contents_and_ui.rs` crops that
+output for each client to the client's own view (`Pane::client_view`), with blanks
+where the grid ends before the pane does.
 
 - Views settle before a regular pass draws (`Pane::refresh_client_view`), so the
   crop and the cursor agree.

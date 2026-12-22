@@ -21,7 +21,7 @@ use yinz_panes::ui::{boundaries::Boundaries, pane_boundaries_frame::PaneFrame};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::PluginId;
 use yinz_types::pane_size::PaneGeom;
-use yinz_types::structured_render::PaneRect;
+use yinz_types::structured_render::{PaneRect, TextScale};
 
 /// The frames a cursor pass places cursors in.
 #[derive(Clone, Copy)]
@@ -1040,22 +1040,24 @@ impl Tab {
     /// their own; they only need a pass that runs this. A pane has its own grid while all of
     /// these hold:
     ///
-    /// - the client is connected to this tab, or left the pane compact here (see below);
+    /// - the client is connected to this tab, or left the pane with its own grid here (see below);
     /// - `inputs` has an entry for it: a native window that agreed to pane grids, with usable
     ///   measurements and a known size;
-    /// - the pane is compact for the client, by its choice or the plugin's default;
+    /// - the pane has other text than normal for the client, by its choice or the plugin's default;
     /// - the pane is tiled and its contents are drawn;
     /// - the pane shows its own content to the client, not the guest session modal or the message
     ///   of a loading pane tab, which exist in the frame alone;
     /// - its content holds no images;
+    /// - at least one of the text size's cells fits in it;
     /// - for a plugin, no display cutout covers its top row, because the window draws the rows
     ///   there closer together than whole cells. The builtin tab bar is an exception in windows
-    ///   that place its rows themselves, if none of them crosses the edge of the cutout's rows;
+    ///   that place its rows themselves, if it is compact and none of its rows crosses the edge
+    ///   of the cutout's. Such a window makes room there for compact letters, not for others;
     /// - the client's window shows all of its content;
     /// - the window's grids fit the wire's cell budget, counted in pane order.
     ///
-    /// A client that went to another tab keeps the compact grids it left here while the rest
-    /// holds, so that it finds them drawn when it returns. No pane becomes compact for it
+    /// A client that went to another tab keeps the grids it left here while the rest
+    /// holds, so that it finds them drawn when it returns. No pane gets a grid for it
     /// meanwhile, and whether its window shows all of a pane is decided when it is back. A shell's
     /// shared size is not kept with them: `Screen::reconcile_shell_density` gives it to viewers.
     ///
@@ -1071,7 +1073,7 @@ impl Tab {
             let wanted = self.wanted_pane_grids(client, inputs);
             match inputs
                 .get(&client)
-                .and_then(|inputs| inputs.metrics.density())
+                .and_then(|inputs| inputs.metrics.density(TextScale::COMPACT))
             {
                 Some(density) => self.cell_densities.insert(client, density),
                 None => self.cell_densities.remove(&client),
@@ -1086,7 +1088,7 @@ impl Tab {
                         continue;
                     }
                     changed |= !self
-                        .away_compact_panes
+                        .away_scaled_panes
                         .get(&client)
                         .is_some_and(|left| left.contains(&id));
                 }
@@ -1128,27 +1130,26 @@ impl Tab {
     ) -> HashMap<PaneId, (u16, u16)> {
         let Some(inputs) = inputs
             .get(&client)
-            .filter(|inputs| !inputs.compact.is_empty())
+            .filter(|inputs| !inputs.scales.is_empty())
         else {
             return HashMap::new();
         };
         let mut inputs = Cow::Borrowed(inputs);
         if !self.has_connected_client(&client) {
-            let Some(left) = self.away_compact_panes.get(&client) else {
+            let Some(left) = self.away_scaled_panes.get(&client) else {
                 return HashMap::new();
             };
             let inputs = inputs.to_mut();
-            inputs.compact.retain(|pane| left.contains(pane));
+            inputs.scales.retain(|pane, _| left.contains(pane));
             // The clip is for the tab the client is in now, which can be centred differently.
             inputs.clip = (u16::MAX, u16::MAX);
         }
         let drawn = self.tiled_panes.rendered_pane_ids();
         let mut cells = yinz_types::structured_render::MAX_GRID_CELLS;
         self.native_panes(client, false)
-            .filter(|(_, entry)| {
-                inputs.compact.contains(&entry.pane) && drawn.contains(&entry.pane)
-            })
+            .filter(|(_, entry)| drawn.contains(&entry.pane))
             .filter_map(|(rect, entry)| {
+                let scale = *inputs.scales.get(&entry.pane)?;
                 let pane = self.tiled_panes.get_pane(entry.pane)?;
                 if pane.client_sees_frame_only(client) || pane.client_grid_has_images(client) {
                     return None;
@@ -1158,13 +1159,11 @@ impl Tab {
                 {
                     let rows = u16::try_from(pane.get_content_rows()).ok()?;
                     let band = u16::try_from(cutout.rows).ok()?;
-                    inputs
-                        .tab_bars
-                        .contains(&entry.pane)
-                        .then(|| inputs.metrics.density()?.band_split(rows, band))
+                    (scale == TextScale::COMPACT && inputs.tab_bars.contains(&entry.pane))
+                        .then(|| inputs.metrics.density(scale)?.band_split(rows, band))
                         .flatten()?;
                 }
-                let size = inputs.compact_size(&rect, pane.content_header_rows())?;
+                let size = inputs.scaled_size(scale, &rect, pane.content_header_rows())?;
                 cells = cells.checked_sub(usize::from(size.0) * usize::from(size.1))?;
                 Some((entry.pane, size))
             })
@@ -1175,7 +1174,7 @@ impl Tab {
     fn sync_pane_grids_for_pass(&mut self, output: &mut Output, drawn: &HashSet<ClientId>) {
         let mut clients = drawn.clone();
         clients.extend(self.connected_clients.to_vec());
-        clients.extend(self.away_compact_panes.keys());
+        clients.extend(self.away_scaled_panes.keys());
         for id in self.get_all_pane_ids() {
             if let Some(pane) = self.get_pane_with_id(id) {
                 clients.extend(pane.clients_with_grid_size());

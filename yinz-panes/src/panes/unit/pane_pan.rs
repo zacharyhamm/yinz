@@ -16,7 +16,7 @@ const ROWS: usize = 4;
 /// Twice as many cells each way: the grid has 12 columns and 8 rows.
 const DENSITY: CellDensity = CellDensity {
     normal: (8, 16),
-    compact: (4, 8),
+    cell: (4, 8),
 };
 
 struct Session {
@@ -263,7 +263,7 @@ fn a_held_view_is_clamped_when_the_grid_shrinks_and_not_when_it_grows_back() {
     // Eight columns by five rows.
     session.pane.set_density(Some(CellDensity {
         normal: (8, 16),
-        compact: (6, 12),
+        cell: (6, 12),
     }));
     session.draw();
     assert_eq!(session.pane.logical_size(), (8, 5));
@@ -627,7 +627,7 @@ fn a_jump_moves_with_the_text_when_the_grid_gets_taller() {
     session.draw();
     let taller = CellDensity {
         normal: (8, 16),
-        compact: (4, 4),
+        cell: (4, 4),
     };
     session.pane.set_density(Some(taller));
     assert_eq!(session.pane.logical_size(), (COLS * 2, ROWS * 4));
@@ -716,4 +716,27 @@ fn a_command_is_selected_where_a_jump_lands_before_it_is_drawn() {
     assert_eq!(session.select_command(A).as_deref(), Some("c7\no7\np7"));
     session.draw();
     assert_eq!(session.shown(A)[0], "$ c7  ");
+}
+
+#[test]
+fn a_pane_too_small_for_one_larger_cell_keeps_normal_cells() {
+    let mut session = Session::new();
+    let shared = Some(SizeInPixels {
+        width: 8,
+        height: 16,
+    });
+    // Six by four normal cells hold one by one of these, and none of the next.
+    let larger = |cell| {
+        Some(CellDensity {
+            normal: (8, 16),
+            cell,
+        })
+    };
+    session.pane.set_density(larger((48, 64)));
+    assert_eq!(session.pane.logical_size(), (1, 1));
+    let own = session.pane.pty_cell(shared).unwrap();
+    assert_eq!((own.width, own.height), (48, 64));
+    session.pane.set_density(larger((49, 65)));
+    assert_eq!(session.pane.logical_size(), (COLS, ROWS));
+    assert_eq!(session.pane.pty_cell(shared), shared);
 }

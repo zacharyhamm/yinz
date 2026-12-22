@@ -46,7 +46,10 @@ pub(super) fn from_kdl(block: &KdlNode) -> Result<PluginTextSizes, ConfigError> 
             };
             let size = size.ok_or_else(|| {
                 kdl_parsing_error!(
-                    format!("plugin_text_sizes entry {name:?} takes one size: \"compact\" or \"normal\""),
+                    format!(
+                        "plugin_text_sizes entry {name:?} takes one size: {}",
+                        PluginTextSize::accepted()
+                    ),
                     node
                 )
             })?;
@@ -116,7 +119,7 @@ pub fn resolve<'a>(
                 "plugin_text_sizes entries disagree about {location}, which stays normal: {}",
                 names.join(", ")
             ));
-            PluginTextSize::Normal
+            PluginTextSize::NORMAL
         };
         resolved.sizes.insert(location, size);
     }

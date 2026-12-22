@@ -1,33 +1,34 @@
-//! Which viewer's compact cell sizes a shell, apart from the frame the shell is drawn in.
+//! Which viewer's text size sizes a shell, apart from the frame the shell is drawn in.
 
 use super::{PaneId, Screen};
 use crate::ClientId;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
-use yinz_types::structured_render::CellDensity;
+use yinz_types::structured_render::{CellDensity, TextScale};
 
 #[derive(Default)]
 pub(super) struct ShellDensity {
-    /// Viewers asking for compact text, earliest first. A request outlives ownership, so its
-    /// viewer can take over once the size is free.
-    requests: Vec<ClientId>,
+    /// Viewers asking for other text than normal and the size they want, earliest first. A
+    /// request outlives ownership, so its viewer can take over once the size is free.
+    requests: Vec<(ClientId, TextScale)>,
     /// The request that sizes the shell now. Kept while eligible, whatever else changes.
     owner: Option<ClientId>,
     applied: Option<CellDensity>,
 }
 
 impl Screen {
-    /// Record or withdraw a viewer's request. [`Self::reconcile_shell_density`] acts on it once
+    /// Record or withdraw a viewer's request. Another size keeps the request's place, and with it
+    /// the shell's ownership. [`Self::reconcile_shell_density`] acts on it once
     /// the instruction has settled.
     pub(super) fn request_shell_density(
         &mut self,
         client_id: ClientId,
         pane_id: PaneId,
-        compact: bool,
+        scale: TextScale,
     ) {
-        if !compact {
+        if scale == TextScale::NORMAL {
             if let Some(entry) = self.core.shell_density.get_mut(&pane_id) {
-                entry.requests.retain(|client| *client != client_id);
+                entry.requests.retain(|(client, _)| *client != client_id);
             }
             return;
         }
@@ -35,15 +36,16 @@ impl Screen {
             return;
         }
         let requests = &mut self.core.shell_density.entry(pane_id).or_default().requests;
-        if !requests.contains(&client_id) {
-            requests.push(client_id);
+        match requests.iter_mut().find(|(client, _)| *client == client_id) {
+            Some((_, wanted)) => *wanted = scale,
+            None => requests.push((client_id, scale)),
         }
     }
 
     /// Client ids are reused, so a departed viewer's requests must not reach its successor.
-    pub(super) fn forget_compact_requests(&mut self, client_id: ClientId) {
+    pub(super) fn forget_text_size_requests(&mut self, client_id: ClientId) {
         for entry in self.core.shell_density.values_mut() {
-            entry.requests.retain(|client| *client != client_id);
+            entry.requests.retain(|(client, _)| *client != client_id);
         }
     }
 
@@ -65,26 +67,23 @@ impl Screen {
                 entry.owner = None;
                 return !entry.requests.is_empty() || entry.applied.is_some();
             }
-            let density_of = |client: &ClientId| {
+            let usable = |(client, scale): &(ClientId, TextScale)| {
                 viewers
                     .contains(client)
                     .then(|| self.core.native_render_clients.get(client))
                     .flatten()
-                    .and_then(|state| state.compact_density())
+                    .and_then(|state| state.cell_density(*scale))
+                    .map(|density| (*client, density))
             };
-            entry.owner = entry
-                .owner
-                .filter(|owner| entry.requests.contains(owner) && density_of(owner).is_some())
-                .or_else(|| {
-                    entry
-                        .requests
-                        .iter()
-                        .copied()
-                        .find(|client| density_of(client).is_some())
-                });
-            entry.applied = entry.owner.as_ref().and_then(density_of);
+            let settled = entry
+                .requests
+                .iter()
+                .find(|(client, _)| Some(*client) == entry.owner)
+                .and_then(usable)
+                .or_else(|| entry.requests.iter().find_map(usable));
+            (entry.owner, entry.applied) = settled.unzip();
             if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
-                // Only a tiled pane can show a compact grid. The request waits for its return.
+                // Only a tiled pane can have its own text size. The request waits for its return.
                 if tab.pane_floats(pane_id) {
                     entry.applied = None;
                 }

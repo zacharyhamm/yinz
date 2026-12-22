@@ -43,7 +43,7 @@ fn place(height: usize, band: Option<Band>, covers: Vec<CellRect>, extend: bool)
         held: &held,
         rows: height * 20 / 16,
         normal: metrics(10, 20),
-        compact: metrics(8, 16),
+        own: metrics(8, 16),
         text: TEXT,
         grid: (COLS, ROWS),
         window: (650, 420),

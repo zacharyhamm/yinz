@@ -1706,7 +1706,7 @@ fn attachment_generation_admits_the_envelope_before_decoding_the_client_payload(
         epoch: 1,
         revision: 1,
         normal: (8, 20),
-        compact: (6, 16),
+        scaled: yinz_types::structured_render::ScaledCells::compact((6, 16)),
     };
     let mut metrics =
         ProtoClientToServerMsg::try_from(ClientToServerMsg::PaneMetrics(report)).unwrap();
@@ -1738,7 +1738,7 @@ fn attachment_generation_admits_the_envelope_before_decoding_the_client_payload(
     ));
     let invalid = ProtoClientToServerMsg::try_from(ClientToServerMsg::PaneMetrics(
         yinz_types::structured_render::PaneMetrics {
-            compact: (0, 16),
+            scaled: yinz_types::structured_render::ScaledCells::compact((0, 16)),
             ..report
         },
     ))

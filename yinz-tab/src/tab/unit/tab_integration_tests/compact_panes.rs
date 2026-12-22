@@ -3,7 +3,7 @@
 use super::*;
 use crate::output::{native_clip, PaneGridInputs};
 use yinz_types::internal_ids::PluginId;
-use yinz_types::structured_render::PaneMetrics;
+use yinz_types::structured_render::{PaneMetrics, ScaledCells, TextScale};
 
 const CLIENT: ClientId = TEST_TAB_CLIENT;
 const PLUGIN: PluginId = PluginId::new(7);
@@ -38,10 +38,10 @@ fn inputs(size: Size) -> PaneGridInputs {
             epoch: 1,
             revision: 1,
             normal: (8, 16),
-            compact: (4, 8),
+            scaled: ScaledCells::compact((4, 8)),
         },
         clip: native_clip(size, None),
-        compact: HashSet::from([PANE]),
+        scales: HashMap::from([(PANE, TextScale::COMPACT)]),
         tab_bars: HashSet::new(),
     }
 }
@@ -136,7 +136,7 @@ fn compact_pane_stays_under_an_overlay_but_an_overlay_is_never_compact() {
     assert!(tab.pane_is_overlay(overlay));
     let mut output = Output::default();
     let mut both = inputs(SIZE);
-    both.compact.insert(overlay);
+    both.scales.insert(overlay, TextScale::COMPACT);
     output.set_pane_grid_inputs(HashMap::from([(CLIENT, both)]), true);
     tab.render(&mut output, None).unwrap();
     assert_compact(&tab);
@@ -409,7 +409,7 @@ fn compact_pane_of_a_client_in_another_tab_ends_with_its_inputs() {
     sizes_sent(&receiver, CLIENT);
     tab.drain_single_client(CLIENT);
     let mut none_compact = inputs(SIZE);
-    none_compact.compact.clear();
+    none_compact.scales.clear();
     let mut output = Output::default();
     output.set_pane_grid_inputs(HashMap::from([(CLIENT, none_compact)]), true);
     tab.render(&mut output, None).unwrap();
@@ -683,7 +683,7 @@ fn compact_tab_bar_under_a_notch_is_told_the_cutout_in_its_own_cells() {
         epoch: 1,
         revision: 1,
         normal: (10, 20),
-        compact: (8, 16),
+        scaled: ScaledCells::compact((8, 16)),
     };
     let (mut tab, receiver) = create_new_tab_with_plugin_receiver(SIZE, ModeInfo::default());
     let bar = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
@@ -719,9 +719,14 @@ fn compact_tab_bar_under_a_notch_is_told_the_cutout_in_its_own_cells() {
         None,
     )
     .unwrap();
-    let draw = |tab: &mut Tab, places_rows: bool| {
+    let draw_at = |tab: &mut Tab, places_rows: bool, scale: TextScale| {
         let mut inputs = inputs(SIZE);
         inputs.metrics = DENSITY;
+        inputs.metrics.scaled = ScaledCells::measure(|scale| match scale {
+            TextScale::COMPACT => (8, 16),
+            _ => (scale.percent() / 10, scale.percent() / 5),
+        });
+        inputs.scales = HashMap::from([(PANE, scale)]);
         if places_rows {
             inputs.tab_bars.insert(PANE);
         }
@@ -731,6 +736,7 @@ fn compact_tab_bar_under_a_notch_is_told_the_cutout_in_its_own_cells() {
         tab.set_force_render();
         tab.render(&mut output, None).unwrap();
     };
+    let draw = |tab: &mut Tab, places_rows| draw_at(tab, places_rows, TextScale::COMPACT);
     let told = || {
         let updates = receiver.try_iter().filter_map(|(instruction, _)| {
             let PluginInstruction::Update(updates) = instruction else {
@@ -772,4 +778,13 @@ fn compact_tab_bar_under_a_notch_is_told_the_cutout_in_its_own_cells() {
     assert_eq!(told().last(), Some(&Some(cutout(33, 47, 2))));
     draw(&mut tab, true);
     assert_eq!(told().last(), Some(&own));
+
+    // The window makes room beside the notch for compact letters alone.
+    let half = TextScale::from_percent(50).unwrap();
+    draw_at(&mut tab, true, half);
+    assert_eq!(grid_size(&tab, CLIENT), None);
+    assert_eq!(told().last(), Some(&Some(cutout(33, 47, 2))));
+    tab.change_mode_info(ModeInfo::default(), CLIENT);
+    draw_at(&mut tab, true, half);
+    assert_eq!(grid_size(&tab, CLIENT), Some((160, 2)));
 }

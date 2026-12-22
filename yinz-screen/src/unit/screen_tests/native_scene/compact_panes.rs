@@ -4,7 +4,9 @@ use super::*;
 use std::path::{Path, PathBuf};
 use yinz_config::config::PluginTextSize;
 use yinz_types::internal_ids::{PluginId, TabNumber};
-use yinz_types::structured_render::{PaneGrid, PaneGrids, PaneMetrics, PaneMouse, PaneTextSize};
+use yinz_types::structured_render::{
+    PaneGrid, PaneGrids, PaneMetrics, PaneMouse, PaneTextSize, ScaledCells, TextScale,
+};
 
 const PLUGIN: PluginId = PluginId::new(7);
 const PANE: PaneId = PaneId::Plugin(PLUGIN);
@@ -175,6 +177,10 @@ impl Scene {
     }
 
     fn accept_metrics(&mut self, window: usize, compact: (u16, u16)) {
+        self.accept_cells(window, ScaledCells::compact(compact));
+    }
+
+    fn accept_cells(&mut self, window: usize, scaled: ScaledCells) {
         let client = self.windows[window].viewer.client;
         self.screen
             .update_pixel_dimensions(client, grid_dimensions(CELL.0.into()));
@@ -187,7 +193,7 @@ impl Scene {
                 epoch: last.epoch,
                 revision: last.revision + 1,
                 normal: CELL,
-                compact,
+                scaled,
             },
             grid_dimensions(CELL.0.into()).character_cell_size,
         ));
@@ -329,7 +335,7 @@ impl Scene {
         let (cols, rows) = self.content_size();
         assert_eq!(self.grid_size(NATIVE), Some((cols * 2, rows * 2)));
         let (_, grid) = self.entry(0);
-        assert!(grid.compact && grid.changeable);
+        assert!((grid.scale == TextScale::COMPACT) && grid.changeable);
         assert_eq!(grid.size, (cols as u16 * 2, rows as u16 * 2));
         let text: String = (0..rows * 2).map(|row| self.grid_row(row)).collect();
         assert_eq!(text.matches(letter).count(), cols * rows * 4 - 1, "{text}");
@@ -494,7 +500,7 @@ fn compact_pane_keeps_each_viewers_grid_when_a_slow_one_recovers() {
         };
         let shows = |scene: &mut Scene, window: usize| {
             let (_, grid) = scene.entry(window);
-            assert!(grid.compact);
+            assert!((grid.scale == TextScale::COMPACT));
             assert_eq!(grid.size, (cols as u16 * 2, rows as u16 * 2));
             grid.cells[0].character()
         };
@@ -550,7 +556,7 @@ fn compact_pane_keeps_each_viewers_grid_when_a_slow_one_recovers() {
                     let at = (usize::from(cursor.x), usize::from(cursor.y));
                     assert_eq!(at, (2 * cols - 3, 2 * rows - 2));
                 },
-                _ => assert!(!grid.has_grid() && !grid.compact),
+                _ => assert!(!grid.has_grid() && !(grid.scale == TextScale::COMPACT)),
             }
             // The repaint alone fills the window, unless it had no cells to repeat.
             held_at = seq(&scene, slow);
@@ -969,15 +975,15 @@ fn compact_pane_choices_apply_in_order() {
     scene.choose(PaneTextSize::Compact);
     scene.settle();
     let state = &scene.screen.core.native_render_clients[&NATIVE];
-    let chosen: Vec<_> = state.compact_panes().collect();
-    assert_eq!(chosen, [PaneId::Plugin(second)]);
+    let chosen: Vec<_> = state.text_sizes().collect();
+    assert_eq!(chosen, [(PaneId::Plugin(second), TextScale::COMPACT)]);
 }
 
 #[test]
 fn compact_pane_choice_is_refused_where_it_cannot_apply() {
     let chosen = |scene: &Scene| {
         let state = &scene.screen.core.native_render_clients[&NATIVE];
-        state.compact_panes().count()
+        state.text_sizes().count()
     };
     let mut scene = Scene::new();
     scene.screen.toggle_command_palette(NATIVE);
@@ -1151,7 +1157,7 @@ fn plugin_default_applies_to_the_matching_plugin_only() {
     let mut scene = Scene::new();
     add_pane_to_tab(&mut scene.screen, TAB, PaneId::Plugin(second), false);
     scene.publish(second, &other);
-    scene.configure(&[(&url(&panel), PluginTextSize::Compact)], &[]);
+    scene.configure(&[(&url(&panel), PluginTextSize::COMPACT)], &[]);
     assert!(!scene.is_compact(PLUGIN) && !scene.is_compact(second));
     // The host can publish which manifest a pane runs after the pane is there.
     scene.publish(PLUGIN, &panel);
@@ -1160,9 +1166,9 @@ fn plugin_default_applies_to_the_matching_plugin_only() {
     scene.settle();
     scene.assert_compact('a');
 
-    scene.configure(&[(&url(&panel), PluginTextSize::Normal)], &[]);
+    scene.configure(&[(&url(&panel), PluginTextSize::NORMAL)], &[]);
     scene.assert_normal();
-    scene.configure(&[(&url(&other), PluginTextSize::Compact)], &[]);
+    scene.configure(&[(&url(&other), PluginTextSize::COMPACT)], &[]);
     assert!(!scene.is_compact(PLUGIN) && scene.is_compact(second));
     scene.configure(&[], &[]);
     assert!(!scene.is_compact(PLUGIN) && !scene.is_compact(second));
@@ -1225,11 +1231,11 @@ fn compact_tab_bar_is_the_default_in_windows_that_place_its_rows() {
     scene.fill(NATIVE, 'a');
     scene.settle();
     let (_, entry) = scene.entry(0);
-    assert!(entry.compact && entry.bar);
+    assert_eq!((entry.scale, entry.bar), (TextScale::COMPACT, true));
     let aliases = [("bar", "yinz:tab-bar")];
     for (size, compact) in [
-        (PluginTextSize::Normal, false),
-        (PluginTextSize::Compact, true),
+        (PluginTextSize::NORMAL, false),
+        (PluginTextSize::COMPACT, true),
     ] {
         scene.configure(&[("bar", size)], &aliases);
         assert_eq!(scene.is_compact(PLUGIN), compact, "{size:?}");
@@ -1240,12 +1246,12 @@ fn compact_tab_bar_is_the_default_in_windows_that_place_its_rows() {
     // Other windows show it compact only when asked, and hear nothing of the bar.
     let mut older = builtin_scene("yinz:tab-bar", 0);
     assert!(!older.is_compact(PLUGIN));
-    older.configure(&[("bar", PluginTextSize::Compact)], &aliases);
+    older.configure(&[("bar", PluginTextSize::COMPACT)], &aliases);
     assert!(older.is_compact(PLUGIN));
     older.fill(NATIVE, 'a');
     older.settle();
     let (_, entry) = older.entry(0);
-    assert!(entry.compact && !entry.bar);
+    assert_eq!((entry.scale, entry.bar), (TextScale::COMPACT, false));
 
     let other = builtin_scene("yinz:strider", caps::COMPACT_TAB_BAR);
     assert!(!other.is_compact(PLUGIN));
@@ -1315,9 +1321,9 @@ fn compact_tab_bar_has_its_size_before_a_tab_is_first_shown() {
 fn plugin_default_matches_a_builtin_by_its_resolved_location() {
     let mut scene = builtin_scene("yinz:strider", 0);
     let aliases = [("files", "yinz:strider"), ("bar", "yinz:tab-bar")];
-    scene.configure(&[("bar", PluginTextSize::Compact)], &aliases);
+    scene.configure(&[("bar", PluginTextSize::COMPACT)], &aliases);
     assert!(!scene.is_compact(PLUGIN));
-    scene.configure(&[("files", PluginTextSize::Compact)], &aliases);
+    scene.configure(&[("files", PluginTextSize::COMPACT)], &aliases);
     assert!(scene.is_compact(PLUGIN));
 }
 
@@ -1329,7 +1335,7 @@ fn plugin_default_finds_a_plugin_in_the_plugin_directories() {
     let (user, moved) = (root.join("user"), root.join("moved"));
     let manifest = install(&user, "size-panel");
     let moved_manifest = install(&moved, "size-panel");
-    let sizes = [("panel", PluginTextSize::Compact)];
+    let sizes = [("panel", PluginTextSize::COMPACT)];
     let aliases = [("panel", "file:size-panel")];
 
     let mut scene = Scene::new();
@@ -1377,7 +1383,7 @@ fn plugin_default_gives_way_to_a_choice_for_one_instance() {
     scene.publish(PLUGIN, &panel);
     scene.publish(twin, &panel);
     scene.publish(third, &other);
-    scene.configure(&[(&url(&panel), PluginTextSize::Compact)], &[]);
+    scene.configure(&[(&url(&panel), PluginTextSize::COMPACT)], &[]);
     let compact = |scene: &Scene| [PLUGIN, twin, third].map(|plugin| scene.is_compact(plugin));
     assert_eq!(compact(&scene), [true, true, false]);
 
@@ -1514,4 +1520,124 @@ fn plugin_default_size_is_withdrawn_once_when_its_viewer_leaves() {
         scene.settle();
         assert_eq!(scene.sizes_sent(NATIVE), [None], "{watched} {away}");
     }
+}
+
+/// Cells of 8 by 16 pixels scaled to every text size, rounded down.
+fn every_cell() -> ScaledCells {
+    ScaledCells::measure(|scale| {
+        let length = |normal| scale.percent() * normal / 100;
+        (length(CELL.0), length(CELL.1))
+    })
+}
+
+fn scale(percent: u16) -> TextScale {
+    TextScale::from_percent(percent).unwrap()
+}
+
+#[test]
+fn enlarged_pane_fills_its_own_grid_and_leaves_blanks_in_the_frame() {
+    let mut scene = Scene::new();
+    scene.accept_cells(0, every_cell());
+    scene.fill(NATIVE, 'n');
+    scene.settle();
+    let (cols, rows) = scene.content_size();
+    let mut last = (cols, rows);
+    let mut seen = vec![];
+    while seen.len() < TextScale::COUNT {
+        scene.choose(PaneTextSize::Larger);
+        scene.settle();
+        let (_, grid) = scene.entry(0);
+        if seen.last() == Some(&grid.scale) {
+            break;
+        }
+        seen.push(grid.scale);
+        let cell = every_cell().get(grid.scale);
+        let own = (
+            cols * usize::from(CELL.0) / usize::from(cell.0),
+            rows * usize::from(CELL.1) / usize::from(cell.1),
+        );
+        assert_eq!(scene.grid_size(NATIVE), Some(own));
+        assert!(own.0 <= last.0 && own.1 <= last.1);
+        last = own;
+        scene.fill(NATIVE, 'a');
+        scene.settle();
+        let (_, grid) = scene.entry(0);
+        assert_eq!(grid.size, (own.0 as u16, own.1 as u16));
+        let text: String = (0..own.1).map(|row| scene.grid_row(row)).collect();
+        assert_eq!(text.matches('a').count(), own.0 * own.1 - 1);
+        // The frame has the same content at its top left and nothing of an older one.
+        let base = scene.base(0);
+        for (y, row) in base.chars().collect::<Vec<_>>().chunks(cols).enumerate() {
+            let row: String = row.iter().collect();
+            let mut expected = "a".repeat(if y < own.1 { own.0 } else { 0 });
+            if y + 1 == own.1 {
+                expected.replace_range(own.0 - 1.., "Z");
+            }
+            assert_eq!(row, format!("{expected:cols$}"), "{:?} {y}", grid.scale);
+        }
+    }
+    let percents: Vec<_> = seen.iter().map(|scale| scale.percent()).collect();
+    // 110% of 8 pixels rounds to 8, but the cell is still taller.
+    assert_eq!(percents, [110, 125, 150, 175, 200, 250, 300]);
+    scene.choose(PaneTextSize::Reset);
+    scene.settle();
+    scene.assert_normal();
+}
+
+#[test]
+fn pane_text_steps_start_at_the_plugins_default_and_stop_at_the_smallest() {
+    let (_directory, root) = plugin_root();
+    let panel = install(&root, "panel");
+    let mut scene = Scene::new();
+    scene.accept_cells(0, every_cell());
+    scene.publish(PLUGIN, &panel);
+    let default = PluginTextSize::from_name("150%").unwrap();
+    scene.configure(&[(&url(&panel), default)], &[]);
+    let shown = |scene: &mut Scene| scene.entry(0).1.scale;
+    let step = |scene: &mut Scene, choice| {
+        scene.choose(choice);
+        scene.settle();
+        scene.fill(NATIVE, 'a');
+        scene.settle();
+        shown(scene)
+    };
+    scene.fill(NATIVE, 'a');
+    scene.settle();
+    assert_eq!(shown(&mut scene), scale(150));
+    for percent in [125, 110, 100, 90, 80, 70, 60, 50, 50] {
+        assert_eq!(step(&mut scene, PaneTextSize::Smaller), scale(percent));
+    }
+    assert_eq!(step(&mut scene, PaneTextSize::Reset), scale(150));
+    // Normal text is a choice too, and wins over the default.
+    assert_eq!(step(&mut scene, PaneTextSize::Normal), TextScale::NORMAL);
+    assert_eq!(step(&mut scene, PaneTextSize::Reset), scale(150));
+}
+
+#[test]
+fn pane_text_steps_stay_within_what_an_older_window_measured() {
+    let mut scene = Scene::new();
+    let chosen = |scene: &Scene| scene.screen.core.native_render_clients[&NATIVE].text_size(PANE);
+    scene.choose(PaneTextSize::Larger);
+    assert_eq!(chosen(&scene), None);
+    for _ in 0..2 {
+        scene.choose(PaneTextSize::Smaller);
+        assert_eq!(chosen(&scene), Some(TextScale::COMPACT));
+    }
+    scene.choose(PaneTextSize::Larger);
+    assert_eq!(chosen(&scene), Some(TextScale::NORMAL));
+}
+
+#[test]
+fn pane_text_size_is_kept_while_the_window_measures_other_cells() {
+    let mut scene = Scene::new();
+    scene.accept_cells(0, every_cell());
+    scene.choose(PaneTextSize::Larger);
+    scene.settle();
+    // The window zoomed so far out that every size has the same cell.
+    scene.accept_cells(0, ScaledCells::measure(|_| CELL));
+    scene.assert_normal();
+    scene.accept_cells(0, every_cell());
+    scene.fill(NATIVE, 'a');
+    scene.settle();
+    assert_eq!(scene.entry(0).1.scale, scale(110));
 }

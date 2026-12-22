@@ -173,7 +173,7 @@ pub struct NativeRenderState {
     size: Option<Size>,
     presentation: Option<Presentation>,
     /// The text size this attachment chose for a pane, kept while the pane lives.
-    text_sizes: HashMap<PaneId, ChosenTextSize>,
+    text_sizes: HashMap<PaneId, TextScale>,
     /// The geometry the last frame carried, after the presentation offset.
     last_geometry: Option<GeometryRecord>,
     /// Full source pane content in tab coordinates and paint order, before viewport clipping.
@@ -723,13 +723,6 @@ fn native_layout(chunk: &CharacterChunk, cols: usize, dx: usize) -> NativeLayout
         index = end;
     }
     NativeLayout { cells, units, fill }
-}
-
-/// A text size an attachment chose for one pane. Without an entry the pane's default applies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChosenTextSize {
-    Normal,
-    Compact,
 }
 
 /// Turns laid-out chunks into wire cells. The frame's rows and the panes' own grids share it,

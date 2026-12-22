@@ -330,7 +330,7 @@ impl TerminalState {
             .is_some_and(|(agreement, _)| agreement.features & feature != 0)
     }
 
-    /// The panes drawn from their own compact cells, in paint order.
+    /// The panes drawn from cells of their own size, in paint order.
     pub(crate) fn pane_surfaces(&self) -> &[PaneSurface] {
         &self.pane_surfaces
     }
@@ -438,7 +438,7 @@ impl TerminalState {
                         || next.metrics.revision < old.metrics.revision
                         || next.metrics.revision == old.metrics.revision
                             && (next.metrics.normal != old.metrics.normal
-                                || next.metrics.compact != old.metrics.compact)
+                                || next.metrics.scaled != old.metrics.scaled)
                         || next.metrics.epoch == old.metrics.epoch
                             && (next.metrics != old.metrics
                                 || geometry.as_ref() != Some(&self.geometry)

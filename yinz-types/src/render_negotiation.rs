@@ -22,6 +22,9 @@ pub const DISPLAY_CUTOUT_ROWS: u32 = 512;
 /// The window places the rows of a compact tab bar itself, so the bar can be compact by
 /// default and under a cutout. Selected only with [`PANE_GRIDS`], whose entries mark the bar.
 pub const COMPACT_TAB_BAR: u32 = 1024;
+/// With `PANE_GRIDS`: the server steps a pane through every `structured_render::TextScale`. A
+/// server without it knows compact and normal text alone, and rejects a request for a step.
+pub const PANE_TEXT_SCALES: u32 = 2048;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -32,7 +35,7 @@ pub const CHUNKED: u32 = 4;
 const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
 const PRODUCED: u32 =
     LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT | DISPLAY_CUTOUT_ROWS;
-const READABLE: u32 = PRODUCED | PANE_GRIDS | COMPACT_TAB_BAR;
+const READABLE: u32 = PRODUCED | PANE_GRIDS | COMPACT_TAB_BAR | PANE_TEXT_SCALES;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -140,7 +143,7 @@ impl Offer {
             features &= !(PANE_ASSOCIATIONS | PANE_GRIDS);
         }
         if features & PANE_GRIDS == 0 {
-            features &= !COMPACT_TAB_BAR;
+            features &= !(COMPACT_TAB_BAR | PANE_TEXT_SCALES);
         }
         let mut media = if features & (KITTY | SIXEL) != 0 {
             INLINE

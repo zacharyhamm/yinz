@@ -1,7 +1,8 @@
 //! Which part of the shared grid each client sees.
 //!
-//! The emulator can be larger than the rectangle a client has for it, because another viewer's
-//! compact cell sized it. Each client then looks at its own part of the one grid. This is
+//! The emulator can be larger or smaller than the rectangle a client has for it, because another
+//! viewer's text size sized it. Each client then looks at its own part of the one grid, with
+//! blanks where the grid ends. This is
 //! session state: it is never saved, migrated or moved to another session.
 use super::*;
 use crate::pane::{ClientView, FakeCursorCells, OwnGridView};
@@ -13,7 +14,7 @@ pub(super) struct View {
     offset: (usize, usize),
     /// Set by a pan, until the client asks to follow the cursor again.
     manual: bool,
-    /// The size of the client's own compact grid.
+    /// The size of the client's own grid.
     own_grid: Option<(usize, usize)>,
     /// The first grid cell in the frame. Equal to `offset` without an own grid. With one it is
     /// the part of the client's view that the frame beneath the grid can hold, which is what

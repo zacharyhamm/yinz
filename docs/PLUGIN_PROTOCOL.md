@@ -152,7 +152,7 @@ terminal reports and reconnects. Text-area reports carry the grid observed by
 the reporting client, so a resize alone cannot reinterpret stale pixel data.
 Shared plugins receive each report in the reporting client's context.
 No default dimensions are invented. The value is the cell of the client's frame. The
-smaller cells of a pane shown with [compact text](PLUGINS.md#default-text-size) are
+cells of a pane shown at [another text size](PLUGINS.md#default-text-size) are
 not reported.
 
 Render carries the size of the pane for the acting client. Viewers of a shared plugin
@@ -990,7 +990,7 @@ interface PaneInfo {
   program_status?: ProgramStatusView; last_hook_at_ms?: Integer | null;
   pane_x: Integer; pane_content_x: Integer; pane_y: Integer; pane_content_y: Integer;
   pane_rows: Integer; pane_content_rows: Integer; pane_columns: Integer; pane_content_columns: Integer;
-  // Column and row, zero based. A shell with compact text can have a grid larger than its pane.
+  // Column and row, zero based. A shell with smaller text can have a grid larger than its pane.
   // This is then the cell in that whole grid, so it can lie outside pane_content_columns and
   // pane_content_rows. Each client sees its own part of the grid, which this does not account for.
   cursor_coordinates_in_pane: CellCoordinates | null; terminal_command: string | null; plugin_url: string | null;

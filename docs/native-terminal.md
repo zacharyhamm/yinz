@@ -1138,17 +1138,23 @@ Host queries do not receive clipboard contents.
 
 ### Text size of one pane
 
-A window can show a single tiled pane with compact text, at 80% of the font size. The
-pane keeps its place, and its program gets more columns and rows. Borders, titles and the
-other panes do not change.
+A window can show a single tiled pane with smaller or larger text than the rest. The
+sizes are 50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 250 and 300% of the window's
+font size. The pane keeps its place, and its program gets more or fewer columns and rows.
+Borders, titles and the other panes do not change. Zooming the window scales every pane
+and keeps their proportions.
 
 **Choosing a size.** These keys act on the focused pane:
 
 | Keys | Text size |
 | --- | --- |
-| Ctrl+Alt+Shift+minus, or Command+Option+minus | Compact |
-| Ctrl+Alt+Shift+plus, or Command+Option+plus | Normal |
+| Ctrl+Alt+Shift+minus, or Command+Option+minus | One size smaller |
+| Ctrl+Alt+Shift+plus, or Command+Option+plus | One size larger |
 | Ctrl+Alt+Shift+0, or Command+Option+0 | Forget the choice |
+
+A press skips sizes that look the same as the current one at the window's font size, and
+does nothing at the smallest and the largest. With a server from before these sizes, the
+keys choose 80% and 100%.
 
 When the focused pane has no choice of sizes, such as a floating pane, the same keys
 zoom the whole window.
@@ -1159,6 +1165,7 @@ start with:
 ```kdl
 plugin_text_sizes {
     files "compact"
+    strider "125%"
 }
 ```
 
@@ -1181,10 +1188,13 @@ you reset it, the pane closes or the window detaches, and it is not saved.
 **Shells have one size.** A plugin draws each client separately, so every client has its
 own size. A shell runs one program for everybody:
 
-- The first window to choose compact text for a shell sets its size, and other windows
-  cannot take that over. It gives the size up when it chooses normal text, resets, detaches
-  or goes to another tab. Then the earliest other window in the tab that chose compact
-  text for the shell takes over. If there is none, the shell returns to its normal size.
+- The first window to choose another size than 100% for a shell sets its columns and rows,
+  and other windows cannot take that over. It keeps them while it steps to other sizes, and
+  gives them up when it returns to 100%, resets, detaches or goes to another tab. Then the
+  earliest other window in the tab that chose a size for the shell takes over. If there is
+  none, the shell returns to its normal size.
+- **Larger text makes the shell smaller for everybody.** Its program gets fewer columns and
+  rows, and clients that show it with smaller text see blanks to the right and below.
 - If everybody leaves the tab, the shell keeps its last size.
 - A client with fewer cells than the shell sees part of it. This applies to ordinary
   terminals and to windows that show the shell with larger text. The part follows the
@@ -1206,25 +1216,26 @@ keys do nothing when you already see the whole shell.
 
 **Attaching, detaching and resizing.** The tab is as wide as its narrowest interactive
 client and as high as its lowest one. When a client attaches, detaches or resizes, the
-panes are laid out again if that changes, and a compact pane then gets as many compact
-cells as fit its new place. Zooming a window, or moving it to a display with another
+panes are laid out again if that changes, and a pane with another text size then gets as many
+of its cells as fit its new place. Zooming a window, or moving it to a display with another
 scale, also measures its cells again. Attaching never changes the text size another
 window chose.
 
 **When text stays normal.** These cases use normal text:
 
 - Ordinary terminals, and windows or servers from before this feature. They can still
-  pan a shell that a newer window made compact, if the server has this feature.
+  pan a shell that a newer window gave smaller text, if the server has this feature.
+- Every size but 80%, in windows or servers that know only compact text.
 - Floating and overlay panes.
 - A pane that shows an image. In a shell only images in view count.
 - A plugin pane under the display cutout of a window in notch mode, except the builtin tab
-  bar.
-- A pane too small for whole compact cells, or a font size at which compact and normal
-  cells come out the same.
-- Panes beyond the limit of 524288 compact cells in one window.
+  bar at 80%.
+- A pane too small for one whole cell of the size, or a font size at which its cells and
+  normal ones come out the same.
+- Panes beyond the limit of 524288 scaled cells in one window.
 
-Except for old programs, compact text returns when the reason ends. See
-[compact panes](#compact-panes-928) and
+Except for old programs, the chosen size returns when the reason ends. See
+[scaled panes](#scaled-panes-928) and
 [shared geometry and input](#shared-geometry-and-input) for the details.
 
 ### Pane `TERM`
@@ -1708,8 +1719,8 @@ in base cells gave these measurements after frame insets. macOS uses
 The last compact cell had visible mask coverage and mapped back to itself.
 The neighboring text and divider stayed fixed. Returning to scale 1 restored
 the original pixels and hits. The feasibility tests use synthetic pane grids.
-The section on compact panes below describes how a pane's own grid is sent, drawn
-and hit, and how viewers with less room pan across a shell sized by a compact cell.
+The section on scaled panes below describes how a pane's own grid is sent, drawn
+and hit, and how viewers with less room pan across a shell sized by a smaller cell.
 
 The `mixed_clients` tests in `yinz-server` put real clients together: a native window and
 an ANSI terminal share a tab with a shell on a real PTY and a plugin that is compact by
@@ -1721,14 +1732,14 @@ sizes to 4–512 px. Use `derive_metrics`, which rounds the M advance and
 ascent plus descent plus leading to whole pixels (minimum one) before cell
 adjustments. Floor each inset pixel extent by its measured cell extent,
 cap each axis at 4096 and leave trailing pixels as padding. Fall back to
-normal for invalid or indistinguishable compact settings, tiny panes or
+normal for invalid or indistinguishable text sizes, tiny panes or
 unsupported image or overlay intersections. If no whole cell fits, skip
 drawing and hits.
 
 Each scene can use its own `GlyphCache` with its own shaping and raster
 entries. The feasibility test translates and clips glyph masks on the CPU. The
-GPU renderer has a second mask and color atlas pair for compact panes, because
-raster keys alone omit size.
+GPU renderer has a mask and color atlas pair for each text size on screen, because
+raster keys alone omit size. The pair goes away when no pane shows that size.
 
 #### Negotiated pane grids (#924)
 
@@ -1744,7 +1755,7 @@ geometry. Its opaque token identifies a pane on this attachment and stays the
 same while the pane exists, whatever its size, focus or grid. Zero identifies a
 screen popup or a mouse target outside panes.
 
-Only a pane with its own compact grid carries cells. Every other pane has a
+Only a pane with its own grid carries cells. Every other pane has a
 token-only entry with zero dimensions: the frame's cells are its content. An
 entry with a grid has the dimensions, an optional cursor in the grid's own
 cells, and either complete rows of WireCells with a pane cluster table and frame
@@ -1753,12 +1764,19 @@ already has in the same epoch. An entry also has these fields:
 
 | Field | Meaning |
 | --- | --- |
-| Flag 1 | The grid has compact cells |
+| Flag 1 | The grid has other cells than normal ones: compact ones, unless the tail says otherwise |
 | Flag 2 | This client can choose the pane's text size |
-| Flag 4 | The compact builtin tab bar, whose rows the window places. Only with flag 1, and only for windows that agreed to `COMPACT_TAB_BAR` (1024) |
+| Flag 4 | The builtin tab bar, whose rows the window places. Only with flag 1, and only for windows that agreed to `COMPACT_TAB_BAR` (1024) |
 | Header rows | Rows at the top of the pane's content (a subtitle or pane tab bar) that belong to the frame. The grid starts below them |
 
-A decoder rejects unknown flags, a popup with either flag, and a grid whose
+**Every text size.** `PANE_TEXT_SCALES` (bit 2048) needs `PANE_GRIDS`. A window with it
+measures its cell at each text size and reports them all; a size it did not measure is
+unavailable. Record 14 then ends in a tail: the number of sizes (13), the width and
+height of each size's cell as `u16`, and one byte per entry with the index of its size.
+Without the bit the window reports only the compact cell, and the record has no tail and
+the same bytes as before.
+
+A decoder rejects unknown flags, a tail with another number of sizes or an unknown index, a popup with either flag, and a grid whose
 dimensions do not match the capacity of the pane's rectangle below its header.
 Geometry is clipped to the window, so a grid sized for an unclipped rectangle is
 an error.
@@ -1774,13 +1792,13 @@ A negotiated mouse message carries the outer event, pixel offsets,
 epoch, revision and target token. Screen checks the live layout before
 notifying plugins of the original outer action. Only pane delivery uses
 the selected cell size. A stale event is discarded without a legacy retry.
-A press needs a cell: pixels past the last whole compact cell belong to the pane
+A press needs a cell: pixels past the last whole cell of its grid belong to the pane
 but hit nothing. A drag or release goes to the pane that holds the press, at the
 row and column the pointer projects to, which can be outside the grid.
 
-#### Compact panes (#928)
+#### Scaled panes (#928)
 
-A window can show one pane with smaller text while its frame, the other panes and
+A window can show one pane with smaller or larger text while its frame, the other panes and
 every other client stay as they are. Every tiled pane supports this. A plugin renders
 each viewer at that viewer's own size (#925). A shell's grid is shared, so the choice
 also sizes the shell for every viewer, as described under
@@ -1788,31 +1806,43 @@ also sizes the shell for every viewer, as described under
 
 **Defaults.** [`plugin_text_sizes`](PLUGINS.md#default-text-size) sets the size a
 plugin's panes start with. Without an entry the builtin tab bar is compact in windows that
-agreed to `COMPACT_TAB_BAR`, and other plugins are normal. The screen matches entries by the identity the plugin host
-gives the plugin, so a pane becomes compact once that and the plugin directories are
+agreed to `COMPACT_TAB_BAR`, and other plugins are normal. The screen matches entries by the
+identity the plugin host gives the plugin, so a pane gets its default once that and the
+plugin directories are
 known. Shells start with normal text.
 
-**Choosing.** `PaneTextSize` (Normal, Compact or Reset) applies to the pane the
+**A size is a step, not a length.** `TextScale` is an index into the fixed percentages.
+The window multiplies its font size, the step, its zoom and the display scale, and only
+then limits and rounds the result, so zooming keeps the proportion between panes.
+
+**Choosing.** `PaneTextSize` (Smaller, Larger, Normal, Compact or Reset) applies to the pane the
 client has focused when the server reaches the message, in order with its keys and
 clicks. The server ignores it while the command palette or a permission modal has
 the keyboard, and for floating and overlay panes. The choice
 is kept per attachment and pane until the pane closes, the client resets it, or
 the attachment ends. Reset returns to the plugin's default. The window keeps no copy.
 
-Ctrl+Alt+Shift, or Command+Option, with minus, plus or zero sends Compact, Normal
-or Reset when the focused pane has flag 2. Otherwise the same keys zoom the window,
+The server finds the next step for Smaller and Larger. It starts at the client's choice,
+else the plugin's default, else normal text. It skips steps the window did not measure
+and steps whose cell is the same as the current one.
+
+Ctrl+Alt+Shift, or Command+Option, with minus, plus or zero sends Smaller, Larger
+or Reset when the focused pane has flag 2. Without `PANE_TEXT_SCALES` minus and plus
+send Compact and Normal. Otherwise the same keys zoom the window,
 as they do without Alt.
 
 **Sizing.** `Tab::sync_pane_grids` is the only place that gives a pane its own grid
 or takes it away. It derives the answer in every render pass, after the pass's
-layout changes. A pane has a compact grid while all of these hold, and the grid of
+layout changes. A pane has its own grid while all of these hold, and the grid of
 its content rectangle otherwise:
 
-- the client is connected to the pane's tab, or left the pane compact there when it went
-  to another tab;
-- the client agreed to pane grids, reported measurements whose compact cell
-  is smaller than its normal one, and has a known window size;
-- the client chose Compact, or made no choice and it is the plugin's default;
+- the client is connected to the pane's tab, or left the pane with a grid there when it
+  went to another tab;
+- the client agreed to pane grids, reported a cell for the text size that differs
+  from its normal one, and has a known window size;
+- the client chose another size than normal, or made no choice and the plugin's default
+  is one;
+- at least one whole cell of that size fits in the pane;
 - the pane is tiled and its content is drawn (not suppressed, behind a fullscreen
   neighbour, a collapsed stack member or an inactive pane tab);
 - the pane shows its own content to that client, not the guest session modal or the
@@ -1829,7 +1859,7 @@ its content rectangle otherwise:
 
 A state that ends a condition needs no reset of its own, only a render pass.
 Detaching runs the same rule at once, because no later pass draws the pane for the
-client. Switching tabs changes nothing: the pane keeps its compact grid, and the plugin
+client. Switching tabs changes nothing: the pane keeps its grid, and the plugin
 goes on drawing at that size, so the first frame after the client returns is complete.
 Meanwhile the size follows the pane's layout. Whether the window shows all of the
 pane is decided again on return.
@@ -1843,21 +1873,22 @@ changes, and once with no size when it ends. The host renders each client at its
 size and labels the frame with it. The pane drops a frame with another label, which a
 resize can leave in flight, and states the size again.
 
-**Departure.** When a viewer with a compact pane leaves, its watchers keep the visible
-part of an unshared plugin's last compact frame, because the plugin's instance leaves
+**Departure.** When a viewer with a scaled pane leaves, its watchers keep the visible
+part of an unshared plugin's last frame at that size, because the plugin's instance leaves
 too. A shared plugin is drawn again for them at the normal size.
 
 **The frame.** The frame always has complete cells for the pane: the part of the
-compact grid that fits, without splitting a wide character. For a shell it is the
+pane's grid that fits, without splitting a wide character, and blanks where the grid
+ends first. For a shell it is the
 part of the client's view around the cursor. For a plugin pane it is the top left
 part. Watchers of the client see this part and cannot pan. The frame's cursor is hidden
 when the pane's cursor is outside that part, and the pane's entry has the cursor in
 either case. A change confined to rows or columns outside it still sends a frame.
 
-**Drawing.** The window draws the frame without the cells a compact grid replaces,
-then each grid from its own glyph cache, in paint order. A scissor keeps a grid
+**Drawing.** The window draws the frame without the cells a pane's own grid replaces,
+then each grid from the glyph cache of its text size, in paint order. A scissor keeps a grid
 inside the pane's content, below its header rows and outside every popup and pane
-above it. Popups do not end a compact grid. Remaining pixels at the right and
+above it. Popups do not end a pane's grid. Remaining pixels at the right and
 bottom edge are padding in the edge cells' background. The tab bar's rows (flag 4) are instead
 centred in the pane's height, and in a notch band they are spaced by their own height
 (`render/bar_rows.rs`). The bar's colours fill what is left around them. When a grid goes
@@ -1866,7 +1897,7 @@ cursor go with it and the frame's cells show until the next grid arrives. Copy k
 selected text.
 
 **Input.** The pointer, links, local selection and copy use the cells that are
-drawn: the compact grid inside it, the frame's cells for headers, borders and
+drawn: the pane's own grid inside it, the frame's cells for headers, borders and
 popups. Over the tab bar the window sends the position that the drawn row has in a grid
 without gaps, so the server needs no knowledge of where the rows are. A local selection
 stays in the grid it started in and survives frames that do not end that grid, such as a
@@ -1876,30 +1907,33 @@ does not return with the next grid.
 
 #### Shared geometry and input
 
-One viewer's compact cell can make a shell's grid larger than the pane. Every
+One viewer's text size can make a shell's grid larger or smaller than the pane. Every
 viewer shares that grid, and each sees its own part of it.
 
 - **Resize ownership (#922).** A terminal pane keeps its frame and sizes its
-  emulator grid, PTY grid and PTY pixels together from one viewer's compact
+  emulator grid, PTY grid and PTY pixels together from one viewer's scaled
   cell. In the 96 PPI example at 1×, a compact left pane has a 106 × 30 shell
   and 636 × 480 PTY pixels, and its neighbor does not change. The size follows
   the frame and the owner's measurements.
   - A request counts while its viewer is attached, interactive and viewing the
-    pane's tab, has negotiated `PANE_GRIDS`, and has measured a compact cell
-    smaller than its normal one. The earliest such request owns the size and
-    keeps it. A shell has ordinary sizing while it floats. Focus, repeated requests and other viewers' pixel reports cannot
+    pane's tab, has negotiated `PANE_GRIDS`, and has measured a cell for the size
+    it chose that differs from its normal one. The earliest such request owns the size
+    and keeps it, also when its viewer steps to another size. A shell has ordinary sizing
+    while it floats. Focus, repeated requests and other viewers' pixel reports cannot
     take it.
+  - With larger text the shell has fewer cells than the pane, for every viewer. The rest
+    of the pane is blank, and a press there is not sent to the program.
   - When the owner resets, detaches, withdraws or changes tabs, the earliest
     remaining request takes over, otherwise ordinary sizing returns. A detached
     viewer's requests are forgotten. The last size stays while nobody views
     the tab. Each server instruction gives the process one final size.
   - Every viewer gets the same output, cropped to its own view along with its
-    images. The server answers CSI 14t and 16t for a compact pane itself, from its PTY pixels.
+    images. The server answers CSI 14t and 16t for such a pane itself, from its PTY pixels.
   - Widening the window by one base column still sends `TerminalResize`. The
     server reflows the tab using per-axis minima across its interactive viewers.
 - **Pan and cursor (#923).** The shared grid is rendered once and cropped for each
   recipient: ANSI clients, Yinz inside Kitty and native windows with different
-  compact cells.
+  text sizes.
   - Each attachment has one view of each shell. Its offset stays between zero and
     `max(0, logical - visible)` on each axis, also after a resize.
   - The view follows the cursor by default, moving no further than it must.
@@ -1920,7 +1954,7 @@ viewer shares that grid, and each sees its own part of it.
     program and leaves the scrollback, the PTY size and other viewers unchanged.
   - A view lasts across tab switches and ends with the attachment or the pane. It
     is not saved.
-  - A viewer whose own compact grid is larger than the shared one sees blanks at
+  - A viewer whose frame or own grid is larger than the shared one sees blanks at
     the right and bottom.
   - A wide character cut by the edge of the view shows as a blank. Images are cut
     at the same cell.

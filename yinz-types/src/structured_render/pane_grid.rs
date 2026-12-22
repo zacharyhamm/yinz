@@ -6,9 +6,60 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Fixed bytes of one entry: token, size, cursor, then flags, cursor visibility, cursor shape,
 /// cell presence and header rows.
 const ENTRY_LEN: usize = 21;
-const ENTRY_COMPACT: u8 = 1;
+/// The pane has a grid of cells that are not normal ones: compact ones, unless the tail says
+/// otherwise.
+const ENTRY_SCALED: u8 = 1;
 const ENTRY_CHANGEABLE: u8 = 2;
 const ENTRY_BAR: u8 = 4;
+
+/// How large a pane's text is, as a step of a fixed list of percentages of the window's font size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub struct TextScale(u8);
+
+impl TextScale {
+    /// Every step in percent, ascending. The steps are part of the wire format, by index.
+    const PERCENT: [u16; 13] = [50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+    pub const COUNT: usize = Self::PERCENT.len();
+    pub const COMPACT: Self = Self(3);
+    pub const NORMAL: Self = Self(5);
+
+    /// Every step, smallest first.
+    pub fn all() -> impl DoubleEndedIterator<Item = Self> + ExactSizeIterator {
+        (0..Self::COUNT as u8).map(Self)
+    }
+    pub fn from_percent(percent: u16) -> Option<Self> {
+        Self::all().find(|scale| scale.percent() == percent)
+    }
+    pub fn percent(self) -> u16 {
+        Self::PERCENT[self.index()]
+    }
+    pub fn factor(self) -> f32 {
+        f32::from(self.percent()) / 100.0
+    }
+    fn index(self) -> usize {
+        self.0.into()
+    }
+    fn from_index(index: u8) -> Option<Self> {
+        (usize::from(index) < Self::COUNT).then_some(Self(index))
+    }
+}
+impl Default for TextScale {
+    fn default() -> Self {
+        Self::NORMAL
+    }
+}
+impl From<TextScale> for u16 {
+    fn from(scale: TextScale) -> Self {
+        scale.percent()
+    }
+}
+impl TryFrom<u16> for TextScale {
+    type Error = String;
+    fn try_from(percent: u16) -> Result<Self, String> {
+        Self::from_percent(percent).ok_or_else(|| format!("no text size of {percent}%"))
+    }
+}
 
 /// A native window's text size choice for the pane it has focused. Like a key, it names no
 /// pane: the server applies it to that attachment's focused pane when it processes it.
@@ -18,6 +69,38 @@ pub enum PaneTextSize {
     Compact,
     /// Forget the attachment's choice for the pane.
     Reset,
+    /// The next size down or up that this window's cells can show. Needs
+    /// `render_negotiation::PANE_TEXT_SCALES`.
+    Smaller,
+    Larger,
+}
+
+/// A window's cell at each text size other than normal. `(0, 0)` where it reported none, as an
+/// older window does for everything but compact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScaledCells([(u16, u16); TextScale::COUNT]);
+
+impl ScaledCells {
+    /// What a window without `render_negotiation::PANE_TEXT_SCALES` reports.
+    pub const fn compact(cell: (u16, u16)) -> Self {
+        let mut cells = [(0, 0); TextScale::COUNT];
+        cells[TextScale::COMPACT.0 as usize] = cell;
+        Self(cells)
+    }
+    pub fn measure(mut cell: impl FnMut(TextScale) -> (u16, u16)) -> Self {
+        let mut cells = Self::default();
+        for scale in TextScale::all().filter(|scale| *scale != TextScale::NORMAL) {
+            cells.0[scale.index()] = cell(scale);
+        }
+        cells
+    }
+    pub fn get(&self, scale: TextScale) -> (u16, u16) {
+        self.0[scale.index()]
+    }
+    /// Whether any size but compact has a cell.
+    pub fn beyond_compact(&self) -> bool {
+        *self != Self::compact(self.get(TextScale::COMPACT))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,56 +108,62 @@ pub struct PaneMetrics {
     pub epoch: u64,
     pub revision: u64,
     pub normal: (u16, u16),
-    pub compact: (u16, u16),
+    pub scaled: ScaledCells,
 }
-/// The cell pair that sizes a compact pane: how many compact cells fill the normal ones.
+/// The cell pair that sizes a scaled pane: how many of its own cells fill the normal ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellDensity {
     pub normal: (u16, u16),
-    pub compact: (u16, u16),
+    pub cell: (u16, u16),
+}
+fn measurable(cell: (u16, u16)) -> bool {
+    [cell.0, cell.1].iter().all(|v| (1..=4096).contains(v))
+}
+/// Whether `a` differs from `b` and is no larger on either axis.
+fn smaller(a: (u16, u16), b: (u16, u16)) -> bool {
+    a != b && a.0 <= b.0 && a.1 <= b.1
 }
 impl CellDensity {
-    /// Whether both cells are measurable and the compact one is really the smaller.
+    /// Whether both cells are measurable and the pane's own is really smaller or larger.
     fn valid(self) -> bool {
-        [self.normal.0, self.normal.1, self.compact.0, self.compact.1]
-            .into_iter()
-            .all(|v| (1..=4096).contains(&v))
-            && self.compact != self.normal
-            && self.compact.0 <= self.normal.0
-            && self.compact.1 <= self.normal.1
+        measurable(self.normal)
+            && measurable(self.cell)
+            && (smaller(self.cell, self.normal) || smaller(self.normal, self.cell))
     }
-    /// The whole compact cells that fit a rectangle of `cols` by `rows` normal ones. `None`
-    /// keeps the rectangle's own size: it is empty, the cells give no gain, or the axis limit
-    /// would leave the grid smaller than what is visible.
+    /// The pane's own whole cells that fit a rectangle of `cols` by `rows` normal ones. `None`
+    /// keeps the rectangle's own size: it is empty, too small for one larger cell, the cells do
+    /// not differ, or the axis limit would leave smaller cells with less than what is visible.
     pub fn grid_size(self, cols: u16, rows: u16) -> Option<(u16, u16)> {
         if !self.valid() || cols == 0 || rows == 0 {
             return None;
         }
         let size = (
-            cells_across(cols, self.normal.0, self.compact.0),
-            cells_across(rows, self.normal.1, self.compact.1),
+            cells_across(cols, self.normal.0, self.cell.0),
+            cells_across(rows, self.normal.1, self.cell.1),
         );
-        (size.0 >= cols && size.1 >= rows).then_some(size)
+        let fits = if smaller(self.cell, self.normal) {
+            size.0 >= cols && size.1 >= rows
+        } else {
+            size.0 > 0 && size.1 > 0
+        };
+        fits.then_some(size)
     }
-    /// How many of the compact rows that fill `rows` normal ones go in a notch band that holds
-    /// the first `band` of these, and how many below it. No compact row can cross the band's
+    /// How many of the pane's own rows that fill `rows` normal ones go in a notch band that holds
+    /// the first `band` of these, and how many below it. No row can cross the band's
     /// edge, so `None` says that the two parts hold fewer than the whole.
     pub fn band_split(self, rows: u16, band: u16) -> Option<(u16, u16)> {
         if !self.valid() {
             return None;
         }
-        let across = |rows| cells_across(rows, self.normal.1, self.compact.1);
+        let across = |rows| cells_across(rows, self.normal.1, self.cell.1);
         let band = band.min(rows);
         let split = (across(band), across(rows - band));
         (split.0 + split.1 == across(rows)).then_some(split)
     }
-    /// The compact columns that the normal columns `start..end` touch.
+    /// The pane's own columns that the normal columns `start..end` touch.
     pub fn columns(self, start: usize, end: usize) -> (usize, usize) {
-        let (normal, compact) = (
-            usize::from(self.normal.0),
-            usize::from(self.compact.0.max(1)),
-        );
-        (start * normal / compact, (end * normal).div_ceil(compact))
+        let (normal, own) = (usize::from(self.normal.0), usize::from(self.cell.0.max(1)));
+        (start * normal / own, (end * normal).div_ceil(own))
     }
 }
 fn cells_across(cells: u16, from: u16, to: u16) -> u16 {
@@ -105,23 +194,61 @@ impl PaneMetrics {
     pub fn valid(self) -> bool {
         self.epoch != 0
             && self.revision != 0
-            && [self.normal.0, self.normal.1, self.compact.0, self.compact.1]
-                .into_iter()
-                .all(|v| (1..=4096).contains(&v))
+            && measurable(self.normal)
+            && measurable(self.cell(TextScale::COMPACT))
+            && TextScale::all().all(|scale| {
+                let cell = self.cell(scale);
+                cell == (0, 0) || measurable(cell)
+            })
+    }
+    /// The window's cell at a text size, `(0, 0)` if it reported none.
+    pub fn cell(self, scale: TextScale) -> (u16, u16) {
+        if scale == TextScale::NORMAL {
+            self.normal
+        } else {
+            self.scaled.get(scale)
+        }
     }
     /// The measured cells alone. Epoch and revision change with each binding and must not
-    /// resize a pane.
-    pub fn density(self) -> Option<CellDensity> {
+    /// resize a pane. `None` where text of this size has the normal cell or none.
+    pub fn density(self, scale: TextScale) -> Option<CellDensity> {
         let density = CellDensity {
             normal: self.normal,
-            compact: self.compact,
+            cell: self.cell(scale),
         };
         (self.valid() && density.valid()).then_some(density)
     }
-    pub fn capacity(self, r: &PaneRect, compact: bool) -> Option<(u16, u16)> {
+    /// The next text size after `from`, up or down, whose cell shows a difference. A size without
+    /// a density is drawn with normal cells, so it counts as those.
+    pub fn next_scale(self, from: TextScale, larger: bool) -> Option<TextScale> {
+        if !self.valid() {
+            return None;
+        }
+        let shown = self
+            .density(from)
+            .map_or(self.normal, |density| density.cell);
+        let differs = |scale: &TextScale| {
+            let cell = self.cell(*scale);
+            measurable(cell)
+                && if larger {
+                    smaller(shown, cell)
+                } else {
+                    smaller(cell, shown)
+                }
+        };
+        if larger {
+            TextScale::all().filter(|scale| *scale > from).find(differs)
+        } else {
+            TextScale::all()
+                .rev()
+                .filter(|scale| *scale < from)
+                .find(differs)
+        }
+    }
+    pub fn capacity(self, r: &PaneRect, scale: TextScale) -> Option<(u16, u16)> {
         let (cols, rows) = (r.content_cols(), r.content_rows());
-        if compact {
-            return self.density()?.grid_size(cols, rows);
+        if scale != TextScale::NORMAL {
+            return self.density(scale)?.grid_size(cols, rows);
         }
         let size = (cols.min(4096), rows.min(4096));
         (self.valid() && size.0 > 0 && size.1 > 0).then_some(size)
@@ -130,10 +257,11 @@ impl PaneMetrics {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaneGrid {
     pub token: u64,
-    pub compact: bool,
+    /// The text size of the grid's cells. Normal without a grid.
+    pub scale: TextScale,
     /// The attachment can choose this pane's text size. Meaningful without a grid.
     pub changeable: bool,
-    /// The compact tab bar. The window spreads its rows over the pane's height and beside a
+    /// The tab bar in cells of its own. The window spreads its rows over the pane's height and beside a
     /// notch. Sent only to windows that negotiated `COMPACT_TAB_BAR`.
     pub bar: bool,
     /// Rows of the pane's content rect above its grid, drawn on the base grid.
@@ -157,7 +285,7 @@ impl PaneGrid {
     pub fn unchanged(&self) -> Self {
         Self {
             token: self.token,
-            compact: self.compact,
+            scale: self.scale,
             changeable: self.changeable,
             bar: self.bar,
             header: self.header,
@@ -251,7 +379,10 @@ impl PaneGrids {
         let r = p.rect(g.panes.get(i)?)?;
         let x = i32::from(u16::try_from(m.event.position.column()).ok()?);
         let y = i32::from(i16::try_from(m.event.position.line()).ok()?);
-        let cell = if p.compact { a.compact } else { a.normal };
+        let cell = a.cell(p.scale);
+        if !measurable(cell) {
+            return None;
+        }
         let axis = |n: i32, d: u16, w: u16, b: u16| {
             (n * i32::from(w) + i32::from(d)).div_euclid(i32::from(b))
         };
@@ -270,7 +401,7 @@ impl PaneGrids {
                     && (p.token == 0) == r.popup()
                     && (!p.has_grid()
                         || p.token != 0
-                            && p.rect(r).and_then(|r| self.metrics.capacity(&r, p.compact))
+                            && p.rect(r).and_then(|r| self.metrics.capacity(&r, p.scale))
                                 == Some(p.size))
             })
     }
@@ -278,7 +409,8 @@ impl PaneGrids {
         let a = self.metrics;
         put_u64(out, a.epoch);
         put_u64(out, a.revision);
-        for n in [a.normal.0, a.normal.1, a.compact.0, a.compact.1] {
+        let compact = a.cell(TextScale::COMPACT);
+        for n in [a.normal.0, a.normal.1, compact.0, compact.1] {
             out.extend(n.to_le_bytes())
         }
         put_u32(out, self.panes.len() as u32);
@@ -289,7 +421,7 @@ impl PaneGrids {
                 out.extend(n.to_le_bytes())
             }
             out.extend([
-                (p.compact as u8 * ENTRY_COMPACT)
+                ((p.scale != TextScale::NORMAL) as u8 * ENTRY_SCALED)
                     | (p.changeable as u8 * ENTRY_CHANGEABLE)
                     | (p.bar as u8 * ENTRY_BAR),
                 p.cursor.is_some() as u8,
@@ -308,6 +440,54 @@ impl PaneGrids {
                 }
             }
         }
+        // Only a window that reported these sizes can read the tail.
+        if a.scaled.beyond_compact() {
+            out.push(TextScale::COUNT as u8);
+            for scale in TextScale::all() {
+                let (width, height) = a.cell(scale);
+                out.extend(width.to_le_bytes());
+                out.extend(height.to_le_bytes());
+            }
+            out.extend(self.panes.iter().map(|p| p.scale.0));
+        }
+    }
+    /// Read the cells of every text size and then each pane's own size, which only a window that
+    /// reported sizes beyond compact gets.
+    fn decode_tail(&mut self, data: &[u8]) -> Option<()> {
+        let (&count, data) = data.split_first()?;
+        if usize::from(count) != TextScale::COUNT {
+            return None;
+        }
+        let (cells, scales) = data.split_at_checked(TextScale::COUNT * 4)?;
+        let cells: Vec<_> = cells
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| {
+                (
+                    u16::from_le_bytes([b[0], b[1]]),
+                    u16::from_le_bytes([b[2], b[3]]),
+                )
+            })
+            .collect();
+        let head = self.metrics;
+        self.metrics.scaled = ScaledCells::measure(|scale| cells[scale.index()]);
+        if cells[TextScale::NORMAL.index()] != head.normal
+            || self.metrics.cell(TextScale::COMPACT) != head.cell(TextScale::COMPACT)
+            || !self.metrics.scaled.beyond_compact()
+            || !self.metrics.valid()
+            || scales.len() != self.panes.len()
+        {
+            return None;
+        }
+        for (pane, scale) in self.panes.iter_mut().zip(scales) {
+            let scale = TextScale::from_index(*scale)?;
+            if (scale == TextScale::NORMAL) != (pane.scale == TextScale::NORMAL) {
+                return None;
+            }
+            pane.scale = scale;
+        }
+        Some(())
     }
     pub(super) fn decode(mut data: &[u8]) -> Option<Self> {
         if data.len() > MAX_BYTES {
@@ -320,7 +500,7 @@ impl PaneGrids {
             epoch: take_u64(h, 0)?,
             revision: take_u64(h, 8)?,
             normal: (word(h, 16), word(h, 18)),
-            compact: (word(h, 20), word(h, 22)),
+            scaled: ScaledCells::compact((word(h, 20), word(h, 22))),
         };
         if !metrics.valid()
             && (metrics.epoch == 0
@@ -345,7 +525,7 @@ impl PaneGrids {
             data = rest;
             let token = take_u64(h, 0)?;
             if token != 0 && !tokens.insert(token)
-                || h[16] & !(ENTRY_COMPACT | ENTRY_CHANGEABLE | ENTRY_BAR) != 0
+                || h[16] & !(ENTRY_SCALED | ENTRY_CHANGEABLE | ENTRY_BAR) != 0
                 || token == 0 && h[16] != 0
                 || h[17] > 1
                 || h[19] > 1
@@ -355,7 +535,11 @@ impl PaneGrids {
             let mut p = PaneGrid {
                 token,
                 size: (word(h, 8), word(h, 10)),
-                compact: h[16] & ENTRY_COMPACT != 0,
+                scale: if h[16] & ENTRY_SCALED != 0 {
+                    TextScale::COMPACT
+                } else {
+                    TextScale::NORMAL
+                },
                 changeable: h[16] & ENTRY_CHANGEABLE != 0,
                 bar: h[16] & ENTRY_BAR != 0,
                 header: h[20],
@@ -365,8 +549,8 @@ impl PaneGrids {
             if w > 4096
                 || r > 4096
                 || (w == 0) != (r == 0)
-                || w == 0 && (p.compact || h[19] != 0 || p.header != 0)
-                || p.bar && !p.compact
+                || w == 0 && (h[16] & ENTRY_SCALED != 0 || h[19] != 0 || p.header != 0)
+                || p.bar && h[16] & ENTRY_SCALED == 0
                 || h[17] > h[19]
             {
                 return None;
@@ -411,7 +595,11 @@ impl PaneGrids {
             }
             panes.push(p)
         }
-        data.is_empty().then_some(Self { metrics, panes })
+        let mut grids = Self { metrics, panes };
+        if !data.is_empty() {
+            grids.decode_tail(data)?;
+        }
+        Some(grids)
     }
 }
 impl FrameBuilder {

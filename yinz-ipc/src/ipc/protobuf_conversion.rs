@@ -177,13 +177,24 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
                 })
             },
             ClientToServerMsg::PaneMetrics(m) => {
+                use yinz_types::structured_render::TextScale;
+                let compact = m.cell(TextScale::COMPACT);
+                let scaled_cells = if m.scaled.beyond_compact() {
+                    TextScale::all()
+                        .map(|scale| m.cell(scale))
+                        .flat_map(|(width, height)| [width.into(), height.into()])
+                        .collect()
+                } else {
+                    vec![]
+                };
                 client_to_server_msg::Message::PaneMetrics(PaneMetricsMsg {
                     epoch: m.epoch,
                     revision: m.revision,
                     width: m.normal.0.into(),
                     height: m.normal.1.into(),
-                    compact_width: m.compact.0.into(),
-                    compact_height: m.compact.1.into(),
+                    compact_width: compact.0.into(),
+                    compact_height: compact.1.into(),
+                    scaled_cells,
                 })
             },
             ClientToServerMsg::PaneMouse(m) => {
@@ -203,6 +214,8 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
                         PaneTextSize::Normal => PaneTextSizeChoice::Normal,
                         PaneTextSize::Compact => PaneTextSizeChoice::Compact,
                         PaneTextSize::Reset => PaneTextSizeChoice::Reset,
+                        PaneTextSize::Smaller => PaneTextSizeChoice::Smaller,
+                        PaneTextSize::Larger => PaneTextSizeChoice::Larger,
                     }
                     .into(),
                 })
@@ -487,19 +500,45 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                 })
             },
             Some(client_to_server_msg::Message::PaneMetrics(m)) => {
-                let report = yinz_types::structured_render::PaneMetrics {
+                use yinz_types::structured_render::{PaneMetrics, ScaledCells, TextScale};
+                let compact = (
+                    m.compact_width.try_into().context("pane compact_width")?,
+                    m.compact_height.try_into().context("pane compact_height")?,
+                );
+                let scaled = if m.scaled_cells.is_empty() {
+                    ScaledCells::compact(compact)
+                } else {
+                    let cells = m
+                        .scaled_cells
+                        .iter()
+                        .map(|length| u16::try_from(*length))
+                        .collect::<Result<Vec<_>, _>>()
+                        .context("scaled pane cells")?;
+                    anyhow::ensure!(
+                        cells.len() == TextScale::COUNT * 2,
+                        "unknown pane text sizes"
+                    );
+                    let mut cells = TextScale::all().zip(cells.as_chunks::<2>().0);
+                    // Ascending like the steps, which `measure` visits without the normal one.
+                    ScaledCells::measure(|wanted| {
+                        cells
+                            .find(|(scale, _)| *scale == wanted)
+                            .map_or((0, 0), |(_, cell)| (cell[0], cell[1]))
+                    })
+                };
+                let report = PaneMetrics {
                     epoch: m.epoch,
                     revision: m.revision,
                     normal: (
                         m.width.try_into().context("pane width")?,
                         m.height.try_into().context("pane height")?,
                     ),
-                    compact: (
-                        m.compact_width.try_into().context("pane compact_width")?,
-                        m.compact_height.try_into().context("pane compact_height")?,
-                    ),
+                    scaled,
                 };
-                anyhow::ensure!(report.valid(), "invalid pane measurements");
+                anyhow::ensure!(
+                    report.valid() && report.cell(TextScale::COMPACT) == compact,
+                    "invalid pane measurements"
+                );
                 Ok(ClientToServerMsg::PaneMetrics(report))
             },
             Some(client_to_server_msg::Message::PaneMouse(m)) => {
@@ -530,6 +569,8 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                     PaneTextSizeChoice::Normal => PaneTextSize::Normal,
                     PaneTextSizeChoice::Compact => PaneTextSize::Compact,
                     PaneTextSizeChoice::Reset => PaneTextSize::Reset,
+                    PaneTextSizeChoice::Smaller => PaneTextSize::Smaller,
+                    PaneTextSizeChoice::Larger => PaneTextSize::Larger,
                     PaneTextSizeChoice::Unspecified => {
                         anyhow::bail!("missing pane text size")
                     },

@@ -564,8 +564,9 @@ pub trait Pane: TiledGridPane {
         self.rows()
             .saturating_sub(offset.top + offset.bottom + self.content_header_rows())
     }
-    /// The columns and rows an emulator behind a visible rectangle of `visible` has. A compact
-    /// terminal pane has more than it shows; every other pane has exactly what it shows.
+    /// The columns and rows an emulator behind a visible rectangle of `visible` has. A
+    /// terminal pane with smaller text has more than it shows, and one with larger text has fewer;
+    /// every other pane has exactly what it shows.
     fn logical_size_of(&self, visible: (usize, usize)) -> (usize, usize) {
         visible
     }
@@ -1017,7 +1018,7 @@ pub trait Pane: TiledGridPane {
 /// The part of a shared terminal grid one client sees. Two equal views show the same cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientView {
-    /// The client's own compact grid. The frame beneath it is `frame`.
+    /// The client's own grid. The frame beneath it is `frame`.
     pub own: Option<OwnGridView>,
     /// The first grid cell in the content rect.
     pub frame: (usize, usize),

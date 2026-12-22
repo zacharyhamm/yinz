@@ -626,7 +626,7 @@ impl Tab {
 pub struct MouseHandler;
 
 /// The cell of `pane`'s grid that a pointer at `outer` is on for `client`. `local` is the
-/// pointer's cell in a pane's own compact grid, with that pane.
+/// pointer's cell in a pane's own grid, with that pane.
 fn content_position(
     local: Option<(PaneId, Position)>,
     pane: &dyn Pane,

@@ -2331,7 +2331,7 @@ fn configuration_previews_tell_managed_values_from_other_files() {
 
 #[test]
 fn plugin_text_sizes_are_saved_for_the_session_and_then_permanently() {
-    use yinz_config::config::PluginTextSize::{Compact, Normal};
+    use yinz_config::config::PluginTextSize;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.kdl");
     let source = "plugin_text_sizes {\n    \"yinz:tab-bar\" \"compact\"\n}\n";
@@ -2359,8 +2359,8 @@ fn plugin_text_sizes_are_saved_for_the_session_and_then_permanently() {
         }),
     };
     let expected: BTreeMap<_, _> = [
-        ("yinz:strider".to_owned(), Compact),
-        ("yinz:tab-bar".to_owned(), Compact),
+        ("yinz:strider".to_owned(), PluginTextSize::COMPACT),
+        ("yinz:tab-bar".to_owned(), PluginTextSize::COMPACT),
     ]
     .into();
     let live = |session: &SessionMetaData| {
@@ -2386,8 +2386,8 @@ fn plugin_text_sizes_are_saved_for_the_session_and_then_permanently() {
     assert_eq!(
         live(&session),
         [
-            ("yinz:strider".to_owned(), Compact),
-            ("yinz:tab-bar".to_owned(), Normal)
+            ("yinz:strider".to_owned(), PluginTextSize::COMPACT),
+            ("yinz:tab-bar".to_owned(), PluginTextSize::NORMAL)
         ]
         .into()
     );

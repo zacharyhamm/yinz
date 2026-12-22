@@ -14,8 +14,8 @@ use yinz_types::internal_ids::{NotificationId, TabId};
 use yinz_types::pane_size::Viewport;
 use yinz_types::render_negotiation::{self as caps, Offer, Request};
 use yinz_types::structured_render::{
-    decode, GeometryRecord, GraphicsRecord, PaneRect, WireCell, PANE_FLOATING, PANE_FOCUSED,
-    PANE_POPUP, PANE_UNDER_FLOATING,
+    decode, GeometryRecord, GraphicsRecord, PaneRect, ScaledCells, WireCell, PANE_FLOATING,
+    PANE_FOCUSED, PANE_POPUP, PANE_UNDER_FLOATING,
 };
 use {yinz_types::data::ContextMenuContext, yinz_types::data::ContextMenuItem};
 
@@ -2062,7 +2062,7 @@ fn accept_grid_metrics(screen: &mut Screen, epoch: u64, revision: u64, width: u1
                 epoch,
                 revision,
                 normal: (width, 16),
-                compact: (width - 2, 13)
+                scaled: ScaledCells::compact((width - 2, 13))
             },
             grid_dimensions(width.into()).character_cell_size,
         ));

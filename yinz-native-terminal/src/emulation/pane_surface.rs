@@ -1,12 +1,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use yinz_types::structured_render::{PaneGrid, PaneGrids};
+use yinz_types::structured_render::{PaneGrid, PaneGrids, TextScale};
 
 use crate::emulation::damage::Damage;
 use crate::emulation::screen_buffer::ScreenBuffer;
 use crate::emulation::terminal::TerminalState;
 
-/// One pane's own grid of compact cells, drawn over the part of the frame it replaces.
+/// One pane's own grid of smaller or larger cells, drawn over the part of the frame it replaces.
 pub(crate) struct PaneSurface {
     /// Unique within the process. A pane whose grid went away and came back is a new surface,
     /// so nothing kept for the old one applies to it. Only the text of a selection outlives
@@ -37,6 +37,10 @@ impl PaneSurface {
         self.binding.token
     }
 
+    pub(crate) fn scale(&self) -> TextScale {
+        self.binding.scale
+    }
+
     /// Rows of the pane's content above this grid, which the frame draws.
     pub(crate) fn header(&self) -> u8 {
         self.binding.header
@@ -58,12 +62,13 @@ impl PaneSurface {
 
     fn shows(&self, grid: &PaneGrid) -> bool {
         self.binding.token == grid.token
+            && self.binding.scale == grid.scale
             && self.binding.size == grid.size
             && self.binding.header == grid.header
     }
 }
 
-/// Make `surfaces` show exactly the compact grids of an accepted frame. A normal grid needs no
+/// Make `surfaces` show exactly the scaled grids of an accepted frame. A normal grid needs no
 /// surface: its cells are the frame's own. Returns the surfaces that ended, with the last cells
 /// they showed.
 #[must_use]
@@ -76,7 +81,7 @@ pub(super) fn sync(
     let shown = grids
         .into_iter()
         .flat_map(|grids| &grids.panes)
-        .filter(|grid| grid.compact && !grid.cells.is_empty());
+        .filter(|grid| grid.scale != TextScale::NORMAL && !grid.cells.is_empty());
     for grid in shown {
         let mut surface = match old.iter().position(|surface| surface.shows(grid)) {
             Some(at) => old.swap_remove(at),

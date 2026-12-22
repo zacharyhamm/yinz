@@ -270,3 +270,25 @@ fn compact_tab_bar_requires_pane_grids_and_is_optional() {
     assert_eq!(older.features & both, PANE_GRIDS);
     assert!(offer.accepts(&older, None));
 }
+
+#[test]
+fn pane_text_scales_need_pane_grids_on_both_sides() {
+    let both = PANE_GRIDS | PANE_TEXT_SCALES;
+    let mut offer = Offer::reader(None);
+    assert_eq!(offer.features & both, 0);
+    offer.features |= both;
+    let agreement = offer.select(None).unwrap();
+    assert_eq!(agreement.features & both, both);
+    assert!(offer.accepts(&agreement, None));
+    // A server from before the scales answers with pane grids alone.
+    let old = Agreement {
+        features: agreement.features & !PANE_TEXT_SCALES,
+        ..agreement
+    };
+    assert!(offer.accepts(&old, None));
+    // A window from before them never sees the bit, and the scales mean nothing alone.
+    offer.features &= !PANE_TEXT_SCALES;
+    assert_eq!(offer.select(None).unwrap().features & both, PANE_GRIDS);
+    offer.features ^= both;
+    assert_eq!(offer.select(None).unwrap().features & both, 0);
+}

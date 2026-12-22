@@ -15,13 +15,28 @@ struct Fixture {
     seq: u64,
     geometry: GeometryRecord,
     grids: PaneGrids,
+    /// The text size of the pane's grid.
+    scale: TextScale,
 }
 
 impl Fixture {
+    /// A session whose server knows compact text alone.
     fn new() -> Self {
+        Self::open(caps::PANE_GRIDS, TextScale::COMPACT)
+    }
+
+    /// A session with every text size, and the pane at one of them.
+    fn scaled(percent: u16) -> Self {
+        Self::open(
+            caps::PANE_GRIDS | caps::PANE_TEXT_SCALES,
+            TextScale::from_percent(percent).unwrap(),
+        )
+    }
+
+    fn open(features: u32, scale: TextScale) -> Self {
         let (mut app, peer) = open_local(CliArgs::default(), cli_window);
         let mut offer = caps::Offer::reader(None);
-        offer.features |= caps::PANE_GRIDS;
+        offer.features |= features;
         app.state.negotiate(offer.select(None).unwrap(), None);
         let metrics = PaneMetrics {
             epoch: 1,
@@ -61,18 +76,22 @@ impl Fixture {
                     PaneGrid::default(),
                 ],
             },
+            scale,
         };
-        fixture.compact(0);
+        fixture.fill(0);
         fixture.frame();
         fixture
     }
 
     /// Give the pane a grid of `c` cells whose last row ends in a linked `ab界`.
-    fn compact(&mut self, header: u8) {
+    fn fill(&mut self, header: u8) {
         let rect = self.geometry.panes[PANE].below_header(header).unwrap();
-        let size = self.grids.metrics.capacity(&rect, true).unwrap();
+        let size = self.grids.metrics.capacity(&rect, self.scale).unwrap();
         let (cols, rows) = (usize::from(size.0), usize::from(size.1));
-        assert!(cols > usize::from(rect.content_cols()));
+        assert_eq!(
+            cols > usize::from(rect.content_cols()),
+            self.scale < TextScale::NORMAL
+        );
         let cell = |character: char| WireCell {
             ch: character as u32,
             ..WireCell::BLANK
@@ -94,7 +113,7 @@ impl Fixture {
         }
         self.grids.panes[PANE] = PaneGrid {
             token: TOKEN,
-            compact: true,
+            scale: self.scale,
             changeable: true,
             header,
             size,
@@ -152,7 +171,7 @@ impl Fixture {
             revision: self.grids.metrics.revision + 1,
             ..self.app.measured_metrics()
         };
-        self.compact(0);
+        self.fill(0);
         self.frame();
     }
 
@@ -182,10 +201,10 @@ impl Fixture {
     }
 
     fn point_at_cell(&mut self, row: usize, col: usize) {
-        let compact = self.grids.metrics.compact;
+        let cell = self.grids.metrics.cell(self.scale);
         self.point(
-            col as i32 * i32::from(compact.0),
-            row as i32 * i32::from(compact.1),
+            col as i32 * i32::from(cell.0),
+            row as i32 * i32::from(cell.1),
         );
     }
 
@@ -245,9 +264,14 @@ fn press(key: &str, modifiers: ModifiersState) -> keyboard::Press {
 
 #[test]
 fn compact_pane_pointer_resolves_to_what_is_drawn_there() {
-    let mut fixture = Fixture::new();
+    for fixture in [Fixture::new(), Fixture::scaled(50), Fixture::scaled(175)] {
+        pointer_resolves_to_what_is_drawn(fixture);
+    }
+}
+
+fn pointer_resolves_to_what_is_drawn(mut fixture: Fixture) {
     for header in [0, 1] {
-        fixture.compact(header);
+        fixture.fill(header);
         fixture.frame();
         let id = fixture.surface();
         let (cols, rows) = fixture.size();
@@ -271,11 +295,11 @@ fn compact_pane_pointer_resolves_to_what_is_drawn_there() {
         let metrics = fixture.grids.metrics;
         let width = i32::from(rect.content_cols() * metrics.normal.0);
         let height = i32::from(rect.content_rows() * metrics.normal.1);
-        if width > cols as i32 * i32::from(metrics.compact.0) {
+        if width > cols as i32 * i32::from(metrics.cell(fixture.scale).0) {
             fixture.point(width - 1, 0);
             assert_eq!(fixture.app.pointer_target(), PointerTarget::Padding);
         }
-        if height > rows as i32 * i32::from(metrics.compact.1) {
+        if height > rows as i32 * i32::from(metrics.cell(fixture.scale).1) {
             fixture.point(0, height - 1);
             assert_eq!(fixture.app.pointer_target(), PointerTarget::Padding);
             fixture.app.modifiers = ModifiersState::SHIFT;
@@ -302,7 +326,12 @@ fn compact_pane_pointer_resolves_to_what_is_drawn_there() {
 
 #[test]
 fn compact_pane_links_open_from_its_own_cells() {
-    let mut fixture = Fixture::new();
+    for fixture in [Fixture::new(), Fixture::scaled(150)] {
+        links_open_from_own_cells(fixture);
+    }
+}
+
+fn links_open_from_own_cells(mut fixture: Fixture) {
     let (cols, rows) = fixture.size();
     fixture.point_at_cell(rows - 1, cols - 3);
     assert_eq!(fixture.app.link_under_pointer().unwrap().uri, URI);
@@ -317,7 +346,12 @@ fn compact_pane_links_open_from_its_own_cells() {
 
 #[test]
 fn compact_pane_selection_copies_past_the_frames_edge_and_survives_a_toast() {
-    let mut fixture = Fixture::new();
+    for fixture in [Fixture::new(), Fixture::scaled(125)] {
+        selection_copies_and_survives_a_toast(fixture);
+    }
+}
+
+fn selection_copies_and_survives_a_toast(mut fixture: Fixture) {
     let (cols, rows) = fixture.size();
     fixture.select((rows - 1, cols - 5), (rows - 1, cols + 6));
     assert_eq!(fixture.app.selected_text().as_deref(), Some("cab界"));
@@ -446,7 +480,7 @@ fn compact_pane_selection_keeps_its_text_when_a_resized_grid_replaces_it() {
     let old = fixture.surface();
     fixture.select((0, 0), (0, 3));
     fixture.geometry.panes[PANE].cols -= 2;
-    fixture.compact(0);
+    fixture.fill(0);
     fixture.frame();
     assert_ne!(fixture.surface(), old);
     fixture.assert_retained(Some("cccc"));
@@ -465,6 +499,8 @@ fn compact_pane_selection_keeps_its_text_when_its_glyphs_are_unusable() {
     fixture.app.cache = GlyphCache::new(
         crate::text::font::FontStack::build_with(&options, Some(discovery)).unwrap(),
     );
+    // As `update_fonts` does with every replacement.
+    fixture.app.forget_pane_glyphs();
     fixture.measure_again();
     fixture.select((0, 0), (0, 3));
     assert_eq!(fixture.app.state.pane_surfaces().len(), 1);
@@ -598,7 +634,7 @@ fn compact_pane_returns_with_grids_for_the_new_measurements() {
 fn compact_pane_layer_covers_the_content_below_its_header() {
     let mut fixture = Fixture::new();
     for (header, popup) in [(0, false), (1, false), (0, true)] {
-        fixture.compact(header);
+        fixture.fill(header);
         fixture.geometry.panes.truncate(2);
         fixture.grids.panes.truncate(2);
         if popup {
@@ -639,7 +675,7 @@ fn compact_pane_layer_covers_the_content_below_its_header() {
 fn compact_pane_button_edges_reach_the_end_of_the_pane() {
     let mut fixture = Fixture::new();
     // Three rows of the frame are not a whole number of compact ones.
-    fixture.compact(1);
+    fixture.fill(1);
     let (cols, rows) = fixture.size();
     for cell in &mut fixture.grids.panes[PANE].cells[(rows - 1) * cols..] {
         cell.bg = WireColor::Rgb(100, 120, 140).pack();
@@ -653,7 +689,7 @@ fn compact_pane_button_edges_reach_the_end_of_the_pane() {
     let layer = &pass.layers[0];
     let region = layer.regions[0];
     let (width, height) = (region.right - region.left, region.bottom - region.top);
-    let compact = fixture.grids.metrics.compact;
+    let compact = fixture.grids.metrics.cell(TextScale::COMPACT);
     let cells = (rows as u16 * compact.1).into();
     assert!(height > cells, "the pane has pixels below its cells");
     let dark = Some([60, 72, 84]);
@@ -779,7 +815,7 @@ fn compact_tab_bar_takes_the_pointer_over_its_whole_height() {
             },
         ];
         fixture.geometry.panes.swap(0, PANE);
-        fixture.compact(0);
+        fixture.fill(0);
         fixture.grids.panes[PANE].bar = true;
         fixture.grids.panes[PANE].cursor = None;
         fixture.frame();
@@ -868,7 +904,7 @@ fn compact_tab_bar_at_the_bottom_takes_the_pointer_below_it() {
                 ..Default::default()
             },
         ];
-        fixture.compact(0);
+        fixture.fill(0);
         fixture.grids.panes[PANE].bar = true;
         fixture.grids.panes[PANE].cursor = None;
         fixture.frame();
@@ -943,4 +979,125 @@ fn a_window_that_may_have_a_notch_does_not_report_that_it_has_none() {
             "{enabled} {fullscreen} {output}"
         );
     }
+}
+
+#[test]
+fn pane_text_chord_steps_with_a_server_that_knows_every_size() {
+    let control = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SHIFT;
+    let mut fixture = Fixture::scaled(150);
+    let zoom = fixture.app.zoom;
+    for (key, choice) in [
+        ("_", PaneTextSize::Smaller),
+        ("+", PaneTextSize::Larger),
+        (")", PaneTextSize::Reset),
+    ] {
+        fixture
+            .app
+            .key_pressed(&press(key, control), false)
+            .unwrap();
+        assert_eq!(
+            fixture.peer.receive(),
+            ClientToServerMsg::PaneTextSize(choice)
+        );
+    }
+    assert_eq!(fixture.app.zoom, zoom);
+}
+
+#[test]
+fn pane_text_sizes_scale_with_the_windows_zoom() {
+    let mut fixture = Fixture::scaled(200);
+    let settings = fixture.app.settings.clone();
+    for zoom in [0.5, 1.0, 1.1, 2.0] {
+        fixture.app.change_scale(zoom, 1.0).unwrap();
+        for text in TextScale::all() {
+            let raster = |text| super::super::pane_raster_size(&settings, text, zoom, 1.0);
+            let ratio = raster(text) / raster(TextScale::NORMAL);
+            assert!((ratio - text.factor()).abs() < 1e-5);
+        }
+        let metrics = fixture.app.measured_metrics();
+        // Whole pixels round, by no more than one for each normal cell that fits.
+        let double = metrics.cell(TextScale::from_percent(200).unwrap());
+        assert!(double.0.abs_diff(metrics.normal.0 * 2) <= 1);
+        assert!(double.1.abs_diff(metrics.normal.1 * 2) <= 2);
+        let cells: Vec<_> = TextScale::all().map(|text| metrics.cell(text)).collect();
+        assert!(cells.is_sorted_by_key(|cell| cell.0) && cells.is_sorted_by_key(|cell| cell.1));
+
+        fixture.grids.metrics = PaneMetrics {
+            epoch: fixture.seq,
+            revision: fixture.grids.metrics.revision + 1,
+            ..metrics
+        };
+        fixture.fill(0);
+        fixture.frame();
+        assert_eq!(fixture.app.state.pane_surfaces()[0].scale(), fixture.scale);
+        let areas =
+            fixture
+                .app
+                .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+        assert_eq!(areas.len(), 1);
+    }
+}
+
+#[test]
+fn panes_at_two_text_sizes_draw_from_their_own_glyphs() {
+    let mut fixture = Fixture::scaled(200);
+    let small = TextScale::from_percent(50).unwrap();
+    let metrics = fixture.grids.metrics;
+    let size = metrics.capacity(&fixture.geometry.panes[0], small).unwrap();
+    fixture.grids.panes[0] = PaneGrid {
+        token: 6,
+        scale: small,
+        size,
+        cells: vec![
+            WireCell {
+                ch: 'M' as u32,
+                ..WireCell::BLANK
+            };
+            usize::from(size.0) * usize::from(size.1)
+        ],
+        ..Default::default()
+    };
+    fixture.frame();
+    let areas = fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+    let pass = fixture
+        .app
+        .pane_pass(&areas, (900, 600), (0, 0), None)
+        .unwrap();
+    assert_eq!((pass.layers.len(), pass.atlases.len()), (2, 2));
+    assert_ne!(pass.layers[0].atlas, pass.layers[1].atlas);
+    // Each layer has as many rows as its own cells give it.
+    let rows: Vec<_> = pass.layers.iter().map(|layer| layer.rows.len()).collect();
+    assert_eq!(rows, [usize::from(size.1), fixture.size().1]);
+
+    // The glyphs of a size nobody shows any more go away.
+    fixture.grids.panes[0] = PaneGrid {
+        token: 6,
+        ..Default::default()
+    };
+    fixture.frame();
+    let areas = fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+    let pass = fixture
+        .app
+        .pane_pass(&areas, (900, 600), (0, 0), None)
+        .unwrap();
+    assert_eq!((pass.layers.len(), pass.atlases.len()), (1, 1));
+}
+
+#[test]
+fn pane_text_step_keeps_the_selected_text_for_copy() {
+    let mut fixture = Fixture::scaled(125);
+    let (cols, rows) = fixture.size();
+    fixture.select((rows - 1, cols - 5), (rows - 1, cols + 6));
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cab界"));
+    fixture.scale = TextScale::from_percent(150).unwrap();
+    fixture.fill(0);
+    fixture.frame();
+    assert_eq!(fixture.app.state.pane_surfaces()[0].scale(), fixture.scale);
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cab界"));
+    // The text alone is kept: nothing is highlighted in the new cells.
+    assert!(fixture.app.selection.range().is_none());
 }

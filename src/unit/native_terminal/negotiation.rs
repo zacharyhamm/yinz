@@ -3739,7 +3739,7 @@ fn pane_grid_tagged_metric_echo_and_reconnect() {
                             epoch: g.metrics.epoch,
                             revision: sent,
                             normal: (8, 16),
-                            compact: (6, 13),
+                            scaled: yinz_types::structured_render::ScaledCells::compact((6, 13)),
                         }),
                     );
                 },

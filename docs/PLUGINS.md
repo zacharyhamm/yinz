@@ -69,16 +69,20 @@ start with in a native window:
 plugin_text_sizes {
     files "compact"
     "file:my-panel" "compact"
-    "yinz:strider" "normal"
+    "yinz:strider" "125%"
 }
 ```
 
-An entry names a plugin alias or location and takes `"compact"` or `"normal"`. It
+An entry names a plugin alias or location and takes a percentage of the window's font
+size: `"50%"`, `"60%"`, `"70%"`, `"80%"`, `"90%"`, `"100%"`, `"110%"`, `"125%"`,
+`"150%"`, `"175%"`, `"200%"`, `"250%"` or `"300%"`. `"compact"` is another name for 80%
+and `"normal"` for 100%. Zooming the window keeps the proportion. The entry
 covers every pane of that plugin, whatever name the pane was launched by. Plugins
 without an entry are normal, except the builtin tab bar, which is compact in current
-windows. `tab-bar "normal"` changes that. Floating and overlay panes and ANSI terminals always use
-normal text. See [compact panes](native-terminal.md#compact-panes-928)
-for the other cases that stay normal.
+windows. `tab-bar "normal"` changes that. Floating and overlay panes and ANSI terminals
+always use normal text, and native windows from before these percentages show only 80%. See
+[scaled panes](native-terminal.md#scaled-panes-928) for the other cases that stay
+normal.
 
 Each window can choose another size for its focused tiled pane with the
 [text size shortcut](native-terminal.md#text-size-of-one-pane). The choice wins over

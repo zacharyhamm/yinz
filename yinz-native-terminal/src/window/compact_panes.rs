@@ -1,23 +1,42 @@
-//! Panes drawn from their own compact cells: their glyphs and scenes, which surface a pointer is
+//! Panes drawn from cells of their own text size: their glyphs and scenes, which surface a pointer is
 //! over, local selection in them, and the text size shortcut.
 use super::*;
 use crate::emulation::pane_surface::PaneSurface;
 use crate::render::bar_rows::{BarPlace, BarRows};
 use crate::render::renderer::{PaneLayer, PanePass};
 use crate::render::scene::{margin_places, HeldOut};
-use crate::text::font::CellMetrics;
-use yinz_types::structured_render::{PaneMetrics, PaneMouse, PaneTextSize};
+use crate::text::font::{CellAdjust, CellMetrics};
+use yinz_types::structured_render::{PaneMetrics, PaneMouse, PaneTextSize, ScaledCells, TextScale};
 
 #[derive(Default)]
-pub(super) struct CompactPanes {
-    /// The notch needs the compact text span before the first pane arrives.
-    cache: std::cell::OnceCell<GlyphCache>,
+pub(super) struct ScaledPanes {
+    /// Glyphs at each text size on screen, made when a pane first needs them.
+    glyphs: Vec<ScaledGlyphs>,
+    /// The cells at every text size, and what they were measured for.
+    measured: std::cell::RefCell<Option<(MeasuredFor, ScaledCells)>>,
+    /// See [`App::compact_row`].
+    compact_row: std::cell::OnceCell<Option<(u32, u32)>>,
     /// One scene per surface, keyed by the surface's id.
     scenes: Vec<(u64, RetainedScene)>,
     /// The surface a local selection was made in, and that selection. The window has one local
     /// selection: while this is set, [`App::selection`] is empty. When the surface ends, the
     /// selected text moves there.
     selection: Option<(u64, LocalSelection)>,
+}
+
+struct ScaledGlyphs {
+    scale: TextScale,
+    options: FontOptions,
+    cache: GlyphCache,
+}
+
+/// What the cells depend on besides the fonts, whose change forgets them.
+#[derive(PartialEq)]
+struct MeasuredFor {
+    font_size: Option<f32>,
+    zoom: f32,
+    scale: f64,
+    adjust: CellAdjust,
 }
 
 /// What a pointer is over.
@@ -27,7 +46,7 @@ pub(super) enum PointerTarget {
     Base(usize, usize),
     /// A cell of the pane surface with this id.
     Pane(u64, usize, usize),
-    /// Pixels of a pane beyond its last whole compact cell, where nothing starts.
+    /// Pixels of a pane beyond its last whole cell, where nothing starts.
     Padding,
 }
 
@@ -60,8 +79,8 @@ fn text_size_chord(press: &keyboard::Press) -> Option<PaneTextSize> {
         return None;
     };
     match key.as_str() {
-        "-" | "_" => Some(PaneTextSize::Compact),
-        "+" | "=" => Some(PaneTextSize::Normal),
+        "-" | "_" => Some(PaneTextSize::Smaller),
+        "+" | "=" => Some(PaneTextSize::Larger),
         "0" | ")" => Some(PaneTextSize::Reset),
         _ => None,
     }
@@ -70,14 +89,44 @@ fn text_size_chord(press: &keyboard::Press) -> Option<PaneTextSize> {
 impl App {
     /// The cell measurements this window has now, without an epoch or revision.
     pub(super) fn measured_metrics(&self) -> PaneMetrics {
-        let compact = self.cache.compact_metrics(
-            compact_raster_size(&self.settings, self.zoom, self.scale),
-            &self.active_fonts,
-        );
         PaneMetrics {
             normal: wire_size(self.cache.metrics()),
-            compact: wire_size(compact),
+            scaled: self.scaled_cells(),
             ..Default::default()
+        }
+    }
+
+    /// Whether the server knows every text size and not compact alone.
+    fn steps_text_sizes(&self) -> bool {
+        self.state
+            .negotiated(yinz_types::render_negotiation::PANE_TEXT_SCALES)
+    }
+
+    fn scaled_cells(&self) -> ScaledCells {
+        let inputs = MeasuredFor {
+            font_size: self.settings.font_size,
+            zoom: self.zoom,
+            scale: self.scale,
+            adjust: self.active_fonts.cell,
+        };
+        let mut measured = self.scaled.measured.borrow_mut();
+        let cells = match &*measured {
+            Some((made_for, cells)) if *made_for == inputs => *cells,
+            _ => {
+                let cells = ScaledCells::measure(|text| {
+                    wire_size(self.cache.scaled_metrics(
+                        pane_raster_size(&self.settings, text, self.zoom, self.scale),
+                        &self.active_fonts,
+                    ))
+                });
+                *measured = Some((inputs, cells));
+                cells
+            },
+        };
+        if self.steps_text_sizes() {
+            cells
+        } else {
+            ScaledCells::compact(cells.get(TextScale::COMPACT))
         }
     }
 
@@ -88,13 +137,13 @@ impl App {
         let now = self.measured_metrics();
         let mut ended = self.state.take_ended_pane_surfaces();
         if self.state.pane_grids.as_ref().is_some_and(|grids| {
-            (grids.metrics.normal, grids.metrics.compact) != (now.normal, now.compact)
+            (grids.metrics.normal, grids.metrics.scaled) != (now.normal, now.scaled)
         }) {
             ended.extend(self.state.drop_pane_surfaces());
         }
         let surfaces = self.state.pane_surfaces();
         let gone = |id: u64| !surfaces.iter().any(|surface| surface.id() == id);
-        self.compact.scenes.retain(|(id, _)| !gone(*id));
+        self.scaled.scenes.retain(|(id, _)| !gone(*id));
         self.retain_ended_selection(&ended);
     }
 
@@ -103,7 +152,7 @@ impl App {
     /// just went away.
     fn retain_ended_selection(&mut self, ended: &[PaneSurface]) {
         let Some((id, selection)) = self
-            .compact
+            .scaled
             .selection
             .take_if(|(id, _)| !self.state.pane_surfaces().iter().any(|s| s.id() == *id))
         else {
@@ -121,14 +170,27 @@ impl App {
     }
 
     /// Glyphs made with the previous fonts no longer apply, whatever their options say.
-    pub(super) fn forget_compact_glyphs(&mut self) {
-        self.compact.cache.take();
-        self.compact.scenes.clear();
+    pub(super) fn forget_pane_glyphs(&mut self) {
+        self.scaled.glyphs.clear();
+        self.scaled.measured.take();
+        self.scaled.compact_row.take();
+        self.scaled.scenes.clear();
     }
 
-    /// When glyphs that did not fit the compact atlas may be tried again.
-    pub(super) fn compact_retry_at(&self) -> Option<Instant> {
-        self.compact.cache.get()?.retry_at()
+    /// When glyphs that did not fit the atlas of a pane's text size may be tried again.
+    pub(super) fn pane_glyphs_retry_at(&self) -> Option<Instant> {
+        self.scaled
+            .glyphs
+            .iter()
+            .filter_map(|glyphs| glyphs.cache.retry_at())
+            .min()
+    }
+
+    fn pane_glyphs(&self, scale: TextScale) -> Option<&ScaledGlyphs> {
+        self.scaled
+            .glyphs
+            .iter()
+            .find(|glyphs| glyphs.scale == scale)
     }
 
     fn surface(&self, id: u64) -> Option<&PaneSurface> {
@@ -173,7 +235,7 @@ impl App {
     pub(super) fn mark_blinking_panes(&mut self, cursor: CursorOptions) {
         for surface in self.state.pane_surfaces() {
             if let Some((_, scene)) = self
-                .compact
+                .scaled
                 .scenes
                 .iter_mut()
                 .find(|(id, _)| *id == surface.id())
@@ -191,14 +253,14 @@ impl App {
         else {
             return false;
         };
-        if let Some((_, scene)) = self.compact.scenes.iter_mut().find(|(at, _)| *at == id) {
+        if let Some((_, scene)) = self.scaled.scenes.iter_mut().find(|(at, _)| *at == id) {
             scene.mark_row(row);
         }
         true
     }
 
     pub(super) fn mark_pane_scenes(&mut self) {
-        for (_, scene) in &mut self.compact.scenes {
+        for (_, scene) in &mut self.scaled.scenes {
             scene.mark_everything();
         }
     }
@@ -229,7 +291,7 @@ impl App {
         let mut held = self.scroll_animations.held_out(&self.state);
         held.extend(areas.iter().map(|(_, _, held)| held.clone()));
         self.retained.set_held_out(held);
-        if areas.is_empty() || !self.prepare_compact_glyphs() {
+        if areas.is_empty() || !self.prepare_pane_glyphs() {
             return Vec::new();
         }
 
@@ -242,11 +304,11 @@ impl App {
             .iter()
             .filter_map(|(id, _, held)| {
                 let surface = self.surface(*id)?;
-                let compact = self.compact.cache.get()?.metrics();
+                let cell = self.pane_glyphs(surface.scale())?.cache.metrics();
                 let size = surface.state().size();
                 let places = match self.bar_rows(surface, held, window, origin, band) {
-                    Some(bar) => bar.places(size.cols, compact),
-                    None => margin_places(size, 0, compact, self.left_over(surface, held, compact)),
+                    Some(bar) => bar.places(size.cols, cell),
+                    None => margin_places(size, 0, cell, self.left_over(surface, held, cell)),
                 };
                 Some((*id, places))
             })
@@ -254,14 +316,14 @@ impl App {
         for surface in self.state.pane_surfaces_mut() {
             let id = surface.id();
             let damage = surface.take_damage();
-            let at = match self.compact.scenes.iter().position(|(at, _)| *at == id) {
+            let at = match self.scaled.scenes.iter().position(|(at, _)| *at == id) {
                 Some(at) => at,
                 None => {
-                    self.compact.scenes.push((id, RetainedScene::new()));
-                    self.compact.scenes.len() - 1
+                    self.scaled.scenes.push((id, RetainedScene::new()));
+                    self.scaled.scenes.len() - 1
                 },
             };
-            let scene = &mut self.compact.scenes[at].1;
+            let scene = &mut self.scaled.scenes[at].1;
             scene.mark(&damage);
             scene.set_transparency(transparency);
             scene.set_contrast(contrast);
@@ -269,7 +331,7 @@ impl App {
             let places = places.map(|(_, places)| std::mem::take(places));
             scene.set_buttons(depth.then(|| places.unwrap_or_default()));
             scene.set_selection(
-                self.compact
+                self.scaled
                     .selection
                     .as_ref()
                     .filter(|(selected, _)| *selected == id)
@@ -277,58 +339,52 @@ impl App {
             );
         }
         let surfaces = self.state.pane_surfaces();
-        let mut scenes: Vec<_> = self
-            .compact
-            .scenes
-            .iter_mut()
-            .filter_map(|(id, scene)| {
-                let surface = surfaces.iter().find(|surface| surface.id() == *id)?;
-                Some((
-                    scene,
-                    SceneInputs {
-                        state: surface.state(),
-                        phase: self.blink,
-                        paints: &self.paints,
-                        cursor,
-                        hovered_link: None,
-                        preedit: preedit.filter(|_| cursor_surface == Some(*id)),
-                    },
-                ))
-            })
-            .collect();
-        if let Some(cache) = self.compact.cache.get_mut() {
-            RetainedScene::refresh_shared(&mut scenes, cache, now);
+        for glyphs in &mut self.scaled.glyphs {
+            let scenes = self.scaled.scenes.iter_mut();
+            let mut scenes: Vec<_> = scenes
+                .filter_map(|(id, scene)| {
+                    let surface = surfaces
+                        .iter()
+                        .find(|surface| surface.id() == *id && surface.scale() == glyphs.scale)?;
+                    Some((
+                        scene,
+                        SceneInputs {
+                            state: surface.state(),
+                            phase: self.blink,
+                            paints: &self.paints,
+                            cursor,
+                            hovered_link: None,
+                            preedit: preedit.filter(|_| cursor_surface == Some(*id)),
+                        },
+                    ))
+                })
+                .collect();
+            RetainedScene::refresh_shared(&mut scenes, &mut glyphs.cache, now);
         }
         areas.into_iter().map(|(id, _, held)| (id, held)).collect()
     }
 
-    pub(super) fn compact_glyphs(&self) -> Option<&GlyphCache> {
-        if let Some(cache) = self.compact.cache.get() {
-            return Some(cache);
-        }
-        let options = FontOptions {
-            size: compact_raster_size(&self.settings, self.zoom, self.scale).clamp(
-                crate::text::font::MIN_FONT_SIZE,
-                crate::text::font::MAX_FONT_SIZE,
-            ),
-            ..self.active_fonts.clone()
-        };
-        let fonts = match crate::text::font::FontStack::build(&options) {
-            Ok(fonts) => fonts,
-            Err(error) => {
-                log::error!("compact pane fonts are unavailable: {error:#}");
-                return None;
-            },
-        };
-        Some(self.compact.cache.get_or_init(|| GlyphCache::new(fonts)))
-    }
-
-    /// Whether the compact glyph cache matches the cells used to size the grids.
-    fn prepare_compact_glyphs(&mut self) -> bool {
-        let expected = self.measured_metrics().compact;
-        let usable = self
-            .compact_glyphs()
-            .is_some_and(|cache| wire_size(cache.metrics()) == expected);
+    /// Whether there are glyphs in the window's current fonts for every text size on screen. Those
+    /// of other sizes are dropped.
+    fn prepare_pane_glyphs(&mut self) -> bool {
+        let mut shown: Vec<_> = self
+            .state
+            .pane_surfaces()
+            .iter()
+            .map(PaneSurface::scale)
+            .collect();
+        shown.sort_unstable();
+        shown.dedup();
+        self.scaled
+            .glyphs
+            .retain(|glyphs| shown.contains(&glyphs.scale));
+        // The server sized the grids for these cells.
+        let expected = self.measured_metrics();
+        let usable = shown.into_iter().all(|scale| {
+            self.make_pane_glyphs(scale);
+            self.pane_glyphs(scale)
+                .is_some_and(|glyphs| wire_size(glyphs.cache.metrics()) == expected.cell(scale))
+        });
         if !usable {
             // Without usable glyphs the panes' outer cells are the only thing to draw.
             let ended = self.state.drop_pane_surfaces();
@@ -337,6 +393,53 @@ impl App {
                 .set_held_out(self.scroll_animations.held_out(&self.state));
         }
         usable
+    }
+
+    fn pane_font_options(&self, scale: TextScale) -> FontOptions {
+        FontOptions {
+            size: pane_raster_size(&self.settings, scale, self.zoom, self.scale).clamp(
+                crate::text::font::MIN_FONT_SIZE,
+                crate::text::font::MAX_FONT_SIZE,
+            ),
+            ..self.active_fonts.clone()
+        }
+    }
+
+    /// The heights of a compact cell and of its letters. A notch band needs them before the first
+    /// pane arrives, and also while no pane is compact.
+    pub(super) fn compact_row(&self) -> Option<(u32, u32)> {
+        *self.scaled.compact_row.get_or_init(|| {
+            let options = self.pane_font_options(TextScale::COMPACT);
+            match crate::text::font::FontStack::build(&options) {
+                Ok(fonts) => Some((fonts.metrics().height, fonts.text_span().height)),
+                Err(error) => {
+                    log::error!("compact pane fonts are unavailable: {error:#}");
+                    None
+                },
+            }
+        })
+    }
+
+    fn make_pane_glyphs(&mut self, scale: TextScale) {
+        let options = self.pane_font_options(scale);
+        if self
+            .pane_glyphs(scale)
+            .is_some_and(|glyphs| glyphs.options == options)
+        {
+            return;
+        }
+        self.scaled.glyphs.retain(|glyphs| glyphs.scale != scale);
+        match crate::text::font::FontStack::build(&options) {
+            Ok(fonts) => self.scaled.glyphs.push(ScaledGlyphs {
+                scale,
+                options,
+                cache: GlyphCache::new(fonts),
+            }),
+            Err(error) => log::error!(
+                "fonts for a pane at {}% are unavailable: {error:#}",
+                scale.percent()
+            ),
+        }
     }
 
     /// The draw pass for refreshed surfaces. The window's own surfaces are away for the draw, so
@@ -348,20 +451,25 @@ impl App {
         origin: (i32, i32),
         band: Option<Band>,
     ) -> Option<PanePass<'_>> {
-        let cache = self.compact.cache.get()?;
-        let (normal, compact) = (self.cache.metrics(), cache.metrics());
+        let normal = self.cache.metrics();
         let layers: Vec<_> = areas
             .iter()
             .filter_map(|(id, held)| {
                 let surface = self.surface(*id)?;
-                let (_, scene) = self.compact.scenes.iter().find(|(at, _)| at == id)?;
+                let (_, scene) = self.scaled.scenes.iter().find(|(at, _)| at == id)?;
+                let atlas = self
+                    .scaled
+                    .glyphs
+                    .iter()
+                    .position(|glyphs| glyphs.scale == surface.scale())?;
+                let cell = self.scaled.glyphs[atlas].cache.metrics();
                 let area = held.content.pixels(normal);
                 let size = surface.state().size();
                 if let Some(bar) = self.bar_rows(surface, held, window, origin, band) {
                     let mut fill = bar.fill(
                         surface.state(),
                         &self.paints,
-                        compact,
+                        cell,
                         self.effective_transparency(),
                         window.0,
                     );
@@ -369,11 +477,12 @@ impl App {
                         fill.extend(crate::render::scene::placed_edges(
                             surface.state(),
                             &self.paints,
-                            compact,
-                            &bar.places(size.cols, compact),
+                            cell,
+                            &bar.places(size.cols, cell),
                         ));
                     }
                     return Some(PaneLayer {
+                        atlas,
                         rows: scene.rows(),
                         fill,
                         origin: (area.left, area.top),
@@ -381,11 +490,11 @@ impl App {
                         bar: Some(bar),
                     });
                 }
-                let left_over = self.left_over(surface, held, compact);
+                let left_over = self.left_over(surface, held, cell);
                 let mut fill = crate::render::scene::padding_rects(
                     surface.state(),
                     &self.paints,
-                    compact,
+                    cell,
                     self.effective_transparency(),
                     left_over,
                 );
@@ -393,11 +502,12 @@ impl App {
                     fill.extend(crate::render::scene::placed_edges(
                         surface.state(),
                         &self.paints,
-                        compact,
-                        &margin_places(size, 0, compact, left_over),
+                        cell,
+                        &margin_places(size, 0, cell, left_over),
                     ));
                 }
                 Some(PaneLayer {
+                    atlas,
                     rows: scene.rows(),
                     fill,
                     origin: (area.left, area.top),
@@ -407,23 +517,28 @@ impl App {
             })
             .collect();
         (!layers.is_empty()).then(|| PanePass {
-            atlases: cache.atlases(),
+            atlases: self
+                .scaled
+                .glyphs
+                .iter()
+                .map(|glyphs| glyphs.cache.atlases())
+                .collect(),
             layers,
         })
     }
 
     /// The pixels right of and below a surface's last whole cell.
-    fn left_over(&self, surface: &PaneSurface, held: &HeldOut, compact: CellMetrics) -> Margins {
+    fn left_over(&self, surface: &PaneSurface, held: &HeldOut, cell: CellMetrics) -> Margins {
         let area = held.content.pixels(self.cache.metrics());
         let size = surface.state().size();
-        let left_over = |length: i32, cells: usize, cell: u32| {
-            (length.max(0) as u32).saturating_sub(cells as u32 * cell)
+        let left_over = |length: i32, cells: usize, pixels: u32| {
+            (length.max(0) as u32).saturating_sub(cells as u32 * pixels)
         };
         Margins {
             left: 0,
             top: 0,
-            right: left_over(area.right - area.left, size.cols, compact.width),
-            bottom: left_over(area.bottom - area.top, size.rows, compact.height),
+            right: left_over(area.right - area.left, size.cols, cell.width),
+            bottom: left_over(area.bottom - area.top, size.rows, cell.height),
         }
     }
 
@@ -436,7 +551,10 @@ impl App {
         origin: (i32, i32),
         band: Option<Band>,
     ) -> Option<BarRows> {
-        let cache = self.compact.cache.get().filter(|_| surface.bar())?;
+        if !surface.bar() {
+            return None;
+        }
+        let cache = &self.pane_glyphs(surface.scale())?.cache;
         let normal = self.cache.metrics();
         let grid = self.state.size();
         Some(
@@ -444,7 +562,7 @@ impl App {
                 held,
                 rows: surface.state().size().rows,
                 normal,
-                compact: cache.metrics(),
+                own: cache.metrics(),
                 text: cache.text_span(),
                 grid: (grid.cols, grid.rows),
                 window,
@@ -457,7 +575,7 @@ impl App {
     }
 
     /// The y of a pointer over the tab bar as if the bar's rows filled its pane from the top
-    /// without gaps, which is how the session finds a compact cell. `pointer` is relative to a
+    /// without gaps, which is how the session finds the bar's cell. `pointer` is relative to a
     /// grid drawn whole at `origin`. Below that grid it takes the last row, as in [`App::cell`].
     /// `None` over anything else.
     pub(super) fn bar_pointer(&self, pointer: (f64, f64), origin: (i32, i32)) -> Option<f64> {
@@ -490,15 +608,15 @@ impl App {
         let (_, held) = self.surface_area(surface)?;
         let normal = self.cache.metrics();
         let area = held.content.pixels(normal);
-        let compact = self.compact.cache.get()?.metrics();
+        let cell = self.pane_glyphs(surface.scale())?.cache.metrics();
         let (row, col) = surface.state().cursor_position();
         let place = (
-            area.left + (col as u32 * compact.width) as i32,
-            area.top + (row as u32 * compact.height) as i32,
+            area.left + (col as u32 * cell.width) as i32,
+            area.top + (row as u32 * cell.height) as i32,
         );
         Some(CursorArea {
             place,
-            cell: (compact.width, compact.height),
+            cell: (cell.width, cell.height),
             row: place.1.max(0) as usize / normal.height.max(1) as usize,
         })
     }
@@ -572,7 +690,7 @@ impl App {
                 let mut selection = LocalSelection::default();
                 if let Some(surface) = self.surface(id) {
                     selection.start(surface.state(), row, col);
-                    self.compact.selection = Some((id, selection));
+                    self.scaled.selection = Some((id, selection));
                 }
             },
             PointerTarget::Padding => {},
@@ -583,7 +701,7 @@ impl App {
     pub(super) fn selection_dragging(&self) -> bool {
         self.selection.dragging()
             || self
-                .compact
+                .scaled
                 .selection
                 .as_ref()
                 .is_some_and(|(_, selection)| selection.dragging())
@@ -593,7 +711,7 @@ impl App {
     /// at that surface's edge.
     pub(super) fn extend_selection(&mut self) {
         let (row, col) = self.cell();
-        if let Some(id) = self.compact.selection.as_ref().map(|(id, _)| *id) {
+        if let Some(id) = self.scaled.selection.as_ref().map(|(id, _)| *id) {
             let event = MouseEvent::new_buttonless_motion(Position::new(row as i32, col as u16));
             let cell = self.surface(id).and_then(|surface| {
                 let grids = self.state.pane_grids.as_ref()?;
@@ -605,7 +723,7 @@ impl App {
                     col.clamp(0, size.cols as i32 - 1) as usize,
                 ))
             });
-            if let Some(((_, selection), (row, col))) = self.compact.selection.as_mut().zip(cell) {
+            if let Some(((_, selection), (row, col))) = self.scaled.selection.as_mut().zip(cell) {
                 selection.extend(row, col);
             }
         } else {
@@ -616,7 +734,7 @@ impl App {
 
     pub(super) fn finish_selection(&mut self) {
         self.selection.finalize_selection(&self.state);
-        if let Some((id, selection)) = &mut self.compact.selection
+        if let Some((id, selection)) = &mut self.scaled.selection
             && let Some(surface) = self
                 .state
                 .pane_surfaces()
@@ -630,18 +748,18 @@ impl App {
 
     pub(super) fn cancel_selection_drag(&mut self) {
         self.selection.cancel_drag();
-        if let Some((_, selection)) = &mut self.compact.selection {
+        if let Some((_, selection)) = &mut self.scaled.selection {
             selection.cancel_drag();
         }
     }
 
     pub(super) fn clear_selection(&mut self) {
         self.selection.clear();
-        self.compact.selection = None;
+        self.scaled.selection = None;
     }
 
     pub(super) fn selected_text(&self) -> Option<String> {
-        match &self.compact.selection {
+        match &self.scaled.selection {
             Some((id, selection)) => selection.text(self.surface(*id)?.state().screen()),
             None => self.selection.text(self.state.screen()),
         }
@@ -665,6 +783,11 @@ impl App {
                 .is_some_and(|grid| grid.changeable)
         });
         if changeable {
+            let choice = match choice {
+                PaneTextSize::Smaller if !self.steps_text_sizes() => PaneTextSize::Compact,
+                PaneTextSize::Larger if !self.steps_text_sizes() => PaneTextSize::Normal,
+                choice => choice,
+            };
             self.send(ClientToServerMsg::PaneTextSize(choice))?;
         }
         Ok(changeable)

@@ -1594,7 +1594,7 @@ fn pane_grid_compact_capacity_cluster_and_precise_hits() {
         epoch: 2,
         revision: 1,
         normal: (8, 20),
-        compact: (6, 16),
+        scaled: ScaledCells::compact((6, 16)),
     };
     let mut rect = PaneRect {
         cols: 82,
@@ -1605,10 +1605,10 @@ fn pane_grid_compact_capacity_cluster_and_precise_hits() {
         right: 1,
         ..Default::default()
     };
-    assert_eq!(metrics.capacity(&rect, false), Some((80, 24)));
-    assert_eq!(metrics.capacity(&rect, true), Some((106, 30)));
+    assert_eq!(metrics.capacity(&rect, TextScale::NORMAL), Some((80, 24)));
+    assert_eq!(metrics.capacity(&rect, TextScale::COMPACT), Some((106, 30)));
     rect.cols = 2;
-    assert_eq!(metrics.capacity(&rect, true), None);
+    assert_eq!(metrics.capacity(&rect, TextScale::COMPACT), None);
     let geometry = GeometryRecord {
         panes: vec![PaneRect {
             cols: 2,
@@ -1629,7 +1629,7 @@ fn pane_grid_compact_capacity_cluster_and_precise_hits() {
         panes: vec![PaneGrid {
             token: 7,
             size: (2, 1),
-            compact: true,
+            scale: TextScale::COMPACT,
             cells: vec![
                 c,
                 WireCell {
@@ -1695,7 +1695,7 @@ fn pane_grid_compact_capacity_cluster_and_precise_hits() {
 fn cell_density_sizes_a_grid_or_keeps_the_rectangle() {
     let density = CellDensity {
         normal: (8, 20),
-        compact: (6, 16),
+        cell: (6, 16),
     };
     assert_eq!(density.grid_size(80, 24), Some((106, 30)));
     // A single cell has no room for a second compact one, but is still a grid.
@@ -1705,7 +1705,21 @@ fn cell_density_sizes_a_grid_or_keeps_the_rectangle() {
     // The axis limit caps a gain, and never shrinks the grid below what is visible.
     assert_eq!(density.grid_size(4000, 1), Some((4096, 1)));
     assert_eq!(density.grid_size(4097, 24), None);
-    for (normal, compact) in [
+    // Larger cells leave a smaller grid, as long as one of them fits.
+    let larger = CellDensity {
+        normal: (8, 20),
+        cell: (20, 50),
+    };
+    assert_eq!(larger.grid_size(80, 24), Some((32, 9)));
+    assert_eq!(larger.grid_size(3, 3), Some((1, 1)));
+    assert_eq!(larger.grid_size(2, 24), None);
+    assert_eq!(larger.grid_size(80, 2), None);
+    let taller = CellDensity {
+        normal: (8, 20),
+        cell: (8, 24),
+    };
+    assert_eq!(taller.grid_size(80, 24), Some((80, 20)));
+    for (normal, cell) in [
         ((8, 20), (8, 20)),
         ((8, 20), (9, 16)),
         ((8, 20), (6, 21)),
@@ -1713,7 +1727,7 @@ fn cell_density_sizes_a_grid_or_keeps_the_rectangle() {
         ((0, 20), (0, 16)),
         ((5000, 20), (6, 16)),
     ] {
-        assert_eq!(CellDensity { normal, compact }.grid_size(80, 24), None);
+        assert_eq!(CellDensity { normal, cell }.grid_size(80, 24), None);
     }
 }
 
@@ -1723,28 +1737,231 @@ fn pane_metrics_density_ignores_the_binding_and_needs_a_usable_report() {
         epoch: 2,
         revision: 1,
         normal: (8, 20),
-        compact: (6, 16),
+        scaled: ScaledCells::compact((6, 16)),
     };
-    let density = metrics.density();
+    let density = metrics.density(TextScale::COMPACT);
     assert!(density.is_some());
     let rebound = PaneMetrics {
         epoch: 9,
         revision: 4,
         ..metrics
     };
-    assert_eq!(rebound.density(), density);
+    assert_eq!(rebound.density(TextScale::COMPACT), density);
     for unusable in [
         PaneMetrics {
             revision: 0,
             ..metrics
         },
         PaneMetrics {
-            compact: (8, 20),
+            scaled: ScaledCells::compact((8, 20)),
             ..metrics
         },
     ] {
-        assert_eq!(unusable.density(), None);
+        assert_eq!(unusable.density(TextScale::COMPACT), None);
     }
+}
+
+/// Cells of 10 by 20 pixels scaled to each text size, rounded down.
+fn scaled_metrics() -> PaneMetrics {
+    PaneMetrics {
+        epoch: 3,
+        revision: 1,
+        normal: (10, 20),
+        scaled: ScaledCells::measure(|scale| (scale.percent() / 10, scale.percent() / 5)),
+    }
+}
+
+#[test]
+fn text_scales_ascend_around_normal_and_parse_only_their_own_steps() {
+    let percents: Vec<_> = TextScale::all().map(TextScale::percent).collect();
+    assert!(percents.is_sorted());
+    assert_eq!(TextScale::NORMAL.percent(), 100);
+    assert_eq!(TextScale::COMPACT.percent(), 80);
+    assert_eq!(TextScale::default(), TextScale::NORMAL);
+    for scale in TextScale::all() {
+        assert_eq!(TextScale::from_percent(scale.percent()), Some(scale));
+    }
+    assert_eq!(TextScale::from_percent(85), None);
+}
+
+#[test]
+fn next_text_scale_skips_sizes_that_look_the_same() {
+    let scale = |percent| TextScale::from_percent(percent).unwrap();
+    let steps = |metrics: PaneMetrics, from, larger| {
+        std::iter::successors(metrics.next_scale(from, larger), |from| {
+            metrics.next_scale(*from, larger)
+        })
+        .map(TextScale::percent)
+        .collect::<Vec<_>>()
+    };
+    let metrics = scaled_metrics();
+    assert_eq!(
+        steps(metrics, TextScale::NORMAL, true),
+        [110, 125, 150, 175, 200, 250, 300]
+    );
+    assert_eq!(
+        steps(metrics, TextScale::NORMAL, false),
+        [90, 80, 70, 60, 50]
+    );
+    assert_eq!(metrics.next_scale(scale(90), true), Some(TextScale::NORMAL));
+
+    // Small fonts round several sizes to one cell.
+    let coarse = PaneMetrics {
+        normal: (3, 6),
+        scaled: ScaledCells::measure(|scale| {
+            let cell = (scale.percent() * 3 / 100).max(2);
+            (cell, cell * 2)
+        }),
+        ..metrics
+    };
+    assert_eq!(steps(coarse, TextScale::NORMAL, false), [90]);
+    assert_eq!(
+        steps(coarse, scale(50), true),
+        [100, 150, 175, 200, 250, 300]
+    );
+    // A choice that is drawn with normal cells steps on from normal.
+    assert_eq!(coarse.next_scale(scale(110), true), Some(scale(150)));
+
+    // An older window measures compact alone, and one without a report nothing.
+    let old = PaneMetrics {
+        scaled: ScaledCells::compact((8, 16)),
+        ..metrics
+    };
+    assert_eq!(steps(old, TextScale::NORMAL, false), [80]);
+    assert_eq!(steps(old, TextScale::COMPACT, true), [100]);
+    assert_eq!(
+        PaneMetrics::default().next_scale(TextScale::NORMAL, true),
+        None
+    );
+}
+
+#[test]
+fn pane_grids_carry_each_panes_scale_only_to_a_window_that_measured_it() {
+    let rect = |x| PaneRect {
+        x,
+        cols: 10,
+        rows: 4,
+        ..Default::default()
+    };
+    let geometry = GeometryRecord {
+        panes: vec![rect(0), rect(10), rect(20)],
+    };
+    let grids = |metrics: PaneMetrics, scales: [TextScale; 3]| PaneGrids {
+        metrics,
+        panes: (1..)
+            .zip(scales)
+            .zip(&geometry.panes)
+            .map(|((token, scale), rect)| {
+                let size = metrics.capacity(rect, scale).unwrap();
+                PaneGrid {
+                    token,
+                    scale,
+                    size,
+                    cells: vec![WireCell::BLANK; usize::from(size.0) * usize::from(size.1)],
+                    ..Default::default()
+                }
+            })
+            .collect(),
+    };
+    let record = |grids: &PaneGrids| {
+        let mut builder = FrameBuilder::new(30, 4, 1);
+        builder.push_geometry(&geometry);
+        builder.push_pane_grids(grids);
+        builder.finish()
+    };
+    let scale = |percent| TextScale::from_percent(percent).unwrap();
+    let all = grids(scaled_metrics(), [scale(50), TextScale::NORMAL, scale(200)]);
+    assert_eq!(all.panes[0].size, (20, 8));
+    assert_eq!(all.panes[2].size, (5, 2));
+    let bytes = record(&all);
+    assert_eq!(decode(&bytes).unwrap().pane_grids.as_ref(), Some(&all));
+
+    // The record of an older window has no tail: the scaled one ends in the cells and scales.
+    let compact = PaneMetrics {
+        scaled: ScaledCells::compact((8, 16)),
+        ..scaled_metrics()
+    };
+    let old = grids(
+        compact,
+        [TextScale::COMPACT, TextScale::NORMAL, TextScale::COMPACT],
+    );
+    assert_eq!(
+        decode(&record(&old)).unwrap().pane_grids.as_ref(),
+        Some(&old)
+    );
+    let same = grids(
+        scaled_metrics(),
+        [TextScale::COMPACT, TextScale::NORMAL, TextScale::COMPACT],
+    );
+    let tail = 1 + TextScale::COUNT * 4 + 3;
+    assert_eq!(record(&same).len(), record(&old).len() + tail);
+
+    // The tail ends in one scale for each pane, after the largest cell.
+    let largest = scaled_metrics().cell(scale(300));
+    let mut last = [largest.0.to_le_bytes(), largest.1.to_le_bytes()].concat();
+    last.extend([0, 5, 10]);
+    let found = bytes.windows(last.len()).rposition(|part| part == last);
+    let end = found.unwrap() + last.len();
+    let normal = end - 3 - (TextScale::COUNT - 5) * 4;
+    for (at, value) in [
+        (end - 1, TextScale::COUNT as u8),
+        // A pane without its own cells, and one with them, that say otherwise.
+        (end - 1, 5),
+        (end - 2, 6),
+        // Another scale does not fit the grid.
+        (end - 1, 11),
+        (end - tail, TextScale::COUNT as u8 + 1),
+        // The normal cell differs from the head's.
+        (normal, 11),
+    ] {
+        let mut bytes = bytes.clone();
+        assert_ne!(bytes[at], value);
+        bytes[at] = value;
+        assert!(decode(&bytes).is_err(), "{at} {value}");
+    }
+}
+
+#[test]
+fn a_pointer_in_larger_cells_projects_onto_them() {
+    let geometry = GeometryRecord {
+        panes: vec![PaneRect {
+            cols: 10,
+            rows: 5,
+            ..Default::default()
+        }],
+    };
+    let metrics = scaled_metrics();
+    let scale = TextScale::from_percent(200).unwrap();
+    let size = metrics.capacity(&geometry.panes[0], scale).unwrap();
+    assert_eq!(size, (5, 2));
+    let grids = PaneGrids {
+        metrics,
+        panes: vec![PaneGrid {
+            token: 7,
+            scale,
+            size,
+            ..Default::default()
+        }],
+    };
+    let local = |x, y| {
+        let pointer = PaneMouse {
+            epoch: 3,
+            revision: 1,
+            token: 7,
+            dx: 9,
+            dy: 19,
+            event: crate::mouse::MouseEvent::new_left_press_event(crate::position::Position::new(
+                y, x,
+            )),
+        };
+        grids.local(&geometry, pointer)
+    };
+    assert_eq!(local(0, 0), Some(Some((0, 0))));
+    assert_eq!(local(1, 1), Some(Some((0, 0))));
+    assert_eq!(local(2, 2), Some(Some((1, 1))));
+    assert_eq!(local(9, 3), Some(Some((4, 1))));
+    // Half a cell is left at the bottom.
+    assert_eq!(local(9, 4), None);
 }
 
 /// One framed pane of 10 by 6 cells with its compact grid, on a client that shows 8x16 pixel
@@ -1757,7 +1974,7 @@ mod compact_panes {
         epoch: 3,
         revision: 1,
         normal: (8, 16),
-        compact: (4, 8),
+        scaled: ScaledCells::compact((4, 8)),
     };
 
     fn framed() -> PaneRect {
@@ -1776,11 +1993,11 @@ mod compact_panes {
 
     fn grid(rect: &PaneRect, header: u8) -> PaneGrid {
         let size = METRICS
-            .capacity(&rect.below_header(header).unwrap(), true)
+            .capacity(&rect.below_header(header).unwrap(), TextScale::COMPACT)
             .unwrap();
         PaneGrid {
             token: 7,
-            compact: true,
+            scale: TextScale::COMPACT,
             changeable: true,
             header,
             size,
@@ -1841,7 +2058,7 @@ mod compact_panes {
                 ..bare.clone()
             },
             PaneGrid {
-                compact: true,
+                scale: TextScale::COMPACT,
                 ..bare.clone()
             },
             PaneGrid {
@@ -1889,7 +2106,7 @@ mod compact_panes {
     fn compact_rows_split_at_a_notch_bands_edge_only_if_none_is_lost() {
         let density = CellDensity {
             normal: (10, 20),
-            compact: (8, 16),
+            cell: (8, 16),
         };
         for (rows, band, split) in [
             (1, 0, Some((0, 1))),
@@ -1911,7 +2128,7 @@ mod compact_panes {
         assert_eq!(density.columns(4, 8), (5, 10));
         assert_eq!(density.columns(3, 7), (3, 9));
         let same = CellDensity {
-            compact: density.normal,
+            cell: density.normal,
             ..density
         };
         assert_eq!(same.band_split(1, 1), None);
@@ -1940,7 +2157,7 @@ mod compact_panes {
     fn compact_pane_presses_need_a_cell_while_drags_project_past_the_edges() {
         // Compact cells of 5x7 leave trailing pixels: 64x64 holds 12 by 9 cells.
         let metrics = PaneMetrics {
-            compact: (5, 7),
+            scaled: ScaledCells::compact((5, 7)),
             ..METRICS
         };
         let geometry = GeometryRecord {
@@ -1955,14 +2172,16 @@ mod compact_panes {
                 },
             ],
         };
-        let size = metrics.capacity(&geometry.panes[0], true).unwrap();
+        let size = metrics
+            .capacity(&geometry.panes[0], TextScale::COMPACT)
+            .unwrap();
         assert_eq!(size, (12, 9));
         let grids = PaneGrids {
             metrics,
             panes: vec![
                 PaneGrid {
                     token: 7,
-                    compact: true,
+                    scale: TextScale::COMPACT,
                     size,
                     ..Default::default()
                 },

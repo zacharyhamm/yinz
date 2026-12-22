@@ -614,7 +614,7 @@ impl FontStack {
         }
     }
 
-    pub(crate) fn compact_metrics(&self, size: f32, cell: &CellAdjust) -> CellMetrics {
+    pub(crate) fn scaled_metrics(&self, size: f32, cell: &CellAdjust) -> CellMetrics {
         let regular = self.primary[0].0;
         derive_metrics(
             &self.faces[regular],

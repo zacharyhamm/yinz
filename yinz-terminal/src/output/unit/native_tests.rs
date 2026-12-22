@@ -2557,7 +2557,7 @@ fn pane_grid_roster_tracks_replacement_partial_writes_and_reuse() {
         epoch: a.metrics.epoch,
         revision: 1,
         normal: (8, 20),
-        compact: (6, 16),
+        scaled: ScaledCells::compact((6, 16)),
     };
     let cell = Some(SizeInPixels {
         width: 8,

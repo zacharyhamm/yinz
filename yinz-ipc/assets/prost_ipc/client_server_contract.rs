@@ -4297,6 +4297,9 @@ pub struct PaneMetricsMsg {
     pub compact_width: u32,
     #[prost(uint32, tag="6")]
     pub compact_height: u32,
+    /// Width and height at each text size in ascending order, or empty for compact alone.
+    #[prost(uint32, repeated, tag="7")]
+    pub scaled_cells: ::prost::alloc::vec::Vec<u32>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -4353,6 +4356,8 @@ pub enum PaneTextSizeChoice {
     Normal = 1,
     Compact = 2,
     Reset = 3,
+    Smaller = 4,
+    Larger = 5,
 }
 impl PaneTextSizeChoice {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -4365,6 +4370,8 @@ impl PaneTextSizeChoice {
             PaneTextSizeChoice::Normal => "PANE_TEXT_SIZE_CHOICE_NORMAL",
             PaneTextSizeChoice::Compact => "PANE_TEXT_SIZE_CHOICE_COMPACT",
             PaneTextSizeChoice::Reset => "PANE_TEXT_SIZE_CHOICE_RESET",
+            PaneTextSizeChoice::Smaller => "PANE_TEXT_SIZE_CHOICE_SMALLER",
+            PaneTextSizeChoice::Larger => "PANE_TEXT_SIZE_CHOICE_LARGER",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -4374,6 +4381,8 @@ impl PaneTextSizeChoice {
             "PANE_TEXT_SIZE_CHOICE_NORMAL" => Some(Self::Normal),
             "PANE_TEXT_SIZE_CHOICE_COMPACT" => Some(Self::Compact),
             "PANE_TEXT_SIZE_CHOICE_RESET" => Some(Self::Reset),
+            "PANE_TEXT_SIZE_CHOICE_SMALLER" => Some(Self::Smaller),
+            "PANE_TEXT_SIZE_CHOICE_LARGER" => Some(Self::Larger),
             _ => None,
         }
     }

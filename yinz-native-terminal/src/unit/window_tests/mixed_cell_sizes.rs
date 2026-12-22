@@ -318,14 +318,18 @@ fn adjacent_panes_survive_scale_and_reset() {
 }
 
 #[test]
-fn pane_grid_active_stack_compact_measurement_follows_scale_and_reset() {
-    for scale in [1.0, 1.25, 1.0] {
+fn pane_grid_active_stack_measures_every_text_size_and_follows_scale_and_reset() {
+    use yinz_types::structured_render::TextScale;
+    let sizes = TextScale::all().flat_map(|text| [1.0, 1.25, 1.0].map(|scale| (text, scale)));
+    for (text, scale) in sizes {
         let mut settings = embedded_settings();
         settings.font_size = Some(12.0);
         let options = effective_font_options(&settings, 1.0, scale);
-        let measured = cache(12.0, scale)
-            .compact_metrics(super::compact_raster_size(&settings, 1.0, scale), &options);
-        let expected = cache(9.6, scale).metrics();
+        let measured = cache(12.0, scale).scaled_metrics(
+            super::pane_raster_size(&settings, text, 1.0, scale),
+            &options,
+        );
+        let expected = cache(12.0 * text.factor(), scale).metrics();
         assert_eq!(
             (measured.width, measured.height),
             (expected.width, expected.height)

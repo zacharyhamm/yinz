@@ -63,6 +63,7 @@ use yinz_types::input::options::Options;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::{Size, SizeInPixels};
 use yinz_types::position::Position;
+use yinz_types::structured_render::TextScale;
 use yinz_types::update_client;
 
 mod blur;
@@ -213,7 +214,7 @@ struct App {
     /// dropped (#467). Cleared whenever the next motion must reach the session.
     last_mouse: Option<ReportedMouse>,
     selection: LocalSelection,
-    compact: compact_panes::CompactPanes,
+    scaled: compact_panes::ScaledPanes,
     mouse_mode: bool,
     focused: bool,
     pacer: Pacer,
@@ -1179,8 +1180,10 @@ fn font_features(settings: &TerminalConfig) -> Vec<crate::text::font::FontFeatur
         .collect()
 }
 
-fn compact_raster_size(settings: &TerminalConfig, zoom: f32, scale: f64) -> f32 {
-    points_to_pixels(settings.font_size.unwrap_or(12.0) * 0.8) * zoom * scale as f32
+/// The raster size of a pane's text. The window's zoom applies on top of the pane's own size, so
+/// panes keep their sizes relative to each other.
+fn pane_raster_size(settings: &TerminalConfig, text: TextScale, zoom: f32, scale: f64) -> f32 {
+    points_to_pixels(settings.font_size.unwrap_or(12.0) * text.factor()) * zoom * scale as f32
 }
 
 // Store the physical options actually used by the cache, after all scaling.
@@ -2345,7 +2348,7 @@ impl App {
             buttons_pressed_before_repaint: HashSet::new(),
             last_mouse: None,
             selection: LocalSelection::default(),
-            compact: compact_panes::CompactPanes::default(),
+            scaled: compact_panes::ScaledPanes::default(),
             mouse_mode: true,
             focused: true,
             pacer: Pacer::new(None),
@@ -3028,7 +3031,7 @@ impl App {
             replacement,
         );
         if fonts_replaced || self.zoom != zoom || self.scale != scale {
-            self.forget_compact_glyphs();
+            self.forget_pane_glyphs();
         }
         if self.cache.metrics() != previous_metrics {
             self.cursor_trail.reset();
@@ -3468,10 +3471,7 @@ impl App {
                 .negotiated(yinz_types::render_negotiation::COMPACT_TAB_BAR);
         Some(notch::NotchBand {
             notch,
-            compact: compact
-                .then(|| self.compact_glyphs())
-                .flatten()
-                .map(|cache| (cache.metrics().height, cache.text_span().height)),
+            compact: compact.then(|| self.compact_row()).flatten(),
             window_width: size.width,
             // Until its first frame a session is taken to be a current one, so that the usual
             // attach does not resize it twice.
@@ -3791,7 +3791,7 @@ impl App {
             let Some(m) = self.measured_pointer(event) else {
                 return Ok(());
             };
-            // A release in compact padding still has to end the server's capture, and a drag
+            // A release in the padding of a pane still has to end the server's capture, and a drag
             // there still moves with the pointer.
             let held = event.left || event.right || event.middle;
             reported.local = match g.local(self.state.geometry(), m) {
@@ -3862,7 +3862,7 @@ impl App {
         {
             splash.invalidate();
         }
-        self.forget_compact_glyphs();
+        self.forget_pane_glyphs();
         reload.apply(
             &mut self.active_fonts,
             &mut self.cache,
@@ -5430,7 +5430,7 @@ impl App {
         let contact_stale = self.contact_overlay(now) != self.drawn_contact;
         if recovery_stale
             || contact_stale
-            || [splash, self.cache.retry_at(), self.compact_retry_at()]
+            || [splash, self.cache.retry_at(), self.pane_glyphs_retry_at()]
                 .into_iter()
                 .flatten()
                 .any(|at| at <= now)
@@ -5456,7 +5456,7 @@ impl App {
             self.next_blink,
             future(self.splash.as_ref().and_then(splash::Splash::wake_at)),
             future(self.cache.retry_at()),
-            future(self.compact_retry_at()),
+            future(self.pane_glyphs_retry_at()),
             future(self.opening.as_ref().map(OpeningGeometry::wake_at)),
             first_frame,
             self.capture_deadline(),

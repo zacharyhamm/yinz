@@ -57,7 +57,7 @@ fn measure(peer: &mut Peer) {
                     epoch: grids.metrics.epoch,
                     revision,
                     normal: NORMAL,
-                    compact: COMPACT,
+                    scaled: yinz_types::structured_render::ScaledCells::compact(COMPACT),
                 }));
             },
             IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => {

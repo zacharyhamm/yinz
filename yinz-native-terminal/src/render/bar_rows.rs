@@ -1,6 +1,6 @@
-//! Where the window draws the rows of the compact tab bar.
+//! Where the window draws the rows of a tab bar with cells of its own.
 //!
-//! The bar is laid out in rows of the frame, which are higher than its own. The window centres
+//! The bar is laid out in rows of the frame, which are usually higher than its own. The window centres
 //! the bar's rows in that height. Beside a notch it spaces them by their own height, not by that
 //! of the frame's rows, whose edges would cut through the bar's letters.
 use crate::render::renderer::Band;
@@ -17,8 +17,9 @@ pub(crate) struct BarPlace<'a> {
     /// The bar's own number of rows.
     pub rows: usize,
     pub normal: CellMetrics,
-    pub compact: CellMetrics,
-    /// The rows of a compact cell that its letters use.
+    /// The bar's own cell.
+    pub own: CellMetrics,
+    /// The rows of the bar's cell that its letters use.
     pub text: TextSpan,
     /// The frame's columns and rows.
     pub grid: (usize, usize),
@@ -91,7 +92,7 @@ impl BarPlace<'_> {
                 self.origin.1 + (base.end as u32 * self.normal.height) as i32,
             ),
         };
-        let (count, cell) = (rows.len() as u32, self.compact.height.max(1));
+        let (count, cell) = (rows.len() as u32, self.own.height.max(1));
         let height = (bottom - top).max(0) as u32;
         let pitch = cell.min(height / count).max(1);
         let above = pitch.saturating_sub(self.text.height) / 2;
@@ -142,7 +143,7 @@ impl BarPlace<'_> {
         let size = |metrics: CellMetrics| (metrics.width as u16, metrics.height as u16);
         let inside = CellDensity {
             normal: size(self.normal),
-            compact: size(self.compact),
+            cell: size(self.own),
         }
         .band_split(content.rows as u16, (edge - content.y) as u16)
         .map(|(inside, _)| usize::from(inside))
@@ -153,7 +154,7 @@ impl BarPlace<'_> {
         let inside = if edge == end { self.rows } else { inside };
         BarRows {
             left: self.origin.0 + (content.x as u32 * self.normal.width) as i32,
-            cell: self.compact.height.max(1),
+            cell: self.own.height.max(1),
             parts: [
                 self.part(content.y..edge, 0..inside),
                 self.part(edge..end, inside..self.rows),
@@ -182,19 +183,19 @@ impl BarRows {
         &self,
         state: &crate::emulation::terminal::TerminalState,
         paints: &crate::emulation::color::Paints,
-        compact: CellMetrics,
+        own: CellMetrics,
         transparency: Transparency,
         window_width: u32,
     ) -> Vec<Rect> {
         let left = self.left.max(0) as u32;
-        let cells = state.size().cols as u32 * compact.width;
+        let cells = state.size().cols as u32 * own.width;
         self.parts
             .iter()
             .flat_map(|part| {
                 band_rects(
                     state,
                     paints,
-                    compact,
+                    own,
                     transparency,
                     part.rows.clone(),
                     part.first,

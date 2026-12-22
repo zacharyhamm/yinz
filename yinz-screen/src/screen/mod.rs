@@ -796,7 +796,7 @@ struct ScreenCore {
     /// Clients that may still report a display cutout, and until when that is waited for. See
     /// `Screen::await_cutout`.
     cutouts_awaited: HashMap<ClientId, Instant>,
-    /// Shells with a request for compact text, or still sized by one nobody replaced.
+    /// Shells with a request for another text size than normal, or still sized by one nobody replaced.
     shell_density: HashMap<PaneId, shell_density::ShellDensity>,
     /// The last session minimum, used to create tabs when no client contributes a size at all:
     /// before the first client reports one, and after every client has detached - a

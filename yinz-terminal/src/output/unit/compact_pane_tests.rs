@@ -1,6 +1,5 @@
 //! Panes with their own compact grid: what a frame carries for them, and what makes it fall back
 //! to the frame's cells.
-use super::super::native::ChosenTextSize;
 use super::super::*;
 use std::time::{Duration, Instant};
 use yinz_types::data::PaletteColor;
@@ -24,7 +23,7 @@ struct Scene {
     size: Size,
     presentation: Option<Presentation>,
     panes: Vec<(PaneId, PaneRect, u8)>,
-    compact: HashSet<PaneId>,
+    scales: HashMap<PaneId, TextScale>,
     popup: Option<PaneRect>,
     cursor: Option<(PaneId, (usize, usize))>,
     links: Rc<RefCell<LinkHandler>>,
@@ -44,7 +43,10 @@ impl Scene {
             states: HashMap::from([(CLIENT, state)]),
             size,
             presentation: None,
-            compact: panes.iter().map(|(id, ..)| *id).collect(),
+            scales: panes
+                .iter()
+                .map(|(id, ..)| (*id, TextScale::COMPACT))
+                .collect(),
             panes,
             popup: None,
             cursor: None,
@@ -58,7 +60,7 @@ impl Scene {
                 epoch: first.metrics.epoch,
                 revision: 1,
                 normal: (8, 16),
-                compact: (4, 8),
+                scaled: ScaledCells::compact((4, 8)),
             },
             Some(CELL),
         ));
@@ -86,15 +88,15 @@ impl Scene {
         let inputs = PaneGridInputs {
             metrics: self.state().pane_metrics(),
             clip: native_clip(self.size, self.presentation),
-            compact: self.compact.clone(),
+            scales: self.scales.clone(),
             tab_bars: HashSet::new(),
         };
         let sizes = self
             .panes
             .iter()
-            .filter(|(id, ..)| self.compact.contains(id))
             .filter_map(|(id, rect, header)| {
-                Some((*id, inputs.compact_size(rect, usize::from(*header))?))
+                let scale = *self.scales.get(id)?;
+                Some((*id, inputs.scaled_size(scale, rect, usize::from(*header))?))
             })
             .collect();
         self.submit(output, inputs, sizes, rows)
@@ -238,7 +240,7 @@ fn compact_pane_rows_past_the_rect_survive_partial_updates() {
     );
     let grids = scene.frame(&full(pane(1), (8, 4), 'a'));
     let grid = &grids.panes[0];
-    assert_eq!((grid.size, grid.compact), ((8, 4), true));
+    assert_eq!((grid.size, grid.scale), ((8, 4), TextScale::COMPACT));
     assert_eq!(line(grid, 3), "aaaaaaaa");
 
     // Only rows outside the frame's crop change: the output still has something to send.
@@ -272,9 +274,9 @@ fn compact_pane_grid_waits_for_every_cell_and_asks_once() {
     scene.frame(&rows);
     assert!(!scene.ack());
     // Another pane's first loss still asks.
-    scene.compact.remove(&pane(1));
+    scene.scales.remove(&pane(1));
     scene.frame(&[]);
-    scene.compact.insert(pane(1));
+    scene.scales.insert(pane(1), TextScale::COMPACT);
     scene.frame(&[]);
     assert!(scene.ack());
     let whole = scene.frame(&[
@@ -420,7 +422,7 @@ fn compact_pane_cursor_and_size_are_changes_without_rows() {
     assert_eq!(moved.panes[0].cursor.unwrap().x, 6);
     assert_eq!(line(&moved.panes[0], 0), "aaaaaaaa");
     assert!(!differs(&mut scene));
-    scene.compact.clear();
+    scene.scales.clear();
     assert!(differs(&mut scene));
 }
 
@@ -484,7 +486,7 @@ fn compact_pane_full_repaint_replacement_and_close_start_over() {
     assert!(scene.frame(&rows).panes.iter().all(PaneGrid::has_grid));
 
     scene.panes[1].0 = pane(3);
-    scene.compact.insert(pane(3));
+    scene.scales.insert(pane(3), TextScale::COMPACT);
     let replaced = scene.frame(&[]);
     assert_eq!(replaced.panes[0].token, before.panes[0].token);
     assert_ne!(replaced.panes[1].token, before.panes[1].token);
@@ -514,13 +516,17 @@ fn compact_pane_replacement_alone_can_fill_the_frame_window() {
 #[test]
 fn compact_pane_choice_is_one_per_pane() {
     let mut state = NativeRenderState::default();
-    assert!(state.set_text_size(pane(1), Some(ChosenTextSize::Compact)));
-    assert!(!state.set_text_size(pane(1), Some(ChosenTextSize::Compact)));
-    assert!(state.set_text_size(pane(2), Some(ChosenTextSize::Normal)));
-    assert_eq!(state.compact_panes().collect::<Vec<_>>(), [pane(1)]);
+    assert!(state.set_text_size(pane(1), Some(TextScale::COMPACT)));
+    assert!(!state.set_text_size(pane(1), Some(TextScale::COMPACT)));
+    assert!(state.set_text_size(pane(2), Some(TextScale::NORMAL)));
+    let chosen: HashMap<_, _> = state.text_sizes().collect();
+    assert_eq!(
+        chosen,
+        HashMap::from([(pane(1), TextScale::COMPACT), (pane(2), TextScale::NORMAL)])
+    );
     assert!(state.set_text_size(pane(1), None));
     assert_eq!(state.text_size(pane(1)), None);
-    assert_eq!(state.text_size(pane(2)), Some(ChosenTextSize::Normal));
+    assert_eq!(state.text_size(pane(2)), Some(TextScale::NORMAL));
 }
 
 #[test]
@@ -573,4 +579,40 @@ fn compact_pane_crop_keeps_whole_characters_and_drops_the_row_shift() {
         assert_eq!(blank.styles.background, background);
         assert_eq!(blank.styles.button, button);
     }
+}
+
+#[test]
+fn another_text_size_with_as_many_cells_is_sent_with_the_cells_it_has() {
+    let mut scene = Scene::new(
+        Size { cols: 4, rows: 2 },
+        vec![(pane(1), bare(0, 0, 4, 2), 0)],
+    );
+    let scale = |percent| TextScale::from_percent(percent).unwrap();
+    let metrics = PaneMetrics {
+        revision: 2,
+        scaled: ScaledCells::measure(|scale| match scale.percent() {
+            80 => (4, 8),
+            // Both leave room for two by one cells.
+            175 => (14, 28),
+            200 => (16, 32),
+            _ => (0, 0),
+        }),
+        ..scene.state().pane_metrics()
+    };
+    assert!(scene.state().accept_metrics(metrics, Some(CELL)));
+    scene.scales.insert(pane(1), scale(175));
+    let grids = scene.frame(&full(pane(1), (2, 1), 'a'));
+    assert_eq!(
+        (grids.panes[0].scale, grids.panes[0].size),
+        (scale(175), (2, 1))
+    );
+    scene.scales.insert(pane(1), scale(200));
+    let output = scene.output(&[]);
+    assert!(output.pane_grids_differ(CLIENT, scene.state()));
+    let grids = scene.serialize(output);
+    assert_eq!(
+        (grids.panes[0].scale, grids.panes[0].size),
+        (scale(200), (2, 1))
+    );
+    assert_eq!(line(&grids.panes[0], 0), "aa");
 }

@@ -3327,8 +3327,9 @@ impl CompactPaneScene {
             let metrics = self.compact.metrics();
             let size = state.size();
             PanePass {
-                atlases: self.compact.atlases(),
+                atlases: vec![self.compact.atlases()],
                 layers: vec![PaneLayer {
+                    atlas: 0,
                     rows: own.rows(),
                     fill: padding_rects(
                         state,
@@ -3554,8 +3555,9 @@ fn compact_pane_follows_the_first_row_into_a_notch_band() {
             let mut cells = RetainedScene::new();
             cells.refresh(inputs(own), &mut scene.compact);
             let pass = PanePass {
-                atlases: scene.compact.atlases(),
+                atlases: vec![scene.compact.atlases()],
                 layers: vec![PaneLayer {
+                    atlas: 0,
                     rows: cells.rows(),
                     fill: vec![],
                     origin: (left as i32, 0),
@@ -3669,7 +3671,7 @@ fn tab_bar_drawn(
         held: &held,
         rows: bar.size().rows,
         normal: scene.normal.metrics(),
-        compact,
+        own: compact,
         text: scene.compact.text_span(),
         grid: (14, 6),
         window: (768, 384),
@@ -3690,8 +3692,9 @@ fn tab_bar_drawn(
         &places.unwrap_or_default(),
     ));
     let pass = PanePass {
-        atlases: scene.compact.atlases(),
+        atlases: vec![scene.compact.atlases()],
         layers: vec![PaneLayer {
+            atlas: 0,
             rows: cells.rows(),
             fill,
             origin: (0, 0),
@@ -4031,5 +4034,92 @@ fn tab_bar_stays_below_a_popup_and_keeps_a_see_through_background() {
                 assert_eq!(pixel(&blank, x, y), clear, "{x}, {y}");
             }
         }
+    });
+}
+
+/// Two panes at different text sizes in one pass each show their own glyphs, and one of them
+/// still does after the other's size is gone.
+#[test]
+fn pane_text_sizes_in_one_pass_keep_their_own_glyphs() {
+    use crate::emulation::color::Paints;
+    use crate::render::scene::{BlinkPhase, CursorOptions, SceneInputs};
+    use crate::text::font::FontOptions;
+    with_renderer(|renderer| {
+        let options = FontOptions::default();
+        let mut base_glyphs = fixture_cache(&options);
+        let base = crate::testing::painter::Painter::state(6, 14, |_| {});
+        let paints = Paints::default();
+        fn inputs<'a>(
+            state: &'a crate::emulation::terminal::TerminalState,
+            paints: &'a Paints,
+        ) -> SceneInputs<'a> {
+            SceneInputs {
+                state,
+                phase: BlinkPhase::On,
+                paints,
+                cursor: CursorOptions::default(),
+                hovered_link: None,
+                preedit: None,
+            }
+        }
+        let mut retained = RetainedScene::new();
+        retained.refresh(inputs(&base, &paints), &mut base_glyphs);
+        // The letters differ, so that glyphs from the other pane's atlas would show.
+        let mut panes = [(0.5, "Wg@"), (3.0, "M#")].map(|(factor, text)| {
+            let mut glyphs = fixture_cache(&FontOptions {
+                size: options.size * factor,
+                ..options.clone()
+            });
+            let state = crate::testing::painter::Painter::state(1, 3, |p| {
+                p.text(0, 0, text);
+            });
+            let mut scene = RetainedScene::new();
+            scene.refresh(inputs(&state, &paints), &mut glyphs);
+            (glyphs, scene)
+        });
+        let mut draw = |shown: &[usize]| {
+            let mut pass = PanePass {
+                atlases: vec![],
+                layers: vec![],
+            };
+            let mut rest = panes.iter_mut().enumerate();
+            for &index in shown {
+                let (_, (glyphs, scene)) = rest.find(|(at, _)| *at == index).unwrap();
+                let left = index as i32 * 200;
+                pass.layers.push(PaneLayer {
+                    atlas: pass.atlases.len(),
+                    rows: scene.rows(),
+                    fill: vec![],
+                    origin: (left, 0),
+                    regions: vec![PixelRect {
+                        left,
+                        top: 0,
+                        right: left + 200,
+                        bottom: 100,
+                    }],
+                    bar: None,
+                });
+                pass.atlases.push(glyphs.atlases());
+            }
+            renderer.draw_retained(
+                &retained,
+                base_glyphs.atlases(),
+                (768, 384),
+                Frame {
+                    panes: Some(&pass),
+                    ..Default::default()
+                },
+            );
+            read_framebuffer(renderer)
+        };
+        let both = draw(&[0, 1]);
+        for (index, other) in [(0, 1), (1, 0)] {
+            let alone = draw(&[index]);
+            let changes = compact_pane_changes(&both, &alone);
+            assert!(!changes.is_empty());
+            // All of the difference is where the other pane was.
+            assert!(changes.iter().all(|(x, _)| *x as usize / 200 == other));
+        }
+        assert_eq!(compact_pane_changes(&both, &draw(&[0, 1])), []);
     });
 }

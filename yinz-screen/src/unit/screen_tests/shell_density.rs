@@ -5,7 +5,7 @@ use crate::host_query::HostQuery;
 use crate::screen::thread_main::{process_instruction, EventLoopState};
 use yinz_types::internal_ids::TabId;
 use yinz_types::render_negotiation::{self as caps, Offer, Request};
-use yinz_types::structured_render::{decode, PaneMetrics, PaneTextSize};
+use yinz_types::structured_render::{decode, PaneMetrics, PaneTextSize, ScaledCells, TextScale};
 
 const FIRST: ClientId = ClientId::new(1);
 const SECOND: ClientId = ClientId::new(2);
@@ -20,6 +20,12 @@ const NORMAL: (u16, u16) = (8, 20);
 /// The compact cells the first and second viewers measure.
 const SIXTEEN: (u16, u16) = (6, 16);
 const TEN: (u16, u16) = (4, 10);
+
+/// The normal cell at another text size, rounded down.
+fn scaled_cell(scale: TextScale) -> (u16, u16) {
+    let length = |normal| normal * scale.percent() / 100;
+    (length(NORMAL.0), length(NORMAL.1))
+}
 
 type PtySize = (u16, u16, Option<u16>, Option<u16>);
 
@@ -145,6 +151,10 @@ impl Rig {
     }
 
     fn measure(&mut self, client: ClientId, compact: (u16, u16)) -> Vec<PaneId> {
+        self.measure_cells(client, ScaledCells::compact(compact))
+    }
+
+    fn measure_cells(&mut self, client: ClientId, scaled: ScaledCells) -> Vec<PaneId> {
         self.screen.force_client_repaint(client);
         self.screen.render_to_clients().unwrap();
         let (seq, epoch) = self
@@ -167,7 +177,7 @@ impl Rig {
                 epoch,
                 revision: self.revision,
                 normal: NORMAL,
-                compact,
+                scaled,
             },
         ))
     }
@@ -181,19 +191,29 @@ impl Rig {
         self.measure(client, compact);
     }
 
+    /// Attaches a viewer that measured its cells at every text size.
+    fn scaled_viewer(&mut self, client: ClientId) {
+        self.viewer(client, SIXTEEN);
+        self.measure_cells(client, ScaledCells::measure(scaled_cell));
+    }
+
     /// Focuses the shell and chooses its text size, as a window's shortcut does.
     fn compact(&mut self, client: ClientId, compact: bool) -> Vec<PaneId> {
-        self.run(ScreenInstruction::FocusPaneWithId(
-            SHELL, false, false, client, None,
-        ));
-        assert_eq!(self.screen.get_active_pane_id(&client), Some(SHELL));
-        self.run(ScreenInstruction::PaneTextSize(
+        self.choose(
             client,
             match compact {
                 true => PaneTextSize::Compact,
                 false => PaneTextSize::Reset,
             },
-        ))
+        )
+    }
+
+    fn choose(&mut self, client: ClientId, choice: PaneTextSize) -> Vec<PaneId> {
+        self.run(ScreenInstruction::FocusPaneWithId(
+            SHELL, false, false, client, None,
+        ));
+        assert_eq!(self.screen.get_active_pane_id(&client), Some(SHELL));
+        self.run(ScreenInstruction::PaneTextSize(client, choice))
     }
 
     fn go_to(&mut self, client: ClientId, tab: TabId) {
@@ -456,4 +476,47 @@ fn a_compact_shell_answers_pixel_queries_with_the_size_its_process_has() {
         rig.screen.forward_host_query(NEIGHBOUR, query);
     }
     assert_eq!(rig.replies(), Vec::<String>::new());
+}
+
+#[test]
+fn a_shell_steps_through_every_text_size_and_back() {
+    let mut rig = Rig::new();
+    rig.scaled_viewer(FIRST);
+    let outer = (rig.outer(SHELL), rig.outer(NEIGHBOUR));
+    let above = TextScale::all().filter(|scale| *scale > TextScale::NORMAL);
+    for scale in above {
+        assert_eq!(rig.choose(FIRST, PaneTextSize::Larger), [SHELL]);
+        rig.assert_sized(SHELL, scaled_cell(scale));
+    }
+    assert_eq!(rig.choose(FIRST, PaneTextSize::Larger), []);
+    for scale in TextScale::all().rev().skip(1) {
+        assert_eq!(rig.choose(FIRST, PaneTextSize::Smaller), [SHELL]);
+        rig.assert_sized(SHELL, scaled_cell(scale));
+        // Normal text gives the size up.
+        assert_eq!(
+            rig.screen.core.shell_density.is_empty(),
+            scale == TextScale::NORMAL
+        );
+    }
+    assert_eq!(rig.choose(FIRST, PaneTextSize::Smaller), []);
+    assert_eq!((rig.outer(SHELL), rig.outer(NEIGHBOUR)), outer);
+}
+
+#[test]
+fn a_viewer_that_changes_its_size_keeps_the_shell() {
+    let scale = |percent| scaled_cell(TextScale::from_percent(percent).unwrap());
+    let mut rig = Rig::new();
+    rig.scaled_viewer(FIRST);
+    rig.scaled_viewer(SECOND);
+    rig.choose(FIRST, PaneTextSize::Larger);
+    assert_eq!(rig.choose(SECOND, PaneTextSize::Smaller), []);
+    rig.assert_sized(SHELL, scale(110));
+    assert_eq!(rig.choose(FIRST, PaneTextSize::Larger), [SHELL]);
+    rig.assert_sized(SHELL, scale(125));
+    // The one waiting can change its mind as well, and gets what it asked for last.
+    assert_eq!(rig.choose(SECOND, PaneTextSize::Smaller), []);
+    rig.assert_sized(SHELL, scale(125));
+    rig.choose(FIRST, PaneTextSize::Smaller);
+    assert_eq!(rig.choose(FIRST, PaneTextSize::Smaller), [SHELL]);
+    rig.assert_sized(SHELL, scale(80));
 }

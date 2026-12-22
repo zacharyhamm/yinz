@@ -23,6 +23,7 @@ use yinz_types::input::layout::RunPluginOrAlias;
 use yinz_types::input::options::Options;
 use yinz_types::input::web::WebConfig;
 use yinz_types::pane_tabs::PaneTabDescriptor;
+use yinz_types::structured_render::TextScale;
 use {yinz_types::input::plugins::PluginAliases, yinz_types::input::plugins::PluginsConfigError};
 
 pub const DEFAULT_CONFIG_FILE_NAME: &str = "config.kdl";
@@ -56,23 +57,42 @@ pub struct ReconfigurationFragment {
 
 /// The text size a tiled plugin pane starts with in a native window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PluginTextSize {
-    Normal,
-    Compact,
-}
+pub struct PluginTextSize(TextScale);
 
 impl PluginTextSize {
-    pub fn name(self) -> &'static str {
+    pub const NORMAL: Self = Self(TextScale::NORMAL);
+    pub const COMPACT: Self = Self(TextScale::COMPACT);
+
+    pub fn scale(self) -> TextScale {
+        self.0
+    }
+
+    /// The name written to a configuration. An older Yinz can read the two that are words.
+    pub fn name(self) -> String {
         match self {
-            Self::Normal => "normal",
-            Self::Compact => "compact",
+            Self::NORMAL => "normal".into(),
+            Self::COMPACT => "compact".into(),
+            Self(scale) => format!("{}%", scale.percent()),
         }
     }
 
+    /// `compact`, `normal` or one of the percentages a pane can have.
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::Normal, Self::Compact]
-            .into_iter()
-            .find(|size| size.name() == name)
+        match name {
+            "normal" => Some(Self::NORMAL),
+            "compact" => Some(Self::COMPACT),
+            _ => TextScale::all()
+                .find(|scale| name.strip_suffix('%') == Some(scale.percent().to_string().as_str()))
+                .map(Self),
+        }
+    }
+
+    /// Every size `from_name` takes, for messages.
+    pub fn accepted() -> String {
+        let percents: Vec<_> = TextScale::all()
+            .map(|scale| format!("\"{}%\"", scale.percent()))
+            .collect();
+        format!("\"compact\", \"normal\", {}", percents.join(", "))
     }
 }
 

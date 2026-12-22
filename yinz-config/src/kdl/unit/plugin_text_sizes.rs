@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use yinz_types::input::plugins::PluginTag;
 
-const COMPACT: PluginTextSize = PluginTextSize::Compact;
-const NORMAL: PluginTextSize = PluginTextSize::Normal;
+const COMPACT: PluginTextSize = PluginTextSize::COMPACT;
+const NORMAL: PluginTextSize = PluginTextSize::NORMAL;
 
 fn parse(text: &str) -> Config {
     Config::from_kdl(text, None).unwrap_or_else(|error| panic!("{text}: {error:?}"))
@@ -88,6 +88,11 @@ fn malformed_entries_are_rejected_where_they_stand() {
         "plugin_text_sizes size=\"compact\" {}",
         "plugin_text_sizes { strider; }",
         "plugin_text_sizes { strider \"small\"; }",
+        "plugin_text_sizes { strider \"85%\"; }",
+        "plugin_text_sizes { strider \"0125%\"; }",
+        "plugin_text_sizes { strider \"+125%\"; }",
+        "plugin_text_sizes { strider \"125\"; }",
+        "plugin_text_sizes { strider 125; }",
         "plugin_text_sizes { strider 1; }",
         "plugin_text_sizes { strider \"compact\" \"compact\"; }",
         "plugin_text_sizes { strider size=\"compact\"; }",
@@ -341,4 +346,32 @@ fn the_editor_edits_entries_and_accepts_a_conflicting_alias() {
         )]
     )
     .is_err());
+}
+
+#[test]
+fn every_text_size_has_a_percentage_and_two_have_names() {
+    for percent in [50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300] {
+        let config = parse(&format!(r#"plugin_text_sizes {{ strider "{percent}%"; }}"#));
+        let size = config.plugin_text_sizes["strider"];
+        assert_eq!(size.scale().percent(), percent);
+        let written = config.to_string(false).unwrap();
+        let name = match percent {
+            80 => "compact".to_owned(),
+            100 => "normal".to_owned(),
+            _ => format!("{percent}%"),
+        };
+        assert!(
+            written.contains(&format!("strider \"{name}\"")),
+            "{written}"
+        );
+        assert_eq!(parse(&written).plugin_text_sizes, config.plugin_text_sizes);
+    }
+    let Err(ConfigError::KdlError(error)) =
+        Config::from_kdl(r#"plugin_text_sizes { strider "85%"; }"#, None)
+    else {
+        panic!("85% is not a text size");
+    };
+    for accepted in ["\"compact\"", "\"normal\"", "\"50%\"", "\"300%\""] {
+        assert!(error.error_message.contains(accepted), "{error:?}");
+    }
 }
