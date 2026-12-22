@@ -79,9 +79,13 @@ without an entry are normal. Floating and overlay panes and ANSI terminals alway
 normal text. See [compact panes](native-terminal.md#compact-panes-928)
 for the other cases that stay normal.
 
-Each window can choose another size for a pane with the
+Each window can choose another size for its focused tiled pane with the
 [text size shortcut](native-terminal.md#text-size-of-one-pane). The choice wins over
 the default until the window resets it, the pane closes or the window detaches.
+
+Panes that cannot be focused, such as the tab bar, status bar and compact bar,
+take their size only from `plugin_text_sizes`. Changing an entry changes the pane in
+every native window of the session.
 
 Yinz looks a relative `file:` entry up as it does a launch: at its declared path,
 then in the user and the site plugin directory. It does this at startup and on each
