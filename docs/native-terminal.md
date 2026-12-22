@@ -2170,9 +2170,9 @@ travel whole. Sixel output does not count towards it.
 - **16 KiB** is the allowance on a link slower than about 32 KB/s, or with a round
   trip over 500 ms.
 - **2 MiB** is as low as the ceiling can be while two images of 1 MiB, redrawn
-  together, still fit in one frame. The images of a frame share its allowance in a
-  fixed order, so with 1 MiB the second would never appear while the redraws outpace
-  the ACKs. A higher ceiling lengthens the wait described below.
+  together, still fit in one frame. Images that are new in a frame share its allowance
+  in a fixed order, so with 1 MiB the second would never appear while the redraws
+  outpace the ACKs. A higher ceiling lengthens the wait described below.
 
 Measured for #945 through a remote session's own forward, on the `Rtt150`
 [slow link](REMOTE_SESSIONS.md#slow-links), one run: while a 2 MiB image of random
@@ -2190,14 +2190,17 @@ measurements unless stated:
   33 s, against 131 s with the earlier fixed 8 MiB. The ACK of that frame corrects
   the allowance. The wait can recur with each such pair of images.
 - An image over 2 MiB, or images that total more in one frame, always load in several
-  frames. On a long-distance link they, or those past the first 2 MiB, stay blank
+  frames. On a long-distance link they, or those past the first 2 MiB, do not change
   while they are redrawn faster than that. Static ones take longer: 100 MiB at
   1 Gbit/s and a 150 ms round trip takes 8.6 s, against 2.7 s with a fixed 8 MiB.
-- Images that together take more than about 500 ms to send stay blank while they are
+- Images that together take more than about 500 ms to send do not change while they are
   redrawn faster than they load, for example 1 MiB at 10 Mbit/s or 196 KiB at
-  512 kbit/s. The latest version appears once the redraws pause.
+  512 kbit/s. The last version that arrived whole stays in view, or the position stays
+  blank if none did. The latest version appears once the redraws pause.
 - Static images load more slowly on slow links, because each chunk waits for an ACK:
   2 MiB at 512 kbit/s takes 45 s, against 33 s in one frame.
+- An image redrawn beside one that takes several frames to load can stand still until
+  that one is complete, unless it fits in half of the allowance.
 - With a round trip over 500 ms the allowance always ends at 16 KiB, and 7 MiB at
   1 Gbit/s and 600 ms takes 263 s. Just below 500 ms it grows slowly.
 
@@ -2230,6 +2233,13 @@ transfer that spans frames sends new chunk bytes only after the viewer ACKs the
 last frame that carried chunks, or that ran out of allowance for them. At most one
 such frame is unacknowledged. Throughput for those transfers is therefore one
 allowance, at most 2 MiB, per round trip.
+
+A portable viewer's transfers that wait from earlier frames are served first, the
+oldest first, whichever panes they are in. An image redrawn faster than it loads is
+a new transfer each time, so it cannot keep a still image in another pane from
+loading. A newer image goes ahead of older ones only if the whole of it fits while
+half of the allowance is left for them. Otherwise it gets what they leave.
+
 A transfer that fits what remains of the frame's allowance is sent whole in
 that frame without waiting, as long as whole transfers in unacknowledged frames
 stay within one more current allowance. A replacement that fits therefore
@@ -2241,11 +2251,18 @@ healthier viewers of its tab. Each lease counts against the viewer's budget unti
 Unacknowledged chunk bytes never exceed twice the largest allowance, well below the writer's
 64 MiB limit. A placement whose transfer
 is incomplete is withheld like a deferred one, without a warning, and the ACK
-that opens the window re-renders its pane. A larger replacement leaves its
-position empty until its last chunk arrives. The frame that
+that opens the window re-renders its pane. The frame that
 carries the last chunk also carries the residency and placement. The server
 keeps its copy of the pixels until the last chunk, then only the lease, which
 accounts for the client's assembly.
+
+When a larger image replaces one in the same pane at the same position, with the same
+displayed size and stacking order, the old picture stays until that frame, which also
+deletes it. That holds whether the program transmits the image again or places another
+in the frame that removes the old one, and through any further replacements meanwhile.
+The position is empty while the new image loads if the program first shows a frame
+without either, if the new image has another place or size, or if the viewer's frame
+clears.
 
 A viewer that never ACKs, whether or not it still reads, receives no more frames
 once its window is full. Frames therefore neither take it to the writer limit nor

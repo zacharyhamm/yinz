@@ -117,7 +117,8 @@ mod budget {
 
     fn chunk(internal_image_id: InternalImageId, placement_uid: u64, side: u32) -> KittyImageChunk {
         KittyImageChunk {
-            cell_x: placement_uid as usize * 4,
+            // A uid 100 higher is a new placement at the same position.
+            cell_x: (placement_uid % 100) as usize * 4,
             cell_y: 1,
             internal_image_id,
             source_px_x: 0,
@@ -1168,19 +1169,20 @@ mod budget {
         let both: [(PaneId, &[Shown]); 2] =
             [(pane(2), &[(late, 2, 512)]), (pane(1), &[(early, 1, 512)])];
         let frame = scene.render_panes(&both).remove(&viewer).unwrap();
-        // Pane 1 sorts first, so its transfer takes the lower id and the whole allowance;
-        // the wire checker in `render_with` asserts the order across every frame.
+        // Pane 1 sorts first, but pane 2 has waited longer, so its transfer takes the lower id
+        // and the whole allowance; the wire checker in `render_with` asserts the order across
+        // every frame.
         let [first] = frame.first_chunks()[..] else {
-            panic!("expected pane 1 to start: {frame:?}")
+            panic!("expected pane 2 to start: {frame:?}")
         };
-        assert_eq!(frame.data[&first][0], 3);
+        assert_eq!(frame.data[&first][0], 2);
         scene.ack_last(viewer);
         let frame = scene.render_panes(&both).remove(&viewer).unwrap();
         let [second] = frame.first_chunks()[..] else {
-            panic!("expected pane 2 to start: {frame:?}")
+            panic!("expected pane 1 to start: {frame:?}")
         };
         assert!(first < second);
-        assert_eq!(frame.data[&second][0], 2);
+        assert_eq!(frame.data[&second][0], 3);
         assert_eq!(frame.transfers, [first]);
     }
 
@@ -1385,7 +1387,8 @@ mod budget {
         assert_eq!(queued, 3 * BYTES);
         // Three completed leases and the latest pending replacement; stale ones were dropped.
         assert_eq!(budget.usage().entries, 4);
-        assert!(scene.wire[&viewer].visible().is_empty());
+        // The last one that arrived stays in view meanwhile.
+        assert_eq!(scene.wire[&viewer].visible(), [3]);
         // The window's ACK retries the pane, and the latest image arrives whole.
         assert!(scene.ack(viewer, 1).contains(&pane(1)));
         let frame = scene.render_one(viewer, pane(1), &[(image, 1, SIDE)]);
@@ -1850,6 +1853,8 @@ mod budget {
             media_acks: Vec<Duration>,
             /// The shades each frame left visible.
             seen: BTreeSet<u8>,
+            /// The shades visible after each frame, in order.
+            history: Vec<Vec<u8>>,
             /// The most images one frame completed.
             most_completed: usize,
             /// How often the viewer entered an overload episode.
@@ -1868,6 +1873,7 @@ mod budget {
                     stale: false,
                     media_acks: Vec::new(),
                     seen: BTreeSet::new(),
+                    history: Vec::new(),
                     most_completed: 0,
                     overloads: 0,
                 }
@@ -1897,6 +1903,7 @@ mod budget {
                     media: frame.media > 0,
                 });
                 self.seen.extend(self.visible());
+                self.history.push(self.visible());
                 self.most_completed = self
                     .most_completed
                     .max(frame.transfers.len() + frame.inline);
@@ -2075,6 +2082,223 @@ mod budget {
                     assert_eq!(linked.viewer.state().media_usage(), MediaUsage::default());
                 }
             }
+        }
+
+        /// Everything the viewer holds is shown and nothing waits to be deleted.
+        fn assert_no_leftovers(linked: &Linked) {
+            let scene = &linked.viewer.scene;
+            let wire = &scene.wire[&VIEWER];
+            let shown: BTreeSet<u64> = wire.shown.values().copied().collect();
+            let resident: BTreeSet<u64> = wire.images.keys().copied().collect();
+            assert_eq!(resident, shown);
+            let hosts = scene.output.kitty_host_state.borrow();
+            let host = &hosts[&VIEWER];
+            assert!(
+                host.held.is_empty() && host.freed.is_empty(),
+                "{:?} {:?}",
+                host.held,
+                host.freed
+            );
+        }
+
+        /// An image updated at a rate the link can carry, in more than one frame each time,
+        /// gives way to its next version without a blank in between.
+        #[test]
+        fn native_media_allowance_keeps_a_picture_until_its_update_is_complete() {
+            const VERSIONS: u8 = 10;
+            for (link, side, every) in [
+                (LONG_DISTANCE[0], 1024, 1000),
+                (LONG_DISTANCE[1], 1400, 3000),
+                (MODERATE, 512, 2000),
+                (SLOW, 128, 3000),
+            ] {
+                // A program that names its placement keeps it; one that only transmits the
+                // image again gets a new one.
+                for uid_step in [0, 100] {
+                    let case = format!("{side} over {link:?}, uids {uid_step} apart");
+                    let mut linked = Linked::new(link);
+                    let mut image = linked.viewer.scene.store(side, 1);
+                    for version in 1..=VERSIONS {
+                        if version > 1 {
+                            image = linked.viewer.scene.replace(image, side, version);
+                        }
+                        let uid = 1 + uid_step * u64::from(version);
+                        linked.panes = vec![(pane(1), vec![(image, uid, side)])];
+                        linked.render();
+                        linked.pass(ms(every));
+                    }
+                    linked.settle();
+                    let loaded = linked.history.iter().skip_while(|seen| seen.is_empty());
+                    let mut seen: Vec<_> = loaded.cloned().collect();
+                    // Every update took more than one frame.
+                    assert!(
+                        seen.len() >= 2 * usize::from(VERSIONS) - 1,
+                        "{case}: {seen:?}"
+                    );
+                    seen.dedup();
+                    let versions: Vec<_> = (1..=VERSIONS).map(|version| vec![version]).collect();
+                    assert_eq!(seen, versions, "{case}");
+                    assert_no_leftovers(&linked);
+                }
+            }
+        }
+
+        /// The last complete version also stays while redraws outpace the link.
+        #[test]
+        fn native_media_allowance_keeps_a_picture_while_redraws_outpace_the_link() {
+            let mut linked = Linked::new(MODERATE);
+            let image = linked.viewer.scene.store(512, 1);
+            linked.panes = vec![(pane(1), vec![(image, 0, 512)])];
+            linked.render();
+            linked.settle();
+            assert_eq!(linked.visible(), [1]);
+            linked.history.clear();
+            let scene = &linked.viewer.scene;
+            let mut image = scene.replace(image, 512, 2);
+            for version in 3..=30 {
+                linked.panes = vec![(pane(1), vec![(image, 0, 512)])];
+                linked.render();
+                linked.pass(ms(100));
+                image = linked.viewer.scene.replace(image, 512, version);
+            }
+            assert!(linked.history.len() > 3, "{:?}", linked.history);
+            assert!(linked.history.iter().all(|seen| seen[..] == [1]));
+            linked.panes = vec![(pane(1), vec![(image, 0, 512)])];
+            linked.render();
+            linked.settle();
+            assert_eq!(linked.visible(), [30]);
+            assert_no_leftovers(&linked);
+        }
+
+        /// A replaced picture stays only for a replacement that is on its way to the same place.
+        #[test]
+        fn native_media_allowance_takes_down_a_picture_nothing_replaces_in_place() {
+            type Change = fn(&mut Linked, InternalImageId);
+            let changes: [(&str, Change, &[u8]); 6] = [
+                ("nothing", |_, _| {}, &[1]),
+                ("removed", |linked, _| linked.panes[0].1.clear(), &[]),
+                ("moved", |linked, _| linked.panes[0].1[0].1 = 2, &[]),
+                (
+                    "resized",
+                    |linked, new| {
+                        let new = linked.viewer.scene.replace(new, 500, 3);
+                        linked.panes[0].1[0] = (new, 1, 500);
+                    },
+                    &[],
+                ),
+                (
+                    "freed",
+                    |linked, new| {
+                        let store = &linked.viewer.scene.output.kitty_image_store;
+                        store.borrow_mut().remove_image(new);
+                        linked.panes[0].1.clear();
+                    },
+                    &[],
+                ),
+                (
+                    "freed without its pane",
+                    |linked, new| {
+                        let store = &linked.viewer.scene.output.kitty_image_store;
+                        store.borrow_mut().remove_image(new);
+                        linked.panes.clear();
+                    },
+                    &[],
+                ),
+            ];
+            for (name, change, visible) in changes {
+                let mut linked = Linked::new(MODERATE);
+                let old = linked.viewer.scene.store(512, 1);
+                linked.panes = vec![(pane(1), vec![(old, 1, 512)])];
+                linked.render();
+                linked.settle();
+                let new = linked.viewer.scene.replace(old, 512, 2);
+                linked.panes = vec![(pane(1), vec![(new, 1, 512)])];
+                linked.render();
+                assert_eq!(linked.visible(), [1], "{name}: the replacement is loading");
+                change(&mut linked, new);
+                assert!(linked.receive_ack(None), "{name}");
+                if linked.in_flight.is_empty() {
+                    linked.render();
+                }
+                assert_eq!(linked.visible(), visible, "{name}");
+                linked.settle();
+                assert_no_leftovers(&linked);
+            }
+        }
+
+        /// Redraws the image in pane `redrawn` every 100 ms, shows a still one in pane `still`
+        /// after a while, and returns how many redraws later the still one appeared.
+        fn still_beside_redrawn(
+            link: (u64, u64),
+            (redrawn, side): (u32, u32),
+            (still, still_side): (u32, u32),
+        ) -> Option<usize> {
+            const STILL: u8 = 250;
+            let mut linked = Linked::new(link);
+            let mut image = linked.viewer.scene.store(side, 0);
+            let fixed = linked.viewer.scene.store(still_side, STILL);
+            for version in 1..=200u8 {
+                image = linked.viewer.scene.replace(image, side, version);
+                linked.panes = vec![(pane(redrawn), vec![(image, 0, side)])];
+                if version > 60 {
+                    linked
+                        .panes
+                        .push((pane(still), vec![(fixed, 1, still_side)]));
+                }
+                linked.render();
+                linked.pass(ms(100));
+                if linked.visible().contains(&STILL) {
+                    return Some(usize::from(version) - 60);
+                }
+            }
+            None
+        }
+
+        /// An image redrawn faster than it loads does not keep others from loading, whichever
+        /// pane comes first.
+        #[test]
+        fn native_media_allowance_loads_a_still_image_beside_a_redrawn_one() {
+            for (link, redrawn, still, redraws) in [
+                (MODERATE, 512, 32, 15),
+                (MODERATE, 512, 128, 15),
+                (MODERATE, 512, 512, 40),
+                (LONG_DISTANCE[0], 1024, 128, 10),
+                (LONG_DISTANCE[0], 732, 128, 10),
+                (SLOW, 128, 32, 15),
+                (SLOW, 128, 128, 60),
+            ] {
+                for panes in [(1, 2), (2, 1)] {
+                    let took = still_beside_redrawn(link, (panes.0, redrawn), (panes.1, still));
+                    assert!(
+                        took.is_some_and(|took| took <= redraws),
+                        "{still} beside {redrawn} over {link:?} in panes {panes:?}: {took:?}"
+                    );
+                }
+            }
+        }
+
+        /// Nor does a large image that loads for long stop one that fits beside it.
+        #[test]
+        fn native_media_allowance_keeps_a_redrawn_image_beside_a_large_one() {
+            let mut linked = Linked::new(LONG_DISTANCE[0]);
+            let mut image = linked.viewer.scene.store(256, 0);
+            let large = linked.viewer.scene.store(2048, 250);
+            let mut beside = BTreeSet::new();
+            for version in 1..=200u8 {
+                image = linked.viewer.scene.replace(image, 256, version);
+                linked.panes = vec![
+                    (pane(1), vec![(image, 0, 256)]),
+                    (pane(2), vec![(large, 1, 2048)]),
+                ];
+                linked.render();
+                linked.pass(ms(100));
+                if linked.visible().contains(&250) {
+                    assert!(beside.len() >= 5, "{beside:?}");
+                    return;
+                }
+                beside.extend(linked.visible());
+            }
+            panic!("the large image never completes: {beside:?}");
         }
 
         /// Many small images overload the budget again and again while they load. That is one

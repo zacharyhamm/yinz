@@ -3411,7 +3411,8 @@ fn native_media_portable_stalled_reader_replacing_large_images_resumes_in_order(
     assert!(frames[opening].transfers.is_empty());
     assert!(cancels_without_media(&frames[..opening]).is_empty());
     let mut cancels = cancels_without_media(&frames[opening + 1..]);
-    assert!(viewer.image_shades().is_empty());
+    // The picture it replaces stays in view meanwhile.
+    assert_eq!(viewer.image_shades(), [1]);
     assert!(!shows(&viewer.state, "REPLACED-012"));
     // Its ACK brings one repaint, which cancels that transfer and resumes only the latest
     // replacement.

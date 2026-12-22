@@ -147,7 +147,7 @@ pub struct NativeRenderState {
     /// The last wire id assigned. Ids are taken at a transfer's first chunk, so first
     /// chunks carry strictly increasing ids on this attachment.
     last_transfer_id: u64,
-    /// The last frame that carried chunk bytes, or ran out of allowance for them. New
+    /// The last frame that carried chunk bytes, or had no allowance left for some. New
     /// chunk bytes wait until the client acknowledges it, unless a whole transfer fits
     /// what remains of the frame's allowance and the whole-transfer allowance.
     chunk_frame: Option<u64>,
@@ -966,6 +966,8 @@ struct PendingTransfer {
     rgba: Vec<u8>,
     sent: usize,
     lease: MediaLease,
+    /// The frame being built shows a placement of this image and has not reached it yet.
+    due: bool,
     /// Placements whose image this transfer withholds until it completes.
     waiting: BTreeSet<(PaneId, u64)>,
 }
@@ -1244,7 +1246,9 @@ impl NativeRenderState {
             // Without chunking, a failed write keeps the inline fallback.
             return self.stage_file(rgba).unwrap_or(Staging::Inline);
         }
-        if rgba.len() < SHARED_MEDIA_MIN_BYTES && rgba.len() <= self.frame_media_left {
+        if rgba.len() < SHARED_MEDIA_MIN_BYTES
+            && rgba.len() <= self.frame_share(self.transfers.len(), rgba.len())
+        {
             self.frame_media_left -= rgba.len();
             return Staging::Inline;
         }
@@ -1264,6 +1268,7 @@ impl NativeRenderState {
             rgba: rgba.to_vec(),
             sent: 0,
             lease,
+            due: false,
             waiting: BTreeSet::new(),
         });
         Staging::Transfer
@@ -1280,6 +1285,37 @@ impl NativeRenderState {
         }
     }
 
+    /// Whether this frame may continue transfers, or start ones that span frames.
+    fn chunk_window_is_open(&self) -> bool {
+        self.chunk_frame
+            .is_none_or(|frame| frame <= self.acknowledged || frame == self.seq)
+    }
+
+    /// How much of an image's `len` unsent bytes this frame may carry, given that the
+    /// due transfers before `index` have waited longer. Panes are visited in a fixed order, so
+    /// without this an image redrawn in an early pane could take every frame's allowance from
+    /// one that waits in a later pane. An image goes ahead of older ones only if all of it
+    /// fits while half of the allowance stays for them; otherwise it gets what they leave.
+    fn frame_share(&self, index: usize, len: usize) -> usize {
+        // Behind a closed window the older ones send nothing. A viewer with a shared root has
+        // transfers only when its files cannot be written, and keeps the order of its panes.
+        let older = if self.chunk_window_is_open() && self.root.is_none() {
+            self.transfers[..index]
+                .iter()
+                .filter(|transfer| transfer.due)
+                .map(|transfer| transfer.rgba.len() - transfer.sent)
+                .sum()
+        } else {
+            0
+        };
+        let kept = older.min(self.frame_allowance() / 2);
+        if len <= self.frame_media_left.saturating_sub(kept) {
+            len
+        } else {
+            len.min(self.frame_media_left.saturating_sub(older))
+        }
+    }
+
     /// Emit as much of the transfer for `key` as the chunk window and this frame's
     /// allowance permit. Returns the completed image when this frame carried its last byte.
     fn advance_transfer(
@@ -1288,9 +1324,8 @@ impl NativeRenderState {
         out: &mut Vec<GraphicsRecord>,
     ) -> Option<Completed> {
         let index = self.transfers.iter().position(|t| &t.key == key)?;
-        let window_open = self
-            .chunk_frame
-            .is_none_or(|frame| frame <= self.acknowledged || frame == self.seq);
+        self.transfers[index].due = false;
+        let window_open = self.chunk_window_is_open();
         // An unstarted transfer that fits what remains of this frame's allowance starts
         // and completes here without waiting for the window, while un-ACKed whole
         // transfers stay within one more allowance. A replacement then arrives in the
@@ -1305,7 +1340,9 @@ impl NativeRenderState {
         if !window_open && !whole {
             return None;
         }
-        if self.frame_media_left == 0 {
+        let transfer = &self.transfers[index];
+        let len = self.frame_share(index, transfer.rgba.len() - transfer.sent);
+        if len == 0 {
             // The ACK of this frame retries the waiting placements.
             self.chunk_frame = Some(self.seq);
             return None;
@@ -1317,7 +1354,6 @@ impl NativeRenderState {
             self.last_transfer_id = next_id;
         }
         let total = transfer.rgba.len();
-        let len = (total - transfer.sent).min(self.frame_media_left);
         out.push(GraphicsRecord::TransferChunk {
             transfer_id: wire_id,
             total: total as u32,
@@ -2363,10 +2399,16 @@ fn flatten_kitty_frame(
         host_state,
         host_display_cleared,
     } = kitty_input;
+    // Deletes go before everything else, but which there are is known only at the end.
+    let start = out.len();
     if host_display_cleared {
         host_state.live_placements.clear();
+        host_state.held.clear();
     }
-    let mut freed: Vec<(HostImageKey, u32)> = host_state
+    // Placements the client shows that this frame takes down, unless one is held for the
+    // placement that replaces it.
+    let mut outgoing: BTreeMap<KittyChunkKey, HostPlacementRecord> = BTreeMap::new();
+    let freed: Vec<(HostImageKey, u32)> = host_state
         .transmitted
         .iter()
         // A full repaint may erase placements without freeing host image data. Delete our
@@ -2377,36 +2419,36 @@ fn flatten_kitty_frame(
         })
         .map(|(image_key, record)| (*image_key, record.host_image_id))
         .collect();
-    freed.sort_by_key(|(_, host_id)| *host_id);
     for (image_key, host_id) in freed {
-        out.push(GraphicsRecord::DeleteImage { id: host_id as u64 });
+        host_state.freed.insert(host_id);
         host_state.transmitted.remove(&image_key);
-        host_state
-            .live_placements
-            .retain(|_, record| record.image_key != image_key);
+        outgoing.extend(
+            host_state
+                .live_placements
+                .extract_if(|_, record| record.image_key == image_key),
+        );
     }
     // A transfer of a replaced raster or a vanished variant can never complete.
     state.abandon_where(false, out, |transfer| {
         !raster_is_current(kitty_image_store, &transfer.key, transfer.raster_revision)
     });
     if let Some(visible_panes) = visible_panes {
-        let mut to_delete: Vec<(KittyChunkKey, u32, u32)> = host_state
-            .live_placements
-            .iter()
-            .filter(|(key, _)| !visible_panes.contains(&key.pane_id))
-            .map(|(key, record)| (key.clone(), record.host_image_id, record.host_placement_id))
-            .collect();
-        to_delete.sort_by_key(|(key, _, _)| {
-            (pane_sort_key(key.pane_id), key.placement_uid, key.sub_index)
-        });
-        for (key, host_image_id, host_placement_id) in to_delete {
-            out.push(GraphicsRecord::DeletePlacement {
-                image_id: host_image_id as u64,
-                placement_id: host_placement_id as u64,
-            });
-            host_state.live_placements.remove(&key);
-        }
+        outgoing.extend(
+            host_state
+                .live_placements
+                .extract_if(|key, _| !visible_panes.contains(&key.pane_id)),
+        );
     }
+    // A placement that renders again is held anew, or by the one that now replaces it.
+    outgoing.extend(host_state.held.extract_if(|key, _| {
+        rendered_panes.contains(&key.pane_id)
+            || updated_placements.contains(&(key.pane_id, key.placement_uid))
+            || chunks_by_pane.get(&key.pane_id).is_some_and(|chunks| {
+                chunks
+                    .iter()
+                    .any(|chunk| chunk.placement_uid == key.placement_uid)
+            })
+    }));
     // Overlay placements update independently of their owning pane, even when fully covered.
     let mut rendered: Vec<PaneId> = rendered_panes
         .iter()
@@ -2417,6 +2459,13 @@ fn flatten_kitty_frame(
     rendered.sort_unstable();
     rendered.dedup();
     rendered.sort_by_key(|pane_id| pane_sort_key(*pane_id));
+    for transfer in &mut state.transfers {
+        transfer.due = transfer.waiting.iter().any(|(pane, uid)| {
+            chunks_by_pane
+                .get(pane)
+                .is_some_and(|chunks| chunks.iter().any(|chunk| chunk.placement_uid == *uid))
+        });
+    }
     // Images this frame could not carry, and why, so their other placements skip a second
     // attempt but still retry with their pane.
     let mut withheld: HashMap<HostImageKey, Withheld> = HashMap::new();
@@ -2443,25 +2492,12 @@ fn flatten_kitty_frame(
                 );
             }
         }
-        let mut stale: Vec<(KittyChunkKey, u32, u32)> = host_state
-            .live_placements
-            .iter()
-            .filter(|(key, _)| {
-                key.pane_id == pane_id
-                    && (rendered_panes.contains(&pane_id)
-                        || updated_placements.contains(&(pane_id, key.placement_uid)))
-                    && !current.contains_key(key)
-            })
-            .map(|(key, record)| (key.clone(), record.host_image_id, record.host_placement_id))
-            .collect();
-        stale.sort_by_key(|(key, _, _)| (key.placement_uid, key.sub_index));
-        for (key, host_image_id, host_placement_id) in stale {
-            out.push(GraphicsRecord::DeletePlacement {
-                image_id: host_image_id as u64,
-                placement_id: host_placement_id as u64,
-            });
-            host_state.live_placements.remove(&key);
-        }
+        outgoing.extend(host_state.live_placements.extract_if(|key, _| {
+            key.pane_id == pane_id
+                && (rendered_panes.contains(&pane_id)
+                    || updated_placements.contains(&(pane_id, key.placement_uid)))
+                && !current.contains_key(key)
+        }));
         for (key, chunk) in current {
             let variant = if chunk.scaled_px.is_some() {
                 Some(chunk.variant_key)
@@ -2483,7 +2519,7 @@ fn flatten_kitty_frame(
                             },
                             Withheld::Dropped => {},
                         }
-                        withhold_placement(host_state, &key, out);
+                        withhold_placement(host_state, &key, &chunk, reason, &mut outgoing);
                         continue;
                     }
                     let mut carried = None;
@@ -2531,7 +2567,7 @@ fn flatten_kitty_frame(
                                     Withheld::Dropped
                                 };
                                 withheld.insert(image_key, reason);
-                                withhold_placement(host_state, &key, out);
+                                withhold_placement(host_state, &key, &chunk, reason, &mut outgoing);
                                 continue;
                             },
                         };
@@ -2554,8 +2590,9 @@ fn flatten_kitty_frame(
                                 // Like a deferral, without a warning: the ACK that opens the
                                 // chunk window renders this pane again.
                                 state.wait_for_transfer(&image_key, (pane_id, key.placement_uid));
-                                withheld.insert(image_key, Withheld::Waiting);
-                                withhold_placement(host_state, &key, out);
+                                let reason = Withheld::Waiting;
+                                withheld.insert(image_key, reason);
+                                withhold_placement(host_state, &key, &chunk, reason, &mut outgoing);
                                 continue;
                             },
                         },
@@ -2649,21 +2686,70 @@ fn flatten_kitty_frame(
         });
     }
     state.abandon_where(false, out, |transfer| transfer.waiting.is_empty());
+    // Nothing is held for a placement that no longer waits.
+    outgoing.extend(host_state.held.extract_if(|key, _| {
+        !state
+            .transfers
+            .iter()
+            .any(|transfer| transfer.waiting.contains(&(key.pane_id, key.placement_uid)))
+    }));
+    let deleted: BTreeSet<u32> = host_state
+        .freed
+        .extract_if(.., |id| {
+            !host_state
+                .held
+                .values()
+                .any(|record| record.host_image_id == *id)
+        })
+        .collect();
+    let deletes: Vec<GraphicsRecord> = deleted
+        .iter()
+        .map(|id| GraphicsRecord::DeleteImage { id: *id as u64 })
+        .chain(
+            outgoing
+                .values()
+                // The client drops an image's placements with it.
+                .filter(|record| !deleted.contains(&record.host_image_id))
+                .map(|record| GraphicsRecord::DeletePlacement {
+                    image_id: record.host_image_id as u64,
+                    placement_id: record.host_placement_id as u64,
+                }),
+        )
+        .collect();
+    out.splice(start..start, deletes);
     Ok(())
 }
 
-/// Take down any placement shown at `key` whose image this frame withholds, so a stale
-/// image is not left at the new geometry.
+/// Take down any placement shown at `key`, whose image this frame withholds, so a stale image is
+/// not left at the new geometry. While the image is on its way, one that this frame takes down
+/// from exactly the same place stays instead, so a replaced picture gives way only to a whole one.
 fn withhold_placement(
     host_state: &mut HostKittyState,
     key: &KittyChunkKey,
-    out: &mut Vec<GraphicsRecord>,
+    chunk: &KittyImageChunk,
+    reason: Withheld,
+    outgoing: &mut BTreeMap<KittyChunkKey, HostPlacementRecord>,
 ) {
     if let Some(record) = host_state.live_placements.remove(key) {
-        out.push(GraphicsRecord::DeletePlacement {
-            image_id: record.host_image_id as u64,
-            placement_id: record.host_placement_id as u64,
-        });
+        outgoing.insert(key.clone(), record);
+    }
+    if reason != Withheld::Waiting {
+        return;
+    }
+    let area = |chunk: &KittyImageChunk| {
+        (
+            (chunk.cell_x, chunk.cell_y),
+            (chunk.cell_offset_x, chunk.cell_offset_y),
+            (chunk.source_px_width, chunk.source_px_height),
+            chunk.z_index,
+        )
+    };
+    let replaced = outgoing
+        .iter()
+        .rfind(|(old, record)| old.pane_id == key.pane_id && area(&record.geometry) == area(chunk))
+        .map(|(old, _)| old.clone());
+    if let Some(record) = replaced.and_then(|old| outgoing.remove(&old)) {
+        host_state.held.insert(key.clone(), record);
     }
 }
 

@@ -1232,6 +1232,75 @@ fn large_image_across_skipped_frames(round_trip: Duration, side: u32, chunk: usi
     session.pictures[&CLIENT].assert_same(&healthy, "the completed image");
 }
 
+/// The shade of each image a client shows.
+fn shades(session: &Session, client: ClientId) -> Vec<u8> {
+    let placed = session.pictures[&client].placed();
+    placed.iter().map(|placed| placed.1 .0).collect()
+}
+
+/// A program that transmits its image again deletes the old one. A viewer that receives the new
+/// one over several frames keeps the old picture until the last of them.
+#[test]
+fn an_updated_image_stays_in_view_until_its_replacement_is_complete() {
+    let mut session = Session::with(&[]);
+    session.cell_size();
+    let draw = |session: &mut Session, shade| {
+        let upload = kitty_rgba_upload(1, 128, shade);
+        session.print(&String::from_utf8([b"\x1b[8;1H".to_vec(), upload].concat()).unwrap());
+    };
+    draw(&mut session, 1);
+    session.settle();
+    assert_eq!(shades(&session, CLIENT), [1]);
+    for shade in 2..=4 {
+        draw(&mut session, shade);
+        let mut frames = 1;
+        session.pass(&[CLIENT]);
+        while shades(&session, CLIENT) != [shade] {
+            assert_eq!(shades(&session, CLIENT), [shade - 1], "frame {frames}");
+            assert!(frames < 10, "{shade} never completes");
+            session.pass(&[CLIENT]);
+            frames += 1;
+        }
+        assert!(frames > 2, "{shade} took {frames} frames");
+        session.settle();
+        assert_eq!(session.pictures[&CLIENT].images.len(), 1, "{shade}");
+    }
+}
+
+/// An image redrawn faster than it loads in one pane does not keep a still one in the next pane
+/// from loading.
+#[test]
+fn a_still_image_loads_beside_one_that_is_always_redrawn() {
+    let mut session = Session::with(&[]);
+    session.cell_size();
+    let second = TerminalId::new(2);
+    add_pane_to_tab(
+        &mut session.paced.screen,
+        TabId::new(0),
+        PaneId::Terminal(second),
+        false,
+    );
+    session.settle();
+    let upload = |shade| {
+        let upload = kitty_rgba_upload(1, 128, shade);
+        String::from_utf8([b"\x1b[2;1H".to_vec(), upload].concat()).unwrap()
+    };
+    // The late ACK of the first version leaves the allowance at its floor.
+    session.print(&upload(1));
+    session.settle();
+    session.print_to(second, &upload(200));
+    for shade in 2..=20 {
+        session.print(&upload(shade));
+        session.pass(&[CLIENT]);
+        let shown = shades(&session, CLIENT);
+        assert!(shown.contains(&1), "the last complete version: {shown:?}");
+        if shown.contains(&200) {
+            return;
+        }
+    }
+    panic!("the still image never appears");
+}
+
 /// A change that adds no cells also makes a held client stale.
 #[test]
 fn a_change_without_content_is_recovered() {

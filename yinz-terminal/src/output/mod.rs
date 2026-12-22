@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::fmt::Write;
 use std::rc::Rc;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     str,
 };
 use yinz_runtime::errors::prelude::*;
@@ -728,6 +728,11 @@ pub struct HostImageRecord {
 pub struct HostKittyState {
     pub transmitted: HashMap<HostImageKey, HostImageRecord>,
     pub live_placements: HashMap<KittyChunkKey, HostPlacementRecord>,
+    /// Placements a native client still shows although they were replaced, each by the one at
+    /// its key, whose image is still on its way in chunks.
+    held: HashMap<KittyChunkKey, HostPlacementRecord>,
+    /// Host images that are no longer `transmitted`, whose delete waits for `held` placements.
+    freed: BTreeSet<u32>,
     next_host_image_id: u32,
     next_host_placement_id: u32,
 }
@@ -737,6 +742,8 @@ impl Default for HostKittyState {
         HostKittyState {
             transmitted: HashMap::new(),
             live_placements: HashMap::new(),
+            held: HashMap::new(),
+            freed: BTreeSet::new(),
             next_host_image_id: 2_000_000_000,
             next_host_placement_id: 1,
         }
