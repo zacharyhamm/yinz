@@ -225,6 +225,12 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 filter = 'binary(remote_pane_ssh) & test(/^link_profiles_ssh::/)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# Ten floods and interrupts over a 512 kbit/s link take 25 to 50 seconds, and took 83 when each
+# prompt needed several. Leave a slow run time to report its samples.
+[[profile.unit.overrides]]
+filter = 'binary(yinz) & test(/^tests::native_pacing_ssh::sequential_ssh::ctrl_c_/)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # Ordering for wall-clock time only, as in the default profile: start the known long unit
 # tests right after the run-alone ones. Add a test here when it newly crosses 15 seconds.
 [[profile.unit.overrides]]

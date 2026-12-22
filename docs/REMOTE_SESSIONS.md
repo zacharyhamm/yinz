@@ -173,6 +173,25 @@ Host build-box
 
 The client owns a separate foreground SSH connection. Connection multiplexing is disabled for that connection. See the [OpenSSH configuration reference](https://man.openbsd.org/ssh_config.5).
 
+### Compression
+
+Yinz asks OpenSSH to compress the connection a session attaches through, with
+`-o Compression=yes`. This covers native windows and `yinz attach --remote`,
+including the session picker and recovery. The short bootstrap commands and remote
+panes are not compressed by Yinz. Terminal frames shrink enough that a slow link shows
+a prompt promptly after a Ctrl-C; see
+[the measurements](native-terminal.md#pacing-budgets-and-cleanup).
+
+- The option takes precedence over `Compression no` in your SSH configuration. There
+  is no Yinz setting to turn it off.
+- If the SSH server refuses compression (`Compression no` in `sshd_config`), the
+  session connects without it. On a slow link, a large window can then take several
+  seconds to show new output after a flood.
+- Compressing images that do not shrink, such as photographs, costs CPU time. OpenSSH's
+  zlib level compresses about 36-40 MB/s of such pixels, estimated with Python's zlib
+  rather than through SSH. That is slower than sending them only on links above roughly
+  300 Mbit/s, where a 100 MiB image takes about 3 s longer.
+
 ## Configuration and session switching
 
 The remote host resolves session configuration, layouts, plugins, working directories, and socket paths. Local configuration controls terminal-side behavior, such as keyboard protocol support. `--config` and `--config-dir` select local terminal configuration. They do not change the remote session.
@@ -284,6 +303,15 @@ inside the container:
 ```sh
 cargo x remote-test --build
 cargo x test -- -p yinz-server --test remote_pane_ssh --run-ignored only -j 1 -E 'test(/^link_profiles_ssh::/)' --no-tests fail
+```
+
+A test of the pacing on such a link runs `yes` in a remote session at 100x30 and
+200x50, presses Ctrl-C at five points in the flood, prints how long each prompt took,
+and fails if either median reaches 2 s:
+
+```sh
+cargo x remote-test --build
+cargo x remote-test --test -- --exact tests::native_pacing_ssh::sequential_ssh::ctrl_c_during_a_flood_shows_the_prompt_within_two_seconds
 ```
 
 Through nextest, every test in `remote_pane_ssh` takes the fixture lease itself

@@ -1943,12 +1943,56 @@ cell. The full mapping works as follows:
 ### Pacing, budgets and cleanup
 
 Native frames are paced by the viewer's ACKs. A native viewer is behind while it
-has 4 unacknowledged frames, or unacknowledged frames totalling at least 32 KiB
-as encoded, including inline and chunked media but not shared files. The limits
-are checked before a frame is built, so the frame that crosses 32 KiB is still
-sent, and with nothing outstanding one frame of any size may go. A full repaint
-of 80x24 or more exceeds 32 KiB, so repaints proceed at one per round trip. The
-window applies to revision-1 and legacy viewers alike.
+has 4 unacknowledged frames, or as many unacknowledged frame bytes as its byte
+limit allows. Bytes are counted as encoded, including inline and chunked media
+but not shared files. Both limits are checked before a frame is built, so the
+frame that crosses the byte limit is still sent, and with nothing outstanding one
+frame of any size may go. The window applies to revision-1 and legacy viewers
+alike.
+
+The byte limit is what the viewer acknowledges in 200 ms, from 32 KiB to 256 KiB.
+It starts at 32 KiB. Each ACK that covers a recorded frame sets it from the newest
+frame it covers: the bytes outstanding once that frame was sent, scaled from the
+time its ACK took to 200 ms. The server keeps no other history. An ACK that covers
+no recorded frame leaves the limit alone. A viewer sent frames past its window has
+only its newest 4 counted, which can only make its limit smaller.
+
+- **200 ms** bounds how long new content, such as the prompt after a Ctrl-C, waits
+  behind output already sent. A target of 100 ms is too short: over a 100 ms link
+  the limit would not grow.
+- **32 KiB** is the limit on a slow link, whose ACKs take longer than 200 ms. A
+  larger fixed limit queues more output there: without compression, 256 KiB doubled
+  the wait after a Ctrl-C at 80x24.
+- **256 KiB** is the size at which an image becomes a chunked transfer, so a frame
+  with a whole transfer still fills the window by itself.
+- **4 frames** bounds small updates, and limits a 100 ms link to about 40 updates
+  a second.
+
+If the link suddenly slows, at most one window, or one larger frame, is already on
+its way before an ACK corrects the limit.
+
+No limit helps while one repaint is itself slow to send. A full repaint takes 20
+bytes a cell, which is 0.6 s at 80x24, 1.1 s at 100x30 and 3.7 s at 200x50 over
+512 kbit/s. Remote sessions therefore also
+[compress their SSH forward](REMOTE_SESSIONS.md#compression).
+
+Measured for #943 through a remote session's own forward. "Before" is a fixed 32 KiB
+limit without compression. Ctrl-C to prompt interrupts `yes` on the `Rtt150`
+[slow link](REMOTE_SESSIONS.md#slow-links), at 150 ms, 1% loss and 512 kbit/s; it is
+the median of five presses, with the slowest in parentheses. Repaint rates are for
+full-screen random colored text at 100x30, one run each, over 1 Gbit/s without loss:
+
+| Measurement | Before | After |
+|---|---|---|
+| Ctrl-C to prompt, 100x30 | 2080 ms (3227) | 291 ms (402) |
+| Ctrl-C to prompt, 200x50 | 5543 ms (6913) | 260 ms (315) |
+| Repaints a second, 40 ms round trip | 22.6 | 72.8 |
+| Repaints a second, 100 ms round trip | 9.0 | 36.2 |
+| Repaints a second, no added delay | 90.6 | 90.4 |
+| Repaints a second, local socket (median of 3) | 90.6 | 90.4 |
+
+Compression does not replace the window. In a prototype with compression and no
+window, the prompt took 6 s to appear during repaints of random colored text.
 
 Every client is also paced by its writer, which has a bounded send queue of 5000
 messages and 64 MiB of render allocations. A client with a queued frame is
