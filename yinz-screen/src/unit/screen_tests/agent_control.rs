@@ -6135,6 +6135,12 @@ fn agy_bootstrap_requires_wired_hooks_and_composer_then_binds_the_first_submit()
     finish_paste(&writes);
     report_kind(&mut screen, "agy", hook("UserPromptSubmit"));
     report_kind(&mut screen, "agy", bootstrap(true));
+    report_kind(
+        &mut screen,
+        "agy",
+        with_fields(&bootstrap(true), json!({"session_id": "conversation"})),
+    );
+    assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Busy);
     assert!(replies(&messages, CLIENT).is_empty());
     report_kind(&mut screen, "agy", hook("Stop"));
     let completed = replies(&messages, CLIENT).pop().unwrap();

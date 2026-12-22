@@ -760,7 +760,10 @@ function helperSubmissionInstructions(
     } --task-dir ${
       quote(files.directory)
     } --assignment-digest ${target.assignmentDigest} <evidence.json|->`,
-    "It exits 0 and prints the accepted receipt only after this task's receipt is recorded. Otherwise it prints the validation error: correct the evidence and rerun. Rerunning identical evidence is safe and returns the original receipt. `--status` reports acceptance without submitting; use it after an interrupted run. `--print-commands` shows the equivalent swamp commands if the helper itself cannot start. Never initialize another Swamp store.",
+    "It exits 0 and prints the accepted receipt only after this task's receipt is recorded. Otherwise it prints the validation error: correct the evidence and rerun. Rerunning identical evidence is safe and returns the original receipt. `--status` reports acceptance without submitting; use it after an interrupted run. " +
+    (files.files.helper
+      ? "After permission approval the helper waits up to 10 minutes for the controller to reconnect. If it times out, retry after the controller resumes. Do not run Swamp directly."
+      : "`--print-commands` shows the equivalent swamp commands if the helper itself cannot start. Never initialize another Swamp store."),
     "Finish only after the helper reports accepted. Return readable prose; its formatting and contents do not carry lifecycle evidence.",
   ].join("\n\n");
 }

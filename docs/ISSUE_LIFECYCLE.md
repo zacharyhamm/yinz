@@ -534,7 +534,8 @@ provider defaults; no automatic permission bypass is selected.
 Codex, Muse and AGY require current, fully wired hooks. Check them on the
 worker host with `yinz hooks status --agent KIND`. AGY preflight includes
 `--project-dir WORKTREE` so it checks the worker's project hooks. Install missing
-hooks explicitly. Fresh Muse and AGY workers need a visible composer and bind
+hooks explicitly. Reinstall AGY hooks generated before v17 for status-line
+completion tracking. Fresh Muse and AGY workers need a visible composer and bind
 their conversation on the first acknowledged prompt. Resolve workspace trust
 and permission dialogs deliberately.
 
@@ -542,8 +543,11 @@ For AGY, the controller runs the submission helper while it waits for the
 worker. The worker invokes the usual helper command. A Unix socket in the
 private assignment directory accepts evidence and receipt queries for that
 assignment only. The controller runs Swamp with its own sign-in. The worker
-needs Python 3 and access to the temporary assignment directory. Without a
-listener the helper runs Swamp directly. Check Git access separately for
+needs Python 3 and access to the temporary assignment directory. If AGY asks
+permission to run the helper, resume the same task after approval. Both submission
+and `--status` wait up to 10 minutes for the controller to reconnect. On timeout,
+retry after recovery. Only assignments without a bundled helper fall back to
+running Swamp directly. Check Git access separately for
 implementation tasks. A linked worktree can have its Git metadata outside
 [AGY's terminal sandbox](https://antigravity.google/docs/sandbox/?tab=cli).
 

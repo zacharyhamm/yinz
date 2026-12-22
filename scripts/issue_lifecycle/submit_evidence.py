@@ -28,6 +28,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 
 TARGET_KEYS = {"protocol", "taskId", "role", "behaviorName", "controlDir", "assignmentDigest"}
 ROLES = {
@@ -64,8 +65,8 @@ def emit(value: dict) -> None:
     print(json.dumps(value, sort_keys=True), flush=True)
 
 
-def load_target(task_dir: Path, digest: str, manifest_hash: str | None) -> dict:
-    target = verify_manifest(task_dir, manifest_hash)
+def load_target(task_dir: Path, digest: str, manifest_hash: str | None) -> tuple[dict, bool]:
+    target, needs_controller = verify_manifest(task_dir, manifest_hash)
     if not isinstance(target, dict) or set(target) != TARGET_KEYS:
         raise Refused("target.json must contain exactly " + ", ".join(sorted(TARGET_KEYS)))
     task_id = target["taskId"]
@@ -85,10 +86,10 @@ def load_target(task_dir: Path, digest: str, manifest_hash: str | None) -> dict:
         raise Refused("target.json assignmentDigest is malformed")
     if target["assignmentDigest"] != digest:
         raise Refused("--assignment-digest does not match this task's assignment; nothing was sent")
-    return target
+    return target, needs_controller
 
 
-def verify_manifest(task_dir: Path, expected_hash: str | None) -> dict:
+def verify_manifest(task_dir: Path, expected_hash: str | None) -> tuple[dict, bool]:
     try:
         data = (task_dir / "manifest.json").read_bytes()
         if expected_hash is not None and hashlib.sha256(data).hexdigest() != expected_hash:
@@ -119,7 +120,8 @@ def verify_manifest(task_dir: Path, expected_hash: str | None) -> dict:
                 target = json.loads(data)
             except ValueError as error:
                 raise Refused(f"Cannot read assignment target: {error}") from error
-    return target
+    # Only sandboxed AGY assignments carry their own copy of this helper.
+    return target, "helper" in files
 
 
 def load_evidence(source: str, target: dict) -> dict:
@@ -318,7 +320,7 @@ def controller_result(task_dir: Path, target: dict, envelope: dict | None) -> tu
             with contextlib.chdir(task_dir):
                 connection.connect(SOCKET)
         except (FileNotFoundError, ConnectionRefusedError):
-            return None  # No live controller. Direct submission still works.
+            return None  # Only retry before any request bytes have been sent.
         connection.settimeout(1210)  # One submit and one query, each bounded at 600 seconds.
         request = envelope or {key: target[key] for key in IDENTITY}
         connection.sendall(json.dumps(request).encode() + b"\n")
@@ -368,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
             raise Refused(f"Task directory does not exist: {error}") from error
         if not task_dir.is_dir():
             raise Refused("Task directory is not a directory")
-        target = load_target(task_dir, args.assignment_digest, args.serve)
+        target, needs_controller = load_target(task_dir, args.assignment_digest, args.serve)
         if args.serve is not None:
             return serve(task_dir, target, args.serve)
         if args.print_commands:
@@ -379,7 +381,17 @@ def main(argv: list[str] | None = None) -> int:
         emit({"status": "refused", "error": str(error)})
         return 2
     try:
+        deadline = time.monotonic() + 600
         result = controller_result(task_dir, target, envelope)
+        if needs_controller and result is None:
+            print("Waiting for the lifecycle controller to resume this task.", file=sys.stderr, flush=True)
+            while result is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    emit({"status": "error", "error": "Controller unavailable. Resume this task and retry the helper."})
+                    return 1
+                time.sleep(min(1, remaining))
+                result = controller_result(task_dir, target, envelope)
     except (OSError, ValueError, RecursionError) as error:
         emit({"status": "error", "error": f"Controller response unavailable: {error}. Check --status."})
         return 1

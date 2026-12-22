@@ -73,10 +73,13 @@ pub fn report_status(
     let marker = marker_path(paths.tmp_dir(), "agy", id);
     if let Some(hook) = update(&marker, status, hooks_ready)? {
         let sent = send(&route, "agy", &hook, &ObserverPaths::new(paths));
-        if sent.is_err() && hook.hook_event_name() == "SessionStart" && !marker.exists() {
-            std::fs::remove_file(marker.with_extension("status"))
-                .context("release undelivered AGY startup")
-                .non_fatal();
+        if sent.is_err() && hook.hook_event_name() == "SessionStart" {
+            let _lock = lock_marker(&marker)?;
+            if !marker.try_exists().context("check AGY conversation")? {
+                std::fs::remove_file(marker.with_extension("status"))
+                    .context("release undelivered AGY startup")
+                    .non_fatal();
+            }
         }
         sent?;
     }
@@ -89,6 +92,25 @@ pub(super) fn has_status_settings(args: &[std::ffi::OsString]) -> bool {
             && pair[1].to_str()
                 == Some(&yinz_agent_runtime::launch::agy_status_settings().to_string())
     })
+}
+
+// Both markers are replaced by rename, so reporters must lock a stable sibling.
+pub(super) fn lock_marker(marker: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    yinz_runtime::shared::ensure_secure_dir(
+        marker.parent().context("missing AGY status directory")?,
+    )
+    .context("secure AGY status directory")?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(marker.with_extension("lock"))
+        .context("open AGY marker lock")?;
+    lock.lock().context("lock AGY markers")?;
+    Ok(lock)
 }
 
 pub(super) fn claim_status(marker: &Path) -> Result<bool> {
@@ -104,15 +126,12 @@ fn update(
     status: Status,
     hooks_ready: impl FnOnce() -> Result<bool>,
 ) -> Result<Option<AgentHook>> {
+    let _lock = lock_marker(marker)?;
     let file = marker.with_extension("status");
     let mut hook = if !marker.try_exists().context("check AGY conversation")? {
         if !status.idle() || !hooks_ready()? {
             return Ok(None);
         }
-        yinz_runtime::shared::ensure_secure_dir(
-            marker.parent().context("missing AGY status directory")?,
-        )
-        .context("secure AGY status directory")?;
         // Editing the composer can refresh the status line while the guarded
         // prompt is being prepared. A second SessionStart cancels delivery.
         if !claim_status(marker)? {
@@ -152,6 +171,7 @@ fn current_prompt(marker: &Path, session: &str) -> Result<Option<String>> {
 }
 
 pub(super) fn observe_hook(marker: &Path, hook: &AgentHook) -> Result<()> {
+    let _lock = lock_marker(marker)?;
     let file = marker.with_extension("status");
     if file.is_file()
         && let Some(identity) = current_prompt(marker, hook.session_id())?

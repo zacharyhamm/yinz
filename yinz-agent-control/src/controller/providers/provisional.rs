@@ -25,7 +25,7 @@ pub(super) fn late_bootstrap(
 ) -> bool {
     hook.hook_event_name() == "SessionStart"
         && hooks_ready(kind, hook).is_some()
-        && hook.session_id().is_empty()
+        && (kind == "agy" || hook.session_id().is_empty())
         && host
             .pane_info(pane)
             .and_then(|info| info.process.agent)

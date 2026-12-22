@@ -77,6 +77,45 @@ fn agy_idle_requires_a_matching_stop_after_the_last_invocation() {
 }
 
 #[test]
+fn agy_concurrent_idle_and_continuation_leave_the_turn_working() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = marker_path(root.path(), "agy", (1, 42));
+    let file = marker.with_extension("status");
+    update(&marker, status(""), || Ok(true)).unwrap();
+    let mut prompt = event("UserPromptSubmit");
+    prompt.envelope.prompt_id = HookField::Set("session:1".into());
+    update_conversation_marker(&marker, "agy", &prompt).unwrap();
+    let identity = conversation_marker("agy", &prompt);
+    let idle = || update(&marker, status("session"), || panic!("already bound")).unwrap();
+    observe_hook(&marker, &event("Stop")).unwrap();
+    let lock = lock_marker(&marker).unwrap();
+    let ready = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            ready.wait();
+            idle();
+        });
+        scope.spawn(|| {
+            ready.wait();
+            observe_hook(&marker, &event("PreInvocation")).unwrap();
+        });
+        ready.wait();
+        drop(lock);
+    });
+    // Either lock order must leave the continuation working.
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("working {identity}")
+    );
+    observe_hook(&marker, &event("Stop")).unwrap();
+    idle();
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        format!("idle {identity}")
+    );
+}
+
+#[test]
 fn agy_status_preserves_local_references_and_skips_unmanaged_panes() {
     let sockets = Path::new("/sockets");
     assert!(status_route(sockets, None, None).is_none());

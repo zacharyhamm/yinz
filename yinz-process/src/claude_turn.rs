@@ -441,6 +441,9 @@ pub fn start(kind: &str, hook: &AgentHook, route: Route, paths: &ObserverPaths) 
         // replace this process's conversation marker so its detached observers stop too.
         let conversation_file = process.map(|id| marker_path(tmp_dir, kind, id));
         if let Some(path) = &conversation_file {
+            let _lock = (kind == "agy")
+                .then(|| agy::lock_marker(path))
+                .transpose()?;
             update_conversation_marker(path, kind, hook)?;
             // An opening prompt can arrive before the first idle status callback.
             if status_line && hook.hook_event_name() == "UserPromptSubmit" {

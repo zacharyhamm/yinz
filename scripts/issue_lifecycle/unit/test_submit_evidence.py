@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import runpy
 import select
 import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HELPER = Path(__file__).resolve().parents[1] / "submit_evidence.py"
 TASK = "a6da10b0-c980-4b82-b920-000000000001"
@@ -99,7 +102,7 @@ class SubmitEvidenceTests(unittest.TestCase):
         self.evidence = {"role": "review_code", "evidence": {"steps": [{"id": "a", "status": "implemented"}], "findings": []}}
         self.evidence_file.write_text(json.dumps(self.evidence))
 
-    def write_assignment(self, target: dict | None = None):
+    def write_assignment(self, target: dict | None = None, *, agy=False):
         files = {
             "target.json": json.dumps(target or self.target, sort_keys=True, separators=(",", ":")).encode(),
             "snapshot.json": b'{"phase":"implementing"}',
@@ -110,6 +113,9 @@ class SubmitEvidenceTests(unittest.TestCase):
         }
         keys = {"target.json": "target", "snapshot.json": "snapshot", "packet.json": "packet",
                 "evidence-template.json": "template", "evidence-schema.json": "schema", "feature.diff": "featureDiff"}
+        if agy:
+            files[HELPER.name] = HELPER.read_bytes()
+            keys[HELPER.name] = "helper"
         manifest = {"version": 1, "directory": str(self.task_dir), "files": {}}
         for name, data in files.items():
             path = self.task_dir / name
@@ -197,6 +203,39 @@ class SubmitEvidenceTests(unittest.TestCase):
                 server.wait(timeout=15)
         self.assertEqual(server.returncode, 0)
         self.assertFalse((self.task_dir / ".submit.sock").exists())
+
+    def test_agy_helper_waits_for_recovery_before_submission_and_status(self):
+        self.write_assignment(agy=True)
+        for argument in (str(self.evidence_file), "--status"):
+            command = [sys.executable, "-I", str(self.task_dir / HELPER.name), "--task-dir", str(self.task_dir),
+                       "--assignment-digest", DIGEST, argument]
+            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                  env={"PATH": str(self.bin), "FAKE_SWAMP_ROOT": str(self.root)}) as worker:
+                try:
+                    self.assertTrue(select.select([worker.stderr], [], [], 10)[0])
+                    self.assertIn("Waiting for the lifecycle controller", worker.stderr.readline())
+                    with self.controller():
+                        output, errors = worker.communicate(timeout=15)
+                    self.assertEqual(worker.returncode, 0, errors)
+                    self.assertEqual(json.loads(output)["status"], "accepted")
+                finally:
+                    if worker.poll() is None:
+                        worker.kill()
+        self.assertEqual(self.state()["submits"], 1)
+        self.assertEqual(len(self.calls()), 3)
+        self.assertTrue(all(call["env"]["SWAMP_LOCK_TIMEOUT_MS"] == "5000" for call in self.calls()))
+
+    def test_agy_stale_socket_times_out_without_direct_swamp(self):
+        self.write_assignment(agy=True)
+        with contextlib.chdir(self.task_dir), socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(".submit.sock")
+        main = runpy.run_path(str(HELPER))["main"]
+        args = ["--task-dir", str(self.task_dir), "--assignment-digest", DIGEST, "--status"]
+        with patch("time.monotonic", side_effect=[0, 600]), contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()), patch("subprocess.run") as direct:
+            self.assertEqual(main(args), 1)
+            self.assertIn("Resume this task", json.loads(output.getvalue())["error"])
+            direct.assert_not_called()
 
     def test_agy_controller_reaps_blocked_swamp_on_shutdown(self):
         os.mkfifo(self.root / "started")

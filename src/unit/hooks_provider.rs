@@ -55,6 +55,8 @@ fn provider(path: &Path, hook_path: &str, content: &str) {
 
 #[test]
 fn agy_hooks_status_checks_the_worker_project_from_another_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let worker = root.join("worker");
@@ -81,6 +83,22 @@ fn agy_hooks_status_checks_the_worker_project_from_another_directory() {
         "{status}"
     );
     assert!(!status.contains("missing:"), "{status}");
+    let script = root.join(".gemini/yinz/yinz-hook.sh");
+    let current = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(&script, current.replace("yinz-hook v17 ", "yinz-hook v16 ")).unwrap();
+    let stale = run("status");
+    assert!(stale.contains("older than this yinz"), "{stale}");
+    assert!(stale.contains("missing: current executable AGY hook commands"));
+    run("install");
+    assert!(!run("status").contains("missing:"));
+    for mode in [0o644, 0o645] {
+        if mode == 0o645 && nix::unistd::geteuid().is_root() {
+            continue;
+        }
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(run("status").contains("missing: current executable AGY hook commands"));
+    }
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let settings = worker.join(".agents/hooks.json");
     let contents = std::fs::read_to_string(&settings).unwrap();
     std::fs::write(
