@@ -35,8 +35,9 @@ use runs::{next_run, push_run, run_key, ShapedRun};
 use units::{mark_units, push_unit, UnitCols};
 
 pub(crate) use bevel::has_buttons;
-pub use bevel::{placed_edges, row_places, RowPlace};
+pub use bevel::{margin_places, placed_edges, row_places, RowPlace};
 pub use images::{image_area, images_of, resident_images};
+pub(crate) use margins::cut_out;
 use margins::row_span;
 pub use margins::{band_rects, keep_below, padding_rects, Margins};
 

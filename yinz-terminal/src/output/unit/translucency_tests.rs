@@ -893,6 +893,32 @@ fn translucent_blank_cells_blend_both_colors_and_leave_panel_lettering_solid() {
 }
 
 #[test]
+fn panels_hide_the_button_marks_below_them_and_keep_their_own() {
+    use yinz_types::structured_render::ButtonCell;
+
+    let mark = Some(ButtonCell::default());
+    let marked = |text: &str| {
+        let mut chunk = chunk(text, 0);
+        for cell in &mut chunk.terminal_characters {
+            if cell.character != ' ' {
+                cell.styles.update(|styles| styles.button = mark);
+            }
+        }
+        chunk
+    };
+    for (opacity, below) in [(0, mark), (1, None), (85, None)] {
+        let result = compose(opacity, marked("abcde"), marked("  X  "));
+        assert_eq!(text(&result), "abXde");
+        let buttons: Vec<_> = result
+            .iter()
+            .flat_map(|chunk| &chunk.terminal_characters)
+            .map(|cell| cell.styles.button)
+            .collect();
+        assert_eq!(buttons, [below, below, mark, below, below], "{opacity}");
+    }
+}
+
+#[test]
 fn explicit_backgrounds_reverse_video_and_highlights_protect_blank_controls() {
     let mut over = chunk("     ", 0);
     over.terminal_characters[0].styles = DEFAULT_STYLES

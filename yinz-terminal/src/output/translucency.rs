@@ -413,6 +413,10 @@ impl Composition {
                 .into(),
             );
         }
+        if opacity > 0 {
+            // A window draws a button's edges in full contrast, whatever covers the button.
+            styles.button = None;
+        }
         styles.into()
     }
 

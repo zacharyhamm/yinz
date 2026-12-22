@@ -4,7 +4,7 @@ use super::*;
 use crate::emulation::pane_surface::PaneSurface;
 use crate::render::bar_rows::{BarPlace, BarRows};
 use crate::render::renderer::{PaneLayer, PanePass};
-use crate::render::scene::HeldOut;
+use crate::render::scene::{margin_places, HeldOut};
 use crate::text::font::CellMetrics;
 use yinz_types::structured_render::{PaneMetrics, PaneMouse, PaneTextSize};
 
@@ -242,9 +242,13 @@ impl App {
             .iter()
             .filter_map(|(id, _, held)| {
                 let surface = self.surface(*id)?;
-                let bar = self.bar_rows(surface, held, window, origin, band)?;
                 let compact = self.compact.cache.get()?.metrics();
-                Some((*id, bar.places(surface.state().size().cols, compact)))
+                let size = surface.state().size();
+                let places = match self.bar_rows(surface, held, window, origin, band) {
+                    Some(bar) => bar.places(size.cols, compact),
+                    None => margin_places(size, 0, compact, self.left_over(surface, held, compact)),
+                };
+                Some((*id, places))
             })
             .collect();
         for surface in self.state.pane_surfaces_mut() {
@@ -377,23 +381,25 @@ impl App {
                         bar: Some(bar),
                     });
                 }
-                let left_over = |length: i32, cells: usize, cell: u32| {
-                    (length.max(0) as u32).saturating_sub(cells as u32 * cell)
-                };
-                Some(PaneLayer {
-                    rows: scene.rows(),
-                    fill: crate::render::scene::padding_rects(
+                let left_over = self.left_over(surface, held, compact);
+                let mut fill = crate::render::scene::padding_rects(
+                    surface.state(),
+                    &self.paints,
+                    compact,
+                    self.effective_transparency(),
+                    left_over,
+                );
+                if self.settings.button_depth_enabled() {
+                    fill.extend(crate::render::scene::placed_edges(
                         surface.state(),
                         &self.paints,
                         compact,
-                        self.effective_transparency(),
-                        Margins {
-                            left: 0,
-                            top: 0,
-                            right: left_over(area.right - area.left, size.cols, compact.width),
-                            bottom: left_over(area.bottom - area.top, size.rows, compact.height),
-                        },
-                    ),
+                        &margin_places(size, 0, compact, left_over),
+                    ));
+                }
+                Some(PaneLayer {
+                    rows: scene.rows(),
+                    fill,
                     origin: (area.left, area.top),
                     regions: held.regions(normal),
                     bar: None,
@@ -404,6 +410,21 @@ impl App {
             atlases: cache.atlases(),
             layers,
         })
+    }
+
+    /// The pixels right of and below a surface's last whole cell.
+    fn left_over(&self, surface: &PaneSurface, held: &HeldOut, compact: CellMetrics) -> Margins {
+        let area = held.content.pixels(self.cache.metrics());
+        let size = surface.state().size();
+        let left_over = |length: i32, cells: usize, cell: u32| {
+            (length.max(0) as u32).saturating_sub(cells as u32 * cell)
+        };
+        Margins {
+            left: 0,
+            top: 0,
+            right: left_over(area.right - area.left, size.cols, compact.width),
+            bottom: left_over(area.bottom - area.top, size.rows, compact.height),
+        }
     }
 
     /// Where this window draws the rows of a tab bar surface.

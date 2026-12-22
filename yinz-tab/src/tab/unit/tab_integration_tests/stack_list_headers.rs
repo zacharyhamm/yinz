@@ -656,6 +656,28 @@ fn catppuccin_stack_list_headers_use_ribbons_through_the_tab_caller() {
     }
 }
 
+/// The headers of a borderless floating stack can touch the title of a tiled pane.
+#[test]
+fn floating_stack_headers_are_not_part_of_a_tiled_title() {
+    let size = Size {
+        cols: 100,
+        rows: 30,
+    };
+    for floating in [false, true] {
+        let mut tab = stack_tab(size, floating, PaneFrameStyle::Titles);
+        render_into(&mut tab, &mut host_grid(size));
+        let list = tab.stack_lists.values().next().unwrap();
+        for member in &list.members {
+            let pane = tab.get_pane_with_id(*member).unwrap();
+            let (chunks, _) = pane.last_frame(CLIENT).unwrap().render().unwrap();
+            for cell in chunks.iter().flat_map(|chunk| &chunk.terminal_characters) {
+                let button = cell.styles.button.expect("a header is a button");
+                assert_eq!(button.alternate, floating);
+            }
+        }
+    }
+}
+
 #[test]
 fn floating_titles_keep_frame_colors_until_fullscreen() {
     let themes = yinz_config::theme::Themes::from_string(
