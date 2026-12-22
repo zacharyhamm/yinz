@@ -363,11 +363,17 @@ async fn deliver(
 
 // The data.
 
-/// Each side keeps this much written but not yet received by the peer. It is well over twice the
-/// window that the bottleneck allows. With `EXTRA` it still fits the peer's 1.25 MB stream window,
-/// even when the peer's latest credit has not arrived, so a side can also write during a cut.
+/// How far a peer lets a sender go beyond what the peer has read. This is Quinn's default, which
+/// the endpoints keep.
+const STREAM_WINDOW: u64 = 1_250_000;
+/// How much each side tries to keep written but not yet received by the peer. It is well over twice
+/// the window that the bottleneck allows. A writer can stay below it while the peer's latest credit
+/// is on its way, so no test may require a side to write during a cut.
 const BACKLOG: u64 = 700_000;
-/// What each side adds to its backlog during a cut, and once more before it finishes.
+/// What each side adds to its backlog during a cut, as far as the peer's credit allows, and once more
+/// before it finishes. The probes of a 300-second cut carry about 720 KB, so without the addition
+/// more senders have no unsent data left when the path returns. The lossy recovery times in the crate
+/// docs depend on it.
 const EXTRA: u64 = 100_000;
 /// The length is prime, so bytes that are lost, repeated or moved do not match.
 const PATTERN_LEN: usize = 1_000_003;
@@ -459,7 +465,6 @@ struct Bulk {
     sender: Connection,
     demand: watch::Sender<Demand>,
     written: watch::Receiver<u64>,
-    written_before_cut: u64,
     received: watch::Receiver<u64>,
     writer: JoinHandle<u64>,
     reader: JoinHandle<u64>,
@@ -483,7 +488,6 @@ impl Bulk {
             sender,
             demand,
             written,
-            written_before_cut: 0,
             writer: tokio::spawn(write_bulk(
                 from,
                 send,
@@ -535,12 +539,14 @@ struct SenderState {
 }
 
 impl SenderState {
-    /// Only the congestion window holds the sender back: unsent data is waiting, and the peer's
-    /// 1.25 MB stream window has room. This is the state in which Quinn stalls after a cut. With
-    /// flow control as the limit, Quinn's own controller would recover too, so a cut would prove
-    /// nothing.
+    /// Only the congestion window holds back data that is already written: more than the window is
+    /// waiting, and Quinn accepts no more from a writer than the peer's credit covers. This is the
+    /// state in which Quinn stalls after a cut. The writer itself may be waiting for credit.
+    ///
+    /// The window must also be well below the stream window. With flow control as the limit, Quinn's
+    /// own controller would recover too, so a cut would prove nothing.
     fn blocked_by_congestion(&self) -> bool {
-        self.congestion_events > 0 && self.cwnd < 625_000 && self.backlog > 2 * self.cwnd
+        self.congestion_events > 0 && self.cwnd < STREAM_WINDOW / 2 && self.backlog > 2 * self.cwnd
     }
 }
 
@@ -816,12 +822,6 @@ impl Pair {
         limit: Duration,
         single: bool,
     ) -> (Times, Option<Times>) {
-        for bulk in self.bulk() {
-            assert!(
-                bulk.written() > bulk.written_before_cut,
-                "nothing was written during the cut"
-            );
-        }
         let [to_server, to_client] = self.bulk().each_ref().map(Bulk::next_byte);
         self.restore(address);
         let _ticker = (clock == Clock::Paused).then(ticker);
@@ -900,14 +900,11 @@ async fn when_blocked(pairs: &mut [Pair], activity: &watch::Sender<()>, event: i
     }
 }
 
-/// Cuts every path in the state that `when_blocked` waits for. Both sides then write more.
+/// Cuts every path in the state that `when_blocked` waits for. Both sides then write more if they
+/// have credit.
 async fn cut_when_blocked(pairs: &mut [Pair], activity: &watch::Sender<()>) {
     when_blocked(pairs, activity, |pair| pair.proxy.cut()).await;
-    for direction in pairs
-        .iter_mut()
-        .flat_map(|pair| pair.bulk.iter_mut().flatten())
-    {
-        direction.written_before_cut = direction.written();
+    for direction in pairs.iter().flat_map(Pair::bulk) {
         direction
             .demand
             .send_modify(|demand| demand.backlog += EXTRA);
@@ -924,6 +921,8 @@ struct Outage {
     address: Address,
     /// The largest payload the path carries once it returns.
     max_payload: usize,
+    /// How much each side tries to keep written but not yet received.
+    backlog: u64,
 }
 
 impl Outage {
@@ -934,6 +933,7 @@ impl Outage {
             cut,
             address,
             max_payload: usize::MAX,
+            backlog: BACKLOG,
         }
     }
 
@@ -954,6 +954,11 @@ impl Outage {
         let mut pair = self.setup.connect().await;
         let activity = pair.activity.clone();
         pair.start_bulk(activity.clone()).await;
+        for direction in pair.bulk() {
+            direction
+                .demand
+                .send_modify(|demand| demand.backlog = self.backlog);
+        }
         // Not a wait for a condition: the traffic itself has to last this long.
         sleep(self.warm_up).await;
         cut_when_blocked(std::slice::from_mut(&mut pair), &activity).await;
@@ -1010,20 +1015,46 @@ async fn five_minute_cut_recovers_at_a_new_ip_address() {
     full_cuts_recover(Address::NewIp).await;
 }
 
-/// Shows that the cuts above prove something. Quinn's own controller sometimes probes just as the
-/// path returns, so one of two cuts, 10 s apart, may recover by luck.
+/// Each side has written all that its credit allows when the path is cut, so its writer stays blocked
+/// throughout. With the usual backlog this happens only when the peer's credit arrives late.
+#[tokio::test(start_paused = true)]
+async fn five_minute_cut_recovers_when_the_writers_have_no_credit_left() {
+    for rtt in RTTS_MS {
+        for &address in ADDRESSES {
+            let setup = Setup::shipped(Shape::lossless(rtt));
+            Outage {
+                backlog: 2 * STREAM_WINDOW,
+                ..Outage::new(setup, address, CUT)
+            }
+            .recovers_within(LIMIT)
+            .await;
+        }
+    }
+}
+
+/// Shows that the cuts above prove something, with either backlog. Quinn's own controller sometimes
+/// probes just as the path returns, so one of two cuts, 10 s apart, may recover by luck.
 #[tokio::test(start_paused = true)]
 async fn five_minute_cut_stalls_quinns_own_controller() {
     for rtt in RTTS_MS {
         for &address in ADDRESSES {
-            let setup = Setup::shipped(Shape::lossless(rtt)).stock_controller();
-            let mut missed = false;
-            for extra in [0, 10] {
-                missed |= Outage::new(setup, address, CUT + Duration::from_secs(extra))
+            for backlog in [BACKLOG, 2 * STREAM_WINDOW] {
+                let setup = Setup::shipped(Shape::lossless(rtt)).stock_controller();
+                let mut missed = false;
+                for extra in [0, 10] {
+                    let cut = CUT + Duration::from_secs(extra);
+                    missed |= Outage {
+                        backlog,
+                        ..Outage::new(setup, address, cut)
+                    }
                     .misses(LIMIT)
                     .await;
+                }
+                assert!(
+                    missed,
+                    "recovered twice: {rtt} ms, {address:?}, backlog {backlog}"
+                );
             }
-            assert!(missed, "recovered twice: {rtt} ms, {address:?}");
         }
     }
 }
