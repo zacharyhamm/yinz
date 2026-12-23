@@ -706,7 +706,20 @@ fn tab_bar_rust_plugin_matches_recorded_startup_duplicates_and_cached_keybinds()
 #[test]
 fn cutout_keeps_unicode_tiles_out_of_the_gap_in_every_row() {
     let mut bar = start("界");
-    for simple in [true, false] {
+    let keybinds = vec![(
+        InputMode::Normal,
+        [
+            ('[', Action::PreviousSwapLayout),
+            (']', Action::NextSwapLayout),
+        ]
+        .map(|(key, action)| {
+            let key = KeyWithModifier::new(BareKey::Char(key)).with_alt_modifier();
+            (key, vec![action])
+        })
+        .to_vec(),
+    )];
+    // With a session name and a swap layout, the ends have two lines beside several rows.
+    for (simple, ends) in [(true, false), (true, true), (false, false), (false, true)] {
         for (groups, rows, height) in [
             (false, 1, 1),
             (true, 2, 1),
@@ -716,6 +729,9 @@ fn cutout_keeps_unicode_tiles_out_of_the_gap_in_every_row() {
             (true, 3, 3),
         ] {
             let mut tabs = tabs(&["界", JOINED_EMOJI, "last"], 1);
+            if ends {
+                tabs[1].active_swap_layout_name = Some("界 layout".into());
+            }
             if groups {
                 for (i, tab) in tabs.iter_mut().enumerate() {
                     tab.group = Some(TabGroupInfo {
@@ -725,9 +741,13 @@ fn cutout_keeps_unicode_tiles_out_of_the_gap_in_every_row() {
                 }
             }
             bar.update(CLIENT, Event::TabUpdate(tabs)).unwrap();
-            for cols in 1..=80 {
+            for cols in 1..=120 {
                 let mut mode = ModeInfo::default();
                 mode.capabilities.arrow_fonts = simple;
+                if ends {
+                    mode.session_name = Some(JOINED_EMOJI.into());
+                    mode.keybinds = keybinds.clone();
+                }
                 let start = cols / 3;
                 let end = start + 13;
                 mode.top_cutout = Some(yinz_types::data::CutoutColumns {

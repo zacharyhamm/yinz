@@ -2359,22 +2359,29 @@ fn cutout_titles_are_centered_to_the_column() {
     assert!(wrapped);
 }
 
-/// The window moves the breadcrumb down to the middle with the titles, so its lower half can be in
-/// the row below the one that has its text.
+/// The window moves the breadcrumb to the middle with the titles of the tabs if it is the only line
+/// beside them, so half of it can be in the row above the one that has its text.
 #[test]
-fn cutout_breadcrumb_is_clickable_in_every_row() {
-    for height in 1..5 {
+fn cutout_breadcrumb_is_clickable_in_every_row_beside_the_tabs() {
+    for (height, groups, clickable) in [(1, false, 0..1), (2, true, 1..2), (3, true, 1..3)] {
         let mut bar = Bar::new();
         let mut info = nested(mode(true));
         info.top_cutout = tall_cutout(60, 76, height).top_cutout;
         bar.mode(&info);
-        bar.tabs(&[tab(0, "main", true)]);
+        bar.tabs(&[
+            grouped(tab(0, "main", true), 0, "work"),
+            grouped(tab(1, "other", false), u32::from(groups), "play"),
+        ]);
         let rows = bar.render(height, 140);
-        let column = bar.at(Target::HostSession).1.start + 1;
         let shown = rows.iter().filter(|row| row.contains("(parent"));
         assert_eq!(shown.count(), 1);
+        let column = bar.at(Target::HostSession).1.start + 1;
         for row in 0..height {
-            bar.click((row, column), PluginCommand::FocusHostSession);
+            if clickable.contains(&row) {
+                bar.click((row, column), PluginCommand::FocusHostSession);
+            } else {
+                bar.click_does_nothing((row, column));
+            }
         }
     }
 }
@@ -2520,6 +2527,295 @@ fn groups_take_the_first_cutout_row_and_tabs_the_others() {
             assert_eq!(titles[0].join(" "), names[0], "{rows:?}");
             assert_eq!(titles[1].join(" "), names[1], "{rows:?}");
         }
+    }
+}
+
+/// The columns of a text that a row has once.
+fn columns_of(row: &str, text: &str) -> Range<usize> {
+    let (before, after) = row
+        .split_once(text)
+        .unwrap_or_else(|| panic!("{text}: {row:?}"));
+    assert!(!after.contains(text), "{text}: {row:?}");
+    let start = before.chars().count();
+    start..start + text.chars().count()
+}
+
+/// Whether two texts have the same middle. They are half a column apart if only one width is odd.
+fn centered(first: &Range<usize>, second: &Range<usize>) -> bool {
+    (first.start + first.end).abs_diff(second.start + second.end) <= 1
+}
+
+/// A bar beside a tall cutout with a session name and a swap layout with its keys.
+fn bar_with_ends(hostname: &str, session: &str, layout: &str, info: &ModeInfo) -> Bar {
+    let mut bar = Bar::on(hostname);
+    bar.event(Event::InitialKeybinds(swap_keybinds()));
+    let mut info = info.clone();
+    info.session_name = Some(SessionName::from(session));
+    bar.mode(&info);
+    let mut active = tab(0, "main", true);
+    active.active_swap_layout_name = Some(layout.into());
+    bar.tabs(&[active, tab(1, "other", false)]);
+    bar
+}
+
+#[test]
+fn cutout_rows_center_the_names_and_the_swap_layout_in_two_lines() {
+    for (height, above, below) in [(2, 0, 1), (3, 0, 2), (4, 1, 2), (5, 1, 3)] {
+        for (host, session) in [("zeus", "a-long-session"), ("a-long-hostname", "yinz")] {
+            for (name, layout) in [("base", " BASE "), ("vertical-split", " VERTICAL-SPLIT ")] {
+                for arrow_fonts in [false, true] {
+                    let mut info = tall_cutout(60, 77, height);
+                    info.capabilities.arrow_fonts = arrow_fonts;
+                    let mut bar = bar_with_ends(host, session, name, &info);
+                    let rows = bar.render(height, 140);
+                    assert_eq!(rows.len(), height);
+                    let session = format!("({session})");
+                    let left = [
+                        columns_of(&rows[above], host),
+                        columns_of(&rows[below], &session),
+                    ];
+                    let right = [
+                        columns_of(&rows[above], "Alt <[]>"),
+                        columns_of(&rows[below], layout),
+                    ];
+                    assert!(centered(&left[0], &left[1]), "{rows:?}");
+                    assert!(centered(&right[0], &right[1]), "{rows:?}");
+                    // The wider line of each pair reaches the edge, and the tiles start after it.
+                    let names = left.iter().map(|line| line.end + 1).max().unwrap();
+                    assert_eq!(left.iter().map(|line| line.start).min(), Some(1));
+                    assert_eq!(bar.start(Target::Tab(0)), (0, names), "{rows:?}");
+                    let status = bar.at(Target::NewTab).1.end;
+                    assert!(
+                        rows.iter().all(|row| row.chars().count() == 139),
+                        "{rows:?}"
+                    );
+                    for (index, row) in rows.iter().enumerate() {
+                        if index != above && index != below {
+                            let row: Vec<_> = row.chars().collect();
+                            let ends = row[..names].iter().chain(&row[status..]);
+                            assert!(ends.into_iter().all(|cell| *cell == ' '), "{rows:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cutout_rows_keep_a_line_without_a_second_one_in_the_middle() {
+    let info = tall_cutout(60, 77, 3);
+    let mut bar = bar_with_ends("zeus", "yinz", "base", &info);
+    let stacked = bar.raw(3, 140);
+    let mut without_name = info.clone();
+    without_name.session_name = None;
+    let mut hidden_name = info.clone();
+    hidden_name.session_name = Some(SessionName::from("yinz"));
+    hidden_name.style.hide_session_name = true;
+    for info in [&without_name, &hidden_name] {
+        bar.mode(info);
+        let rows = bar.render(3, 140);
+        columns_of(&rows[1], "zeus");
+        assert!(!rows.concat().contains("yinz"), "{rows:?}");
+        columns_of(&rows[0], "Alt <[]>");
+        columns_of(&rows[2], "BASE");
+    }
+    let mut info = info.clone();
+    info.session_name = Some(SessionName::from("yinz"));
+    bar.mode(&info);
+    assert_eq!(bar.raw(3, 140), stacked);
+
+    // Hints and the scroll position have one line. The names keep theirs.
+    let shows = |bar: &mut Bar, text: &str| {
+        let rows = bar.render(3, 140);
+        assert_eq!(columns_of(&rows[1], text).end, 139, "{rows:?}");
+        assert!(!rows.concat().contains("Alt <[]>"), "{rows:?}");
+        columns_of(&rows[0], "zeus");
+        columns_of(&rows[2], "(yinz)");
+    };
+    bar.hint(8, "hint-one");
+    shows(&mut bar, "hint-one");
+    assert!(bar.timer());
+    assert_eq!(bar.raw(3, 140), stacked);
+    bar.event(Event::ActivePaneScroll(Some((2, 20))));
+    shows(&mut bar, "[ SCROLL 2/20 ]");
+    bar.event(Event::ActivePaneScroll(None));
+    // So does a layout without keys.
+    info.mode = InputMode::Locked;
+    bar.mode(&info);
+    let rows = bar.render(3, 140);
+    columns_of(&rows[1], "BASE");
+    assert!(!rows.concat().contains("Alt"), "{rows:?}");
+}
+
+#[test]
+fn cutout_rows_give_up_the_session_name_before_the_active_name() {
+    let mut seen = vec![];
+    for columns in 20..=130 {
+        let gap = columns / 2 - 5;
+        let info = tall_cutout(gap, gap + 10, 2);
+        let mut bar = bar_with_ends("a-host", "a-session-name", "base", &info);
+        bar.tabs(&[tab(0, "payments-worker", true), tab(1, "other", false)]);
+        let rows = bar.render(2, columns);
+        let host = rows[0].contains(" a-host ");
+        let session = rows.concat().contains("session");
+        if session {
+            columns_of(&rows[1], "(a-session-name)");
+            let title = title(&bar, &rows, 0).concat();
+            assert!(title.chars().count() >= MIN_NAME_BUDGET, "{rows:?}");
+        }
+        if seen.last() != Some(&(host, session)) {
+            seen.push((host, session));
+        }
+    }
+    assert_eq!(seen, [(false, false), (true, false), (true, true)]);
+}
+
+/// Two lines that do not fit beside the cutout would leave its left side empty.
+#[test]
+fn cutout_rows_drop_a_session_name_wider_than_the_left_side() {
+    let session = "s".repeat(40);
+    let mut bar = bar_with_ends("host", &session, "base", &tall_cutout(30, 47, 2));
+    let rows = bar.render(2, 160);
+    assert!(!rows.concat().contains("sss"), "{rows:?}");
+    assert_eq!(columns_of(&rows[0], "host").start, 1);
+    assert_eq!(bar.start(Target::Tab(0)), (0, 6));
+    // Where the host name does not fit either, both go to the right.
+    bar.mode(&ModeInfo {
+        session_name: Some(SessionName::from("yinz")),
+        ..tall_cutout(3, 20, 2)
+    });
+    let rows = bar.render(2, 160);
+    assert_eq!(columns_of(&rows[0], "host").start, 22, "{rows:?}");
+    assert_eq!(columns_of(&rows[1], "(yinz)").start, 21, "{rows:?}");
+}
+
+#[test]
+fn cutout_rows_keep_the_breadcrumb_target_on_its_own_line() {
+    for (hostname, height, groups) in [
+        ("host", 2, false),
+        ("host", 3, false),
+        ("a-hostname-longer-than-the-breadcrumb", 3, false),
+        ("host", 2, true),
+        ("a-hostname-longer-than-the-breadcrumb", 2, true),
+    ] {
+        let mut bar = Bar::on(hostname);
+        let mut info = nested(mode(false));
+        info.top_cutout = tall_cutout(70, 87, height).top_cutout;
+        bar.mode(&info);
+        bar.tabs(&[
+            grouped(tab(0, "main", true), 0, "work"),
+            grouped(tab(1, "other", false), u32::from(groups), "play"),
+        ]);
+        let rows = bar.render(height, 160);
+        let line = columns_of(&rows[height - 1], "(parent ▸ child)");
+        assert!(centered(&columns_of(&rows[0], hostname), &line), "{rows:?}");
+        let ancestors = columns_of(&rows[height - 1], "(parent ▸ ");
+        assert_eq!(bar.at(Target::HostSession), (height - 1, ancestors.clone()));
+        let targets = bar.regions().iter();
+        let targets = targets.filter(|region| region.target == Target::HostSession);
+        assert_eq!(targets.count(), 1);
+        for column in [ancestors.start, ancestors.end - 1] {
+            bar.click((height - 1, column), PluginCommand::FocusHostSession);
+            bar.click_does_nothing((0, column));
+        }
+        bar.click_does_nothing((height - 1, ancestors.end));
+    }
+}
+
+/// Two groups, the first of them with two tabs, and a swap layout.
+fn grouped_tabs_with_layout() -> Vec<TabInfo> {
+    let mut active = grouped(tab(0, "main", true), 0, "work");
+    active.active_swap_layout_name = Some("base".into());
+    vec![
+        active,
+        grouped(tab(1, "other", false), 0, "work"),
+        grouped(tab(2, "third", false), 1, "play"),
+    ]
+}
+
+#[test]
+fn cutout_names_and_swap_layout_span_the_groups_and_the_tabs() {
+    for height in [2, 3, 4] {
+        let mut bar = bar_with_ends("zeus", "session", "base", &tall_cutout(60, 77, height));
+        bar.tabs(&grouped_tabs_with_layout());
+        let (above, below) = [(0, 1), (0, 2), (1, 2)][height - 2];
+        let rows = bar.render(height, 140);
+        let names = [
+            columns_of(&rows[above], "zeus"),
+            columns_of(&rows[below], "(session)"),
+        ];
+        let swap = [
+            columns_of(&rows[above], "Alt <[]>"),
+            columns_of(&rows[below], " BASE "),
+        ];
+        assert!(centered(&names[0], &names[1]), "{rows:?}");
+        assert!(centered(&swap[0], &swap[1]), "{rows:?}");
+        // Both rows start after the names and end before the swap layout.
+        assert_eq!(bar.start(Target::Group(0)), (0, 11));
+        assert_eq!(bar.start(Target::Tab(0)), (1, 11));
+        let end = bar.at(Target::NewGroup).1.end;
+        assert_eq!(bar.at(Target::NewTab).1.end, end);
+        assert_eq!(end, 139 - " Alt <[]> ".len());
+        bar.click(bar.start(Target::NewGroup), run(Action::NewTabGroup));
+        bar.click(bar.start(Target::NewTab), NEW_TAB);
+        bar.click(bar.start(Target::Tab(1)), switch(2));
+        bar.click(
+            bar.start(Target::Group(1)),
+            run(Action::SwitchTabGroup { id: 1 }),
+        );
+        for row in 0..height {
+            bar.click_does_nothing((row, 10));
+            bar.click_does_nothing((row, end));
+        }
+
+        // A hint is beside the groups only, so the tabs get the room.
+        bar.hint(8, "hint-one");
+        let hinted = bar.render(height, 140);
+        assert_eq!(columns_of(&hinted[0], "hint-one").end, 139);
+        assert!(!hinted.concat().contains("Alt"), "{hinted:?}");
+        columns_of(&hinted[below], "(session)");
+        assert_eq!(bar.at(Target::NewTab).1.end, 139);
+        assert!(bar.timer());
+        assert_eq!(bar.render(height, 140), rows);
+        // One that is too wide leaves the swap layout there.
+        bar.hint(130, &"h".repeat(130));
+        assert_eq!(bar.render(height, 140), rows);
+    }
+}
+
+#[test]
+fn cutout_names_and_swap_layout_fall_back_to_the_group_row() {
+    for height in [2, 3] {
+        // Whether the names and the swap layout were on two lines.
+        let mut seen = vec![];
+        for columns in 20..=140 {
+            let gap = columns / 2 - 6;
+            let info = tall_cutout(gap, gap + 12, height);
+            let mut bar = bar_with_ends("zeus", "session", "base", &info);
+            bar.tabs(&grouped_tabs_with_layout());
+            let rows = bar.render(height, columns);
+            let below = rows[1..].concat();
+            let names = below.contains("(session)");
+            let swap = below.contains("BASE");
+            assert!(names || !swap, "{columns}: {rows:?}");
+            assert!(!below.contains("Alt") && !below.contains("zeus"));
+            assert_eq!(rows[0].contains("Alt <[]>"), rows.concat().contains("BASE"));
+            assert!(bar.drawn(Target::Tab(0)) && bar.drawn(Target::Group(0)));
+            // Nothing is drawn over the shared ends.
+            for region in bar.regions() {
+                let row: Vec<_> = rows[region.row].chars().collect();
+                let shown: String = row[region.columns.clone()].iter().collect();
+                for text in ["zeus", "session", "Alt", "BASE"] {
+                    assert!(!shown.contains(text), "{columns}: {rows:?}");
+                }
+            }
+            if seen.last() != Some(&(names, swap)) {
+                seen.push((names, swap));
+            }
+        }
+        // The names have two lines first as the bar gets wider.
+        assert_eq!(seen, [(false, false), (true, false), (true, true)]);
     }
 }
 
