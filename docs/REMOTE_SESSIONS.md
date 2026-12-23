@@ -611,9 +611,9 @@ an echo was 184 ms, had nothing wrong on the screen:
 | Codex | 241 of 263 | 4 times, each at a line that wrapped |
 
 Every first letter over the placeholder was among them, except after Esc and `Ctrl+j`, after `?` in Claude, in one
-Codex message typed a second after a wrapped one was deleted, and in three messages typed 1.4 to 2.3 seconds after Enter. For those the server's count of the Enter was probably still behind a
-repaint of the screen: with a stand-in program, a repaint of about 35 KB took over half a second at 512 kbit/s and
-delayed the count in the same way.
+Codex message typed a second after a wrapped one was deleted, and in three messages typed 1.4 to 2.3 seconds after
+Enter. For those the server's count of the Enter was probably still behind a repaint of the screen: with a stand-in
+program, a repaint of about 35 KB took over half a second at 512 kbit/s and delayed the count in the same way.
 
 This differs from a real link: the delay is the same for every datagram, SSH is a stub, both ends share one computer,
 and there is no display. Claude's answer was short, so most of the text typed during output was typed into Codex.
