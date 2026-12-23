@@ -6,13 +6,12 @@
 //! `cargo x remote-test --test` builds and nextest does not.
 use super::*;
 use std::io::{BufRead, BufReader};
-use std::net::{Shutdown, SocketAddr, UdpSocket};
+use std::net::Shutdown;
 use std::process::{Child, ChildStdin, ExitStatus};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
 use yinz_ipc::ipc::{
     ClientToServerMsg, IpcReceiverWithContext, IpcRecv, IpcSenderWithContext, ServerToClientMsg,
 };
-use yinz_test_support::remote_link::{LinkProfile, Profile};
+use yinz_test_support::remote_link::{relay_forwarders, LinkProfile, Profile, UdpSwitch};
 use yinz_test_support::Watched;
 use yinz_tunnel::Identity;
 use yinz_types::cli::DataRequest;
@@ -124,92 +123,6 @@ impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The client's address
-// ---------------------------------------------------------------------------
-
-/// A UDP port on this machine that leads to the relay through one of two forwarder containers, each
-/// with its own address on the far network. Changing the forwarder is a change of the client's
-/// address, and as after a real one, nothing arrives at the old address any more.
-struct Switch {
-    address: SocketAddr,
-    current: Arc<AtomicUsize>,
-    /// Datagrams from the relay that came back through each forwarder while it was the current one.
-    returned: Arc<[AtomicUsize; 2]>,
-    stop: Arc<AtomicBool>,
-}
-
-impl Switch {
-    fn start(forwarders: [SocketAddr; 2]) -> Self {
-        let bind = || {
-            let socket = UdpSocket::bind("127.0.0.1:0").expect("failed to bind a UDP socket");
-            // So that the threads notice `stop`.
-            socket
-                .set_read_timeout(Some(Duration::from_millis(100)))
-                .unwrap();
-            socket
-        };
-        let front = Arc::new(bind());
-        let backs = forwarders.map(|forwarder| {
-            let back = bind();
-            back.connect(forwarder).unwrap();
-            Arc::new(back)
-        });
-        let switch = Self {
-            address: front.local_addr().unwrap(),
-            current: Arc::default(),
-            returned: Arc::default(),
-            stop: Arc::default(),
-        };
-        let helper = Arc::new(OnceLock::new());
-        for (index, back) in backs.iter().enumerate() {
-            let (front, back, helper) = (front.clone(), back.clone(), helper.clone());
-            let (current, returned) = (switch.current.clone(), switch.returned.clone());
-            let stop = switch.stop.clone();
-            std::thread::spawn(move || {
-                let mut datagram = [0; 65536];
-                while !stop.load(Ordering::Relaxed) {
-                    // An error is a timeout, or an earlier datagram that was refused.
-                    let Ok(size) = back.recv(&mut datagram) else {
-                        continue;
-                    };
-                    if current.load(Ordering::SeqCst) == index
-                        && let Some(helper) = helper.get()
-                    {
-                        returned[index].fetch_add(1, Ordering::SeqCst);
-                        let _ = front.send_to(&datagram[..size], helper);
-                    }
-                }
-            });
-        }
-        let (current, stop) = (switch.current.clone(), switch.stop.clone());
-        std::thread::spawn(move || {
-            let mut datagram = [0; 65536];
-            while !stop.load(Ordering::Relaxed) {
-                if let Ok((size, from)) = front.recv_from(&mut datagram) {
-                    let _ = helper.set(from);
-                    let _ = backs[current.load(Ordering::SeqCst)].send(&datagram[..size]);
-                }
-            }
-        });
-        switch
-    }
-
-    fn move_to(&self, forwarder: usize) {
-        self.current.store(forwarder, Ordering::SeqCst);
-    }
-
-    fn returned(&self, forwarder: usize) -> usize {
-        self.returned[forwarder].load(Ordering::SeqCst)
-    }
-}
-
-impl Drop for Switch {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -403,17 +316,9 @@ fn a_stream_survives_a_cut_longer_than_ssh_keepalive_and_a_new_client_address() 
         remote_exec(&["ps", "-o", "pid=", "-p", &sshd]).is_empty()
     });
     assert_eq!(relay.pids().len(), 1, "expected one relay");
-    let port = relay.endpoint.port;
-    assert!(
-        (60000..=60003).contains(&port),
-        "the relay took port {port}, and the fixture publishes only 60000 to 60003. Something else \
-         on the far machine holds those"
-    );
+    let forwarders = relay_forwarders(relay.endpoint.port);
 
-    let switch = Switch::start([
-        SocketAddr::from(([127, 0, 0, 1], port)),
-        SocketAddr::from(([127, 0, 0, 1], port - 60000 + 2230)),
-    ]);
+    let switch = UdpSwitch::start(move || forwarders).expect("failed to start the switch");
     // Short, because a socket's path is limited to about 100 bytes.
     let directory = tempfile::Builder::new()
         .prefix("yq-")
@@ -422,7 +327,7 @@ fn a_stream_survives_a_cut_longer_than_ssh_keepalive_and_a_new_client_address() 
     let socket = directory.path().join("t.sock");
     let mut helper = Running::start(
         Command::new(&yinz)
-            .args(["remote-tunnel", "--relay", &switch.address.to_string()])
+            .args(["remote-tunnel", "--relay", &switch.address().to_string()])
             .args(["--relay-fingerprint", &relay.endpoint.fingerprint])
             .arg("--socket")
             .arg(&socket),

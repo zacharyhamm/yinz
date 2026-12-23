@@ -5,7 +5,8 @@
 //!
 //! The Docker fixture is one far machine for every checkout on this host. These tests remove
 //! only the uniquely named sessions they create, and assume no concurrent remote-test run from
-//! another worktree. Graphical cases also need this host's display.
+//! another worktree. Graphical cases also need this host's display. The two outage tests on a slow
+//! link, `quic_window_*`, take the fixture themselves and also run through nextest.
 //!
 //! The `sequential_ssh` module name routes the tests to the root binary's remote suite.
 
@@ -18,6 +19,10 @@ pub(super) mod sequential_ssh {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
     use yinz_native_terminal::emulation::terminal::TerminalState;
+    use yinz_test_support::{
+        remote_fixture::{Identity, Lease},
+        remote_link::{relay_forwarders, LinkProfile, Profile, UdpSwitch},
+    };
 
     const HOST: &str = "yinz-remote-pane";
     const GUEST_CONFIG: &str = "~/.config/yinz/config.kdl";
@@ -30,12 +35,33 @@ pub(super) mod sequential_ssh {
         assert_eq!(path, "tests::native_terminal_remote_ssh::sequential_ssh");
     }
 
+    fn repo() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
     fn shim() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/remote-test/bin/ssh")
+        repo().join("target/remote-test/bin/ssh")
     }
 
     fn binary() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/yinz")
+        repo().join("target/debug/yinz")
+    }
+
+    /// Takes the fixture, for tests that also run through nextest. It has to be built from this
+    /// commit, unless `cargo x remote-test --test` holds the lease.
+    fn fixture() -> Option<Lease> {
+        assert!(
+            shim().exists(),
+            "no ssh shim; run 'cargo x remote-test --build' first"
+        );
+        let lease = Lease::acquire_unless_inherited().expect("another run is using the fixture");
+        // An earlier test may have been killed while it held the proxy off.
+        proxy_set_enabled(true);
+        if let Some(lease) = &lease {
+            Identity::read(&repo(), lease)
+                .expect("run 'cargo x remote-test --build' at this commit first");
+        }
+        lease
     }
 
     /// The built binary, because this test process is not `yinz`.
@@ -223,11 +249,25 @@ case " $* " in
       status=$?
       sed 's/remote-relay-x/remote-relay/g' '{older}' >&2
       exit $status
+    fi
+    if [ -f '{switch}' ]; then
+      {{ {shim} "$@"; echo $? > '{status}'; }} | {{
+        if IFS= read -r line; then
+          printf '%s\n' "$line" | sed 's/.*"port":\([0-9]*\).*/\1/' > '{relay}.part'
+          mv '{relay}.part' '{relay}'
+          printf '%s\n' "$line" | sed "s/\"port\":[0-9]*/\"port\":$(cat '{switch}')/"
+        fi
+        cat
+      }}
+      exit "$(cat '{status}')"
     fi ;;
 esac
 exec {shim} "$@""#,
                     forwards = root.join("forwards").display(),
                     older = root.join("older-reply").display(),
+                    switch = root.join("switch-port").display(),
+                    relay = root.join("relay-port").display(),
+                    status = root.join("relay-status").display(),
                     shim = quote(shim().to_str().unwrap()),
                 ),
             );
@@ -255,6 +295,21 @@ exec {shim} "$@""#,
                 config_dir: Some(self.root().join("config")),
                 ..Default::default()
             }
+        }
+
+        /// Lead this client's next tunnel through a switch that can change its address. The
+        /// wrapper reports the switch's port in place of the relay's.
+        fn switch(&self) -> UdpSwitch {
+            let relay = self.root().join("relay-port");
+            let switch = UdpSwitch::start(move || {
+                // Written before the answer that starts the helper.
+                let port = std::fs::read_to_string(relay).unwrap();
+                relay_forwarders(port.trim().parse().unwrap())
+            })
+            .unwrap();
+            let port = switch.address().port().to_string();
+            std::fs::write(self.root().join("switch-port"), port).unwrap();
+            switch
         }
 
         /// The spawned binary's `YINZ_SOCKET_DIR`.
@@ -1046,13 +1101,15 @@ while True:
         body()
     }
 
-    /// Run `script` on the far machine without SSH, for use while the link is cut.
-    fn far_direct(script: &str) {
+    /// Run `script` on the far machine without SSH, for use while the link is cut, and return its
+    /// stdout.
+    fn far_direct(script: &str) -> String {
         let output = Command::new("docker")
             .args(["exec", "--user", "test", HOST, "sh", "-lc", script])
             .output()
             .unwrap();
         assert!(output.status.success(), "{script}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
     }
 
     /// How many sessions named `name` the far machine lists.
@@ -1305,6 +1362,19 @@ while True:
         String::from_utf8(output.stdout).unwrap()
     }
 
+    /// Ends the relays of a session when dropped. The fixture passes on few ports, and a relay whose
+    /// client cannot tell it to end keeps one for 10 minutes.
+    struct EndRelays<'a>(&'a str);
+
+    impl Drop for EndRelays<'_> {
+        fn drop(&mut self) {
+            let _ = far_output(
+                &format!("pkill -f '[r]emote-relay .*{}'; true", self.0),
+                None,
+            );
+        }
+    }
+
     /// The local ends of this client's tunnels.
     fn helpers(local: &Local) -> Vec<sysinfo::Pid> {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -1492,17 +1562,6 @@ while True:
     /// End the tunnel of an attached window with `lose`, which gets the session's name, and expect
     /// the same session again through a new tunnel.
     fn quic_recovers_from(label: &str, lose: impl FnOnce(&Local, &str)) {
-        /// The fixture passes on few ports, and a relay whose helper was killed keeps one for 10
-        /// minutes.
-        struct EndRelays<'a>(&'a str);
-        impl Drop for EndRelays<'_> {
-            fn drop(&mut self) {
-                let _ = far_output(
-                    &format!("pkill -f '[r]emote-relay .*{}'; true", self.0),
-                    None,
-                );
-            }
-        }
         let far = Far::new();
         let local = Local::new();
         let name = unique(label);
@@ -1618,6 +1677,336 @@ while True:
         assert_eq!(local.forwards(), Vec::<i32>::new(), "SSH took over");
         tunnel_released(&local, &name);
         assert!(local.listed(&name), "the remote session ended");
+    }
+
+    /// Appends what its terminal receives to a file, and keeps one screen with all of that and with
+    /// the contents of another file. A resize can move the top of a cleared screen out of view, so it
+    /// draws again after one, as a full-screen program does.
+    const MIRROR: &str = r#"import os, select, sys, tty
+root = sys.argv[1]
+tty.setraw(0)
+record = os.open(root + "/record", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+typed, drawn = b"", None
+while True:
+    with open(root + "/state", "rb") as file:
+        state = file.read()
+    if drawn != (typed, state, os.get_terminal_size(1)):
+        drawn = (typed, state, os.get_terminal_size(1))
+        os.write(1, b"\033[H\033[2JTYPED=" + typed + b".\r\nSTATE=" + state + b".\r\n")
+    if select.select([0], [], [], 0.1)[0]:
+        data = os.read(0, 1024)
+        if not data:
+            break
+        os.write(record, data)
+        typed += data
+"#;
+
+    /// A far session that runs [`MIRROR`]. The test looks at it and changes its state without the
+    /// link.
+    struct Mirror {
+        name: String,
+        root: String,
+        /// The process that serves the session.
+        server: String,
+    }
+
+    impl Mirror {
+        fn create(far: &Far, label: &str) -> Self {
+            let name = unique(label);
+            let script = far.upload("mirror.py", MIRROR);
+            far.upload("state", "old");
+            far.create(&name, "python3", &[&script, &far.root]);
+            let mut mirror = Self {
+                name,
+                root: far.root.clone(),
+                server: String::new(),
+            };
+            mirror.server = mirror.servers();
+            assert_eq!(mirror.server.lines().count(), 1, "{:?}", mirror.server);
+            mirror
+        }
+
+        fn servers(&self) -> String {
+            far_direct(&format!(
+                "pgrep -f '[y]inz --server .*/{}( |$)'; true",
+                self.name
+            ))
+        }
+
+        fn relays(&self) -> String {
+            far_direct(&format!("pgrep -f '[r]emote-relay .*{}'; true", self.name))
+        }
+
+        fn set_state(&self, state: &str) {
+            let root = &self.root;
+            far_direct(&format!(
+                "printf %s {state} > {root}/state.part && mv {root}/state.part {root}/state"
+            ));
+        }
+
+        /// Every byte the pane has received.
+        fn record(&self) -> String {
+            far_direct(&format!("cat {}/record", self.root))
+        }
+    }
+
+    fn type_text(window: &mut yinz_native_terminal::ForwardedWindow, text: &str) {
+        for key in text.chars() {
+            window.key(&key.to_string()).unwrap();
+        }
+    }
+
+    /// Pump `window` until `done`, or fail with what it shows.
+    fn pump(
+        window: &mut yinz_native_terminal::ForwardedWindow,
+        what: &str,
+        limit: Duration,
+        done: impl FnMut(&yinz_native_terminal::ForwardedWindow) -> bool,
+    ) {
+        let Err(error) = window.pump_until(what, limit, done) else {
+            return;
+        };
+        let size = window.state().size();
+        let screen: Vec<String> = (0..size.rows)
+            .map(|row| {
+                let cells =
+                    (0..size.cols).map(|col| window.state().screen().cell(row, col).character());
+                cells.collect::<String>().trim_end().to_owned()
+            })
+            .collect();
+        panic!(
+            "{error:#}; recovering {}, attempts {}, out of contact {}, error {:?}, screen:\n{}",
+            window.recovering(),
+            window.recovery_attempts(),
+            window.out_of_contact(),
+            window.error(),
+            screen.join("\n").trim_end()
+        );
+    }
+
+    /// The one local end of `local`'s tunnel.
+    fn helper(local: &Local) -> sysinfo::Pid {
+        let helpers = helpers(local);
+        assert_eq!(helpers.len(), 1, "{helpers:?}");
+        helpers[0]
+    }
+
+    /// The outage that the tunnel is for: longer than SSH lasts, on a slow link that comes back with
+    /// another client address. The window keeps its tunnel, and no input is lost or repeated.
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_window_survives_a_cut_and_a_new_address_on_a_slow_link() {
+        /// SSH gives up after 60 s.
+        const CUT: Duration = Duration::from_secs(75);
+        /// Recovery takes about a second here. Quinn's own controller would need minutes.
+        const RESUME: Duration = Duration::from_secs(15);
+        let _lease = fixture();
+        let far = Far::new();
+        let local = Local::new();
+        let mirror = Mirror::create(&far, "ynt-quic-cut");
+        let _relays = EndRelays(&mirror.name);
+        let switch = local.switch();
+        // After everything that cleans up over SSH, so that the link is clean again before that.
+        let mut link = LinkProfile::apply(&repo(), Profile::Rtt150).unwrap();
+        let mut window = recovering_window(&local, &mirror.name, "quic");
+        pump(&mut window, "the session's screen", TIMEOUT, |w| {
+            w.shows("STATE=old.")
+        });
+        type_text(&mut window, "one-");
+        pump(&mut window, "the typed text", TIMEOUT, |w| {
+            w.shows("TYPED=one-.")
+        });
+        let ends = |window: &yinz_native_terminal::ForwardedWindow| {
+            (
+                window.forward_socket().unwrap(),
+                helper(&local),
+                mirror.relays(),
+            )
+        };
+        let before = ends(&window);
+        assert_eq!(before.2.lines().count(), 1, "relays {:?}", before.2);
+
+        // On its way, or waiting to be sent again, when the link goes.
+        type_text(&mut window, "two-");
+        link.set(Profile::Cut).unwrap();
+        let cut = Instant::now();
+        pump(&mut window, "the contact notice", TIMEOUT, |w| {
+            w.out_of_contact()
+        });
+        // Nothing has arrived for 3 s, so nothing is on its way any more.
+        let through_first = switch.returned(0);
+        let received = mirror.record();
+        type_text(&mut window, "three-");
+        mirror.set_state("new");
+        pump(&mut window, "the end of the cut", CUT + TIMEOUT, |w| {
+            assert!(!w.recovering(), "the window gave the tunnel up");
+            cut.elapsed() >= CUT
+        });
+        assert!(window.out_of_contact());
+        assert!(!window.shows("STATE=new."), "the cut leaks");
+        assert_eq!(mirror.record(), received, "the cut leaks");
+        assert_eq!(switch.returned(0), through_first, "the cut leaks");
+        assert_eq!(switch.returned(1), 0);
+
+        switch.move_to(1);
+        link.set(Profile::Rtt150).unwrap();
+        let restored = Instant::now();
+        pump(
+            &mut window,
+            "the current screen after the cut",
+            RESUME,
+            |w| w.shows("STATE=new.") && w.shows("TYPED=one-two-three-."),
+        );
+        println!(
+            "the window showed the current screen and all input {:.2} s after a cut of {:.0} s",
+            restored.elapsed().as_secs_f64(),
+            (restored - cut).as_secs_f64()
+        );
+        pump(&mut window, "the contact notice to go", RESUME, |w| {
+            !w.out_of_contact()
+        });
+        type_text(&mut window, "four-");
+        pump(&mut window, "input after the cut", RESUME, |w| {
+            w.shows("TYPED=one-two-three-four-.")
+        });
+        // The relay sent to the old address until it heard from the new one. It no longer does.
+        let (through_second, late) = (switch.returned(1), switch.discarded(0));
+        type_text(&mut window, "five-");
+        pump(&mut window, "input at the new address", RESUME, |w| {
+            w.shows("TYPED=one-two-three-four-five-.")
+        });
+        assert!(
+            switch.returned(1) > through_second,
+            "the address is not new"
+        );
+        assert_eq!(
+            switch.discarded(0),
+            late,
+            "the relay still uses the old address"
+        );
+        assert_eq!(switch.returned(0), through_first);
+
+        assert_eq!(mirror.record(), "one-two-three-four-five-");
+        assert_eq!(ends(&window), before, "the tunnel was replaced");
+        assert_eq!(window.recovery_attempts(), 0);
+        assert_eq!(local.forwards(), Vec::<i32>::new(), "SSH took over");
+        assert_eq!(mirror.servers(), mirror.server);
+        // So that the close that tells the relay to end is not lost.
+        link.set(Profile::Clean).unwrap();
+        drop(window);
+        tunnel_released(&local, &mirror.name);
+    }
+
+    /// An outage past the limit of 10 minutes, which both ends keep by themselves. Nothing shortens
+    /// it here, so the test takes about 12 minutes.
+    #[test]
+    #[ignore = "requires the Docker SSH fixture and takes about 12 minutes"]
+    fn quic_window_recovers_over_ssh_after_an_outage_past_the_relays_limit() {
+        let _lease = fixture();
+        let far = Far::new();
+        let local = Local::new();
+        let mirror = Mirror::create(&far, "ynt-quic-long");
+        let _relays = EndRelays(&mirror.name);
+        // After everything that cleans up over SSH, so that the link is clean again before that.
+        let mut link = LinkProfile::apply(&repo(), Profile::Rtt150).unwrap();
+        let mut window = recovering_window(&local, &mirror.name, "quic");
+        pump(&mut window, "the session's screen", TIMEOUT, |w| {
+            w.shows("STATE=old.")
+        });
+        type_text(&mut window, "before-");
+        pump(&mut window, "the typed text", TIMEOUT, |w| {
+            w.shows("TYPED=before-.")
+        });
+        let socket = window.forward_socket().unwrap();
+        let lost_helper = helper(&local);
+        let relay = mirror.relays();
+        assert_eq!(relay.lines().count(), 1, "relays {relay:?}");
+
+        link.set(Profile::Cut).unwrap();
+        let cut = Instant::now();
+        pump(&mut window, "the contact notice", TIMEOUT, |w| {
+            w.out_of_contact()
+        });
+        println!(
+            "the window noticed {:.1} s into the outage",
+            cut.elapsed().as_secs_f64()
+        );
+        type_text(&mut window, "lost-");
+        mirror.set_state("new");
+        // The first attempt starts in the same turn as the loss, so only a count from before that
+        // turn can show an earlier one.
+        let mut attempts_while_attached = 0;
+        pump(
+            &mut window,
+            "the window to give up",
+            Duration::from_secs(660),
+            |w| {
+                if !w.recovering() {
+                    attempts_while_attached = attempts_while_attached.max(w.recovery_attempts());
+                }
+                w.recovering()
+            },
+        );
+        let gave_up = cut.elapsed();
+        println!(
+            "the window gave up {:.1} s into the outage",
+            gave_up.as_secs_f64()
+        );
+        assert!(
+            gave_up >= Duration::from_secs(590),
+            "the window gave up after {gave_up:?}"
+        );
+        assert_eq!(attempts_while_attached, 0);
+        // No close can reach it, and no new one can be started.
+        pump(&mut window, "the relay to end by itself", TIMEOUT, |_| {
+            mirror.relays().is_empty()
+        });
+        println!(
+            "the relay was gone {:.1} s into the outage",
+            cut.elapsed().as_secs_f64()
+        );
+        pump(&mut window, "a failed attempt", TIMEOUT, |w| {
+            w.recovery_attempts() >= 2
+        });
+        assert!(window.recovering());
+        assert_eq!(mirror.record(), "before-", "the cut leaks");
+
+        link.set(Profile::Rtt150).unwrap();
+        let restored = Instant::now();
+        pump(&mut window, "the recovery", TIMEOUT, |w| !w.recovering());
+        println!(
+            "the window was attached again {:.1} s after the link returned, in attempt {}",
+            restored.elapsed().as_secs_f64(),
+            window.recovery_attempts()
+        );
+        pump(
+            &mut window,
+            "the current screen after the outage",
+            TIMEOUT,
+            |w| w.shows("STATE=new.") && w.shows("TYPED=before-."),
+        );
+        type_text(&mut window, "after-");
+        pump(&mut window, "input after the outage", TIMEOUT, |w| {
+            w.shows("TYPED=before-after-.")
+        });
+
+        assert_eq!(mirror.record(), "before-after-");
+        assert_ne!(window.forward_socket().unwrap(), socket);
+        wait_until("the lost local end to be released", || {
+            !socket.exists() && helpers(&local).len() == 1
+        });
+        assert_ne!(helper(&local), lost_helper);
+        let relays = mirror.relays();
+        assert_eq!(relays.lines().count(), 1, "relays {relays:?}");
+        assert_ne!(relays, relay);
+        assert_eq!(local.forwards(), Vec::<i32>::new(), "SSH took over");
+        assert_eq!(window.session_name(), Some(mirror.name.as_str()));
+        assert_eq!(mirror.servers(), mirror.server, "the session was replaced");
+        assert_eq!(listed_times(&local, &mirror.name), 1);
+        // So that the close that tells the relay to end is not lost.
+        link.set(Profile::Clean).unwrap();
+        drop(window);
+        tunnel_released(&local, &mirror.name);
     }
 }
 

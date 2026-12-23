@@ -140,3 +140,58 @@ fn remote_link_does_not_wait_forever_for_a_restore() {
     assert!(error.contains("not confirmed clean"), "{error}");
     assert!(error.contains("no answer from the fixture"), "{error}");
 }
+
+/// A forwarder whose far end the test plays.
+fn forwarder() -> UdpSocket {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(crate::default_timeout()))
+        .unwrap();
+    socket
+}
+
+/// The next datagram and its sender.
+fn received(socket: &UdpSocket) -> (String, SocketAddr) {
+    let mut datagram = [0; 64];
+    let (size, from) = socket.recv_from(&mut datagram).unwrap();
+    (String::from_utf8(datagram[..size].to_vec()).unwrap(), from)
+}
+
+#[test]
+fn udp_switch_moves_the_client_and_drops_what_returns_to_its_old_address() {
+    let far = [forwarder(), forwarder()];
+    let client = forwarder();
+    // Known only once the switch has an address, as the port of a relay is.
+    let (tell, told) = std::sync::mpsc::channel();
+    let switch = UdpSwitch::start(move || told.recv().unwrap()).unwrap();
+    client.connect(switch.address()).unwrap();
+    client.send(b"first").unwrap();
+    tell.send([0, 1].map(|index: usize| far[index].local_addr().unwrap()))
+        .unwrap();
+
+    let (text, old) = received(&far[0]);
+    assert_eq!(text, "first", "the datagram that asked for the addresses");
+    far[0].send_to(b"one", old).unwrap();
+    assert_eq!(received(&client).0, "one");
+    assert_eq!((switch.returned(0), switch.returned(1)), (1, 0));
+
+    switch.move_to(1);
+    client.send(b"second").unwrap();
+    let (text, new) = received(&far[1]);
+    assert_eq!(text, "second");
+    assert_ne!(new, old);
+    far[0].send_to(b"late", old).unwrap();
+    let deadline = Instant::now() + crate::default_timeout();
+    while switch.discarded(0) == 0 {
+        assert!(Instant::now() < deadline, "the late datagram was not seen");
+        std::thread::park_timeout(Duration::from_millis(5));
+    }
+    far[1].send_to(b"two", new).unwrap();
+    assert_eq!(received(&client).0, "two", "the old path delivered");
+    assert_eq!((switch.returned(0), switch.returned(1)), (1, 1));
+    assert_eq!((switch.discarded(0), switch.discarded(1)), (1, 0));
+
+    switch.move_to(0);
+    client.send(b"third").unwrap();
+    assert_eq!(received(&far[0]), ("third".to_owned(), old));
+}

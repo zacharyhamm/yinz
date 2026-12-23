@@ -6,6 +6,9 @@
 //! [`LinkProfile`] owns that stdin, so the link returns to clean when the guard
 //! drops, when the test panics and when the test process is killed.
 //!
+//! A [`UdpSwitch`] changes the address from which a UDP client reaches the far
+//! machine, as moving to another network does.
+//!
 //! The fixture has one link. Hold the [`Lease`](crate::remote_fixture::Lease)
 //! and run tests that use a profile one at a time.
 
@@ -13,9 +16,14 @@ use crate::Watched;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, UdpSocket},
     os::unix::process::CommandExt,
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -301,6 +309,157 @@ pub fn with_link_profile<T>(
 ) -> Result<T> {
     let mut link = LinkProfile::apply(root, profile)?;
     Ok(body(&mut link))
+}
+
+/// The two ways from this machine to a QUIC relay on the far `port`: the services
+/// `link-relay` and `link-relay-2` of the compose file.
+pub fn relay_forwarders(port: u16) -> [SocketAddr; 2] {
+    assert!(
+        (60000..=60003).contains(&port),
+        "the relay took port {port}, and the fixture publishes only 60000 to 60003. Something \
+         else on the far machine holds those"
+    );
+    [port, port - 60000 + 2230].map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+/// Datagrams that came back from the far machine through one forwarder.
+#[derive(Default)]
+struct Returned {
+    /// Passed on to the client, because the forwarder was the current one.
+    delivered: AtomicUsize,
+    /// Dropped, because the client had moved away.
+    discarded: AtomicUsize,
+}
+
+#[derive(Default)]
+struct SwitchState {
+    current: AtomicUsize,
+    returned: [Returned; 2],
+    stop: AtomicBool,
+}
+
+/// A UDP port on this machine that leads one client to the far machine through
+/// one of two forwarders, each with its own address on the far network.
+/// Changing the forwarder is a change of the client's address, and as after a
+/// real one, nothing arrives at the old address any more.
+pub struct UdpSwitch {
+    address: SocketAddr,
+    state: Arc<SwitchState>,
+}
+
+impl UdpSwitch {
+    /// `forwarders` is called once, at the client's first datagram. The caller
+    /// may therefore learn the far port only after the switch has its own. If it
+    /// panics, the switch passes nothing on.
+    pub fn start(
+        forwarders: impl FnOnce() -> [SocketAddr; 2] + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let front = Arc::new(Self::bind()?);
+        let switch = Self {
+            address: front.local_addr()?,
+            state: Arc::default(),
+        };
+        let state = switch.state.clone();
+        std::thread::spawn(move || Self::forward(&front, forwarders, &state));
+        Ok(switch)
+    }
+
+    fn bind() -> std::io::Result<UdpSocket> {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        // So that the threads notice `stop`.
+        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+        Ok(socket)
+    }
+
+    fn forward(
+        front: &Arc<UdpSocket>,
+        forwarders: impl FnOnce() -> [SocketAddr; 2],
+        state: &Arc<SwitchState>,
+    ) {
+        let mut datagram = [0; 65536];
+        let (mut size, client) = loop {
+            if state.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            // An error is a timeout, or an earlier datagram that was refused.
+            if let Ok(first) = front.recv_from(&mut datagram) {
+                break first;
+            }
+        };
+        let backs = forwarders().map(|forwarder| {
+            let back = Self::bind().expect("bind the switch's socket to a forwarder");
+            back.connect(forwarder)
+                .expect("connect the switch to a forwarder");
+            Arc::new(back)
+        });
+        for (index, back) in backs.iter().enumerate() {
+            let (front, back, state) = (front.clone(), back.clone(), state.clone());
+            std::thread::spawn(move || Self::give_back(&front, &back, client, index, &state));
+        }
+        loop {
+            let _ = backs[state.current.load(Ordering::SeqCst)].send(&datagram[..size]);
+            size = loop {
+                if state.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok((size, _)) = front.recv_from(&mut datagram) {
+                    break size;
+                }
+            };
+        }
+    }
+
+    fn give_back(
+        front: &UdpSocket,
+        back: &UdpSocket,
+        client: SocketAddr,
+        index: usize,
+        state: &SwitchState,
+    ) {
+        let mut datagram = [0; 65536];
+        while !state.stop.load(Ordering::Relaxed) {
+            let Ok(size) = back.recv(&mut datagram) else {
+                continue;
+            };
+            let returned = &state.returned[index];
+            if state.current.load(Ordering::SeqCst) == index {
+                returned.delivered.fetch_add(1, Ordering::SeqCst);
+                let _ = front.send_to(&datagram[..size], client);
+            } else {
+                returned.discarded.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Where the client sends to.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub fn move_to(&self, forwarder: usize) {
+        self.state.current.store(forwarder, Ordering::SeqCst);
+    }
+
+    /// Datagrams that came back through `forwarder` while it was the current one.
+    pub fn returned(&self, forwarder: usize) -> usize {
+        self.state.returned[forwarder]
+            .delivered
+            .load(Ordering::SeqCst)
+    }
+
+    /// Datagrams that came back through `forwarder` while the other one was the
+    /// current one. The client never sees them.
+    pub fn discarded(&self, forwarder: usize) -> usize {
+        self.state.returned[forwarder]
+            .discarded
+            .load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for UdpSwitch {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
