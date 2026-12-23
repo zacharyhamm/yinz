@@ -50,6 +50,8 @@ struct Program {
     shell_mode: bool,
     /// Vim's normal mode. It looks like the insert mode.
     normal_mode: bool,
+    /// A question beside the empty composer takes a first digit and leaves the composer as it is.
+    question: bool,
     /// A dialog takes the next letter. The flag tells whether its cursor is hidden.
     dialog: Option<bool>,
     text: String,
@@ -79,6 +81,9 @@ impl Program {
             _ if self.normal_mode => {},
             Input::Type('!') if self.at_start() => self.shell_mode = true,
             Input::Type('?') if self.at_start() => {},
+            Input::Type(typed) if self.question && self.at_start() && typed.is_ascii_digit() => {
+                ignored = Some(typed)
+            },
             Input::Type(typed) => self.text.push(typed),
             Input::Backspace if self.text.is_empty() => self.shell_mode = false,
             Input::Backspace => {
@@ -114,7 +119,7 @@ struct Server {
     link: VecDeque<Input>,
     /// How many counted messages arrived.
     arrived: u64,
-    /// Letters that a mode, the palette or Vim's normal mode took.
+    /// Letters that a mode, the palette, Vim's normal mode or a question took.
     taken: Vec<char>,
 }
 
@@ -220,10 +225,12 @@ impl Drop for World {
 impl World {
     fn new(tc: &hegel::TestCase) -> Self {
         let width = tc.draw(generators::sampled_from(vec![14, 40]));
+        let mut composer = Program::new(true);
+        composer.question = tc.draw(generators::booleans());
         let mut world = Self {
             server: Server {
                 programs: [
-                    Program::new(true),
+                    composer,
                     Program::new(tc.draw(generators::booleans())),
                     Program::new(false),
                 ],
@@ -251,11 +258,7 @@ impl World {
             },
             typed: Vec::new(),
             submitted: Vec::new(),
-            letters: ('a'..='z')
-                .chain('A'..='Z')
-                .chain('0'..='9')
-                .rev()
-                .collect(),
+            letters: ('a'..='z').chain('A'..='Z').rev().collect(),
             log: Vec::new(),
         };
         world.frame();
@@ -506,6 +509,12 @@ impl World {
             // Here an echo proved the text, and `check_text` compares it.
             return;
         }
+        assert!(
+            !prediction
+                .text
+                .starts_with(|typed: char| typed.is_ascii_digit()),
+            "a first digit was drawn without an echo"
+        );
         for drawn in prediction.text.chars() {
             let (_, seen) = self
                 .typed
@@ -530,7 +539,7 @@ fn draw_input(tc: &hegel::TestCase, redirects: bool, world: &mut World) {
     if pick(3) < 3 {
         return world.type_letter();
     }
-    let marks = ['!', '?'].map(Input::Type);
+    let marks = ['!', '?', '1', '2'].map(Input::Type);
     let mut inputs = vec![
         Input::Backspace,
         Input::Backspace,
@@ -550,7 +559,7 @@ fn draw_input(tc: &hegel::TestCase, redirects: bool, world: &mut World) {
         ]);
     }
     let input = tc.draw(generators::sampled_from(inputs));
-    // Each mark comes at most once, like the letters.
+    // Each mark and digit comes at most once, like the letters.
     if !matches!(input, Input::Type(mark) if world.typed.iter().any(|(typed, _)| *typed == mark)) {
         world.send(input);
     }
@@ -592,6 +601,8 @@ fn composers_draw_nothing_that_a_mode_or_another_pane_takes(tc: hegel::TestCase)
 #[hegel::test(test_cases = 1500)]
 fn composers_draw_only_what_was_typed_while_they_were_shown(tc: hegel::TestCase) {
     let mut world = World::new(&tc);
+    // A dialog can take the letter before a digit, which a question would then take as the first.
+    world.server.programs[0].question = false;
     let steps = tc.draw(generators::integers::<usize>().min_value(1).max_value(40));
     for _ in 0..steps {
         draw_input(&tc, true, &mut world);

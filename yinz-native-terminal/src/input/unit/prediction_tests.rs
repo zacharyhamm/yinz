@@ -1838,6 +1838,79 @@ fn letters_with_a_meaning_in_an_empty_composer_are_not_drawn() {
     window.draws_nothing();
 }
 
+/// Claude can take a digit as an answer beside the empty composer.
+#[test]
+fn a_first_digit_in_an_empty_composer_waits_for_its_echo() {
+    for typed in '0'..='9' {
+        // It is text: the echo proves the run, and the next message starts at once.
+        let mut window = Window::in_composer();
+        window.press(typed);
+        window.draws_nothing();
+        window.composer("", Some(0));
+        window.press('a');
+        window.draws_nothing();
+        window.composer(&typed.to_string(), Some(1));
+        window.draws(0, "a");
+        window.composer(&format!("{typed}a"), Some(2));
+        window.submit();
+        window.predicts_the_next_message();
+        // It is an answer: nothing is drawn before an echo, also of the text after it.
+        let mut window = Window::in_composer();
+        window.press(typed);
+        window.composer("", Some(1));
+        window.draws_nothing();
+        window.press('o');
+        window.draws_nothing();
+        window.press('k');
+        window.draws_nothing();
+        window.composer("o", Some(2));
+        window.draws(0, "k");
+        // Behind text it is an ordinary character.
+        let mut window = Window::in_composer();
+        window.press('a');
+        window.press(typed);
+        window.draws(0, &format!("a{typed}"));
+    }
+}
+
+/// A composer run whose text was deleted does not draw a first digit either.
+#[test]
+fn a_first_digit_after_a_deletion_waits_for_its_echo() {
+    // No frame showed the deleted letter.
+    let mut window = Window::in_composer();
+    window.press('h');
+    window.erase(1);
+    window.press('1');
+    window.draws_nothing();
+    window.composer("", Some(2));
+    window.draws_nothing();
+    window.composer("1", Some(3));
+    window.press('2');
+    window.draws(0, "2");
+    // The deleted letter is still shown, and stays covered.
+    let mut window = Window::in_composer();
+    window.compose("h");
+    window.erase(1);
+    window.press('1');
+    window.draws(1, "");
+    window.composer("h", Some(1));
+    window.draws(1, "");
+    window.composer("", Some(2));
+    window.draws_nothing();
+    window.composer("1", Some(3));
+    window.press('2');
+    window.draws(0, "2");
+    // The program has already deleted it.
+    let mut window = Window::in_composer();
+    window.compose("h");
+    window.erase(1);
+    window.composer("", Some(2));
+    window.press('1');
+    window.draws_nothing();
+    window.composer("", Some(3));
+    window.draws_nothing();
+}
+
 /// At any other prompt they are text.
 #[test]
 fn exclamation_and_question_marks_prove_an_ordinary_prompt() {

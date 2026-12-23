@@ -1511,6 +1511,8 @@ An empty Claude or Codex composer shows what is typed, so there letters are draw
 placeholder. `predictive_echo` controls this too. The first letters still appear at the speed of the link:
 
 - after `!` or `?`, which both programs act on when the composer is empty;
+- for a message that starts with a digit, because Claude can take a digit as an answer to a question beside the
+  empty composer. The digit appears with its echo, and the letters after it are then drawn at once again;
 - for text typed before the composer appeared, or before the host confirmed the Enter that emptied it. The
   confirmation comes about 250 ms and a round trip after Enter, and later while the program's output fills a slow link;
 - shortly after the pointer moved;

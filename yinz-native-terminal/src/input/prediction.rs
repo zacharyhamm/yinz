@@ -29,8 +29,10 @@
 //!
 //! An empty composer of Claude or Codex shows what is typed, so a letter typed while it is on the
 //! screen starts a run that counts as proven, with an empty `base`. `!` and `?` are the exceptions:
-//! both programs act on them there. Such a composer run also differs from others in that the empty
-//! text is a text the program can show, so deleting everything does not end it.
+//! both programs act on them there. A first digit starts no run either, because Claude can take it
+//! as an answer beside the empty composer. It waits for its echo. Such a composer run also differs
+//! from others in that the empty text is a text the program can show, so deleting everything does
+//! not end it.
 //!
 //! The composer on the screen can be out of date, or the letter can be meant for something else.
 //! A run therefore starts only if
@@ -404,6 +406,12 @@ impl Predictor {
     /// A character was typed or deleted.
     fn edit(&mut self, change: Change, now: Instant) {
         let starts = self.is_deleted();
+        // Claude can take a first digit as an answer and leave the composer empty.
+        let can_answer = starts && matches!(change, Change::Type(typed) if typed.is_ascii_digit());
+        if can_answer && self.composer.is_some() {
+            self.keep_drawn();
+            self.leave_composer();
+        }
         self.kept.take_if(|kept| !kept.outlasts(change, starts));
         if let Change::Type(typed) = change {
             let in_composer = self.composer.is_some() || self.shown_composer().is_some();
@@ -414,7 +422,9 @@ impl Predictor {
                 return;
             }
             self.leave_changed_composer();
-            self.start_in_composer(now);
+            if !can_answer {
+                self.start_in_composer(now);
+            }
         }
         self.pending.push_back(Edit {
             number: self.sent,
@@ -446,6 +456,11 @@ impl Predictor {
         if self.matched && same_pane && !self.cursor_hidden {
             return;
         }
+        self.leave_composer();
+    }
+
+    /// Go on as an ordinary run, which needs an echo unless the program shows some of its text.
+    fn leave_composer(&mut self) {
         if self.base.is_empty() {
             self.drop_proof();
         }
