@@ -2,7 +2,7 @@
 //! once?
 //!
 //! This drives the server's render pipeline in-process — no ptys, no threads, no client, and
-//! none of the 10ms render debounce (`REPAINT_DELAY_MS` in `yinz-bus/src/background_jobs.rs`).
+//! none of the render debounce (`yinz-bus/src/render_pacing.rs`).
 //! What is measured is everything between "bytes arrived from the pty" and "string handed to the
 //! client":
 //!

@@ -456,6 +456,7 @@ impl TestBridge {
             session_update_quiesced: Default::default(),
             initial_tabs_pending: Default::default(),
             agent_reports_sealed: Default::default(),
+            render_pacing: Default::default(),
         };
         let data_dir = tempdir().unwrap();
         yinz_runtime::builtin_generation::install(data_dir.path()).unwrap();

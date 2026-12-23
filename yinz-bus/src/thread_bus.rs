@@ -75,6 +75,8 @@ pub struct ThreadSenders {
     /// holds this lock while it checks the flag and enqueues a report, so every report it
     /// accepted is on the screen queue before the seal is observed set.
     pub agent_reports_sealed: std::sync::Arc<std::sync::Mutex<bool>>,
+    /// Shared by the screen and background job threads to time render passes.
+    pub render_pacing: std::sync::Arc<crate::render_pacing::RenderPacing>,
     pub to_screen: Option<SenderWithContext<ScreenInstruction>>,
     pub to_pty: Option<SenderWithContext<PtyInstruction>>,
     pub to_plugin: Option<SenderWithContext<PluginInstruction>>,
@@ -519,6 +521,7 @@ impl<T> Bus<T> {
                 session_update_quiesced: Default::default(),
                 initial_tabs_pending: Default::default(),
                 agent_reports_sealed: Default::default(),
+                render_pacing: Default::default(),
                 to_screen: to_screen.cloned(),
                 to_pty: to_pty.cloned(),
                 to_plugin: to_plugin.cloned(),

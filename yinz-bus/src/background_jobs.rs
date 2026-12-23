@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use crate::plugins::{PluginId, PluginInstruction};
 use crate::pty::PtyInstruction;
+use crate::render_pacing::RenderTurn;
 use crate::screen::ScreenInstruction;
 use crate::thread_bus::Bus;
 use crate::PaneId;
@@ -165,7 +166,6 @@ static FLASH_DURATION_MS: u64 = 400; // Doherty threshold
 static SESSION_METADATA_WRITE_INTERVAL_MS: u64 = 1000;
 static UPDATE_AND_REPORT_CWDS_INTERVAL_MS: u64 = 1000;
 static DEFAULT_SERIALIZATION_INTERVAL: u64 = 60000;
-static REPAINT_DELAY_MS: u64 = 10;
 /// Successful streamed responses have no total cap - a long generation or a large download is
 /// legitimate - but a connection that stops producing bytes for this long is reaped. Responses
 /// buffered in host memory use `MAX_BUFFERED_WEB_RESPONSE_BYTES` instead.
@@ -247,7 +247,6 @@ fn background_jobs_with_runtime(
         last_web_peer_scan: Arc::default(),
     });
     let mut command_palette_sessions: Option<Arc<AtomicBool>> = None;
-    let last_render_request: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let pending_help_text_clear: Arc<Mutex<HashMap<ClientId, tokio::time::Instant>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let pending_command_output_flash_clear: Arc<Mutex<HashMap<PaneId, Instant>>> =
@@ -694,49 +693,21 @@ fn background_jobs_with_runtime(
                 );
             },
             BackgroundJob::RenderToClients => {
-                // last_render_request being Some() represents a render request that is pending
-                // last_render_request is only ever set to Some() if an async task is spawned to
-                // send the actual render instruction
-                //
-                // given this:
-                // - if last_render_request is None and we received this job, we should spawn an
-                // async task to send the render instruction and log the current task time
-                // - if last_render_request is Some(), it means we're currently waiting to render,
-                // so we should log the render request and do nothing, once the async task has
-                // finished running, it will check to see if the render time was updated while it
-                // was running, and if so send this instruction again so the process can start anew
-                let (should_run_task, current_time) = {
-                    let mut last_render_request = last_render_request.lock().unwrap();
-                    let should_run_task = last_render_request.is_none();
-                    let current_time = Instant::now();
-                    *last_render_request = Some(current_time);
-                    (should_run_task, current_time)
-                };
-                if should_run_task {
-                    runtime.spawn({
-                        let senders = bus.senders.clone();
-                        let last_render_request = last_render_request.clone();
-                        let task_start_time = current_time;
-                        async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(REPAINT_DELAY_MS))
-                                .await;
-                            let _ = senders.send_to_screen(ScreenInstruction::RenderToClients);
-                            {
-                                let mut last_render_request = last_render_request.lock().unwrap();
-                                if let Some(last_render_request) = *last_render_request
-                                    && last_render_request > task_start_time
-                                {
-                                    // another render request was received while we were
-                                    // sleeping, schedule this job again so that we can also
-                                    // render that request
-                                    let _ = senders
-                                        .send_to_background_jobs(BackgroundJob::RenderToClients);
-                                }
-                                // reset the last_render_request so that the task will be spawned
-                                // again once a new request is received
-                                *last_render_request = None;
-                            }
+                // Requests come from the screen thread after the change they announce, so the
+                // pass sent here covers every request made before it.
+                if bus
+                    .senders
+                    .render_pacing
+                    .request(tokio::time::Instant::now())
+                {
+                    let senders = bus.senders.clone();
+                    runtime.spawn(async move {
+                        while let RenderTurn::Wait(deadline) =
+                            senders.render_pacing.turn(tokio::time::Instant::now())
+                        {
+                            tokio::time::sleep_until(deadline).await;
                         }
+                        let _ = senders.send_to_screen(ScreenInstruction::RenderToClients);
                     });
                 }
             },

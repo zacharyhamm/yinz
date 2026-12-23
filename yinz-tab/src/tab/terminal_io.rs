@@ -342,6 +342,22 @@ impl Tab {
         pane_ids
     }
 
+    /// Whether input this client just typed left something to draw. A terminal usually only
+    /// passes keys on, and what it draws comes back as output with its own render.
+    pub fn typed_input_needs_render(&self, client_id: ClientId) -> bool {
+        let needs_render = |pane_id: PaneId| {
+            matches!(pane_id, PaneId::Plugin(_))
+                || self
+                    .get_pane_with_id(pane_id)
+                    .is_none_or(|pane| pane.should_render())
+        };
+        if self.is_sync_panes_active() {
+            self.sync_input_pane_ids().into_iter().any(needs_render)
+        } else {
+            self.get_active_pane_id(client_id).is_none_or(needs_render)
+        }
+    }
+
     pub fn write_to_active_terminal(
         &mut self,
         key_with_modifier: &Option<KeyWithModifier>,
@@ -359,11 +375,15 @@ impl Tab {
         };
 
         self.clear_search(client_id);
-        self.mouse_help_text_visible.clear();
+        let help_text_was_visible = self.mouse_help_text_visible.drain().any(|(_, shown)| shown);
         let pane_id = self
             .get_active_pane_id(client_id)
             .ok_or_else(|| anyhow!("failed to find active pane id for client {client_id}"))
             .with_context(err_context)?;
+        if help_text_was_visible && let Some(pane) = self.get_pane_with_id_mut(pane_id) {
+            // The help text is part of the frames.
+            pane.set_should_render(true);
+        }
         // Can't use 'err_context' here since it borrows 'raw_input_bytes'
         self.write_to_pane_id(
             key_with_modifier,

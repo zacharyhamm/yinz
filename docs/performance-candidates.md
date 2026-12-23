@@ -73,6 +73,14 @@ previous commit (the last three rows against the branch's `head` baseline, on a 
 | `base64-simd` for Kitty payloads both ways (decode checked against the `base64` crate by property test); share the cached encoding as `Rc<String>`; write transmissions straight into the frame with their size reserved; fill RGB→RGBA from an opaque buffer | `store.rs`, `parser.rs`, `emit_kitty_transmit` and `serialize_kitty_frame` | `kitty_graphics/ingest` −66%, `frame` −68%, `render_only` −73% |
 | Shrink short lines on every path into the scrollback, so no row keeps spare capacity there | `bounded_push` in `grid.rs` | Memory, not speed. Pre-sizing new rows to the pane width did not pay: for a scrolling newline (`add_canonical_line`) it made `ingest/short_lines` 5–11% slower, and for a wrap (`line_wrap`) it gained nothing and cost `sgr_churn` and `unicode_wide` about 1% (interleaved A/B, three rounds). Both were removed |
 
+Measured in December 2026 against the commit before the change, both built the same way and run on the same
+machine:
+
+| Change | Where | Measured |
+| --- | --- | --- |
+| Render 1 ms after output pauses when the last pass ended at least 10 ms ago, instead of always 10 ms after the first request. Output that keeps coming still gets one pass per 10 ms, counted from the end of the last pass, and no request waits longer than 10 ms. A key that a terminal only passes on asks for no pass of its own, which would delay the one for its echo | `yinz-bus/src/render_pacing.rs`, `Screen::write_character`, `Grid::reset_selection` | Real screen and background job threads, 200x50, from output to frame: 11.3 → 2.2 ms alone, and 11.4, 11.2, 10.5, 8.4 and 3.4 → 2.3 to 2.4 ms for an echo 0, 0.3, 1, 3 and 8 ms after its key. Sustained: 90 → 90 frames/s and 31 → 31 MB/s parsed with one pane, 82 → 80 frames/s and 18 → 17.5 MB/s with 16. Release binary in a real terminal session, key to echo: 12.0 → 2.9 ms |
+| Keep row shifts for native windows under highlights that only paint under the pointer, which the default link plugin puts on every terminal pane | `Grid::rows_that_must_be_resent`, `hover_painted_rows` | One-line scroll in a 200x50 pane: 200,448 → 8,092 bytes and 543 → 34 µs to encode without a pointer; 200,448 → 16,108 bytes and 531 → 49 µs with one. Rendering a keystroke: 18 → 2 µs, because nothing is matched when nothing can be painted |
+
 Both ingest changes have property tests comparing them with the byte-at-a-time path:
 `bulk_and_intercepted_ingest_leave_identical_panes` in `yinz-panes` (against `TerminalPane::ingest_per_byte`, as well
 as across random read splits) and `bulk_capture_matches_per_byte_capture` in `yinz-terminal-graphics`. Both pane

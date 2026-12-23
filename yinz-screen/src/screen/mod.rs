@@ -1146,7 +1146,7 @@ impl Screen {
     ///
     /// The frame is asked for unconditionally, including on the tick that finds everything settled.
     /// That last one is the frame that actually *paints* the settled state: renders are debounced
-    /// by `REPAINT_DELAY_MS`, so the frame a still-animating tick asks for is composited up to that
+    /// by up to `REPAINT_DELAY`, so the frame a still-animating tick asks for is composited up to that
     /// long before the deadline it was aiming at. Without a tick past the deadline asking for one
     /// more, a dismissing toast is left painted a sliver short of gone - and never reaped, because
     /// `reap_settled_notifications` only runs inside a frame - until unrelated output happens to

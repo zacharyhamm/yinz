@@ -148,12 +148,25 @@ impl Screen {
         true
     }
 
+    /// Drops this client's half-typed double Esc, and takes its hint off the screen: the input
+    /// that ends it may change nothing else.
+    pub(super) fn forget_agent_escapes_for(&mut self, client_id: ClientId) {
+        let mut forgot = false;
+        for tab in self.core.tabs.values_mut() {
+            forgot |= tab.forget_agent_escapes_for(client_id);
+        }
+        if forgot {
+            self.request_render_pass();
+        }
+    }
+
     /// A key or text from a client: hands it to the plugin intercepting that client's keys, to an
     /// open context menu, to the tab or pane being renamed, to the search term, or to the active
     /// terminal(s), in that order of precedence.
     ///
     /// Returns whether the caller should render: an intercepted key and a key a context menu
-    /// consumed change nothing on screen.
+    /// consumed change nothing on screen, nor does most input a terminal passes on. A pass for
+    /// that input would delay the one its echo asks for.
     pub(super) fn write_character(
         &mut self,
         key_with_modifier: Option<KeyWithModifier>,
@@ -174,9 +187,7 @@ impl Screen {
         // focus or layout change it causes then closes the menu, which is what pressing an
         // unrelated key while a menu is up means anyway.
         if self.context_menu_handles_key(&key_with_modifier, client_id) {
-            for tab in self.core.tabs.values_mut() {
-                tab.forget_agent_escapes_for(client_id);
-            }
+            self.forget_agent_escapes_for(client_id);
             return Ok(false);
         }
         // A key the menu did not want is about to do something else - reach the pane, or
@@ -187,6 +198,7 @@ impl Screen {
             self.render()?;
         }
         let mut state_changed = false;
+        let mut needs_render = true;
         let client_input_mode = self.get_client_input_mode(client_id);
         match client_input_mode {
             Some(InputMode::RenameTab) => {
@@ -235,8 +247,13 @@ impl Screen {
                                         completion,
                                     ),
                                 };
-                                if let Ok(true) = write_result {
-                                    state_changed = true;
+                                match write_result {
+                                    Ok(changed) => {
+                                        state_changed = changed;
+                                        needs_render =
+                                            changed || tab.typed_input_needs_render(client_id);
+                                    },
+                                    Err(_) => needs_render = true,
                                 }
                             },
                         }
@@ -247,7 +264,7 @@ impl Screen {
         if state_changed {
             self.log_and_report_session_state()?;
         }
-        Ok(true)
+        Ok(needs_render)
     }
 
     pub fn change_mode(

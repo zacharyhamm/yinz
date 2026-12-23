@@ -34,6 +34,7 @@ pub mod plugin_replies;
 pub mod plugins;
 pub mod pty;
 pub mod pty_writer;
+pub mod render_pacing;
 pub mod route;
 pub mod screen;
 pub mod screen_profile;

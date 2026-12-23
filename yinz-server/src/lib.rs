@@ -3995,6 +3995,7 @@ fn init_session(
     let session_update_quiesced = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let initial_tabs_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let agent_reports_sealed = Arc::new(std::sync::Mutex::new(false));
+    let render_pacing = Arc::new(yinz_bus::render_pacing::RenderPacing::default());
     let session = starting_session.insert(SessionMetaData {
         shutdown: shutdown.clone(),
         data_access: data_access.clone(),
@@ -4004,6 +4005,7 @@ fn init_session(
             session_update_quiesced: session_update_quiesced.clone(),
             initial_tabs_pending: initial_tabs_pending.clone(),
             agent_reports_sealed: agent_reports_sealed.clone(),
+            render_pacing: render_pacing.clone(),
             to_screen: Some(to_screen.clone()),
             to_pty: Some(to_pty.clone()),
             to_plugin: Some(to_plugin.clone()),
@@ -4094,6 +4096,7 @@ fn init_session(
         screen_bus.senders.session_update_quiesced = session_update_quiesced.clone();
         screen_bus.senders.initial_tabs_pending = initial_tabs_pending.clone();
         screen_bus.senders.agent_reports_sealed = agent_reports_sealed.clone();
+        screen_bus.senders.render_pacing = render_pacing.clone();
         screen_bus.senders.session_checkpoint = session_checkpoint.clone();
         screen_bus.senders.context = Some(context.clone());
         #[cfg(test)]
@@ -4287,6 +4290,7 @@ fn init_session(
         );
         background_jobs_bus.senders.session = session_identity.clone();
         background_jobs_bus.senders.session_update_quiesced = session_update_quiesced.clone();
+        background_jobs_bus.senders.render_pacing = render_pacing.clone();
         background_jobs_bus.senders.session_checkpoint = session_checkpoint.clone();
         background_jobs_bus.senders.context = Some(context.clone());
         #[cfg(test)]

@@ -620,9 +620,7 @@ pub(super) fn dispatch(
             screen.render()?;
         },
         ScreenInstruction::ResetAgentEscape(client_id) => {
-            for tab in screen.core.tabs.values_mut() {
-                tab.forget_agent_escapes_for(client_id);
-            }
+            screen.forget_agent_escapes_for(client_id);
         },
         ScreenInstruction::TextFromClient(text, client_id, completion) => {
             screen.text_from_client(text, client_id, completion)?;

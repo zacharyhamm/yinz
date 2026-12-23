@@ -268,6 +268,7 @@ fn paused_session() -> (SessionMetaData, PausedThreads) {
             session_update_quiesced: Default::default(),
             initial_tabs_pending: Default::default(),
             agent_reports_sealed: Default::default(),
+            render_pacing: Default::default(),
             context: Some(crate::test_context()),
         }
         .or_sink(),

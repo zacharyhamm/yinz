@@ -446,6 +446,9 @@ impl Grid {
     }
 
     pub fn clear_search(&mut self) {
+        if !self.search_results.selections.is_empty() {
+            self.mark_for_rerender();
+        }
         self.clear_search_highlights();
         self.search_results = Default::default();
     }

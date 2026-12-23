@@ -361,9 +361,7 @@ impl Screen {
         }
         self.handle_palette_outcome(client_id, outcome);
         self.refresh_theme_preview(client_id);
-        for tab in self.core.tabs.values_mut() {
-            tab.forget_agent_escapes_for(client_id);
-        }
+        self.forget_agent_escapes_for(client_id);
         self.render().non_fatal();
         true
     }

@@ -9,6 +9,18 @@ use yinz_types::internal_ids::TabNumber;
 use yinz_types::pane_size::Size;
 
 pub(super) fn render_to_clients(state: &mut EventLoopState, screen: &mut Screen) -> Result<()> {
+    let result = run_render_pass(state, screen);
+    // Also after a pass that was held back: it asked for another, which has to wait its turn.
+    screen
+        .core
+        .bus
+        .senders
+        .render_pacing
+        .pass_finished(tokio::time::Instant::now());
+    result
+}
+
+fn run_render_pass(state: &mut EventLoopState, screen: &mut Screen) -> Result<()> {
     let tracing_attach = !state.attach_traces_waiting_for_first_render.is_empty();
     if screen.core.render_blocker.can_render() {
         let render_started_at = Instant::now();

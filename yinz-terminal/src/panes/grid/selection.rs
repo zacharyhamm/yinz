@@ -166,10 +166,15 @@ impl Grid {
         }
     }
 
+    /// Every key sent to the pane comes through here, so with nothing selected this must not ask
+    /// for a render.
     pub fn reset_selection(&mut self) {
         let old_selection = self.selection;
-        self.text_selection_active = false;
+        let was_selecting = std::mem::take(&mut self.text_selection_active);
         self.selection.reset();
+        if old_selection.is_empty() && !old_selection.is_active() && !was_selecting {
+            return;
+        }
         self.update_selected_lines(&old_selection, &self.selection.clone());
         self.mark_for_rerender();
     }

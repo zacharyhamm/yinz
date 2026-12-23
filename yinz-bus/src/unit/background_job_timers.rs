@@ -11,6 +11,7 @@ struct Worker {
     screen: Receiver<(ScreenInstruction, ErrorContext)>,
     pty: Receiver<(PtyInstruction, ErrorContext)>,
     plugin: Receiver<(PluginInstruction, ErrorContext)>,
+    pacing: Arc<crate::render_pacing::RenderPacing>,
 }
 
 impl Worker {
@@ -37,6 +38,7 @@ impl Worker {
             None,
             None,
         );
+        let pacing = bus.senders.render_pacing.clone();
         let worker_runtime = runtime.clone();
         let thread = std::thread::spawn(move || {
             let _clock = worker_runtime.enter();
@@ -50,6 +52,7 @@ impl Worker {
             server: server_rx,
             pty: pty_rx,
             plugin: plugin_rx,
+            pacing,
         };
         worker.sync();
         worker
@@ -303,4 +306,85 @@ fn attachment_generation_hover_timeouts_have_independent_deadlines() {
     assert_eq!(clears(), vec![old]);
     worker.advance(HELP_TEXT_DEBOUNCE_DURATION / 2);
     assert_eq!(clears(), vec![new]);
+}
+
+impl Worker {
+    fn render_passes(&self) -> usize {
+        self.screen_events()
+            .iter()
+            .filter(|event| matches!(event, ScreenInstruction::RenderToClients))
+            .count()
+    }
+
+    fn finish_pass(&self) {
+        let _clock = self.runtime.enter();
+        self.pacing.pass_finished(tokio::time::Instant::now());
+    }
+
+    /// Requests a render now and every millisecond, finishing passes at once, and returns how
+    /// many ran.
+    fn stream(&self, milliseconds: usize) -> usize {
+        let mut passes = 0;
+        for _ in 0..milliseconds {
+            self.send(BackgroundJob::RenderToClients);
+            self.advance(1);
+            let sent = self.render_passes();
+            if sent > 0 {
+                self.finish_pass();
+            }
+            passes += sent;
+        }
+        passes
+    }
+}
+
+#[test]
+fn an_isolated_render_request_gets_one_prompt_pass() {
+    let worker = Worker::new();
+    for _ in 0..3 {
+        worker.send(BackgroundJob::RenderToClients);
+        assert_eq!(worker.render_passes(), 0);
+        worker.advance(2);
+        assert_eq!(worker.render_passes(), 1);
+        worker.finish_pass();
+        worker.advance(50);
+        assert_eq!(worker.render_passes(), 0, "nothing asked for a second pass");
+    }
+}
+
+#[test]
+fn render_requests_made_together_share_one_pass() {
+    let worker = Worker::new();
+    for _ in 0..5 {
+        worker.send(BackgroundJob::RenderToClients);
+    }
+    worker.advance(2);
+    assert_eq!(worker.render_passes(), 1);
+    worker.finish_pass();
+    worker.advance(50);
+    assert_eq!(worker.render_passes(), 0);
+}
+
+#[test]
+fn streaming_output_renders_at_the_repaint_delay() {
+    let worker = Worker::new();
+    let passes = worker.stream(100);
+    assert!((8..=10).contains(&passes), "{passes} passes in 100 ms");
+}
+
+#[test]
+fn a_render_pass_that_asks_for_another_does_not_spin() {
+    // What a blocked screen does: each pass ends by asking for the next.
+    let worker = Worker::new();
+    worker.send(BackgroundJob::RenderToClients);
+    let mut passes = 0;
+    for _ in 0..100 {
+        worker.advance(1);
+        if worker.render_passes() > 0 {
+            passes += 1;
+            worker.send(BackgroundJob::RenderToClients);
+            worker.finish_pass();
+        }
+    }
+    assert!((8..=11).contains(&passes), "{passes} passes in 100 ms");
 }

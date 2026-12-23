@@ -196,9 +196,12 @@ impl Tab {
     }
 
     /// Forget every escape `client_id` pressed in this tab that is waiting for its pair.
-    pub fn forget_agent_escapes_for(&mut self, client_id: ClientId) {
+    /// Returns whether there were any, and so whether panes still show their hint.
+    pub fn forget_agent_escapes_for(&mut self, client_id: ClientId) -> bool {
+        let before = self.pending_agent_escapes.len();
         self.pending_agent_escapes
             .retain(|(client, _), _| *client != client_id);
+        self.pending_agent_escapes.len() != before
     }
 
     /// Keep only the pending escapes whose client and pane `keep` accepts.

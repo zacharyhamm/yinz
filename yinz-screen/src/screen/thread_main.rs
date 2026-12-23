@@ -284,9 +284,7 @@ pub(super) fn process_instruction(
             _ => None,
         };
         if let Some(client_id) = reset_client {
-            for tab in screen.core.tabs.values_mut() {
-                tab.forget_agent_escapes_for(client_id);
-            }
+            screen.forget_agent_escapes_for(client_id);
         }
     }
 

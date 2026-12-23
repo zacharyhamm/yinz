@@ -46,6 +46,7 @@ fn create_test_dependencies() -> JobDependencies {
         session_update_quiesced: Default::default(),
         initial_tabs_pending: Default::default(),
         agent_reports_sealed: Default::default(),
+        render_pacing: Default::default(),
     };
 
     let plugin_map = Arc::new(Mutex::new(PluginMap::default()));

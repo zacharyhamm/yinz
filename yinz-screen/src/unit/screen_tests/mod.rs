@@ -1048,6 +1048,7 @@ impl MockScreen {
                 session_update_quiesced: Default::default(),
                 initial_tabs_pending: Default::default(),
                 agent_reports_sealed: Default::default(),
+                render_pacing: Default::default(),
                 to_screen: Some(to_screen.clone()),
                 to_pty: Some(to_pty.clone()),
                 to_plugin: Some(to_plugin.clone()),
@@ -2332,6 +2333,7 @@ mod tab_groups;
 mod tab_projects;
 mod tabs;
 mod theme;
+mod typed_input_renders;
 mod waiting_pulse;
 
 mod migration;

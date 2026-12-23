@@ -1427,8 +1427,13 @@ impl TerminalPaneOps for TerminalPane {
     }
     fn clear_search(&mut self) {
         self.grid.clear_search();
-        self.search_term.clear();
+        let had_jump = self.jump.is_some();
         self.end_jump_unless_scrolled();
+        // The frame shows the search term, and a jump decides which rows a view shows.
+        if !self.search_term.is_empty() || had_jump != self.jump.is_some() {
+            self.set_should_render(true);
+        }
+        self.search_term.clear();
     }
     fn text_around_position(&self, position: &Position) -> Option<TextAroundPosition> {
         // The same two lookups double-click and triple-click already use, read rather than
