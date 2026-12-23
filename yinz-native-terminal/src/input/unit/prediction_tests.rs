@@ -1,0 +1,917 @@
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::emulation::screen_buffer::CursorShape;
+use crate::emulation::terminal::TerminalState;
+use crate::testing::painter::Painter;
+use yinz_types::input::actions::Action;
+use yinz_types::mouse::MouseEvent;
+use yinz_types::position::Position;
+use yinz_types::structured_render::PaneMouse;
+
+const STEP: Duration = Duration::from_millis(200);
+
+/// Sends keys and shows whole frames. Every frame arrives one [`STEP`] after the last event
+/// before it, so the link counts as slow unless a test says otherwise.
+struct Window {
+    predictor: Predictor,
+    state: TerminalState,
+    columns: Range<usize>,
+    now: Instant,
+    sent: u64,
+}
+
+impl Window {
+    fn new(cols: usize) -> Self {
+        Self {
+            predictor: Predictor::default(),
+            state: TerminalState::new(6, cols),
+            columns: 0..cols,
+            now: Instant::now(),
+            sent: 0,
+        }
+    }
+
+    /// A window whose program has shown `line`, with the cursor behind it.
+    fn at(cols: usize, line: &str) -> Self {
+        let mut window = Self::new(cols);
+        window.line(line, Some(0));
+        window
+    }
+
+    /// `at("$ ")` after `text` was typed and echoed one character at a time.
+    fn echoed(cols: usize, text: &str) -> Self {
+        let mut window = Self::at(cols, "$ ");
+        let mut line = "$ ".to_owned();
+        for typed in text.chars() {
+            window.press(typed);
+            line.push(typed);
+            window.line(&line, Some(window.sent));
+        }
+        window
+    }
+
+    fn send(&mut self, message: ClientToServerMsg) {
+        self.predictor.sent(&message, self.now);
+        if matches!(
+            message,
+            ClientToServerMsg::Key { .. }
+                | ClientToServerMsg::Text(_)
+                | ClientToServerMsg::Paste(_)
+        ) {
+            self.sent += 1;
+        }
+    }
+
+    fn key_with(&mut self, bare_key: BareKey, modifiers: &[KeyModifier]) {
+        self.send(ClientToServerMsg::Key {
+            key: KeyWithModifier::new_with_modifiers(
+                bare_key,
+                modifiers.iter().copied().collect::<BTreeSet<_>>(),
+            ),
+            raw_bytes: Vec::new(),
+            is_kitty_keyboard_protocol: false,
+        });
+    }
+
+    fn key(&mut self, bare_key: BareKey) {
+        self.key_with(bare_key, &[]);
+    }
+
+    fn press(&mut self, typed: char) {
+        self.key(BareKey::Char(typed));
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for typed in text.chars() {
+            self.press(typed);
+        }
+    }
+
+    fn erase(&mut self, times: usize) {
+        for _ in 0..times {
+            self.key(BareKey::Backspace);
+        }
+    }
+
+    fn paint(&mut self, handled: Option<u64>, paint: impl FnOnce(&mut Painter)) {
+        self.now += STEP;
+        self.paint_now(handled, paint);
+    }
+
+    fn paint_now(&mut self, handled: Option<u64>, paint: impl FnOnce(&mut Painter)) {
+        Painter::apply(&mut self.state, |painter| {
+            painter.full_repaint();
+            paint(painter);
+        });
+        self.predictor
+            .frame(self.state.screen(), self.columns.clone(), handled, self.now);
+    }
+
+    /// Show `lines` from the top, with the cursor at `cursor`.
+    fn screen(&mut self, lines: &[&str], cursor: (usize, usize), handled: Option<u64>) {
+        self.paint(handled, |painter| {
+            draw(painter, lines);
+            painter.cursor(cursor.0, cursor.1, CursorShape::Block);
+        });
+    }
+
+    fn hidden(&mut self, lines: &[&str], handled: Option<u64>) {
+        self.paint(handled, |painter| {
+            draw(painter, lines);
+            painter.hidden_cursor(0, 0);
+        });
+    }
+
+    /// Show one line with the cursor behind it.
+    fn line(&mut self, line: &str, handled: Option<u64>) {
+        self.screen(&[line], (0, line.chars().count()), handled);
+    }
+
+    /// The number of cells to cover and the text to draw.
+    fn drawn(&self) -> Option<(usize, String)> {
+        self.predictor
+            .prediction()
+            .map(|prediction| (prediction.cover, prediction.text))
+    }
+
+    #[track_caller]
+    fn draws(&self, cover: usize, text: &str) {
+        assert_eq!(self.drawn(), Some((cover, text.to_owned())));
+    }
+
+    #[track_caller]
+    fn draws_nothing(&self) {
+        assert_eq!(self.predictor.prediction(), None);
+    }
+}
+
+fn draw(painter: &mut Painter, lines: &[&str]) {
+    for (row, line) in lines.iter().enumerate() {
+        if !line.is_empty() {
+            painter.text(row, 0, line);
+        }
+    }
+}
+
+// Typing and Backspace.
+
+#[test]
+fn typed_text_is_drawn_after_the_first_echo() {
+    let mut window = Window::at(40, "$ ");
+    window.type_text("gi");
+    window.draws_nothing();
+    window.line("$ g", Some(1));
+    window.draws(0, "i");
+    window.press('t');
+    assert_eq!(
+        window.predictor.prediction(),
+        Some(Prediction {
+            row: 0,
+            column: 3,
+            cover: 0,
+            text: "it".to_owned(),
+            cursor_column: 5,
+            underline: true,
+        })
+    );
+    window.line("$ git", Some(3));
+    window.draws_nothing();
+}
+
+#[test]
+fn an_echo_of_a_space_proves_nothing() {
+    let mut window = Window::at(40, "$ ");
+    window.type_text(" ls");
+    window.line("$  ", Some(1));
+    window.draws_nothing();
+    window.line("$  l", Some(2));
+    window.draws(0, "s");
+}
+
+#[test]
+fn a_no_break_space_shows_a_typed_space() {
+    let mut window = Window::echoed(40, "a");
+    window.type_text(" b");
+    window.line("$ a\u{a0}", Some(2));
+    window.draws(0, "b");
+}
+
+#[test]
+fn shift_types_the_upper_case_letter() {
+    let mut window = Window::echoed(40, "a");
+    window.key_with(BareKey::Char('b'), &[KeyModifier::Shift]);
+    window.key_with(BareKey::Char('C'), &[]);
+    window.draws(0, "BC");
+}
+
+#[test]
+fn backspace_removes_a_pending_character_and_then_covers_shown_ones() {
+    let mut window = Window::echoed(40, "abc");
+    window.press('d');
+    window.erase(1);
+    window.draws_nothing();
+    window.erase(1);
+    window.draws(1, "");
+    assert_eq!(
+        window.predictor.prediction().map(|it| it.cursor_column),
+        Some(4)
+    );
+    window.press('x');
+    window.draws(1, "x");
+    window.press('y');
+    window.draws(1, "xy");
+    window.line("$ abxy", Some(window.sent));
+    window.draws_nothing();
+}
+
+#[test]
+fn deleting_everything_hides_until_the_next_echo() {
+    let mut window = Window::echoed(40, "ab");
+    window.erase(2);
+    window.draws_nothing();
+    window.type_text("cd");
+    window.draws_nothing();
+    window.line("$ ", Some(4));
+    window.draws_nothing();
+    window.line("$ c", Some(5));
+    window.draws(0, "d");
+    // One more Backspace than there is text.
+    window.erase(3);
+    window.press('e');
+    window.draws_nothing();
+}
+
+#[test]
+fn every_other_input_is_a_break() {
+    let breaks: [fn(&mut Window); 7] = [
+        |window| window.key(BareKey::Enter),
+        |window| window.key(BareKey::Left),
+        |window| window.key_with(BareKey::Char('a'), &[KeyModifier::Ctrl]),
+        |window| window.key_with(BareKey::Backspace, &[KeyModifier::Shift]),
+        |window| window.press('日'),
+        |window| window.send(ClientToServerMsg::Paste("x".to_owned())),
+        |window| window.send(ClientToServerMsg::Text("x".to_owned())),
+    ];
+    for input in breaks {
+        let mut window = Window::echoed(40, "ab");
+        window.press('c');
+        window.draws(0, "c");
+        input(&mut window);
+        window.draws_nothing();
+        window.press('d');
+        window.draws_nothing();
+    }
+}
+
+// Matching: wraps, moving rows, ambiguity.
+
+/// The count of the first keys comes before their echo, and both the first key and the last
+/// give a text that ends with the echoed letter.
+#[test]
+fn an_echo_that_several_texts_end_with_proves_nothing() {
+    let mut window = Window::at(40, "$ ");
+    window.type_text("the cat");
+    window.line("$ t", Some(2));
+    window.draws_nothing();
+}
+
+#[test]
+fn a_wrap_between_words_continues_on_the_next_row() {
+    let mut window = Window::echoed(12, "one two");
+    window.type_text(" three");
+    window.draws(0, " th");
+    window.screen(&["$ one two", "  thr"], (1, 5), Some(11));
+    window.draws(0, "ee");
+    window.type_text(" x");
+    window.draws(0, "ee x");
+    // The new row now follows the column rule.
+    window.screen(&["$ one two", "  three x"], (1, 9), Some(window.sent));
+    window.draws_nothing();
+}
+
+#[test]
+fn a_wrap_inside_a_word_continues_at_the_left_edge() {
+    for indent in ["", "  "] {
+        let mut window = Window::echoed(10, "abcdef");
+        window.type_text("ghijkl");
+        window.draws(0, "gh");
+        let second = format!("{indent}ij");
+        window.screen(
+            &["$ abcdefgh", &second],
+            (1, second.len()),
+            Some(window.sent - 2),
+        );
+        window.draws(0, "kl");
+    }
+}
+
+#[test]
+fn backspace_does_not_cover_text_on_another_row() {
+    let mut window = Window::echoed(12, "one two");
+    window.type_text(" six");
+    window.screen(&["$ one two", "  six"], (1, 5), Some(window.sent));
+    window.erase(2);
+    window.draws(2, "");
+    window.erase(2);
+    window.draws_nothing();
+}
+
+#[test]
+fn an_input_line_can_move_to_another_row() {
+    let mut window = Window::echoed(40, "ab");
+    window.type_text("cd");
+    window.screen(&["output", "", "$ abc"], (2, 5), Some(3));
+    window.draws(0, "d");
+    let prediction = window.predictor.prediction().expect("a prediction");
+    assert_eq!((prediction.row, prediction.column), (2, 5));
+}
+
+#[test]
+fn repeated_words_that_fit_equally_draw_nothing() {
+    let mut window = Window::echoed(40, "a b");
+    window.type_text(" b c");
+    // The line moved sideways: this shows either the first `b` or the second.
+    window.line("      b", None);
+    window.draws_nothing();
+    window.line("      b b c", Some(window.sent));
+    window.draws_nothing();
+    window.press('d');
+    window.draws(0, "d");
+}
+
+/// The row ends in `sl`. An `e` on the next one can be the first or the second, and the count
+/// of the second can come before its echo.
+#[test]
+fn a_repeated_letter_after_a_wrap_draws_nothing() {
+    let mut window = Window::echoed(8, "a bcs");
+    window.type_text("lee");
+    window.screen(&["$ a bcsl", "e"], (1, 1), Some(window.sent));
+    window.press('p');
+    window.draws_nothing();
+    window.screen(&["$ a bcsl", "eep"], (1, 3), Some(window.sent));
+    window.press('s');
+    window.draws(0, "s");
+}
+
+/// The typed word began right behind other text and wrapped with it. The cursor stands where
+/// it stood after five letters, but seven have arrived.
+#[test]
+fn a_word_joined_to_other_text_is_not_taken_for_a_shorter_one() {
+    let mut window = Window::at(12, "$ aaaa");
+    window.type_text("bbbbb");
+    window.line("$ aaaabbbbb", Some(5));
+    window.type_text("bbc");
+    window.draws(0, "b");
+    window.screen(&["$", "aaaabbbbbbb"], (1, 11), None);
+    window.draws_nothing();
+}
+
+/// The first `a` was handled before its echo, so the known text lacks it.
+#[test]
+fn text_without_its_start_is_not_matched_as_a_whole_word() {
+    let mut window = Window::at(12, "$ ");
+    window.type_text("aa");
+    window.line("$ a", Some(1));
+    window.type_text("ab");
+    window.line("$ aaab", Some(1));
+    window.erase(1);
+    window.type_text("aa");
+    window.line("$ aaa", Some(6));
+    window.erase(1);
+    window.line("$ aaaa", Some(6));
+    window.draws_nothing();
+}
+
+#[test]
+fn a_space_swallowed_at_the_margin_draws_nothing() {
+    let mut window = Window::echoed(10, "abcdefg");
+    window.type_text(" x");
+    window.line("$ abcdefg", None);
+    window.draws_nothing();
+    window.screen(&["$ abcdefg", "  x"], (1, 3), Some(window.sent));
+    window.press('y');
+    window.draws(0, "y");
+}
+
+#[test]
+fn a_frame_that_shows_something_else_draws_nothing() {
+    let mut window = Window::echoed(40, "ab");
+    window.press('c');
+    window.line("loading", None);
+    window.draws_nothing();
+    window.line("$ ab", None);
+    window.draws(0, "c");
+}
+
+#[test]
+fn wide_and_combined_cells_match_no_typed_text() {
+    let mut window = Window::echoed(40, "ab");
+    window.type_text("cd");
+    window.paint(None, |painter| {
+        painter.text(0, 0, "$ ab");
+        painter.cluster(0, 4, "c\u{301}", 1);
+        painter.cursor(0, 5, CursorShape::Block);
+    });
+    window.draws_nothing();
+    window.paint(None, |painter| {
+        painter.wide(0, 0, '日');
+        painter.cursor(0, 2, CursorShape::Block);
+    });
+    window.draws_nothing();
+}
+
+#[test]
+fn a_cursor_outside_the_pane_draws_nothing() {
+    let mut window = Window::echoed(40, "ab");
+    window.columns = 0..4;
+    window.press('c');
+    window.line("$ ab", None);
+    window.draws_nothing();
+}
+
+// Text after the cursor.
+
+#[test]
+fn a_shell_suggestion_is_covered() {
+    let mut window = Window::at(40, "$ ");
+    window.type_text("git");
+    window.screen(&["$ grep -r foo"], (0, 3), Some(1));
+    window.draws(0, "it");
+    window.screen(&["$ git status"], (0, 4), Some(2));
+    window.draws(0, "t");
+    window.screen(&["$ git status"], (0, 5), Some(3));
+    window.type_text(" s");
+    window.draws(0, " s");
+}
+
+#[test]
+fn a_placeholder_is_covered_and_a_right_prompt_stays() {
+    let mut window = Window::new(40);
+    window.screen(&["> Type here              12:30"], (0, 2), Some(0));
+    window.type_text("abc");
+    window.screen(&["> a                      12:30"], (0, 3), Some(1));
+    window.draws(0, "bc");
+    window.screen(&["> ab                     12:30"], (0, 4), Some(2));
+    window.draws(0, "c");
+}
+
+#[test]
+fn a_suggestion_of_repeated_letters_is_not_pushed() {
+    let mut window = Window::new(40);
+    window.screen(&["$ aaaa"], (0, 2), Some(0));
+    window.press('a');
+    window.screen(&["$ aaaa"], (0, 3), Some(1));
+    // Nothing is new in its cell, so this proves nothing either.
+    window.press('b');
+    window.screen(&["$ aab"], (0, 4), Some(2));
+    window.draws_nothing();
+    window.press('c');
+    window.screen(&["$ aabc"], (0, 5), Some(3));
+    window.press('d');
+    // The first letter was forgotten once handled, and the line was never pushed.
+    window.draws_nothing();
+    window.screen(&["$ aabcd"], (0, 6), Some(4));
+    window.press('e');
+    window.draws_nothing();
+}
+
+#[test]
+fn typing_in_the_middle_of_a_line_hides_until_the_next_break() {
+    for (before, after, more) in [
+        ("$ world", "$ aworld", "$ abworld"),
+        // Past a gap of blanks.
+        ("$     // note", "$ a    // note", "$ ab    // note"),
+        // The typed letter repeats what follows.
+        ("$ aaa", "$ aaaa", "$ abaaa"),
+    ] {
+        let mut window = Window::new(40);
+        window.screen(&[before], (0, 2), Some(0));
+        window.press('a');
+        window.screen(&[after], (0, 3), Some(1));
+        window.type_text("bc");
+        window.draws_nothing();
+        window.screen(&[more], (0, 4), Some(2));
+        window.draws_nothing();
+    }
+}
+
+#[test]
+fn a_bracket_pushed_by_later_echoes_hides_until_the_next_break() {
+    let mut window = Window::at(40, "$ ");
+    window.press('(');
+    window.screen(&["$ ()"], (0, 3), Some(1));
+    window.type_text("ab");
+    window.draws(0, "ab");
+    window.screen(&["$ (a)"], (0, 4), Some(2));
+    window.draws_nothing();
+    window.key(BareKey::End);
+    window.screen(&["$ (a)"], (0, 5), Some(4));
+    window.type_text("xy");
+    window.screen(&["$ (a)x"], (0, 6), Some(5));
+    window.draws(0, "y");
+}
+
+// The handled count.
+
+#[test]
+fn an_ignored_key_is_forgotten_and_hides_until_the_next_echo() {
+    let mut window = Window::echoed(40, "ab");
+    window.type_text("cd");
+    window.draws(0, "cd");
+    window.line("$ ab", Some(3));
+    window.draws_nothing();
+    window.press('e');
+    window.draws_nothing();
+    window.line("$ abd", Some(4));
+    window.draws(0, "e");
+}
+
+/// The count of the first `e` comes before its echo, which then looks like that of the second.
+#[test]
+fn a_late_echo_of_an_ignored_key_proves_nothing() {
+    let mut window = Window::at(40, "$ ");
+    window.type_text("sl");
+    window.line("$ sl", Some(2));
+    window.press('e');
+    window.line("$ sl", Some(3));
+    window.type_text("ep");
+    window.line("$ sle", Some(3));
+    window.draws_nothing();
+}
+
+#[test]
+fn an_echo_that_can_begin_with_older_text_proves_nothing() {
+    let mut window = Window::at(40, "$ ");
+    window.send(ClientToServerMsg::Paste("b".to_owned()));
+    window.type_text("bbx");
+    // The pasted `b` and one more, not the two typed ones.
+    window.line("$ bb", Some(1));
+    window.draws_nothing();
+}
+
+#[test]
+fn handled_text_that_fits_nowhere_is_forgotten() {
+    let mut window = Window::echoed(40, "ab");
+    window.type_text("cd");
+    window.line("menu", Some(3));
+    window.draws_nothing();
+    window.line("menud", Some(4));
+    window.press('e');
+    window.draws(0, "e");
+}
+
+#[test]
+fn a_hidden_cursor_changes_nothing() {
+    let mut window = Window::echoed(40, "ab");
+    window.press('c');
+    window.hidden(&["loading"], None);
+    window.draws(0, "c");
+    window.line("$ ab", None);
+    window.draws(0, "c");
+}
+
+#[test]
+fn a_count_that_arrives_with_a_hidden_cursor_covers_later_frames() {
+    let mut window = Window::echoed(40, "ab");
+    window.press('c');
+    window.hidden(&["$ ab"], Some(3));
+    window.draws(0, "c");
+    window.line("$ ab", None);
+    window.draws_nothing();
+}
+
+#[test]
+fn only_key_text_and_paste_take_a_number() {
+    let mut window = Window::echoed(40, "ab");
+    window.send(ClientToServerMsg::RequestRepaint);
+    window.send(ClientToServerMsg::RenderFrameAck { seq: 9 });
+    window.press('c');
+    // Messages without a number do not end the run either.
+    window.draws(0, "c");
+    window.line("$ ab", Some(2));
+    window.draws(0, "c");
+    window.send(ClientToServerMsg::Text("x".to_owned()));
+    window.send(ClientToServerMsg::Paste("y".to_owned()));
+    window.line("$ abcxy", Some(5));
+    window.press('d');
+    window.line("$ abcxyd", Some(6));
+    window.type_text("ef");
+    window.line("$ abcxyd", Some(6));
+    window.draws(0, "ef");
+    window.line("$ abcxyd", Some(7));
+    window.draws_nothing();
+}
+
+// Prompts that do not echo.
+
+#[test]
+fn nothing_is_drawn_at_a_silent_prompt() {
+    let mut window = Window::at(40, "Password: ");
+    for count in 1..=6 {
+        window.press('s');
+        window.draws_nothing();
+        window.line("Password: ", Some(count));
+        window.draws_nothing();
+    }
+}
+
+#[test]
+fn nothing_is_drawn_at_a_masked_prompt() {
+    let mut window = Window::at(40, "Password: ");
+    let mut line = "Password: ".to_owned();
+    for (index, typed) in "a*b**c".chars().enumerate() {
+        window.press(typed);
+        window.press('*');
+        window.draws_nothing();
+        line.push('*');
+        window.line(&line, Some(2 * index as u64 + 1));
+        window.draws_nothing();
+        line.push('*');
+        window.line(&line, Some(2 * index as u64 + 2));
+        window.draws_nothing();
+    }
+}
+
+#[test]
+fn a_prompt_with_letters_of_a_password_typed_ahead_proves_nothing() {
+    let mut window = Window::echoed(40, "su");
+    window.key(BareKey::Enter);
+    window.screen(&["$ su", ""], (1, 0), Some(3));
+    window.type_text("d: ");
+    window.screen(&["$ su", "Password: "], (1, 10), Some(3));
+    window.draws_nothing();
+    window.press('x');
+    window.draws_nothing();
+}
+
+/// The program echoes the end of the command only after the server has handled it. The
+/// password typed ahead starts with the same letter. The terminal does not echo the password.
+#[test]
+fn a_late_echo_of_the_command_does_not_prove_a_password_typed_ahead() {
+    let mut window = Window::echoed(40, "sudo l");
+    window.press('s');
+    window.line("$ sudo l", Some(7));
+    window.key(BareKey::Enter);
+    window.type_text("secret");
+    window.line("$ sudo ls", Some(7));
+    window.draws_nothing();
+    window.screen(&["$ sudo ls", "Password: "], (1, 10), Some(8));
+    window.draws_nothing();
+}
+
+#[test]
+fn a_late_echo_without_any_count_does_not_prove_either() {
+    let mut window = Window::echoed(40, "sudo l");
+    window.press('s');
+    window.key(BareKey::Enter);
+    window.type_text("secret");
+    window.line("$ sudo ls", None);
+    window.draws_nothing();
+}
+
+#[test]
+fn a_late_echo_after_a_deletion_is_recognized() {
+    let mut window = Window::echoed(40, "sudo l");
+    window.type_text("xs");
+    window.line("$ sudo l", Some(8));
+    window.erase(2);
+    window.press('s');
+    window.key(BareKey::Enter);
+    window.type_text("secret");
+    window.line("$ sudo l", Some(11));
+    window.line("$ sudo ls", Some(11));
+    window.draws_nothing();
+}
+
+/// The blank before the late `s` belongs to the prompt. It must not count as the blank typed
+/// before the password, which would make the two look like new text.
+#[test]
+fn the_blank_of_a_prompt_does_not_tell_a_late_echo_from_new_text() {
+    let mut window = Window::at(40, "$ ");
+    window.press('s');
+    window.line("$ ", Some(1));
+    window.key(BareKey::Enter);
+    window.type_text(" secret");
+    window.line("$ s", Some(2));
+    window.draws_nothing();
+}
+
+#[test]
+fn a_late_echo_of_pasted_text_proves_nothing() {
+    for paste in [ClientToServerMsg::Paste, ClientToServerMsg::Text] {
+        let mut window = Window::at(40, "$ ");
+        window.send(paste("ls".to_owned()));
+        window.type_text("sx");
+        window.line("$ l", Some(1));
+        window.line("$ ls", Some(1));
+        window.draws_nothing();
+    }
+}
+
+#[test]
+fn a_repeated_command_proves_once_it_differs() {
+    let mut window = Window::at(40, "$ ");
+    window.type_text("ls");
+    window.key(BareKey::Enter);
+    window.type_text("lsx -a");
+    window.screen(&["$ ls", "$ "], (1, 2), Some(3));
+    window.screen(&["$ ls", "$ l"], (1, 3), Some(4));
+    window.draws_nothing();
+    window.screen(&["$ ls", "$ ls"], (1, 4), Some(5));
+    window.draws_nothing();
+    window.screen(&["$ ls", "$ lsx"], (1, 5), Some(6));
+    window.draws(0, " -a");
+}
+
+#[test]
+fn the_mouse_ends_the_run_without_taking_a_number() {
+    let press = MouseEvent::new_left_press_event(Position::new(1, 1));
+    let motion = MouseEvent::new_buttonless_motion(Position::new(1, 1));
+    for event in [press, motion] {
+        let messages = [
+            ClientToServerMsg::PaneMouse(PaneMouse {
+                epoch: 0,
+                revision: 0,
+                token: 0,
+                dx: 0,
+                dy: 0,
+                event,
+            }),
+            ClientToServerMsg::Action {
+                action: Action::MouseEvent { event },
+                terminal_id: None,
+                client_id: None,
+                is_cli_client: false,
+            },
+        ];
+        for message in messages {
+            let mut window = Window::echoed(40, "ab");
+            window.press('c');
+            window.send(message);
+            window.type_text("xy");
+            window.draws_nothing();
+            window.line("$ abc", Some(3));
+            window.draws_nothing();
+            window.line("$ abcx", Some(4));
+            window.draws(0, "y");
+            window.line("$ abcx", Some(5));
+            window.draws_nothing();
+        }
+    }
+}
+
+// The right edge and other limits.
+
+#[test]
+fn text_stops_at_the_right_edge() {
+    let mut window = Window::echoed(8, "ab");
+    window.type_text("cdefgh");
+    assert_eq!(
+        window
+            .predictor
+            .prediction()
+            .map(|it| (it.text, it.cursor_column)),
+        Some(("cdef".to_owned(), 7))
+    );
+}
+
+#[test]
+fn text_stops_before_a_border() {
+    let mut window = Window::new(20);
+    window.screen(&["│ >       │"], (0, 4), Some(0));
+    window.press('a');
+    window.screen(&["│ > a     │"], (0, 5), Some(1));
+    window.type_text("bcdefghi");
+    assert_eq!(
+        window
+            .predictor
+            .prediction()
+            .map(|it| (it.text, it.cursor_column)),
+        Some(("bcdef".to_owned(), 9))
+    );
+}
+
+#[test]
+fn columns_are_those_of_the_screen() {
+    let mut window = Window::new(20);
+    window.columns = 10..18;
+    window.screen(&["left      $ "], (0, 12), Some(0));
+    window.press('a');
+    window.screen(&["left      $ a"], (0, 13), Some(1));
+    window.type_text("bcdefgh");
+    let prediction = window.predictor.prediction().expect("a prediction");
+    assert_eq!(prediction.column, 13);
+    assert_eq!(prediction.text, "bcdef");
+    assert_eq!(prediction.cursor_column, 17);
+}
+
+#[test]
+fn a_character_in_the_last_column_leaves_nothing_to_draw() {
+    // On the first row.
+    let mut window = Window::echoed(8, "abcd");
+    window.type_text("ef");
+    window.draws(0, "ef");
+    window.hidden(&["$ abcdef"], Some(window.sent));
+    window.draws_nothing();
+
+    // After a wrap.
+    let mut window = Window::echoed(8, "abcd");
+    window.type_text("efghijkl");
+    window.screen(&["$ abcdef", "ghijkl"], (1, 6), Some(window.sent));
+    window.type_text("mn");
+    window.draws(0, "mn");
+    window.hidden(&["$ abcdef", "ghijklmn"], Some(window.sent));
+    window.draws_nothing();
+
+    // Two rows in one frame, the second filled by spaces.
+    let mut window = Window::echoed(8, "abcd");
+    window.type_text("ef");
+    window.type_text(&" ".repeat(8));
+    window.draws(0, "ef");
+    window.hidden(&["$ abcdef"], None);
+    window.draws_nothing();
+}
+
+#[test]
+fn a_hidden_cursor_before_the_last_character_keeps_the_prediction() {
+    let mut window = Window::echoed(8, "abcd");
+    window.type_text("ef");
+    window.hidden(&["$ abcde"], None);
+    window.draws(0, "ef");
+}
+
+// Speed.
+
+#[test]
+fn predictions_follow_the_measured_latency() {
+    let mut window = Window::at(200, "$ ");
+    let mut line = "$ ".to_owned();
+    let letters = "abcdefghijklmnopqrstuvwxyz".chars().cycle();
+    // Slow, then fast enough to drop the underline and later the text, then slow again.
+    let latencies = [120, 100, 0, 0, 660]
+        .into_iter()
+        .chain([0; 16])
+        .chain([500; 3]);
+    let mut smoothed: Option<f64> = None;
+    let mut shows = true;
+    let mut underlines = true;
+    let mut seen = BTreeSet::new();
+    for (latency, typed) in latencies.zip(letters) {
+        window.press(typed);
+        line.push(typed);
+        window.now += Duration::from_millis(latency);
+        let handled = window.sent;
+        window.paint_now(Some(handled), |painter| {
+            painter.text(0, 0, &line);
+            painter.cursor(0, line.len(), CursorShape::Block);
+        });
+        let value = smoothed.map_or(latency as f64, |old| (old * 7.0 + latency as f64) / 8.0);
+        smoothed = Some(value);
+        shows = value > 60.0 || (shows && value > 40.0);
+        underlines = value > 160.0 || (underlines && value > 100.0);
+        seen.insert((shows, underlines));
+        // A pending character makes the decision visible.
+        window.press('#');
+        assert_eq!(
+            window.predictor.prediction().map(|it| it.underline),
+            shows.then_some(underlines),
+            "at {value} ms"
+        );
+        window.erase(1);
+    }
+    assert_eq!(seen.len(), 3, "each state is reached: {seen:?}");
+}
+
+#[test]
+fn a_link_counts_as_slow_until_the_first_measurement() {
+    let speed = Speed::default();
+    assert!(speed.show && speed.underline);
+
+    for (milliseconds, show, underline) in [
+        (30, false, false),
+        (40, false, false),
+        // Between two thresholds the state stays as it was, which is slow at first.
+        (41, true, false),
+        (61, true, false),
+        (100, true, false),
+        (101, true, true),
+        (161, true, true),
+    ] {
+        let mut speed = Speed::default();
+        speed.record(Duration::from_millis(milliseconds));
+        assert_eq!((speed.show, speed.underline), (show, underline));
+    }
+
+    let mut fast = Speed::default();
+    fast.record(Duration::from_millis(20));
+    // 20 -> 60 ms does not show yet, and 160 ms is not underlined yet.
+    fast.record(Duration::from_millis(340));
+    assert_eq!((fast.show, fast.underline), (false, false));
+    fast.record(Duration::from_millis(68));
+    assert_eq!((fast.show, fast.underline), (true, false));
+    fast.record(Duration::from_millis(853));
+    assert_eq!((fast.show, fast.underline), (true, false));
+    fast.record(Duration::from_millis(168));
+    assert_eq!((fast.show, fast.underline), (true, true));
+}

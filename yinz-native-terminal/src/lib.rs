@@ -17,6 +17,7 @@ pub mod input {
     pub mod composition;
     pub mod keyboard;
     pub mod links;
+    pub mod prediction;
 }
 pub mod render;
 pub mod text;

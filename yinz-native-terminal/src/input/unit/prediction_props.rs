@@ -1,0 +1,412 @@
+//! Random typing against a small simulated program.
+
+use hegel::generators;
+
+use super::*;
+use crate::emulation::screen_buffer::CursorShape;
+use crate::emulation::terminal::TerminalState;
+use crate::testing::painter::Painter;
+
+const ROWS: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// Continue at the left edge, with the cursor already on the next row.
+    Hard,
+    /// The terminal's own echo: the cursor hides while the last column is full.
+    Terminal,
+    /// Move whole words to the next row, behind an indent, and swallow the space before them.
+    Words { indent: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Echo {
+    Plain,
+    Silent,
+    Masked,
+}
+
+struct Shown {
+    lines: Vec<Vec<char>>,
+    /// `None` while the cursor is hidden.
+    cursor: Option<(usize, usize)>,
+}
+
+fn lay_out(prompt: &str, text: &[char], cols: usize, layout: Layout) -> Shown {
+    let mut lines: Vec<Vec<char>> = vec![prompt.chars().collect()];
+    match layout {
+        Layout::Hard | Layout::Terminal => {
+            for typed in text {
+                if lines[lines.len() - 1].len() == cols {
+                    lines.push(Vec::new());
+                }
+                lines.last_mut().expect("a line").push(*typed);
+            }
+        },
+        Layout::Words { indent } => {
+            for piece in text.split_inclusive(|typed| *typed == ' ') {
+                let word = piece.iter().take_while(|typed| **typed != ' ').count();
+                let used = lines[lines.len() - 1].len();
+                if used + word > cols && word > 0 && used > indent {
+                    lines.push(vec![' '; indent]);
+                }
+                for typed in piece {
+                    if lines[lines.len() - 1].len() == cols {
+                        if *typed == ' ' {
+                            continue;
+                        }
+                        lines.push(vec![' '; indent]);
+                    }
+                    lines.last_mut().expect("a line").push(*typed);
+                }
+            }
+        },
+    }
+    let (row, column) = (lines.len() - 1, lines[lines.len() - 1].len());
+    let cursor = match layout {
+        _ if column < cols => Some((row, column)),
+        Layout::Hard => {
+            lines.push(Vec::new());
+            Some((row + 1, 0))
+        },
+        Layout::Terminal => None,
+        // An editor keeps a block cursor on the last cell or moves it to the next row.
+        Layout::Words { indent } => {
+            lines.push(vec![' '; indent]);
+            Some((row + 1, indent))
+        },
+    };
+    Shown { lines, cursor }
+}
+
+/// A program behind a link. Input travels to the server, then to the program.
+struct Session {
+    predictor: Predictor,
+    state: TerminalState,
+    now: Instant,
+    cols: usize,
+    layout: Layout,
+    echo: Echo,
+    prompt: String,
+    /// Blank rows above the input line.
+    top: usize,
+    /// The typed text after each message.
+    texts: Vec<Vec<char>>,
+    handled: usize,
+    echoed: usize,
+    /// What happened, printed when a test fails.
+    log: Vec<String>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{:?} {:?}\n{}", self.layout, self.echo, self.log.join("\n"));
+        }
+    }
+}
+
+impl Session {
+    fn new(cols: usize, layout: Layout, echo: Echo, prompt: &str) -> Self {
+        let mut session = Self {
+            predictor: Predictor::default(),
+            state: TerminalState::new(ROWS, cols),
+            now: Instant::now(),
+            cols,
+            layout,
+            echo,
+            prompt: prompt.to_owned(),
+            top: 0,
+            texts: vec![Vec::new()],
+            handled: 0,
+            echoed: 0,
+            log: Vec::new(),
+        };
+        session.frame();
+        session
+    }
+
+    fn typed(&self) -> &[char] {
+        &self.texts[self.texts.len() - 1]
+    }
+
+    fn key(&mut self, bare_key: BareKey) {
+        self.predictor.sent(
+            &ClientToServerMsg::Key {
+                key: KeyWithModifier::new(bare_key),
+                raw_bytes: Vec::new(),
+                is_kitty_keyboard_protocol: false,
+            },
+            self.now,
+        );
+        self.log.push(format!("key {bare_key:?}"));
+        let mut text = self.typed().to_vec();
+        match bare_key {
+            BareKey::Char(typed) => text.push(typed),
+            BareKey::Backspace => {
+                text.pop();
+            },
+            _ => {},
+        }
+        self.texts.push(text);
+    }
+
+    fn sent(&self) -> usize {
+        self.texts.len() - 1
+    }
+
+    fn visible_text(&self) -> Vec<char> {
+        let text = &self.texts[self.echoed];
+        match self.echo {
+            Echo::Plain => text.clone(),
+            Echo::Silent => Vec::new(),
+            Echo::Masked => vec!['*'; text.len()],
+        }
+    }
+
+    /// Show the program's current state in a frame. Returns whether its cursor is visible.
+    fn frame(&mut self) -> bool {
+        let shown = lay_out(&self.prompt, &self.visible_text(), self.cols, self.layout);
+        self.show(&shown, self.top)
+    }
+
+    fn show(&mut self, shown: &Shown, top: usize) -> bool {
+        Painter::apply(&mut self.state, |painter| {
+            painter.full_repaint();
+            for (row, line) in shown.lines.iter().enumerate() {
+                if !line.is_empty() {
+                    painter.text(top + row, 0, &line.iter().collect::<String>());
+                }
+            }
+            match shown.cursor {
+                Some((row, column)) => painter.cursor(top + row, column, CursorShape::Block),
+                None => painter.hidden_cursor(0, 0),
+            }
+        });
+        self.predictor.frame(
+            self.state.screen(),
+            0..self.cols,
+            Some(self.handled as u64),
+            self.now,
+        );
+        let lines: Vec<String> = shown
+            .lines
+            .iter()
+            .map(|line| line.iter().collect())
+            .collect();
+        self.log.push(format!(
+            "frame {lines:?} cursor {:?}, handled {}, then {:?}",
+            shown.cursor,
+            self.handled,
+            self.predictor.prediction().map(|it| (it.cover, it.text)),
+        ));
+        shown.cursor.is_some()
+    }
+
+    /// Let time pass and some input arrive. The count and the echo advance on their own, so
+    /// either can come first, and steps without a frame stand for coalesced and lost ones.
+    fn advance(&mut self, tc: &hegel::TestCase) {
+        self.now += Duration::from_millis(100);
+        self.handled = tc.draw(
+            generators::integers::<usize>()
+                .min_value(self.handled)
+                .max_value(self.sent()),
+        );
+        self.echoed = tc.draw(
+            generators::integers::<usize>()
+                .min_value(self.echoed)
+                .max_value(self.sent()),
+        );
+    }
+
+    fn finish(&mut self) {
+        self.now += Duration::from_millis(100);
+        self.handled = self.sent();
+        self.echoed = self.sent();
+    }
+}
+
+fn draw_key(tc: &hegel::TestCase, alphabet: &str) -> BareKey {
+    // One key in eight is a Backspace.
+    if tc.draw(generators::integers::<u8>().max_value(7)) == 7 {
+        BareKey::Backspace
+    } else {
+        BareKey::Char(tc.draw(generators::sampled_from(
+            alphabet.chars().collect::<Vec<_>>(),
+        )))
+    }
+}
+
+fn draw_layout(tc: &hegel::TestCase) -> Layout {
+    tc.draw(generators::sampled_from(vec![
+        Layout::Hard,
+        Layout::Terminal,
+        Layout::Words { indent: 0 },
+        Layout::Words { indent: 2 },
+    ]))
+}
+
+fn draw_steps(tc: &hegel::TestCase, max: usize) -> usize {
+    tc.draw(generators::integers::<usize>().min_value(1).max_value(max))
+}
+
+#[hegel::test(test_cases = 500)]
+fn silent_and_masked_prompts_never_yield_a_prediction(tc: hegel::TestCase) {
+    let echo = tc.draw(generators::sampled_from(vec![Echo::Silent, Echo::Masked]));
+    let layout = draw_layout(&tc);
+    let mut session = Session::new(16, layout, echo, "pass: ");
+    for _ in 0..draw_steps(&tc, 40) {
+        let key = draw_key(&tc, "ab* ");
+        session.key(key);
+        assert_eq!(session.predictor.prediction(), None);
+        session.advance(&tc);
+        if tc.draw(generators::booleans()) {
+            session.top = tc.draw(generators::integers::<usize>().max_value(2));
+            session.frame();
+            assert_eq!(session.predictor.prediction(), None);
+        }
+    }
+}
+
+/// Once a frame shows the result of everything typed, nothing is left, whether or not the
+/// server's count has caught up.
+#[hegel::test(test_cases = 500)]
+fn nothing_is_left_once_everything_is_shown(tc: hegel::TestCase) {
+    let layout = draw_layout(&tc);
+    let mut session = Session::new(12, layout, Echo::Plain, "$ ");
+    for _ in 0..draw_steps(&tc, 40) {
+        let key = draw_key(&tc, "abcde ");
+        session.key(key);
+        session.advance(&tc);
+        if tc.draw(generators::booleans()) {
+            session.top = tc.draw(generators::integers::<usize>().max_value(2));
+            session.frame();
+            if session.texts[session.echoed] == session.typed() {
+                assert_eq!(session.predictor.prediction(), None);
+            }
+        }
+    }
+    session.finish();
+    session.frame();
+    assert_eq!(session.predictor.prediction(), None);
+}
+
+/// The words are distinct, because repeated ones can rarely be confused around a wrap.
+#[hegel::test(test_cases = 500)]
+fn drawn_text_is_what_was_typed_next(tc: hegel::TestCase) {
+    let layout = draw_layout(&tc);
+    let mut session = Session::new(14, layout, Echo::Plain, "$ ");
+    let mut words = vec![
+        "the", "quick", "brown", "fox", "jumps", "over", "lazy", "dogs", "while", "cats", "sleep",
+    ];
+    let mut shown = Vec::new();
+    for _ in 0..draw_steps(&tc, 7) {
+        let word =
+            words.remove(tc.draw(generators::integers::<usize>().max_value(words.len() - 1)));
+        for typed in word.chars().chain([' ']) {
+            session.key(BareKey::Char(typed));
+            check_drawn(&session, &shown);
+            session.advance(&tc);
+            if tc.draw(generators::booleans()) && session.frame() {
+                shown = session.visible_text();
+            }
+            check_drawn(&session, &shown);
+        }
+    }
+}
+
+#[track_caller]
+fn check_drawn(session: &Session, shown: &[char]) {
+    let Some(prediction) = session.predictor.prediction() else {
+        return;
+    };
+    let typed = session.typed();
+    let kept = common_prefix(shown, typed);
+    let rest: String = typed[kept..].iter().collect();
+    assert_eq!(prediction.cover, shown.len() - kept);
+    assert!(
+        rest.starts_with(&prediction.text),
+        "drew {:?} where {rest:?} was typed",
+        prediction.text
+    );
+}
+
+/// Hiding is always safe, so the other tests would pass if nothing were ever drawn.
+#[test]
+fn most_text_is_drawn_at_once_on_a_slow_link() {
+    let text = "please move the parser into its own module and keep the old name as an alias, \
+                then run the tests for both crates and tell me which of them still fail ";
+    for layout in [
+        Layout::Hard,
+        Layout::Terminal,
+        Layout::Words { indent: 0 },
+        Layout::Words { indent: 2 },
+    ] {
+        let mut session = Session::new(40, layout, Echo::Plain, "> ");
+        let mut drawn = 0;
+        for typed in text.chars() {
+            session.key(BareKey::Char(typed));
+            let last = session.predictor.prediction();
+            drawn += usize::from(last.is_some_and(|it| it.text.ends_with(typed)));
+            // Ten characters a second, and three on their way.
+            session.now += Duration::from_millis(100);
+            session.echoed = session.sent().saturating_sub(3);
+            session.handled = session.echoed;
+            session.frame();
+        }
+        let share = 100 * drawn / text.len();
+        assert!(share >= 80, "{share}% with {layout:?}");
+    }
+}
+
+/// A password typed before its prompt appears, while the command's echo is still on its way
+/// and its count may have arrived. The terminal does not echo the password: letters that it
+/// does echo before a program turns echo off prove the run, as the module says. No letter
+/// repeats within a line, because repeated ones can rarely be confused.
+#[hegel::test(test_cases = 500)]
+fn a_password_typed_ahead_is_never_drawn(tc: hegel::TestCase) {
+    let mut session = Session::new(40, Layout::Hard, Echo::Plain, "$ ");
+    let command = draw_line(&tc);
+    let password = draw_line(&tc);
+    for typed in &command {
+        session.key(BareKey::Char(*typed));
+        session.advance(&tc);
+        if tc.draw(generators::booleans()) {
+            session.frame();
+        }
+    }
+    session.key(BareKey::Enter);
+    assert_eq!(session.predictor.prediction(), None);
+    for typed in &password {
+        session.key(BareKey::Char(*typed));
+        assert_eq!(session.predictor.prediction(), None);
+        session.advance(&tc);
+        if tc.draw(generators::booleans()) {
+            let line = |text: &[char]| "$ ".chars().chain(text.iter().copied()).collect();
+            let shown = if session.echoed <= command.len() {
+                let line: Vec<char> = line(&command[..session.echoed]);
+                Shown {
+                    cursor: Some((0, line.len())),
+                    lines: vec![line],
+                }
+            } else {
+                let prompt: Vec<char> = "Password: ".chars().collect();
+                Shown {
+                    cursor: Some((1, prompt.len())),
+                    lines: vec![line(&command), prompt],
+                }
+            };
+            session.show(&shown, 0);
+            assert_eq!(session.predictor.prediction(), None);
+        }
+    }
+}
+
+fn draw_line(tc: &hegel::TestCase) -> Vec<char> {
+    let mut letters: Vec<char> = "abcdef ".chars().collect();
+    (0..draw_steps(tc, 6))
+        .map(|_| {
+            letters.remove(tc.draw(generators::integers::<usize>().max_value(letters.len() - 1)))
+        })
+        .collect()
+}

@@ -64,6 +64,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 fontdb = { version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }
 
 [dev-dependencies]
+hegeltest = "0.29.3"
 nix = { workspace = true, features = ["resource"] }
 tempfile = { workspace = true }
 # Production round trips only: Grid -> serialize_native -> ScreenBuffer. Kept out of normal

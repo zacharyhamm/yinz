@@ -7485,6 +7485,7 @@ dependencies = [
  "glow",
  "glutin",
  "glutin-winit",
+ "hegeltest",
  "interprocess",
  "libc",
  "libloading",
