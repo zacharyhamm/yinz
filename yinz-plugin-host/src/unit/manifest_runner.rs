@@ -2343,6 +2343,120 @@ fn input_layer_of_one_crashed_client_leaves_the_others() {
     );
 }
 
+/// Handles layer reports and process checks as the plugin thread does, until `done`.
+fn run_layer_checks(
+    test: &mut TestBridge,
+    id: PluginId,
+    mut done: impl FnMut(&TestBridge, Option<&PluginInstruction>) -> bool,
+) {
+    let instructions = test.receiver::<PluginInstruction>();
+    while !done(test, None) {
+        let (instruction, _) = instructions
+            .recv_timeout(rv::default_timeout())
+            .expect("another layer report or check");
+        let finished = done(test, Some(&instruction));
+        match instruction {
+            PluginInstruction::InputLayerHeld {
+                plugin_id,
+                instance_id,
+                client_id,
+                held,
+            } => test
+                .bridge
+                .input_layer_held(plugin_id, instance_id, client_id, held),
+            PluginInstruction::CheckHeldCall {
+                plugin_id,
+                instance_id,
+            } => test.bridge.check_held_call(plugin_id, instance_id),
+            PluginInstruction::PluginFailed {
+                generation,
+                instance_id,
+                error,
+                failed_to_load: false,
+                ..
+            } => test
+                .bridge
+                .plugin_failed(id, None, generation, instance_id, error, false)
+                .unwrap(),
+            _ => {},
+        }
+        if finished {
+            return;
+        }
+    }
+}
+
+/// Starts a plugin that sets a layer while it loads, and gives the bridge the report of it, which
+/// loading leaves unhandled here.
+fn start_with_layer(test: &mut TestBridge, root: &Path) -> (PluginId, PluginInstanceId) {
+    let id = start(test, shared(root, true));
+    let instance = test.instance_id(id, FIRST);
+    test.bridge.input_layer_held(id, instance, FIRST, true);
+    (id, instance)
+}
+
+#[test]
+fn input_layer_is_removed_when_its_idle_plugin_dies() {
+    let (_dir, root) = fixture("layer", LAYER_GRANTS);
+    let mut test = TestBridge::new();
+    let log = serve_layers(&test);
+    let (id, instance) = start_with_layer(&mut test, &root);
+    let generation = set_generation(&wait_for_layers(&log, 1)[0]);
+    // A live plugin passes its checks and keeps the layer.
+    let mut checks = 0;
+    run_layer_checks(&mut test, id, |_, instruction| {
+        assert!(!matches!(
+            instruction,
+            Some(PluginInstruction::PluginFailed { .. })
+        ));
+        checks += usize::from(matches!(
+            instruction,
+            Some(PluginInstruction::CheckHeldCall { .. })
+        ));
+        checks == 2
+    });
+    assert_eq!(log.lock().len(), 1);
+
+    let pid = calls(&root)
+        .lines()
+        .find_map(|line| line.strip_prefix("pid ")?.parse().ok())
+        .unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+
+    // Nothing calls the plugin again.
+    run_layer_checks(&mut test, id, |_, instruction| {
+        matches!(instruction, Some(PluginInstruction::PluginFailed { .. }))
+    });
+    test.wait_for_executor(id);
+    assert_eq!(wait_for_layers(&log, 2)[1..], [Layer::Removed(generation)]);
+    assert_eq!(status(&mut test, id).state, PluginState::Failed);
+    test.bridge.release_plugin_instance_pipes(id, instance);
+    assert!(test.bridge.layer_holders.is_empty() && test.bridge.call_checks.is_empty());
+}
+
+#[test]
+fn input_layer_checks_stop_when_no_client_has_a_layer() {
+    let (_dir, root) = fixture("layer", LAYER_GRANTS);
+    let mut test = TestBridge::new();
+    let _log = serve_layers(&test);
+    let (id, instance) = start_with_layer(&mut test, &root);
+    let owner = (id, instance);
+    let second = ClientId::new(2);
+    test.bridge.add_client(second).unwrap();
+    test.bridge.input_layer_held(id, instance, second, true);
+    // One client's layer goes, and the other's still needs the checks.
+    test.bridge.input_layer_held(id, instance, FIRST, false);
+    assert!(test.bridge.layer_holders.contains_key(&owner));
+    test.bridge.remove_client(second);
+    assert!(test.bridge.layer_holders.is_empty());
+    // The check under way finds nothing to check, and asks for no other.
+    run_layer_checks(&mut test, id, |test, _| test.bridge.call_checks.is_empty());
+}
+
 const TWO: &str = "workers \"first\" \"second\"";
 
 fn registry(test: &TestBridge) -> Arc<Workers> {

@@ -524,9 +524,10 @@ addressed to a worker generation reach only that worker. The host drops stale
 ones.
 
 **Decision**: the host checks an idle worker's process about every 100 ms. It checks an idle
-parent only while that parent holds a [command call](PLUGINS.md#call-a-command-and-read-its-reply),
-about every 250 ms. A parent that has exited then counts as crashed, and its caller is told that
-it stopped. At any other time the host notices the exit at its next operation.
+parent only while that parent holds a [command call](PLUGINS.md#call-a-command-and-read-its-reply)
+or a [key layer](PLUGIN_SDK.md#key-layers), about every 250 ms. A parent that has exited then
+counts as crashed: its caller is told that it stopped, and its layers are removed. At any other
+time the host notices the exit at its next operation.
 
 **Decision**: worker names come from the manifest `workers` list for manifest
 plugins (#420). Each manifest list has at most 16 distinct names of 1–128 UTF-8

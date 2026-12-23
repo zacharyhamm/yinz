@@ -289,6 +289,14 @@ impl TestBridge {
                 } => self
                     .bridge
                     .reply_to_call(plugin_id, instance_id, &call, result),
+                PluginInstruction::InputLayerHeld {
+                    plugin_id,
+                    instance_id,
+                    client_id,
+                    held,
+                } => self
+                    .bridge
+                    .input_layer_held(plugin_id, instance_id, client_id, held),
                 PluginInstruction::CheckHeldCall {
                     plugin_id,
                     instance_id,

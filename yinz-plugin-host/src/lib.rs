@@ -1881,6 +1881,12 @@ pub fn plugin_thread_main(
                 name,
                 payload,
             } => plugin_bridge.call_command(caller, name, payload, shutdown_send.clone())?,
+            PluginInstruction::InputLayerHeld {
+                plugin_id,
+                instance_id,
+                client_id,
+                held,
+            } => plugin_bridge.input_layer_held(plugin_id, instance_id, client_id, held),
             PluginInstruction::CheckHeldCall {
                 plugin_id,
                 instance_id,

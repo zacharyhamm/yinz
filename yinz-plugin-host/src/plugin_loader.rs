@@ -759,6 +759,7 @@ impl PluginLoader {
         env.permissions_requested = parent.permissions_requested.clone();
         env.resolved_source_path = parent.resolved_source_path.clone();
         env.workers = parent.workers.clone();
+        env.input_layer_order = parent.input_layer_order.clone();
         env
     }
 
@@ -851,6 +852,7 @@ impl PluginLoader {
             subscriptions: Arc::new(Mutex::new(HashSet::new())),
             keybinds: self.keybinds.clone(),
             intercepting_key_presses: false,
+            input_layer_order: Default::default(),
         }
     }
 

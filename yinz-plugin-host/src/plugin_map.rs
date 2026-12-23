@@ -1208,6 +1208,9 @@ pub struct PluginEnv {
     pub subscriptions: Arc<Mutex<Subscriptions>>,
     pub keybinds: Keybinds,
     pub intercepting_key_presses: bool,
+    /// Held while a key layer change is sent to the server and the plugin thread, so that both
+    /// see the changes of an instance and its workers in the same order.
+    pub(crate) input_layer_order: Arc<Mutex<()>>,
 }
 
 impl PluginEnv {

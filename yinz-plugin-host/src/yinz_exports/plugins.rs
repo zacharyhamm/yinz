@@ -563,6 +563,9 @@ pub(super) fn rebind_keys_guarded(
 ///
 /// A worker acts under its parent's generation, so that both hold one layer and disposing the
 /// parent removes it. Without an answer from the server the outcome is unknown.
+///
+/// The plugin thread hears of the change too: while there is a layer it checks that this plugin
+/// is still running, since the layer can swallow keys without calling the plugin.
 pub(super) fn set_input_layer(env: &PluginEnv, layer: Option<InputLayer>) -> Result<TypedReply> {
     if let Some(layer) = &layer {
         validate_input_layer(layer)?;
@@ -572,19 +575,43 @@ pub(super) fn set_input_layer(env: &PluginEnv, layer: Option<InputLayer>) -> Res
         None => env.generation,
     }
     .context("this plugin has no running instance to own a key layer")?;
+    let report_held = |held| {
+        env.senders
+            .send_to_plugin(PluginInstruction::InputLayerHeld {
+                plugin_id: env.plugin_id,
+                instance_id: env.instance_id,
+                client_id: env.client_id,
+                held,
+            })
+            .context("reporting a key layer change")
+    };
     let (reply, receiver) = crossbeam::channel::bounded(1);
-    env.senders
-        .send_to_server(ServerInstruction::SetInputLayer {
-            generation,
-            client_id: Some(env.client_id),
-            layer,
-            reply: Some(reply),
-        })
-        .context("requesting a key layer change")?;
-    receiver
+    {
+        // The lock guards no data, so a poisoned one is as good.
+        let _order = env
+            .input_layer_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Reported first, so that the plugin thread hears of the layer before it hears that the
+        // client left.
+        report_held(layer.is_some())?;
+        env.senders
+            .send_to_server(ServerInstruction::SetInputLayer {
+                generation,
+                client_id: Some(env.client_id),
+                layer,
+                reply: Some(reply),
+            })
+            .context("requesting a key layer change")?;
+    }
+    let outcome = receiver
         .recv_timeout(std::time::Duration::from_secs(30))
-        .context("the server did not confirm the key layer change")?
-        .map_err(|reason| anyhow!("the key layer was refused: {reason}"))?;
+        .context("the server did not confirm the key layer change")?;
+    if let Err(reason) = outcome {
+        // Only a client that has left is refused, and it has no layers.
+        report_held(false).non_fatal();
+        bail!("the key layer was refused: {reason}");
+    }
     Ok(TypedReply::Unit(()))
 }
 

@@ -81,7 +81,7 @@ pub(crate) enum EventOrPipeMessage {
     ),
 }
 
-/// How often a plugin that holds a command call is checked for having exited.
+/// How often a plugin that holds a command call or a key layer is checked for having exited.
 const HELD_CALL_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 struct AttachmentCache {
@@ -269,8 +269,11 @@ pub struct PluginBridge {
     server_session: crate::ServerSession,
     default_shell: Option<TerminalAction>,
     pending_pipes: PendingPipes,
-    /// Instances with a liveness check under way because they hold a command call.
+    /// Instances with a liveness check under way because they hold a command call or a key layer.
     call_checks: HashSet<(PluginId, PluginInstanceId)>,
+    /// Instances with a key layer, and the clients it is for. A layer can swallow keys without
+    /// calling its plugin, so only a check finds that the plugin is gone.
+    layer_holders: HashMap<(PluginId, PluginInstanceId), HashSet<ClientId>>,
     layout_dir: Option<PathBuf>,
     user_plugin_dir: Option<PathBuf>,
     pub(crate) site_plugin_dir: Option<PathBuf>,
@@ -485,6 +488,7 @@ impl PluginBridge {
             default_shell,
             pending_pipes: Default::default(),
             call_checks: Default::default(),
+            layer_holders: Default::default(),
             layout_dir,
             user_plugin_dir,
             site_plugin_dir: None,
@@ -3682,6 +3686,7 @@ impl PluginBridge {
             }
         }
         self.call_checks.remove(&(plugin, instance));
+        self.layer_holders.remove(&(plugin, instance));
         self.pending_pipes.retire(
             plugin,
             instance,
@@ -3727,12 +3732,37 @@ impl PluginBridge {
         self.finish_pipe_requests();
     }
 
-    /// While an instance holds a command call, look at its process on its own executor thread
-    /// every [`HELD_CALL_CHECK_INTERVAL`]. Nothing else notices a parent that exits between host
-    /// calls. A dead process takes the ordinary crash path, which retires the call. At most one
-    /// check per instance is outstanding: the finished job schedules the next one.
+    /// Records whether an instance has a key layer for `client`, and starts checking its process
+    /// when it has one.
+    pub(crate) fn input_layer_held(
+        &mut self,
+        plugin: PluginId,
+        instance: PluginInstanceId,
+        client: ClientId,
+        held: bool,
+    ) {
+        let owner = (plugin, instance);
+        if held {
+            self.layer_holders.entry(owner).or_default().insert(client);
+            if !self.call_checks.contains(&owner) {
+                self.check_held_call(plugin, instance);
+            }
+        } else if let Some(clients) = self.layer_holders.get_mut(&owner) {
+            clients.remove(&client);
+            if clients.is_empty() {
+                self.layer_holders.remove(&owner);
+            }
+        }
+    }
+
+    /// While an instance holds a command call or a key layer, look at its process on its own
+    /// executor thread every [`HELD_CALL_CHECK_INTERVAL`]. Nothing else notices a parent that
+    /// exits between host calls. A dead process takes the ordinary crash path, which retires the
+    /// call and removes the layer. At most one check per instance is outstanding: the finished job
+    /// schedules the next one.
     pub(crate) fn check_held_call(&mut self, plugin: PluginId, instance_id: PluginInstanceId) {
-        let scheduled = self.pending_pipes.holds_call(plugin, instance_id)
+        let scheduled = (self.pending_pipes.holds_call(plugin, instance_id)
+            || self.layer_holders.contains_key(&(plugin, instance_id)))
             && self.plugin_executor.execute_for_plugin_tagged(
                 plugin,
                 "check_held_call",

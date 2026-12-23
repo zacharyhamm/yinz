@@ -2029,6 +2029,10 @@ impl PluginBridge {
         }
         self.base_modes.remove(&client_id);
         self.keybinds.remove(&client_id);
+        self.layer_holders.retain(|_, clients| {
+            clients.remove(&client_id);
+            !clients.is_empty()
+        });
         {
             let mut map = self.plugin_map.lock().unwrap();
             map.prune_client_configuration(client_id);

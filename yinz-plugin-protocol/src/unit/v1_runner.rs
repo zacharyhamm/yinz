@@ -1046,6 +1046,7 @@ fn manifest(
                     writeln!(log, "{}", named_commands_outcome(reply))?;
                 }
                 if mode.starts_with("manifest-layer") {
+                    writeln!(log, "pid {}", std::process::id())?;
                     let layer = json!({"bindings":[
                         {"keys":[{"bare_key":{"Char":"j"},"key_modifiers":[]}],"actions":["NoOp"]}
                     ]});

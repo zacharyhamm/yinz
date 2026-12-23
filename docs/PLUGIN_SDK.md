@@ -394,8 +394,9 @@ second for a `KeybindPipe` handler before it reads the next key. A layer set ins
 the handler therefore applies to the next key, unless the handler takes longer.
 
 A layer ends when its plugin instance reloads, crashes or unloads, and when its
-client disconnects. Layers are not saved, so set them again after a restart. A
-worker shares its parent's layer.
+client disconnects. If the plugin's process dies while idle, the host notices and
+removes the layer, usually within about 250 ms. Layers are not saved, so set them
+again after a restart. A worker shares its parent's layer.
 
 ### Porting Scheme plugins
 

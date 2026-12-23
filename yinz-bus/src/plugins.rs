@@ -400,7 +400,15 @@ pub enum PluginInstruction {
         name: String,
         payload: Option<String>,
     },
-    /// Check that an instance is still running if it holds a command call. See
+    /// An instance is about to set (`held`) or remove its key layer for a client, or the server
+    /// refused to set one.
+    InputLayerHeld {
+        plugin_id: PluginId,
+        instance_id: PluginInstanceId,
+        client_id: ClientId,
+        held: bool,
+    },
+    /// Check that an instance is still running if it holds a command call or a key layer. See
     /// `PluginBridge::check_held_call`.
     CheckHeldCall {
         plugin_id: PluginId,

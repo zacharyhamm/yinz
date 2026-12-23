@@ -47,10 +47,17 @@ fn dispatch(
 ) -> (u64, Result<serde_json::Value, String>) {
     let (to_server, server) = channels::unbounded();
     env.senders.to_server = Some(SenderWithContext::new(to_server));
+    let (to_plugin, plugin) = channels::unbounded();
+    env.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
     let client = env.client_id;
     let PluginCommand::SetInputLayer { layer: expected } = command.clone() else {
         unreachable!()
     };
+    // The plugin thread hears of every change, and that a refused layer is not there.
+    let mut reports = vec![expected.is_some()];
+    if matches!(answer, Some(Err(_))) {
+        reports.push(false);
+    }
     let host = std::thread::spawn(move || {
         let (instruction, _) = server
             .recv_timeout(std::time::Duration::from_secs(30))
@@ -76,6 +83,16 @@ fn dispatch(
         &mut env,
         yinz_plugin_protocol::decode_command(wire).unwrap(),
     );
+    let reported: Vec<_> = plugin
+        .try_iter()
+        .map(|(instruction, _)| match instruction {
+            PluginInstruction::InputLayerHeld {
+                client_id, held, ..
+            } if client_id == client => held,
+            other => panic!("unexpected instruction {other:?}"),
+        })
+        .collect();
+    assert_eq!(reported, reports);
     (
         host.join().unwrap(),
         reply
