@@ -5632,39 +5632,42 @@ async function offlineRetryAfter(open) {
   await pauseClock(context, page);
   await idle(page);
   const n = () => fetchCount(page, '/api/agents');
-  const step = async (ms, expected, what) => {
-    await context.clock.runFor(ms);
-    await pause(0);
-    await until(what, async () => (await n()) === expected);
+  // Replies arrive in real time, and the next delay starts when one does. So stop the
+  // page clock right after each request, and let its reply arrive while time stands still.
+  const nextRequest = async (path, min, max, what) => {
+    const before = await fetchCount(page, path);
+    let waited = 0;
+    while (await fetchCount(page, path) === before) {
+      check(waited < max, `${what}: no request within ${max} ms`);
+      await context.clock.runFor(100);
+      waited += 100;
+    }
+    check(waited >= min, `${what}: a request after ${waited} ms`);
     await idle(page);
+    check(await fetchCount(page, path) === before + 1, `${what}: more than one request`);
   };
-  let c = await n();
   fx.fail.set('/api/agents', { mode: 'abort', times: Infinity });
-  await step(3100, c + 1, 'poll after 3 s');
+  await nextRequest('/api/agents', 0, 3100, 'poll after 3 s');
   await textUntil(page, '#list-offline', 'Offline', 'offline banner');
   check(await page.evaluate(() => document.querySelector('#main').classList.contains('is-stale')), 'stale list not marked');
-  c = await n();
-  await step(2100, c + 1, 'first 2 s backoff retry');
-  c = await n();
-  await step(3800, c, 'no retry before 4 s backoff');
-  await step(300, c + 1, 'second backoff retry at 4 s');
+  await nextRequest('/api/agents', 1900, 2100, 'first backoff retry at 2 s');
+  await nextRequest('/api/agents', 3900, 4100, 'second backoff retry at 4 s');
   // Busy host with Retry-After: visible countdown, honoured by polls and manual refresh.
   fx.fail.set('/api/agents', { mode: 'reply', times: Infinity, status: 503, headers: { 'retry-after': '7' }, body: { error: { code: 'busy', message: `Host busy ${XSS(6)}` } } });
-  c = await n();
-  await step(8100, c + 1, 'retry after 8 s backoff');
+  await nextRequest('/api/agents', 7900, 8100, 'third backoff retry at 8 s');
   await textUntil(page, '#list-offline', /Retrying in 7s/, 'Retry-After countdown');
   check(((await textOf(page, '#list-offline')) || '').includes('Host busy <img'), 'server error message not shown as text');
   await noInjection(page);
-  c = await n();
+  const c = await n();
   await domClick(page, '#list-refresh');
   await idle(page);
   check((await n()) === c, 'manual refresh ignored Retry-After');
   // The countdown re-renders on a one-second interval whose phase is arbitrary.
   await context.clock.runFor(2000);
   await textUntil(page, '#list-offline', /Retrying in [56]s/, 'countdown ticks');
-  await step(4800, c, 'no request before Retry-After');
+  check((await n()) === c, 'a request during the countdown');
   fx.fail.delete('/api/agents');
-  await step(300, c + 1, 'request once Retry-After passed');
+  await nextRequest('/api/agents', 4900, 5100, 'request once Retry-After passed');
   await until('banner cleared after recovery', async () => !(await exists(page, '#list-offline')));
   // Detail tail read rate limited with Retry-After.
   await context.clock.resume();
@@ -5672,20 +5675,11 @@ async function offlineRetryAfter(open) {
   await until('timeline events', () => exists(page, '#timeline .event'));
   await pauseClock(context, page);
   await idle(page);
-  const h = () => fetchCount(page, '/api/history');
   fx.fail.set('/api/history', { mode: 'reply', times: Infinity, status: 429, headers: { 'retry-after': '5' }, body: { error: { code: 'rate_limited' } } });
-  let hc = await h();
-  await context.clock.runFor(2100);
-  await until('tail poll', async () => (await h()) === hc + 1);
-  await idle(page);
+  await nextRequest('/api/history', 0, 2100, 'tail poll');
   await textUntil(page, '#banner-offline', /Too many requests\. Retrying in 5s/, 'rate-limit banner');
-  hc = await h();
-  await context.clock.runFor(4800);
-  await idle(page);
-  check((await h()) === hc, 'tail polled during Retry-After');
   fx.fail.delete('/api/history');
-  await context.clock.runFor(300);
-  await until('tail poll after Retry-After', async () => (await h()) === hc + 1);
+  await nextRequest('/api/history', 4900, 5100, 'tail poll after Retry-After');
   await until('detail banner cleared', async () => !(await exists(page, '#banner-offline')));
 }
 
