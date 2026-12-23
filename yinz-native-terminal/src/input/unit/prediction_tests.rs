@@ -940,14 +940,72 @@ fn a_shown_word_that_wraps_is_not_taken_for_new_text() {
     window.draws_nothing();
 }
 
-/// A character echoed before the break cannot arrive again, so it does not cause doubt.
+/// A frame can catch the program after it moved the cursor back to redraw its line. The next
+/// one then prints `bc` again with one new `b`, not with the two that were typed.
 #[test]
-fn an_echo_settled_before_a_break_does_not_hide_the_same_text_after_it() {
+fn a_line_printed_again_behind_a_prompt_is_not_taken_for_new_text() {
+    let mut window = Window::echoed(40, "bc");
+    window.press('b');
+    window.line("$ bc", Some(3));
+    window.press('b');
+    window.line("$ ", Some(3));
+    window.erase(1);
+    for handled in [3, 3, 4, 5] {
+        window.line("$ bcb", Some(handled));
+        window.draws_nothing();
+    }
+}
+
+/// The same with a doubled letter whose deletion is on its way.
+#[test]
+fn a_corrected_letter_is_not_covered_after_its_line_is_printed_again() {
+    for handled in [2, 3, 4] {
+        let mut window = Window::echoed(40, "i");
+        window.type_text("hh");
+        window.line("$ i", Some(2));
+        window.erase(1);
+        window.line("$ ", Some(2));
+        for _ in 0..2 {
+            window.line("$ ih", Some(handled));
+            window.draws_nothing();
+        }
+        window.press('f');
+        window.draws_nothing();
+    }
+}
+
+/// The row starts with an `a` from before the break. It must not stand in for the typed one that
+/// was counted before its echo, or `b` would be drawn where that one belongs.
+#[test]
+fn a_letter_at_the_left_edge_does_not_stand_in_for_a_missing_one() {
+    let mut window = Window::at(40, "");
+    window.press('a');
+    window.line("a", Some(1));
+    window.key(BareKey::End);
+    window.press('a');
+    window.line("aa", Some(2));
+    window.type_text("ab");
+    for _ in 0..2 {
+        window.line("aa", Some(4));
+        window.draws_nothing();
+    }
+    window.line("aaa", Some(4));
+    window.draws_nothing();
+    window.line("aaab", Some(5));
+    window.draws_nothing();
+}
+
+/// The program can print a character from before the break again, so the same one after it causes
+/// doubt until the text differs.
+#[test]
+fn text_that_repeats_what_a_break_follows_proves_once_it_differs() {
     let mut window = Window::echoed(40, "-");
     window.key(BareKey::End);
-    window.type_text("--x");
-    window.line("$ ---", Some(4));
-    window.draws(0, "x");
+    window.type_text("--xy");
+    window.line("$ ---", Some(2));
+    window.draws_nothing();
+    window.line("$ ---x", Some(5));
+    window.draws(0, "y");
 }
 
 // The right edge and other limits.

@@ -82,8 +82,8 @@ pub struct Predictor {
     /// Edits from before the current run, or given up in it, whose echo may still arrive, oldest
     /// first. A break does not separate them: one frame can show the text on both sides of it.
     stale: Vec<Change>,
-    /// The text from before `stale` and `unsettled`. It was echoed, but a word of it that wraps
-    /// is printed again.
+    /// The text from before `stale` and `unsettled`. It was echoed, but a program that wraps a
+    /// word or redraws its line prints it again.
     settled: Vec<char>,
     /// The program has echoed text typed since the last break.
     proven: bool,
@@ -411,15 +411,9 @@ impl Predictor {
             self.arrived.clear();
         }
         self.arrived.extend(&echo);
-        // The end of the line if the program still echoes everything in `stale`.
-        let opens_row = view.cells[..before.column]
-            .iter()
-            .all(|cell| cell.is_blank());
-        let mut line = if opens_row {
-            self.settled.clone()
-        } else {
-            Vec::new()
-        };
+        // The end of the line if the program still echoes everything in `stale`. It begins with
+        // the settled text, because the frame before can have caught a line partly redrawn.
+        let mut line = self.settled.clone();
         let mut explained = false;
         for change in &self.stale {
             change.apply(&mut line);
@@ -783,7 +777,9 @@ impl View {
         if part == 0 {
             return (at_edge && self.column > 0 && standing >= self.column).then_some(self.column);
         }
-        let continues = part < length || (start_unknown && part == length);
+        // The whole text can also stand behind an indent, where a joined word broke. Without an
+        // indent, a letter from before the text can stand in for a missing one.
+        let continues = part < length || (start_unknown && part == length && indent > 0);
         (continues && standing >= part).then_some(part)
     }
 

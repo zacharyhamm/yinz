@@ -170,6 +170,23 @@ impl Session {
         self.show(&shown, self.top)
     }
 
+    /// Show a frame that caught the program after it moved the cursor back to print the typed
+    /// text on the cursor's row again.
+    fn partly_redrawn_frame(&mut self) {
+        let mut shown = lay_out(&self.prompt, &self.visible_text(), self.cols, self.layout);
+        let Some((row, _)) = shown.cursor else {
+            return;
+        };
+        let start = match self.layout {
+            _ if row == 0 => self.prompt.len(),
+            Layout::Words { indent } => indent,
+            Layout::Hard | Layout::Terminal => 0,
+        };
+        shown.lines[row].truncate(start);
+        shown.cursor = Some((row, start));
+        self.show(&shown, self.top);
+    }
+
     fn show(&mut self, shown: &Shown, top: usize) -> bool {
         Painter::apply(&mut self.state, |painter| {
             painter.full_repaint();
@@ -269,20 +286,27 @@ fn silent_and_masked_prompts_never_yield_a_prediction(tc: hegel::TestCase) {
 }
 
 /// Once a frame shows the result of everything typed, nothing is left, whether or not the
-/// server's count has caught up. Breaks can fall between any two keys.
+/// server's count has caught up. Either breaks fall between any two keys, or frames show a line
+/// whose text is about to be printed again. Not both, because together they can rarely make
+/// repeated letters look like new ones.
 #[hegel::test(test_cases = 500)]
 fn nothing_is_left_once_everything_is_shown(tc: hegel::TestCase) {
     let layout = draw_layout(&tc);
     let mut session = Session::new(12, layout, Echo::Plain, "$ ");
+    let redraws = tc.draw(generators::booleans());
     for _ in 0..draw_steps(&tc, 40) {
         // One key in eight ends the run without changing the text.
-        if tc.draw(generators::integers::<u8>().max_value(7)) == 7 {
+        if !redraws && tc.draw(generators::integers::<u8>().max_value(7)) == 7 {
             session.key(BareKey::End);
         } else {
             let key = draw_key(&tc, "abcde ");
             session.key(key);
         }
         session.advance(&tc);
+        // One step in eight shows a partly redrawn line.
+        if redraws && tc.draw(generators::integers::<u8>().max_value(7)) == 7 {
+            session.partly_redrawn_frame();
+        }
         if tc.draw(generators::booleans()) {
             session.top = tc.draw(generators::integers::<usize>().max_value(2));
             session.frame();
