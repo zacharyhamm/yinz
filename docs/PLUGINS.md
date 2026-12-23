@@ -684,7 +684,7 @@ is the source for both shapes: print it with `yinz plugins docs schema` and look
 | Refused | Reason |
 |---|---|
 | Commands that need no permission, such as `Subscribe`, `SetTimeout` and `GetYinzVersion` | They concern only the plugin that sends them. |
-| Commands that need `InterceptInput` | They would send the user's input to `host-command`. |
+| Commands that need `InterceptInput` | They would take over the user's input for `host-command`. |
 | Registrations, such as providers, default keybindings, highlights, close guards and data watches | `host-command` would own them. |
 | Commands that answer by a later event, such as `RunCommand`, `WebRequest`, `ListClients` and `CallCommand` | The call has ended by then. Use the shell or the matching `yinz` command. |
 | `RunAction` | Its result also arrives by event. `yinz action` runs actions from the CLI. |

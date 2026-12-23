@@ -206,7 +206,11 @@ fn host_command_refuses_with_distinct_reasons_and_runs_nothing() {
         ),
         (
             from_cli("\"InterceptKeyPresses\""),
-            "does not run InterceptKeyPresses: it would send the user's input",
+            "does not run InterceptKeyPresses: it would take over the user's input",
+        ),
+        (
+            from_cli(r#"{"SetInputLayer":{"layer":null}}"#),
+            "does not run SetInputLayer: it would take over the user's input",
         ),
         (
             from_cli(r#"{"RunAction":["ToggleFloatingPanes",{}]}"#),

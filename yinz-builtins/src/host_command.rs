@@ -144,7 +144,7 @@ fn refusal(kind: CommandType) -> Option<&'static str> {
     match command_permission(kind) {
         None => return Some("it needs no permission and concerns only the plugin that sends it"),
         Some(PermissionType::InterceptInput) => {
-            return Some("it would send the user's input to this plugin")
+            return Some("it would take over the user's input for this plugin")
         },
         Some(_) => {},
     }
