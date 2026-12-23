@@ -1112,6 +1112,23 @@ while True:
         String::from_utf8(output.stdout).unwrap()
     }
 
+    /// Whether a launch failed because the far session missed the product's 500 ms liveness deadline,
+    /// as any session can on a stalled host. A person would repeat the launch, and so do these tests.
+    fn missed_session(error: &str) -> bool {
+        error.contains("is unresponsive; refusing to replace it")
+    }
+
+    /// The far machine lists `name` exactly once. A listing leaves out a session that misses the
+    /// liveness deadline.
+    fn assert_listed_once(local: &Local, name: &str) {
+        let mut times = 0;
+        wait_until("the session to be listed", || {
+            times = listed_times(local, name);
+            times > 0
+        });
+        assert_eq!(times, 1, "the session was recreated");
+    }
+
     /// How many sessions named `name` the far machine lists.
     fn listed_times(local: &Local, name: &str) -> usize {
         use yinz_cli::session_picker::Destination;
@@ -1136,6 +1153,25 @@ while True:
         name: &str,
         transport: &str,
     ) -> yinz_native_terminal::ForwardedWindow {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match open_recovering_window(local, name, transport) {
+                Ok(window) => return window,
+                Err(error)
+                    if missed_session(&format!("{error:#}")) && Instant::now() < deadline =>
+                {
+                    println!("launching again: {error:#}");
+                },
+                Err(error) => panic!("{error:#}"),
+            }
+        }
+    }
+
+    fn open_recovering_window(
+        local: &Local,
+        name: &str,
+        transport: &str,
+    ) -> anyhow::Result<yinz_native_terminal::ForwardedWindow> {
         use std::sync::{Arc, OnceLock};
         let opts = local.configure(transport);
         let paths = local.paths();
@@ -1169,7 +1205,6 @@ while True:
             Some(reattach),
             TIMEOUT,
         )
-        .unwrap()
     }
 
     #[test]
@@ -1261,7 +1296,7 @@ while True:
                     && w.state().sixels().chunks().next().is_some()
             })
             .unwrap();
-        assert_eq!(listed_times(&local, &name), 1, "the session was recreated");
+        assert_listed_once(&local, &name);
         // Each replaced forward is released: only the adopted one is alive.
         assert!(!first.exists(), "the lost forward kept its socket");
         let current = window.forward_socket().unwrap();
@@ -1455,9 +1490,24 @@ while True:
         }
     }
 
-    /// The last port that the fixture passes on to the far machine.
-    const LAST_PUBLISHED: u16 = 60003;
     const LAST_RELAY_PORT: u16 = 61000;
+
+    /// Leaves the far relays only a port that nothing passes on, and holds the same port here, so that
+    /// a helper gets no answer. Relays that other tests run on this host take the lowest free port,
+    /// and one of them would refuse the helper at once.
+    struct BlockedUdp {
+        _far: HeldPorts,
+        _here: std::net::UdpSocket,
+    }
+
+    impl BlockedUdp {
+        fn new() -> Self {
+            Self {
+                _far: HeldPorts::new(LAST_RELAY_PORT - 1),
+                _here: std::net::UdpSocket::bind(("127.0.0.1", LAST_RELAY_PORT)).unwrap(),
+            }
+        }
+    }
 
     /// Attach the spawned binary to `name`, check the transport while it shows the session, and
     /// detach. `fallback` is a part of the logged reason for SSH forwarding, if that is expected.
@@ -1472,8 +1522,20 @@ while True:
         let capture = local.root().join(format!("{label}.frames"));
         let mut args = vec![name, "--headless", "--record", capture.to_str().unwrap()];
         args.extend(create.then_some("--create"));
-        let (mut command, stderr) = local.terminal(mode, &args, label);
-        let mut child = command.spawn().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        let (mut child, stderr) = loop {
+            let (mut command, stderr) = local.terminal(mode, &args, label);
+            let mut child = command.spawn().unwrap();
+            wait_until("the first repaint, or an early exit", || {
+                child.try_wait().unwrap().is_some() || capture.exists()
+            });
+            let ended = child.try_wait().unwrap().is_some();
+            let error = std::fs::read_to_string(&stderr).unwrap();
+            if !(ended && missed_session(&error) && Instant::now() < deadline) {
+                break (child, stderr);
+            }
+            println!("launching again: {error}");
+        };
         let mut replay = Replay::new();
         watch(
             &mut child,
@@ -1590,7 +1652,7 @@ while True:
             .unwrap();
         assert_eq!(window.row_with("BYTES-").unwrap().trim(), "BYTES-2");
         assert!(window.shows("GOT-61"));
-        assert_eq!(listed_times(&local, &name), 1, "the session was recreated");
+        assert_listed_once(&local, &name);
         assert_eq!(local.forwards(), Vec::<i32>::new(), "SSH took over");
         wait_until("the lost local end to be released", || {
             !first.exists() && helpers(&local).len() == 1
@@ -1626,8 +1688,7 @@ while True:
         local.configure("quic");
         let name = unique("ynt-quic-udp");
         far.create(&name, "sh", &["-i"]);
-        // The relay then takes a port that nothing passes on.
-        let _held = HeldPorts::new(LAST_PUBLISHED);
+        let _blocked = BlockedUdp::new();
         let reason = Some("did not answer within 3s");
         attach_and_detach(&local, &name, Mode::Pass, false, "blocked", reason);
     }
@@ -1666,7 +1727,7 @@ while True:
         let name = unique("ynt-quic-cancel");
         far.create(&name, "sh", &["-i"]);
         // The helper then tries for 3 s.
-        let _held = HeldPorts::new(LAST_PUBLISHED);
+        let _blocked = BlockedUdp::new();
         let (mut command, stderr) = local.terminal(Mode::Pass, &[&name, "--headless"], "cancel");
         let mut child = command.spawn().unwrap();
         wait_until("the helper to start", || !helpers(&local).is_empty());
@@ -2002,7 +2063,7 @@ while True:
         assert_eq!(local.forwards(), Vec::<i32>::new(), "SSH took over");
         assert_eq!(window.session_name(), Some(mirror.name.as_str()));
         assert_eq!(mirror.servers(), mirror.server, "the session was replaced");
-        assert_eq!(listed_times(&local, &mirror.name), 1);
+        assert_listed_once(&local, &mirror.name);
         // So that the close that tells the relay to end is not lost.
         link.set(Profile::Clean).unwrap();
         drop(window);

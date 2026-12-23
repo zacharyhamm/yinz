@@ -644,7 +644,8 @@ relays that other tests start on this host. A relay takes the lowest free port, 
 are enough for one test at a time. `link-relay-2` leads to the same four ports from
 127.0.0.1:2230 to 2233. It is a container of its own with its own IP address, so a client
 that moves from one to the other changes its address as the relay sees it. All these ports
-must be free on this host.
+must be free on this host. So must UDP port 61000 on 127.0.0.1, which two of the `quic_` tests hold
+to imitate blocked UDP.
 
 The container engine's kernel needs the `netem`, `tbf`, `prio` and `ingress`
 queueing disciplines, the `matchall` classifier and the `mirred` action. Without
