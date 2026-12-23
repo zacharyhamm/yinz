@@ -3359,7 +3359,7 @@ fn warp_floating_stack_requires_room_for_headers_and_content() {
     }
 }
 
-fn screen_with_a_transferred_floating_stack() -> Screen {
+pub(super) fn screen_with_a_transferred_floating_stack() -> Screen {
     let mut screen = screen_with_an_editor_on_a_hidden_stack_list_member();
     let selected = PaneId::Terminal(TerminalId::new(1));
     let source = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();

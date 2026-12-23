@@ -1,5 +1,6 @@
 use super::*;
 use crate::panes::PaneEnvironment;
+use std::collections::BTreeMap;
 
 #[test]
 fn rejected_layouts_leave_existing_panes_and_processes_untouched() {
@@ -392,15 +393,26 @@ fn placements_the_solver_rejects_are_an_error_and_leave_the_panes_alone() {
         geom.rows.set_inner(50);
         let left = geom;
         geom.x = cols.as_usize();
-        HashMap::from([(ids[0], left), (ids[1], geom)])
+        [(ids[0], left), (ids[1], geom)]
     };
     let mut half = Dimension::percent(50.0);
     half.set_inner(50);
 
-    let solved = applier.solve_placements(&halves(half)).unwrap();
+    let solved = applier.solve_regions(halves(half)).unwrap();
     assert_eq!(solved[&ids[1]].x, 50);
+
+    // One region for both panes: the other pane takes no part, though it still covers half the
+    // tab. Nor need the pane that stands for the region be in the grid.
+    let mut whole = halves(half)[0].1;
+    whole.cols = Dimension::percent(100.0);
+    whole.cols.set_inner(100);
+    for id in [ids[1], PaneId::Terminal(TerminalId::new(9))] {
+        let solved = applier.solve_regions([(id, whole)]).unwrap();
+        assert_eq!(solved, BTreeMap::from([(id, whole)]));
+    }
+
     let error = applier
-        .solve_placements(&halves(Dimension::fixed(80)))
+        .solve_regions(halves(Dimension::fixed(80)))
         .unwrap_err();
     assert!(
         format!("{error:#}").contains("failed to fit the columns"),

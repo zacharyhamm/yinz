@@ -29,7 +29,7 @@ use crate::{
     ui::pane_contents_and_ui::{PaneContentsAndUi, PaneHover},
     ClientId,
 };
-pub(crate) use stacked_panes::stack_member_geoms;
+pub use stacked_panes::stack_member_geoms;
 use stacked_panes::StackedPanes;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{

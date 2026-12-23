@@ -1441,36 +1441,35 @@ fn get_domain_row_constraint(
     geoms: &[PaneLayoutManifest],
     (y_min, y_max): (usize, usize),
 ) -> Option<Constraint> {
+    // Whole stacks, not single members: a stack beside another can have members that start at
+    // the same rows, and stepping from one stack into the other would miss the open members,
+    // which hold the stacks' constraints, or count both.
+    let units = arrangement_units(geoms);
     let mut percent = 0.0;
     let mut fixed = 0;
     let mut y = y_min;
     while y != y_max {
-        // we only look at one (ie the last) geom that has value `y` for `g.y`
-        let geom = geoms.iter().rfind(|g| g.geom.y == y);
-        match geom {
-            Some(geom) => {
-                // a zero-height pane would leave `y` where it is and walk this
-                // loop forever
-                if geom.geom.rows.as_usize() == 0 {
-                    return None;
-                }
-                if let Some(size) = geom.geom.rows.as_percent() {
-                    percent += size;
-                    fixed += geom.geom.rows.as_usize();
-                } else if geom.geom.is_stacked() {
-                    // A fixed-height stack's expanded member holds the whole stack's height in
-                    // its constraint; count the rows each member shows.
-                    fixed += geom.geom.rows.as_usize();
-                } else if let Constraint::Fixed(size) = geom.geom.rows.constraint {
-                    // Collapsed chrome keeps its configured height in the constraint.
-                    fixed += size;
-                }
-                y += geom.geom.rows.as_usize();
-            },
-            None => {
-                return None;
-            },
+        // we only look at one (ie the last) unit that starts at `y`
+        let unit = units.iter().rfind(|unit| unit.y == y)?;
+        // a zero-height unit would leave `y` where it is and walk this loop forever
+        if unit.rows == 0 {
+            return None;
         }
+        for member in &unit.members {
+            let rows = member.geom.rows;
+            if let Some(size) = rows.as_percent() {
+                percent += size;
+                fixed += rows.as_usize();
+            } else if unit.is_stack {
+                // A fixed-height stack's expanded member holds the whole stack's height in
+                // its constraint; count the rows each member shows.
+                fixed += rows.as_usize();
+            } else if let Constraint::Fixed(size) = rows.constraint {
+                // Collapsed chrome keeps its configured height in the constraint.
+                fixed += size;
+            }
+        }
+        y += unit.rows;
     }
     if percent == 0.0 {
         Some(Constraint::Fixed(fixed))

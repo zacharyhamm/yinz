@@ -3127,8 +3127,11 @@ pub struct NotifyClick {
     pub payload: String,
 }
 
-/// An arrangement of tiled panes. Each child of a container takes the share of its length that its
-/// weight has in the sum of the weights.
+/// An arrangement of tiled panes. Each child of a `Row` or `Column` takes the share of its length
+/// that its weight has in the sum of the weights.
+///
+/// The panes to name include the hidden members of tiled stack lists, which `PaneInfo` reports
+/// with `is_suppressed` and `is_stack_list_member`.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PaneTree {
@@ -3137,6 +3140,9 @@ pub enum PaneTree {
     Row(Vec<(u32, PaneTree)>),
     /// Top to bottom.
     Column(Vec<(u32, PaneTree)>),
+    /// One above the other in one place: one member open, the others as title rows; top to
+    /// bottom. A stack of one pane is the same as `Pane`.
+    Stack(Vec<PaneId>),
 }
 
 impl PaneTree {
@@ -3145,6 +3151,7 @@ impl PaneTree {
         fn collect(tree: &PaneTree, ids: &mut Vec<PaneId>) {
             match tree {
                 PaneTree::Pane(id) => ids.push(*id),
+                PaneTree::Stack(members) => ids.extend(members),
                 PaneTree::Row(children) | PaneTree::Column(children) => {
                     for (_, child) in children {
                         collect(child, ids);
@@ -3157,13 +3164,23 @@ impl PaneTree {
         ids
     }
 
-    /// Why the tree describes no arrangement in any tab: an empty container, a weight of 0, or a
-    /// pane named twice.
+    /// Why the tree describes no arrangement in any tab: an empty container or stack, a
+    /// weight of 0, or a pane named twice.
     pub fn check_shape(&self) -> Result<(), String> {
         fn check(tree: &PaneTree, seen: &mut HashSet<PaneId>) -> Result<(), String> {
+            let mut check_pane = |id: &PaneId| {
+                if seen.insert(*id) {
+                    Ok(())
+                } else {
+                    Err(format!("the tree names pane {id} twice"))
+                }
+            };
             let (name, children) = match tree {
-                PaneTree::Pane(id) if seen.insert(*id) => return Ok(()),
-                PaneTree::Pane(id) => return Err(format!("the tree names pane {id} twice")),
+                PaneTree::Pane(id) => return check_pane(id),
+                PaneTree::Stack(members) if members.is_empty() => {
+                    return Err("the tree has an empty Stack".into());
+                },
+                PaneTree::Stack(members) => return members.iter().try_for_each(check_pane),
                 PaneTree::Row(children) => ("Row", children),
                 PaneTree::Column(children) => ("Column", children),
             };
@@ -3585,7 +3602,9 @@ pub enum PluginCommand {
     SetFloatingPanePinned(PaneId, bool), // bool -> should be pinned
     StackPanes(Vec<PaneId>),
     /// Rearrange all tiled panes of one tab into the given tree. Refused, with nothing changed,
-    /// unless the tree names every tiled pane of the tab except its UI bars exactly once.
+    /// unless the tree names every tiled pane of the tab except its UI bars exactly once. The
+    /// hidden members of tiled stack lists count as tiled panes. A stack that the tree does not
+    /// repeat is taken apart.
     ArrangePanes(PaneTree),
     ChangeFloatingPanesCoordinates(Vec<(PaneId, FloatingPaneCoordinates)>),
     /// Move or resize an overlay on the session surface. The overlay's kind was decided when it

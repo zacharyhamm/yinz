@@ -389,6 +389,26 @@ fn arrange_panes_wire_shape() {
         ),
         (terminal(1), json!({"ArrangePanes":{"Pane":{"Terminal":1}}})),
         (
+            PaneTree::Stack(vec![PaneId::Terminal(TerminalId::new(1))]),
+            json!({"ArrangePanes":{"Stack":[{"Terminal":1}]}}),
+        ),
+        (
+            PaneTree::Column(vec![
+                (
+                    1,
+                    PaneTree::Stack(vec![
+                        PaneId::Terminal(TerminalId::new(2)),
+                        PaneId::Plugin(PluginId::new(3)),
+                    ]),
+                ),
+                (2, terminal(1)),
+            ]),
+            json!({"ArrangePanes":{"Column":[
+                [1,{"Stack":[{"Terminal":2},{"Plugin":3}]}],
+                [2,{"Pane":{"Terminal":1}}]
+            ]}}),
+        ),
+        (
             nested,
             json!({"ArrangePanes":{"Column":[
                 [1,{"Row":[[2,{"Pane":{"Terminal":1}}],[1,{"Pane":{"Terminal":2}}]]}],
@@ -408,6 +428,11 @@ fn arrange_panes_wire_shape() {
         json!([]),
         json!("Row"),
         json!({"Stack":[[1,{"Pane":{"Terminal":1}}]]}),
+        json!({"Stack":[[1,{"Terminal":1}]]}),
+        json!({"Stack":[{"Pane":{"Terminal":1}}]}),
+        json!({"Stack":{"Terminal":1}}),
+        json!({"Stack":[1]}),
+        json!({"Stack":null}),
         json!({"Pane":1}),
         json!({"Row":{"Pane":{"Terminal":1}}}),
         json!({"Row":[{"Pane":{"Terminal":1}}]}),

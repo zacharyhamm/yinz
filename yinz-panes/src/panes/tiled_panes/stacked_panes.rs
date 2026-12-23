@@ -10,7 +10,7 @@ use yinz_types::pane_size::{Dimension, PaneGeom};
 
 /// Divide a stack's rectangle into title rows and one expanded member. Its row
 /// constraint continues to size the entire region in the tiled resizer.
-pub(crate) fn stack_member_geoms(
+pub fn stack_member_geoms(
     mut region: PaneGeom,
     stack_id: usize,
     members: usize,

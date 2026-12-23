@@ -1820,7 +1820,8 @@ for what a guard covers and how long it lasts.
 type PaneTree =
   | {Pane: PaneId}
   | {Row: [number, PaneTree][]}     // side by side, left to right
-  | {Column: [number, PaneTree][]}; // top to bottom
+  | {Column: [number, PaneTree][]}  // top to bottom
+  | {Stack: PaneId[]};              // one place, one member open, top to bottom
 ```
 
 Each child is `[weight, tree]` and takes its weight's share of the sum of the
@@ -1831,28 +1832,48 @@ terminal 1 on the left two thirds of the tab and terminal 2 on the right third:
 {"ArrangePanes":{"Row":[[2,{"Pane":{"Terminal":1}}],[1,{"Pane":{"Terminal":2}}]]}}
 ```
 
+A `Stack` puts its members in one place, top to bottom in the given order. One
+member is open and the others show a title row. A stack of one pane is the same
+as `Pane`. This stacks terminals 2 and 3 beside terminal 1:
+
+```json
+{"ArrangePanes":{"Row":[[1,{"Pane":{"Terminal":1}}],[1,{"Stack":[{"Terminal":2},{"Terminal":3}]}]]}}
+```
+
+The open member is the first listed pane that showed its content before the
+command, or the first listed pane if none did. A focused member opens instead.
+The panes are stacked only as the tree says: a stack that is not repeated in the
+tree is taken apart.
+
+The tree must also name the hidden members of the tab's tiled stack lists.
+`PaneInfo` reports them with `is_suppressed` and `is_stack_list_member`. It does
+not say whether a hidden member belongs to a tiled or a floating list. A tree
+that names a hidden member of a floating list is refused and changes nothing.
+
 The panes fill the area inside the tab's bars. Rounding can move an edge by a
-cell from its exact share. The bars, the panes' contents and every client's
-focus stay as they are. The panes keep their shares when the terminal is
+cell from its exact share. The bars and the panes' contents stay as they are.
+Every client keeps its focus, except that clients focused on different members
+of one stack end up sharing one of them. The panes keep their shares when the terminal is
 resized, and the next swap layout command places them in tree order, except
 where the swap layout asks for a specific command or plugin.
 
 The reply is `null` once the panes have moved. A refusal is a host error that
 says why, and changes nothing. The command is refused when:
 
-- A `Row` or `Column` is empty, or a weight is 0.
+- A `Row`, `Column` or `Stack` is empty, or a weight is 0.
 - A pane is named twice, is unknown, is not tiled, or is in another tab.
-- A tiled pane of the tab is not named. The error lists the missing and the
-  unexpected IDs.
+- A tiled pane of the tab, or a hidden member of one of its tiled stack lists, is
+  not named. The error lists the missing and the unexpected IDs.
 - A UI bar is named. The error lists bars separately. Every unselectable tiled
   pane is a bar. So is every borderless plugin pane, even a selectable one.
   `PaneInfo` does not show whether a pane is borderless, so a plugin cannot
   always tell from it that a pane is a bar.
 - A pane of the tab is fullscreen, or the tab's layout is still pending.
-- A pane would be smaller than 5 columns by 5 rows, frame included.
+- A pane would be smaller than 5 columns by 5 rows, frame included. A stack needs
+  one more row for each member after the first.
 - A bar lies inside the area of the panes, or a bar at an edge takes a
   percentage of the tab instead of a fixed size.
-- The tab contains stacked panes or a stack list.
+- A UI bar is a member of a stack or of a tiled stack list.
 
 If yinz cannot confirm the outcome in time, the command fails with an error that
 says so. The arrangement may still have been applied, or may be applied later.

@@ -106,3 +106,106 @@ fn nonzero_origin_stacks_split_only_at_their_boundaries() {
         }
     }
 }
+
+/// A stack of `members` panes in `height` rows from `y`, member `open` showing its content under
+/// the stack's constraint.
+fn stack(
+    (x, y): (usize, usize),
+    height: usize,
+    constraint: Dimension,
+    (stack_id, members): (usize, usize),
+    open: usize,
+) -> Vec<PaneLayoutManifest> {
+    let mut y = y;
+    (0..members)
+        .map(|index| {
+            let mut member = pane(&format!("{stack_id}-{index}"), x, y, 1, stack_id);
+            if index == open {
+                member.geom.rows = constraint;
+                member.geom.rows.set_inner(height - (members - 1));
+            }
+            y += member.geom.rows.as_usize();
+            member
+        })
+        .collect()
+}
+
+fn plain(
+    name: &str,
+    x: usize,
+    y: usize,
+    cols: usize,
+    (percent, rows): (f64, usize),
+) -> PaneLayoutManifest {
+    let mut pane = pane(name, x, y, rows, 0);
+    pane.geom.stacked = None;
+    pane.geom.cols = Dimension::fixed(cols);
+    pane.geom.rows = Dimension::percent(percent);
+    pane.geom.rows.set_inner(rows);
+    pane
+}
+
+/// The split sizes of a tab of `band` above one pane, checked to be the same for the band in the
+/// order given, with the open members first as stack list mode has them, and with the stacks
+/// interleaved, each in every rotation and its reverse.
+#[track_caller]
+fn assert_band_size(band: &[PaneLayoutManifest], expected: SplitSize) {
+    let below = plain("below", 0, 10, 20, (75.0, 30));
+    let given: Vec<_> = band.iter().cloned().chain([below]).collect();
+    let mut open_first = given.clone();
+    open_first.sort_by_key(|pane| pane.geom.rows.as_usize() == 1);
+    let mut interleaved = given.clone();
+    interleaved.sort_by_key(|pane| pane.geom.y);
+    for mut panes in [given, open_first, interleaved] {
+        for _ in 0..panes.len() {
+            panes.rotate_left(1);
+            for input in [panes.clone(), panes.iter().rev().cloned().collect()] {
+                let layout = get_tiled_panes_layout_from_panegeoms(&input, None).unwrap();
+                assert_eq!(layout.children.len(), 2);
+                assert_eq!(layout.children[0].split_size, Some(expected));
+            }
+        }
+    }
+}
+
+#[test]
+fn side_by_side_stacks_keep_their_share_whichever_members_are_open() {
+    let quarter = Dimension::percent(25.0);
+    for (left_open, right_open) in [(0, 5), (5, 0)] {
+        let mut band = stack((0, 0), 10, quarter, (1, 6), left_open);
+        band.extend(stack((10, 0), 10, quarter, (2, 6), right_open));
+        assert_band_size(&band, SplitSize::Percent(25));
+    }
+}
+
+#[test]
+fn a_pane_above_a_stack_beside_a_taller_stack_keeps_its_share() {
+    for (left_open, right_open) in [(0, 5), (1, 0)] {
+        let mut band = vec![plain("above", 0, 0, 10, (10.0, 4))];
+        band.extend(stack(
+            (0, 4),
+            6,
+            Dimension::percent(15.0),
+            (1, 2),
+            left_open,
+        ));
+        band.extend(stack(
+            (10, 0),
+            10,
+            Dimension::percent(25.0),
+            (2, 6),
+            right_open,
+        ));
+        assert_band_size(&band, SplitSize::Percent(25));
+    }
+}
+
+#[test]
+fn side_by_side_stacks_of_a_fixed_height_keep_it() {
+    let ten = Dimension::fixed(10);
+    for (left_open, right_open) in [(0, 5), (5, 0), (2, 2)] {
+        let mut band = stack((0, 0), 10, ten, (1, 6), left_open);
+        band.extend(stack((10, 0), 10, ten, (2, 6), right_open));
+        assert_band_size(&band, SplitSize::Fixed(10));
+    }
+}

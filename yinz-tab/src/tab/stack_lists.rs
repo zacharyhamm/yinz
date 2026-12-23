@@ -545,6 +545,30 @@ impl Tab {
             self.tiled_panes.clear_reserved_top_rows(member);
         }
     }
+    /// The stack lists whose visible member is in the tiled grid.
+    pub(super) fn tiled_stack_lists(&self) -> impl Iterator<Item = (StackListId, &StackList)> {
+        self.stack_lists
+            .iter()
+            .filter(|(_, list)| self.tiled_panes.panes_contain(&list.visible))
+            .map(|(id, list)| (*id, list))
+    }
+    /// Forget the given tiled lists and put their hidden members back in the grid.
+    ///
+    /// The returned panes keep the rectangle of the visible member, so they overlap it. The
+    /// caller must give every member its geometry before anything solves, resizes or renders the
+    /// grid.
+    pub(super) fn return_hidden_members_to_grid(&mut self, lists: Vec<StackListId>) {
+        for id in lists {
+            let members = self.stack_lists[&id].members.clone();
+            self.drop_stack_list_ledger(id, &members);
+            for member in members {
+                if let Some(hidden) = self.suppressed_panes.remove(&member) {
+                    self.tiled_panes
+                        .add_pane_with_existing_geom(member, hidden.pane);
+                }
+            }
+        }
+    }
     fn degroupify(&mut self, stack_list_id: StackListId) {
         let (members, visible) = match self.stack_lists.get(&stack_list_id) {
             Some(list) => (list.members.clone(), list.visible),

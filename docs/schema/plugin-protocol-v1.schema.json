@@ -14632,6 +14632,21 @@
             "Column"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Stack": {
+              "items": {
+                "$ref": "#/definitions/PaneId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "Stack"
+          ],
+          "type": "object"
         }
       ]
     },

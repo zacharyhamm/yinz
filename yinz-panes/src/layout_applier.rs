@@ -12,7 +12,7 @@ use crate::{
     os_input_output::TerminalIo,
     panes::kitty_graphics::KittyImageStore,
     panes::sixel::SixelImageStore,
-    panes::{FloatingPanes, TiledPanes},
+    panes::{is_ui_pane, FloatingPanes, TiledPanes},
     panes::{PaneEnvironment, PaneId, PluginPane, TerminalPane},
     plugins::PluginInstruction,
     pty::PtyInstruction,
@@ -555,22 +555,27 @@ impl<'a> LayoutApplier<'a> {
             .has_room_after_fullscreen(panes, self.terminal_io.clone())
     }
 
-    /// The tiled geometry the solver settles on once `placements` are in place, computed on
-    /// detached panes. The tab's own panes stay as they are.
-    pub fn solve_placements(
+    /// The tiled geometry the solver settles on for the tab's UI panes together with `regions`,
+    /// computed on detached panes. The tab's own panes stay as they are.
+    ///
+    /// Each region is a plain rectangle under the ID of a pane that stands for all it will hold.
+    /// That pane need not be in the grid. Other content panes of the grid take no part.
+    pub fn solve_regions(
         &self,
-        placements: &HashMap<PaneId, PaneGeom>,
+        regions: impl IntoIterator<Item = (PaneId, PaneGeom)>,
     ) -> Result<BTreeMap<PaneId, PaneGeom>> {
-        let panes = self
+        let ui_panes = self
             .tiled_panes
             .get_panes()
-            .map(|(id, pane)| {
-                let mut pane = LayoutPane::existing(pane.as_ref());
-                if let Some(geom) = placements.get(id) {
-                    pane.geom = *geom;
-                }
-                (*id, self.geometry_pane(&pane))
-            })
+            .filter(|(_, pane)| is_ui_pane(pane.as_ref()))
+            .map(|(_, pane)| LayoutPane::existing(pane.as_ref()));
+        let regions = regions.into_iter().map(|(id, geom)| LayoutPane {
+            geom,
+            ..LayoutPane::new_pane(id, None)
+        });
+        let panes = ui_panes
+            .chain(regions)
+            .map(|pane| (pane.id, self.geometry_pane(&pane)))
             .collect();
         self.tiled_panes
             .solve_detached(panes, self.terminal_io.clone())

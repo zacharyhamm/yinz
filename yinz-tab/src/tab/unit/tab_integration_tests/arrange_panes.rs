@@ -4,8 +4,9 @@ use super::agent_new_tab_layout::{
     load_plugins, plugin_ids, shipped_default_layout, STATUS_BAR, TAB_BAR,
 };
 use super::*;
+use yinz_panes::panes::PaneCollection;
 use yinz_types::data::PaneTree;
-use yinz_types::pane_size::Constraint;
+use yinz_types::pane_size::{Constraint, Offset};
 
 const SIZE: Size = Size {
     cols: 200,
@@ -26,6 +27,10 @@ fn row(children: impl IntoIterator<Item = (u32, PaneTree)>) -> PaneTree {
 
 fn column(children: impl IntoIterator<Item = (u32, PaneTree)>) -> PaneTree {
     PaneTree::Column(children.into_iter().collect())
+}
+
+fn stack(ids: impl IntoIterator<Item = u32>) -> PaneTree {
+    PaneTree::Stack(ids.into_iter().map(terminal).collect())
 }
 
 fn open(tab: &mut Tab, id: PaneId, placement: NewPanePlacement) {
@@ -155,13 +160,38 @@ fn assert_close(actual: Rect, expected: Rect) {
 
 /// Everything a refusal must leave alone.
 fn state(tab: &Tab) -> String {
+    let mut lists: Vec<_> = tab.stack_lists.iter().collect();
+    lists.sort_unstable_by_key(|(id, _)| **id);
+    // The offsets show the rows reserved for the headers of a stack list.
+    let mut suppressed: Vec<_> = tab
+        .suppressed_panes
+        .iter()
+        .map(|(id, hidden)| {
+            let pane = &hidden.pane;
+            (*id, pane.position_and_size(), pane.get_content_offset())
+        })
+        .collect();
+    suppressed.sort_unstable_by_key(|(id, ..)| *id);
+    let mut workers: Vec<_> = tab
+        .worker_stacks
+        .iter()
+        .map(|(id, stack)| (*id, &stack.incarnation, &stack.members))
+        .collect();
+    workers.sort_unstable_by_key(|(id, ..)| *id);
     let geoms: Vec<_> = tab
         .tiled_panes
         .get_panes()
-        .map(|(id, pane)| (*id, pane.position_and_size(), pane.current_geom()))
+        .map(|(id, pane)| {
+            (
+                *id,
+                pane.position_and_size(),
+                pane.current_geom(),
+                pane.get_content_offset(),
+            )
+        })
         .collect();
     format!(
-        "{geoms:#?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        "{geoms:#?} {lists:?} {suppressed:?} {workers:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         tab.viewport.get(),
         tab.get_active_pane_id(TEST_TAB_CLIENT),
         tab.tiled_panes.fullscreen_is_active(),
@@ -314,24 +344,6 @@ fn tabs_that_cannot_be_divided_are_refused() {
     tab.arrange_panes(&tree()).unwrap();
     assert!(!tab.has_reserved_layout_slot());
     assert!(!tab.agent_tab.cleanup_allowed);
-}
-
-#[test]
-fn stacks_and_stack_lists_are_refused() {
-    for stack_list in [false, true] {
-        let (layout, ids) = two_adjacent_stacks_layout();
-        let named: Vec<_> = ids.iter().map(|(id, _)| id.get()).collect();
-        let mut tab = create_new_tab_with_stacked_pane_list(
-            SIZE,
-            ModeInfo::default(),
-            stack_list,
-            Some((layout, ids)),
-        );
-        tab.sync_stacked_pane_list_mode();
-        assert_eq!(tab.has_stack_lists(), stack_list);
-        let tree = row(named.into_iter().map(|id| (1, pane(id))));
-        assert_refused(&mut tab, tree, &["stacked"]);
-    }
 }
 
 #[test]
@@ -535,4 +547,368 @@ fn a_resize_after_an_arrangement_does_not_restore_older_geometry() {
 
     let (_, _, cols, _) = rect(&tab, terminal(1));
     assert_eq!(cols, 200, "the panes went back to standing side by side");
+}
+
+/// Like `default_tab`, with or without stack lists.
+fn tab_in_mode(count: u32, list_mode: bool) -> Tab {
+    let mut tab = default_tab(count);
+    tab.stacked_pane_list.set(list_mode);
+    tab.sync_stacked_pane_list_mode();
+    tab
+}
+
+fn focus(tab: &mut Tab, id: u32) {
+    tab.focus_pane_with_id(terminal(id), false, false, TEST_TAB_CLIENT)
+        .unwrap();
+}
+
+/// The members of the stack holding pane `id`, top to bottom, its open member and its rectangle.
+/// Checks that the stack has the form the current mode gives it.
+#[track_caller]
+fn stack_of(tab: &Tab, id: u32) -> (Vec<u32>, u32, Rect) {
+    let number = |id: PaneId| match id {
+        PaneId::Terminal(id) => id.get(),
+        PaneId::Plugin(_) => panic!("{id} is in a stack"),
+    };
+    if let Some(list) = tab.stack_list_id_of_member(&terminal(id)) {
+        assert!(tab.stacked_pane_list_is_active());
+        let list = &tab.stack_lists[&list];
+        let whole = rect(tab, list.visible);
+        let visible = tab.get_pane_with_id(list.visible).unwrap();
+        assert_eq!(visible.position_and_size().stacked, None);
+        for member in &list.members {
+            let pane = tab.get_pane_with_id(*member).unwrap();
+            let shown = *member == list.visible;
+            assert_eq!(tab.tiled_panes.panes_contain(member), shown);
+            assert_eq!(tab.suppressed_panes.contains_key(member), !shown);
+            assert_eq!(rect(tab, *member), whole);
+            assert_eq!(pane.get_content_offset(), visible.get_content_offset());
+        }
+        let members = list.members.iter().copied().map(number).collect();
+        return (members, number(list.visible), whole);
+    }
+    assert!(!tab.stacked_pane_list_is_active());
+    let stack_id = tab
+        .get_pane_with_id(terminal(id))
+        .unwrap()
+        .position_and_size()
+        .stacked;
+    assert!(stack_id.is_some(), "pane {id} is not stacked");
+    let mut members: Vec<_> = tab
+        .tiled_panes
+        .get_panes()
+        .map(|(id, pane)| (*id, pane.position_and_size()))
+        .filter(|(_, geom)| geom.stacked == stack_id)
+        .collect();
+    members.sort_by_key(|(_, geom)| geom.y);
+    let first = members[0].1;
+    let mut y = first.y;
+    for (_, geom) in &members {
+        assert_eq!((geom.x, geom.y), (first.x, y));
+        assert_eq!(geom.cols.as_usize(), first.cols.as_usize());
+        assert!(geom.is_expanded_in_stack() || geom.rows.as_usize() == 1);
+        y += geom.rows.as_usize();
+    }
+    let open: Vec<_> = members
+        .iter()
+        .filter(|(_, geom)| geom.is_expanded_in_stack())
+        .map(|(id, _)| number(*id))
+        .collect();
+    assert_eq!(open.len(), 1);
+    (
+        members.into_iter().map(|(id, _)| number(id)).collect(),
+        open[0],
+        (first.x, first.y, first.cols.as_usize(), y - first.y),
+    )
+}
+
+#[track_caller]
+fn assert_stack(tab: &Tab, members: &[u32], open: u32) {
+    let (actual, actual_open, _) = stack_of(tab, members[0]);
+    assert_eq!((actual.as_slice(), actual_open), (members, open));
+}
+
+/// Panes 1 to `count` all exist, and those in the grid fill it.
+#[track_caller]
+fn assert_all_placed(tab: &Tab, count: u32) {
+    let in_grid: Vec<_> = (1..=count)
+        .filter(|id| {
+            let id = terminal(*id);
+            let shown = tab.tiled_panes.panes_contain(&id);
+            assert!(shown || tab.pane_is_hidden_stack_list_member(&id));
+            shown
+        })
+        .collect();
+    assert_fills_viewport(tab, &in_grid);
+    tab.assert_invariants();
+}
+
+#[test]
+fn stacks_are_created_reordered_changed_and_split_up() {
+    for list_mode in [false, true] {
+        let mut tab = tab_in_mode(5, list_mode);
+        focus(&mut tab, 5);
+
+        tab.arrange_panes(&row([(2, stack([1, 2, 3])), (1, pane(4)), (1, pane(5))]))
+            .unwrap();
+        assert_all_placed(&tab, 5);
+        assert_stack(&tab, &[1, 2, 3], 1);
+        assert_eq!(stack_of(&tab, 1).2, (0, 1, 100, 78));
+        assert_eq!(rect(&tab, terminal(4)), (100, 1, 50, 78));
+
+        tab.arrange_panes(&row([(1, pane(5)), (1, pane(4)), (2, stack([3, 1, 2]))]))
+            .unwrap();
+        assert_all_placed(&tab, 5);
+        assert_stack(&tab, &[3, 1, 2], 1);
+        assert_eq!(stack_of(&tab, 1).2, (100, 1, 100, 78));
+
+        tab.arrange_panes(&column([
+            (1, row([(1, stack([3, 1])), (1, stack([4, 2]))])),
+            (1, pane(5)),
+        ]))
+        .unwrap();
+        assert_all_placed(&tab, 5);
+        assert_stack(&tab, &[3, 1], 1);
+        assert_stack(&tab, &[4, 2], 4);
+        assert_eq!(stack_of(&tab, 4).2, (100, 1, 100, 39));
+
+        tab.arrange_panes(&nested()).unwrap();
+        assert_fills_viewport(&tab, &[1, 2, 3, 4, 5]);
+        assert!(!tab.has_stack_lists());
+        assert!(tab.suppressed_panes.is_empty());
+        for id in 1..=5 {
+            let pane = tab.get_pane_with_id(terminal(id)).unwrap();
+            assert!(!pane.position_and_size().is_stacked());
+            assert_eq!(pane.get_content_offset(), Offset::frame(1));
+        }
+        assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(terminal(5)));
+        tab.assert_invariants();
+    }
+}
+
+#[test]
+fn a_stack_of_one_is_a_plain_pane() {
+    for list_mode in [false, true] {
+        let mut tab = tab_in_mode(3, list_mode);
+        let mut plain = tab_in_mode(3, list_mode);
+        tab.arrange_panes(&row([(1, stack([3])), (2, stack([1, 2]))]))
+            .unwrap();
+        plain
+            .arrange_panes(&row([(1, pane(3)), (2, stack([1, 2]))]))
+            .unwrap();
+        assert_eq!(state(&tab), state(&plain));
+        let geom = tab.get_pane_with_id(terminal(3)).unwrap();
+        assert!(!geom.position_and_size().is_stacked());
+    }
+}
+
+#[test]
+fn the_open_member_is_the_focused_one_or_the_first_that_was_open() {
+    for list_mode in [false, true] {
+        let mut tab = tab_in_mode(5, list_mode);
+
+        // All of them show their content; the focused one wins over the first.
+        focus(&mut tab, 2);
+        let tree = row([(1, stack([1, 2, 3])), (1, pane(4)), (1, pane(5))]);
+        tab.arrange_panes(&tree).unwrap();
+        assert_stack(&tab, &[1, 2, 3], 2);
+        assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(terminal(2)));
+
+        // Unfocused, it stays open, also beside a pane that is listed before it but was closed.
+        focus(&mut tab, 5);
+        tab.arrange_panes(&tree).unwrap();
+        assert_stack(&tab, &[1, 2, 3], 2);
+
+        // The first listed pane that shows its content, whatever it was part of.
+        tab.arrange_panes(&row([(1, stack([3, 4, 2, 1])), (1, pane(5))]))
+            .unwrap();
+        assert_stack(&tab, &[3, 4, 2, 1], 4);
+
+        // Neither 1 nor 3 showed its content.
+        tab.arrange_panes(&row([
+            (1, stack([1, 3])),
+            (1, pane(4)),
+            (1, pane(2)),
+            (1, pane(5)),
+        ]))
+        .unwrap();
+        assert_stack(&tab, &[1, 3], 1);
+        assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(terminal(5)));
+        assert_all_placed(&tab, 5);
+    }
+}
+
+#[test]
+fn clients_on_different_members_of_a_new_stack_share_one() {
+    let second = ClientId::new(2);
+    for list_mode in [false, true] {
+        let mut tab = tab_in_mode(4, list_mode);
+        tab.tiled_panes.set_session_is_mirrored(false);
+        tab.add_client(second, None).unwrap();
+        focus(&mut tab, 1);
+        tab.focus_pane_with_id(terminal(3), false, false, second)
+            .unwrap();
+        assert_ne!(
+            tab.get_active_pane_id(TEST_TAB_CLIENT),
+            tab.get_active_pane_id(second)
+        );
+
+        tab.arrange_panes(&row([(1, stack([4, 3, 2, 1]))])).unwrap();
+
+        let (members, open, _) = stack_of(&tab, 1);
+        assert_eq!(members, [4, 3, 2, 1]);
+        assert!([1, 3].contains(&open), "{open}");
+        for client in [TEST_TAB_CLIENT, second] {
+            assert_eq!(tab.get_active_pane_id(client), Some(terminal(open)));
+        }
+        assert_all_placed(&tab, 4);
+    }
+}
+
+#[test]
+fn a_stack_needs_a_row_for_each_title_beside_the_minimum_height() {
+    for list_mode in [false, true] {
+        let mut tab = tab_in_mode(5, list_mode);
+        let tree = |rows| column([(rows, stack([1, 2, 3, 4])), (78 - rows, pane(5))]);
+        assert_refused(
+            &mut tab,
+            tree(7),
+            &["the stack of 4 panes from terminal_1 would be 200 columns by 7 rows; the minimum is 5 by 8"],
+        );
+        tab.arrange_panes(&tree(8)).unwrap();
+        assert_all_placed(&tab, 5);
+        assert_stack(&tab, &[1, 2, 3, 4], 1);
+        assert_eq!(stack_of(&tab, 1).2, (0, 1, 200, 8));
+        // Also from a tab that has the stack.
+        assert_refused(&mut tab, tree(7), &["by 7 rows"]);
+    }
+}
+
+#[test]
+fn a_refused_stack_changes_nothing() {
+    for list_mode in [false, true] {
+        let mut tab = tab_in_mode(5, list_mode);
+        focus(&mut tab, 5);
+        tab.arrange_panes(&row([(1, stack([1, 2, 3])), (1, pane(4)), (1, pane(5))]))
+            .unwrap();
+        for (tree, reason) in [
+            (
+                row([(1, stack([1, 3])), (1, pane(4)), (1, pane(5))]),
+                "missing: terminal_2",
+            ),
+            (
+                row([(1, pane(1)), (1, pane(4)), (1, pane(5))]),
+                "missing: terminal_2, terminal_3",
+            ),
+            (
+                row([(1, stack([1, 2, 3, 4, 5])), (1, stack([]))]),
+                "the tree has an empty Stack",
+            ),
+            (stack([1, 2, 3, 4, 5, 2]), "names pane terminal_2 twice"),
+            (
+                row([(1, stack([1, 2, 3])), (1, stack([4, 3, 5]))]),
+                "names pane terminal_3 twice",
+            ),
+            (
+                stack([1, 2, 3, 4, 5, 9]),
+                "unexpected, not tiled: terminal_9",
+            ),
+        ] {
+            assert_refused(&mut tab, tree, &[reason]);
+        }
+        assert_stack(&tab, &[1, 2, 3], 1);
+    }
+}
+
+#[test]
+fn a_bar_in_a_stack_is_refused() {
+    for list_mode in [false, true] {
+        for bar in [1, 2] {
+            let mut tab = tab_in_mode(4, list_mode);
+            focus(&mut tab, 4);
+            tab.arrange_panes(&row([(1, stack([1, 2, 3])), (1, pane(4))]))
+                .unwrap();
+            assert_stack(&tab, &[1, 2, 3], 1);
+            tab.get_pane_with_id_mut(terminal(bar))
+                .unwrap()
+                .set_selectable(false);
+            let rest: Vec<_> = (1..=4).filter(|id| *id != bar).collect();
+            for tree in [stack(rest), stack(1..=4)] {
+                let reason = format!("UI pane terminal_{bar} is in a stack");
+                assert_refused(&mut tab, tree, &[&reason]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_terminal_resize_keeps_a_stack_together() {
+    for list_mode in [false, true] {
+        let mut tab = tab_in_mode(5, list_mode);
+        focus(&mut tab, 5);
+        tab.arrange_panes(&column([
+            (1, row([(1, stack([3, 1, 2])), (3, pane(4))])),
+            (1, pane(5)),
+        ]))
+        .unwrap();
+        for (cols, rows) in [(121, 42), (100, 122), (200, 80)] {
+            tab.resize_whole_tab(Size { cols, rows }).unwrap();
+            assert_all_placed(&tab, 5);
+            assert_stack(&tab, &[3, 1, 2], 3);
+            assert_close(stack_of(&tab, 1).2, (0, 1, cols / 4, (rows - 2) / 2));
+        }
+    }
+}
+
+#[test]
+fn the_next_swap_layout_takes_stack_members_in_tree_order() {
+    for list_mode in [false, true] {
+        let mut tab = tab_in_mode(4, list_mode);
+        let order = [4, 2, 1, 3];
+        tab.arrange_panes(&row([(1, pane(4)), (1, stack([2, 1])), (1, pane(3))]))
+            .unwrap();
+        assert_eq!(panes_by_slot(&tab, 4), order);
+        for _ in 0..3 {
+            tab.next_swap_layout().unwrap();
+            let layout = tab.swap_layout_info();
+            assert_eq!(panes_by_slot(&tab, 4), order, "in {layout:?}");
+        }
+    }
+}
+
+#[test]
+fn a_worker_stack_keeps_its_region_only_while_it_is_whole() {
+    let worker = |tab: &mut Tab, id| {
+        tab.admit_controller_worker(terminal(1), terminal(id), None, None)
+            .unwrap()
+    };
+    for list_mode in [false, true] {
+        let mut tab = tab_in_mode(1, list_mode);
+        for id in [2, 3, 4] {
+            worker(&mut tab, id);
+        }
+        let region = tab.worker_region_id(terminal(1)).unwrap().to_owned();
+
+        for order in [[2, 3, 4], [4, 2, 3]] {
+            tab.arrange_panes(&row([(1, stack(order)), (2, pane(1))]))
+                .unwrap();
+            assert_eq!(tab.worker_region_id(terminal(1)), Some(region.as_str()));
+            assert_eq!(stack_of(&tab, 2).0, order);
+        }
+        worker(&mut tab, 5);
+        assert_eq!(tab.worker_region_id(terminal(1)), Some(region.as_str()));
+        let mut members = stack_of(&tab, 5).0;
+        members.sort_unstable();
+        assert_eq!(members, [2, 3, 4, 5]);
+        assert_all_placed(&tab, 5);
+
+        tab.arrange_panes(&row([(1, stack([2, 3])), (1, stack([4, 5])), (1, pane(1))]))
+            .unwrap();
+        assert_eq!(tab.worker_region_id(terminal(1)), None);
+        worker(&mut tab, 6);
+        let new_region = tab.worker_region_id(terminal(1)).unwrap();
+        assert_ne!(new_region, region);
+        assert_eq!(tab.owned_workers(terminal(1)), [terminal(6)]);
+        assert_all_placed(&tab, 6);
+    }
 }
