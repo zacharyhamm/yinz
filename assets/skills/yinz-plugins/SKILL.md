@@ -6,6 +6,8 @@ description: Author, check, test, reload, and diagnose Yinz manifest and Rust pl
 Read the JSON `content` offline. Start with the guide for selection, build,
 permissions, logs and complete Rust clock files. Use runners for `plugin_runners`
 registration and the no-SDK example, protocol for v1 frames, sdk for Rust, testing for suites and repositories for Git entrypoints.
+The `schema` section prints the raw protocol JSON Schema instead of `content`. It is about 700 KB,
+so redirect it to a file: `yinz plugins docs schema > plugin-protocol-v1.schema.json`.
 
 ```sh
 yinz plugins docs index

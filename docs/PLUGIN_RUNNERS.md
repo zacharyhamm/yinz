@@ -172,8 +172,8 @@ configured session run `yinz action launch-or-focus-plugin file:/demo`.
 Expect `Plugin ` followed by the assigned ID. Inspect `yinz plugins list --running --json` and `yinz plugins log file:/demo`. Try resizing, then
 `yinz plugins reload file:/demo` and `yinz plugins stop file:/demo`.
 
-- Validate payloads in both directions with the matching checkout's
-  `docs/schema/plugin-protocol-v1.schema.json`. Check command-selected
+- Validate payloads in both directions against the schema that
+  `yinz plugins docs schema` prints for the installed version. Check command-selected
   replies separately. Reject skipped, reused or wrapped IDs and surplus output.
 - Exercise short reads, malformed JSON and oversized headers. A JSON decode
   error consumes the full frame. Earlier read, size or allocation errors

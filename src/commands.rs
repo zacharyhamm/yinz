@@ -1764,8 +1764,22 @@ fn run_plugins(
             result
         },
         PluginsCli::Docs { section } => {
+            // Already JSON, and meant for validators and generators, so print the
+            // file's exact bytes instead of wrapping them in `content`.
+            if section == "schema" {
+                use std::io::Write;
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(
+                        include_str!("../docs/schema/plugin-protocol-v1.schema.json").as_bytes(),
+                    )
+                    .context("failed to write the plugin protocol schema")?;
+                return stdout
+                    .flush()
+                    .context("failed to flush the plugin protocol schema");
+            }
             let content = match section.as_str() {
-                "index" => "guide: manifests, permissions and complete Rust clock files\nrunners: plugin_runners registration and no-SDK walkthrough\nsdk: Rust SDK, session-free Harness\nprotocol: v1 frames, commands and events\ntesting: unit and session tests\nrepositories: Git repository plugins",
+                "index" => "guide: manifests, permissions and complete Rust clock files\nrunners: plugin_runners registration and no-SDK walkthrough\nsdk: Rust SDK, session-free Harness\nprotocol: v1 frames, commands and events\nschema: raw v1 JSON Schema file, without the JSON wrapper\ntesting: unit and session tests\nrepositories: Git repository plugins",
                 "guide" => concat!(
                     include_str!("../docs/PLUGINS.md"),
                     "\n\n## Rust clock files\n",
@@ -1779,7 +1793,7 @@ fn run_plugins(
                 "sdk" => include_str!("../docs/PLUGIN_SDK.md"),
                 "protocol" => include_str!("../docs/PLUGIN_PROTOCOL.md"),
                 "testing" => include_str!("../docs/PLUGIN_TESTING.md"),
-                _ => anyhow::bail!("unknown docs section; use index, guide, runners, sdk, protocol, testing or repositories"),
+                _ => anyhow::bail!("unknown docs section; use index, guide, runners, sdk, protocol, schema, testing or repositories"),
             };
             println!(
                 "{}",

@@ -144,6 +144,7 @@ fn plugins_docs_navigation_and_skill_commands() {
             "runners",
             "sdk",
             "protocol",
+            "schema",
             "testing",
             "repositories"
         ]
@@ -155,6 +156,10 @@ fn plugins_docs_navigation_and_skill_commands() {
     for section in sections {
         assert!(String::from_utf8_lossy(&invalid.stderr).contains(section));
         assert!(String::from_utf8_lossy(&help.stdout).contains(section));
+        if section == "schema" {
+            // Unwrapped; see plugins_docs_schema_matches_committed_file.
+            continue;
+        }
         let value = success(run(&["plugins", "docs", section]));
         assert_eq!(value["section"], section);
         let content = value["content"].as_str().unwrap();
@@ -382,6 +387,39 @@ fn plugins_docs_guide_explains_manifest_migration() {
     assert!(manifest.contains("without a dialog"));
     assert!(manifest.contains(r#"permissions "ReadApplicationState""#));
     assert!(manifest.contains("yinz plugins reload file:tools"));
+}
+
+#[test]
+fn plugins_docs_schema_matches_committed_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let invalid_config = directory.path().join("invalid.kdl");
+    std::fs::write(&invalid_config, "options {").unwrap();
+    let committed = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/schema/plugin-protocol-v1.schema.json"),
+    )
+    .unwrap();
+    for config in [None, Some(&invalid_config)] {
+        let mut cmd = command(directory.path());
+        if let Some(config) = config {
+            cmd.arg("--config").arg(config);
+        }
+        let out = cmd.args(["plugins", "docs", "schema"]).output().unwrap();
+        // Not assert_eq!: a failure would dump both 700 KB documents.
+        assert!(
+            out.stdout == committed,
+            "output differs from the committed schema with config {config:?}: {} and {} bytes, stderr: {}",
+            out.stdout.len(),
+            committed.len(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let schema = success(out);
+        for definition in ["PluginCommand", "CommandReplies"] {
+            assert!(
+                schema["definitions"][definition].is_object(),
+                "{definition}"
+            );
+        }
+    }
 }
 
 #[test]

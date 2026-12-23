@@ -49,7 +49,13 @@ off a boundary. Never resume a failed live exchange.
 
 ## Public v1 JSON Schema
 
-In the matching source revision open `docs/schema/plugin-protocol-v1.schema.json`.
+Print the raw schema for the installed Yinz version, ready for a validator or
+code generator:
+
+```sh
+yinz plugins docs schema > plugin-protocol-v1.schema.json
+```
+
 The [generated Draft 7 schema](schema/plugin-protocol-v1.schema.json) is
 authoritative for canonical public v1 messages, events, commands and granted
 replies. Its root describes one JSON payload after the four-byte length prefix.
@@ -63,8 +69,8 @@ and validate the bare value there. The envelope has no command name and accepts
 overlapping successes. For example, a string map can look like a byte marker.
 Listing a command here grants no permission to call it.
 
-The Rust types and codec projections are the source. From that source checkout after changing them,
-run `cargo x plugin-schema` and commit both the JSON schema and the generated
+The Rust types and codec projections are the source. After changing them in a Yinz source
+checkout, run `cargo x plugin-schema` and commit both the JSON schema and the generated
 tables in this document. Run
 `cargo x plugin-schema --check` to compare bytes without writing.
 `cargo x test -p yinz-plugin-protocol` checks freshness and validates the
