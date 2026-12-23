@@ -832,6 +832,16 @@ plugin to remove all its guards:
 
     yinz plugins stop "file:$stage"
 
+Claude reports nothing when Esc interrupts a turn. Its state stays busy and its pane
+stays guarded until its next report. To close that pane and keep the other guards,
+exit Claude first. To keep Claude running, inspect the pane, clear any draft and
+reset its state to idle:
+
+    yinz agent recover terminal_7 --conversation ID --confirm-empty --interrupted
+
+`yinz agent status terminal_7` shows the conversation ID. Follow the
+[recovery steps](AGENT_CLI.md#unconfirmed-and-held-submissions) before confirming.
+
 [Guard a pane against closing](PLUGIN_SDK.md#guard-a-pane-against-closing) lists
 what a guard does not cover, such as quitting the session.
 
