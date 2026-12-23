@@ -228,6 +228,8 @@ struct TestBridge {
     collection: BridgeOwner,
     _receivers: Vec<Box<dyn std::any::Any>>,
     _dirs: Vec<tempfile::TempDir>,
+    /// The results sent to plugins that called commands, as `pipe_outcomes` found them.
+    command_results: Vec<(PluginId, u64, serde_json::Value)>,
 }
 
 impl TestBridge {
@@ -291,6 +293,16 @@ impl TestBridge {
                     plugin_id,
                     instance_id,
                 } => self.bridge.check_held_call(plugin_id, instance_id),
+                PluginInstruction::PluginEvent(
+                    plugin,
+                    _,
+                    generation,
+                    Event::CustomMessage(name, body),
+                ) if name == "command-result" => self.command_results.push((
+                    plugin,
+                    generation,
+                    serde_json::from_str(&body).unwrap(),
+                )),
                 _ => {},
             }
         }
@@ -503,6 +515,7 @@ impl TestBridge {
                 Box::new(receive_background_jobs),
             ],
             _dirs: vec![data_dir],
+            command_results: vec![],
         };
         started
             .recv_timeout(rv::remaining(Duration::from_secs(5)))

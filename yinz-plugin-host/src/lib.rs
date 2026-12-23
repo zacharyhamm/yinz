@@ -1625,6 +1625,7 @@ pub fn plugin_thread_main(
                     shutdown_send.clone(),
                     None,
                     (!is_eof).then_some(target_client_id),
+                    None,
                 )?;
             },
             PluginInstruction::CompactToggle {
@@ -1747,6 +1748,7 @@ pub fn plugin_thread_main(
                         shutdown_send.clone(),
                         notification_end,
                         origin,
+                        None,
                     )?;
                 }
             },
@@ -1866,6 +1868,11 @@ pub fn plugin_thread_main(
                 call,
                 result,
             } => plugin_bridge.reply_to_call(plugin_id, instance_id, &call, result),
+            PluginInstruction::CallCommand {
+                caller,
+                name,
+                payload,
+            } => plugin_bridge.call_command(caller, name, payload, shutdown_send.clone())?,
             PluginInstruction::CheckHeldCall {
                 plugin_id,
                 instance_id,

@@ -28,6 +28,11 @@ impl Session {
     /// Two shared plugins created by the first of two clients. Only the first registers
     /// `pr.open`; the second registers `pr.other`.
     fn new() -> Self {
+        Self::with("")
+    }
+
+    /// [`Self::new`], with `declarations` added to both manifests.
+    fn with(declarations: &str) -> Self {
         let directory = tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let (sender, server_receiver, screen_receiver, teardown) =
@@ -43,7 +48,9 @@ impl Session {
             yinz_test_support::link_executable(Path::new(&runner), &dir.join("peer"));
             std::fs::write(
                 dir.join("plugin.kdl"),
-                "runner \"exec\"\ncommand \"./peer\" \"manifest-commands\" \"one argument\"\n",
+                format!(
+                    "runner \"exec\"\ncommand \"./peer\" \"manifest-commands\" \"one argument\"\n{declarations}\n"
+                ),
             )
             .unwrap();
             std::fs::write(
@@ -120,12 +127,25 @@ impl Session {
         plugin: Option<String>,
         is_eof: bool,
     ) {
+        let payload = (!is_eof).then(|| "cli".into());
+        self.cli_pipe(target, pipe, name, plugin, payload);
+    }
+
+    /// A CLI pipe message without a payload is the end of the input.
+    fn cli_pipe(
+        &self,
+        target: ClientId,
+        pipe: &str,
+        name: &str,
+        plugin: Option<String>,
+        payload: Option<String>,
+    ) {
         self.send(PluginInstruction::CliPipe {
             focus_plugin: false,
             pipe_id: pipe.into(),
             name: name.into(),
-            payload: (!is_eof).then(|| "cli".into()),
-            is_eof,
+            is_eof: payload.is_none(),
+            payload,
             configuration: plugin.as_ref().map(|_| shared()),
             plugin,
             args: None,
@@ -401,5 +421,235 @@ fn named_command_call_stops_when_the_idle_provider_exits() {
     assert_eq!(
         std::fs::read_to_string(session.owner.join("calls")).unwrap(),
         before
+    );
+}
+
+const PERMISSION: &str = r#"permissions "MessageAndLaunchOtherPlugins""#;
+
+/// A payload that makes the peer call `calls`, each an ID, a name and a payload, and then answer
+/// with `result`.
+fn script(calls: &[(&str, &str, String)], result: serde_json::Value) -> String {
+    let calls: Vec<_> = calls
+        .iter()
+        .map(|(id, name, payload)| serde_json::json!({"id":id,"name":name,"payload":payload}))
+        .collect();
+    serde_json::json!({ "calls": calls, "result": result }).to_string()
+}
+
+fn answer(result: serde_json::Value) -> String {
+    script(&[], result)
+}
+
+impl Session {
+    /// Make the owner of `pr.open` call other commands, for the second client.
+    fn owner_calls(&self, pipe: &str, calls: &[(&str, &str, String)]) {
+        let payload = script(calls, serde_json::json!({"Ok":"started"}));
+        self.cli_pipe(SECOND, pipe, "pr.open", None, Some(payload));
+    }
+
+    /// The results a plugin received, once there are `count`. One more after that fails.
+    fn results(&self, dir: &Path, count: usize) -> Vec<serde_json::Value> {
+        wait_for_lines(dir, "result ", count);
+        // Whatever the plugins still had to send or handle has arrived after two rounds.
+        self.settle();
+        self.settle();
+        let results = logged(dir, "result ");
+        assert_eq!(results.len(), count, "{results:?}");
+        results
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+/// The peer writes its log from another process, so there is nothing to subscribe to.
+fn wait_for_lines(dir: &Path, prefix: &str, count: usize) {
+    let deadline = std::time::Instant::now() + default_timeout();
+    while logged(dir, prefix).len() < count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{prefix:?} was not logged {count} times: {}",
+            std::fs::read_to_string(dir.join("calls")).unwrap()
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// A wait on the caller's executor thread would stop both plugins for good.
+#[test]
+#[serial(plugin_tests)]
+fn named_command_plugins_on_one_thread_call_each_other_with_the_same_id() {
+    let _restore = super::headless::one_executor_thread();
+    let session = Session::with(PERMISSION);
+    let back = answer(serde_json::json!({"Ok":"from the owner"}));
+    let there = script(
+        &[("same", "pr.open", back)],
+        serde_json::json!({"Ok":"from the observer"}),
+    );
+    session.owner_calls("mutual", &[("same", "pr.other", there)]);
+    let result = |text| [serde_json::json!({"id":"same","result":{"Ok":text}})];
+    assert_eq!(
+        session.results(&session.owner, 1),
+        result("from the observer")
+    );
+    assert_eq!(
+        session.results(&session.observer, 1),
+        result("from the owner")
+    );
+
+    // The provider sees who called, and an ID that the host made.
+    assert_eq!(
+        logged(&session.owner, "caller "),
+        [
+            r#"{"Cli":"mutual"}"#.to_owned(),
+            format!(r#"{{"Plugin":{OBSERVER}}}"#)
+        ]
+    );
+    assert_eq!(
+        logged(&session.observer, "caller "),
+        [format!(r#"{{"Plugin":{OWNER}}}"#)]
+    );
+    let mut ids = logged(&session.owner, "call ");
+    ids.extend(logged(&session.observer, "call "));
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert!(ids.iter().all(|id| !id.starts_with("same ")), "{ids:?}");
+    // The first client owns both instances, and the second one started this.
+    for (dir, name, count) in [
+        (&session.owner, "pr.open", 2),
+        (&session.observer, "pr.other", 1),
+    ] {
+        let lines = logged(dir, &format!("piped {name} "));
+        assert_eq!(lines.len(), count);
+        for line in lines {
+            assert!(
+                line.starts_with(&format!("private=true actor={SECOND} ")),
+                "{line}"
+            );
+        }
+    }
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn named_command_plugin_calls_itself_and_hears_why_a_call_failed() {
+    let session = Session::with(PERMISSION);
+    let [_, observed] = session.delivered(|session| {
+        session.owner_calls(
+            "several",
+            &[
+                ("self", "pr.open", answer(serde_json::json!({"Ok":"mine"}))),
+                ("missing", "pr.unknown", "text".into()),
+                (
+                    "failed",
+                    "pr.other",
+                    answer(serde_json::json!({"Err":"no such request"})),
+                ),
+            ],
+        );
+        let results = session.results(&session.owner, 3);
+        let result = |id: &str| {
+            &results
+                .iter()
+                .find(|result| result["id"] == id)
+                .unwrap_or_else(|| panic!("{id}: {results:?}"))["result"]
+        };
+        assert_eq!(*result("self"), serde_json::json!({"Ok":"mine"}));
+        assert_eq!(
+            *result("failed"),
+            serde_json::json!({"Err":{"kind":"failed","message":"no such request"}})
+        );
+        let missing = &result("missing")["Err"];
+        assert_eq!(missing["kind"], "not_found");
+        assert!(missing["message"].as_str().unwrap().contains("pr.unknown"));
+    });
+    // The unknown name was not broadcast.
+    assert_eq!(observed.len(), 1, "{observed:?}");
+    assert!(observed[0].starts_with("pr.other "), "{observed:?}");
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn named_command_plugin_call_without_permission_is_refused() {
+    let session = Session::new();
+    let [_, observed] =
+        session.delivered(|s| s.owner_calls("refused", &[("a", "pr.other", "text".into())]));
+    let called = logged(&session.owner, "called ");
+    assert_eq!(called.len(), 1);
+    assert!(
+        called[0].starts_with(r#""a" refused: "#)
+            && called[0].contains("MessageAndLaunchOtherPlugins"),
+        "{called:?}"
+    );
+    assert!(observed.is_empty(), "{observed:?}");
+    assert!(session.results(&session.owner, 0).is_empty());
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn named_command_plugin_call_stops_when_the_idle_provider_exits() {
+    let session = Session::with(PERMISSION);
+    session.owner_calls("start", &[("held", "pr.other", "wait".into())]);
+    wait_for_lines(&session.observer, "call ", 1);
+    // A silent provider that runs gives no result.
+    assert!(session.results(&session.owner, 0).is_empty());
+    let pid: i32 = logged(&session.observer, "pid ")[0].parse().unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    wait_for_lines(&session.owner, "result ", 1);
+    let results = logged(&session.owner, "result ");
+    let result: serde_json::Value = serde_json::from_str(&results[0]).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(result["id"], "held");
+    let error = &result["result"]["Err"];
+    assert_eq!(error["kind"], "stopped");
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .ends_with("the outcome is unknown"));
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn named_command_plugin_call_result_never_reaches_a_replacement() {
+    let session = Session::with(PERMISSION);
+    session.owner_calls("start", &[("same", "pr.other", "wait".into())]);
+    wait_for_lines(&session.observer, "call ", 1);
+    session.send(PluginInstruction::ReloadPluginWithId(OWNER));
+    wait_for_lines(&session.owner, "commands set", 2);
+    session.settle();
+
+    // The provider answers the call of the old instance.
+    let call = logged(&session.observer, "call ")[0]
+        .split_once(' ')
+        .unwrap()
+        .0
+        .to_owned();
+    let late = serde_json::json!({"call":call,"result":{"Ok":"late"}}).to_string();
+    session.cli_pipe(
+        FIRST,
+        "answer",
+        "answer",
+        Some(format!("plugin_{OBSERVER}")),
+        Some(late),
+    );
+    assert!(session.results(&session.owner, 0).is_empty());
+
+    // The replacement gets its own result for the same ID.
+    session.owner_calls(
+        "again",
+        &[(
+            "same",
+            "pr.other",
+            answer(serde_json::json!({"Ok":"current"})),
+        )],
+    );
+    assert_eq!(
+        session.results(&session.owner, 1),
+        [serde_json::json!({"id":"same","result":{"Ok":"current"}})]
     );
 }

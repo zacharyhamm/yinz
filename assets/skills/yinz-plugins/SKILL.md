@@ -64,6 +64,11 @@ yinz --session main plugins call pr.open '{}'
 reason on stderr. After `stopped` or a timeout the outcome is unknown, so check before
 calling again.
 
+A plugin calls another plugin's command with `CallCommand`. It needs the
+`MessageAndLaunchOtherPlugins` permission and a `CustomMessage` subscription. The result
+arrives later as a `command-result` message, and never if the provider stays silent, so set
+a timeout. See "Call a command from another plugin" in the plugin guide.
+
 `plugins check --json` emits structured diagnostics even on failure. Always check
 process status.
 Reload discards in-memory state. Verify persisted data and subscriptions when relevant.

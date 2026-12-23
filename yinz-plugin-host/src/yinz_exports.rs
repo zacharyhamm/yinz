@@ -95,6 +95,7 @@ pub(crate) mod web_agents;
 
 use crate::plugin_map::PluginEnv;
 use crate::plugin_panes::Surface;
+use crate::plugin_process::client::fits_in_frame;
 use crate::response::guest_error;
 use crate::response::{granted, DecodedResponse};
 use crate::PluginInstruction;
@@ -211,18 +212,21 @@ fn supports_providers(env: &PluginEnv) -> bool {
             .is_some_and(|manifest| manifest.runner.is_some())
 }
 
+/// The generation of an instance that can still receive replies and messages.
+fn live_generation(env: &PluginEnv) -> Option<u64> {
+    env.generation.filter(|_| {
+        !env.unavailable.load(atomic::Ordering::Acquire)
+            && !env.cancel.load(atomic::Ordering::Acquire)
+    })
+}
+
 /// Replace the named commands of the calling instance. The owner comes from its environment.
 fn set_commands(
     env: &PluginEnv,
     commands: Vec<yinz_types::plugin_commands::CommandInfo>,
 ) -> Result<()> {
-    let generation = env
-        .generation
-        .filter(|_| {
-            !env.unavailable.load(atomic::Ordering::Acquire)
-                && !env.cancel.load(atomic::Ordering::Acquire)
-        })
-        .context("Named commands require a live plugin instance")?;
+    let generation =
+        live_generation(env).context("Named commands require a live plugin instance")?;
     anyhow::ensure!(
         env.workers
             .as_ref()
@@ -259,6 +263,39 @@ fn reply_to_call(env: &PluginEnv, call: String, result: Result<String, String>) 
             result,
         })
         .context("failed to send a command's reply")
+}
+
+/// The longest ID a plugin can give a command call.
+pub(crate) const MAX_CALL_ID_BYTES: usize = 1024;
+
+/// Pass on a command call. The plugin thread finds the provider and later sends the result, so
+/// this never waits for either. The caller's identity comes from the environment.
+fn call_command(env: &PluginEnv, id: String, name: String, payload: Option<String>) -> Result<()> {
+    // Without a generation the result could reach a later instance.
+    let generation =
+        live_generation(env).context("Command calls require a live plugin instance")?;
+    anyhow::ensure!(
+        id.len() <= MAX_CALL_ID_BYTES,
+        "The call ID is {} bytes, over the {MAX_CALL_ID_BYTES} byte limit",
+        id.len()
+    );
+    // A frame over the limit would count as a crash of the provider.
+    anyhow::ensure!(
+        payload.as_deref().is_none_or(fits_in_frame),
+        "The payload is too large"
+    );
+    env.senders
+        .send_to_plugin(PluginInstruction::CallCommand {
+            caller: yinz_bus::plugins::CommandCaller {
+                plugin_id: env.plugin_id,
+                generation,
+                client_id: env.client_id,
+                id,
+            },
+            name,
+            payload,
+        })
+        .context("failed to call a command")
 }
 
 /// Run one host command on behalf of a plugin, after checking that the plugin is permitted to.
@@ -402,6 +439,10 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             },
             PluginCommand::ReplyToCall { call, result } => {
                 reply_to_call(env, call, result).map_err(guest_error)?;
+                return granted(&kind, TypedReply::Unit(()));
+            },
+            PluginCommand::CallCommand { id, name, payload } => {
+                call_command(env, id, name, payload).map_err(guest_error)?;
                 return granted(&kind, TypedReply::Unit(()));
             },
             PluginCommand::ResolveProject { directory } => {

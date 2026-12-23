@@ -1041,6 +1041,7 @@ fn manifest(
                 }
                 if mode.starts_with("manifest-commands") {
                     writeln!(log, "pid {}", std::process::id())?;
+                    callback(json!({"Subscribe":["CustomMessage"]}), None)??;
                     let reply = callback(named_commands()?, None)?;
                     writeln!(log, "{}", named_commands_outcome(reply))?;
                 }
@@ -1141,6 +1142,13 @@ fn manifest(
             },
             Operation::Update(e) => {
                 writeln!(log, "update {}", e.event)?;
+                if mode == "manifest-commands"
+                    && let Some([name, body]) =
+                        e.event["CustomMessage"].as_array().map(Vec::as_slice)
+                    && name == "command-result"
+                {
+                    writeln!(log, "result {}", body.as_str().unwrap())?;
+                }
                 if mode == "manifest-workers-overlap" && e.event == "ConfigWasWrittenToDisk" {
                     callback(
                         json!({"RequestPluginPermissions":[]}),
@@ -1223,16 +1231,35 @@ fn manifest(
                             id.as_str().unwrap(),
                             delivery.message["name"]
                         )?;
+                        writeln!(log, "caller {}", delivery.message["source"])?;
                     }
                     // A call stays held unless its payload is an answer. `answer` can answer any
                     // call from a later message.
                     let payload = delivery.message["payload"].as_str().unwrap_or_default();
-                    if let Ok(mut answer) = serde_json::from_str::<Json>(payload)
-                        && answer.get("result").is_some()
-                    {
+                    // `calls` are made first, so that a call can be answered after it calls others.
+                    // `exit` ends the process instead.
+                    let mut answer = serde_json::from_str::<Json>(payload)
+                        .ok()
+                        .filter(Json::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    for command in answer["calls"].take().as_array().into_iter().flatten() {
+                        let outcome = match callback(json!({"CallCommand":command}), None)? {
+                            Ok(reply) => {
+                                assert_eq!(reply, Json::Null);
+                                "accepted".to_owned()
+                            },
+                            Err(reason) => format!("refused: {reason}"),
+                        };
+                        writeln!(log, "called {} {outcome}", command["id"])?;
+                    }
+                    if answer.get("exit").is_some() {
+                        return Ok(());
+                    }
+                    if answer.get("result").is_some() {
                         if let Some(id) = delivery.message.get("call") {
                             answer["call"] = id.clone();
                         }
+                        let answer = json!({"call":answer["call"],"result":answer["result"]});
                         let reply = callback(json!({"ReplyToCall":answer}), None)??;
                         assert_eq!(reply, Json::Null);
                     }

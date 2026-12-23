@@ -421,3 +421,23 @@ fn arrange_panes_wire_shape() {
         assert!(decode_command(wire.clone()).is_err(), "{wire}");
     }
 }
+
+#[test]
+fn call_command_takes_an_id_a_name_and_optional_text() {
+    for value in [
+        json!({"CallCommand":{"id":"a","name":"pr.open"}}),
+        json!({"CallCommand":{"id":"a","name":"pr.open","payload":"7"}}),
+    ] {
+        assert_eq!(encode(decode_command(value.clone()).unwrap()), value);
+    }
+    let null = json!({"CallCommand":{"id":"a","name":"pr.open","payload":null}});
+    command(&null, true);
+    for fields in [
+        json!({"name":"pr.open"}),
+        json!({"id":"a"}),
+        json!({"id":1,"name":"pr.open"}),
+        json!({"id":"a","name":"pr.open","payload":{"number":7}}),
+    ] {
+        command(&json!({ "CallCommand": fields }), false);
+    }
+}

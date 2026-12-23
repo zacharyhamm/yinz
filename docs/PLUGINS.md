@@ -588,7 +588,40 @@ answer it, and only once. Yinz logs and ignores any other reply.
 `yinz pipe --name pr.open -- '{}'` is a call too. It prints the reply and waits for it without
 a time limit, so a plugin must answer every message that has `call`. When `yinz pipe` reads
 stdin, each line is a call and the end of input is a message without `call`. Messages from
-keys and from other plugins never have `call`.
+keys and from `MessageToPlugin` never have `call`.
+
+### Call a command from another plugin
+
+`CallCommand { id, name, payload }` calls a command as a plugin. It needs the
+`MessageAndLaunchOtherPlugins` permission and returns `Unit` at once. Choose any `id` of at
+most 1 KiB to match the result; two plugins can use the same one. `payload` is optional text.
+
+The result arrives later as `CustomMessage("command-result", json)`, so subscribe to
+`CustomMessage` first. The JSON is `{ "id", "result" }`:
+
+| `result` | Meaning |
+|---|---|
+| `{ "Ok": text }` | The provider's reply. |
+| `{ "Err": { "kind": "not_found", "message" } }` | No running plugin has registered the name. A call made while the provider reloads can also end this way. |
+| `{ "Err": { "kind": "failed", "message" } }` | The provider answered with an error, or its reply was too large to deliver. |
+| `{ "Err": { "kind": "stopped", "message" } }` | The provider became unavailable, crashed, reloaded or unloaded. If it had already received the call, the message says that the outcome is unknown. |
+
+- If `CallCommand` itself returns an error, for example without the permission, no result
+  follows. An accepted call gives at most one result.
+- A running provider that never answers gives no result. Set a limit with `SetTimeout`
+  (`host.sleep` in the Rust SDK) and ignore a result that comes later. Yinz does not cancel or
+  retry a call.
+- The provider gets a message with `call` and the source `Plugin(caller)`, and answers it with
+  `ReplyToCall` as it answers the CLI. It acts for the client that the caller was acting for,
+  or for the client that owns its instance if that client has disconnected.
+- A plugin can call its own commands. The call is delivered after the current hook returns, so
+  never wait for a result inside a hook.
+- If the caller reloads or unloads, its result is dropped. The new instance never receives it.
+- A payload or result must fit in one 96 MiB frame after JSON escaping, with 1 MiB left for the
+  rest of the message. A larger payload is refused. A larger reply is reported as `failed`.
+
+The [example](../yinz-plugin-sdk/src/unit/consumer/examples/command_call.rs) has a provider
+and a caller with a time limit.
 
 ## Answer a permission request
 

@@ -119,6 +119,7 @@ pub(crate) fn denied(
         | GetProjectProviders
         | SetCommands
         | ReplyToCall
+        | CallCommand
         | ValidateProjectMatch
         | PublishProjectLocations
         | ResolveProject => Err(anyhow!("Permission denied: {permission:?}")),

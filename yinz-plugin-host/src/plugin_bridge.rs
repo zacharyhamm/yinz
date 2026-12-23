@@ -6,8 +6,8 @@ pub use lifecycle::{handle_plugin_crash, LoadingContext};
 
 use super::{PinnedExecutor, PluginId, PluginInstruction};
 use crate::pipes::{
-    apply_pipe_message_to_plugin, pipes_to_block_or_unblock, report_pipe_changes, CallReply,
-    PendingPipes, PipeOutcomes,
+    apply_pipe_message_to_plugin, pipes_to_block_or_unblock, report_pipe_changes, CallFailure,
+    CallReply, PendingPipes, PipeOutcomes,
 };
 use crate::plugin_loader::PluginLoader;
 use crate::plugin_map::{
@@ -17,9 +17,9 @@ use crate::plugin_map::{
 use crate::plugin_panes::{
     send_effects, Failure, PaneEffect, PaneRequest, PluginPanes, Prepared, Surface,
 };
-use crate::plugin_process::EventAdmission;
+use crate::plugin_process::{client::fits_in_frame, EventAdmission};
 use crate::{PipeStateChange, PluginRenderAsset};
-use yinz_bus::plugins::{PipeCompletion, PipeRequestId, PluginInstanceId};
+use yinz_bus::plugins::{CommandCaller, PipeCompletion, PipeRequestId, PluginInstanceId};
 use yinz_types::internal_ids::TabId;
 
 use log::info;
@@ -141,7 +141,7 @@ pub(crate) struct CachedPipeRoute {
     load: u64,
     // Replay narrows even a broadcast to one destination.
     directed: bool,
-    // The client a CLI pipe acts for if replay finds that it is a command call.
+    // The client a CLI pipe or a plugin's call acts for if replay finds that it is a command call.
     origin: Option<ClientId>,
 }
 struct PipeDelivery {
@@ -1512,6 +1512,7 @@ impl PluginBridge {
             shutdown,
             notification_end,
             Some(actor),
+            None,
         )
     }
 
@@ -1643,23 +1644,58 @@ impl PluginBridge {
         shutdown_sender: Sender<()>,
         notification_end: Option<NotificationEnd>,
     ) -> Result<()> {
-        self.pipe_with_origin(messages, shutdown_sender, notification_end, None)
+        self.pipe_with_origin(messages, shutdown_sender, notification_end, None, None)
+    }
+
+    /// Call the command `name` for a plugin. Exactly one message goes to its owner, or none.
+    pub(crate) fn call_command(
+        &mut self,
+        caller: CommandCaller,
+        name: String,
+        payload: Option<String>,
+        shutdown_sender: Sender<()>,
+    ) -> Result<()> {
+        let Some(owner) = yinz_types::plugin_commands::owner(&name) else {
+            let request = self.pending_pipes.begin_call(caller);
+            self.pending_pipes.not_found(request, &name);
+            self.finish_pipe_requests();
+            return Ok(());
+        };
+        let mut message = PipeMessage::new(
+            PipeSource::Plugin(caller.plugin_id),
+            name,
+            &None,
+            &None,
+            true,
+        );
+        message.payload = payload;
+        self.pipe_with_origin(
+            vec![(Some(owner), None, message)],
+            shutdown_sender,
+            None,
+            Some(caller.client_id),
+            Some(caller),
+        )
     }
 
     /// `origin` is the client that caused the messages. For a CLI pipe it also means that the
-    /// message can be a command call.
+    /// message can be a command call. `caller` is the plugin that made the one message as a
+    /// command call. Other messages from plugins have none and are never calls.
     pub(crate) fn pipe_with_origin(
         &mut self,
         messages: Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)>,
         shutdown_sender: Sender<()>,
         notification_end: Option<NotificationEnd>,
         origin: Option<ClientId>,
+        mut caller: Option<CommandCaller>,
     ) -> Result<()> {
         // URL fan-out is several destinations of the same input, not several requests.
         let mut requests = HashMap::new();
         let mut deliveries = vec![];
         for (plugin, client, message) in messages {
-            let request = if let PipeSource::Cli(stream) = &message.source {
+            let request = if let Some(caller) = caller.take() {
+                Some(self.pending_pipes.begin_call(caller))
+            } else if let PipeSource::Cli(stream) = &message.source {
                 Some(
                     *requests
                         .entry(stream.clone())
@@ -1767,6 +1803,11 @@ impl PluginBridge {
                     let call = self.pending_pipes.processing_call(request, id, instance_id);
                     message.call = Some(call);
                     acting = Some(origin).filter(|client| self.client_is_connected(client));
+                } else if matches!(message.source, PipeSource::Plugin(_)) {
+                    // Only a command call from a plugin has a request. The name changed hands
+                    // since it was looked up, so this plugin must not run it.
+                    self.pending_pipes.not_found(request, &message.name);
+                    continue;
                 } else {
                     self.pending_pipes.processing(request, id, instance_id);
                 }
@@ -3575,8 +3616,45 @@ impl PluginBridge {
     }
 
     fn finish_pipe_requests(&mut self) {
-        let outcomes = self.pending_pipes.take_ready();
+        let outcomes = self.take_finished_pipes();
         self.send_pipe_outcomes(outcomes);
+    }
+
+    /// Send the results of finished plugin calls and return the outcomes of finished CLI pipes.
+    /// Every path that can finish a pipe ends here, so that no result is left behind.
+    fn take_finished_pipes(&mut self) -> PipeOutcomes {
+        let outcomes = self.pending_pipes.take_ready();
+        for (caller, result) in self.pending_pipes.take_results() {
+            self.send_command_result(caller, result);
+        }
+        outcomes
+    }
+
+    /// The result belongs to the generation that made the call: it is dropped if that instance
+    /// is gone, and a replacement never receives it.
+    fn send_command_result(&self, caller: CommandCaller, result: Result<String, CallFailure>) {
+        let encode = |result: Result<String, CallFailure>| {
+            let result = result.map_err(|failure| {
+                let (kind, message) = failure.into_kind();
+                serde_json::json!({ "kind": kind, "message": message })
+            });
+            serde_json::json!({ "id": caller.id, "result": result }).to_string()
+        };
+        let mut json = encode(result);
+        // The event nests this text in a JSON frame. A frame over the limit would count as a
+        // crash of the caller.
+        if !fits_in_frame(&json) {
+            json = encode(Err(CallFailure::Failed("the reply is too large".into())));
+        }
+        self.senders
+            .send_plugin_event(
+                caller.plugin_id,
+                caller.client_id,
+                Some(caller.generation),
+                Event::CustomMessage("command-result".into(), json),
+            )
+            .context("failed to send a command's result")
+            .non_fatal();
     }
 
     pub(crate) fn send_pipe_outcomes(&self, outcomes: PipeOutcomes) {
@@ -3609,7 +3687,7 @@ impl PluginBridge {
             instance,
             "Plugin instance retired before completing its pipe",
         );
-        self.pending_pipes.take_ready()
+        self.take_finished_pipes()
     }
 
     pub fn update_cli_pipe_state(&mut self, completions: Vec<PipeCompletion>) -> PipeOutcomes {
@@ -3620,7 +3698,7 @@ impl PluginBridge {
                 self.check_held_call(owner.0, owner.1);
             }
         }
-        self.pending_pipes.take_ready()
+        self.take_finished_pipes()
     }
 
     /// Apply a plugin's answer to a command call. The caller gets the text before its pipe is
@@ -3638,7 +3716,7 @@ impl PluginBridge {
                 .send_to_server(ServerInstruction::CliPipeOutput(stream, text))
                 .context("failed to send a command's reply")
                 .non_fatal(),
-            CallReply::Failed => {},
+            CallReply::Stored | CallReply::Failed => {},
             CallReply::Ignored => {
                 let call: String = call.chars().take(64).collect();
                 log::warn!(

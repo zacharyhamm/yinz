@@ -471,7 +471,9 @@ pub(super) fn command_permission(kind: CommandType) -> Option<PermissionType> {
         CommandType::UnblockCliPipeInput
         | CommandType::BlockCliPipeInput
         | CommandType::CliPipeOutput => PermissionType::ReadCliPipes,
-        CommandType::MessageToPlugin => PermissionType::MessageAndLaunchOtherPlugins,
+        CommandType::MessageToPlugin | CommandType::CallCommand => {
+            PermissionType::MessageAndLaunchOtherPlugins
+        },
         CommandType::ListClients
         | CommandType::DumpSessionLayout
         | CommandType::GetPanePid

@@ -552,7 +552,7 @@ fn start_named_command(yinz: &TestSession, dir: &Path) -> (PathBuf, PluginStatus
     let path = yinz_test_support::stage_sdk_peer(
         dir,
         "named-command",
-        r#"permissions "ChangeApplicationState" "ReadCliPipes""#,
+        r#"permissions "ChangeApplicationState" "ReadCliPipes" "MessageAndLaunchOtherPlugins""#,
     )
     .join("plugin.kdl");
     plugin_request_with(
@@ -738,6 +738,25 @@ fn named_command_call_prints_the_reply_or_the_reason() {
         assert_eq!(call_reply(&session, &["pr.open", "release"]), "second\n");
         assert_eq!(first.join().unwrap(), "first\n");
     });
+    yinz.quit();
+}
+
+/// The plugin holds the CLI's call while it calls its own command, and answers from the result.
+#[test]
+fn named_command_call_from_a_plugin_returns_through_the_cli() {
+    let dir = plugin_dir();
+    let mut yinz = bare_session("", "layout { pane; }");
+    let session = yinz.session_name().to_owned();
+    let (_, owner) = start_named_command(&yinz, dir.path());
+    let reply = call_reply(&session, &["pr.open", "relay"]);
+    let result: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({
+            "id": "relayed",
+            "result": {"Ok": format!("pr.open from plugin_{}", owner.id)},
+        })
+    );
     yinz.quit();
 }
 

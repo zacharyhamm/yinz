@@ -1446,6 +1446,16 @@ fn a_message_to_another_plugin_needs_a_permission_but_a_message_to_self_does_not
         command_permission(CommandType::MessageToPlugin),
         Some(PermissionType::MessageAndLaunchOtherPlugins)
     );
+    assert_eq!(
+        command_permission(CommandType::CallCommand),
+        Some(PermissionType::MessageAndLaunchOtherPlugins)
+    );
+    // A refused call must not look accepted.
+    let refused = crate::response::denied(
+        CommandType::CallCommand,
+        Some(PermissionType::MessageAndLaunchOtherPlugins),
+    );
+    assert!(refused.is_err());
     assert_eq!(command_permission(CommandType::PostMessageToPlugin), None);
 }
 

@@ -5565,6 +5565,9 @@
         "BreakPanesToTabWithIndex": {
           "$ref": "#/definitions/ReplyNullableTabId"
         },
+        "CallCommand": {
+          "$ref": "#/definitions/ReplyUnit"
+        },
         "CancelPluginTest": {
           "$ref": "#/definitions/ReplyUnit"
         },
@@ -17935,6 +17938,37 @@
           },
           "required": [
             "ReplyToCall"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "CallCommand": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "payload": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "CallCommand"
           ],
           "type": "object"
         },

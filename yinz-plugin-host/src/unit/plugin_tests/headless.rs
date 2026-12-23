@@ -748,7 +748,7 @@ fn a_guest_opening_a_refused_lua_entry_returns_with_one_executor_thread() {
     );
 }
 
-fn one_executor_thread() -> impl Drop {
+pub(super) fn one_executor_thread() -> impl Drop {
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {

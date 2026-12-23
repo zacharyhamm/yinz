@@ -20,7 +20,7 @@ the native Yinz worker. Dependency boundary tests query all targets.
 
 ```sh
 cargo build --locked --offline -p yinz-plugin-sdk --lib
-cargo build --locked --offline --manifest-path yinz-plugin-sdk/src/unit/consumer/Cargo.toml --bins --example palette
+cargo build --locked --offline --manifest-path yinz-plugin-sdk/src/unit/consumer/Cargo.toml --bins --example palette --example command_call
 cargo build --locked --offline --manifest-path yinz-plugin-sdk/src/unit/consumer/Cargo.toml --no-default-features --features ui --example ui
 cargo build --locked --offline --manifest-path yinz-plugin-sdk/src/unit/consumer/Cargo.toml --no-default-features --features markdown --example markdown
 env CARGO_NET_OFFLINE=true cargo x test -p yinz-plugin-sdk
@@ -39,7 +39,7 @@ rustdoc pass checks links, the UI-only doctest compiles the guest example,
 and the `ui,test-support` pass executes the `src/testing.rs` and UI Harness
 examples.
 
-The separate consumer builds check the default Hello and palette plugins, the UI-only
+The separate consumer builds check the default Hello, palette and command call plugins, the UI-only
 public API and the Markdown API with its implied UI feature. Each uses
 only the SDK. The lockfile includes optional packages for all three.
 

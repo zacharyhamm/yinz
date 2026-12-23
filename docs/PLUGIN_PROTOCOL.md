@@ -294,6 +294,7 @@ interface CommandArgs {
   BreakPanesToNewTab: [Wire<"PaneId">[], string | null, boolean];
   BreakPanesToTabWithId: [Wire<"PaneId">[], Integer, boolean];
   BreakPanesToTabWithIndex: [Wire<"PaneId">[], Integer, boolean];
+  CallCommand: { id: string; name: string; payload?: string | null };
   CancelPluginTest: string;
   CancelWebRequest: string;
   ChangeFloatingPanesCoordinates: [Wire<"PaneId">, Wire<"FloatingPaneCoordinates">][];
@@ -592,6 +593,7 @@ interface CommandReplies {
   BreakPanesToNewTab: Integer | null;
   BreakPanesToTabWithId: Integer | null;
   BreakPanesToTabWithIndex: Integer | null;
+  CallCommand: null;
   CancelPluginTest: null;
   CancelWebRequest: null;
   ChangeFloatingPanesCoordinates: null;
@@ -1559,16 +1561,27 @@ commands listed in the [runner protocol](PLUGIN_RUNNERS.md#wire-format).
 - `SetCommands` replaces the calling instance's named commands and acknowledges
   with bare null. A refused call changes nothing. See
   [Named commands](PLUGINS.md#named-commands) for the rules and message routing.
-- `PipeMessage.call` is present when a CLI caller waits for this plugin's reply: the
+- `PipeMessage.call` is present when the sender expects this plugin's reply. Either the
   message came from a CLI pipe, reached the plugin that registered its name, and is not
-  the end-of-input message. The key is omitted otherwise. Its value is an opaque ID.
+  the end-of-input message, or another plugin sent it with `CallCommand`. The key is omitted
+  otherwise, including for `MessageToPlugin`. Its value is an opaque ID that the host makes.
 - `ReplyToCall` answers a call with `{"Ok": text}` or `{"Err": reason}` and acknowledges
   with bare null. It needs no permission. Send it from the `pipe` operation or from any
   later one. The host accepts the first reply from the instance that received the call,
   including its named workers. It logs and ignores a late, repeated or foreign reply, and
   still acknowledges it. Text over 32 MiB is refused with an error, and the call can still
-  be answered. `UnblockCliPipeInput` ends a call without a reply: send it from the `pipe`
-  operation, or later if that operation also sent `BlockCliPipeInput`.
+  be answered. `UnblockCliPipeInput` ends a CLI call without a reply: send it from the `pipe`
+  operation, or later if that operation also sent `BlockCliPipeInput`. It cannot end a
+  plugin's call.
+- `CallCommand` calls a registered command and acknowledges with bare null before the
+  provider runs. It needs `MessageAndLaunchOtherPlugins`. The result arrives at most once, as
+  a `CustomMessage` event named `command-result` whose text is the JSON
+  `{"id": id, "result": {"Ok": text}}` or
+  `{"id": id, "result": {"Err": {"kind": kind, "message": text}}}`, where `kind` is
+  `not_found`, `stopped` or `failed`. Only the instance or named worker that made the call
+  receives it. An `id` over 1 KiB, or a `payload` over 95 MiB after JSON escaping, is
+  refused with an error and gives no result. See
+  [Call a command from another plugin](PLUGINS.md#call-a-command-from-another-plugin).
 
 ### Compatibility on typed reads
 

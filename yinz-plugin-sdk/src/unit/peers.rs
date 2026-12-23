@@ -155,11 +155,13 @@ impl<const PANE: bool> Plugin for Recipient<PANE> {
 
 /// Registers `pr.open`. A key takes the client that pressed it to the second tab. The payload of
 /// a call selects its answer: `fail` fails, `pid` is the process ID, `hold` waits for a call with
-/// the payload `release`, which is answered first, and `held` says whether one is waiting. Any
-/// other call is answered with the plugin's ID.
+/// the payload `release`, which is answered first, and `held` says whether one is waiting. `relay`
+/// calls `pr.open` as a plugin and answers with the result it gets. Any other call is answered
+/// with the plugin's ID.
 #[derive(Default)]
 pub struct NamedCommand {
     held: Option<String>,
+    relayed: Option<String>,
 }
 impl Plugin for NamedCommand {
     const CAPABILITIES: Capabilities = Recipient::<false>::CAPABILITIES;
@@ -171,6 +173,23 @@ impl Plugin for NamedCommand {
             },
         ]))
         .unwrap();
+        h.command(C::Subscribe(
+            [yinz_plugin_sdk::types::data::EventType::CustomMessage].into(),
+        ))
+        .unwrap();
+    }
+    fn update(&mut self, event: yinz_plugin_sdk::Event, h: &mut Host<'_>) -> bool {
+        if let yinz_plugin_sdk::Event::CustomMessage(name, body) = event
+            && name == "command-result"
+        {
+            let call = self.relayed.take().unwrap();
+            h.command(C::ReplyToCall {
+                call,
+                result: Ok(body),
+            })
+            .unwrap();
+        }
+        false
     }
     fn pipe(&mut self, msg: PipeMessage, h: &mut Host<'_>) -> bool {
         assert!(msg.name != "pr.open" || msg.is_private);
@@ -179,7 +198,7 @@ impl Plugin for NamedCommand {
                 assert_eq!(msg.payload.as_deref(), Some("{}"));
                 h.raw_json(json!({"SwitchTabTo":2})).unwrap();
             },
-            PipeSource::Cli(_) => {
+            PipeSource::Cli(_) | PipeSource::Plugin(_) => {
                 let Some(call) = msg.call else {
                     return false;
                 };
@@ -191,6 +210,15 @@ impl Plugin for NamedCommand {
                     Some("pid") => reply(call, Ok(std::process::id().to_string())),
                     Some("held") => reply(call, Ok(self.held.is_some().to_string())),
                     Some("hold") => self.held = Some(call),
+                    Some("relay") => {
+                        self.relayed = Some(call);
+                        h.command(C::CallCommand {
+                            id: "relayed".into(),
+                            name: "pr.open".into(),
+                            payload: None,
+                        })
+                        .unwrap();
+                    },
                     Some("release") => {
                         let first = self.held.take().unwrap();
                         reply(call, Ok("second".into()));

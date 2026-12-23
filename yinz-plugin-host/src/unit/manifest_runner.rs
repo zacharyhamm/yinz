@@ -11,6 +11,7 @@ use std::{
     sync::OnceLock,
     time::Instant,
 };
+use yinz_bus::plugins::CommandCaller;
 use yinz_test_support::Watched;
 
 fn fixture(mode: &str, pane: &str) -> (tempfile::TempDir, PathBuf) {
@@ -1563,6 +1564,7 @@ fn call_command(test: &mut TestBridge, id: PluginId, stream: &str, name: &str, p
             tokio::sync::mpsc::channel(1).0,
             None,
             Some(ClientId::new(1)),
+            None,
         )
         .unwrap();
 }
@@ -1594,6 +1596,35 @@ fn assert_stopped(results: &[(String, Result<(), String>)], stream: &str) {
     );
 }
 
+/// Handle pipe reports until the instance releases its pipes. Unloading also retires the
+/// executor's queue for the plugin, so this waits for the instance's own report instead of an
+/// executor barrier.
+fn released_pipes(
+    test: &mut TestBridge,
+    id: PluginId,
+    instance: PluginInstanceId,
+) -> Vec<(String, Result<(), String>)> {
+    let instructions = test.receiver::<PluginInstruction>();
+    let mut results = vec![];
+    loop {
+        match instructions
+            .recv_timeout(rv::default_timeout())
+            .expect("the instance releases its pipes")
+            .0
+        {
+            PluginInstruction::ReleasePluginInstancePipes(plugin, released) => {
+                assert_eq!((plugin, released), (id, instance));
+                results.extend(test.bridge.release_plugin_instance_pipes(plugin, released));
+                return results;
+            },
+            PluginInstruction::PipeCompleted(completion) => {
+                results.extend(test.bridge.update_cli_pipe_state(vec![completion]));
+            },
+            _ => {},
+        }
+    }
+}
+
 #[test]
 fn named_command_call_stops_when_the_provider_unloads_or_crashes() {
     for crash in [false, true] {
@@ -1614,27 +1645,7 @@ fn named_command_call_stops_when_the_provider_unloads_or_crashes() {
         } else {
             test.bridge.unload_plugin(id).unwrap();
         }
-        // Unloading also retires the executor's queue for this plugin, so wait for the
-        // instance's own report instead of an executor barrier.
-        let instructions = test.receiver::<PluginInstruction>();
-        let mut results = vec![];
-        loop {
-            match instructions
-                .recv_timeout(rv::default_timeout())
-                .expect("the instance releases its pipes")
-                .0
-            {
-                PluginInstruction::ReleasePluginInstancePipes(plugin, released) => {
-                    assert_eq!((plugin, released), (id, instance));
-                    results.extend(test.bridge.release_plugin_instance_pipes(plugin, released));
-                    break;
-                },
-                PluginInstruction::PipeCompleted(completion) => {
-                    results.extend(test.bridge.update_cli_pipe_state(vec![completion]));
-                },
-                _ => {},
-            }
-        }
+        let mut results = released_pipes(&mut test, id, instance);
         results.extend(test.pipe_outcomes());
         results.retain(|(stream, _)| stream != "crash");
         assert_stopped(&results, "held");
@@ -1927,6 +1938,254 @@ fn close_guard_is_dropped_by_unload_and_crash() {
             "crash: {crash}"
         );
     }
+}
+
+/// A plugin that is not running in the test bridge, so its results stay readable.
+const ABSENT: (PluginId, u64) = (PluginId::new(777), u64::MAX);
+
+fn plugin_call(test: &mut TestBridge, id: &str, name: &str, payload: &str) {
+    test.bridge
+        .call_command(
+            CommandCaller {
+                plugin_id: ABSENT.0,
+                generation: ABSENT.1,
+                client_id: ClientId::new(1),
+                id: id.into(),
+            },
+            name.into(),
+            Some(payload.into()),
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap();
+}
+
+/// Let the peer finish its work and return the results sent to [`ABSENT`].
+fn plugin_results(test: &mut TestBridge, id: PluginId) -> Vec<serde_json::Value> {
+    for _ in 0..2 {
+        assert!(call_results(test, id).is_empty(), "no CLI pipe is waiting");
+    }
+    std::mem::take(&mut test.command_results)
+        .into_iter()
+        .map(|(plugin, generation, result)| {
+            assert_eq!((plugin, generation), ABSENT);
+            result
+        })
+        .collect()
+}
+
+fn assert_result_stopped(results: &[serde_json::Value], id: &str) {
+    let [result] = results else {
+        panic!("{results:?}");
+    };
+    assert_eq!(result["id"], id);
+    let error = &result["result"]["Err"];
+    assert_eq!(error["kind"], "stopped", "{result}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("the outcome is unknown"),
+        "{result}"
+    );
+}
+
+#[test]
+fn named_command_plugin_call_stops_once_when_the_provider_goes_away() {
+    for (end, payload) in [
+        ("crash", r#"{"exit":true}"#),
+        ("unload", "wait"),
+        ("reload", "wait"),
+    ] {
+        let (_dir, root) = commands_fixture("commands", "", &["gone.open"]);
+        let mut test = TestBridge::new();
+        let id = start(&mut test, shared(&root, true));
+        let instance = test.instance_id(id, ClientId::new(1));
+        plugin_call(&mut test, end, "gone.open", payload);
+        test.wait_for_executor(id);
+        assert_eq!(received_calls(&root).len(), 1);
+        match end {
+            "unload" => {
+                assert!(plugin_results(&mut test, id).is_empty());
+                test.bridge.unload_plugin(id).unwrap();
+                assert!(released_pipes(&mut test, id, instance).is_empty());
+                assert!(test.pipe_outcomes().is_empty());
+                let sent: Vec<_> = std::mem::take(&mut test.command_results)
+                    .into_iter()
+                    .map(|(_, _, result)| result)
+                    .collect();
+                assert_result_stopped(&sent, end);
+                continue;
+            },
+            "reload" => {
+                assert!(plugin_results(&mut test, id).is_empty());
+                test.bridge.reload_plugin_with_id(id).unwrap();
+                test.finish_reload(id);
+            },
+            _ => {},
+        }
+        assert_result_stopped(&plugin_results(&mut test, id), end);
+        assert!(plugin_results(&mut test, id).is_empty());
+    }
+}
+
+/// The name is looked up when the call arrives and checked again when the loaded provider gets it.
+#[test]
+fn named_command_plugin_call_cached_while_loading_is_decided_at_replay() {
+    for (kept, name) in [(true, "wait.kept"), (false, "wait.dropped")] {
+        let (_dir, root) = commands_fixture("commands", "", &[name]);
+        let mut test = TestBridge::new();
+        let id = start(&mut test, shared(&root, true));
+        if !kept {
+            write_commands(&root, &["wait.other"]);
+        }
+        // The old instance keeps its names until the executor disposes of it.
+        let release = test.hold_executor(id);
+        test.bridge.reload_plugin_with_id(id).unwrap();
+        plugin_call(&mut test, "early", name, r#"{"result":{"Ok":"ready"}}"#);
+        assert!(test.bridge.pending_pipes.has_recipient(id));
+        release.send(()).unwrap();
+        test.finish_reload(id);
+        let results = plugin_results(&mut test, id);
+        let [result] = &results[..] else {
+            panic!("{results:?}");
+        };
+        assert_eq!(result["id"], "early");
+        if kept {
+            assert_eq!(result["result"]["Ok"], "ready");
+        } else {
+            assert_eq!(result["result"]["Err"]["kind"], "not_found", "{result}");
+        }
+        assert_eq!(calls(&root).contains("piped "), kept);
+    }
+}
+
+/// 32 MiB of quotes is a legal reply, and takes 128 MiB in the caller's frame.
+#[test]
+fn named_command_plugin_call_reports_a_reply_too_large_for_the_caller() {
+    let (_dir, root) = commands_fixture("commands", "", &["huge.open"]);
+    let mut test = TestBridge::new();
+    let id = start(&mut test, shared(&root, true));
+    let instance = test.instance_id(id, ClientId::new(1));
+    let running = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(ClientId::new(1)))
+        .unwrap();
+    let generation = running.lock().unwrap().generation().unwrap();
+    test.bridge
+        .call_command(
+            CommandCaller {
+                plugin_id: id,
+                generation,
+                client_id: ClientId::new(1),
+                id: "huge".into(),
+            },
+            "huge.open".into(),
+            None,
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap();
+    assert!(call_results(&mut test, id).is_empty());
+    let text = "\"".repeat(crate::yinz_exports::MAX_CALL_REPLY_BYTES);
+    test.bridge
+        .reply_to_call(id, instance, &received_calls(&root)[0], Ok(text));
+    let mut events = vec![];
+    for (instruction, _) in test.receiver::<PluginInstruction>().try_iter() {
+        if let PluginInstruction::PluginReply(plugin, client, owner, event, reply) = instruction {
+            assert_eq!((plugin, owner), (id, generation));
+            events.push((client, event, Some(reply)));
+        }
+    }
+    assert_eq!(events.len(), 1);
+    test.bridge
+        .plugin_replies(id, generation, events, tokio::sync::mpsc::channel(1).0)
+        .unwrap();
+    test.wait_for_executor(id);
+    let log = calls(&root);
+    let result = log
+        .lines()
+        .find_map(|line| line.strip_prefix("result "))
+        .expect("the caller gets a result");
+    let result: serde_json::Value = serde_json::from_str(result).unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({
+            "id": "huge",
+            "result": {"Err": {"kind": "failed", "message": "the reply is too large"}},
+        })
+    );
+    assert!(!running.lock().unwrap().is_unavailable());
+}
+
+#[test]
+fn named_command_plugin_call_refuses_what_it_cannot_deliver() {
+    use yinz_types::data::PluginCommand;
+    let (_dir, root) = commands_fixture(
+        "commands",
+        r#"permissions "MessageAndLaunchOtherPlugins""#,
+        &["limit.open"],
+    );
+    let mut test = TestBridge::new();
+    let id = start(&mut test, shared(&root, true));
+    let running = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(ClientId::new(1)))
+        .unwrap();
+    let mut running = running.lock().unwrap();
+    let env = running.env_mut();
+    let call = |env: &mut crate::plugin_map::PluginEnv, id: &str, payload: Option<String>| {
+        crate::yinz_exports::run_plugin_command(
+            env,
+            PluginCommand::CallCommand {
+                id: id.into(),
+                name: "limit.open".into(),
+                payload,
+            },
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    };
+    let longest = "x".repeat(crate::yinz_exports::MAX_CALL_ID_BYTES);
+    let error = call(env, &format!("{longest}x"), None).unwrap_err();
+    assert!(error.contains("byte limit"), "{error}");
+    // Every quote takes two bytes in the provider's frame.
+    let error = call(env, "a", Some("\"".repeat(48 << 20))).unwrap_err();
+    assert!(error.contains("payload is too large"), "{error}");
+    for flag in [env.unavailable.clone(), env.cancel.clone()] {
+        flag.store(true, Ordering::Release);
+        assert!(call(env, "a", None)
+            .unwrap_err()
+            .contains("live plugin instance"));
+        flag.store(false, Ordering::Release);
+    }
+    let generation = env.generation.take();
+    assert!(call(env, "a", None)
+        .unwrap_err()
+        .contains("live plugin instance"));
+    env.generation = generation;
+    call(env, &longest, None).unwrap();
+    let sent: Vec<_> = test
+        .receiver::<PluginInstruction>()
+        .try_iter()
+        .filter_map(|(i, _)| match i {
+            PluginInstruction::CallCommand { caller, .. } => Some(caller),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [CommandCaller {
+            plugin_id: id,
+            generation: generation.unwrap(),
+            client_id: ClientId::new(1),
+            id: longest,
+        }]
+    );
 }
 
 const TWO: &str = "workers \"first\" \"second\"";

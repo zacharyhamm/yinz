@@ -2603,9 +2603,10 @@ pub struct PipeMessage {
     /// the variable is as trustworthy as the process that set it.
     #[serde(default)]
     pub pane_id: Option<PaneId>,
-    /// Set when the sender waits for this plugin's reply: a CLI pipe reached the plugin that
-    /// registered its name with [`PluginCommand::SetCommands`]. Answer it with
-    /// [`PluginCommand::ReplyToCall`], from this callback or a later one.
+    /// Set when the sender expects this plugin's reply: a CLI pipe reached the plugin that
+    /// registered its name with [`PluginCommand::SetCommands`], or another plugin sent
+    /// [`PluginCommand::CallCommand`]. Answer it with [`PluginCommand::ReplyToCall`], from this
+    /// callback or a later one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
 }
@@ -3558,11 +3559,24 @@ pub enum PluginCommand {
     /// name. Requires `shared true` and pipe support, and no permission.
     SetCommands(Vec<crate::plugin_commands::CommandInfo>),
     /// Answer a command call: `call` is the value of [`PipeMessage::call`]. `Ok` is the text the
-    /// caller prints and `Err` is the reason it reports as a failure. Only the instance that
+    /// caller gets and `Err` is the reason it gets as a failure. Only the instance that
     /// received the call can answer it, once. The host logs and ignores any other reply.
     ReplyToCall {
         call: String,
         result: Result<String, String>,
+    },
+    /// Call the command `name` that a plugin registered with [`PluginCommand::SetCommands`].
+    /// Returns at once. The result arrives later, at most once, as
+    /// `CustomMessage("command-result", json)`, so subscribe to `CustomMessage`. The JSON is
+    /// `{"id", "result"}`: `id` is the caller's own, of at most 1 KiB, and `result` is
+    /// `{"Ok": text}` or `{"Err": {"kind", "message"}}`, where `kind` is `not_found`, `stopped`
+    /// or `failed`. Nothing arrives while a running provider stays silent. Requires
+    /// `MessageAndLaunchOtherPlugins`.
+    CallCommand {
+        id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<String>,
     },
     ValidateProjectMatch(serde_json::Value),
     PublishProjectLocations(serde_json::Value),

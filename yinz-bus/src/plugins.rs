@@ -394,6 +394,12 @@ pub enum PluginInstruction {
         call: String,
         result: std::result::Result<String, String>,
     },
+    /// A plugin calls a command by name.
+    CallCommand {
+        caller: CommandCaller,
+        name: String,
+        payload: Option<String>,
+    },
     /// Check that an instance is still running if it holds a command call. See
     /// `PluginBridge::check_held_call`.
     CheckHeldCall {
@@ -608,6 +614,17 @@ impl PluginRenderAsset {
             client_size: None,
         }
     }
+}
+
+/// The plugin instance that called a command, and the ID it chose to match the result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandCaller {
+    pub plugin_id: PluginId,
+    /// The result belongs to this runtime. A replacement never receives it.
+    pub generation: u64,
+    /// The client the caller was acting for.
+    pub client_id: ClientId,
+    pub id: String,
 }
 
 /// One input message, independent of the CLI stream it arrived on.

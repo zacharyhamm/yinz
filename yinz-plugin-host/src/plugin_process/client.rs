@@ -74,6 +74,12 @@ pub(super) fn escaped(text: &str) -> usize {
     })
 }
 
+/// Whether `text` fits in one frame as a JSON string, with 1 MiB left for the rest of the message.
+pub(crate) fn fits_in_frame(text: &str) -> bool {
+    const LIMIT: usize = MAX_FRAME - (1 << 20);
+    text.len() <= LIMIT / 6 || escaped(text) <= LIMIT
+}
+
 /// Apply the pre-bundling Text frame limit once to a complete display drain.
 pub fn check_output(text: &str) -> anyhow::Result<()> {
     if text.len() > (MAX_FRAME - 31) / 6 {
