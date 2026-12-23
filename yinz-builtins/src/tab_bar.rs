@@ -1057,12 +1057,9 @@ impl TabBar {
             };
             Some(vec![self.tab_row(viewer, 0, height, cols, gap, ends)?])
         };
-        // In a single row nothing gives way here, and the scroll position never does. A swap layout
-        // without keys does, although it has only one line.
+        // A swap layout without keys can give way even though it has only one line.
         let names = height > 1 && !self.session_label().is_empty();
-        let swap = height > 1
-            && !self.shows_scroll()
-            && self.widest_swap_layout_name(self.scroll).is_some();
+        let swap = height > 1 && self.widest_swap_layout_name().is_some();
         let stacked = [(true, true), (true, false), (false, true), (false, false)]
             .into_iter()
             .filter(|stacked| (stacked.0 || names) && (stacked.1 || swap));
@@ -1384,7 +1381,7 @@ impl TabBar {
             return None;
         }
         let right = cols.checked_sub(gap.end + self.button(strip, strip.count).cols())?;
-        let (status, reserved) = if strip.ends.right.own() {
+        let (mut status, reserved) = if strip.ends.right.own() {
             let budget = if strip.count > 1 {
                 right.saturating_sub(MIN_TAB_WIDTH)
             } else {
@@ -1405,12 +1402,20 @@ impl TabBar {
         } else {
             (strip.ends.right.shared().cloned(), 0)
         };
-        let right = right.checked_sub(reserved.max(status.as_ref().map_or(0, Block::cols)))?;
-        if strip.ends.right.shared().is_some() && strip.count > 1 && right < MIN_TAB_WIDTH {
+        let width = reserved.max(status.as_ref().map_or(0, Block::cols));
+        let mut spaces = Spaces { left, right }.reserve(true, width)?;
+        if strip.ends.right.shared().is_some() && strip.count > 1 && spaces.right < MIN_TAB_WIDTH {
             return None;
         }
-        let spaces = Spaces { left, right };
-        let (range, free) = self.notch_range(viewer, strip, spaces)?;
+        let (range, free) = self.notch_range(viewer, strip, spaces).or_else(|| {
+            // Overflow controls take priority over an optional indicator.
+            if reserved == 0 {
+                return None;
+            }
+            status = None;
+            spaces.right = right;
+            self.notch_range(viewer, strip, spaces)
+        })?;
         row.whole = range.len() == strip.count;
         let middle = range.start + free.tabs_on_left(range.len());
         if range.start > 0 {
@@ -1436,7 +1441,11 @@ impl TabBar {
             row.target(marker.block(), Target::Tab(range.end));
         }
         let place = range.end + usize::from(range.end < strip.count);
-        row.place(self.button(strip, place), Some(strip.plus), gap.end + right);
+        row.place(
+            self.button(strip, place),
+            Some(strip.plus),
+            gap.end + spaces.right,
+        );
         if let Some(status) = status {
             let start = cols - status.cols();
             row.place(status, None, start);
@@ -2374,31 +2383,32 @@ impl TabBar {
         Some(line)
     }
 
-    fn shows_scroll(&self) -> bool {
-        self.scroll.is_some()
+    /// A pane's scroll position can change with focus. Fit it inside the group's layout slot.
+    fn notch_indicator(&self, height: usize, right: usize) -> (Option<Block>, usize) {
+        let status = self
+            .indicator(height, Status::Indicator)
+            .filter(|block| block.room() <= right);
+        if self.tabs.len() == 1 {
+            return (status, 0);
+        }
+        let Some(widest) = self.indicator(height, Status::Widest) else {
+            return (status, 0);
+        };
+        if widest.room() > right {
+            return (None, 0);
+        }
+        // Leave room for every tab after the first before widening the layout for scrollback.
+        let spare = right.saturating_sub((self.tabs.len() - 1) * MIN_TAB_WIDTH);
+        let mut reserved = widest.cols();
+        if spare >= "[ SCROLL 0/0 ]".len()
             && self
                 .tabs
                 .iter()
-                .any(|tab| self.swap_layout_name(tab, self.scroll).is_none())
-    }
-
-    /// Keep the plus button in place even when the focused tab has no layout.
-    fn notch_indicator(&self, height: usize, right: usize) -> (Option<Block>, usize) {
-        let widest = self.indicator(height, Status::Widest);
-        let scroll = self
-            .scroll
-            .filter(|_| self.shows_scroll())
-            .map(|position| self.scroll_indicator(position));
-        let reserved = widest
-            .iter()
-            .chain(&scroll)
-            .filter(|block| block.room() <= right)
-            .map(Block::cols)
-            .max()
-            .unwrap_or(0);
-        let status = self
-            .indicator(height, Status::Indicator)
-            .filter(|block| block.room() <= right && block.cols() <= reserved);
+                .any(|tab| self.swap_layout_name(tab, true).is_none())
+        {
+            reserved = reserved.max(spare.min("[ SCROLL 00000/00000 ]".len()));
+        }
+        let status = status.filter(|block| block.cols() <= reserved);
         (status, reserved)
     }
 
@@ -2406,13 +2416,13 @@ impl TabBar {
     /// keys are above the layout.
     fn indicator(&self, height: usize, status: Status) -> Option<Block> {
         let steady = status == Status::Steady;
-        let scroll = self.scroll.filter(|_| !steady);
+        let scroll = self.scroll.filter(|_| !steady && status != Status::Widest);
         let tab = &self.tabs[self.active];
         let dim = dimmed(&self.mode);
         let name = if steady || status == Status::Widest {
-            self.widest_swap_layout_name(scroll)
+            self.widest_swap_layout_name()
         } else {
-            self.swap_layout_name(tab, scroll)
+            self.swap_layout_name(tab, scroll.is_some())
         };
         if let Some(name) = name {
             let keys = if steady {
@@ -2455,21 +2465,21 @@ impl TabBar {
         position.into()
     }
 
-    fn widest_swap_layout_name(&self, scroll: Option<(usize, usize)>) -> Option<String> {
+    fn widest_swap_layout_name(&self) -> Option<String> {
         self.tabs
             .iter()
-            .filter_map(|tab| self.swap_layout_name(tab, scroll))
+            .filter_map(|tab| self.swap_layout_name(tab, false))
             .max_by_key(|name| room(name))
     }
 
     /// The tab's swap layout, unless this scroll position is shown instead.
-    fn swap_layout_name(&self, tab: &TabInfo, scroll: Option<(usize, usize)>) -> Option<String> {
+    fn swap_layout_name(&self, tab: &TabInfo, scrolling: bool) -> Option<String> {
         tab.active_swap_layout_name
             .as_ref()
             .filter(|_| !self.hide_swap_layout)
             .map(|name| strip_control_characters(name).to_uppercase())
             // The default layout does not hide the scroll position.
-            .filter(|name| scroll.is_none() || name != "BASE")
+            .filter(|name| !scrolling || name != "BASE")
     }
 
     /// The keys that change the swap layout in an input mode.

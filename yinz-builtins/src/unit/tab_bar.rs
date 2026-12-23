@@ -2002,6 +2002,56 @@ fn cutout_reserves_the_same_layout_space_across_focus_changes() {
 }
 
 #[test]
+fn cutout_drops_a_layout_that_crowds_out_the_overflow_marker() {
+    let mut bar = Bar::new();
+    bar.mode(&cutout(36, 50));
+    let mut tabs = named_tabs(&["aaaaaa", "bbbbbb", "cccccc", "dddddd"], "base");
+    tabs[1].active_swap_layout_name = Some("vertical".into());
+    tabs[3].active_swap_layout_name = Some("x".repeat(20));
+    bar.tabs(&tabs);
+    bar.render(1, 80);
+    let expected = bar.regions().to_vec();
+    tabs[0].active = false;
+    tabs[1].active = true;
+    bar.tabs(&tabs);
+    bar.render(1, 80);
+    assert_eq!(bar.regions(), expected);
+    bar.click((0, 67), switch(4));
+    bar.click((0, 76), NEW_TAB);
+}
+
+#[test]
+fn cutout_keeps_tab_four_clickable_after_focus_and_scroll_updates() {
+    let mut bar = Bar::new();
+    bar.mode(&cutout(36, 50));
+    let mut tabs = named_tabs(&["one", "two", "three", "four"], "vertical");
+    tabs[1].active_swap_layout_name = Some("vertical".into());
+    tabs[2].active_swap_layout_name = Some("base".into());
+    bar.tabs(&tabs);
+    bar.render(1, 84);
+    let expected = bar.regions().to_vec();
+    bar.click((0, 67), switch(4));
+    tabs[0].active = false;
+    tabs[1].active = true;
+    bar.tabs(&tabs);
+    bar.event(Event::ActivePaneScroll(Some((2, 20))));
+    assert!(bar.render(1, 84)[0].contains("VERTICAL"));
+    assert_eq!(bar.regions(), expected);
+    bar.click((0, 67), switch(4));
+    bar.click((0, 70), NEW_TAB);
+
+    tabs[1].active = false;
+    tabs[2].active = true;
+    bar.tabs(&tabs);
+    for scroll in [Some((12345, 67890)), None] {
+        bar.event(Event::ActivePaneScroll(scroll));
+        bar.render(1, 84);
+        assert_eq!(bar.regions(), expected);
+        bar.click((0, 67), switch(4));
+    }
+}
+
+#[test]
 fn cutout_keeps_targets_with_scroll_or_shared_layout_keys() {
     for height in [1, 3] {
         let mut bar = Bar::new();
