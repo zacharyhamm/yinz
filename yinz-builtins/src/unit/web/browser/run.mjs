@@ -4040,6 +4040,7 @@ async function manageAgent(open) {
   check(fresh.submission_id.startsWith(fx.launchInstance + '.') && fresh.submission_id.split('.')[1] !== saved.submission_id.split('.')[1],
     'the next explicit launch must use the current instance and a fresh ID');
   await checkLaunch.click();
+  await until('fresh launch check sent', () => fx.bodies('/api/agent/launch').length >= attempts.length + 2);
   const freshAttempts = fx.bodies('/api/agent/launch').slice(attempts.length);
   check(freshAttempts.length === 2 && freshAttempts.every((body) => body.submission_id === fresh.submission_id),
     'recovering a launch must preserve its submission ID');
