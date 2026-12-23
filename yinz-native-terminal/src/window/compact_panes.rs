@@ -443,8 +443,12 @@ impl App {
         });
     }
 
-    fn pane_font_options(&self, scale: TextScale) -> FontOptions {
+    pub(super) fn pane_font_options(&self, scale: TextScale) -> FontOptions {
+        let label =
+            |font: &Option<LabelFont>| font.as_ref().map(|font| font.scaled(scale.factor()));
         FontOptions {
+            buttons: label(&self.active_fonts.buttons),
+            titles: label(&self.active_fonts.titles),
             size: pane_raster_size(&self.settings, scale, self.zoom, self.scale).clamp(
                 crate::text::font::MIN_FONT_SIZE,
                 crate::text::font::MAX_FONT_SIZE,

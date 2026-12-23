@@ -306,7 +306,7 @@ fn push_edges(
                 }
                 if let Some(rect) = line.and_then(|index| out.get_mut(index))
                     && rect.color == color
-                    && rect.y == y
+                    && (rect.y, rect.height) == (y, stroke)
                     && rect.x + rect.width as i32 == from
                 {
                     rect.width = (to - rect.x) as u32;

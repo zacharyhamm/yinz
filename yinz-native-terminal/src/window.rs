@@ -1140,16 +1140,13 @@ pub(crate) fn font_options(settings: &TerminalConfig, zoom: f32) -> FontOptions 
     fn named(family: &Option<String>) -> Option<String> {
         family.clone().filter(|value| !value.trim().is_empty())
     }
-    // As a part of the terminal's size, a label's size follows zoom, the monitor and the text size
-    // of the pane it is in.
+    let pixels = |points: f32| points_to_pixels(points) * zoom;
     let label = |font: ButtonFont<'_>| {
         (font != ButtonFont::default()).then(|| LabelFont {
             family: font.family.map(str::to_owned),
             weight: font.weight,
             italic: font.italic,
-            scale: font
-                .size
-                .map(|size| size / settings.font_size.unwrap_or(12.0)),
+            size: font.size.map(pixels),
         })
     };
     FontOptions {
@@ -1159,7 +1156,7 @@ pub(crate) fn font_options(settings: &TerminalConfig, zoom: f32) -> FontOptions 
         bold_family: named(&settings.font_bold),
         italic_family: named(&settings.font_italic),
         bold_italic_family: named(&settings.font_bold_italic),
-        size: points_to_pixels(settings.font_size.unwrap_or(12.0)) * zoom,
+        size: pixels(settings.font_size_points()),
         weight: settings.font_weight.unwrap_or(400),
         ligatures: settings.font_ligatures.unwrap_or(true),
         system_fonts: settings.system_fonts.unwrap_or(true),
@@ -1197,7 +1194,7 @@ fn font_features(settings: &TerminalConfig) -> Vec<crate::text::font::FontFeatur
 /// The raster size of a pane's text. The window's zoom applies on top of the pane's own size, so
 /// panes keep their sizes relative to each other.
 fn pane_raster_size(settings: &TerminalConfig, text: TextScale, zoom: f32, scale: f64) -> f32 {
-    points_to_pixels(settings.font_size.unwrap_or(12.0) * text.factor()) * zoom * scale as f32
+    points_to_pixels(settings.font_size_points() * text.factor()) * zoom * scale as f32
 }
 
 // Store the physical options actually used by the cache, after all scaling.

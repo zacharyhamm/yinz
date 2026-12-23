@@ -9,8 +9,11 @@ use crate::render::scene::{
 };
 use crate::testing::painter::Painter;
 use crate::text::font::labels_tests::{proportional, stack};
-use crate::text::font::LabelFont;
-use yinz_types::structured_render::{ButtonCell, GeometryRecord, PaneRect, WireCell, WireColor};
+use crate::text::font::{FontOptions, FontStack, LabelFont, DEFAULT_FONT_SIZE};
+use yinz_types::structured_render::{
+    ButtonCell, GeometryRecord, PaneRect, WireColor, ATTR_GROUP_CONTINUE, UNDERLINE_SHIFT,
+    UNDERLINE_STRAIGHT,
+};
 
 const FACE: Srgb = [100, 120, 140];
 const INK: Srgb = [250, 250, 250];
@@ -47,6 +50,19 @@ fn row(state: &TerminalState, cache: &mut GlyphCache, selection: Option<&Selecti
     out
 }
 
+fn row_in(phase: BlinkPhase, state: &TerminalState, cache: &mut GlyphCache) -> RowScene {
+    let mut out = RowScene::default();
+    let paints = Paints::default();
+    let mut context = context(state, &paints, cache);
+    context.phase = phase;
+    build_row(&context, cache, 0, &mut RowScratch::default(), &mut out);
+    out
+}
+
+fn places(scene: &RowScene) -> Vec<(i32, i32)> {
+    scene.glyphs.iter().map(|quad| (quad.x, quad.y)).collect()
+}
+
 /// The first and last pixel column of these glyphs.
 fn extent(glyphs: &[GlyphQuad]) -> (i32, i32) {
     let left = glyphs.iter().map(|glyph| glyph.x).min().unwrap();
@@ -56,6 +72,35 @@ fn extent(glyphs: &[GlyphQuad]) -> (i32, i32) {
         .max()
         .unwrap();
     (left, right)
+}
+
+/// Text of a button and what its cells have of their own.
+type Part<'a> = (&'a str, fn(&mut WireCell));
+
+/// A row of 24 cells with a button over these texts from the first cell.
+fn styled_button(parts: &[Part<'_>]) -> TerminalState {
+    Painter::state(2, 24, |painter| {
+        let mut col = 0;
+        for (text, style) in parts {
+            painter.styled(0, col, text, |cell| {
+                on_button(cell);
+                style(cell);
+            });
+            col += text.chars().count();
+        }
+        painter.links(&[(1, "https://example.com")]);
+        painter.hidden_cursor(1, 0);
+    })
+}
+
+fn plain(_: &mut WireCell) {}
+
+fn red(cell: &mut WireCell) {
+    cell.fg = WireColor::Rgb(255, 0, 0).pack();
+}
+
+fn underlined(cell: &mut WireCell) {
+    cell.attrs |= UNDERLINE_STRAIGHT << UNDERLINE_SHIFT;
 }
 
 /// A row of 24 cells with a button over `text` from the first cell.
@@ -149,9 +194,6 @@ fn other_text_and_a_kind_without_a_font_keep_the_grid() {
     ] {
         let scene = row(state, cache, None);
         let grid = row(state, &mut grid_cache(), None);
-        let places = |scene: &RowScene| -> Vec<(i32, i32)> {
-            scene.glyphs.iter().map(|quad| (quad.x, quad.y)).collect()
-        };
         assert_eq!(places(&scene), places(&grid));
     }
 }
@@ -215,10 +257,22 @@ fn a_shortened_label_keeps_whole_characters_and_no_gap() {
     assert_eq!(scene.color_glyphs.len(), 1);
     assert_eq!(scene.glyphs.len(), grid.glyphs.len());
 
-    let scene = row(&button("WW WWWWWW"), &mut cache, None);
-    let last = &scene.glyphs[scene.glyphs.len() - 2..];
-    let gap = last[1].x - (last[0].x + last[0].entry.width as i32);
-    assert!(gap <= 2, "{gap}");
+    // Some of these are cut at the blank, where the colour can change too.
+    let styles: [fn(&mut WireCell); 2] = [plain, red];
+    for (before, after) in (1..10).flat_map(|before| (1..5).map(move |after| (before, after))) {
+        for style in styles {
+            let (first, second) = (format!("{} ", "W".repeat(before)), "W".repeat(after));
+            let state = styled_button(&[(&first, plain), (&second, style)]);
+            let scene = row(&state, &mut cache, None);
+            let last = &scene.glyphs[scene.glyphs.len() - 2..];
+            if last[1].entry.height > last[0].entry.height / 2 {
+                // It all fits.
+                continue;
+            }
+            let gap = last[1].x - (last[0].x + last[0].entry.width as i32);
+            assert!(gap <= 2, "{before} {after}: {gap}");
+        }
+    }
 }
 
 #[test]
@@ -235,6 +289,135 @@ fn letters_have_the_colours_of_their_cells() {
     let scene = row(&state, &mut cache(), None);
     let colors: Vec<Srgb> = scene.glyphs.iter().map(|glyph| glyph.color).collect();
     assert_eq!(colors, [[255, 0, 0], INK, INK, INK]);
+}
+
+/// The terminal's font draws `->` as one arrow, which has only one paint.
+#[test]
+fn letters_with_another_paint_are_not_joined() {
+    let cache = |ligatures| {
+        let options = FontOptions {
+            ligatures,
+            buttons: Some(LabelFont::default()),
+            ..FontOptions::default()
+        };
+        GlyphCache::new(FontStack::build_with(&options, None).unwrap())
+    };
+    let (mut joined, mut apart) = (cache(true), cache(false));
+    let mut draws_alike = |state: &TerminalState, phase| {
+        let [one, other] = [&mut joined, &mut apart].map(|cache| {
+            let scene = row_in(phase, state, cache);
+            let quads = scene.glyphs.iter();
+            quads
+                .map(|quad| (quad.x, quad.y, quad.entry.width, quad.color))
+                .collect::<Vec<_>>()
+        });
+        one == other
+    };
+    assert!(!draws_alike(&button(" -> "), BlinkPhase::On));
+    let styles: [fn(&mut WireCell); 4] = [
+        red,
+        |cell| cell.attrs |= ATTR_HIDDEN,
+        |cell| cell.attrs |= ATTR_DIM,
+        |cell| cell.attrs |= ATTR_SLOW_BLINK,
+    ];
+    for (at, style) in styles.into_iter().enumerate() {
+        for parts in [
+            [
+                (" ", plain as fn(&mut WireCell)),
+                ("-", style),
+                ("> ", plain),
+            ],
+            [(" -", plain), (">", style), (" ", plain)],
+        ] {
+            let state = styled_button(&parts);
+            for phase in [BlinkPhase::On, BlinkPhase::Off] {
+                assert!(draws_alike(&state, phase), "{at} {phase:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_character_over_cells_with_different_paint_keeps_them() {
+    let state = styled_button(&[
+        (" a", plain),
+        ("b", |cell| cell.attrs |= ATTR_HIDDEN | ATTR_GROUP_CONTINUE),
+        (" ", plain),
+    ]);
+    let scene = row(&state, &mut cache(), None);
+    assert_eq!(
+        places(&scene),
+        places(&row(&state, &mut grid_cache(), None))
+    );
+}
+
+#[test]
+fn a_label_does_not_move_when_it_blinks() {
+    // Without a blink's paint, both letters have the same one and are kerned.
+    let state = styled_button(&[
+        (" A", |cell| cell.attrs |= ATTR_SLOW_BLINK),
+        ("V ", |cell| {
+            red(cell);
+            cell.attrs |= ATTR_SLOW_BLINK;
+        }),
+    ]);
+    let mut cache = cache();
+    let [on, off] =
+        [BlinkPhase::On, BlinkPhase::Off].map(|phase| places(&row_in(phase, &state, &mut cache)));
+    assert_eq!(on.len(), 2);
+    assert_eq!(on, off);
+    let kerned = places(&row(&button(" AV "), &mut cache, None));
+    assert_ne!(on, kerned, "or the two could not be told apart");
+}
+
+#[test]
+fn a_link_or_a_line_under_a_part_keeps_a_label_in_its_cells() {
+    let mut cache = cache();
+    let mut in_cells = |parts: &[Part<'_>]| {
+        let state = styled_button(parts);
+        let scene = row(&state, &mut cache, None);
+        let grid = row(&state, &mut grid_cache(), None);
+        assert_eq!(scene.rects, grid.rects, "lines stay in their cells");
+        places(&scene) == places(&grid)
+    };
+    let link: fn(&mut WireCell) = |cell| cell.link = 1;
+    let struck: fn(&mut WireCell) = |cell| cell.attrs |= ATTR_STRIKE;
+    for style in [link, struck, underlined] {
+        assert!(in_cells(&[(" iiii", plain), ("iii", style), (" ", plain)]));
+        assert!(in_cells(&[(" ", plain), ("iii", style), ("iiii ", plain)]));
+    }
+    assert!(in_cells(&[(" ", plain), ("iiiiiii", link), (" ", plain)]));
+    // The other labels of the button and a line under all of one do not need the cells.
+    assert!(!in_cells(&[(" iiiiiii  ", plain), ("iii", link)]));
+    assert!(!in_cells(&[
+        (" ", plain),
+        ("iiiiiii", underlined),
+        (" ", plain)
+    ]));
+}
+
+#[test]
+fn a_label_ends_at_the_edge_of_its_pane() {
+    let pane = |x| PaneRect {
+        x,
+        cols: 4,
+        rows: 1,
+        ..PaneRect::default()
+    };
+    let state = Painter::state(2, 24, |painter| {
+        painter.styled(0, 0, "iiiiWWWW", on_button);
+        painter.geometry(&GeometryRecord {
+            panes: vec![pane(0), pane(4)],
+        });
+        painter.hidden_cursor(1, 0);
+    });
+    let mut cache = cache();
+    let edge = 4 * cache.metrics().width as i32;
+    let scene = row(&state, &mut cache, None);
+    let (narrow, wide) = scene.glyphs.split_at(4);
+    assert_eq!(narrow, row(&button("iiii"), &mut cache, None).glyphs);
+    assert!(extent(narrow).1 <= edge, "{narrow:?}");
+    assert!(extent(wide).0 >= edge, "{edge} {wide:?}");
 }
 
 #[test]
@@ -264,20 +447,27 @@ fn characters_the_font_lacks_keep_their_cells_within_the_label() {
 
 #[test]
 fn selected_and_right_to_left_labels_stay_in_their_cells() {
-    let places = |scene: &RowScene| -> Vec<(i32, i32)> {
-        scene.glyphs.iter().map(|quad| (quad.x, quad.y)).collect()
-    };
     let state = button(" illicit ");
     let selection = Selection::at(0, 2).extended_to(0, 4);
     assert_eq!(
         places(&row(&state, &mut cache(), Some(&selection))),
         places(&row(&state, &mut grid_cache(), Some(&selection)))
     );
-    let state = button(" \u{5e9}\u{5dc}ab ");
-    assert_eq!(
-        places(&row(&state, &mut cache(), None)),
-        places(&row(&state, &mut grid_cache(), None))
-    );
+    // Hebrew, Arabic, its numbers, Adlam and Samaritan.
+    for text in [
+        "\u{5e9}\u{5dc}",
+        "\u{634}\u{644}",
+        "\u{661}-\u{662}",
+        "\u{1e900}\u{1e901}",
+        "\u{800}\u{801}",
+    ] {
+        let state = button(&format!(" {text}illicit "));
+        assert_eq!(
+            places(&row(&state, &mut cache(), None)),
+            places(&row(&state, &mut grid_cache(), None)),
+            "{text:?}"
+        );
+    }
 }
 
 #[test]
@@ -313,7 +503,7 @@ fn a_button_in_a_panes_frame_is_a_title() {
 #[test]
 fn a_larger_label_stays_in_its_row() {
     let label = LabelFont {
-        scale: Some(3.0),
+        size: Some(3.0 * DEFAULT_FONT_SIZE),
         ..proportional()
     };
     let mut cache = GlyphCache::new(stack(Some(label), None));

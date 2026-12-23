@@ -31,7 +31,7 @@ mod margins;
 mod runs;
 mod units;
 
-use centering::{faces_of, same_background, Centering};
+use centering::{faces_of, pane_at, same_background, Centering};
 use decorations::{push_cursor, push_decorations, push_hollow_cursor, Underline};
 pub(crate) use decorations::{refresh_underlines, UnderlineSpan};
 use glyphs::{push_glyphs, spill_room};
@@ -978,13 +978,8 @@ impl<'a> RowContext<'a> {
 
     /// Whether a button here is a pane's title, which is in the pane but not in its content.
     fn label_kind(&self, row: usize, col: usize) -> LabelKind {
-        let in_title = || {
-            let (x, y) = (u16::try_from(col).ok()?, u16::try_from(row).ok()?);
-            let panes = &self.state.geometry().panes;
-            let pane = panes.iter().rev().find(|pane| pane.contains(x, y))?;
-            Some(!pane.content_contains(x, y))
-        };
-        if self.title.is_some() || in_title().unwrap_or(false) {
+        let in_frame = || pane_at(self.state, row, col).is_some_and(|pane| !pane.content);
+        if self.title.is_some() || in_frame() {
             LabelKind::Title
         } else {
             LabelKind::Button

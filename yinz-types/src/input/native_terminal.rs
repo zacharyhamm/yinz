@@ -257,6 +257,8 @@ pub struct TerminalConfig {
     pub title_font_size: Option<f32>,
 }
 
+/// The font size in points when `font_size` is unset.
+pub const DEFAULT_FONT_POINTS: f32 = 12.0;
 /// The scroll animation length when `scroll_animation_duration` is unset.
 pub const DEFAULT_SCROLL_ANIMATION_MS: u16 = 100;
 /// Shortest accepted `scroll_animation_duration`.
@@ -353,6 +355,11 @@ impl TerminalConfig {
 
     pub fn button_edge_or_default(&self) -> ButtonEdge {
         self.button_edge.unwrap_or_default()
+    }
+
+    /// The size of the terminal's font in points; unset means [`DEFAULT_FONT_POINTS`].
+    pub fn font_size_points(&self) -> f32 {
+        self.font_size.unwrap_or(DEFAULT_FONT_POINTS)
     }
 
     /// The font of button labels.

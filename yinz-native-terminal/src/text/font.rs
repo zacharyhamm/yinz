@@ -12,7 +12,7 @@ use crate::text::discovery::Discovery;
 
 #[cfg(test)]
 pub(crate) use labels::tests as labels_tests;
-pub use labels::{LabelFace, LabelFont, LabelKind, ShapedLabel, LABEL_STEPS};
+pub use labels::{LabelFace, LabelFont, LabelGlyph, LabelKind, ShapedLabel, LABEL_STEPS};
 pub use swash::GlyphId;
 
 mod clusters;
@@ -28,7 +28,6 @@ use raster::{as_drawn, crop_to_cell, Fit};
 use shaping::effective_features;
 
 pub const DEFAULT_FONT_SIZE: f32 = 16.0;
-pub const DEFAULT_FONT_POINTS: f32 = 12.0;
 const PIXELS_PER_INCH: f32 = if cfg!(target_os = "macos") {
     72.0
 } else {
@@ -342,6 +341,8 @@ impl FontOptions {
         Self {
             size: self.size * scale as f32,
             cell: self.cell.scaled(scale as f32),
+            buttons: self.buttons.as_ref().map(|font| font.scaled(scale as f32)),
+            titles: self.titles.as_ref().map(|font| font.scaled(scale as f32)),
             ..self.clone()
         }
     }
@@ -374,10 +375,13 @@ pub enum ClusterRaster {
 }
 
 pub fn script_of(text: &str) -> Script {
-    text.chars()
-        .map(|character| character.script())
-        .find(|script| !matches!(script, Script::Common | Script::Inherited | Script::Unknown))
-        .unwrap_or(Script::Common)
+    text.chars().find_map(own_script).unwrap_or(Script::Common)
+}
+
+/// The script of a character that belongs to only one, unlike punctuation and most marks.
+fn own_script(character: char) -> Option<Script> {
+    let script = character.script();
+    (!matches!(script, Script::Common | Script::Inherited | Script::Unknown)).then_some(script)
 }
 
 pub fn is_joining_control(character: char) -> bool {

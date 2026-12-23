@@ -4,6 +4,7 @@ use super::*;
 use crate::text::font::lookup::choose;
 use crate::text::font::raster::confine;
 use crate::text::font::raster::downscale;
+use yinz_types::input::native_terminal::DEFAULT_FONT_POINTS;
 
 fn fonts() -> FontStack {
     FontStack::embedded(DEFAULT_FONT_SIZE).unwrap()

@@ -27,9 +27,9 @@ struct Button {
 
 /// A pane's content or its frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct PanePart {
+pub(super) struct PanePart {
     index: usize,
-    content: bool,
+    pub(super) content: bool,
 }
 
 impl Centering {
@@ -216,7 +216,7 @@ impl Centering {
 
 /// The topmost pane at a cell. Until the session says where its panes are, the whole grid is the
 /// content of one.
-fn pane_at(state: &TerminalState, row: usize, col: usize) -> Option<PanePart> {
+pub(super) fn pane_at(state: &TerminalState, row: usize, col: usize) -> Option<PanePart> {
     let panes = &state.geometry().panes;
     if panes.is_empty() {
         return Some(PanePart {

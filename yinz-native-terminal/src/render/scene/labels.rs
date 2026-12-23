@@ -2,16 +2,20 @@
 //! label keeps to the button's cells, but its letters have their font's own widths.
 use crate::emulation::screen_buffer::Occupancy;
 use crate::render::atlas::{GlyphCache, LabelKey, Lookup};
+use crate::render::scene::centering::pane_at;
 use crate::render::scene::glyphs::{is_invisible, push_glyphs, spill_room};
 use crate::render::scene::runs::{clipped, push_run_glyph};
 use crate::render::scene::units::{push_unit, UnitCols};
 use crate::render::scene::{GlyphQuad, RowCell, RowContext, RowScene};
 use crate::render::sprites::is_sprite;
-use crate::text::font::{FaceStyle, LabelFace, LabelKind, ShapedLabel, LABEL_STEPS};
+use crate::text::font::{FaceStyle, LabelFace, LabelGlyph, LabelKind, ShapedLabel, LABEL_STEPS};
 use std::ops::Range;
 use std::rc::Rc;
-use swash::text::{Codepoint, Script};
-use yinz_types::structured_render::ATTR_REVERSE;
+use swash::text::{BidiClass, Codepoint};
+use yinz_types::structured_render::{
+    WireCell, ATTR_DIM, ATTR_FAST_BLINK, ATTR_HIDDEN, ATTR_REVERSE, ATTR_SLOW_BLINK, ATTR_STRIKE,
+    LINK_NONE,
+};
 
 /// The least part of its size a label is drawn at. Below that it ends in an ellipsis.
 const SMALLEST: f32 = 0.7;
@@ -28,9 +32,10 @@ struct Segment {
 }
 
 enum Piece {
-    /// Text in the label's font, and the cell of each of its characters.
+    /// Text of one ink in the label's font, and the cell of each of its characters.
     Text {
         style: FaceStyle,
+        ink: Ink,
         text: String,
         cells: Vec<usize>,
     },
@@ -47,15 +52,45 @@ enum Laid {
     Cells(Range<usize>),
 }
 
+/// What the paint of a cell's text depends on, in both phases of a blink so that a label does not
+/// move with it.
+type Ink = (u32, u32, u16);
+
+fn ink(cell: &WireCell) -> Ink {
+    let paint = ATTR_DIM | ATTR_REVERSE | ATTR_HIDDEN | ATTR_SLOW_BLINK | ATTR_FAST_BLINK;
+    (cell.fg, cell.bg, cell.attrs & paint)
+}
+
+/// Whether cells have something that stays in them when their letters move: a link, which opens
+/// where its cells are, or a line under or through only some of them.
+fn has_fixed_parts(cells: &[RowCell]) -> bool {
+    let mut heads = cells
+        .iter()
+        .filter(|entry| entry.occupancy != Occupancy::WideTail)
+        .map(|entry| &entry.cell);
+    let lines = |cell: &WireCell| {
+        let (under, through) = (cell.underline_style(), cell.has(ATTR_STRIKE));
+        (under, through, cell.underline_color)
+    };
+    let first = heads.clone().next().map(lines);
+    heads.any(|cell| cell.link != LINK_NONE || Some(lines(cell)) != first)
+}
+
 fn is_blank(entry: &RowCell) -> bool {
     !entry.cluster && is_invisible(entry.cell.character())
 }
 
-/// Whether text from right to left needs its cells, which the session put in reading order.
+/// Whether text from right to left needs its cells, which the session put in reading order. Arabic
+/// numbers count too: what stands between two of them runs leftwards.
 fn runs_leftwards(character: char) -> bool {
     matches!(
-        character.script(),
-        Script::Arabic | Script::Hebrew | Script::Syriac | Script::Thaana | Script::Nko
+        character.bidi_class(),
+        BidiClass::R
+            | BidiClass::AL
+            | BidiClass::AN
+            | BidiClass::RLE
+            | BidiClass::RLO
+            | BidiClass::RLI
     )
 }
 
@@ -188,13 +223,19 @@ fn pieces(
         }
         let style = entry.paint.style;
         let face = cache.label_face(kind, style)?;
-        if cache.draws(face.font, &unit) {
+        // One glyph can stand for several characters but has one paint.
+        let own = ink(&entry.cell);
+        let one_ink = cells[col..end]
+            .iter()
+            .all(|part| part.occupancy == Occupancy::WideTail || ink(&part.cell) == own);
+        if one_ink && cache.draws(face.font, &unit) {
             let same = match pieces.last_mut() {
                 Some(Piece::Text {
                     style: last,
+                    ink,
                     text,
                     cells,
-                }) if *last == style => Some((text, cells)),
+                }) if (*last, *ink) == (style, own) => Some((text, cells)),
                 _ => None,
             };
             let characters = std::iter::repeat_n(col, unit.chars().count());
@@ -205,6 +246,7 @@ fn pieces(
                 },
                 None => pieces.push(Piece::Text {
                     style,
+                    ink: own,
                     text: unit.clone(),
                     cells: characters.collect(),
                 }),
@@ -236,6 +278,14 @@ fn width_of(piece: &Laid, cell: u32, scale: f32) -> f32 {
     }
 }
 
+/// The text up to the last glyph that `keeps` holds for.
+fn up_to_last(shaped: &ShapedLabel, keeps: impl Fn(&LabelGlyph) -> bool) -> Rc<ShapedLabel> {
+    let last = shaped.glyphs.iter().rposition(keeps);
+    let glyphs = shaped.glyphs[..last.map_or(0, |last| last + 1)].to_vec();
+    let width = glyphs.last().map_or(0.0, |glyph| glyph.end);
+    Rc::new(ShapedLabel { glyphs, width })
+}
+
 /// Keeps what fits in `room` with an ellipsis after it, or nothing if only that would be left.
 fn shorten(
     laid: Vec<Laid>,
@@ -255,33 +305,21 @@ fn shorten(
     let shaped = cache.shape_label(face.font, face.size, mark);
     let mut left = room - shaped.width * scale;
     let mut kept = Vec::new();
-    // The cell whose colour the ellipsis has.
-    let mut end = None;
     for piece in laid {
         let width = width_of(&piece, cell, scale);
         let whole = width <= left;
         left -= width;
-        let piece = match piece {
+        kept.push(match piece {
             piece if whole => piece,
             Laid::Text {
                 face,
                 shaped,
                 cells,
             } => {
-                let mut glyphs = shaped.glyphs.clone();
-                glyphs.retain(|glyph| glyph.end * scale <= left + width);
-                // No gap before the ellipsis.
-                while let Some(last) = glyphs.last()
-                    && cells
-                        .get(last.source)
-                        .is_none_or(|col| is_blank(&row[*col]))
-                {
-                    glyphs.pop();
-                }
-                let width = glyphs.last().map_or(0.0, |glyph| glyph.end);
+                let fits = |glyph: &LabelGlyph| glyph.end * scale <= left + width;
                 Laid::Text {
                     face,
-                    shaped: Rc::new(ShapedLabel { glyphs, width }),
+                    shaped: up_to_last(&shaped, fits),
                     cells,
                 }
             },
@@ -296,26 +334,34 @@ fn shorten(
                 }
                 Laid::Cells(cells.start..fits)
             },
-        };
-        let last = match &piece {
-            Laid::Text { shaped, cells, .. } => shaped
-                .glyphs
-                .last()
-                .and_then(|glyph| cells.get(glyph.source).copied()),
-            Laid::Cells(cells) => cells.clone().next(),
-        };
-        if last.is_some() {
-            end = last;
-            kept.push(piece);
-        }
+        });
         if !whole {
             break;
         }
     }
+    // The cell whose colour the ellipsis has. There is no gap before it.
+    let end = loop {
+        let last = match kept.last_mut()? {
+            Laid::Text { shaped, cells, .. } => {
+                let shows = |glyph: &LabelGlyph| {
+                    let col = cells.get(glyph.source);
+                    col.is_some_and(|col| !is_blank(&row[*col]))
+                };
+                *shaped = up_to_last(shaped, shows);
+                let last = shaped.glyphs.last();
+                last.and_then(|glyph| cells.get(glyph.source).copied())
+            },
+            Laid::Cells(cells) => cells.clone().next(),
+        };
+        match last {
+            Some(col) => break col,
+            None => kept.pop(),
+        };
+    };
     kept.push(Laid::Text {
         face,
         shaped,
-        cells: vec![end?; mark.chars().count()],
+        cells: vec![end; mark.chars().count()],
     });
     Some(kept)
 }
@@ -355,9 +401,12 @@ pub(super) fn push_labels(
             continue;
         };
         let kind = context.label_kind(source, col);
+        // Panes side by side can each have a button with the same mark, one right after the other.
+        let pane = pane_at(context.state, source, col);
         let end = (col + 1..cells.len())
             .find(|at| {
-                cells[*at].cell.button() != Some(mark) || context.label_kind(source, *at) != kind
+                cells[*at].cell.button() != Some(mark)
+                    || pane_at(context.state, source, *at) != pane
             })
             .unwrap_or(cells.len());
         if cache.label_face(kind, FaceStyle::Regular).is_some() {
@@ -395,7 +444,7 @@ fn push_segment(
             || context.selects(row, col)
             || context.cursor_breaks_runs == Some((row, col))
     });
-    if in_cells {
+    if in_cells || has_fixed_parts(&cells[segment.cells.clone()]) {
         return false;
     }
     let Some(pieces) = pieces(context, cache, cells, row, &mut segment, kind) else {
@@ -405,7 +454,9 @@ fn push_segment(
     let mut laid: Vec<Laid> = Vec::with_capacity(pieces.len());
     for piece in pieces {
         laid.push(match piece {
-            Piece::Text { style, text, cells } => {
+            Piece::Text {
+                style, text, cells, ..
+            } => {
                 let Some(face) = cache.label_face(kind, style) else {
                     return false;
                 };

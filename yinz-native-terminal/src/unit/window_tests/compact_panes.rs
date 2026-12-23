@@ -1142,6 +1142,20 @@ fn pane_text_sizes_scale_with_the_windows_zoom() {
 }
 
 #[test]
+fn label_sizes_follow_the_text_size_of_their_pane() {
+    let mut fixture = Fixture::scaled(200);
+    fixture.app.settings.button_font_size = Some(9.0);
+    fixture.app.change_scale(1.5, 1.0).unwrap();
+    for text in TextScale::all() {
+        let options = fixture.app.pane_font_options(text);
+        let expected = points_to_pixels(9.0) * 1.5 * text.factor();
+        for font in [&options.buttons, &options.titles] {
+            assert_eq!(font.as_ref().unwrap().size, Some(expected));
+        }
+    }
+}
+
+#[test]
 fn panes_at_two_text_sizes_draw_from_their_own_glyphs() {
     let mut fixture = Fixture::scaled(200);
     let small = TextScale::from_percent(50).unwrap();

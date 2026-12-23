@@ -605,3 +605,29 @@ fn deep_edges_are_as_thick_in_every_row_beside_a_notch() {
     };
     assert_eq!([0, 1, 2].map(thickness), [pitch as usize / 3; 3]);
 }
+
+#[test]
+fn touching_buttons_with_edges_of_different_depth_keep_them() {
+    // The first has the default edge, two pixels thick, and the second one pixel of the same shade.
+    let settings = TerminalConfig {
+        button_depth: Some(ButtonDepth::Lines(true)),
+        ..depths(1, Some(1), None)
+    };
+    let set = edges_set(settings, 1.0).unwrap();
+    let state = Painter::state(1, 6, |painter| {
+        painter.styled(0, 0, "abc", face(RAISED));
+        painter.styled(0, 3, "def", face(PRESSED));
+    });
+    let cells = CellMetrics {
+        stroke: 2,
+        ..metrics()
+    };
+    let height = cells.height as i32;
+    let places = row_places(0..1, 0, (cells.height, 0), 0..height, (0, 0));
+    let edges = placed_edges(&state, &Paints::default(), cells, set, &places);
+    let light = shades(FACE).0;
+    let middle = |button: i32| (3 * button + 1) * cells.width as i32;
+    assert_eq!(pixel(&edges, middle(0), 1), Some(light));
+    assert_eq!(pixel(&edges, middle(1), 0), Some(light));
+    assert_eq!(pixel(&edges, middle(1), 1), None);
+}

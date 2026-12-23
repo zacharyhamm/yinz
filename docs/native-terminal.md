@@ -760,6 +760,7 @@ explicit `true` against an unset saved value is equivalent. `smooth_scrolling`,
 omission means `true`, `true` and 100 milliseconds respectively. So do
 `button_pressed_depth`, `button_edge` and the `button_font*` and `title_font*`
 settings, whose defaults are under [Button font and depth](#button-font-and-depth).
+A label size equal to the saved size it would inherit is therefore equivalent.
 An invalid fragment, with or without `--write`, is refused with
 the same per-entry message as file validation, such as the `"ss1"` error above; it
 names the entry rather than drawing the source pointer that `yinz setup --check`
@@ -1186,13 +1187,16 @@ stays at the side it was aligned to. One that is too wide shrinks to as little a
 size and then ends in `…`. A font that is too tall for the row shrinks to fit it. Characters
 that the font lacks, such as emoji and icons, keep the terminal's fonts and cells. A label
 is drawn in cells of the terminal's font while part of it is selected or under the cursor,
-and always if it has right-to-left text. `ligatures` and `font_features` apply to labels in
+and always if it has right-to-left text, a hyperlink, or a line under or through only part
+of it. `ligatures` and `font_features` apply to labels in
 the terminal's font, and another font keeps its own ligatures.
 
 A blank `button_font` or `title_font` is the terminal's font, so `title_font ""` keeps
 titles in it when buttons have another. With `system_fonts false` no family is looked up,
 and with a family that is not installed, or that has only bitmaps, the window logs that and
 uses the terminal's font.
+Labels in the terminal's font also skip a `font_bold`, `font_italic` or `font_bold_italic`
+family that has only bitmaps.
 A family without the weight you ask for, or without an italic, uses its closest face and
 logs that too.
 None of these settings affect other terminals or the web client. The mark is three bits of a

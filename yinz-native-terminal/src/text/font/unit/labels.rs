@@ -87,7 +87,7 @@ fn a_label_without_a_usable_family_has_the_terminals_faces() {
                 family,
                 weight: Some(800),
                 italic: Some(true),
-                scale: None,
+                size: None,
             }),
             None,
         );
@@ -119,7 +119,7 @@ fn a_label_can_be_lighter_than_an_embedded_terminal_font() {
 fn labels_of_any_size_fit_the_cell_and_the_text_span_holds_them() {
     for scale in [0.6, 1.0, 1.4, 6.0] {
         let label = LabelFont {
-            scale: Some(scale),
+            size: Some(DEFAULT_FONT_SIZE * scale),
             ..proportional()
         };
         let mut fonts = stack(Some(label), None);
@@ -243,4 +243,111 @@ fn a_family_without_outlines_leaves_labels_in_the_terminals_font() {
     let digit = fonts.map(face.font, '1').unwrap();
     assert!(fonts.rasterize_label(digit, 56, 0).is_some());
     assert_eq!(face.font, fonts.primary[0]);
+}
+
+/// The bundled fonts, by discovery too.
+fn bundled(options: FontOptions) -> FontStack {
+    let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    let discovery = Discovery::synthetic(&fonts)
+        .expect("label font tests need fixture discovery/libfontconfig");
+    FontStack::build_with(&options, Some(discovery)).unwrap()
+}
+
+#[test]
+fn a_style_family_without_outlines_is_not_a_labels_font() {
+    for weight in [None, Some(700)] {
+        let mut fonts = bundled(FontOptions {
+            bold_family: Some("Noto Color Emoji".to_owned()),
+            buttons: Some(LabelFont {
+                size: Some(12.0),
+                weight,
+                ..LabelFont::default()
+            }),
+            ..FontOptions::default()
+        });
+        let bold = button(&fonts, FaceStyle::Bold);
+        let digit = fonts.map(bold.font, '1').unwrap();
+        assert!(fonts.rasterize_label(digit, 48, 0).is_some());
+        assert_eq!(bold.font, fonts.primary[FaceStyle::Bold.index()]);
+        assert_eq!(bold.size, 12.0);
+    }
+}
+
+#[test]
+fn a_label_in_the_terminals_family_follows_its_ligatures_by_any_name() {
+    let glyphs = |family: Option<&str>, label: &str, ligatures| -> Vec<GlyphId> {
+        let mut fonts = bundled(FontOptions {
+            family: family.map(str::to_owned),
+            ligatures,
+            buttons: Some(LabelFont {
+                family: Some(label.to_owned()),
+                ..LabelFont::default()
+            }),
+            ..FontOptions::default()
+        });
+        let face = button(&fonts, FaceStyle::Regular);
+        let shaped = fonts.shape_label(face.font, face.size, "->");
+        shaped.glyphs.iter().map(|glyph| glyph.glyph).collect()
+    };
+    let terminal = Some("Iosevka Term");
+    let joined = glyphs(terminal, "Iosevka Term", true);
+    let apart = glyphs(terminal, "Iosevka Term", false);
+    assert_ne!(joined, apart);
+    assert_eq!(glyphs(terminal, "iosevka TERM", false), apart);
+    // Another font than the terminal's keeps its own.
+    assert_eq!(glyphs(None, "Iosevka Term", false), joined);
+}
+
+#[test]
+fn text_is_split_by_script_with_marks_on_their_bases() {
+    let runs = |text: &str| -> Vec<(String, Script)> {
+        script_runs(text)
+            .into_iter()
+            .map(|(run, script)| (text[run].to_owned(), script))
+            .collect()
+    };
+    let expect = |parts: &[(&str, Script)]| {
+        let text: String = parts.iter().map(|(part, _)| *part).collect();
+        let parts: Vec<_> = parts
+            .iter()
+            .map(|(part, script)| ((*part).to_owned(), *script))
+            .collect();
+        assert_eq!(runs(&text), parts);
+    };
+    expect(&[]);
+    expect(&[("12 -> ", Script::Common)]);
+    expect(&[
+        ("A ", Script::Latin),
+        ("\u{915}\u{93f}", Script::Devanagari),
+    ]);
+    expect(&[
+        ("(\u{915}\u{93f}) 1 ", Script::Devanagari),
+        ("e\u{301}a, ", Script::Latin),
+        ("\u{431}", Script::Cyrillic),
+    ]);
+    // A mark's own script counts only on a base without one.
+    expect(&[("a\u{483}b", Script::Latin)]);
+    expect(&[
+        ("a ", Script::Latin),
+        ("\u{25cc}\u{93f}", Script::Devanagari),
+    ]);
+}
+
+#[test]
+fn scripts_of_one_label_are_shaped_one_after_another() {
+    let mut fonts = stack(Some(LabelFont::default()), None);
+    let face = button(&fonts, FaceStyle::Regular);
+    let mut shape = |text: &str| fonts.shape_label(face.font, face.size, text);
+    let (latin, cyrillic) = (shape("ab "), shape("\u{431}\u{432}"));
+    let both = shape("ab \u{431}\u{432}");
+    assert_eq!(both.width, latin.width + cyrillic.width);
+    let sources: Vec<usize> = both.glyphs.iter().map(|glyph| glyph.source).collect();
+    assert_eq!(sources, [0, 1, 2, 3, 4]);
+    let moved = cyrillic.glyphs.iter().map(|glyph| LabelGlyph {
+        source: glyph.source + 3,
+        x: glyph.x + latin.width,
+        end: glyph.end + latin.width,
+        ..*glyph
+    });
+    assert_eq!(both.glyphs[3..], moved.collect::<Vec<_>>());
 }

@@ -2,14 +2,16 @@
 //! in the terminal's cells, and their shaped text. Without such a font, a label is drawn in cells like
 //! any other text.
 use crate::text::font::{
-    farthest, script_of, FaceRequest, FaceStyle, FontFeature, FontId, FontOptions, FontStack,
+    farthest, own_script, FaceRequest, FaceStyle, FontFeature, FontId, FontOptions, FontStack,
     Glyph, GlyphBitmap, GlyphId, EMBEDDED_BOLD_THRESHOLD, LIGATURE_FEATURES, MAX_FONT_SIZE,
     MIN_FONT_SIZE, PRIMARY_SOURCES,
 };
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use swash::shape::Direction;
 use swash::tag_from_bytes;
+use swash::text::{Category, Codepoint, Script};
 use swash::zeno::Vector;
 
 /// Shaped labels kept before the next miss clears them all. A screen shows far fewer.
@@ -25,8 +27,18 @@ pub struct LabelFont {
     pub family: Option<String>,
     pub weight: Option<u16>,
     pub italic: Option<bool>,
-    /// Its size relative to the terminal's, or `None` for the same size.
-    pub scale: Option<f32>,
+    /// In pixels, or `None` for the terminal's size. It is bounded on its own, so a terminal size
+    /// that is out of range does not change it.
+    pub size: Option<f32>,
+}
+
+impl LabelFont {
+    pub fn scaled(&self, scale: f32) -> Self {
+        Self {
+            size: self.size.map(|size| size * scale),
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -100,10 +112,12 @@ impl FontStack {
                 .family
                 .as_deref()
                 .and_then(|family| self.named_faces(kind, family, label, options));
-            let terminal = named.is_none() || label.family == options.family;
-            let faces = named.unwrap_or_else(|| self.terminal_faces(label, options));
-            let requested =
-                (options.size * label.scale.unwrap_or(1.0)).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            let terminal = named.is_none() || self.is_terminal_family(label, options);
+            let faces = named.unwrap_or_else(|| self.terminal_faces(kind, label, options));
+            let requested = label
+                .size
+                .unwrap_or(options.size)
+                .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
             self.labels.fonts[kind as usize] = Some(LabelFaces {
                 faces,
                 terminal,
@@ -121,6 +135,21 @@ impl FontStack {
             weight: label.weight.unwrap_or(own.weight),
             italic: label.italic.unwrap_or(own.italic),
         }
+    }
+
+    /// Whether the family set for labels is the terminal's, perhaps by another of its names: both
+    /// have the same face for every style.
+    fn is_terminal_family(&self, label: &LabelFont, options: &FontOptions) -> bool {
+        let terminal = options.family.as_deref().filter(|_| self.named_primary);
+        let Some(((family, terminal), discovery)) =
+            label.family.as_deref().zip(terminal).zip(self.discovery)
+        else {
+            return false;
+        };
+        FaceStyle::ALL.into_iter().all(|style| {
+            let request = self.label_request(label, style);
+            discovery.match_family(family, request) == discovery.match_family(terminal, request)
+        })
     }
 
     /// The faces of a family set for labels, or `None` if it cannot be used.
@@ -192,8 +221,13 @@ impl FontStack {
         })
     }
 
-    /// The terminal's own faces in the style of a label.
-    fn terminal_faces(&mut self, label: &LabelFont, options: &FontOptions) -> [FontId; 4] {
+    /// The terminal's own faces in the style of a label, without those that have only bitmaps.
+    fn terminal_faces(
+        &mut self,
+        kind: LabelKind,
+        label: &LabelFont,
+        options: &FontOptions,
+    ) -> [FontId; 4] {
         // Another weight comes from the family, if the terminal uses one.
         let family = options.family.as_deref().filter(|_| self.named_primary);
         let found = match family.filter(|_| label.weight.is_some()) {
@@ -203,17 +237,29 @@ impl FontStack {
         FaceStyle::ALL.map(|style| {
             let request = self.label_request(label, style);
             let own = |bold| FaceStyle::of(bold, request.italic);
-            if label.weight.is_none() {
-                let own = own(style.is_bold());
-                return self.faces_for(own).next().unwrap_or(self.primary[0]);
+            // The embedded faces come first in the stack.
+            let embedded = FontId(own(request.weight > EMBEDDED_BOLD_THRESHOLD).index());
+            let faces: Vec<FontId> = if label.weight.is_none() {
+                self.faces_for(own(style.is_bold())).collect()
+            } else {
+                // `primary` has the bold ones for a heavy terminal font, which need not be the
+                // label's.
+                let own = match self.named_primary {
+                    true => self.primary[embedded.0],
+                    false => embedded,
+                };
+                vec![found[style.index()].unwrap_or(own)]
+            };
+            let usable = faces.iter().find(|font| !self.lacks_outlines(**font));
+            let face = usable.copied().unwrap_or(embedded);
+            if faces.first() != Some(&face) {
+                report!(
+                    "the terminal's {:?} font has no outlines for {:?} labels; using another face",
+                    style,
+                    kind
+                );
             }
-            let own = own(request.weight > EMBEDDED_BOLD_THRESHOLD).index();
-            found[style.index()].unwrap_or(match self.named_primary {
-                true => self.primary[own],
-                // The embedded faces come first. `primary` has the bold ones for a heavy terminal
-                // font, which need not be the label's.
-                false => FontId(own),
-            })
+            face
         })
     }
 
@@ -339,40 +385,42 @@ impl FontStack {
             return ShapedLabel::default();
         };
         let features = self.label_features(font);
-        let mut shaper = self
-            .shaping
-            .builder(face)
-            .script(script_of(text))
-            .direction(Direction::LeftToRight)
-            .size(size)
-            .features(
-                features
-                    .iter()
-                    .map(|feature| (tag_from_bytes(&feature.tag), feature.value)),
-            )
-            .normalized_coords(self.coords[font.0].iter())
-            .build();
-        shaper.add_str(text);
         // The shaper reports bytes.
         let characters: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
         let mut label = ShapedLabel::default();
-        shaper.shape_with(|cluster| {
-            let start = cluster.source.start as usize;
-            let source = characters.partition_point(|at| *at < start);
-            let end = label.width + cluster.advance();
-            let mut pen = label.width;
-            for glyph in cluster.glyphs {
-                label.glyphs.push(LabelGlyph {
-                    glyph: glyph.id,
-                    source,
-                    x: pen + glyph.x,
-                    y: glyph.y,
-                    end,
-                });
-                pen += glyph.advance;
-            }
-            label.width = end;
-        });
+        for (run, script) in script_runs(text) {
+            let mut shaper = self
+                .shaping
+                .builder(face)
+                .script(script)
+                .direction(Direction::LeftToRight)
+                .size(size)
+                .features(
+                    features
+                        .iter()
+                        .map(|feature| (tag_from_bytes(&feature.tag), feature.value)),
+                )
+                .normalized_coords(self.coords[font.0].iter())
+                .build();
+            shaper.add_str(&text[run.clone()]);
+            shaper.shape_with(|cluster| {
+                let start = run.start + cluster.source.start as usize;
+                let source = characters.partition_point(|at| *at < start);
+                let end = label.width + cluster.advance();
+                let mut pen = label.width;
+                for glyph in cluster.glyphs {
+                    label.glyphs.push(LabelGlyph {
+                        glyph: glyph.id,
+                        source,
+                        x: pen + glyph.x,
+                        y: glyph.y,
+                        end,
+                    });
+                    pen += glyph.advance;
+                }
+                label.width = end;
+            });
+        }
         label
     }
 
@@ -391,6 +439,41 @@ impl FontStack {
             Vector::new(pixels(shift), 0.0),
         )
     }
+}
+
+/// The bytes of `text` that are in one script each, whose rules differ. Characters in no script of
+/// their own, such as spaces, go with those before them, or after them at the start.
+fn script_runs(text: &str) -> Vec<(Range<usize>, Script)> {
+    let is_mark = |character: char| {
+        matches!(
+            character.category(),
+            Category::Mark
+                | Category::NonspacingMark
+                | Category::SpacingMark
+                | Category::EnclosingMark
+        )
+    };
+    let mut runs: Vec<(Range<usize>, Option<Script>)> = Vec::new();
+    let mut characters = text.char_indices().peekable();
+    while let Some((start, base)) = characters.next() {
+        let mut script = own_script(base);
+        let mut end = start + base.len_utf8();
+        // A mark is shaped with its base, which has the mark's script if it has none.
+        while let Some((at, mark)) = characters.next_if(|(_, next)| is_mark(*next)) {
+            script = script.or_else(|| own_script(mark));
+            end = at + mark.len_utf8();
+        }
+        match runs.last_mut() {
+            Some((run, last)) if script.is_none() || last.is_none() || *last == script => {
+                run.end = end;
+                *last = last.or(script);
+            },
+            _ => runs.push((start..end, script)),
+        }
+    }
+    runs.into_iter()
+        .map(|(run, script)| (run, script.unwrap_or(Script::Common)))
+        .collect()
 }
 
 #[cfg(test)]

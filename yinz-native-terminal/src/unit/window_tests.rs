@@ -976,6 +976,25 @@ fn effective_font_options_bound_only_final_physical_size() {
 }
 
 #[test]
+fn a_label_size_is_bounded_apart_from_the_terminals() {
+    for (terminal, label) in [(384.0, 12.0), (3.0, 12.0), (12.0, 384.0)] {
+        let settings = TerminalConfig {
+            font_size: Some(terminal),
+            button_font_size: Some(label),
+            ..embedded_settings()
+        };
+        for (zoom, scale) in [(1.0, 1.0), (1.0, 2.0), (0.25, 1.0), (4.0, 2.0)] {
+            let options = effective_font_options(&settings, zoom, scale);
+            let expected = points_to_pixels(label) * zoom * scale as f32;
+            for font in [&options.buttons, &options.titles] {
+                assert_eq!(font.as_ref().unwrap().size, Some(expected));
+            }
+            assert!(options.stack(1.0).is_ok());
+        }
+    }
+}
+
+#[test]
 fn font_application_preserves_warmed_cache_for_equivalent_and_paint_only_settings() {
     let settings = embedded_settings();
     let mut active = effective_font_options(&settings, 1.0, 1.0);

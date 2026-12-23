@@ -204,6 +204,10 @@ fn changed_button_fonts(
 ) -> impl Iterator<Item = &'static str> {
     let (button, saved_button) = (requested.button_font(), current.button_font());
     let (title, saved_title) = (requested.title_font(), current.title_font());
+    // A label without a size of its own has the terminal's.
+    let resized = |requested: Option<f32>, saved: Option<f32>| {
+        requested.is_some_and(|size| size != saved.unwrap_or(current.font_size_points()))
+    };
     [
         (
             "button_font",
@@ -219,7 +223,7 @@ fn changed_button_fonts(
         ),
         (
             "button_font_size",
-            requested.button_font_size.is_some() && button.size != saved_button.size,
+            resized(requested.button_font_size, saved_button.size),
         ),
         (
             "title_font",
@@ -235,7 +239,7 @@ fn changed_button_fonts(
         ),
         (
             "title_font_size",
-            requested.title_font_size.is_some() && title.size != saved_title.size,
+            resized(requested.title_font_size, saved_title.size),
         ),
     ]
     .into_iter()

@@ -12258,11 +12258,11 @@ mod button_depth_reconfigure {
             ("button_font", "\"Inter\"", "button_font \"\""),
             ("button_font_weight", "600", ""),
             ("button_font_italic", "true", ""),
-            ("button_font_size", "11.5", ""),
+            ("button_font_size", "11.5", "button_font_size 12"),
             ("title_font", "\"Lora\"", "title_font \" \""),
             ("title_font_weight", "300", ""),
             ("title_font_italic", "false", ""),
-            ("title_font_size", "10", ""),
+            ("title_font_size", "10", "title_font_size 12.0"),
         ] {
             let fixture = Fixture::new(&[CLIENT], None);
             let before = fixture.snapshot();
@@ -12280,6 +12280,28 @@ mod button_depth_reconfigure {
             assert_eq!(fixture.all(&fragment, true).exit_status, None, "{name}");
             assert_eq!(fixture.all(&fragment, false).exit_status, None, "{name}");
         }
+    }
+
+    #[test]
+    fn an_unsaved_label_size_is_compared_with_the_saved_size_it_inherits() {
+        let accepts = |fixture: &Fixture, setting: &str| {
+            let fragment = format!("terminal {{ {setting}; }}\nmouse_mode false");
+            fixture.all(&fragment, false).exit_status.is_none()
+        };
+        let fixture = Fixture::new(&[CLIENT], None);
+        let saved = fixture.all(r#"terminal { font_size 14; button_font "Inter"; }"#, true);
+        assert_eq!(saved.exit_status, None);
+        for name in ["button_font_size", "title_font_size"] {
+            assert!(accepts(&fixture, &format!("{name} 14")), "{name}");
+            assert!(!accepts(&fixture, &format!("{name} 12")), "{name}");
+            // The window reads the font size from the files too.
+            let both = format!("font_size 12; {name} 12");
+            assert!(!accepts(&fixture, &both), "{name}");
+        }
+        let saved = fixture.all("terminal { button_font_size 10; }", true);
+        assert_eq!(saved.exit_status, None);
+        assert!(accepts(&fixture, "title_font_size 10"));
+        assert!(!accepts(&fixture, "title_font_size 14"));
     }
 }
 
