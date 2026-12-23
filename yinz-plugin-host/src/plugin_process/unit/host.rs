@@ -70,7 +70,8 @@ fn expected_builtin_pane(name: &str) -> PaneDeclaration {
         | "layout-palette"
         | "plugin-palette"
         | "configuration-palette"
-        | "web" => PaneDeclaration::None,
+        | "web"
+        | "host-command" => PaneDeclaration::None,
         other => panic!("{other} has no expected pane declaration; add it to this table"),
     }
 }

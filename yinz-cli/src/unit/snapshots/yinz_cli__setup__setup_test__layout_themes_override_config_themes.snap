@@ -10651,6 +10651,22 @@ Config {
                 relative_path: None,
                 declared_path: None,
             },
+            "host-command": RunPlugin {
+                _allow_exec_host_cmd: false,
+                location: Yinz(
+                    PluginTag(
+                        "host-command",
+                    ),
+                ),
+                configuration: PluginUserConfiguration(
+                    {
+                        "shared": "true",
+                    },
+                ),
+                initial_cwd: None,
+                relative_path: None,
+                declared_path: None,
+            },
             "layout-palette": RunPlugin {
                 _allow_exec_host_cmd: false,
                 location: Yinz(

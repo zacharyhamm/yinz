@@ -8,6 +8,7 @@ pub mod common_ui;
 pub mod compact_bar;
 pub mod configuration_palette;
 pub mod file_finder;
+pub mod host_command;
 pub mod layout_palette;
 pub mod link;
 pub mod multiple_select;
@@ -139,6 +140,10 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         tag: "web",
+        pane: PanePolicy::None,
+    },
+    Builtin {
+        tag: "host-command",
         pane: PanePolicy::None,
     },
 ];

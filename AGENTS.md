@@ -173,7 +173,7 @@ first attempt.
 | `yinz-server-os/` | OS API backend: ptys, supervisors, remote panes, client writers |
 | `yinz-routing/` | Action dispatch and completion waits |
 | `yinz-plugin-host/` | Runner registry, manifest preparation, supervised plugin processes, host commands, events, pipes and jobs |
-| `yinz-plugin-protocol/` | Engine-free public v1 messages, framing, sessions, command, event and reply codecs and schema |
+| `yinz-plugin-protocol/` | Engine-free public v1 messages, framing, sessions, command, event and reply codecs, the permission each command needs and schema |
 | `yinz-plugin-sdk/` | Rust parent and named worker hooks, public v1 stdio runner and in-memory testing host |
 | `yinz-plugin-authoring/` | Manifest checks, repository installation and plugin logs |
 | `yinz-process/` | Pane supervisors, local/remote protocols, SSH |
@@ -257,7 +257,7 @@ One SQLite `plugin-data.db` serves all local servers using the same data directo
 
 ## Plugins, hooks, and skills
 
-The 21 builtin SDK factories ship in the binary. Rebuild Yinz for code changes
+The 22 builtin SDK factories ship in the binary. Rebuild Yinz for code changes
 and install web static assets separately. External plugins run as v1 processes
 declared in `plugin.kdl`. See [migration](docs/PLUGINS.md#migrating-from-steel)
 and [per-plugin checks](docs/PLUGIN_TESTING.md#installed-builtin-coverage).

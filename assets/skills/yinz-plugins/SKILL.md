@@ -80,6 +80,19 @@ the plugin whose default is in effect, or `null` when the configuration bound th
 bindings are those of the last active client. The command palette, key interception and key
 passthrough can still take a key first.
 
+The builtin `host-command` runs one host command, given as `PluginCommand` JSON, and prints
+its JSON reply:
+
+```sh
+yinz --session main plugins start host-command
+yinz --session main plugins call yinz.host '{"GetPaneInfo":{"Terminal":1}}'
+```
+
+`yinz plugins docs schema` has the command and reply shapes. Name panes and tabs by ID, since
+other commands act for the client that last pressed a key. `null` means that the command was
+accepted, not that it took effect. Commands that need no permission, or that answer by a later
+event, are refused with the reason.
+
 A plugin calls another plugin's command with `CallCommand`. It needs the
 `MessageAndLaunchOtherPlugins` permission and a `CustomMessage` subscription. The result
 arrives later as a `command-result` message, and never if the provider stays silent, so set

@@ -1653,6 +1653,85 @@ fn named_command_call_stops_when_the_provider_unloads_or_crashes() {
     }
 }
 
+/// The real builtin waits for the screen to save the session. The list must answer meanwhile, and
+/// a stop must report the call, because the save cannot finish within the unload's grace.
+#[test]
+fn host_command_in_flight_leaves_the_list_free_and_ends_as_stopped() {
+    use yinz_types::plugin_commands::owner;
+    let mut test = TestBridge::new();
+    test.bridge.worker_image = Some(
+        crate::plugin_authoring::worker::pin_server_executable()
+            .unwrap()
+            .into_test_companion(),
+    );
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let run = RunPlugin {
+        location: RunPluginLocation::Yinz(PluginTag::new("host-command")),
+        ..Default::default()
+    }
+    .with_configuration(BTreeMap::from([("shared".into(), "true".into())]));
+    let (id, _) = test
+        .bridge
+        .load_plugin(
+            &Some(run.clone()),
+            None,
+            Size { rows: 5, cols: 40 },
+            None,
+            false,
+            Some(client),
+            PaneRequest::Parked {
+                run: RunPluginOrAlias::RunPlugin(run),
+                cwd: None,
+                client_id: client,
+            },
+        )
+        .unwrap();
+    test.finish_reload(id);
+    assert_eq!(owner("yinz.host"), Some(id));
+    let idle = status(&mut test, id);
+    let instance = test.instance_id(id, client);
+    let screen = test.receiver::<ScreenInstruction>();
+
+    call_command(&mut test, id, "held", "yinz.host", "\"SaveSession\"");
+    // The host call is in progress from here until the completion is released.
+    let completion = loop {
+        let (instruction, _) = screen
+            .recv_timeout(rv::default_timeout())
+            .expect("the save request reaches the screen");
+        if let ScreenInstruction::SaveSession(_, completion) = instruction {
+            break completion.expect("the host waits for the save");
+        }
+    };
+    assert_eq!(status(&mut test, id), idle);
+
+    let cancel = test.bridge.cancel_tokens[&id].clone();
+    let (armed, _grace) = tokio::sync::oneshot::channel();
+    let (start, started) = tokio::sync::oneshot::channel();
+    let (expired, cancelled) = tokio::sync::oneshot::channel();
+    WATCHDOGS.lock().unwrap().insert(
+        Arc::as_ptr(&cancel) as usize,
+        WatchdogGate {
+            armed,
+            start: started,
+            expired,
+        },
+    );
+    test.bridge.unload_plugin(id).unwrap();
+    start.send(()).unwrap();
+    // A save released before the cancellation would return its real reply.
+    yinz_bus::global_async_runtime::get_tokio_runtime()
+        .block_on(async { tokio::time::timeout(rv::default_timeout(), cancelled).await })
+        .expect("the unload cancels the busy plugin")
+        .unwrap();
+    drop(completion);
+    let mut results = released_pipes(&mut test, id, instance);
+    results.extend(test.pipe_outcomes());
+    assert_stopped(&results, "held");
+    test.wait_for_executor(id);
+    assert_eq!(owner("yinz.host"), None);
+}
+
 #[test]
 fn named_command_call_of_an_old_generation_cannot_answer_a_new_one() {
     let (_dir, root) = commands_fixture("commands", "", &["again.open"]);

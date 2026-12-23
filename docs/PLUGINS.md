@@ -651,6 +651,49 @@ a time limit, so a plugin must answer every message that has `call`. When `yinz 
 stdin, each line is a call and the end of input is a message without `call`. Messages from
 keys and from `MessageToPlugin` never have `call`.
 
+### Run a host command from the CLI
+
+The builtin `host-command` registers `yinz.host`, which runs one host command for a CLI
+caller. It is not started with the session:
+
+```sh
+yinz plugins start host-command
+yinz plugins call yinz.host '{"GetPaneInfo":{"Terminal":1}}'
+yinz plugins call yinz.host '{"RenameTerminalPane":[1,"build"]}'
+```
+
+The payload is one `PluginCommand` as JSON, and the output is the bare JSON reply. The schema
+is the source for both shapes: print it with `yinz plugins docs schema` and look up
+`PluginCommand` for commands and `CommandReplies` for replies.
+
+- A command without an explicit target acts for the attached client that last pressed a key,
+  or for the client that owns the plugin's instance when none is attached. Prefer commands
+  that name a pane or tab ID.
+- Use absolute paths. A relative path does not start from the caller's directory.
+- For a command without data, `null` means that Yinz accepted it, not that it took effect.
+  Query the state to confirm. `GetPaneInfo` also returns `null`, for a missing pane or when
+  the screen is slow to answer.
+- The `click` message of a `Notify` has no effect, because it would go to `host-command`.
+
+`yinz.host` refuses these commands and says why:
+
+| Refused | Reason |
+|---|---|
+| Commands that need no permission, such as `Subscribe`, `SetTimeout` and `GetYinzVersion` | They concern only the plugin that sends them. |
+| Commands that need `InterceptInput` | They would send the user's input to `host-command`. |
+| Registrations, such as providers, default keybindings, highlights, close guards and data watches | `host-command` would own them. |
+| Commands that answer by a later event, such as `RunCommand`, `WebRequest`, `ListClients` and `CallCommand` | The call has ended by then. Use the shell or the matching `yinz` command. |
+| `RunAction` | Its result also arrives by event. `yinz action` runs actions from the CLI. |
+| Commands that open a pane near or in place of the plugin | `host-command` has no pane. |
+| `GrantPluginPermissions` | The user answers permission prompts. |
+
+Each call adds one line to the plugin log when it ends, with the command name and the calling
+pane but no arguments. Read it with `yinz plugins log host-command`.
+
+Only the CLI can call `yinz.host`. A builtin holds every permission, so a call from another
+plugin is refused. A plugin with `RunActionsAsUser` can still reach it by running a `CliPipe`
+action. That gives it nothing new, because the same permission lets it run a shell command.
+
 ### Call a command from another plugin
 
 `CallCommand { id, name, payload }` calls a command as a plugin. It needs the

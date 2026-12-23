@@ -16,6 +16,7 @@ mod event;
 pub mod exchange;
 pub mod frame;
 mod launch_reply;
+mod permission;
 mod pick_request_reply;
 mod positions;
 mod reply;
@@ -33,6 +34,7 @@ pub use command_validation::validate_command_native_metadata;
 pub use encode::encode_command;
 pub use event::{decode_event, encode_event};
 pub use launch_reply::{decode_launch_reply, encode_launch_reply, LaunchReply};
+pub use permission::command_permission;
 pub use pick_request_reply::{decode_pick_request_reply, encode_pick_request_reply};
 pub use positions::{
     has_typed_reply, is_compact_command_byte_path, is_event_byte_path, is_reply_byte_path,

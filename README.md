@@ -88,14 +88,14 @@ app's behavior and `yinz web status` are documented in [WEB.md](docs/WEB.md).
 
 ## Unreleased changes
 
-Yinz now runs all 21 builtins through Rust SDK factories compiled into the
+Yinz now runs all 22 builtins through Rust SDK factories compiled into the
 binary. Use `yinz plugins list` to see their `yinz:` locations.
 
 | Pane policy | Builtin tags |
 | --- | --- |
 | Always | `agent-exit`, `configuration`, `multiple-select`, `quit-confirmation`, `shared-test`, `strider`, `compact-bar`, `tab-bar`, `status-bar` |
 | Unless `duplicate_focused="true"` | `new-agent` |
-| Headless | `context-menu`, `agent-policy`, `layout-palette`, `plugin-palette`, `link`, `file-finder`, `agent-service`, `project-store`, `session-palette`, `configuration-palette`, `web` |
+| Headless | `context-menu`, `agent-policy`, `layout-palette`, `plugin-palette`, `link`, `file-finder`, `agent-service`, `project-store`, `session-palette`, `configuration-palette`, `web`, `host-command` |
 
 Rebuild Yinz to change builtin code. The web frontend still needs the
 [separately installed static files](#install). External plugins run as
@@ -168,7 +168,7 @@ Build and install from this checkout with the following command.
 cargo x install "$HOME/.local/bin/yinz"
 ```
 
-This builds a release binary with 21 Rust SDK builtins and installs web assets into the default
+This builds a release binary with 22 Rust SDK builtins and installs web assets into the default
 Yinz data directory, under `plugins/builtins/web/static/`. Choose another binary
 destination by changing the path. To select a data directory, use:
 

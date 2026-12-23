@@ -338,6 +338,9 @@ plugins {
     fork-agent location="yinz:new-agent" {
         fork_focused true
     }
+    host-command location="yinz:host-command" {
+        shared true
+    }
     layout-palette location="yinz:layout-palette" {
         shared true
     }

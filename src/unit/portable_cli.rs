@@ -216,6 +216,8 @@ fn plugins_docs_navigation_and_skill_commands() {
             format!("stop {panel}"),
             "call pr.open '{}'".to_owned(),
             "keys".to_owned(),
+            "start host-command".to_owned(),
+            r#"call yinz.host '{"GetPaneInfo":{"Terminal":1}}'"#.to_owned(),
         ]
     );
     let mut commands = 0;
@@ -226,7 +228,7 @@ fn plugins_docs_navigation_and_skill_commands() {
         assert!(out.status.success(), "{line}: {out:?}");
         commands += 1;
     }
-    assert_eq!(commands, 16);
+    assert_eq!(commands, 18);
 }
 
 #[test]

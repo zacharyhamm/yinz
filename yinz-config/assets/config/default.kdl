@@ -455,6 +455,11 @@ plugins {
     web location="yinz:web" {
         shared true
     }
+    // Runs one host command for `yinz plugins call yinz.host '<PluginCommand JSON>'`. It is
+    // not in load_plugins: start it with `yinz plugins start host-command`.
+    host-command location="yinz:host-command" {
+        shared true
+    }
 }
 
 // Plugins to load in the background when a new session starts

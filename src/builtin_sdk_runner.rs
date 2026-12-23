@@ -40,6 +40,9 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("file-finder", || {
         yinz_plugin_sdk::run(yinz_builtins::file_finder::FileFinder::default())
     }),
+    ("host-command", || {
+        yinz_plugin_sdk::run(yinz_builtins::host_command::HostCommand)
+    }),
     ("link", || {
         yinz_plugin_sdk::run(yinz_builtins::link::Link::default())
     }),

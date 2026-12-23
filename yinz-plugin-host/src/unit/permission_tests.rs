@@ -6,7 +6,7 @@ use super::filesystem::{resolve_fs_path_with_permission, FsIntent, FsPathResolut
 use super::layouts::{
     layout_run_permissions, try_rename_layout, try_save_layout, validate_plugin_layout_path,
 };
-use super::permissions::{check_command_permission, command_permission, LAYOUT_FILE_PERMISSIONS};
+use super::permissions::{check_command_permission, LAYOUT_FILE_PERMISSIONS};
 use super::run_plugin_command;
 use crate::plugin_map::PluginEnv;
 use crate::PaneId;
@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::{fs, process};
 use yinz_bus::ServerInstruction;
+use yinz_plugin_protocol::command_permission;
 use yinz_runtime::errors::prelude::*;
 use yinz_storage::plugin_data_store;
 use yinz_types::agent::AgentSpawnSpec;
@@ -1395,47 +1396,6 @@ fn repository() -> tempfile::TempDir {
             .success());
     }
     temp
-}
-
-/// Every command that runs without a permission, pinned so a reviewer sees the list change —
-/// in either direction: a command gated here must not be ungated in `command_permission`,
-/// and every command not listed here must need something.
-#[test]
-fn the_commands_that_need_no_permission_are_exactly_these() {
-    use strum::IntoEnumIterator;
-    let ungated = [
-        CommandType::ResolveNotification,
-        CommandType::RequestPluginPermissions,
-        CommandType::Subscribe,
-        CommandType::Unsubscribe,
-        CommandType::SetSelectable,
-        CommandType::SetSelfMouseSelectionSupport,
-        CommandType::ShowCursor,
-        CommandType::HideSelf,
-        CommandType::ShowSelf,
-        CommandType::CloseSelf,
-        CommandType::SetTimeout,
-        CommandType::ReportPanic,
-        CommandType::GetCellPixelSize,
-        CommandType::GetClientTimezone,
-        CommandType::GetPluginIds,
-        CommandType::GetYinzVersion,
-        CommandType::PostMessageTo,
-        CommandType::PostMessageToPlugin,
-        CommandType::SetCommands,
-        CommandType::ReplyToCall,
-        CommandType::ScanHostFolder,
-        CommandType::WatchFilesystem,
-        CommandType::GetLocalUtcOffset,
-        CommandType::GetLocalTime,
-    ];
-    for kind in CommandType::iter() {
-        assert_eq!(
-            command_permission(kind).is_none(),
-            ungated.contains(&kind),
-            "{kind}"
-        );
-    }
 }
 
 /// `MessageToPlugin` reaches another plugin; `PostMessageToPlugin` only ever reaches the

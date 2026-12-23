@@ -669,9 +669,14 @@ fn named_command_appears_in_the_running_list_until_unload() {
 
 /// Run `yinz plugins call` as a user would, and wait for it.
 fn plugins_call(session: &str, args: &[&str]) -> std::process::Output {
+    plugins_cli(session, &[&["call"], args].concat())
+}
+
+/// Run a `yinz plugins` subcommand as a user would, and wait for it.
+fn plugins_cli(session: &str, args: &[&str]) -> std::process::Output {
     use std::process::{Command, Stdio};
     let mut child = Command::new(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap())
-        .args(["--session", session, "plugins", "call"])
+        .args(["--session", session, "plugins"])
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -874,6 +879,88 @@ fn plugin_keys_name_the_default_key_owner_until_it_stops() {
         report.keys.is_empty()
     });
     assert_eq!(after.client, client);
+    yinz.quit();
+}
+
+/// Start the builtin by its default alias and wait until its command is listed.
+fn start_host_command(yinz: &TestSession) {
+    let output = plugins_cli(yinz.session_name(), &["start", "host-command"]);
+    assert!(output.status.success(), "{output:?}");
+    wait_for_plugins(yinz, "yinz.host to be registered", |list| {
+        list.iter()
+            .any(|status| status.commands.iter().any(|c| c.name == "yinz.host"))
+    });
+}
+
+#[test]
+fn host_command_runs_from_the_cli() {
+    let mut yinz = bare_session("", "layout { pane; }");
+    let session = yinz.session_name().to_owned();
+    let get_pane = &["yinz.host", r#"{"GetPaneInfo":{"Terminal":0}}"#];
+    let missing = call_error(&session, get_pane);
+    assert!(missing.starts_with("Error: not_found: "), "{missing}");
+    start_host_command(&yinz);
+
+    // The host answers null when the screen takes over 100 ms, so ask until `ready` holds.
+    let wait_for_pane = |what: &str, ready: &dyn Fn(&serde_json::Value) -> bool| {
+        let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+        loop {
+            let pane = serde_json::from_str(&call_reply(&session, get_pane)).unwrap();
+            if ready(&pane) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no {what}: {pane}");
+        }
+    };
+    wait_for_pane("terminal 0", &|pane| {
+        pane["id"] == 0 && pane["is_plugin"] == false
+    });
+    let rename = r#"{"RenameTerminalPane":[0,"RENAMED BY HOST"]}"#;
+    assert_eq!(call_reply(&session, &["yinz.host", rename]), "null\n");
+    wait_for_pane("new title", &|pane| pane["title"] == "RENAMED BY HOST");
+
+    let refused = call_error(&session, &["yinz.host", "\"GetYinzVersion\""]);
+    assert!(
+        refused.starts_with("Error: failed: yinz.host does not run GetYinzVersion: "),
+        "{refused}"
+    );
+
+    let output = plugins_cli(&session, &["stop", "host-command"]);
+    assert!(output.status.success(), "{output:?}");
+    wait_for_plugins(&yinz, "yinz.host to be removed", |list| {
+        list.iter().all(|status| status.commands.is_empty())
+    });
+    let missing = call_error(&session, get_pane);
+    assert!(missing.starts_with("Error: not_found: "), "{missing}");
+    yinz.quit();
+}
+
+/// A save waits for the PTY thread, which the test holds. This cannot show that the call had
+/// reached the host when the list ran. The plugin host's
+/// `host_command_in_flight_leaves_the_list_free_and_ends_as_stopped` does.
+#[test]
+fn host_command_in_progress_leaves_the_running_list_free() {
+    let mut yinz = bare_session("", "layout { pane; }");
+    let session = yinz.session_name().to_owned();
+    start_host_command(&yinz);
+    let (entered, release) = yinz.hold_next_metadata_collection();
+    let dump = yinz.run_cli_action_async(CliAction::DumpLayout);
+    entered
+        .recv_timeout(yinz_integration_tests::default_timeout())
+        .unwrap();
+    // The PTY thread panics if it is held for 10 s, so do nothing else before the release.
+    std::thread::scope(|scope| {
+        let save = scope.spawn(|| call_reply(&session, &["yinz.host", "\"SaveSession\""]));
+        let list = plugins_cli(&session, &["list", "--running"]);
+        let finished_early = save.is_finished();
+        release.send(()).unwrap();
+        assert!(list.status.success(), "{list:?}");
+        let list = String::from_utf8(list.stdout).unwrap();
+        assert!(list.contains("running yinz:host-command"), "{list}");
+        assert!(!finished_early, "the save did not wait for the PTY thread");
+        assert_eq!(save.join().unwrap(), "true\n");
+    });
+    assert_eq!(dump.wait_for_exit(), 0);
     yinz.quit();
 }
 

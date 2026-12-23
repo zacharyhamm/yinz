@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn registry_lookup_is_exact() {
     assert!(lookup("agent-opencode").is_none());
-    assert_eq!(BUILTINS.len(), 21);
+    assert_eq!(BUILTINS.len(), 22);
     let mut tags = std::collections::BTreeSet::new();
     for builtin in BUILTINS {
         assert!(tags.insert(builtin.tag), "duplicate {}", builtin.tag);
@@ -23,7 +23,8 @@ fn registry_lookup_is_exact() {
             | "project-store"
             | "session-palette"
             | "configuration-palette"
-            | "web" => {
+            | "web"
+            | "host-command" => {
                 assert_eq!(builtin.pane, PanePolicy::None);
             },
             "new-agent" => {

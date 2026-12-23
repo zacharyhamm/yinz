@@ -4057,7 +4057,7 @@ pub(crate) fn check_event_permission(
         // Addressed only to the bound hook (including pane re-entry); the binding is consent.
         | EventType::Hook
         // Paths and metadata under the host folder, not contents; see `ScanHostFolder` in
-        // `yinz_exports::command_permission` for why these stay open for now.
+        // `yinz_plugin_protocol::command_permission` for why these stay open for now.
         | EventType::FileSystemCreate
         | EventType::FileSystemRead
         | EventType::FileSystemUpdate

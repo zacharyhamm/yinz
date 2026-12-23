@@ -431,6 +431,8 @@ Run a tag with `cargo x integration-test -- --test plugin_testing -j 16 -E 'test
 
 The 17 `_stale` selectors repeat every row except context_menu and shared_test after reinstall. The ten former host wrappers repeated agent-policy, context-menu, all three bars, session/layout/plugin/configuration palettes and agent-exit. The portable CLI covers shared clients and departures. The Rust session and HTTP tests below stage SDK peers for provider events and custom web routes. Add new SDK cases to the registration and this map together.
 
+`host-command` has no row because it installs no files. The `host_command_*` tests cover it: the SDK harness in `yinz-builtins`, a call in progress in `yinz-plugin-host` and the real CLI in `headless_plugins`.
+
 ## External plugin coverage
 
 Follow [the build and staging steps](PLUGINS.md#rust-manifest-examples).

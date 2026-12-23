@@ -23,6 +23,7 @@ yinz-tile-markdown = { path = "../yinz-tile-markdown", optional = true }
 
 [dev-dependencies]
 hegeltest = "0.29.3"
+strum = { workspace = true }
 tempfile = { workspace = true }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["test-support"] }
 yinz-test-support = { path = "../yinz-test-support" }

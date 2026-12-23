@@ -71,7 +71,9 @@ fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
     let required: BTreeSet<_> = yinz_runtime::builtins::BUILTIN_PLUGIN_NAMES
         .iter()
         .copied()
-        .filter(|name| !matches!(*name, "web" | "agent-service"))
+        // host-command has no installed files. The host_command_* tests in headless_plugins.rs
+        // run it in a session.
+        .filter(|name| !matches!(*name, "web" | "agent-service" | "host-command"))
         .collect();
     let registered: BTreeSet<_> = cases.iter().copied().collect();
     if registered.len() != cases.len() || registered != required {

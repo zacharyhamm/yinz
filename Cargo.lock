@@ -7153,6 +7153,7 @@ dependencies = [
  "project-data",
  "serde",
  "serde_json",
+ "strum",
  "tempfile",
  "yinz-errors",
  "yinz-plugin-sdk",

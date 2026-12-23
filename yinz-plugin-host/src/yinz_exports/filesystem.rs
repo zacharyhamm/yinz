@@ -181,9 +181,9 @@ pub(super) enum FsIntent {
     Write,
 }
 
-/// Resolve a path for one of the `Fs*` commands, applying the rules `command_permission`
-/// cannot: `FullHdAccess` for a path outside every root, and `AuthorPlugins` for a write under
-/// `/plugins`.
+/// Resolve a path for one of the `Fs*` commands, applying the rules
+/// `yinz_plugin_protocol::command_permission` cannot: `FullHdAccess` for a path outside every
+/// root, and `AuthorPlugins` for a write under `/plugins`.
 ///
 /// Checked here rather than in `command_permission` because that only sees the command, and
 /// where a path lands is not knowable without resolving it first. The data store does the same
