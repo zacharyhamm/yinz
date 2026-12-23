@@ -12428,6 +12428,67 @@ async function everydayFailedAnswer(open) {
   await textUntil(page, '#toast.toast-error', `${asked}: Not from here.`, 'a failure after leaving');
 }
 
+/** An answer can still be on its way when its page is left and opened again. */
+async function everydayAnswerInFlight(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 700 } });
+  const answer = '/api/agent/question/answer';
+  fx.rows = [row(fx, AGENT_ID, 'waiting')];
+  fx.live = { run: 'run-7', pending_permission: permissionPrompt('one', JSON.stringify({ command: 'echo one' })) };
+  await openList(page);
+  const card = page.locator(`${cardSelector(AGENT_ID)} .agent-open-area`);
+  const allow = page.getByRole('button', { name: 'Allow once' });
+  const deny = page.getByRole('button', { name: 'Deny' });
+  // The request stays on its way, so the host still lists the prompt as open.
+  const leaveWhileSending = async () => {
+    fx.fail.set(answer, { mode: 'hold', times: 1 });
+    await allow.press('Enter');
+    await until('the decision is on its way', () => fx.held.length === 1);
+    await page.goBack();
+    await card.click();
+    await deny.waitFor();
+    await waitPolls(page, fx, 2);
+    check(await deny.isDisabled() && await allow.isDisabled(), 'another decision could be sent while one was on its way');
+  };
+  const sendAnswer = async () => {
+    const [status, json] = fixtureReply(fx, fx.log.findLast((entry) => entry.path === answer));
+    await fx.held.shift().fulfill({ status, json });
+  };
+  await card.click();
+  await allow.waitFor();
+
+  // Its failure makes the decision available again.
+  await leaveWhileSending();
+  await fx.held.shift().fulfill({ status: 503, json: { error: { code: 'unavailable', message: 'Not now.' } } });
+  await textUntil(page, '#toast.toast-error', 'Not now.', 'the failure of the page that was left');
+  await until('the decision can be sent again', () => allow.isEnabled(), 15000);
+
+  // Its success closes the prompt without a second decision.
+  await leaveWhileSending();
+  await sendAnswer();
+  await until('the answered prompt leaves', async () => !await exists(page, '.permission-card'), 15000);
+  check(fx.count(answer) === 2, `the decision was sent ${fx.count(answer)} times`);
+
+  // The page can open again with a read that began before the answer arrived.
+  fx.live.pending_permission = permissionPrompt('two', JSON.stringify({ command: 'echo two' }));
+  await until('another prompt', () => allow.isEnabled().catch(() => false), 15000);
+  fx.fail.set(answer, { mode: 'hold', times: 1 });
+  await allow.press('Enter');
+  await until('the next decision is on its way', () => fx.held.length === 1);
+  await page.goBack();
+  await card.waitFor();
+  await holdResponse(page, '/api/history');
+  await card.click();
+  await waitForHeldResponse(page);
+  await sendAnswer();
+  await until('only the held read is left', () => page.evaluate(() => window.__yinzOpen === 1));
+  await nextFrame(page);
+  await releaseResponse(page);
+  await textUntil(page, '#timeline', 'Decision submitted.', 'an answered prompt that an older read lists');
+  check(!await exists(page, '.permission-card'), 'an answered prompt could be answered again');
+  await until('the second prompt leaves', async () => !(await textOf(page, '#timeline'))?.includes('Decision submitted.'), 15000);
+  check(fx.count(answer) === 3, `the decisions were sent ${fx.count(answer)} times`);
+}
+
 async function everydayUndecidedTab(open) {
   const { page, fx } = await open({ viewport: { width: 390, height: 700 } });
   fx.rows = [row(fx, AGENT_ID, 'waiting')];
@@ -12857,6 +12918,7 @@ async function main() {
   await scenario('everyday use: a press on a card that just moved sends no key', everydaySettledKeys);
   await scenario('everyday use: keys work when only something above the screen changed', everydayAnchoredKeys);
   await scenario('everyday use: a failed answer and the question after it', everydayFailedAnswer);
+  await scenario('everyday use: an answer on its way is not sent twice', everydayAnswerInFlight);
   await scenario('everyday use: an agent that needs its terminal opens there', everydayUndecidedTab);
   await scenario('everyday use: a refused peer opens again', everydayReopenedPeer);
   await scenario('everyday use: focus after Send and Close', everydayFocusAfterActions);

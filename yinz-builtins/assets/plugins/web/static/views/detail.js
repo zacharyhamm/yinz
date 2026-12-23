@@ -123,15 +123,18 @@ function promptIdentity(live) {
 }
 
 // Answers not sent yet, by prompt identity, so opening another agent keeps them.
-// They stay in memory only, because a question can ask for a secret.
+// They stay in memory only, because a question can ask for a secret. A submitted answer
+// leaves an empty draft: its page can open again before a read shows the prompt closed.
 const questionDrafts = new Map();
+// The prompts with an answer on its way. The page that sent it can close first.
+const answersInFlight = new Set();
 const MAX_QUESTION_DRAFTS = 20;
 const NO_ITEMS = [];
 
 function keepQuestionDraft(draft) {
   questionDrafts.delete(draft.key);
   const touched = draft.phase !== 'editing' || draft.answers?.some((answer) => answer.choices.length || answer.text);
-  if (draft.phase === 'submitted' || !touched) return;
+  if (!touched) return;
   questionDrafts.set(draft.key, draft);
   if (questionDrafts.size > MAX_QUESTION_DRAFTS) questionDrafts.delete(questionDrafts.keys().next().value);
 }
@@ -1022,7 +1025,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     env,
     run: async ({ signal }) => {
       for (;;) {
-        const confirmation = questionDraft?.phase === 'checking' ? questionDraft : null;
+        // Only a read that starts after the last answer settled can tell its effect.
+        const confirmation = questionDraft?.phase === 'checking' && !answersInFlight.has(questionDraft.key) ? questionDraft : null;
         const ticket = store.ticket(store.loaded ? 'received' : 'latest');
         let r = await env.api.read(store.refreshRequest(), tz, { signal });
         if (signal.aborted || visit.signal.aborted) return r;
@@ -1091,7 +1095,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     shownQuestion.current = questionKey;
     const kept = questionDrafts.get(questionKey);
     // An answer that was on its way when its page closed is checked before another is sent.
-    setQuestionDraft(!questionKey ? null : kept ? { ...kept, phase: kept.phase === 'editing' ? 'editing' : 'checking' } : {
+    setQuestionDraft(!questionKey ? null : kept ? { ...kept, phase: kept.phase === 'sending' ? 'checking' : kept.phase } : {
       key: questionKey, token: group.token, phase: 'editing',
       answers: group.questions?.map(q => ({ id: q.id, choices: [], text: null })),
     });
@@ -1582,7 +1586,9 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     setQuestionDraft(sending);
     const { token, answers } = draft;
     const submission = decision ? { token, decision } : { token, answers };
-    const result = await env.api.post('/api/agent/question/answer', { agent: currentRef, run: live.run, submission });
+    answersInFlight.add(draft.key);
+    const result = await env.api.post('/api/agent/question/answer', { agent: currentRef, run: live.run, submission })
+      .finally(() => answersInFlight.delete(draft.key));
     const submitted = result.ok && result.data?.submitted;
     // The card, when in view, shows a failure: a message over its buttons would hide the retry.
     const told = !result.ok && !(shownQuestion.current === draft.key && answerEndInView());

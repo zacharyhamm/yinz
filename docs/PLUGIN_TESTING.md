@@ -249,14 +249,15 @@ Cancel exactly over Interrupt, and the reading column; Markdown spacing on deskt
 phones; a permission card arriving in view, its command and complete escaped
 arguments, a truncated preview and **Needs your answer**, which goes once the decision
 is submitted; Term's **Answer in Timeline** bar; and the prompt box's guidance. The
-seventeen `everyday use:` scenarios (`YINZ_WEB_BROWSER_FILTER='everyday use: '` with
-`YINZ_WEB_BROWSER_EXPECT=17`) check resizing the inspector by pointer and keyboard,
+eighteen `everyday use:` scenarios (`YINZ_WEB_BROWSER_FILTER='everyday use: '` with
+`YINZ_WEB_BROWSER_EXPECT=18`) check resizing the inspector by pointer and keyboard,
 its limits and its remembered width; that background polls leave the status label
 alone; answers kept across tabs and agents; answering on a phone and moving to the
 next waiting agent; readable tool records with hostile text; a preview opening at its
 cited line; **Latest** and sending reaching the end; terminal text sizes; quick keys
 ignored when they just moved or appeared, but not when only something above the screen
 changed; a failed or refused answer, and a question straight after an answered one; an
+answer still on its way when its page is left and opened again; an
 agent that needs its terminal opening there, and one that returns leaving a reader's
 Timeline alone; a refused peer opening again; focus after Send and Close; a terminal
 reader's place across a redraw, what returns it to the end, and the answer button on a
