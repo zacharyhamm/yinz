@@ -415,9 +415,16 @@ plugin configuration or secrets.
   an Open link in displayed order, wrapping back to the first. When multiple
   waiting cards are reachable, press Tab from a card's main Open link to reach
   its **Next waiting agent** button. Enter on the focused Open link opens the card.
-  At 1100 CSS pixels and wider, the count also opens that agent, starting after
-  the one on screen when it is waiting. A card's **Next waiting agent** opens the
-  one after that card. Both leave focus on the opened agent's card.
+  At 720 CSS pixels and wider, the count also opens that agent, starting after
+  the one on screen. A card's **Next waiting agent** (**Next ›** at 1100 CSS
+  pixels and wider) opens the one after that card. Both leave focus on the opened
+  agent's card, so repeating either reaches every waiting agent in turn.
+  Waiting agents show an approximate age such as **5m**, the time since the agent
+  last reported. Above the group, **Needs you in other groups** lists the waiting
+  agents the current group does not show, longest wait first: four (three on
+  phones), then **Show more**. Select one to open it. The list omits agents without
+  live controls. Quick keys that an update has just moved or added ignore presses for
+  0.4 seconds and say so, so that a tap aimed at one agent does not answer another.
   Task titles use the theme's accent color, or a bright neutral at 1100 CSS pixels
   and wider, where solid accent marks only primary commands. Replies use the
   main text color. Default reply previews retain up to 160 Unicode
@@ -426,14 +433,19 @@ plugin configuration or secrets.
   message reader for longer content. Badges mark peer sessions, the
   desktop-focused agent, SSH hosts and Bubblewrap checkout roots. Waiting cards
   have quick keys and an **Open** button. Below 1100 CSS pixels the Agents
-  header has icons for **Switch group** and **Refresh**. Open **Menu** for
+  header has icons for **Switch group**, whose list marks groups with waiting
+  agents, and **Refresh**. Open **Menu** for
   **Log out** and **Log out everywhere**, which asks for confirmation.
 - When a tracked Codex or Claude Code pane asks a multiple-choice question,
-  open **Timeline**, select the answers, and choose **Submit answers**. The terminal
+  open **Timeline**, select the answers, and choose **Submit answers**. The form
+  lists what is **Still to answer**. The terminal
   picker stays available. Answering in either place closes the form on the next
   refresh. If Yinz temporarily loses contact with the question owner, the form
   keeps your selections and text in memory. You can submit again once the owner
-  confirms the same question is open. A replacement question starts blank.
+  confirms the same question is open. Unsent answers also stay in memory while you
+  use another tab or agent, until you reload the page. A replacement question
+  starts blank. If an answer or decision cannot be sent, the form says why, or a
+  message does when the form is out of view or has closed.
   Claude supports multiple selections when the question offers them.
   Live answers require a local supervised pane on the web server’s machine,
   including Bubblewrap panes and panes in peer sessions. Claude must publish its interactive picker
@@ -444,11 +456,14 @@ plugin configuration or secrets.
   the proposed plan with **Approve plan in Manual mode** and **Keep planning**.
   The terminal picker stays available. These controls use the same local pane
   and hook setup described above.
-- At 1100 CSS pixels and wider, a permission for a shell command shows the command
+- A permission for a shell command shows the command
   above the complete arguments. If a permission, plan or question is scrolled out
   of view, Timeline shows a **Needs your answer** button that reveals it. While one
   is open, **Term** names it in a bar with **Answer in Timeline**. Neither button
   sends anything to the agent.
+- On phones, once you answer a waiting agent or it stops waiting, a bar above the
+  prompt box says how many more agents need you. Its **Next** opens the next one in
+  the same history entry, so **Back** returns to the list.
 - At 720 CSS pixels and wider, the current group stays on the left while
   **Timeline** and **Term** (and, at 1100 CSS pixels and wider, **Split**) open
   on the right. **Inspector**, the panel icon at
@@ -474,6 +489,12 @@ plugin configuration or secrets.
   across agents until the window crosses one of these widths, which restores
   that width's default. Opening or closing it never adds
   a history entry, and the Timeline keeps its reading position and Term its fit.
+  Drag the column's left edge to resize it, or focus the edge and use the arrow
+  keys (with Shift for larger steps), **Home** for the narrowest and **End** for
+  the widest. Escape cancels a drag. A double-click, or Enter on the edge, restores
+  the default width. The column is at least 280 CSS pixels wide and leaves the
+  detail at least 480. The browser remembers your width; a narrower window reduces
+  what is shown without changing it.
   Opening it while **Split** is shown shows Term instead (see Split below).
 - At 1100 CSS pixels and wider, **+ Start agent**, **Move**, **Close** and
   **Check launch** open task panels in the Right Inspector instead of sheets,
@@ -494,7 +515,8 @@ plugin configuration or secrets.
   keep the sheets, and Back closes them as before.
 - At 1100 CSS pixels and wider, the command bar stays in view as you scroll
   either pane. It shows the configured title, serving Yinz session and Agents
-  freshness. Select the Agents status to read the full title, serving session
+  freshness. The status changes to **Refreshing…** only for a refresh you ask for,
+  not for the regular updates. Select the Agents status to read the full title, serving session
   and connection details when the bar is compact. When there is room, the status,
   **Refresh**, **Next** and **+ Start agent** sit at the left, above the agents,
   and Push, Siri and the log-out commands at the right. **Next** opens the next
@@ -509,14 +531,10 @@ plugin configuration or secrets.
   with the cards. The group heading has an **All | Waiting** filter for the
   current group's cards. It survives refreshes and group changes until reload,
   and it never changes the preview, the page title, the attention count or
-  **Next**. Cards are more compact, with smaller quick keys for mouse pointers.
-  Above the group, **Needs you in other groups** lists the waiting agents the
-  current group does not show, longest wait first: four, then **Show more**.
-  Select one to open it. While the mouse is over the list, these rows also stay
-  in place: an agent that stops waiting shows **No longer waiting**, and new ones
-  join when the pointer leaves. The filter does not affect this list, and it omits agents
-  without live controls. Waiting agents show an approximate age such as **5m**, the
-  time since the agent last reported.
+  **Next** or **Needs you in other groups**. Cards are more compact, with smaller
+  quick keys for mouse pointers. While the mouse is over the list, the rows of
+  **Needs you in other groups** also stay in place: an agent that stops waiting
+  shows **No longer waiting**, and new ones join when the pointer leaves.
   **Log out** signs out this device. To revoke every sign-in, choose **Log out all**,
   then **Yes** next to **Revoke all?**.
 - **Plugin sections** (`#/s/<id>` and `#/s/<id>/<path>`) appear only when a
@@ -541,11 +559,18 @@ plugin configuration or secrets.
   a registered project, and a checkout by branch and path. A detached checkout
   appears as **Detached HEAD**. **Create new worktree** asks for a branch and
   uses the same directory and base as the command palette. Each agent opens in a fresh
-  Yinz tab in the group displayed on the Agents page. When the page shows another
-  session’s group or has no identified group, the new tab opens in the serving
-  session’s active group. The Agents page waits up to 60 seconds for the provider
-  to report a conversation. It checks the launch receipt and live agent identity
-  before opening the conversation. Choose **Dismiss** or leave the page to stop waiting.
+  Yinz tab in the group displayed on the Agents page. After Yinz confirms a start, the
+  browser remembers its provider, project and existing checkout, and later forms open
+  with those that are still offered. They are kept as long as the sign-in: on the
+  device if you chose to be remembered, otherwise in the browser tab. Logging out
+  removes them. It never remembers a new branch name or a prompt. If you leave an
+  edited form without **Cancel**, the next one in that page keeps the edits. **Start
+  in active group** keeps the choices of the launch whose group closed. When the page
+  shows another session’s group or has no identified group, the new tab opens in the
+  serving session’s active group. The Agents page waits up to 60 seconds for the
+  provider to report a conversation. It checks the launch receipt and live agent
+  identity before opening the conversation. Choose **Dismiss** or leave the page to
+  stop waiting.
   If the response is lost, the wait expires, or the server or worker changes,
   reopen **Start agent** in the same browser tab. **Check launch** uses the
   saved submission to recover the outcome and can start another 60-second wait.
@@ -633,7 +658,8 @@ plugin configuration or secrets.
   This labelled region scrolls when its content is long. Its open/closed choice
   survives polling, tab changes and a live agent moving to a new run; leaving
   or reloading the detail view resets it. Expanding it preserves the draft and
-  reading position. A live waiting agent opens on **Term**. A stored run opens
+  reading position. A live waiting agent opens on **Timeline** when you can answer
+  it there, and on **Term** otherwise. A stored run opens
   on **Timeline**. Term and Split need a live agent: a stored run (`&bind=0`),
   a gone agent, a peer that could not be verified or an unavailable scoped peer
   shows Timeline even for a `tab=term` or `tab=split` link, with Term
@@ -641,10 +667,13 @@ plugin configuration or secrets.
   agent does. While a live link is still looking for its agent, Term shows
   "Looking for the live agent…".
   - **Timeline** keeps the newest message at the bottom unless you scroll up,
-    in which case a **New messages** button appears. In wide windows, messages
+    in which case a **Latest** button appears, or **New messages** once there are
+    some. Sending a message also moves to the end. In wide windows, messages
     and the prompt box keep to a centered column of readable width. **Load earlier** follows
     the native `earlier` navigation. Tapping a message opens its reader; tool
-    groups open the tools reader, which pages through older records. Below
+    groups open the tools reader, which pages through older records. Each record
+    joins a call with its result: the tool, its state and duration, the command or
+    file, and the output or error. Its remaining arguments are folded. Below
     720px the readers are sheets. At 720px and wider they open in the
     Inspector's **Reader** tab beside the conversation (opening the drawer
     below 1100px). The item being read is outlined, the tab shows a dot while it
@@ -656,14 +685,20 @@ plugin configuration or secrets.
     references in agent messages, such as `src/main.rs:12` or Markdown links
     with a `#L12` fragment, open a read-only text preview of the run's file.
     Previews show the first 256 KiB of UTF-8 text beneath the run's local
-    working directory and refuse symlinks.
+    working directory and refuse symlinks. They number the lines of files with up to
+    5,000, and a reference with a line, or a range such as `src/main.rs:12-20`, opens
+    at its first line, marked.
   - **Term** opens an interactive xterm.js view of the live pane. Tap the
     terminal to type or paste, or use the quick keys below it. At 720px and
     wider, **All 19 keys →** beside Refresh opens the Inspector's **Keys** tab,
     so you can watch Term while sending keys. The grid scales
-    to the available width and keeps the pane's original columns and rows.
-    When the grid is taller than the panel, Term opens at the bottom. Scroll
-    up to keep an earlier row in view, or return to the bottom to follow the prompt.
+    to the available width, up to 18px text, and keeps the pane's original columns
+    and rows. If that would make the text smaller than 10px, **Larger text** shows it
+    at 11px and the panel scrolls sideways; **Fit width** returns to the whole width.
+    Phones start with the larger text, and your choice lasts until you reload.
+    When the output is taller than the panel, Term opens at its end, without the
+    blank rows below it. Scroll up to keep an earlier row in view, also while an agent
+    redraws the pane. Return to the bottom, or type, to follow the prompt.
     Opening an older `tab=screen` bookmark also selects Term. Scrolling up in
     the desktop pane pauses Term and its input until the pane returns to the
     bottom and processes its buffered output. Large snapshots load in parts.
@@ -694,8 +729,7 @@ plugin configuration or secrets.
     At 1280 CSS pixels and wider the Inspector opens by default after a reload
     or when the window crosses into that width, so a `tab=split` link shows
     Term there until you hide the Inspector or select Split again; widening
-    alone does not restore Split. Between 1100 and about 1200 CSS pixels the center is too narrow and
-    Split is unavailable ("Split needs a wider window."), as it is while a
+    alone does not restore Split. Split is unavailable while a
     task in the Inspector is in progress. An unavailable Split stays focusable
     and states its reason. From 720 to 1099px a `tab=split` link shows Term.
     On phones a `tab=split` link, or a window narrowed below 720px, shows

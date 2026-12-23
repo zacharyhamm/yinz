@@ -11,7 +11,7 @@ import { staticUrl } from './fakes.mjs';
 
 const {
   compareCursor, rangeOverlaps, rangeContains, mergeEvents, displayItems, sortEvents,
-  TimelineCache, TimelineStore, ToolsReader,
+  TimelineCache, TimelineStore, ToolsReader, toolRecords,
 } = await import(staticUrl('timeline.js'));
 const { requestUrl } = await import(staticUrl('api.js'));
 
@@ -647,4 +647,79 @@ test('aggregate budget evicts whole least-recently-used snapshots and skips over
   assert.equal(active.refreshRequest().after_revision, 101);
   assert.equal(cache.open({ run: 'ccc' }, 'UTC').loaded, false);
   assert.equal(cache.open({ run: 'aaa' }, 'UTC').loaded, true);
+});
+
+const payload = (value, extra = {}) => ({
+  text: typeof value === 'string' ? value : JSON.stringify(value), format: typeof value === 'string' ? 'text' : 'json',
+  original_bytes: 1, redacted: false, truncated: false, attachments_omitted: false, ...extra,
+});
+const toolEvent = (revision, tool, text = tool.name) => ({
+  revision, time: `12:0${revision}`, truncated: false,
+  markdown: `${text}\n${JSON.stringify({ call_id: null, worker_id: null, status: 'completed', arguments: null, output: null, error: null, duration_ms: null, ...tool })}`,
+});
+
+test('a tool call and its result make one record per worker and call', () => {
+  const records = toolRecords([
+    toolEvent(1, { name: 'Bash', call_id: 'a', status: 'started', arguments: payload({ command: 'ls\n-l', timeout: 5 }) }, 'two\nlines'),
+    toolEvent(2, { name: 'Bash', call_id: 'a', worker_id: 'w', arguments: payload({ command: 'pwd' }) }),
+    toolEvent(3, { name: 'Bash', call_id: 'a', duration_ms: 12, output: payload({ stdout: 'out', stderr: 'err' }) }),
+    toolEvent(4, { name: 'Read' }),
+    toolEvent(5, { name: 'Read' }),
+  ]);
+  assert.deepEqual(records.map(({ name, status, main }) => [name, status, main]), [
+    ['Bash', 'completed', 'ls\n-l'], ['Bash', 'completed', 'pwd'], ['Read', 'completed', ''], ['Read', 'completed', ''],
+  ]);
+  assert.equal(new Set(records.map(({ key }) => key)).size, 4);
+  assert.deepEqual([records[0].output, records[0].rest, records[0].durationMs, records[0].time], ['out\nerr', '{\n  "timeout": 5\n}', 12, '12:03']);
+});
+
+test('tool records keep unreadable, shortened and unknown payloads visible', () => {
+  const [plain, cut, failed, odd] = toolRecords([
+    { revision: 1, time: '', markdown: 'No capture\n{"name": 7}' },
+    toolEvent(2, { name: 'Bash', arguments: payload('{"command":"cargo te', { truncated: true }) }),
+    toolEvent(3, { name: 'Edit', status: 'failed', error: payload('No such file'), output: payload([{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }]) }),
+    toolEvent(4, { name: 'mcp__x', output: payload({ unknown: true }) }),
+  ]);
+  assert.equal(plain.raw, 'No capture\n{"name": 7}');
+  assert.deepEqual([cut.main, cut.truncated], ['cargo te', true]);
+  assert.deepEqual([failed.error, failed.output, failed.truncated], ['No such file', 'one\ntwo', false]);
+  assert.equal(odd.output, '{\n  "unknown": true\n}');
+  assert.deepEqual(toolRecords(undefined), []);
+  assert.equal(toolRecords([null])[0].raw, '');
+});
+
+test('a payload cut at any character still shows its readable part', () => {
+  const cutAt = (value, length) => payload(JSON.stringify(value).slice(0, length), { truncated: true });
+  const shown = (value, length, field = 'output') => toolRecords([toolEvent(1, { name: 'T', [field]: cutAt(value, length) })])[0][field === 'output' ? 'output' : 'main'];
+  const body = 'first "line"\n\u0001second \\ line\nthird';
+  for (const value of [
+    { stdout: body, stderr: '' }, { type: 'text', file: { filePath: '/w/a.rs', content: body } }, { content: [{ type: 'text', text: body }] }, [{ type: 'text', text: body }],
+    { mode: 'content', numFiles: 1, content: body }, { type: 'create', filePath: '/w/a.rs', content: body },
+  ]) {
+    const whole = JSON.stringify(value);
+    for (let length = whole.indexOf('second') + 1; length < whole.length; length += 1) {
+      const text = shown(value, length);
+      assert.ok(text.includes('first "line"\n') && !text.includes('\\n'), `cut at ${length}: ${text}`);
+    }
+  }
+  assert.equal(shown({ file_path: '/w/new.rs', content: body }, 40, 'arguments'), '/w/new.rs');
+  // A command's own JSON is not a tool's result, so none of it is left out.
+  const printed = { content: 'Release notes', id: 7, items: [1, 2] };
+  assert.equal(shown(printed, 45), JSON.stringify(printed).slice(0, 45));
+  // Text that only looks like JSON stays as it is.
+  for (const text of ['[1/3] Building\n[2/3] Linking', '{ not json', '[warn] no newline']) {
+    assert.equal(toolRecords([toolEvent(1, { name: 'T', output: payload(text, { truncated: true }) })])[0].output, text);
+    assert.equal(toolRecords([toolEvent(1, { name: 'T', output: payload(text) })])[0].output, text);
+  }
+});
+
+test('a result cut shorter than its call keeps the arguments of the call', () => {
+  const written = { file_path: '/w/new.rs', content: 'x'.repeat(50) };
+  const [record] = toolRecords([
+    toolEvent(1, { name: 'Write', call_id: 'a', status: 'requested', arguments: payload(written) }),
+    toolEvent(2, { name: 'Write', call_id: 'a', arguments: payload(JSON.stringify(written).slice(0, 12), { truncated: true }) }),
+  ]);
+  assert.deepEqual([record.main, JSON.parse(record.rest).content.length, record.status], ['/w/new.rs', 50, 'completed']);
+  const [search] = toolRecords([toolEvent(1, { name: 'Grep', arguments: payload({ pattern: 'fn drain', path: '/w/src' }) })]);
+  assert.deepEqual([search.main, JSON.parse(search.rest).path], ['fn drain', '/w/src']);
 });

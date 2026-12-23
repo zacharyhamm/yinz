@@ -30,11 +30,15 @@ pub fn safe_link(url: &str) -> bool {
     }
 }
 
+/// What separates the two lines of a range such as `a.rs:12-20`.
+const LINE_RANGE: [char; 2] = ['-', '–'];
+
 fn without_file_location(mut path: &str) -> &str {
-    // Agents commonly append :line or :line:column to a source path.
+    // Agents commonly append :line, :line:column or :line-line to a source path.
     for _ in 0..2 {
         if let Some((before, suffix)) = path.rsplit_once(':')
-            && line_number(suffix)
+            && suffix.split(LINE_RANGE).take(3).count() <= 2
+            && suffix.split(LINE_RANGE).all(line_number)
         {
             path = before;
         }
@@ -137,10 +141,29 @@ fn chat_inline_file_path(text: &str) -> Option<CowStr<'_>> {
     }
 }
 
-fn push_file_link(output: &mut String, path: &str) {
+/// Open an anchor that previews the local file at `path`, at the line that `reference` cites.
+fn push_file_link(output: &mut String, path: &str, reference: &str) {
     output.push_str("<a href=\"#\" data-file-path=\"");
     escape(output, path);
+    if let Some(line) = cited_line(reference) {
+        output.push_str("\" data-file-line=\"");
+        escape(output, line);
+    }
     output.push_str("\">");
+}
+
+/// The first line that a file reference cites, as in `a.rs:12:3`, `a.rs:12-20` or
+/// `a.rs#L12-L20`.
+fn cited_line(reference: &str) -> Option<&str> {
+    let (_, fragment) = reference.rsplit_once('#').unwrap_or_default();
+    let line = if line_fragment(fragment) {
+        fragment.strip_prefix('L')?.split('-').next()?
+    } else {
+        let location = reference.strip_prefix(without_file_location(reference))?;
+        let lines = location.strip_prefix(':')?.split(':').next()?;
+        lines.split(LINE_RANGE).next()?
+    };
+    (line_number(line) && line.len() <= 7).then_some(line)
 }
 
 /// Whether a link destination is an absolute web URL, which chat opens in a new tab.
@@ -318,7 +341,7 @@ fn linked_chat_text(
             && let Some(path) = chat_file_path(token, false)
         {
             escape(&mut output, &text[written..start]);
-            push_file_link(&mut output, &path);
+            push_file_link(&mut output, &path, token);
             escape(&mut output, token);
             output.push_str("</a>");
             written = start + token.len();
@@ -750,7 +773,7 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for SafeEvents<I> {
                     {
                         self.links.push(true);
                         let mut opening = String::new();
-                        push_file_link(&mut opening, &path);
+                        push_file_link(&mut opening, &path, &dest_url);
                         return Some(Event::InlineHtml(CowStr::from(opening)));
                     }
                     let safe = safe_link(&dest_url);
@@ -802,7 +825,7 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for SafeEvents<I> {
                     }
                     if let Some(path) = chat_inline_file_path(text) {
                         let mut output = String::new();
-                        push_file_link(&mut output, &path);
+                        push_file_link(&mut output, &path, text);
                         output.push_str("<code>");
                         escape(&mut output, text);
                         output.push_str("</code></a>");

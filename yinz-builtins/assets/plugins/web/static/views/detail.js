@@ -11,7 +11,7 @@
 import {
   clientTimezone, describeError, freshnessText,
 } from '../api.js';
-import { ToolsReader } from '../timeline.js';
+import { ToolsReader, toolRecords } from '../timeline.js';
 import { Component, h } from '../vendor/preact.module.js';
 import { sameTarget, targetOf, validTarget } from '../submission.js';
 import {
@@ -20,7 +20,7 @@ import {
 } from '../app-route.js';
 import {
   html, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, useNow,
-  ServerHtml, StateBadge, UsageColumn, Banner, paneTitle, responseText, cx,
+  ServerHtml, StateBadge, UsageColumn, Banner, paneTitle, doneText, durationLabel, toneOf, cx, FAILED,
 } from './ui.js';
 import {
   StartSheet, LaunchWait, MoveSheet, CloseSheet, launchChoices, savedLaunch, submitAgentLaunch, useChoices, useSubmitLock,
@@ -34,8 +34,17 @@ import { Inspector, InspectorSkip, InspectorToggle } from './inspector.js';
 
 const KIND_LABELS = { prompt: 'You', message: 'Agent', result: 'Result', plan: 'Plan', question: 'Question', step: 'Step', summary: 'Summary', tool_call: 'Tool call', tool_result: 'Tool result', tools: 'Tools' };
 const PEER_HANDOFF_MS = 10000;
+const FIND_AGENT_MS = 5000;
 // An answer card showing less than this many pixels counts as out of view.
 const ANSWER_EDGE = 48;
+
+/** Whether the end of the answer card, with its buttons and error, can be seen. */
+function answerEndInView() {
+  const card = document.querySelector('#timeline [data-answer-card]')?.getBoundingClientRect();
+  const view = document.getElementById('timeline')?.getBoundingClientRect();
+  return !!card && !document.querySelector('.sheet-layer')
+    && card.bottom >= view.top + ANSWER_EDGE && card.bottom <= view.bottom + ANSWER_EDGE;
+}
 
 // Keyed by live identity and run. Capture the link before ServerHtml replaces
 // its descendants, and restore it only if the refreshed header has one match.
@@ -98,6 +107,11 @@ function useScrollLayout(ref, capture, restore, content, layoutKey, beforeResize
   return measure;
 }
 
+/** Where focus goes when the control that held it leaves the center. */
+function focusSelectedTab() {
+  document.querySelector('.detail-header [role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+}
+
 function pendingPrompt(live) {
   return live?.pending_permission || live?.pending_question;
 }
@@ -106,6 +120,24 @@ function promptIdentity(live) {
   const prompt = pendingPrompt(live);
   return live?.ref && prompt ? JSON.stringify([live.ref.id, live.ref.kind, live.ref.session_id,
     live.run, prompt.token]) : null;
+}
+
+// Answers not sent yet, by prompt identity, so opening another agent keeps them.
+// They stay in memory only, because a question can ask for a secret.
+const questionDrafts = new Map();
+const MAX_QUESTION_DRAFTS = 20;
+const NO_ITEMS = [];
+
+function keepQuestionDraft(draft) {
+  questionDrafts.delete(draft.key);
+  const touched = draft.phase !== 'editing' || draft.answers?.some((answer) => answer.choices.length || answer.text);
+  if (draft.phase === 'submitted' || !touched) return;
+  questionDrafts.set(draft.key, draft);
+  if (questionDrafts.size > MAX_QUESTION_DRAFTS) questionDrafts.delete(questionDrafts.keys().next().value);
+}
+
+function answered(answer) {
+  return !!answer.choices.length || !!answer.text?.trim();
 }
 
 function QuestionForm({ group, draft, changeDraft, submit, stale }) {
@@ -120,14 +152,17 @@ function QuestionForm({ group, draft, changeDraft, submit, stale }) {
     event.preventDefault();
     if (!busy && !done && !stale) submit(draft);
   }
-  if (done) return html`<p role="status">Answer submitted.</p>`;
+  if (done) return html`<p role="status" tabindex="-1" data-answer-card>Answer submitted.</p>`;
+  const missing = group.questions.filter((q, i) => !answered(answers[i]));
+  // One plain choice needs no reminder of what is left.
+  const hint = !busy && !stale && missing.length > 0 && (group.questions.length > 1 || missing[0].multiple);
   return html`<form class="question-form timeline-item" onSubmit=${send} tabindex="-1" data-answer-card
     aria-label="Question from the agent">
     ${group.questions.map((q, i) => {
       const answer = answers[i];
       const type = q.multiple ? 'checkbox' : 'radio';
       return html`<fieldset disabled=${busy || stale} key=${q.id}>
-        <legend>${q.header && q.header !== q.question ? html`<small>${q.header}</small>` : null}${q.question}</legend>
+        <legend>${q.header && q.header !== q.question ? html`<small>${q.header}</small>` : null}${q.question}${q.multiple ? html`<small>Choose one or more.</small>` : null}</legend>
         ${q.options.map((choice, j) => html`<label class="question-choice" key=${j}>
           <input type=${type} name=${group.token + i} checked=${answer.choices.includes(j)}
             onChange=${e => update(i, { ...answer, text: q.multiple ? answer.text : null,
@@ -140,8 +175,11 @@ function QuestionForm({ group, draft, changeDraft, submit, stale }) {
         </label>` : null}
       </fieldset>`;
     })}
+    ${draft.error ? html`<p class="error-text" role="alert">${draft.error}</p>` : null}
     ${stale ? html`<p role="status">Checking whether this question is still open…</p>` : null}
-    <button class="button button-primary" type="submit" disabled=${busy || stale || answers.some(a => !a.choices.length && !a.text?.trim())}>
+    ${hint ? html`<p class="hint question-missing" id="question-missing">Still to answer: ${missing.map((q) => q.header || q.question).join(', ')}</p>` : null}
+    <button class="button button-primary" type="submit" disabled=${busy || stale || missing.length > 0}
+      aria-describedby=${hint ? 'question-missing' : null}>
       ${busy ? 'Submitting…' : 'Submit answers'}</button>
   </form>`;
 }
@@ -160,17 +198,18 @@ function permissionCommand(permission) {
   }
 }
 
-function PermissionCard({ permission, draft, submit, stale, desktop }) {
+function PermissionCard({ permission, draft, submit, stale }) {
   const plan = permission.kind === 'plan';
-  // The command leads on desktop. The full arguments always follow it.
-  const command = desktop && !plan ? permissionCommand(permission) : null;
+  // The command leads. The full arguments always follow it.
+  const command = plan ? null : permissionCommand(permission);
   const busy = draft.phase === 'sending';
   stale ||= draft.phase === 'checking';
-  if (draft.phase === 'submitted') return html`<p role="status">Decision submitted.</p>`;
+  if (draft.phase === 'submitted') return html`<p role="status" tabindex="-1" data-answer-card>Decision submitted.</p>`;
   return html`<section class="permission-card timeline-item" aria-labelledby="permission-heading" tabindex="-1" data-answer-card>
     <h3 id="permission-heading">${plan ? 'Review Claude’s plan' : `Allow Claude to use ${escapeBidiControls(permission.name)}?`}</h3>
     ${command ? html`<code class="permission-command">${escapeBidiControls(command)}</code>` : null}
     <pre>${escapeBidiControls(plan ? permission.plan : permission.input_preview)}</pre>
+    ${draft.error ? html`<p class="error-text" role="alert">${draft.error}</p>` : null}
     ${stale || busy ? html`<p role="status">${busy ? 'Submitting…' : 'Checking whether this request is still open…'}</p>` : null}
     <div class="permission-actions">
       <button type="button" class="button" disabled=${busy || stale}
@@ -212,18 +251,22 @@ function TimelineItem({ item, onTools, onEvent, active = false, blocked = false 
 /**
  * Newest at the bottom. Stays pinned only when already at the bottom; otherwise
  * the first visible item is kept in place (prepends, group splits, reader close)
- * and a "New messages" control appears.
+ * and a "New messages" control appears. More than a screen from the end, a quieter
+ * "Latest" control returns there.
  */
-function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, desktop = false, answerFocus = null }) {
+function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null }) {
   const group = live?.pending_question;
   const permission = live?.pending_permission;
   const ref = useRef(null);
   const [fresh, setFresh] = useState(false);
   const [answerHidden, setAnswerHidden] = useState(false);
+  const [far, setFar] = useState(false);
   const lastKey = useRef(memory.lastKey);
   const capture = useCallback((el) => {
-    memory.atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
+    const below = el.scrollHeight - el.scrollTop - el.clientHeight;
+    memory.atBottom = below < 32;
     if (memory.atBottom) setFresh(false);
+    setFar(below > el.clientHeight);
     const top = el.scrollTop;
     const card = el.querySelector('[data-answer-card]');
     setAnswerHidden(!!card && (card.offsetTop > top + el.clientHeight - ANSWER_EDGE
@@ -268,6 +311,7 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
     el.scrollTop = el.scrollHeight;
     memory.atBottom = true;
     setFresh(false);
+    setFar(false);
   };
   // Bring the card into view and focus it as a whole: no answer is preselected.
   const toAnswer = () => {
@@ -284,19 +328,36 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
     answerFocus.current = false;
     toAnswer();
   });
-  // Scrolling to the card or answering elsewhere removes Needs your answer. Its
-  // focus moves to the card, or to the selected view once nothing is waiting.
+  // Scrolling, answering or loading the first messages removes the control that did it.
+  // Its focus moves to what replaced it: an answer card, or else the selected view's tab.
   // A submitted answer removes the card before the next poll closes the prompt.
-  const answerButton = desktop && answerHidden && !!draft && draft.phase !== 'submitted';
-  const answerButtonHadFocus = document.activeElement?.id === 'timeline-answer';
+  const answerButton = answerHidden && !!draft && draft.phase !== 'submitted';
+  const jump = answerButton ? 'answer' : fresh ? 'new' : far ? 'latest' : null;
+  const active = document.activeElement;
+  const cardHadFocus = !!active?.closest?.('[data-answer-card]');
+  const answerHadFocus = cardHadFocus || active?.id === 'timeline-answer';
+  const controlHadFocus = answerHadFocus || !!active?.closest?.('.new-messages, #timeline-earlier');
+  const cardAwaited = useRef(false);
   useLayoutEffect(() => {
-    if (answerButton || !answerButtonHadFocus || document.activeElement !== document.body) return;
-    (ref.current?.querySelector('[data-answer-card]')
-      ?? document.querySelector('.detail-header [role="tab"][aria-selected="true"]'))?.focus({ preventScroll: true });
-  }, [answerButton]);
+    const awaited = cardAwaited.current;
+    cardAwaited.current = false;
+    const now = document.activeElement;
+    // A control disabled while its request runs would drop the focus later.
+    if (!(controlHadFocus || awaited) || (now !== document.body && !now.matches(':disabled'))) return;
+    // A new prompt has its card one render after it replaces the last one.
+    if ((group || permission) && !draft && (answerHadFocus || awaited)) {
+      cardAwaited.current = true;
+      return;
+    }
+    // The line that confirms an answer takes over only from the card it replaced.
+    const card = awaited || (answerHadFocus && (cardHadFocus || draft?.phase !== 'submitted'))
+      ? ref.current?.querySelector('[data-answer-card]') : null;
+    if (card) card.focus({ preventScroll: true });
+    else focusSelectedTab();
+  }, [jump, !!earlier, draft?.key, draft?.phase]);
   return html`<div class="timeline-wrap">
     <div class="timeline-scroll" ref=${ref} onScroll=${measure} id="timeline" aria-live="off">
-      ${earlier ? html`<div class="timeline-earlier"><button type="button" class="button" id="timeline-earlier" disabled=${loadingEarlier}
+      ${earlier ? html`<div class="timeline-earlier"><button type="button" class="button" id="timeline-earlier" aria-disabled=${loadingEarlier ? 'true' : null}
         onClick=${onEarlier}>${loadingEarlier ? 'Loading…' : 'Load earlier'}</button></div>` : null}
       ${loaded && !items.length && !group && !permission ? html`<p class="empty">No messages in this run yet.</p>` : null}
       ${!loaded ? html`<p class="empty">Loading timeline…</p>` : null}
@@ -304,7 +365,7 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
         active=${readsItem(activeReader, item)} blocked=${readerBlocked} />`)}
       ${form}
       ${permission && draft ? html`<${PermissionCard} key=${draft.key} permission=${permission.permission}
-        draft=${draft} submit=${submit} stale=${stale || live.question_unavailable} desktop=${desktop} />` : null}
+        draft=${draft} submit=${submit} stale=${stale || live.question_unavailable} />` : null}
       ${onRespondInTerminal ? html`<div class="timeline-response">
         <button type="button" class="button" onClick=${onRespondInTerminal}>Respond in terminal</button>
       </div>` : null}
@@ -312,8 +373,9 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
         <span class="timeline-spinner" aria-hidden="true"></span>Waiting for agent…
       ` : null}</div>
     </div>
-    ${answerButton ? html`<button type="button" class="new-messages new-messages-answer" id="timeline-answer" onClick=${toAnswer}>Needs your answer</button>`
-    : fresh ? html`<button type="button" class="new-messages" id="timeline-new" onClick=${toBottom}>↓ New messages</button>` : null}
+    ${jump === 'answer' ? html`<button key="answer" type="button" class="new-messages new-messages-answer" id="timeline-answer" onClick=${toAnswer}>Needs your answer</button>`
+    : jump === 'new' ? html`<button key="end" type="button" class="new-messages" id="timeline-new" onClick=${toBottom}>↓ New messages</button>`
+    : jump === 'latest' ? html`<button key="end" type="button" class="new-messages new-messages-latest" id="timeline-latest" onClick=${toBottom}>↓ Latest</button>` : null}
   </div>`;
 }
 
@@ -322,9 +384,53 @@ function ReaderBody({ reader, error, loading }) {
   if (loading && !reader) return html`<p class="empty">Loading…</p>`;
   if (!reader) return null;
   return html`<div class="reader">
-    ${reader.header ? html`<p class="reader-header">${String(reader.header)}</p>` : null}
     <${ServerHtml} html=${reader.html} class="reader-body" />
   </div>`;
+}
+
+const TOOL_STATUS_TONES = { failed: 'danger', denied: 'danger', cancelled: 'warn' };
+
+/** One tool call: what ran, how it ended, its output, and the rest on request. */
+function ToolRecord({ record }) {
+  const { name, status, time, raw, main, rest, output, error, truncated } = record;
+  if (raw !== undefined) return html`<section class="tool-record">
+    ${time ? html`<div class="tool-head"><span class="event-time">${time}</span></div>` : null}
+    <pre tabindex="0">${escapeBidiControls(raw)}</pre>
+  </section>`;
+  return html`<section class="tool-record">
+    <div class="tool-head">
+      <strong class="tool-name">${escapeBidiControls(name)}</strong>
+      <span class="tool-status" data-tone=${TOOL_STATUS_TONES[status] ?? null}>${status}</span>
+      <span class="event-time">${[durationLabel(record.durationMs), time].filter(Boolean).join(' · ')}</span>
+    </div>
+    ${main ? html`<code class="tool-argument" tabindex="0">${escapeBidiControls(main)}</code>` : null}
+    ${error ? html`<pre class="tool-error" tabindex="0">${escapeBidiControls(error)}</pre>` : null}
+    ${output && output !== error ? html`<pre tabindex="0">${escapeBidiControls(output)}</pre>` : null}
+    ${rest ? html`<details><summary>${main ? 'Other arguments' : 'Arguments'}</summary><pre>${escapeBidiControls(rest)}</pre></details>` : null}
+    ${truncated ? html`<p class="hint">Shortened preview.</p>` : null}
+  </section>`;
+}
+
+/** One page of tool records. A page without structured events shows the server's rendering. */
+/**
+ * The loaded pages, oldest first. A call and its result can be on neighbouring pages,
+ * so pages with structured events are read together. Others keep the server's HTML.
+ */
+function ToolsPages({ pages, count }) {
+  const parts = useMemo(() => {
+    const joined = [];
+    for (const page of pages) {
+      const events = page.page?.events;
+      if (!Array.isArray(events) || !events.length) joined.push({ page });
+      else if (joined.at(-1)?.events) joined.at(-1).events.push(...events);
+      else joined.push({ events: [...events] });
+    }
+    return joined.map((part) => part.events ? toolRecords(part.events) : part.page);
+  }, [pages, count]);
+  // Older pages join at the front, so count from the end to keep the elements in place.
+  return parts.map((part, i) => Array.isArray(part)
+    ? html`<div class="reader tool-records" key=${parts.length - i}>${part.map((record) => html`<${ToolRecord} key=${record.key} record=${record} />`)}</div>`
+    : html`<${ReaderBody} key=${parts.length - i} reader=${part} />`);
 }
 
 let readerSerial = 0;
@@ -397,7 +503,7 @@ function ToolsReaderBody({ env, holder, tz }) {
   return html`
     ${next ? html`<button type="button" class="button" id="reader-more" disabled=${state.loading} onClick=${() => load(next)}>
       ${state.loading ? 'Loading…' : 'Load older records'}</button>` : null}
-    ${reader.pages.map((page, i) => html`<${ReaderBody} key=${i} reader=${page} />`)}
+    <${ToolsPages} pages=${reader.pages} count=${reader.pages.length} />
     ${state.error ? html`<p class="error-text" role="alert">${state.error}</p>` : null}
     ${state.loading && !reader.pages.length ? html`<p class="empty">Loading…</p>` : null}
     ${reader.pages.length ? html`<p class="hint">Bounded previews of retained tool records, 30 per page.</p>` : null}`;
@@ -412,7 +518,16 @@ function ReaderSheet({ env, holder, tz, onClose, inactive, opener, fallbackFocus
   <//>`;
 }
 
-function FilePreviewSheet({ env, run, path, onClose, opener, fallbackFocusRef }) {
+/** The first line a file link cites, as the server read it, or null. */
+function citedLine(link) {
+  const line = Number(link.dataset.fileLine);
+  return line > 0 ? line : null;
+}
+
+// Numbering every line of a longer file makes the preview slow to open and scroll.
+const NUMBERED_LINES = 5000;
+
+function FilePreviewSheet({ env, run, path, line, onClose, opener, fallbackFocusRef }) {
   const [result, setResult] = useState(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -422,12 +537,26 @@ function FilePreviewSheet({ env, run, path, onClose, opener, fallbackFocusRef })
     return () => controller.abort();
   }, [run, path]);
   const text = result?.data?.text;
-  return html`<${Sheet} id="sheet-file" title=${escapeBidiControls(path)} onClose=${onClose} wide=${true}
+  // Each line keeps its newline, so selecting and copying give the file's own text.
+  const lines = useMemo(() => typeof text === 'string' ? text.match(/[^\n]*\n|[^\n]+$/g) ?? [] : [], [text]);
+  const cited = useRef(null);
+  useLayoutEffect(() => { cited.current?.scrollIntoView({ block: 'center' }); }, [lines]);
+  const missing = line !== null && lines.length > 0 && line > lines.length;
+  // The page renders every second. Reusing the content skips comparing each line.
+  const content = useMemo(() => {
+    const mark = (text) => html`<span class="file-line file-line-cited" ref=${cited}>${text}</span>`;
+    if (lines.length <= NUMBERED_LINES) return html`<pre class="file-preview" tabindex="0">${lines.map((text, i) =>
+      i + 1 === line ? mark(text) : html`<span class="file-line">${text}</span>`)}</pre>`;
+    if (line === null || missing) return html`<pre class="file-preview" tabindex="0">${text}</pre>`;
+    return html`<pre class="file-preview file-preview-plain" tabindex="0">${lines.slice(0, line - 1).join('')}${mark(lines[line - 1])}${lines.slice(line).join('')}</pre>`;
+  }, [lines, line]);
+  return html`<${Sheet} id="sheet-file" title=${escapeBidiControls(path) + (line === null ? '' : `:${line}`)} onClose=${onClose} wide=${true}
     opener=${opener} fallbackFocusRef=${fallbackFocusRef}>
     ${!result ? html`<p class="empty" role="status">Loading file…</p>`
       : typeof text !== 'string' ? html`<p class="error-text" role="alert">${describeError(result.ok ? { kind: 'malformed' } : result)}</p>`
       : text === '' ? html`<p class="empty">This file is empty.</p>`
-      : html`<pre class="file-preview" tabindex="0">${text}</pre>`}
+      : html`${missing ? html`<p class="hint">Line ${line} is past the ${result.data.truncated ? 'part of the file shown here' : 'end of this file'}.</p>` : null}
+      ${content}`}
     ${result?.data?.truncated ? html`<p class="hint">Showing the first 256 KiB.</p>` : null}
   <//>`;
 }
@@ -437,12 +566,12 @@ async function focusAgent({ env, live, target, onTargetGone }) {
   const peer = live.current_session === false;
   const r = await env.api.post('/api/agent/focus', { agent: target });
   if (r.code === 'target_changed') {
-    env.toast('The agent changed or disappeared.');
+    env.toast('The agent changed or disappeared.', FAILED);
     onTargetGone();
   } else if (r.ok && r.data?.ok === true) {
     env.toast(peer ? `Desktop switched to session ${live.session}.` : 'Focused on the desktop.');
   } else if (r.status !== 401) {
-    env.toast(describeError(r.ok ? { kind: 'malformed' } : r));
+    env.toast(describeError(r.ok ? { kind: 'malformed' } : r), FAILED);
   }
 }
 
@@ -741,10 +870,11 @@ const MANAGE_TASKS = ['move', 'close', 'dupe', 'fork'];
 
 function chooseTab(route, live) {
   if (route.tab) return route.tab;
-  return live && live.state === 'waiting' ? 'term' : 'timeline';
+  // Timeline answers a permission, plan or question. Any other wait needs the terminal.
+  return live && live.state === 'waiting' && !pendingPrompt(live) ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null, reportBusy, onEditStart, waiting = 0, listJump = null }) {
+export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null, reportBusy, onEditStart, waiting = 0, listJump = null, others = null }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   const overflowButton = useRef(null);
@@ -758,6 +888,11 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const mounted = useRef(true);
   useLayoutEffect(() => () => { mounted.current = false; }, []);
   useLayoutEffect(() => {
+    // Below 720 px the control that opened this page left with the last one.
+    if (others?.takeFocus() || (others && route.navigation?.pushed && document.activeElement === document.body)) {
+      pane.current.focus({ preventScroll: true });
+      return;
+    }
     // A Timeline opened from a section replaced the control that opened it.
     const fromSection = !implicit && route.navigation?.from === 'section' && !focusedNavigations.has(route.navigation);
     if (fromSection) focusedNavigations.add(route.navigation);
@@ -782,6 +917,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const [version, setVersion] = useState(0);
   const bump = () => setVersion((v) => v + 1);
   const [defaultTab, setDefaultTab] = useState(null);
+  // The prompt answered on this page, until the agent stops waiting or asks again.
+  const [answeredKey, setAnsweredKey] = useState(null);
   const tab = route.tab || defaultTab;
   // A tail request can finish after the user has chosen another tab.
   const currentPage = useRef(null);
@@ -945,12 +1082,23 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const needsTerminal = actions && currentRef.kind === 'claude' && live.state === 'waiting'
     && live.wait_needs_a_person && !group;
   const questionKey = group ? promptIdentity(live) : null;
+  const shownQuestion = useRef(null);
   useLayoutEffect(() => {
-    setQuestionDraft(questionKey ? {
+    // A failure still has to be read once the card that shows it is gone.
+    if (questionDraft?.error && !questionDraft.told && questionDraft.key !== questionKey) env.toast(questionDraft.error, FAILED);
+    // The live agent no longer asks the question this page was showing.
+    if (shownQuestion.current !== questionKey && timelineLive) questionDrafts.delete(shownQuestion.current);
+    shownQuestion.current = questionKey;
+    const kept = questionDrafts.get(questionKey);
+    // An answer that was on its way when its page closed is checked before another is sent.
+    setQuestionDraft(!questionKey ? null : kept ? { ...kept, phase: kept.phase === 'editing' ? 'editing' : 'checking' } : {
       key: questionKey, token: group.token, phase: 'editing',
       answers: group.questions?.map(q => ({ id: q.id, choices: [], text: null })),
-    } : null);
+    });
   }, [questionKey, visit]);
+  useLayoutEffect(() => {
+    if (questionDraft) keepQuestionDraft(questionDraft);
+  }, [questionDraft]);
   useLayoutEffect(() => {
     if (peerStatus === 'verifying' && actions) verifiedPeer(route.id);
   }, [peerStatus, actions, route.id]);
@@ -1139,7 +1287,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     // A rejected launch leaves nothing to check, so it is reported even when the
     // toolbar that started it is gone, unless an open form took the report over.
     const reportDropped = () => {
-      if (outcome.rejected && !outcome.handedOver) env.toast(`${action} did not start. ${describeError(outcome.reply)}`);
+      if (outcome.rejected && !outcome.handedOver) env.toast(`${action} did not start. ${describeError(outcome.reply)}`, FAILED);
     };
     if (!mounted.current) {
       reportDropped();
@@ -1173,7 +1321,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       setInlineLaunch((value) => value === record ? { ...record, phase: 'error', message, saved } : value);
     } else {
       clear();
-      if (!outcome.handedOver) env.toast(message);
+      if (!outcome.handedOver) env.toast(message, FAILED);
     }
     return 'error';
   }
@@ -1254,12 +1402,29 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     lastRef.current = currentRef;
   }, [currentRef?.id, currentRef?.kind, currentRef?.session_id]);
 
-  // Default tab once, when the agent state is first known (waiting -> Screen).
+  // Default tab once, when the agent state is first known (see chooseTab).
   const known = store ? store.confirmed : !!listRow;
   useEffect(() => {
-    if (!tab && known) setDefaultTab(chooseTab(route, live));
-  }, [known, tab]);
+    // A live link can be read before its agent is found. That does not settle the tab.
+    if (!tab && known && (live || !route.bind)) setDefaultTab(chooseTab(route, live));
+  }, [known, tab, !!live]);
+  // A missing agent can return at any time. It must not replace a Timeline in use.
+  const missing = !tab && known && !live && route.bind;
+  useEffect(() => {
+    if (!missing) return undefined;
+    const settle = () => setDefaultTab('timeline');
+    const timer = setTimeout(settle, FIND_AGENT_MS);
+    const page = pane.current;
+    const uses = ['pointerdown', 'wheel', 'keydown'];
+    for (const type of uses) page.addEventListener(type, settle, { passive: true });
+    return () => {
+      clearTimeout(timer);
+      for (const type of uses) page.removeEventListener(type, settle);
+    };
+  }, [missing]);
   const activeTab = tab || 'timeline';
+  // Until then Timeline holds back its cached items, because Term may replace it.
+  const undecided = !tab && !known && !stale && !unavailable;
   // A bound agent that is neither confirmed nor ruled out keeps a Term placeholder.
   const pending = route.bind && !actions && !unavailable;
   // The wide center has no Details tab, and Term and Split need a live agent. The
@@ -1294,7 +1459,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     const returnTo = !fromReader && opener.closest('#sheet-reader') ? shown : null;
     const run = fromReader ? inspectorReader.item?.request?.run : returnTo ? returnTo.item?.request?.run : store?.run;
     if (!path || typeof run !== 'string' || !run) return;
-    setSheet({ type: 'file', run, path, entry, returnTo, opener, fromReader });
+    setSheet({ type: 'file', run, path, line: citedLine(opener), entry, returnTo, opener, fromReader });
   }
 
   function setTab(next) {
@@ -1350,7 +1515,14 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     if (controller.signal.aborted || env.api.stale(r)) return;
     if (r.ok) {
       if (applyHistory(ticket, r.data).applied) bump();
-    } else if (r.status !== 401) env.toast(`Could not load earlier messages: ${describeError(r)}`);
+    } else if (r.status !== 401) env.toast(`Could not load earlier messages: ${describeError(r)}`, FAILED);
+  }
+
+  // Sending shows the prompt and the reply it starts, wherever the reader had scrolled.
+  function toLatest() {
+    memory.atBottom = true;
+    memory.anchor = null;
+    bump();
   }
 
   async function followLatest() {
@@ -1369,7 +1541,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       memory.atBottom = true;
       setTab('timeline');
       bump();
-    } else if (!r.ok && r.status !== 401) env.toast(describeError(r));
+    } else if (!r.ok && r.status !== 401) env.toast(describeError(r), FAILED);
   }
 
   function openLineage(which) {
@@ -1388,7 +1560,9 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     const groupId = live.location?.group?.id;
     const capturedGroupKey = typeof live.session === 'string' && live.session.trim() && validGroupId(groupId)
       ? JSON.stringify([live.session, groupId]) : groupKey;
+    const closed = title;
     return ({ session, group }) => {
+      env.toast(`Closed ${closed}.`);
       if (!visit.signal.aborted) setSheet((current) => current === sheet ? null : current);
       const beforeRefresh = agentsRequestId();
       refreshAgents({ afterInflight: true });
@@ -1402,17 +1576,24 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
 
   async function submitQuestion(draft, decision) {
     if (draft.key !== questionKey || draft.phase !== 'editing' || live.question_unavailable) return;
-    const sending = { ...draft, phase: 'sending' };
+    const sending = { ...draft, phase: 'sending', error: null };
     setQuestionDraft(sending);
     const { token, answers } = draft;
     const submission = decision ? { token, decision } : { token, answers };
     const result = await env.api.post('/api/agent/question/answer', { agent: currentRef, run: live.run, submission });
-    if (visit.signal.aborted) return;
     const submitted = result.ok && result.data?.submitted;
-    const next = submitted ? { ...draft, phase: 'submitted', answers: [] }
-      : { ...draft, phase: result.code === 'invalid' ? 'editing' : 'checking' };
+    // The card, when in view, shows a failure: a message over its buttons would hide the retry.
+    const told = !result.ok && !(shownQuestion.current === draft.key && answerEndInView());
+    const next = submitted ? { ...sending, phase: 'submitted', answers: [] }
+      : { ...sending, phase: result.code === 'invalid' ? 'editing' : 'checking', error: result.ok ? null : describeError(result), told };
+    if (visit.signal.aborted) {
+      if (questionDrafts.get(draft.key) === sending) keepQuestionDraft(next);
+      return;
+    }
     setQuestionDraft(current => current === sending ? next : current);
-    if (!submitted) env.toast(result.ok ? 'This prompt has closed.' : describeError(result));
+    if (submitted) setAnsweredKey(draft.key);
+    else if (result.ok) env.toast('This prompt has closed.');
+    else if (told) env.toast(describeError(result), FAILED);
     if (next.phase !== 'checking') refreshTail({ afterInflight: true });
   }
 
@@ -1420,14 +1601,26 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     if (questionDraft?.phase === 'checking') refreshTail({ afterInflight: true });
   }, [questionDraft, refreshTail]);
 
+  // Below 720 px the Agents list is hidden and not read. Once this agent no longer
+  // needs the user, `others` reads it to offer the next one that does.
+  const needed = useRef(false);
+  // The prompt closes at once, but the agent can report 'waiting' for a little longer.
+  const answeredHere = answeredKey !== null && !questionKey;
+  const handled = questionDraft?.phase === 'submitted' || answeredHere || (needed.current && !!live && live.state !== 'waiting');
+  useEffect(() => {
+    if (answeredKey !== null && (questionKey ? questionKey !== answeredKey : !!live && live.state !== 'waiting')) setAnsweredKey(null);
+  }, [answeredKey, questionKey, live?.state]);
+  useEffect(() => { needed.current ||= live?.state === 'waiting'; }, [live?.state]);
+  useEffect(() => { if (handled) others?.find(); }, [handled, !!others]);
+
   async function interrupt() {
     if (!actions) return;
     const r = await env.api.post('/api/agent/keys', { agent: currentRef, keys: ['esc'] });
     if (r.status === 409 || r.data?.response?.outcome === 'target_changed') {
-      env.toast('The agent changed or disappeared. Esc was not sent.');
+      env.toast('The agent changed or disappeared. Esc was not sent.', FAILED);
       onTargetGone();
-    } else if (r.ok) env.toast(`Interrupt: ${responseText(r.data && r.data.response)}`);
-    else if (r.status !== 401) env.toast(`Interrupt not confirmed: ${describeError(r)} Check the screen before trying again.`);
+    } else if (r.ok) env.toast(`Interrupt: ${doneText(r.data?.response, 'Esc sent.')}`, toneOf(r.data?.response));
+    else if (r.status !== 401) env.toast(`Interrupt not confirmed: ${describeError(r)} Check the screen before trying again.`, FAILED);
   }
 
   // A new array only after a store change: the one-second age re-render must not rerun
@@ -1586,18 +1779,19 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     if (terminal) terminal.focus();
     else setTab('term');
   }
-  // A waiting agent opens on Term, but its web answer controls are in Timeline.
+  // The web answer controls are in Timeline, so Term points to them.
   const answerFocus = useRef(false);
-  const answerable = tier === 'desktop' && centerTab === 'term' && !!group && questionDraft?.phase !== 'submitted';
+  const answerable = centerTab === 'term' && !!group && questionDraft?.phase !== 'submitted';
   const answerText = !answerable ? null : !live.pending_permission ? 'The agent has a question for you.'
     : group.permission.kind === 'plan' ? 'Claude’s plan is ready for review.'
     : `Claude asks to use ${escapeBidiControls(group.permission.name)}.`;
-  const answerHadFocus = document.activeElement?.id === 'answer-in-timeline';
+  const showNext = handled && others?.count > 0;
+  const barHadFocus = !!document.activeElement?.closest?.('.answer-bar');
   useLayoutEffect(() => {
-    if (!answerable && answerHadFocus && document.activeElement === document.body) {
+    if (barHadFocus && document.activeElement === document.body) {
       document.getElementById(`tab-${centerTab}`)?.focus({ preventScroll: true });
     }
-  }, [answerable]);
+  }, [answerable, showNext]);
   function answerInTimeline() {
     answerFocus.current = true;
     setTab('timeline');
@@ -1714,12 +1908,12 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     <div class=${cx('detail-body', stale && 'is-stale')}>
       <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`}
         class=${cx('panel', centerTab === 'split' && 'panel-split')} ref=${centerPanel}>
-        ${centerTab === 'timeline' || centerTab === 'split' ? html`<${Timeline} items=${items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!store || store.loaded || store.confirmed} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
-          earlier=${store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
+        ${centerTab === 'timeline' || centerTab === 'split' ? html`<${Timeline} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (!store || store.loaded || store.confirmed)} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
+          earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
           onRespondInTerminal=${needsTerminal ? respondInTerminal : null}
           onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)}
           activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked}
-          desktop=${tier === 'desktop'} answerFocus=${answerFocus} />` : null}
+          answerFocus=${answerFocus} />` : null}
         ${termShown ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
           target=${currentRef} onTargetGone=${onTargetGone} onAllKeys=${inspector ? () => openInspectorTab('keys') : null}
           allKeysShown=${keysShown} allKeysBlocked=${tabsBlocked} />`
@@ -1727,11 +1921,15 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
         ${centerTab === 'details' ? html`<div class="details-panel">${runDetails()}</div>` : null}
       </div>
     </div>
+    ${showNext ? html`<div class="answer-bar next-bar" id="next-bar">
+      <span class="answer-bar-text" role="status">${others.count === 1 ? '1 more agent needs you.' : `${others.count} more agents need you.`}</span>
+      <button type="button" class="button" id="detail-next-waiting" aria-label="Next waiting agent" onClick=${others.open}>Next ›</button>
+    </div>` : null}
     ${route.bind && live && !(scoped && unavailable) ? html`<footer class="composer-dock">
       ${!scoped ? html`<${StaleSubmissions} env=${env} agentId=${route.id} current=${currentRef} canPrompt=${actions && !!live.can_prompt} />` : null}
       <${Composer} env=${env} live=${live} target=${currentRef} enabled=${actions}
         onTargetChanged=${(state) => state === 'incompatible' ? onTargetGone() : refreshTarget()}
-        desktop=${tier === 'desktop'} inspectorPrompts=${inspectorPrompts} onPromptsSheet=${setPromptsSheet} />
+        onSend=${toLatest} desktop=${tier === 'desktop'} inspectorPrompts=${inspectorPrompts} onPromptsSheet=${setPromptsSheet} />
     </footer>` : null}
     ${((route.bind && !scoped && !live) || scopedRecovery) ? html`<${StaleSubmissions} env=${env}
       agentId=${route.id} scoped=${recoverScoped} dock=${true} />` : null}
@@ -1754,9 +1952,9 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       onClose=${() => setSheet(null)} inactive=${!!preview}
       opener=${reader.handoff ? sheetFallback.current : undefined} fallbackFocusRef=${reader.handoff ? sheetFallback : undefined} />` : null}
     ${preview ? html`<${FilePreviewSheet} env=${env}
-      key=${JSON.stringify([preview.run, preview.path])} run=${preview.run} path=${preview.path}
+      key=${JSON.stringify([preview.run, preview.path, preview.line])} run=${preview.run} path=${preview.path} line=${preview.line}
       opener=${preview.opener} fallbackFocusRef=${pane} onClose=${() => setSheet(preview.returnTo)} />` : null}
-  </main>${inspector && !inspector.suspended ? html`<${Inspector} mode=${inspector.mode} open=${inspector.open} focusRequest=${inspector.focus}
+  </main>${inspector && !inspector.suspended ? html`<${Inspector} storage=${env.local} mode=${inspector.mode} open=${inspector.open} focusRequest=${inspector.focus}
     consumeFocus=${inspector.consumeFocus} setOpen=${inspector.setOpen} tabs=${inspectorTabs}
     selected=${inspectorTab} onSelect=${setInspectorTab} onClick=${openFile} task=${inspectorTask} />` : null}`;
 }

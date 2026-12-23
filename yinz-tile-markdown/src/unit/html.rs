@@ -38,6 +38,31 @@ fn links_refuse_browser_normalization_tricks() {
 }
 
 #[test]
+fn chat_file_links_give_the_line_that_they_cite() {
+    let source =
+        "[a](src/a.rs:24:3) [b](src/b.rs#L12-L20) [c](src/c.rs#L7) [d](file:///tmp/d.txt) \
+                  [e](src/e.rs:99999999) src/f.rs:5 `src/g.rs:6` [h](src/h.rs:12-20) \
+                  src/i.rs:12-20 `src/j.rs:12–20` src/k.rs:1-2-3";
+    let rendered = render_chat_bounded(source, 4096).unwrap();
+    for link in [
+        r#"data-file-path="src/a.rs" data-file-line="24">a<"#,
+        r#"data-file-path="src/b.rs" data-file-line="12">b<"#,
+        r#"data-file-path="src/c.rs" data-file-line="7">c<"#,
+        r#"data-file-path="/tmp/d.txt">d<"#,
+        r#"data-file-path="src/e.rs">e<"#,
+        r#"data-file-path="src/f.rs" data-file-line="5">src/f.rs:5<"#,
+        r#"data-file-path="src/g.rs" data-file-line="6"><code>src/g.rs:6<"#,
+        r#"data-file-path="src/h.rs" data-file-line="12">h<"#,
+        r#"data-file-path="src/i.rs" data-file-line="12">src/i.rs:12-20<"#,
+        r#"data-file-path="src/j.rs" data-file-line="12"><code>src/j.rs:12–20<"#,
+        // Not a location, so it stays part of the name.
+        r#"data-file-path="src/k.rs:1-2-3">src/k.rs:1-2-3<"#,
+    ] {
+        assert!(rendered.contains(link), "{link} is missing from {rendered}");
+    }
+}
+
+#[test]
 fn chat_marks_local_file_references_without_changing_web_links_or_code_blocks() {
     let source = "\
 See docs/intro.md, `src/main.rs:12:3`, `docs/draft#2.md#L7`, [guide](docs/guide%20%26%20notes.md#L4-L6),
@@ -128,7 +153,7 @@ fn chat_links_bare_web_urls_in_new_tabs() {
         (
             "Read https://x.org/readme.md and docs/guide.md:3.",
             format!(
-                "<p>Read {} and <a href=\"#\" data-file-path=\"docs/guide.md\">docs/guide.md:3</a>.</p>\n",
+                "<p>Read {} and <a href=\"#\" data-file-path=\"docs/guide.md\" data-file-line=\"3\">docs/guide.md:3</a>.</p>\n",
                 web_link("https://x.org/readme.md", "https://x.org/readme.md")
             ),
         ),
@@ -262,8 +287,8 @@ fn chat_validates_web_authorities_and_keeps_file_fallback() {
     }
     assert_eq!(
         render_chat_bounded("`www.test.js:12:3` and www.docs-/guide.md:3", 4096).unwrap(),
-        "<p><a href=\"#\" data-file-path=\"www.test.js\"><code>www.test.js:12:3</code></a> \
-         and <a href=\"#\" data-file-path=\"www.docs-/guide.md\">www.docs-/guide.md:3</a></p>\n",
+        "<p><a href=\"#\" data-file-path=\"www.test.js\" data-file-line=\"12\"><code>www.test.js:12:3</code></a> \
+         and <a href=\"#\" data-file-path=\"www.docs-/guide.md\" data-file-line=\"3\">www.docs-/guide.md:3</a></p>\n",
     );
 }
 
@@ -418,7 +443,7 @@ fn chat_requires_path_evidence_in_inline_code() {
         "/tmp/notes.txt",
     ] {
         assert!(
-            rendered.contains(&format!(r#"data-file-path="{path}">"#)),
+            rendered.contains(&format!(r#"data-file-path="{path}""#)),
             "{rendered}"
         );
     }

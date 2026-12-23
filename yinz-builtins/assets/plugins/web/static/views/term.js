@@ -85,6 +85,16 @@ function negotiatedKey(event) {
   if (bare) return { bare_key: bare, key_modifiers: modifiers };
 }
 
+const fontSize = 14;
+// Text sizes in px: the readable minimum, the largest that fitting may reach, and the
+// fitted size below which the readable minimum is offered.
+const READABLE_TEXT = 11;
+const MAX_TEXT = 18;
+const TIGHT_TEXT = 10;
+// The last choice between readable and fitted text, for the terminals opened after it.
+// Until there is one, phones start readable.
+let readableChoice = null;
+
 /**
  * `onAllKeys` (720 px and wider, with actions) adds an 'All 19 keys →' control
  * to the status row that opens the inspector's Keys tab; `allKeysBlocked` marks
@@ -99,6 +109,11 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
   const [warning, setWarning] = useState('');
   const [streamError, setStreamError] = useState('');
   const [sizeWarning, setSizeWarning] = useState('');
+  // Whether fitting the width would make the text too small to read, and what to do then.
+  const [tight, setTight] = useState(false);
+  const [readable, setReadable] = useState(() => readableChoice ?? !window.matchMedia('(min-width: 720px)').matches);
+  const readableRef = useRef(readable);
+  readableRef.current = readable;
   // The stream carries frames and input outside component state. Polling takes over
   // when the server or the plugin refuses it.
   const [polling, setPolling] = useState(false);
@@ -129,7 +144,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
 
   useLayoutEffect(() => {
     registerTerminalStyles();
-    const term = new Terminal({ scrollback: 2000, fontSize: 14, theme: swampTheme, allowProposedApi: true, screenReaderMode: true });
+    const term = new Terminal({ scrollback: 2000, fontSize, theme: swampTheme, allowProposedApi: true, screenReaderMode: true });
     useNativeCharacterWidths(term);
     const controller = new AbortController();
     // `holding` queues input across a planned stream rollover without sending it.
@@ -152,6 +167,8 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     let pinned = true;
     let readingOffset = 0;
     let scale = 1;
+    let shownRows = 0;
+    let settled = null; // where fit() left the panel, until the reader scrolls
     let viewportHeight, viewportWidth, contentHeight, paddingTop;
     const rememberScroll = () => {
       // Reflow can clamp scrollTop and fire scroll before the resize observer.
@@ -160,6 +177,9 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
       // of fit(). It sits below the new maximum (scroll anchoring is off) and was
       // made in the geometry fit() last saw, so measure it there.
       if (viewportHeight === undefined) return;
+      // Output that shrinks and grows again clamps the position. That is not the reader.
+      if (scroll.scrollTop === settled) return;
+      settled = null;
       if ((scroll.clientHeight !== viewportHeight || scroll.clientWidth !== viewportWidth
           || scroll.scrollHeight !== contentHeight)
           && scroll.scrollTop >= scroll.scrollHeight - scroll.clientHeight - 1) return;
@@ -168,25 +188,72 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
       readingOffset = (scroll.scrollTop - paddingTop) / scale;
     };
     scroll.addEventListener('scroll', rememberScroll, { signal: controller.signal });
+    // The last row with text or the cursor. A pane can be much taller than its output.
+    const lastRow = () => {
+      const { active: buffer } = term.buffer;
+      let row = term.rows - 1;
+      while (row > buffer.cursorY && !buffer.getLine(buffer.baseY + row)?.translateToString(true).trim()) row -= 1;
+      return row;
+    };
     const fit = () => {
       const width = grid.offsetWidth;
       if (!width || !stage.current) return;
-      scale = stage.current.clientWidth / width;
-      if (!scale) return;
-      layout.replaceSync(`.term-stage { height: ${Math.ceil(grid.offsetHeight * scale)}px }
+      const padding = getComputedStyle(scroll);
+      const room = scroll.clientWidth - parseFloat(padding.paddingLeft) - parseFloat(padding.paddingRight);
+      if (room <= 0) return;
+      // Fit the width, but never enlarge past MAX_TEXT. Readable text can be wider than
+      // the panel, which then scrolls sideways.
+      const fitted = Math.min(room / width, MAX_TEXT / fontSize);
+      const small = fitted * fontSize < TIGHT_TEXT;
+      setTight(small);
+      scale = small && readableRef.current ? READABLE_TEXT / fontSize : fitted;
+      // Leave out the blank rows below the output that do not fit, so the end shows text.
+      const inner = scroll.clientHeight - parseFloat(padding.paddingTop) - parseFloat(padding.paddingBottom);
+      shownRows = lastRow() + 1;
+      const height = Math.min(Math.ceil(grid.offsetHeight * scale),
+        Math.max(Math.ceil(grid.offsetHeight / term.rows * shownRows * scale), Math.floor(inner)));
+      layout.replaceSync(`.term-stage { width: ${width * scale}px; height: ${height}px }
         .term-host { width: ${width}px; transform: scale(${scale}) }`);
       viewportHeight = scroll.clientHeight;
       viewportWidth = scroll.clientWidth;
       contentHeight = scroll.scrollHeight;
-      paddingTop = parseFloat(getComputedStyle(scroll).paddingTop);
+      paddingTop = parseFloat(padding.paddingTop);
       const top = pinned ? contentHeight - viewportHeight : readingOffset * scale + paddingTop;
       if (Math.abs(scroll.scrollTop - top) > 1) scroll.scrollTop = top;
+      settled = scroll.scrollTop;
+    };
+    // A reader whom a shorter output left at the end cannot scroll further down to say
+    // that they want to stay there. The attempt says so.
+    const stay = () => {
+      if (scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop > 2) return;
+      pinned = true;
+      settled = null;
+    };
+    let touchedAt = null;
+    const gestures = { signal: controller.signal, passive: true };
+    scroll.addEventListener('wheel', (event) => { if (event.deltaY > 0) stay(); }, gestures);
+    scroll.addEventListener('touchstart', (event) => { touchedAt = event.touches[0].clientY; }, gestures);
+    scroll.addEventListener('touchmove', (event) => { if (touchedAt - event.touches[0].clientY > 10) stay(); }, gestures);
+    // Typing returns to the end, unless that would hide the cursor, as in an editor. A
+    // full-screen program without mouse support gets the wheel as arrow keys.
+    let wheeling = false;
+    term.attachCustomWheelEventHandler(() => {
+      wheeling = true;
+      queueMicrotask(() => { wheeling = false; });
+      return true;
+    });
+    const follow = () => {
+      if (pinned || wheeling || viewportHeight === undefined) return;
+      const cursorTop = paddingTop + grid.offsetHeight / term.rows * term.buffer.active.cursorY * scale;
+      if (cursorTop < contentHeight - viewportHeight) return;
+      pinned = true;
+      fit();
     };
     const observer = new ResizeObserver(fit);
-    observer.observe(stage.current);
     observer.observe(grid);
     observer.observe(scroll);
     fit();
+    active.fit = fit;
 
     function pause() {
       active.accepting = false;
@@ -219,6 +286,8 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
         active.writing = written;
         await written;
         if (active.writing === written) active.writing = null;
+        // New output changes where the text ends, but not the size of the grid.
+        if (session.current === active && lastRow() + 1 !== shownRows) fit();
       }
       if (session.current !== active) return 'stale';
       // The frame is in the terminal even when its read was dropped while it was
@@ -447,6 +516,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     }
     active.quickKey = (key) => {
       if (!active.accepting) return;
+      follow();
       active.queue.push({ key });
       scheduleWrite();
     };
@@ -458,6 +528,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
         return;
       }
       if (!bytes.length) return;
+      if (!mouse) follow();
       setSizeWarning('');
       const chunk = String.fromCharCode(...bytes);
       const last = active.queue.at(-1);
@@ -471,6 +542,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
       if (!terminalKey) return true;
       event.preventDefault();
       if (active.accepting) {
+        follow();
         active.queue.push({ terminalKey });
         scheduleWrite();
       }
@@ -505,11 +577,18 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     setWarning('');
     active.reconnect();
   }
+  function toggleReadable() {
+    readableChoice = !readable;
+    readableRef.current = readableChoice;
+    setReadable(readableChoice);
+    session.current?.fit();
+  }
   return html`<div class="screen-panel">
     <div class="screen-feedback" role="region" aria-label="Terminal status" tabindex="0">
       <div class="screen-status">
         ${!ready && !error ? 'Connecting…' : null}
         <button class="link-button" type="button" onClick=${reconnect}>${warning ? 'Reconnect' : 'Refresh'}</button>
+        ${tight ? html`<button class="link-button" type="button" id="term-text-size" onClick=${toggleReadable}>${readable ? 'Fit width' : 'Larger text'}</button>` : null}
         ${onAllKeys ? html`<button class="link-button" type="button" id="term-all-keys" aria-controls="detail-inspector"
           aria-expanded=${String(allKeysShown)} aria-disabled=${allKeysBlocked ? 'true' : null} onClick=${onAllKeys}>All ${QUICK_KEYS.length} keys →</button>` : null}
       </div>

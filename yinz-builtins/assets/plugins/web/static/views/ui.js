@@ -205,3 +205,25 @@ export function responseText(response) {
   const outcome = typeof response.outcome === 'string' ? response.outcome.replace(/_/g, ' ') : 'unknown';
   return message ? `${outcome}: ${message}` : outcome;
 }
+
+/** As responseText, but a success that carries no message says what was `done`. */
+export function doneText(response, done) {
+  const text = responseText(response);
+  return text === 'ok' ? done : text;
+}
+
+/** The toast tone of a response: anything but an ok outcome is a failure. */
+export function toneOf(response) {
+  return { tone: response?.outcome === 'ok' ? 'info' : 'error' };
+}
+
+export const FAILED = Object.freeze({ tone: 'error' });
+
+/** Milliseconds as a short duration, such as 340 ms, 1.2 s or 3m 05s. */
+export function durationLabel(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 59950) return `${(ms / 1000).toFixed(1)} s`;
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`;
+}

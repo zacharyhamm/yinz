@@ -8,7 +8,7 @@
 // key pressed as the sheet appears would be lost.
 import { html, useLayoutEffect, useRef, cx } from './ui.js';
 
-const FOCUSABLE = 'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 let openCount = 0;
 // iOS Safari does not focus buttons on tap, so remember the last activated control
 // as the opener to restore focus to.

@@ -4,9 +4,9 @@ import {
   saveReturn, setNotice, takeNotice, logoutNotice, createPoller,
 } from './api.js';
 import { createSubmissions } from './submission.js';
-import { cardDetail, detailCardRow, peerRow, parseHash, entryState, groupHash, validSectionPath } from './app-route.js';
+import { cardDetail, detailCardRow, detailHash, peerRow, parseHash, entryState, groupHash, validSectionPath } from './app-route.js';
 import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, cx } from './views/ui.js';
-import { groupAgents, visibleListCardControl, visibleListPosition, ListView } from './views/list.js';
+import { groupAgents, visibleListCardControl, visibleListPosition, waitingAfter, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
 import { Inspector } from './views/inspector.js';
 import { StartSheet, takeLeftStart, useSubmitLock } from './views/manage.js';
@@ -91,6 +91,10 @@ function markEntry() {
   return true;
 }
 markEntry();
+
+const TOAST_MS = 6000;
+// A failure usually asks for a check or a retry, so it stays long enough to act on.
+const ERROR_TOAST_MS = 15000;
 
 const wideLayout = window.matchMedia('(min-width: 720px)');
 const desktopLayout = window.matchMedia('(min-width: 1100px)');
@@ -236,8 +240,12 @@ function AgentPages({ route, env }) {
 
   const [listWait, setListWait] = useState(false);
   const [detailWait, setDetailWait] = useState(false);
+  // { entry, after }: the phone detail in this entry needs the other waiting agents,
+  // from a read later than `after`.
+  const [triage, setTriage] = useState(null);
+  const triaging = triage?.entry === entry;
   const [state, refresh, agentsRequestId] = usePoller({
-    key: 'agents', paused: !showList && !listWait && !detailWait && !(route.bind && !route.run),
+    key: 'agents', paused: !showList && !listWait && !detailWait && !triaging && !(route.bind && !route.run),
     intervalMs: listWait === 'fast' || detailWait === 'fast' ? Math.min(1000, env.config.poll.list_ms) : env.config.poll.list_ms,
     env,
     run: async ({ signal }) => {
@@ -253,7 +261,7 @@ function AgentPages({ route, env }) {
   const groups = useMemo(() => groupAgents(agents), [agents]);
   const session = data?.session;
   const waiting = Number.isInteger(data?.counts?.waiting) ? data.counts.waiting : agents.filter((a) => a.state === 'waiting').length;
-  // The detail URL a desktop Next is opening ({ hash }), then the entry it opened
+  // The detail URL Next is opening beside the list ({ hash }), then the entry it opened
   // ({ entry }). Focus stays on that agent's card, so DetailView does not take it, even
   // if a run recorded later remounts it. Child effects run before this one clears it.
   const listJump = useRef(null);
@@ -419,6 +427,33 @@ function AgentPages({ route, env }) {
     return button && !button.disabled ? button : document.getElementById('main');
   };
   const listMain = useMemo(() => ({ get current() { return document.getElementById('main'); } }), []);
+  // A phone detail offers the next waiting agent itself, since it hides the list.
+  // Next replaces this entry, so Back still returns to the list.
+  const focusDetail = useRef(false);
+  const order = groups.flatMap((group) => group.rows);
+  const others = explicit && !wide && triaging && state?.dataRequestId > triage.after
+    ? order.filter((row) => row !== currentRow && row.state === 'waiting' && cardDetail(row, session)).map((row) => ({ row })) : [];
+  const nextProps = explicit && !wide ? {
+    count: others.length,
+    find: () => setTriage((value) => value?.entry === entry ? value : { entry, after: agentsRequestId() }),
+    open: () => {
+      const target = cardDetail(waitingAfter(order, others, currentRow).row, session);
+      focusDetail.current = true;
+      // The next agent asks again once it is dealt with.
+      setTriage(null);
+      if (target.bind && peerStatus.has(target.id)) reopenPeer(target.id);
+      env.replaceHash(detailHash(target));
+    },
+    takeFocus: () => {
+      const take = focusDetail.current;
+      focusDetail.current = false;
+      return take;
+    },
+  } : null;
+  // Closing an agent returns to the list, and its page takes the focus with it.
+  useLayoutEffect(() => {
+    if (route.closed && document.activeElement === document.body) document.getElementById('main')?.focus({ preventScroll: true });
+  }, [route]);
   const inspectorProps = wide ? {
     mode: desktop ? 'column' : 'drawer', open: inspectorOpen || startPanel, focus: ownInspector && inspector.focus,
     setOpen: setDetailInspectorOpen, consumeFocus: consumeInspectorFocus,
@@ -428,17 +463,18 @@ function AgentPages({ route, env }) {
     groupKey=${startForm.activeGroup ? undefined : desktop ? livePageKey : startForm.groupKey}
     host=${desktop ? 'panel' : 'sheet'} lock=${startLock} attempted=${startForm.attempted} fallbackFocusRef=${listMain}
     attemptedError=${startForm.attemptedError} onAttemptedDone=${dropAttemptedError}
-    frame=${desktop ? (form) => html`<${Inspector} mode="column" open=${true} tabs=${[]} setOpen=${endStart}
+    frame=${desktop ? (form) => html`<${Inspector} mode="column" storage=${env.local} open=${true} tabs=${[]} setOpen=${endStart}
       consumeFocus=${() => {}} task=${{ id: 'task-start', key: `task-start:${startForm.id}`, title: 'Start agent', back: !!detail,
         busy: startLock.busy, onExit: endStart, fallbackFocus: startFallback, render: () => form }} />` : undefined}
+    formId=${startForm.id}
     current=${() => launcherRef.current?.id === startForm.id && !launcherRef.current.launch
       && (tierRef.current === 'desktop' || window.history.state?.yinzIndex === launcherRef.current.entry)}
     onClose=${endStart}
-    onUseActiveGroup=${(closedGroup) => {
-      setLauncher({ id: ++startSeq.current, entry, activeGroup: true });
+    onUseActiveGroup=${(attempted) => {
+      setLauncher({ id: ++startSeq.current, entry, activeGroup: true, attempted });
       // On wide detail routes the local groupKey names the detail's group; the
       // route's own group decides whether the closed group is shown.
-      if (route.groupKey === JSON.stringify([data?.session, closedGroup])) {
+      if (route.groupKey === JSON.stringify([data?.session, attempted.group])) {
         const beforeRefresh = agentsRequestId();
         refresh({ afterInflight: true });
         env.replaceHash('#/', { homeAfter: beforeRefresh });
@@ -449,7 +485,7 @@ function AgentPages({ route, env }) {
     desktop && ((inspectorOpen && detail) || startPanel) && 'inspector-open')}>
     ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} agentsRequestId=${agentsRequestId} setWaitingForLaunch=${setListWait}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
-      desktop=${desktop} waiting=${waiting} listJump=${listJump} resizePosition=${position?.route === route ? position : null} consumeResizePosition=${consumeResizePosition}
+      wide=${wide} desktop=${desktop} waiting=${waiting} listJump=${listJump} resizePosition=${position?.route === route ? position : null} consumeResizePosition=${consumeResizePosition}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer}
       launch=${launchWait} endLaunch=${() => setLauncher((value) => value?.launch === launchWait ? null : value)}
       start=${start} startActive=${startPanel} />`}
@@ -459,7 +495,7 @@ function AgentPages({ route, env }) {
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
       refreshAgents=${refresh} agentsRequestId=${agentsRequestId} inspector=${inspectorProps} waiting=${waiting} listJump=${listJump}
-      reportBusy=${setDetailBusy} onEditStart=${editStart} />`}
+      reportBusy=${setDetailBusy} onEditStart=${editStart} others=${nextProps} />`}
     ${startSheet}
   </div>`;
 }
@@ -483,6 +519,8 @@ function currentRoute() {
     preferredGroupKey: home?.preferredGroupKey,
     // Request IDs start over on reload. The first successful read can settle this entry.
     homeAfter: home ? (home.documentId === documentId ? home.after : 0) : undefined,
+    // Whether this page closed the agent, rather than reloading after it did.
+    closed: home?.documentId === documentId,
   };
 }
 
@@ -497,6 +535,8 @@ function App({ initialNotice }) {
   const navigationVersion = useRef(0);
   const shownView = useRef(route.view);
   shownView.current = route.view;
+  // A failure belongs to the page it happened on. Leaving keeps it only for the ordinary time.
+  const shortenFailure = () => setToast((shown) => shown && shown.until > shown.read ? { ...shown, until: shown.read } : shown);
   useLayoutEffect(() => {
     let outgoingScroll;
     let sameHashFrame = 0;
@@ -510,6 +550,7 @@ function App({ initialNotice }) {
       navigationVersion.current += 1;
       const previousEntry = lastEntry;
       const pushed = markEntry();
+      shortenFailure();
       const position = capturedScroll ?? (pushed ? visiblePosition() : null);
       if (position) listScroll.set(previousEntry, position);
       lastHash = hash;
@@ -534,9 +575,10 @@ function App({ initialNotice }) {
       window.removeEventListener('hashchange', onHash);
     };
   }, []);
+  const toasts = useRef(0);
   useEffect(() => {
     if (!toast || logoutProgress) return undefined;
-    const t = window.setTimeout(() => setToast(null), 6000);
+    const t = window.setTimeout(() => setToast(null), Math.max(0, toast.until - Date.now()));
     return () => window.clearTimeout(t);
   }, [toast, logoutProgress]);
   const env = {
@@ -551,7 +593,11 @@ function App({ initialNotice }) {
     visibility,
     notice,
     clearNotice: () => setNoticeText(''),
-    toast: (text) => setToast({ text: String(text), at: Date.now() }),
+    toast: (text, { tone = 'info' } = {}) => {
+      const now = Date.now();
+      toasts.current += 1;
+      setToast({ id: toasts.current, text: String(text), tone, read: now + TOAST_MS, until: now + (tone === 'error' ? ERROR_TOAST_MS : TOAST_MS) });
+    },
     pushHash: (hash, lineage, section) => {
       window.location.hash = hash;
       if (lineage || section) {
@@ -569,6 +615,7 @@ function App({ initialNotice }) {
         const sameDetail = before.view === 'detail' && after.view === 'detail' &&
           before.id === after.id && before.bind === after.bind;
         if (!sameDetail) listScroll.delete(lastEntry);
+        if (!sameDetail && before.view === 'detail') shortenFailure();
       }
       if (homeAfter === undefined) delete state.yinzHome;
       else state.yinzHome = { documentId, after: homeAfter, preferredGroupKey };
@@ -585,16 +632,21 @@ function App({ initialNotice }) {
       loggingOut = true;
       setLogoutProgress(all ? 'Signing out on all devices…' : 'Signing out…');
       const r = await api.logout({ all });
+      for (const storage of [local, session]) storage.remove(KEYS.lastStart);
       toLogin(logoutNotice({ ...r, all }));
     },
   };
   const section = route.view === 'section' ? sectionById(route.id) : null;
+  // Each toast message is a new node, so repeating one shows and announces it again.
   return html`<div class="app">
     ${section
       ? html`<${SectionPage} env=${env} route=${route} section=${section} tiers=${tiers} />`
       : html`<${AgentPages} route=${route} env=${env} />`}
     <div class="toast-stack">
-      <div class=${cx('toast', toast && 'toast-visible')} id="toast" role="status">${toast?.text || ''}</div>
+      <div class=${cx('toast', toast && 'toast-visible', toast?.tone === 'error' && 'toast-error')} id="toast" role="status"
+        title=${toast?.tone === 'error' ? 'Dismiss' : null} onPointerDown=${(event) => event.stopPropagation()} onMouseDown=${(event) => event.preventDefault()}
+        onClick=${toast?.tone === 'error' ? () => setToast(null) : null}>${toast
+        ? html`<span class="toast-text" key=${toast.id}>${toast.text}</span>` : ''}</div>
       <div class=${cx('toast logout-progress', logoutProgress && 'toast-visible')} id="logout-progress" role="status">${logoutProgress}</div>
     </div>
   </div>`;

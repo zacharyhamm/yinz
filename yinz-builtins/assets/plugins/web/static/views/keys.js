@@ -8,7 +8,7 @@
 // unlock a second one. KeysSheet (below 720 px) and the inspector's Keys tab
 // share KeysPad and the same request and target_changed handling.
 import { QUICK_KEYS, describeError } from '../api.js';
-import { html, keyLabel, keyName, responseText, cx } from './ui.js';
+import { html, keyLabel, keyName, doneText, cx, FAILED } from './ui.js';
 import { Sheet } from './sheets.js';
 
 export const KEYS_IDLE = Object.freeze({ mode: 'sequence', keys: [], busy: false, result: null });
@@ -39,10 +39,10 @@ function keysActions({ env, target, state, setState, lock, onTargetGone, instant
     if (r.status === 409 || r.data?.response?.outcome === 'target_changed') {
       const message = 'The agent changed or disappeared. The keys were not sent.';
       setState((s) => ({ ...s, busy: false, result: message }));
-      env.toast(message);
+      env.toast(message, FAILED);
       onTargetGone();
     } else if (r.ok) {
-      const result = responseText(r.data && r.data.response);
+      const result = doneText(r.data?.response, `Sent ${keys.map(keyLabel).join(' ')}.`);
       setState((s) => ({ ...s, busy: false, result, keys: instant ? s.keys : [] }));
     } else {
       const result = `Not confirmed: ${describeError(r)} Check the screen before sending again.`;

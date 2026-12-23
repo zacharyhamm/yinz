@@ -4,10 +4,12 @@ import { SiriContent } from './siri.js';
 import { cx, html, useLayoutEffect, useRef, useState } from './ui.js';
 import { Fragment } from '../vendor/preact.module.js';
 
-function statusLabels(state, now) {
+// `requested` is a read the user asked for. Background polls run every few seconds,
+// so naming each one would flicker: they keep the last label until they settle.
+function statusLabels(state, now, requested) {
   if (!state || (state.loading && !state.data && !state.error)) return ['Connecting…', 'Connecting'];
-  if (state.loading) return state.status === 'retrying' || state.status === 'offline'
-    ? ['Retrying…', 'Retry…'] : ['Refreshing…', 'Sync…'];
+  if (state.loading && state.status === 'retrying') return ['Retrying…', 'Retry…'];
+  if (state.loading && requested) return state.status === 'offline' ? ['Retrying…', 'Retry…'] : ['Refreshing…', 'Sync…'];
   if (state.status === 'retrying') {
     const seconds = state.retryAfterAt ? Math.max(0, Math.ceil((state.retryAfterAt - now) / 1000)) : null;
     return [seconds ? `Retrying in ${seconds}s` : 'Retrying…', 'Retry'];
@@ -64,6 +66,14 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
   const cancel = useRef(null);
   const progress = useRef(null);
   const returnFocus = useRef(null);
+  // A Refresh press shows its progress until that read, or the one it joined, settles.
+  const [requested, setRequested] = useState(false);
+  const mounted = useRef(true);
+  useLayoutEffect(() => () => { mounted.current = false; }, []);
+  function requestRefresh() {
+    setRequested(true);
+    Promise.resolve(refresh()).finally(() => { if (mounted.current) setRequested(false); });
+  }
   const active = document.activeElement;
   const pushOpener = support ? pushButton : pushErrorButton;
   const panels = { metadata, siri, push: pushPanel };
@@ -150,13 +160,13 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
   }, [open, confirm]);
 
   const session = state?.data?.session;
-  const [status, shortStatus] = statusLabels(state, now);
+  const [status, shortStatus] = statusLabels(state, now, requested);
   const age = state?.updatedAt == null ? 'Never updated' : `Last updated ${ageText(state.updatedAt, now)}`;
   const reason = state?.error && describeError(state.error).replace(/ Try again in \d+ s\.$/, '');
   const pushLabel = support ? 'Push unavailable' : busy ? 'Push…'
     : needsCheck ? 'Retry Push' : enabled ? 'Push: On' : 'Push: Off';
   const pushFeedback = pushDetails || (busy ? 'Checking notifications…' : '');
-  const statusIcon = !state || state.loading || state.status === 'retrying' ? clockIcon
+  const statusIcon = !state || (state.loading && (requested || !state.data)) || state.status === 'retrying' ? clockIcon
     : stale ? alertIcon : state?.paused ? 'M9 5v14m6-14v14' : checkIcon;
   const pushIcon = busy ? `${compactBell}M16 21h.1m3 0h.1m3 0h.1`
     : support ? alertIcon : needsCheck ? `${compactBell}M22 4v4h-4m4 0a4 4 0 0 0-6-4m6 4a4 4 0 0 1-6 3`
@@ -181,7 +191,7 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
       ${waiting > 0 ? html`<p>${waiting} need you</p>` : null}
       ${reason ? html`<p>${reason}</p>` : null}
     </section>` : null}
-    <button type="button" class="button workbench-refresh" id="list-refresh" ref=${refreshButton} aria-label="Refresh" title="Refresh" onClick=${() => refresh()}>
+    <button type="button" class="button workbench-refresh" id="list-refresh" ref=${refreshButton} aria-label="Refresh" title="Refresh" onClick=${requestRefresh}>
       <span class="workbench-full-label">Refresh</span><span class="workbench-short-label workbench-tight-label" aria-hidden="true">↻</span>
       <${CommandIcon} path=${refreshIcon} />
     </button>

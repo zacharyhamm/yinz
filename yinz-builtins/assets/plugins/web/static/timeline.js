@@ -421,3 +421,144 @@ export class ToolsReader {
     return this.pages.flatMap((r) => (r.page && Array.isArray(r.page.events) ? r.page.events : []));
   }
 }
+
+// The argument worth reading first, by tool: a command, a file, a search or a page.
+const MAIN_ARGUMENTS = ['command', 'cmd', 'file_path', 'notebook_path', 'pattern', 'query', 'path', 'url', 'prompt'];
+
+/**
+ * The value of JSON text cut at any point: closes what the cut left open, or drops the
+ * last incomplete member. Undefined when neither parses.
+ */
+function repairedJson(text) {
+  const open = []; // { close, last }: the bracket due and the end of the last whole member
+  let quoted = false;
+  let escaped = 0; // characters left in the current escape sequence
+  let end = 0; // where the text can be cut without splitting an escape or a token
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (escaped) {
+      escaped = c === 'u' && escaped === 1 ? 4 : escaped - 1;
+      if (!escaped) end = i + 1;
+    } else if (quoted) {
+      if (c === '\\') escaped = 1;
+      else {
+        quoted = c !== '"';
+        end = i + 1;
+      }
+    } else if (c === '"') {
+      quoted = true;
+      end = i + 1;
+    } else if (c === '{' || c === '[') {
+      end = i + 1;
+      open.push({ close: c === '{' ? '}' : ']', last: end });
+    } else if (c === '}' || c === ']') {
+      open.pop();
+      end = i + 1;
+    } else if (c === ',' && open.length) {
+      open.at(-1).last = i;
+      end = i;
+    }
+  }
+  if (!open.length) return undefined; // Not cut, so it is some other text.
+  const close = open.map((container) => container.close).reverse().join('');
+  for (const head of [text.slice(0, end) + (quoted ? '"' : ''), text.slice(0, open.at(-1)?.last ?? 0)]) {
+    try {
+      const value = JSON.parse(head + close);
+      if (Object.keys(value).length) return value;
+    } catch { /* The cut fell in a key, a number or a literal. */ }
+  }
+  return undefined;
+}
+
+function parsed(payload) {
+  // The server cuts a long JSON payload and relabels it as text (Payload::bound in
+  // yinz-agent-types/src/tool_capture.rs). Its JSON is compact, without raw newlines.
+  if (payload?.format === 'text' && payload.truncated && /^[{[][^\n]*$/.test(payload.text)) return repairedJson(payload.text);
+  if (payload?.format !== 'json') return undefined;
+  try {
+    return JSON.parse(payload.text);
+  } catch {
+    return undefined;
+  }
+}
+
+function plainText(value) {
+  if (typeof value === 'string') return value;
+  return Array.isArray(value) && value.length && value.every((part) => typeof part === 'string') ? value.join(' ') : null;
+}
+
+function argumentsText(payload) {
+  const value = parsed(payload);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { main: payload?.text || '', rest: '' };
+  const key = MAIN_ARGUMENTS.find((name) => plainText(value[name])?.trim());
+  if (!key) return { main: '', rest: Object.keys(value).length ? JSON.stringify(value, null, 2) : '' };
+  const { [key]: main, ...others } = value;
+  return { main: plainText(main), rest: Object.keys(others).length ? JSON.stringify(others, null, 2) : '' };
+}
+
+function outputText(payload) {
+  if (!payload) return '';
+  const value = parsed(payload);
+  if (value === undefined) return payload.text;
+  if (typeof value === 'string') return value;
+  // A command can print JSON itself. Of cut text, read only the shapes that tools return.
+  const cut = payload.format !== 'json';
+  if (typeof value?.stdout === 'string' || typeof value?.stderr === 'string') {
+    return [value.stdout, value.stderr].filter((text) => typeof text === 'string' && text).join('\n');
+  }
+  if (typeof value?.file?.content === 'string') return value.file.content;
+  const parts = Array.isArray(value) ? value : value?.content;
+  // Claude's Grep and Write results name their mode or file beside the content.
+  if (typeof parts === 'string' && (!cut || typeof value.mode === 'string' || typeof value.filePath === 'string')) return parts;
+  if (Array.isArray(parts) && parts.length && parts.every((part) => typeof part?.text === 'string')) {
+    return parts.map((part) => part.text).join('\n');
+  }
+  return cut ? payload.text : JSON.stringify(value, null, 2);
+}
+
+// A tools event's Markdown is the event's text, a newline, and the captured record as
+// one JSON line (conversation_view in yinz-plugin-host/src/palette_history.rs).
+function capture(event) {
+  const text = typeof event?.markdown === 'string' ? event.markdown : '';
+  try {
+    const value = JSON.parse(text.slice(text.lastIndexOf('\n') + 1));
+    return typeof value?.name === 'string' && typeof value.status === 'string' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Tool events as readable records, oldest first. A call and its result
+ * share one record. An event without a readable capture keeps its text in `raw`.
+ */
+export function toolRecords(events) {
+  const records = [];
+  const calls = new Map();
+  for (const event of Array.isArray(events) ? events : []) {
+    const time = typeof event?.time === 'string' ? event.time : '';
+    const tool = capture(event);
+    if (!tool) {
+      records.push({ key: event?.revision, time, raw: typeof event?.markdown === 'string' ? event.markdown.trimEnd() : '' });
+      continue;
+    }
+    const call = tool.call_id ? JSON.stringify([tool.worker_id, tool.call_id]) : null;
+    let record = call && calls.get(call);
+    if (!record) {
+      record = { key: call ?? event.revision, main: '', rest: '', output: '', error: '' };
+      records.push(record);
+      if (call) calls.set(call, record);
+    }
+    // A result repeats its call's arguments, sometimes cut shorter.
+    const { main, rest } = tool.arguments?.truncated && (record.main || record.rest) ? record : argumentsText(tool.arguments);
+    Object.assign(record, {
+      name: tool.name, status: tool.status, time,
+      durationMs: Number.isFinite(tool.duration_ms) ? tool.duration_ms : record.durationMs,
+      main: main || record.main, rest: rest || record.rest,
+      output: outputText(tool.output) || record.output, error: outputText(tool.error) || record.error,
+      truncated: !!(record.truncated || event.truncated || tool.payload_omitted
+        || [tool.arguments, tool.output, tool.error].some((payload) => payload?.truncated)),
+    });
+  }
+  return records;
+}

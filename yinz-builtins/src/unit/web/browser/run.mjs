@@ -120,6 +120,7 @@ class Fixture {
     this.header = 'short'; // short | long | absent | wrapped | custom | file
     this.live = {};
     this.usage = null;
+    this.toolEvents = null; // tool events for the first /api/tools page
     this.fail = new Map(); // path -> {mode:'abort'|'hold'|'reply', times, matches?, status, headers, body}
     this.held = [];
     this.log = [];
@@ -523,7 +524,7 @@ function fixtureReply(fx, entry) {
       if (q.has('before')) return [200, { header: 'Tools (older)', markdown: '', tool: '', html: '<pre>older tool record</pre>', page: { events: [], navigation: {} } }];
       return [200, {
         header: 'Tools', markdown: '', tool: '', html: '<pre>tool call: cargo test</pre>',
-        page: { events: [], navigation: { earlier: { op: 'tools', run: q.get('run'), range: JSON.parse(q.get('range')), before: { created_at_ms: 1, revision: 2 } } } },
+        page: { events: fx.toolEvents ?? [], navigation: { earlier: { op: 'tools', run: q.get('run'), range: JSON.parse(q.get('range')), before: { created_at_ms: 1, revision: 2 } } } },
       }];
     case '/api/usage':
       if (fx.usage) return [200, fx.usage];
@@ -873,7 +874,9 @@ async function chatFilePreview(open) {
   await guide.press('Enter');
   const preview = '#sheet-file';
   await textUntil(page, `${preview} pre`, /^First line\n<b>File contents<\/b>\n$/, 'literal file contents');
-  check(await textOf(page, `${preview} h2`) === 'docs/guide & notes.md', 'decoded path as modal title');
+  // The link's own address cites the line: its text says only "the guide".
+  check(await textOf(page, `${preview} h2`) === 'docs/guide & notes.md:2', 'decoded path and line as modal title');
+  check(await textOf(page, `${preview} .file-line-cited`) === '<b>File contents</b>\n', 'the cited line is not marked');
   check(!await exists(page, `${preview} pre b`), 'file contents became markup');
   await noHorizontalOverflow(page, 'file preview');
   await page.keyboard.press('Escape');
@@ -1076,10 +1079,20 @@ async function terminalFits(page, content = '2. No') {
   await until('native terminal grid fits the panel width', () => page.evaluate(() => {
     const grid = document.querySelector('.xterm-screen')?.getBoundingClientRect();
     const stage = document.querySelector('.term-stage')?.getBoundingClientRect();
+    const scroll = document.querySelector('.screen-scroll');
+    // Readable text on a phone may be wider than the panel, which then scrolls sideways.
+    const readable = document.querySelector('#term-text-size')?.textContent === 'Fit width';
     return grid?.width > 0 && getComputedStyle(document.querySelector('.xterm-rows')).fontFamily.includes('Terminess Nerd Font Mono')
-      && Math.abs(grid.left - stage.left) < 1 && Math.abs(grid.right - stage.right) < 1;
+      && Math.abs(grid.left - stage.left) < 1 && Math.abs(grid.right - stage.right) < 1
+      && readable === scroll.scrollWidth > scroll.clientWidth + 1;
   }));
 }
+
+/** The size in px at which the terminal's text is drawn, after scaling. */
+const terminalText = (page) => page.evaluate(() => {
+  const host = document.querySelector('.term-host');
+  return parseFloat(getComputedStyle(document.querySelector('.xterm-rows')).fontSize) * host.getBoundingClientRect().width / host.offsetWidth;
+});
 
 async function waitPolls(page, fx, n = 2) {
   const start = fx.count('/api/history');
@@ -1984,12 +1997,18 @@ async function terminalInteraction(open, width, scheme) {
   const grid = page.locator('.xterm-screen');
   await grid.scrollIntoViewIfNeeded();
   const box = await grid.boundingBox();
-  const point = (column) => box.x + box.width * (column - 0.5) / 120;
+  // Readable text can be wider than the panel, which scrolls sideways to its columns.
+  const point = (column) => page.locator('.screen-scroll').evaluate((el, column) => {
+    const grid = el.querySelector('.xterm-screen');
+    const x = () => { const rect = grid.getBoundingClientRect(); return rect.left + rect.width * (column - 0.5) / 120; };
+    el.scrollLeft += x() - el.getBoundingClientRect().left - el.clientWidth / 2;
+    return x();
+  }, column);
   const y = box.y + box.height * 2.5 / 24;
   const beforeMouse = fx.count(inputPath);
-  await page.mouse.move(point(99), y);
+  await page.mouse.move(await point(99), y);
   await page.mouse.down();
-  await page.mouse.move(point(100), y);
+  await page.mouse.move(await point(100), y);
   await page.mouse.up();
   const mouseBytes = (start) => Buffer.concat(fx.bodies(inputPath).slice(start).map(({ data }) => Buffer.from(data.mouse, 'base64')));
   await until('SGR press, drag and release at scaled coordinates', () =>
@@ -2030,11 +2049,11 @@ async function terminalInteraction(open, width, scheme) {
   await page.keyboard.type('h');
   await until('keyboard write in flight before mouse and paste', () => fx.held.length === 1);
   const beforeMixed = fx.count(inputPath);
-  await page.mouse.click(point(1), y);
+  await page.mouse.click(await point(1), y);
   const legacyPress = '\x1b[M !#';
   const legacyClick = legacyPress + '\x1b[M#!#';
   await pasteText(legacyPress);
-  await page.mouse.click(point(100), y); // column 100 encodes as a single non-UTF-8 byte
+  await page.mouse.click(await point(100), y); // column 100 encodes as a single non-UTF-8 byte
   await page.keyboard.press('Enter');
   await page.keyboard.type('k');
   await fx.held.shift().fulfill({ status: 200, json: { response: { outcome: 'ok' } } });
@@ -2383,7 +2402,9 @@ async function compactAgentList(open, width, scheme) {
   await page.keyboard.press('Tab');
   check(await page.evaluate(() => document.activeElement.matches('.agent-open-area') && parseFloat(getComputedStyle(document.activeElement).outlineWidth) >= 2), 'card keyboard focus indication missing');
   await page.keyboard.press('Enter');
-  await until('card opens waiting screen', async () => hashOf(page) === detailHash('run-7', 'term') && exists(page, '.xterm-rows'));
+  // The card names no tab. The page opens Term once it knows there is nothing to answer in Timeline.
+  await until('card opens waiting screen', async () => hashOf(page) === `#/a/${encodeURIComponent(AGENT_ID)}?run=run-7`
+    && await exists(page, '#tab-term[aria-selected="true"]') && exists(page, '.xterm-rows'));
   check((await textOf(page, '#detail-header .state-badge')).includes('Needs you'), 'detail state badge missing');
   await domClick(page, '#tab-timeline');
   await until('full response in timeline', async () => (await textOf(page, '#timeline')).includes(fx.fullReply));
@@ -2683,7 +2704,8 @@ async function desktopSplitNavigation(open) {
   check(hashOf(page) === href && !await exists(page, '.list-page'), '719px explicit detail retained the list');
   await page.setViewportSize({ width: 1440, height: 780 });
   await expectSelection(page, other, 'timeline');
-  check((await page.locator('.list-page').boundingBox()).width === 420, 'wide list exceeded its upper bound');
+  const listWidth = async () => (await page.locator('.list-page').boundingBox()).width;
+  check(Math.abs(await listWidth() - 1440 * 0.26) < 1, `1440px list is ${await listWidth()}px wide`);
   check(!await exists(page, '#detail-back'), 'workbench retained the phone Back control');
   // At 1280px and wider the inspector is open with the details beside Timeline.
   await expectInspector(page, true);
@@ -4125,6 +4147,9 @@ async function manageClosedLaunchGroup(open, reopen, width = 320) {
   }
   await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
   await until('home resolves to the fresh group', () => hashOf(page) === groupRoute('browser-check', 4));
+  // The form carries over the launch that could not run, not the last one that did.
+  await until('the launch being recovered fills the form', async () => await sheet.getByLabel('Provider').inputValue() === 'codex'
+    && await sheet.getByLabel('Worktree').inputValue() === '/review');
   if (reopen) {
     await sheet.getByRole('button', { name: 'Cancel' }).click();
     await page.click('#start-agent');
@@ -6882,6 +6907,7 @@ async function logoutFlows(open) {
   await openApp(page, '#/', { remember: true });
   await until('agent cards', () => exists(page, 'li.agent-card'));
   await switchGroup(page, 'peer', 0);
+  await page.evaluate(() => localStorage.setItem('yinz.web.v1.last-start', '{"kind":"codex","project":"Review","path":"/review"}'));
   await domClick(page, '#menu-button');
   await until('menu', () => exists(page, '#logout'));
   await domClick(page, '#logout');
@@ -6889,6 +6915,7 @@ async function logoutFlows(open) {
   await until('signed out notice', async () => ((await textOf(page, '#login-status')) || '').includes('Signed out.'));
   const cleared = await tokenStores(page);
   check(!cleared.local && !cleared.session, 'logout kept a token');
+  check(await page.evaluate(() => localStorage.getItem('yinz.web.v1.last-start')) === null, 'logout kept the choices of the last start');
   await signIn(page, { remember: true });
   await until('sign-in returns to the group page', async () =>
     hashOf(page) === groupRoute('peer', 0) && await exists(page, cardSelector('live:peer:9')));
@@ -7766,7 +7793,7 @@ async function tabGroupsPanelAbsent(open) {
     await page.click('#switch-group');
     await sheetReady(page, 'sheet-groups', `the picker opens at ${width}px`);
     check(await page.locator('#sheet-groups').getByRole('navigation', { name: 'Tab groups', exact: true }).count() === 1 &&
-      !await exists(page, '#sheet-groups .group-waiting'), `the picker markup changed at ${width}px`);
+      await page.locator('#sheet-groups .group-waiting').count() === 2, `the picker lacks its waiting badges at ${width}px`);
     await page.locator(`#sheet-groups a[href="${groupRoute('browser-check', 1)}"]`).click();
     await until(`the picker selects the group at ${width}px`, async () =>
       hashOf(page) === groupRoute('browser-check', 1) && !await exists(page, '#sheet-groups') && await activeId(page) === 'main');
@@ -10852,7 +10879,6 @@ async function rejectedToolbarLaunchOnAnotherAgent(open) {
 // Desktop workbench: Split, the Term and Split fallbacks and the composer chord
 
 const SPLIT_UNAVAILABLE = 'Actions are disabled while the agent is unavailable.';
-const SPLIT_NARROW = 'Split needs a wider window.';
 const SPLIT_BUSY = 'Split is available when the current task finishes.';
 const DESKTOP_TABS = 'tab-timeline,tab-term,tab-split';
 
@@ -11145,12 +11171,15 @@ async function desktopSplitTiers(open) {
   check(await sameTerm(page), '1240px remounted the terminal');
   await desktopCheck(page, 'Split at 1240px');
   await page.setViewportSize({ width: 1150, height: 900 });
-  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-term', panel: 'panel-term', splitDisabled: true, splitReason: SPLIT_NARROW },
-    'Split needs a wider window at 1150px');
-  check(await sameTerm(page), '1150px remounted the terminal');
-  await page.click('#tab-split', { force: true });
-  await textUntil(page, '#toast', SPLIT_NARROW, 'the narrow Split explains itself');
-  check(hashOf(page) === split, 'a narrow Split changed the hash');
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-split', panel: 'panel-split', splitDisabled: false }, 'Split fits at 1150px');
+  await desktopCheck(page, 'Split at 1150px');
+  await setInspector(page, true);
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-term', panel: 'panel-term', splitDisabled: false },
+    'the inspector takes the room Split needs at 1150px');
+  check(await sameTerm(page) && hashOf(page) === split, '1150px remounted the terminal or changed the hash');
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await selectSplit(page, 'Split closes the inspector and fits at 1100px');
+  await desktopCheck(page, 'Split at 1100px');
   await page.setViewportSize({ width: 1099, height: 900 });
   await expectCenter(page, { tabs: 'tab-timeline,tab-term', selected: 'tab-term', panel: 'panel-term' }, 'the drawer tier shows Term for tab=split');
   check(await sameTerm(page) && fx.sockets.length === 1, '1099px remounted the terminal');
@@ -11441,12 +11470,12 @@ async function desktopUxColors(open) {
   }
   await page.mouse.move(640, 799);
 
-  // The everyday commands sit above the list, the account commands at the far right.
+  // The everyday commands sit at the left, the account commands at the far right.
   const edges = await page.evaluate(() => {
     const rect = (sel) => document.querySelector(sel).getBoundingClientRect();
-    return { next: rect('#list-next-waiting').left, list: rect('.list-page').right, all: rect('#logout-all').right, bar: rect('#workbench-bar').right };
+    return { start: rect('#start-agent').right, all: rect('#logout-all').right, bar: rect('#workbench-bar').right };
   });
-  check(edges.next < edges.list && edges.bar - edges.all < 24, `command bar groups: ${JSON.stringify(edges)}`);
+  check(edges.start < edges.bar / 2 && edges.bar - edges.all < 24, `command bar groups: ${JSON.stringify(edges)}`);
   const start = await box('#start-agent');
   await page.focus('#logout-all');
   await page.keyboard.press('Enter');
@@ -11712,11 +11741,23 @@ async function desktopUxElsewhere(open) {
   await until('the opened agent takes focus in its group', () => focusedListCardVisible(cardLink(page, waits[1].id)));
   check(!(await numbers()).includes('21') && (await numbers()).startsWith('24'), 'the shown group is still listed as another group');
   await page.locator('.waiting-row').first().focus();
-  for (const width of [1024, 390]) {
-    await page.setViewportSize({ width, height: 800 });
-    if (width === 1024) await until('leaving desktop keeps focus in the list', async () => await activeId(page) === 'main');
-    await until(`no waiting list at ${width}px`, async () => !await exists(page, '#waiting-elsewhere'));
-  }
+  await page.setViewportSize({ width: 1024, height: 800 });
+  await until('the waiting list stays at 1024px', async () => (await numbers()).startsWith('24'));
+  await desktopCheck(page, 'waiting agents at 1024px');
+
+  // Phones list three, and a row opens its agent like a card.
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.evaluate((hash) => { location.hash = hash; }, groupRoute('browser-check', 0));
+  await until('three longest waits on a phone', async () => await numbers() === '21,23,24');
+  await desktopCheck(page, 'waiting agents at 390px');
+  await touchTargets(page, 'waiting agents at 390px', '#waiting-elsewhere');
+  const rowHeights = await page.locator('.waiting-row').evaluateAll((rows) => rows.map((el) => el.getBoundingClientRect().height));
+  check(rowHeights.every((height) => height >= 44), `phone waiting rows are too short: ${rowHeights}`);
+  await page.locator('.waiting-row').first().press('Enter');
+  await until('the row opens its agent with focus on the page', async () =>
+    hashOf(page).startsWith(`#/a/${encodeURIComponent(waits[1].id)}?`) && await isFocused(page.locator('.detail-page')));
+  await page.goBack();
+  await until('Back returns to the group', async () => hashOf(page) === groupRoute('browser-check', 0) && await numbers() === '21,23,24');
 }
 
 async function desktopUxWaitingAge(open, coarse) {
@@ -11802,7 +11843,7 @@ async function desktopUxTypography(open) {
   await page.setViewportSize({ width: 390, height: 844 });
   await nextFrame(page);
   const phone = await measure();
-  check(phone.gap < 1 && phone.h1 > 18 && phone.code === 'rgba(0, 0, 0, 0)', `phone Markdown changed: ${JSON.stringify(phone)}`);
+  check(Math.abs(phone.gap - wide.gap) < 0.5 && phone.h1 === wide.h1 && phone.top === 0 && phone.code === wide.code, `phone Markdown differs: ${JSON.stringify(phone)}`);
   check(!fx.problems.length, 'fixture problems');
 }
 
@@ -11899,7 +11940,13 @@ async function desktopUxAnswerFromTerm(open) {
   await page.click('#tab-term');
   await page.locator('#answer-bar').waitFor();
   await page.setViewportSize({ width: 1024, height: 768 });
-  await until('no answer bar below desktop', async () => !await exists(page, '#answer-bar'));
+  await desktopCheck(page, 'answer bar at 1024px');
+  await page.setViewportSize({ width: 320, height: 640 });
+  await textUntil(page, '#answer-bar', 'The agent has a question for you.', 'phones keep the answer bar');
+  await desktopCheck(page, 'answer bar at 320px');
+  await touchTargets(page, 'answer bar at 320px', '#answer-bar');
+  await page.click('#answer-in-timeline');
+  await until('the phone bar opens and focuses the question', () => page.evaluate(() => document.activeElement.matches('.question-form')));
   check(fx.count('/api/agent/question/answer') === 0 && fx.count('/api/agent/keys') === 0, 'pointing at the answer sent one');
 }
 
@@ -11919,6 +11966,711 @@ async function desktopUxComposer(open) {
   check(heights.length === 19 && new Set(heights).size === 1, `a key label wrapped: ${heights}`);
   await page.setViewportSize({ width: 390, height: 844 });
   await until('phones keep an empty prompt box', async () => !await placeholder());
+}
+
+// ---------------------------------------------------------------------------------------
+// Everyday use at every width
+
+const terminalRoom = (page) => page.locator('.screen-scroll').evaluate((el) => ({ width: el.clientWidth, content: el.scrollWidth, height: el.clientHeight, tall: el.scrollHeight }));
+
+async function everydayInspectorWidth(open) {
+  const { page } = await open({ viewport: { width: 1440, height: 900 } });
+  await openDetail(page);
+  const edge = page.locator('#inspector-resizer');
+  const layout = () => page.evaluate(() => {
+    const rect = (sel) => document.querySelector(sel).getBoundingClientRect();
+    const handle = document.querySelector('#inspector-resizer');
+    return { inspector: Math.round(rect('#detail-inspector').width), center: Math.round(rect('.detail-page').width),
+      now: Number(handle?.getAttribute('aria-valuenow')), max: Number(handle?.getAttribute('aria-valuemax')) };
+  });
+  const width = async (expected, what) => {
+    let last;
+    try {
+      await until(what, async () => { last = await layout(); return Math.abs(last.inspector - expected) <= 1 && last.now === last.inspector; });
+    } catch (e) { throw new Error(`${e.message}; layout ${JSON.stringify(last)}`); }
+    return last;
+  };
+  const drag = async (dx, release = true) => {
+    const box = await edge.boundingBox();
+    const x = box.x + box.width / 2;
+    await page.mouse.move(x, 450);
+    await page.mouse.down();
+    await page.mouse.move(x + dx / 2, 460, { steps: 4 });
+    await page.mouse.move(x + dx, 460, { steps: 4 });
+    if (release) await page.mouse.up();
+  };
+  const start = (await layout()).inspector;
+  check(await edge.getAttribute('role') === 'separator' && await edge.getAttribute('aria-controls') === 'detail-inspector', 'the edge is not a labelled separator');
+  await drag(-120);
+  await width(start + 120, 'dragging widens the inspector');
+  await desktopCheck(page, 'a wider inspector');
+
+  await drag(-900);
+  const widest = await layout();
+  check(widest.inspector === widest.max && widest.center >= 479, `the widest inspector squeezed the center: ${JSON.stringify(widest)}`);
+  await desktopCheck(page, 'the widest inspector');
+  await drag(700 - 1440 + widest.inspector, false);
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  await width(widest.inspector, 'Escape cancels a drag');
+
+  await edge.focus();
+  await page.keyboard.press('Home');
+  await width(280, 'Home selects the narrowest width');
+  await page.keyboard.press('ArrowLeft');
+  const stepped = (await layout()).inspector;
+  check(stepped > 280, 'ArrowLeft did not widen the inspector');
+  await page.keyboard.press('Shift+ArrowLeft');
+  const chosen = (await layout()).inspector;
+  check(chosen - stepped > stepped - 280, 'Shift did not take a larger step');
+
+  await page.reload();
+  await until('the reloaded inspector', () => exists(page, '#inspector-resizer'), NAVIGATION_TIMEOUT);
+  await width(chosen, 'the width survives a reload');
+  // A narrower window clamps the shown width without forgetting the choice.
+  await edge.focus();
+  await page.keyboard.press('End');
+  const wide = (await layout()).inspector;
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await until('a narrower window keeps the center usable', async () => (await layout()).center >= 479);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await width(wide, 'the chosen width returns with the room');
+  await edge.dblclick();
+  await width(start, 'a double-click restores the default width');
+
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await until('the drawer has no edge to drag', async () => !await exists(page, '#inspector-resizer'));
+}
+
+async function everydaySteadyStatus(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await openList(page);
+  await until('the first update', async () => (await textOf(page, '#workbench-connection .workbench-full-label')).startsWith('updated'));
+  await page.evaluate(() => {
+    const bar = document.getElementById('workbench-connection');
+    window.__labels = [];
+    const note = () => window.__labels.push([...bar.querySelectorAll('span')].map((el) => el.textContent).join('|') + bar.querySelector('path').getAttribute('d') + bar.className);
+    new MutationObserver(note).observe(bar, { subtree: true, childList: true, characterData: true, attributes: true });
+  });
+  // Slow replies would show any label that follows the request.
+  const reads = fx.count('/api/agents');
+  for (let i = 0; i < 3; i += 1) {
+    await holdResponse(page, '/api/agents');
+    await waitForHeldResponse(page);
+    await nextFrame(page);
+    check(!(await textOf(page, '#workbench-connection')).includes('Refreshing'), 'a background poll changed the status label');
+    await releaseResponse(page);
+    await idle(page);
+  }
+  check(fx.count('/api/agents') >= reads + 3, 'the list stopped polling');
+  const busy = (await page.evaluate(() => window.__labels)).filter((label) => /Refreshing|Sync|Connecting/.test(label));
+  check(!busy.length, `the status label flickered: ${busy[0]}`);
+
+  await holdResponse(page, '/api/agents');
+  await page.locator('#workbench-bar').getByRole('button', { name: 'Refresh', exact: true }).click();
+  await textUntil(page, '#workbench-connection', 'Refreshing…', 'a requested refresh says so');
+  await waitForHeldResponse(page);
+  await releaseResponse(page);
+  await textUntil(page, '#workbench-connection', 'updated', 'the finished refresh');
+}
+
+const paletteQuestion = (token) => ({ token, questions: [
+  { id: 'color', header: 'Color', question: 'Which color?', multiple: false, custom: true, options: [{ label: 'Red' }, { label: 'Blue' }] },
+  { id: 'extras', header: 'Extras', question: 'Which extras?', multiple: true, custom: false, options: [{ label: 'Light' }, { label: 'Dense' }] },
+] });
+
+async function everydayKeptAnswers(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 844 } });
+  fx.live = { run: 'run-7', pending_question: paletteQuestion('one') };
+  await openDetail(page);
+  const form = page.locator('.question-form');
+  const other = form.locator('.question-custom input').first();
+  const light = form.getByRole('checkbox', { name: 'Light' });
+  check(await textOf(page, '.question-missing') === 'Still to answer: Color, Extras', `unanswered hint: ${await textOf(page, '.question-missing')}`);
+  await other.fill('teal');
+  await textUntil(page, '.question-missing', /^Still to answer: Extras$/, 'the hint follows the answers');
+  await light.check();
+  await until('nothing is left to answer', async () => !await exists(page, '.question-missing'));
+  check(await form.getByRole('button', { name: 'Submit answers' }).isEnabled(), 'complete answers cannot be submitted');
+
+  // Another tab, then another agent. Its question has its own answers.
+  await page.click('#tab-term');
+  await page.click('#answer-in-timeline');
+  await until('the form returns with focus', () => page.evaluate(() => document.activeElement.matches('.question-form')));
+  check(await other.inputValue() === 'teal' && await light.isChecked(), 'a tab change lost the answers');
+  fx.live = { run: 'run-8', pending_question: paletteQuestion('two') };
+  await page.evaluate((hash) => { location.hash = hash; }, detailHash('run-8', 'timeline', 'live:dev:8'));
+  await until('the other agent asks with empty answers', async () => await form.isVisible() && await other.inputValue() === '' && !await light.isChecked());
+  fx.live = { run: 'run-7', pending_question: paletteQuestion('one') };
+  await page.goBack();
+  await until('the first answers return', async () => await form.isVisible() && await other.inputValue() === 'teal' && await light.isChecked());
+  check(fx.count('/api/agent/question/answer') === 0, 'moving between agents sent an answer');
+  await form.getByRole('button', { name: 'Submit answers' }).press('Enter');
+  await until('answers sent once', () => fx.count('/api/agent/question/answer') === 1);
+  check(JSON.stringify(fx.bodies('/api/agent/question/answer')[0].submission.answers) === JSON.stringify([
+    { id: 'color', choices: [], text: 'teal' }, { id: 'extras', choices: [0], text: null }]), 'the wrong answers were sent');
+}
+
+async function everydayPhoneTriage(open) {
+  const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
+  const group = { id: 0, name: 'First' };
+  const waits = [row(fx, AGENT_ID, 'waiting', { tab_group: group }), row(fx, 'live:dev:8', 'waiting', { tab_group: { id: 1, name: 'Second' } }),
+    row(fx, 'live:dev:9', 'waiting', { tab_group: { id: 1, name: 'Second' } })];
+  const idleRow = row(fx, 'live:dev:20', 'idle', { tab_group: group });
+  fx.rows = [...waits, idleRow];
+  const prompt = (token) => ({ ref: undefined, pending_permission: permissionPrompt(token, JSON.stringify({ command: `echo ${token}` })) });
+  fx.live = { ...prompt('one'), run: 'run-7' };
+  delete fx.live.ref;
+  await openList(page);
+  await page.locator(`${cardSelector(AGENT_ID)} .agent-open-area`).press('Enter');
+  await page.locator('.permission-card').waitFor();
+  check(await exists(page, '#tab-timeline[aria-selected="true"]') && await isFocused(page.locator('.detail-page')),
+    'a card with a web prompt did not open on Timeline with the page focused');
+  check(await textOf(page, '.permission-command') === 'echo one', 'a phone card hides the command');
+  check(!await exists(page, '#next-bar'), 'Next was offered before the agent was answered');
+  await desktopCheck(page, 'permission card at 320px');
+  await touchTargets(page, 'permission card at 320px', '.permission-card');
+
+  fx.rows = [{ ...waits[0], state: 'busy' }, ...waits.slice(1), idleRow];
+  await page.getByRole('button', { name: 'Allow once' }).press('Enter');
+  fx.live.state = 'busy';
+  await textUntil(page, '#next-bar', '2 more agents need you.', 'the answered agent offers the next one');
+  check(await page.evaluate(() => document.activeElement !== document.body), 'answering dropped the focus');
+  await desktopCheck(page, 'Next at 320px');
+  await touchTargets(page, 'Next at 320px', '#next-bar');
+  const entries = await page.evaluate(() => history.length);
+  fx.live = { run: 'run-8', pending_permission: permissionPrompt('two', JSON.stringify({ command: 'echo two' })) };
+  await page.click('#detail-next-waiting');
+  await until('Next opens the following agent on its prompt', async () =>
+    hashOf(page).startsWith(`#/a/${encodeURIComponent('live:dev:8')}?`) && await textOf(page, '.permission-command') === 'echo two'
+    && await isFocused(page.locator('.detail-page')));
+  check(await page.evaluate(() => history.length) === entries, 'Next added a history entry');
+  await page.goBack();
+  await until('Back returns to the list, not the answered agent', async () => await exists(page, 'li.agent-card') && !await exists(page, '.detail-page'));
+}
+
+const toolEvent = (revision, tool, text = tool.name) => ({ revision, kind: 'tools', time: time(revision), truncated: false, markdown: `${text}\n${JSON.stringify({
+  call_id: null, turn_id: null, worker_id: null, parent_call_id: null, source_event: 'PostToolUse', arguments: null, output: null, error: null,
+  duration_ms: null, output_unavailable: false, metadata_truncated: false, metadata_redacted: false, identity: null, ...tool })}` });
+const payload = (value, extra = {}) => ({ text: typeof value === 'string' ? value : JSON.stringify(value), format: typeof value === 'string' ? 'text' : 'json',
+  original_bytes: 10, redacted: false, truncated: false, attachments_omitted: false, ...extra });
+
+async function everydayToolRecords(open) {
+  for (const width of [320, 1280]) {
+    const { page, fx } = await open({ viewport: { width, height: 800 } });
+    fx.toolEvents = [
+      toolEvent(1, { name: 'Bash', call_id: 'a', status: 'started', arguments: payload({ command: `cargo test ${XSS(6)}`, timeout: 5 }) }),
+      toolEvent(2, { name: 'Bash', call_id: 'a', status: 'completed', duration_ms: 2400, output: payload({ stdout: `ok ${XSS(8)} ${'long'.repeat(80)}`, stderr: '' }) }),
+      toolEvent(3, { name: 'Read', call_id: 'b', status: 'failed', arguments: payload({ file_path: '/w/a\u202Eb.rs' }), error: payload('No such file') }),
+      { revision: 4, kind: 'tools', time: '', markdown: 'plain **text** record', truncated: false },
+    ];
+    await openDetail(page);
+    await domClick(page, '.tools-group');
+    const reader = width < 720 ? '#sheet-reader' : '#inspector-panel-reader';
+    await until(`readable tool records at ${width}px`, () => exists(page, `${reader} .tool-record`));
+    const records = await page.locator(`${reader} .tool-record`).allTextContents();
+    check(records.length === 3, `a call and its result were not joined: ${records.length} records`);
+    check(records[0].includes('completed') && records[0].includes(`cargo test ${XSS(6)}`) && records[0].includes(`ok ${XSS(8)}`) && !records[0].includes('call_id'),
+      `Bash record: ${records[0].slice(0, 200)}`);
+    check(records[1].includes('/w/a\\u202Eb.rs') && await textOf(page, `${reader} .tool-error`) === 'No such file', `failed record: ${records[1]}`);
+    check(records[2].includes('plain **text** record'), 'an event without a capture lost its text');
+    await noInjection(page);
+    await desktopCheck(page, `tool records at ${width}px`);
+    await page.locator(`${reader} summary`).first().click();
+    check(await page.locator(`${reader} details`).first().evaluate((el) => el.open && el.textContent.includes('"timeout": 5')), 'other arguments do not open');
+    const summaries = await page.locator(`${reader} summary`).count();
+    const reached = new Set();
+    for (let i = 0; i < 14; i += 1) {
+      await page.keyboard.press('Tab');
+      reached.add(await page.evaluate((sel) => [...document.querySelectorAll(`${sel} summary`)].indexOf(document.activeElement), reader));
+    }
+    reached.delete(-1);
+    check(width >= 720 || reached.size === summaries, `Tab reaches ${reached.size} of ${summaries} summaries`);
+    await page.locator(reader).getByRole('button', { name: 'Load older records' }).click();
+    await textUntil(page, reader, 'older tool record', 'older records without events keep their text');
+  }
+}
+
+async function everydayCitedLine(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 844 } });
+  fx.readerHtml = '<p><a href="#" data-file-path="src/relay.rs" data-file-line="212">src/relay.rs:212</a> and'
+    + ' <a href="#" data-file-path="src/relay.rs" data-file-line="9000">src/relay.rs:9000</a> <a href="#" data-file-path="src/relay.rs" data-file-line="212">the drain</a>'
+    + ' <a href="#" data-file-path="logs/app:2026-01-02">logs/app:2026-01-02</a></p>';
+  await page.route((url) => url.origin === ORIGIN && url.pathname === '/api/file', (route) =>
+    route.fulfill({ status: 200, json: { text: Array.from({ length: 400 }, (_, i) => `line ${i + 1} ${i === 211 ? XSS(10) : ''}`).join('\n'), truncated: false } }));
+  await openDetail(page);
+  await domClick(page, '.event-read');
+  const links = page.locator('#sheet-reader a[data-file-path]');
+  const closed = async () => {
+    await page.keyboard.press('Escape');
+    await until('the preview closes', async () => !await exists(page, '#sheet-file'));
+  };
+  await links.nth(2).press('Enter');
+  await textUntil(page, '#sheet-file .file-line-cited', 'line 212 ', 'a link whose text names no line');
+  await closed();
+  await links.nth(3).press('Enter');
+  await textUntil(page, '#sheet-file', 'line 400', 'a name that ends like a line');
+  check(await textOf(page, '#sheet-file h2') === 'logs/app:2026-01-02' && !await exists(page, '#sheet-file .file-line-cited'), 'a file name was read as a line');
+  await closed();
+  await links.first().press('Enter');
+  await until('the cited line is marked and in view', () => page.evaluate(() => {
+    const line = document.querySelector('#sheet-file .file-line-cited');
+    const box = document.querySelector('#sheet-file .sheet-body').getBoundingClientRect();
+    const rect = line?.getBoundingClientRect();
+    return rect && line.textContent.startsWith('line 212 ') && rect.top >= box.top && rect.bottom <= box.bottom;
+  }));
+  check(await textOf(page, '#sheet-file h2') === 'src/relay.rs:212', 'the title leaves out the line');
+  await noInjection(page);
+  await noHorizontalOverflow(page, 'a cited line');
+  await page.keyboard.press('Escape');
+  await until('focus returns to the link', () => isFocused(links.first()));
+  await links.nth(1).press('Enter');
+  await textUntil(page, '#sheet-file', 'line 400', 'a line past the end still shows the file');
+  check(!await exists(page, '#sheet-file .file-line-cited'), 'a missing line was marked');
+}
+
+async function everydayLatest(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 844 } });
+  await openDetail(page);
+  await until('timeline pinned', async () => (await scrollState(page)).atBottom);
+  check(!await exists(page, '#timeline-latest'), 'Latest shown at the end');
+  const up = () => page.evaluate(() => { document.getElementById('timeline').scrollTop = 0; });
+  await up();
+  await page.locator('#timeline-latest').press('Enter');
+  await until('Latest returns to the end', async () => (await scrollState(page)).atBottom && !await exists(page, '#timeline-latest'));
+  check(await activeId(page) === 'tab-timeline', 'Latest left with the focus');
+  await up();
+  await page.locator('#timeline-latest').waitFor();
+  await page.locator('#composer-input').fill('Carry on');
+  await page.click('#composer-send');
+  await until('sending moves to the end', async () => (await scrollState(page)).atBottom);
+  check(fx.count('/api/agent/prompt') === 1, 'the message was not sent once');
+}
+
+async function everydayReadableTerminal(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 700 } });
+  await openApp(page, detailHash('run-7', 'term'));
+  await terminalFits(page);
+  let room = await terminalRoom(page);
+  check(Math.abs(await terminalText(page) - 11) < 0.2 && room.content > room.width, `phone text is ${await terminalText(page)}px`);
+  await desktopCheck(page, 'readable terminal at 390px');
+  await page.click('#term-text-size');
+  await until('Fit width shows every column', async () => { room = await terminalRoom(page); return room.content <= room.width; });
+  check(await terminalText(page) < 10 && await textOf(page, '#term-text-size') === 'Larger text', 'Fit width kept the larger text');
+  // The choice holds for the next agent's terminal.
+  await page.evaluate((hash) => { location.hash = hash; }, detailHash('run-8', 'term', 'live:dev:8'));
+  await until('the next terminal keeps the choice', async () => await textOf(page, '#term-text-size') === 'Larger text' && await terminalText(page) < 10);
+  await page.click('#term-text-size');
+  await until('Larger text returns', async () => Math.abs(await terminalText(page) - 11) < 0.2);
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  await until('a wide panel caps the text', async () => { room = await terminalRoom(page); return await terminalText(page) <= 18.1 && await terminalText(page) > 12 && room.content <= room.width; });
+  check(!await exists(page, '#term-text-size'), 'a readable terminal offers a text size');
+  check(!fx.problems.length, 'fixture problems');
+}
+
+async function everydaySettledKeys(open) {
+  const { page, context, fx } = await open({ viewport: { width: 390, height: 700 }, clock: true });
+  const own = row(fx, AGENT_ID, 'waiting', { tab_group: { id: 0, name: 'First' } });
+  fx.rows = [own];
+  await openList(page);
+  const key = page.locator(`${cardSelector(AGENT_ID)} .quick-key[data-key="1"]`);
+  await key.waitFor();
+  const top = async () => (await key.boundingBox()).y;
+  const before = await top();
+  // Page time stands still, so the press below lands just after the card moved.
+  await pauseClock(context, page);
+  fx.rows = [own, row(fx, 'live:dev:8', 'waiting', { tab_group: { id: 1, name: 'Second' } })];
+  await refreshFixture(page, fx, '/api/agents');
+  await until('another waiting agent moves the card', async () => await top() > before + 20);
+  await key.click();
+  await context.clock.runFor(100);
+  check(fx.count('/api/agent/keys') === 0, 'a press on a card that just moved sent a key');
+  await textUntil(page, '#toast', 'The list just moved. No key was sent.', 'the dropped press');
+  await key.press('Enter');
+  await until('the keyboard sends at once', () => fx.count('/api/agent/keys') === 1);
+  await context.clock.runFor(500);
+  await until('the key is ready again', () => key.isEnabled());
+  await key.click();
+  await until('a press on a settled card sends its key', () => fx.count('/api/agent/keys') === 2);
+  await context.clock.runFor(500);
+
+  // A new agent can appear just where the finger comes down.
+  const { x, y } = await key.boundingBox();
+  const added = row(fx, 'live:dev:9', 'waiting', { tab_group: own.tab_group });
+  fx.rows = [added, ...fx.rows];
+  await refreshFixture(page, fx, '/api/agents');
+  const addedKey = page.locator(`${cardSelector(added.id)} .quick-key[data-key="1"]`);
+  await addedKey.waitFor();
+  await addedKey.click();
+  await context.clock.runFor(100);
+  check(fx.count('/api/agent/keys') === 2, `a press at ${x},${y} answered an agent that had just appeared`);
+  await context.clock.runFor(500);
+  await addedKey.click();
+  await until('its keys work once it has settled', () => fx.count('/api/agent/keys') === 3);
+  await context.clock.runFor(500);
+
+  // So can the keys of an agent that starts waiting, on a card that stays where it is.
+  const busy = row(fx, 'live:dev:10', 'busy', { tab_group: own.tab_group });
+  fx.rows = [busy, ...fx.rows];
+  await refreshFixture(page, fx, '/api/agents');
+  await page.locator(cardSelector(busy.id)).waitFor();
+  await context.clock.runFor(500);
+  fx.rows = [row(fx, busy.id, 'waiting', { tab_group: own.tab_group }), ...fx.rows.slice(1)];
+  await refreshFixture(page, fx, '/api/agents');
+  const startedKey = page.locator(`${cardSelector(busy.id)} .quick-key[data-key="1"]`);
+  await startedKey.click();
+  await context.clock.runFor(100);
+  check(fx.count('/api/agent/keys') === 3, 'a press answered an agent that had just started waiting');
+}
+
+/** Changes above the screen leave the cards in place, so their keys work at once. */
+async function everydayAnchoredKeys(open) {
+  const { page, context, fx } = await open({ viewport: { width: 390, height: 700 }, clock: true });
+  const reply = (text) => ({ last_reply: { text, truncated: false } });
+  const first = row(fx, 'live:dev:8', 'busy', reply('Short'));
+  const rest = Array.from({ length: 12 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'waiting'));
+  fx.rows = [first, ...rest];
+  await openList(page);
+  const key = page.locator(`${cardSelector(rest.at(-1).id)} .quick-key[data-key="1"]`);
+  await key.scrollIntoViewIfNeeded();
+  const y = (await key.boundingBox()).y;
+  await pauseClock(context, page);
+  fx.rows = [row(fx, 'live:dev:8', 'busy', reply(FILLER)), ...rest];
+  await refreshFixture(page, fx, '/api/agents');
+  await textUntil(page, cardSelector('live:dev:8'), FILLER, 'the longer reply');
+  await context.clock.runFor(20);
+  check(Math.abs((await key.boundingBox()).y - y) <= 4, 'the browser did not hold the cards in place');
+  await key.click();
+  await until('the key was sent', () => fx.count('/api/agent/keys') === 1);
+}
+
+async function everydayFailedAnswer(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 700 } });
+  const others = [row(fx, 'live:dev:8', 'waiting'), row(fx, 'live:dev:9', 'waiting')];
+  fx.rows = [row(fx, AGENT_ID, 'waiting'), ...others];
+  fx.live = { run: 'run-7', pending_permission: permissionPrompt('one', JSON.stringify({ command: 'echo one' })) };
+  await openDetail(page);
+  const allow = page.getByRole('button', { name: 'Allow once' });
+  fx.fail.set('/api/agent/question/answer', { mode: 'reply', times: 1, status: 503, body: { error: { code: 'unavailable', message: 'Not now.' } } });
+  await allow.press('Enter');
+  await page.locator('.permission-card [role="alert"]').waitFor();
+  await until('the decision can be sent again', () => allow.isEnabled());
+  check(await page.locator('#toast.toast-visible').count() === 0, 'a message covers the answer buttons');
+  check(await page.evaluate(() => document.activeElement !== document.body), 'a failed answer dropped the focus');
+  await desktopCheck(page, 'a failed answer at 390px');
+
+  // A long name wraps, and a failure is also a message while its card is out of view.
+  const failure = (code, message) => ({ mode: 'reply', times: 1, status: 409, body: { error: { code, message } } });
+  const longName = `No agent matches peer-detail:v1:${'a'.repeat(64)}`;
+  fx.fail.set('/api/agent/question/answer', failure('unavailable', longName));
+  await allow.press('Enter');
+  await textUntil(page, '.permission-card [role="alert"]', longName, 'a long failure');
+  await desktopCheck(page, 'a long failure at 390px');
+  await until('the decision can be sent once more', () => allow.isEnabled());
+  fx.fail.set('/api/agent/question/answer', failure('unavailable', 'Not now either.'));
+  await holdResponse(page, '/api/agent/question/answer');
+  await allow.press('Enter');
+  await waitForHeldResponse(page);
+  await page.evaluate(() => { document.getElementById('timeline').scrollTop = 0; });
+  await nextFrame(page);
+  await releaseResponse(page);
+  await textUntil(page, '#toast.toast-error', 'Not now either.', 'a failure out of view');
+  await page.click('#timeline-answer');
+  await page.click('#toast');
+  await until('the decision can be sent again after that', () => allow.isEnabled());
+
+  // Refused because the prompt was answered elsewhere: the card goes, its failure stays.
+  fx.fail.set('/api/agent/question/answer', failure('question_closed', 'This prompt has closed.'));
+  await holdResponse(page, '/api/agent/question/answer');
+  await allow.press('Enter');
+  await waitForHeldResponse(page);
+  fx.live.pending_permission = null;
+  await releaseResponse(page);
+  await until('the closed prompt leaves', async () => !await exists(page, '.permission-card'), 15000);
+  await textUntil(page, '#toast.toast-error', 'This prompt has closed.', 'a refused decision says so');
+  await page.click('#toast');
+  fx.live.pending_permission = permissionPrompt('four', JSON.stringify({ command: 'echo four' }));
+  await until('another prompt', () => allow.isEnabled().catch(() => false), 15000);
+
+  // The prompt closes before the agent stops waiting. Next stays, and hands on its focus.
+  await allow.press('Enter');
+  const next = page.locator('#detail-next-waiting');
+  await next.waitFor();
+  await page.evaluate(() => {
+    window.__nextGone = false;
+    new MutationObserver(() => { window.__nextGone ||= !document.getElementById('next-bar'); }).observe(document.body, { subtree: true, childList: true });
+  });
+  await fixturePoll(page, fx);
+  await fixturePoll(page, fx);
+  check(!await page.evaluate(() => window.__nextGone), 'Next left while the agent still reported waiting');
+  await next.focus();
+  fx.live.pending_question = paletteQuestion('two');
+  await until('a new question takes the bar away', async () => await exists(page, '.question-form') && !await exists(page, '#next-bar'), 15000);
+  check(await activeId(page) === 'tab-timeline', 'the bar left with the focus');
+
+  // A question that follows an answered one at once takes the focus.
+  await page.locator('.question-custom input').fill('teal');
+  await page.getByRole('checkbox', { name: 'Light' }).check();
+  await holdResponse(page, '/api/agent/question/answer');
+  await page.getByRole('button', { name: 'Submit answers' }).press('Enter');
+  await waitForHeldResponse(page);
+  fx.live.pending_question = paletteQuestion('three');
+  await releaseResponse(page);
+  await until('the following question has the focus', async () => await page.locator('.question-custom input').inputValue().catch(() => null) === ''
+    && await page.evaluate(() => document.activeElement.matches('.question-form')), 15000);
+  check(fx.count('/api/agent/question/answer') === 6, 'an answer was sent twice');
+}
+
+async function everydayUndecidedTab(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 700 } });
+  fx.rows = [row(fx, AGENT_ID, 'waiting')];
+  await openDetail(page);
+  await openList(page);
+  // The Timeline read above is cached, but this agent needs its terminal.
+  await holdResponse(page, '/api/history');
+  await page.locator(`${cardSelector(AGENT_ID)} .agent-open-area`).click();
+  await waitForHeldResponse(page);
+  await nextFrame(page);
+  check(!await exists(page, '#timeline [data-key]'), 'a Timeline that Term replaces was shown');
+  await releaseResponse(page);
+  await until('the terminal opens', () => exists(page, '#tab-term[aria-selected="true"]'));
+  await terminalFits(page);
+
+  // A failed read shows what is known.
+  await page.goBack();
+  await page.locator(cardSelector(AGENT_ID)).waitFor();
+  fx.fail.set('/api/history', { mode: 'reply', times: Infinity, status: 503, body: { error: { code: 'unavailable', message: 'Not now.' } } });
+  await page.locator(`${cardSelector(AGENT_ID)} .agent-open-area`).click();
+  await until('the cached Timeline', () => exists(page, '#timeline [data-key]'));
+
+  // An agent that returns does not take away the Timeline of a reader.
+  const gone = await open({ viewport: { width: 390, height: 700 } });
+  gone.fx.gone = true;
+  await openApp(gone.page, detailHash().replace('&tab=timeline', ''));
+  await until('a gone agent', () => exists(gone.page, '#banner-agent-gone'));
+  await gone.page.mouse.move(195, 400);
+  await gone.page.mouse.wheel(0, -200);
+  gone.fx.gone = false;
+  await until('the agent returns', async () => !await exists(gone.page, '#banner-agent-gone'), 15000);
+  await nextFrame(gone.page);
+  check(await exists(gone.page, '#tab-timeline[aria-selected="true"]'), 'a returning agent replaced the Timeline');
+}
+
+async function everydayReopenedPeer(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 700 } });
+  const peer = row(fx, 'live:peer:9', 'waiting', { session: 'peer', current_session: false, detail_id: peerSelector('a'),
+    tab_group_session: 'peer', tab_group: { id: 3, name: 'Reviews' }, title: 'Peer agent' });
+  fx.rows = [row(fx, 'live:dev:8', 'idle'), peer];
+  await openList(page);
+  const opened = async (what) => until(what, async () => decodeURIComponent(hashOf(page)).startsWith(`#/a/${peer.detail_id}?`) && await page.locator('#composer-input').isEnabled().catch(() => false));
+  await page.locator('.waiting-row').click();
+  await opened('the waiting row opens the peer');
+  fx.fail.set('/api/agent/prompt', { mode: 'reply', times: 1, status: 409, body: { error: { code: 'target_changed', message: 'Agent disappeared or changed identity' } } });
+  await page.locator('#composer-input').fill('Carry on');
+  await page.click('#composer-send');
+  await textUntil(page, '.detail-page .banners', 'The peer could not be verified', 'the peer is refused');
+  await page.goBack();
+  await page.locator('.waiting-row').click();
+  await opened('opening the peer again asks for it again');
+  check(!(await textOf(page, '.detail-page .banners') ?? '').includes('could not be verified'), 'the peer stayed refused');
+}
+
+async function everydayFocusAfterActions(open) {
+  // A narrow window with a mouse and keyboard keeps typing after Send.
+  const { page, fx } = await open({ viewport: { width: 900, height: 700 } });
+  await openDetail(page);
+  await page.locator('#composer-input').fill('Carry on');
+  await page.locator('#composer-send').press('Enter');
+  await until('the prompt was sent', () => fx.count('/api/agent/prompt') === 1);
+  await until('the prompt box has the focus', async () => await activeId(page) === 'composer-input');
+
+  // Closing an agent that a link opened directly leaves the focus on the list.
+  const phone = await open({ viewport: { width: 390, height: 700 } });
+  phone.fx.rows = [row(phone.fx, AGENT_ID, 'idle'), row(phone.fx, 'live:dev:8', 'idle')];
+  await openDetail(phone.page);
+  await phone.page.click('#overflow-button');
+  await phone.page.click('#action-close');
+  await phone.page.locator('#sheet-close-agent').getByRole('button', { name: 'Close agent', exact: true }).click();
+  await until('the list after Close', async () => await exists(phone.page, cardSelector('live:dev:8')) && !await exists(phone.page, '.detail-page'));
+  await until('the list has the focus', () => phone.page.evaluate(() => !!document.activeElement.closest('.list-page')));
+}
+
+async function everydayTerminalReader(open) {
+  const { page, fx } = await open({ viewport: { width: 1000, height: 700 } });
+  fx.termStream = true;
+  fx.termRows = 160;
+  await openApp(page, detailHash('run-7', 'term'));
+  await terminalFits(page);
+  await until('the terminal starts at the end', () => termPinned(page));
+  const scroll = page.locator('.screen-scroll');
+  const position = () => scroll.evaluate((el) => el.scrollTop);
+  await scroll.evaluate((el) => { el.scrollTop = 400; });
+  await nextFrame(page);
+  const reading = await position();
+  const [socket] = fx.sockets;
+  // Agents clear the pane and draw it again.
+  pushTermLine(socket, '\x1b[2J\x1b[HCleared');
+  await textUntil(page, '.xterm-rows', 'Cleared', 'a cleared pane');
+  await until('a shorter pane', async () => await position() < reading);
+  pushTermLine(socket, '\x1b[160;1HDrawn again');
+  await textUntil(page, '.xterm-rows', 'Drawn again', 'a pane drawn again');
+  await until('the reader returns to the same place', async () => Math.abs(await position() - reading) <= 2);
+  await page.locator('.xterm-helper-textarea').focus();
+  await page.keyboard.type('y');
+  await until('typing returns to the end', () => termPinned(page));
+  for (const press of [() => page.keyboard.press('Escape'), () => page.locator('.screen-keys .quick-key').first().click()]) {
+    await scroll.evaluate((el) => { el.scrollTop = 400; });
+    await nextFrame(page);
+    await press();
+    await until('a special key returns to the end', () => termPinned(page));
+  }
+
+  // A shorter output leaves the reader at its end. Scrolling down there means to stay.
+  await scroll.evaluate((el) => { el.scrollTop = 400; });
+  await nextFrame(page);
+  pushTermLine(socket, '\x1b[2J\x1b[HCleared again');
+  await until('a shorter pane again', async () => await position() < 400);
+  await scroll.hover();
+  await page.mouse.wheel(0, 200);
+  await nextFrame(page);
+  pushTermLine(socket, '\x1b[160;1HGrown again');
+  await textUntil(page, '.xterm-rows', 'Grown again', 'a longer pane again');
+  await until('the end stays in view', () => termPinned(page));
+
+  // A full-screen program gets the wheel as arrow keys, which is not typing.
+  pushTermLine(socket, '\x1b[?1049h\x1b[160;1HFull screen');
+  await textUntil(page, '.xterm-rows', 'Full screen', 'a full-screen program');
+  await scroll.evaluate((el) => { el.scrollTop = 400; });
+  await nextFrame(page);
+  const inputs = socket.inputs.length;
+  await page.mouse.wheel(0, -300);
+  await until('the wheel reaches the program', () => socket.inputs.length > inputs);
+  await nextFrame(page);
+  check(await position() <= 400, 'the wheel threw the panel to its end');
+  pushTermLine(socket, '\x1b[?1049l');
+
+  // On its side, a phone keeps both the prompt box and the way to the answer.
+  fx.live = { run: 'run-7', pending_question: paletteQuestion('one') };
+  await page.setViewportSize({ width: 667, height: 375 });
+  await page.locator('#answer-in-timeline').waitFor();
+  await until('the prompt box stays on screen', () => page.evaluate(() => {
+    const inside = (id) => { const r = document.getElementById(id).getBoundingClientRect(); return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight + 1; };
+    return inside('composer-input') && inside('answer-in-timeline');
+  }));
+  await desktopCheck(page, 'a terminal question on a landscape phone');
+  for (const width of [720, 740, 844, 667]) {
+    await page.setViewportSize({ width, height: 360 });
+    await nextFrame(page);
+    check(await page.evaluate(() => {
+      const button = document.getElementById('answer-in-timeline').getBoundingClientRect();
+      return [...document.querySelectorAll('.screen-feedback :is(button, a, p)')].every((el) => {
+        const r = el.getBoundingClientRect();
+        return r.right <= button.left || r.left >= button.right || r.bottom <= button.top || r.top >= button.bottom;
+      });
+    }), `the answer button covers the terminal's status at ${width}px`);
+  }
+  await page.click('#answer-in-timeline');
+  await until('the question opens', () => exists(page, '.question-form'));
+}
+
+async function everydayStartMemory(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  fx.rows = [row(fx, 'live:dev:30', 'idle')];
+  await openList(page);
+  const form = page.locator('#detail-inspector');
+  const values = async () => [await form.getByLabel('Provider').inputValue(), await form.getByLabel('Project').inputValue(), await form.getByLabel('Worktree').inputValue()].join();
+  const reopen = async (what) => {
+    await page.click('#start-agent');
+    await until(`${what}: the form`, () => form.getByLabel('Provider').isVisible());
+  };
+  // This sign-in is not remembered, so neither are its choices.
+  const memory = () => page.evaluate(() => localStorage.getItem('yinz.web.v1.last-start') ?? sessionStorage.getItem('yinz.web.v1.last-start'));
+  await reopen('first');
+  check(await form.getByLabel('Provider').inputValue() === '' && await form.getByLabel('Project').inputValue() === '', 'a first form was filled in');
+  await until('the first field takes the focus', () => isFocused(form.getByLabel('Provider')));
+
+  // Leaving keeps the edits. Cancel drops them.
+  await form.getByLabel('Provider').selectOption('muse');
+  await page.keyboard.press('Escape');
+  await until('Escape leaves the form', async () => !await form.getByLabel('Provider').isVisible().catch(() => false));
+  await reopen('after Escape');
+  await until('Escape kept the edit', async () => await form.getByLabel('Provider').inputValue() === 'muse');
+  // So does a window that becomes a phone's width and back.
+  await page.setViewportSize({ width: 390, height: 800 });
+  await until('a phone width', async () => !await exists(page, '#detail-inspector'));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await until('a resize kept the edit', async () => await form.getByLabel('Provider').isVisible().catch(() => false)
+    && await form.getByLabel('Provider').inputValue() === 'muse');
+  await form.getByRole('button', { name: 'Cancel' }).click();
+  await reopen('after Cancel');
+  check(await form.getByLabel('Provider').inputValue() === '', 'Cancel kept the edit');
+
+  // A rejected launch is not remembered. A confirmed one is, without a branch or prompt.
+  await fillStart(form);
+  fx.fail.set('/api/agent/launch', { mode: 'reply', times: 1, status: 409, body: { error: { code: 'launch_rejected', message: 'No room.' } } });
+  await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await textUntil(page, '#detail-inspector [role=alert]', 'No room.', 'the rejection');
+  check(await memory() === null, 'a rejected launch was remembered');
+  await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await textUntil(page, '.banner', 'Waiting for codex', 'the confirmed launch');
+  check(await memory() === JSON.stringify({ kind: 'codex', project: 'Review', path: '/review' }), `remembered ${await memory()}`);
+  fx.live = { title: 'Started' };
+  fx.rows = [...fx.rows, row(fx, AGENT_ID, 'idle')];
+  await until('the launched agent opens', async () => hashOf(page).includes(encodeURIComponent(AGENT_ID)));
+  await reopen('after a launch');
+  await until('the form recalls the last start', async () => await values() === 'codex,Review,/review');
+  check(fx.count('/api/agent/launch') === 2, 'recalling the choices launched an agent');
+  await form.getByRole('button', { name: 'Cancel' }).click();
+
+  // A launch rejected while a phone's width hides its form shows the error once it is back.
+  await reopen('for a rejected launch');
+  await fillStart(form);
+  fx.fail.set('/api/agent/launch', { mode: 'reply', times: 1, status: 409, body: { error: { code: 'launch_rejected', message: 'No room.' } } });
+  await holdResponse(page, '/api/agent/launch');
+  await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await waitForHeldResponse(page);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await until('a phone width hides the form', async () => !await exists(page, '#detail-inspector'));
+  await releaseResponse(page);
+  await textUntil(page, '#toast', 'No room.', 'the rejection of a hidden form');
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await textUntil(page, '#detail-inspector [role=alert]', 'No room.', 'the returning form shows the rejection');
+  check(await values() === 'codex,Review,/review', 'the returning form lost the rejected fields');
+  await form.getByRole('button', { name: 'Cancel' }).click();
+
+  // A project that no longer exists is not chosen.
+  fx.launchProject = 'Replacement';
+  await page.reload();
+  await until('the reloaded app', () => exists(page, '#start-agent'), NAVIGATION_TIMEOUT);
+  await reopen('after the project left');
+  await until('the provider is recalled without the project', async () => await form.getByLabel('Provider').inputValue() === 'codex'
+    && await form.getByLabel('Project').inputValue() === '');
+}
+
+async function everydayFailureToast(open) {
+  const { page, context, fx } = await open({ viewport: { width: 1280, height: 800 }, clock: true });
+  await openDetail(page);
+  fx.fail.set('/api/agent/focus', { mode: 'reply', times: 1, status: 409, body: { error: { code: 'unavailable', message: 'The pane is busy.' } } });
+  await pauseClock(context, page);
+  await page.click('#toolbar-focus');
+  await textUntil(page, '#toast', 'The pane is busy.', 'the failure');
+  check(await page.locator('#toast.toast-error').count() === 1, 'a failure looks like a success');
+  await context.clock.runFor(8000);
+  check((await textOf(page, '#toast') ?? '').includes('The pane is busy.'), 'the failure left as soon as a success would');
+  await page.locator('#composer-input').focus();
+  await page.click('#toast');
+  check(await activeId(page) === 'composer-input', 'dismissing a failure took the focus');
+  await until('a press dismisses the failure', async () => !(await textOf(page, '#toast') ?? '').includes('The pane is busy.'));
+  fx.fail.set('/api/agent/focus', { mode: 'reply', times: 1, status: 409, body: { error: { code: 'unavailable', message: 'The pane is busy.' } } });
+  await page.click('#toolbar-focus');
+  await textUntil(page, '#toast', 'The pane is busy.', 'the next failure');
+  await context.clock.runFor(17000);
+  await until('the failure leaves in the end', async () => !(await textOf(page, '#toast') ?? '').includes('The pane is busy.'));
+  await page.click('#toolbar-focus');
+  await until('a success', async () => !!(await textOf(page, '#toast')));
+  check(await page.locator('#toast.toast-error').count() === 0, 'a success looks like a failure');
+  await context.clock.runFor(8000);
+  await until('the success leaves sooner', async () => !await textOf(page, '#toast'));
 }
 
 async function main() {
@@ -12087,6 +12839,23 @@ async function main() {
   await scenario('desktop ux: decision card arrives in view', desktopUxDecision);
   await scenario('desktop ux: Term points to the web answer', desktopUxAnswerFromTerm);
   await scenario('desktop ux: composer guidance and key labels', desktopUxComposer);
+  await scenario('everyday use: the inspector resizes and keeps its width', everydayInspectorWidth);
+  await scenario('everyday use: the status label holds still', everydaySteadyStatus);
+  await scenario('everyday use: answers survive leaving the question', everydayKeptAnswers);
+  await scenario('everyday use: a phone moves on to the next waiting agent', everydayPhoneTriage);
+  await scenario('everyday use: tool calls read as records', everydayToolRecords);
+  await scenario('everyday use: a file link shows its line', everydayCitedLine);
+  await scenario('everyday use: Latest and sending reach the end', everydayLatest);
+  await scenario('everyday use: terminal text stays readable', everydayReadableTerminal);
+  await scenario('everyday use: a press on a card that just moved sends no key', everydaySettledKeys);
+  await scenario('everyday use: keys work when only something above the screen changed', everydayAnchoredKeys);
+  await scenario('everyday use: a failed answer and the question after it', everydayFailedAnswer);
+  await scenario('everyday use: an agent that needs its terminal opens there', everydayUndecidedTab);
+  await scenario('everyday use: a refused peer opens again', everydayReopenedPeer);
+  await scenario('everyday use: focus after Send and Close', everydayFocusAfterActions);
+  await scenario('everyday use: a terminal reader keeps the place', everydayTerminalReader);
+  await scenario('everyday use: Start agent recalls the last start', everydayStartMemory);
+  await scenario('everyday use: failures stay longer than successes', everydayFailureToast);
   await scenario('Agents scoped peer retry through cache loss', scopedPeerRetry);
   await scenario('Agents scoped draft recovery after first lookup failure', scopedPeerInitialLookupFailure);
   await scenario('Agents scoped draft recovery discards each text independently', scopedPeerDiscards);

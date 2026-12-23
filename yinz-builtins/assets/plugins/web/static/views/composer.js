@@ -119,9 +119,10 @@ export function StaleSubmissions({ env, agentId, current, canPrompt, scoped = fa
  * `inspectorPrompts` ({ shown, blocked, toggle }) is set at 720 px and wider: ☰ then
  * toggles the inspector's Prompts tab instead of opening the phone sheet;
  * `blocked` shows it unavailable while a busy inspector task holds the column.
- * `onPromptsSheet` reports whether the phone sheet is mounted.
+ * `onPromptsSheet` reports whether the phone sheet is mounted. `onSend` runs as a
+ * prompt goes out.
  */
-export function Composer({ env, live, target, enabled, onTargetChanged, desktop = false, inspectorPrompts = null, onPromptsSheet }) {
+export function Composer({ env, live, target, enabled, onTargetChanged, desktop = false, inspectorPrompts = null, onPromptsSheet, onSend }) {
   useSubmissions(env);
   const [prompts, setPrompts] = useState(false);
   // The drawer closes on an outside pointerdown, before ☰'s click runs. A
@@ -144,14 +145,24 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
     if (state === 'steered') env.toast(STEERED_TEXT);
     else if (state === 'incompatible' || state === 'command_sent') onTargetChanged(state);
   }
-  async function send() {
+  // Send and Retry turn off or leave once used, which would drop the focus and the
+  // next words typed. After a tap, that would open the on-screen keyboard.
+  function sent(event) {
+    onSend?.();
+    const tap = event?.type === 'click' && event.detail > 0
+      && (event.pointerType ? event.pointerType === 'touch' : !window.matchMedia('(pointer: fine)').matches);
+    if (!tap) document.getElementById('composer-input')?.focus({ preventScroll: true });
+  }
+  async function send(event) {
     setProblem(null);
+    if (!sendDisabled) sent(event);
     const r = await env.submissions.send(target, { canPrompt: canPrompt && enabled, reason });
     if (!r.ok) setProblem(r.reason);
     else settled(r.classification?.state);
   }
-  async function retry() {
+  async function retry(event) {
     setProblem(null);
+    sent(event);
     const r = await env.submissions.retry(target);
     if (r.classification?.verificationLost) onTargetChanged('incompatible');
     else settled(r.classification?.state);

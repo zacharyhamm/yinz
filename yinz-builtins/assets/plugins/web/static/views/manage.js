@@ -1,8 +1,8 @@
 // Management forms keep the submitted agent reference and destination incarnation pinned.
 // Each renders as a modal sheet (phones and 720-1099 px) or, at 1100 px and
 // wider, as a task panel in the Right Inspector; the owner picks the host.
-import { Banner, html, useEffect, useLayoutEffect, useRef, useState } from './ui.js';
-import { describeError } from '../api.js';
+import { Banner, FAILED, html, useEffect, useLayoutEffect, useRef, useState } from './ui.js';
+import { KEYS, describeError } from '../api.js';
 import { cardDetail, controlTarget, detailHash } from '../app-route.js';
 import { sameTarget } from '../submission.js';
 import { ConfirmSheet, Sheet } from './sheets.js';
@@ -92,9 +92,10 @@ export function useSubmitLock() {
  * <Sheet>; host="panel" renders the bare form for an inspector task, wrapped
  * by the owner's `frame` when it supplies one. `message` is an error the owner
  * keeps outside the lock. Without `submit` the form only reports: it offers
- * Close and an optional `extraAction`.
+ * Close and an optional `extraAction`. `onCancel` runs before `onClose` for the
+ * Cancel button alone, not for the sheet's other ways to close.
  */
-function ActionForm({ id, title, host = 'sheet', frame, formRef, lock, message, onClose, submit, label, disabled, danger, extraAction,
+function ActionForm({ id, title, host = 'sheet', frame, formRef, lock, message, onClose, onCancel, submit, label, disabled, danger, extraAction,
   fallbackFocusRef, children }) {
   const { busy } = lock;
   const error = lock.error || message;
@@ -107,7 +108,8 @@ function ActionForm({ id, title, host = 'sheet', frame, formRef, lock, message, 
   const body = html`<form ref=${formRef} class="agent-form" onSubmit=${onSubmit}>
       <fieldset disabled=${busy}>${children}</fieldset>
       ${error ? html`<p class="error-text" role="alert">${error}</p>` : null}
-      <div class="form-actions"><button type="button" class="button" onClick=${dismiss} disabled=${busy}>${submit ? 'Cancel' : 'Close'}</button>
+      <div class="form-actions"><button type="button" class="button" disabled=${busy}
+        onClick=${() => { if (!lock.locked()) { onCancel?.(); onClose(); } }}>${submit ? 'Cancel' : 'Close'}</button>
         ${submit ? html`<button type="submit" class=${danger ? 'button button-danger' : 'button button-primary'} disabled=${disabled || busy}>${label}</button>`
           : extraAction}</div>
     </form>`;
@@ -163,19 +165,40 @@ function dropSubmission(env, submission) {
   return env.session.remove(pendingLaunchKey).ok;
 }
 
-// A Start launch ({ attempted, attemptedError }) whose rejection arrived after its form
-// was gone. It lives in this page only: its saved launch is already dropped.
+// What the next Start form begins with ({ form, attempted, attemptedError }): a launch
+// whose rejection arrived after its form was gone, or the fields of a form that went away
+// without Cancel (no error). `form` is that form's ID. It lives in this page only.
 let leftStart = null;
 
 /**
- * The attempted fields and their rejection for the next Start form, once. A saved
- * launch is checked first.
+ * The fields for the next Start form, and their rejection if there was one, once. A
+ * saved launch is checked first.
  */
 export function takeLeftStart(env) {
   if (savedLaunch(env.session)) return null;
   const left = leftStart;
   leftStart = null;
   return left;
+}
+
+/** The choices of the last confirmed start, or null. */
+function lastStart(env) {
+  for (const storage of [env.session, env.local]) {
+    try {
+      const last = JSON.parse(storage.get(KEYS.lastStart).value);
+      if (typeof last?.kind === 'string' && typeof last.project === 'string') return last;
+    } catch { /* Nothing readable is stored. */ }
+  }
+  return null;
+}
+
+// Kept as long as the sign-in: on the device only when it is remembered. Log out removes
+// it. A new worktree's branch is not remembered: the next start needs its own.
+function rememberStart(env, { kind, project, checkout }) {
+  const storage = env.local.get(KEYS.token).value ? env.local : env.session;
+  // An earlier sign-in can have ended without a Log out, leaving its choices behind.
+  (storage === env.local ? env.session : env.local).remove(KEYS.lastStart);
+  storage.set(KEYS.lastStart, JSON.stringify({ kind, project, ...(checkout.type === 'existing' ? { path: checkout.path } : {}) }));
 }
 
 const ACTION_NAMES = { launch: 'Start agent', dupe: 'Dupe', fork: 'Fork' };
@@ -253,12 +276,21 @@ function attemptedCheckout({ checkout }) {
  * the rejection over. One that finds no open form is a toast, and `takeLeftStart`
  * gives its fields and error (`attemptedError`) to the next Start form. The owner
  * drops that error on `onAttemptedDone`, when the user edits or submits the form.
+ * Without `attempted`, a Start form begins with the last confirmed start's choices.
  *
  * Nothing is submitted without a press. `takeSubmit` returns true once, for the
  * press that opened this task.
  */
-export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 'sheet', frame, lock, current, attempted,
+export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 'sheet', frame, lock, current, formId, attempted: given,
   attemptedError, onAttemptedDone, rejection: ownerRejection, onRejection, takeSubmit, onEditStart, editDisabled, onUseActiveGroup, onClose, onLaunched, fallbackFocusRef }) {
+  // A form that goes away and returns, as when a resize hides the list, keeps its edits.
+  const [left] = useState(() => formId !== undefined && leftStart?.form === formId ? takeLeftStart(env) : null);
+  const attempted = left?.attempted ?? given;
+  const [leftError, setLeftError] = useState(left?.attemptedError);
+  const endAttempt = () => {
+    setLeftError(undefined);
+    onAttemptedDone?.();
+  };
   const mounted = useRef(true);
   useLayoutEffect(() => () => { mounted.current = false; }, []);
   const [localRejection, setLocalRejection] = useState(null);
@@ -296,6 +328,34 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   const entry = useRef(window.history.state?.yinzIndex);
   const fence = current ?? (() => window.history.state?.yinzIndex === entry.current);
   const panel = host === 'panel';
+
+  // The last start's choices apply one by one, once the loaded choices still offer
+  // them, until the user picks something else.
+  const recall = useRef(undefined);
+  if (recall.current === undefined) recall.current = operation === 'launch' && !attempted && !held ? lastStart(env) : null;
+  useLayoutEffect(() => {
+    const last = recall.current;
+    if (!last || !choices?.ok) return;
+    if (!project) {
+      if (providers.includes(last.kind)) setProvider(last.kind);
+      if (projects.includes(last.project)) setProject(last.project);
+      else recall.current = null;
+      return;
+    }
+    recall.current = null;
+    if (project === last.project && trees.some((tree) => tree.path === last.path)) setCheckout(last.path);
+  }, [choices]);
+
+  // A stray press outside the sheet, Escape or Back must not lose a filled form.
+  // Cancel does discard it, and a sent launch is saved separately.
+  const edited = useRef(operation === 'launch' && !!attempted);
+  const leave = useRef(null);
+  leave.current = () => {
+    if (operation !== 'launch' || !edited.current || pending || lock.locked()) return;
+    leftStart = { form: formId, attempted: { kind: provider, project,
+      checkout: create ? { type: 'new', branch } : { type: 'existing', path: checkout } } };
+  };
+  useLayoutEffect(() => () => leave.current(), []);
 
   // A host change replaces the focused control. Capture it while the old host
   // is still in the document; the layout effect below runs after the departed
@@ -394,7 +454,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   }, []);
   async function launch() {
     setForgetError('');
-    onAttemptedDone?.();
+    endAttempt();
     let submission = pending || savedLaunch(env.session);
     const first = !submission;
     if (!pending && submission) {
@@ -418,6 +478,8 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     }
     const { body } = submission;
     const r = await env.api.post('/api/agent/' + submission.operation, body);
+    const { reply, launch } = launchReply(submission, r);
+    if (launch && submission.operation === 'launch') rememberStart(env, body);
     // This comes before the mounted check: a remount while the POST was held
     // must still find the rejection, not the saved launch.
     if (definiteRejection(r, first) && dropSubmission(env, submission)) {
@@ -425,15 +487,14 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
         // The form is gone. Name the action, and keep its fields for the next form.
         const message = notStarted(submission, r);
         if (!handOverRejection(submission, message)) {
-          if (submission.operation === 'launch') leftStart = { attempted: body, attemptedError: message };
-          env.toast(message);
+          if (submission.operation === 'launch') leftStart = { form: formId, attempted: body, attemptedError: message };
+          env.toast(message, FAILED);
         }
       }
       return { ok: true }; // The rejection carries the error, not the lock.
     }
     if (!mounted.current || !fence()) return r;
     setDestinationClosed(body.group != null && r.code === 'destination_closed');
-    const { reply, launch } = launchReply(submission, r);
     if (launch) onLaunched(launch);
     return reply;
   }
@@ -456,7 +517,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     setForgetError('');
     lock.reset();
     if (useActiveGroup) {
-      onUseActiveGroup(pending.body.group);
+      onUseActiveGroup(pending.body);
       return;
     }
     if (agent) { onClose(); return; }
@@ -472,8 +533,8 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     cancelForget();
   }
   const form = (props, children) => html`<${ActionForm} id="sheet-start" host=${host} frame=${frame} formRef=${formRef} lock=${lock}
-    message=${rejection?.message ?? attemptedError}
-    onClose=${onClose} fallbackFocusRef=${fallbackFocusRef} ...${props}>${children}<//>`;
+    message=${rejection?.message ?? attemptedError ?? leftError}
+    onClose=${onClose} onCancel=${() => { edited.current = false; }} fallbackFocusRef=${fallbackFocusRef} ...${props}>${children}<//>`;
   if (confirmForget && !panel) return html`<${ConfirmSheet} id="sheet-forget-launch" title="Forget launch?"
     message="The original agent may already be running. Starting again could create a second agent."
     confirmLabel="Forget launch" danger onConfirm=${forget} onClose=${() => setConfirmForget(false)} />`;
@@ -505,9 +566,14 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
       <${LoadStatus} reply=${choices} retry=${retry} />`);
   }
   // An edit also ends a restored attempt's error.
-  const edit = (set) => (e) => { onAttemptedDone?.(); set(e.target.value); };
+  const edit = (set) => (e) => {
+    recall.current = null;
+    edited.current = true;
+    endAttempt();
+    set(e.target.value);
+  };
   return form({ title: 'Start agent', label: 'Start agent', disabled: !ready, submit: launch }, html`
-    <label>Provider<select name="provider" required value=${provider} onChange=${edit(setProvider)}>
+    <label>Provider<select name="provider" required data-autofocus value=${provider} onChange=${edit(setProvider)}>
       <option value="">Choose a provider</option>${providers.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
     </select></label>
     <label>Project<select name="project" required value=${project} onChange=${edit((value) => {
@@ -535,15 +601,15 @@ export function LaunchWait({ env, launched, data, onDone, setWaiting, bannerRef 
 
   const ownsSubmission = () => savedLaunch(env.session)?.body.submission_id === launched.body.submission_id;
 
-  function stop(message) {
+  function stop(message, tone) {
     visit.abort();
     onDone();
-    if (message) env.toast(message);
+    if (message) env.toast(message, tone);
   }
   useLayoutEffect(() => {
     setWaiting(expiresAt === null ? 'normal' : 'fast');
     const timer = expiresAt === null ? null : setTimeout(
-      () => stop('Still waiting for the conversation. Reopen Start agent to check this launch.'),
+      () => stop('Still waiting for the conversation. Reopen Start agent to check this launch.', FAILED),
       expiresAt - Date.now());
     return () => {
       setWaiting(false);
@@ -575,14 +641,14 @@ export function LaunchWait({ env, launched, data, onDone, setWaiting, bannerRef 
         return;
       }
       if (reply.code === 'target_changed') {
-        stop(describeError(reply) + ' Reopen Start agent to check the saved launch.');
+        stop(describeError(reply) + ' Reopen Start agent to check the saved launch.', FAILED);
         return;
       }
       if (!reply.ok || reply.data?.session !== launched.session || reply.data.pane_id !== launched.pane_id
         || !sameTarget(reply.data.agent, agent) || !sameTarget(agent, candidate.current?.agent)
         || href !== candidate.current.href) return;
       if (!env.session.remove(pendingLaunchKey).ok) {
-        stop('Could not remove the saved launch from this browser tab.');
+        stop('Could not remove the saved launch from this browser tab.', FAILED);
         return;
       }
       stop();

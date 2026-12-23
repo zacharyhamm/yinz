@@ -1,6 +1,6 @@
 // Agents pages: one session-scoped tab group at a time.
 import { describeError, freshnessText, waitingAge } from '../api.js';
-import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, paneTitle, stateLabel, QuickKeys, Banner, responseText, cx } from './ui.js';
+import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, paneTitle, stateLabel, QuickKeys, Banner, doneText, keyLabel, toneOf, cx, FAILED } from './ui.js';
 import { Sheet } from './sheets.js';
 import { cardDetail, controlTarget, detailHash, groupHash, isScopedPeer, validGroupId } from '../app-route.js';
 import { LaunchWait } from './manage.js';
@@ -79,10 +79,10 @@ function GroupLabel({ group, marker, waiting = 0 }) {
 
 // The phone and split picker supplies its own navigation landmark. The desktop
 // panel is already a labelled landmark, so its list is a plain container.
-function GroupLinks({ groups, markers, pageKey, onPick, landmark = true, badges = false }) {
+function GroupLinks({ groups, markers, pageKey, onPick, landmark = true }) {
   const links = groups.map((group) => html`<a key=${group.key} class="button group-link" href=${groupHash(group.key)}
     aria-current=${group.key === pageKey ? 'page' : null} onClick=${onPick}>
-    <${GroupLabel} group=${group} marker=${markers.get(group.session)} waiting=${badges ? groupWaiting(group) : 0} />
+    <${GroupLabel} group=${group} marker=${markers.get(group.session)} waiting=${groupWaiting(group)} />
   </a>`);
   return landmark ? html`<nav class="group-links" aria-label="Tab groups">${links}</nav>`
     : html`<div class="group-links">${links}</div>`;
@@ -201,16 +201,70 @@ function plainClick(event) {
   return event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
 }
 
-const ELSEWHERE_LIMIT = 4;
+/**
+ * Where Next goes: the first of `agents` ({ row }) after row `from` in the displayed
+ * `order`, wrapping to the first. `from` may have stopped waiting.
+ */
+export function waitingAfter(order, agents, from) {
+  const at = order.indexOf(from);
+  return agents.find(({ row }) => order.indexOf(row) > at) ?? agents[0] ?? null;
+}
 
 /**
- * Desktop only: openable waiting agents in the groups the list does not show. An
- * agent that stops waiting under the mouse leaves its row's space (see useSteadyOrder).
+ * Openable waiting agents in the groups the list does not show, `limit` of them at
+ * first. An agent that stops waiting under the mouse leaves its row's space (see
+ * useSteadyOrder). Without `onOpen` the rows are plain links.
  */
-function WaitingElsewhere({ agents, session, onOpen }) {
+// How long a moved card ignores presses that were aimed at what was there before.
+const SETTLE_MS = 400;
+
+/**
+ * A list update can move the cards, or give one its quick keys, just as a finger comes
+ * down, and a key on the wrong card answers the wrong agent. Returns a capturing click
+ * handler that drops presses, but not keyboard activation, on quick keys that just moved
+ * on screen or appeared. Links still open: the wrong page is easy to leave.
+ */
+function useSettledKeys(main, pageKey, onDrop) {
+  const movedAt = useRef(new WeakMap()); // .quick-keys -> when it last moved
+  const update = useRef(null); // where the keys were before an update not yet settled
+  const shown = useRef(undefined);
+  const frame = useRef(0);
+  const tops = () => new Map([...main.current.querySelectorAll('.agent-card .quick-keys')]
+    .map((keys) => [keys, keys.getBoundingClientRect().top]));
+  // Read before the commit. Another render in the same frame keeps the first positions.
+  if (main.current && shown.current === pageKey) update.current ??= tops();
+  // When something above the screen changes, the browser scrolls to keep the cards in
+  // place, so compare once it has.
+  const settle = () => {
+    const before = update.current;
+    update.current = null;
+    if (!before || !main.current) return;
+    for (const [keys, top] of tops()) {
+      if (!(Math.abs(before.get(keys) - top) <= 4)) movedAt.current.set(keys, performance.now());
+    }
+  };
+  useLayoutEffect(() => {
+    if (shown.current !== pageKey) update.current = null;
+    shown.current = pageKey;
+    cancelAnimationFrame(frame.current);
+    frame.current = requestAnimationFrame(settle);
+  });
+  useLayoutEffect(() => () => cancelAnimationFrame(frame.current), []);
+  return (event) => {
+    const key = event.detail > 0 && event.target.closest('.quick-key');
+    if (!key) return;
+    settle();
+    if (!(performance.now() - movedAt.current.get(key.closest('.quick-keys')) < SETTLE_MS)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onDrop();
+  };
+}
+
+function WaitingElsewhere({ agents, session, limit, onOpen, onFollow }) {
   const [all, setAll] = useState(false);
-  const shown = all ? agents : agents.slice(0, ELSEWHERE_LIMIT);
-  const more = agents.length - ELSEWHERE_LIMIT;
+  const shown = all ? agents : agents.slice(0, limit);
+  const more = agents.length - limit;
   return html`<section class="waiting-elsewhere" id="waiting-elsewhere" aria-labelledby="waiting-elsewhere-title">
     <h2 class="waiting-elsewhere-title" id="waiting-elsewhere-title">Needs you in other groups</h2>
     <ul class="waiting-rows">
@@ -224,6 +278,10 @@ function WaitingElsewhere({ agents, session, onOpen }) {
           aria-label=${[`Open ${title}`, ...(age ? [age.spoken] : []), place].join(', ')}
           onClick=${(event) => {
             if (!plainClick(event)) return;
+            if (!onOpen) {
+              onFollow(agent);
+              return;
+            }
             event.preventDefault();
             onOpen(agent);
           }}>
@@ -243,7 +301,7 @@ function WaitingElsewhere({ agents, session, onOpen }) {
 const HOLD_MS = 30000;
 
 /**
- * Desktop only: while the mouse moves over the list, a poll cannot reorder the cards,
+ * From 720 px: while the mouse moves over the list, a poll cannot reorder the cards,
  * so a click lands on the agent it was aimed at. New agents join at the end. The
  * waiting agents above the cards keep their rows, because a row more or less would
  * shift every card; newly waiting ones join when the hold ends.
@@ -300,7 +358,7 @@ function useSteadyOrder({ enabled, pageKey, rows, idOf }) {
   } : null];
 }
 
-function AgentCard({ row, session, href, identity, current, env, onKeys, onNext, busy, reopenRejected, age }) {
+function AgentCard({ row, session, href, identity, current, desktop, env, onKeys, onNext, busy, reopenRejected, age }) {
   const waiting = row.state === 'waiting';
   const badgeText = Array.isArray(row.badges) ? row.badges.map((badge) => badge?.text).filter(nonblank) : [];
   const openLabel = [`Open ${paneTitle(row, row.title || row.id)}`, stateLabel(row.state), ...(age ? [age.spoken] : []), ...badgeText].join(', ');
@@ -315,7 +373,7 @@ function AgentCard({ row, session, href, identity, current, env, onKeys, onNext,
     ${href ? html`<a class="card-main agent-open-area" href=${href} onClick=${onOpen} aria-current=${current ? 'page' : null} aria-label=${openLabel}>${content}</a>`
       : html`<div class="card-main">${content}</div>`}
     ${onNext ? html`<button type="button" class="link-button card-waiting-next"
-      onClick=${onNext}>Next waiting agent</button>` : null}
+      aria-label="Next waiting agent" onClick=${onNext}>${desktop ? 'Next ›' : 'Next waiting agent'}</button>` : null}
     ${waiting ? html`<div class="card-actions">
       <${QuickKeys} keys=${cardKeys(env.config)} disabled=${busy || !identity} label=${`Quick keys for ${row.title || 'agent'}`}
         onKey=${(k) => onKeys(row, k)} />
@@ -326,7 +384,7 @@ function AgentCard({ row, session, href, identity, current, env, onKeys, onNext,
 
 // AgentPages owns Start agent: `start` opens it (null while a launch wait runs
 // here or any inspector task is busy), and `launch` is this entry's launch wait.
-export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, desktop, waiting, listJump, resizePosition, consumeResizePosition, peerStatus, rejectPeer, reopenPeer,
+export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, wide, desktop, waiting, listJump, resizePosition, consumeResizePosition, peerStatus, rejectPeer, reopenPeer,
   launch, endLaunch, start, startActive }) {
   const { groupKey, navigation } = route;
   const detail = route.view === 'detail' ? route : null;
@@ -373,19 +431,20 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   // An agent's binding changes when its conversation starts or restarts, so it only
   // tells apart rows that share a public ID.
   const [selectedRows, holdAgents, holdHandlers] = useSteadyOrder({
-    enabled: desktop, pageKey, rows: selected?.rows ?? [],
+    enabled: wide, pageKey, rows: selected?.rows ?? [],
     idOf: (row) => publicIds.get(row.id) === 1 ? row.id : cards.get(row).binding ?? row.id,
   });
+  const identityOf = (row) => {
+    const { binding, href } = cards.get(row);
+    return bindings.get(binding) === 1 ? binding : href;
+  };
   // The shown group contributes its displayed order, which revealWaiting indexes.
   const waitingAgents = groups.flatMap((group) => (group === selected ? selectedRows : group.rows)
     .filter((row) => row.state === 'waiting' && cards.get(row).href)
-    .map((row) => {
-      const { binding, href } = cards.get(row);
-      return { row, href, group, key: group.key, identity: bindings.get(binding) === 1 ? binding : href };
-    }));
-  const ageOf = (row) => desktop && row.state === 'waiting' ? waitingAge(row, data.now_ms, state.updatedAt, now) : null;
+    .map((row) => ({ row, href: cards.get(row).href, group, key: group.key, identity: identityOf(row) })));
+  const ageOf = (row) => row.state === 'waiting' ? waitingAge(row, data.now_ms, state.updatedAt, now) : null;
   const reportedAt = ({ row, age }) => age ? row.last_hook_at_ms : Infinity;
-  const waitingElsewhere = holdAgents(!desktop ? [] : waitingAgents.filter((agent) => agent.key !== pageKey)
+  const waitingElsewhere = holdAgents(waitingAgents.filter((agent) => agent.key !== pageKey)
     .map((agent) => ({ ...agent, age: ageOf(agent.row) }))
     .sort((a, b) => (reportedAt(a) === reportedAt(b) ? 0 : reportedAt(a) - reportedAt(b))));
   const singleSession = desktop && groups.length > 0 && markers.size === 0
@@ -395,6 +454,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const panel = useRef(null);
   const pinned = useRef(false);
   const main = useRef(null);
+  const settledKeys = useSettledKeys(main, pageKey, () => env.toast('The list just moved. No key was sent.'));
   const launchBanner = useRef(null);
   const showPanel = desktop && groups.length > 0;
   // The pinned chrome above the cards: the Agents bar on phones and split, the
@@ -542,8 +602,8 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       main.current.focus({ preventScroll: true });
       return;
     }
-    // Desktop Next opened an agent in another group: its card takes the focus.
-    if (desktop && detail && pushed && jump?.key === pageKey) {
+    // Next opened an agent in another group beside the list: its card takes the focus.
+    if (wide && detail && pushed && jump?.key === pageKey) {
       const candidate = matchWaiting(jump);
       if (candidate && document.activeElement !== waitingLink(candidate)) revealWaiting(candidate);
       return;
@@ -597,9 +657,9 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     const response = r.data?.response;
     if (r.status === 409 || response?.outcome === 'target_changed') {
       if (isScopedPeer(target.id)) rejectPeer(target.id);
-      env.toast('The agent changed or disappeared. The key was not sent. Refresh Agents and reopen the card before trying again.');
-    } else if (r.ok) env.toast(`${row.title || 'Agent'}: ${responseText(response)}`);
-    else if (r.status !== 401) env.toast(`Key not confirmed: ${describeError(r)} Check the screen before trying again.`);
+      env.toast('The agent changed or disappeared. The key was not sent. Refresh Agents and reopen the card before trying again.', FAILED);
+    } else if (r.ok) env.toast(`${row.title || 'Agent'}: ${doneText(response, `${keyLabel(key)} sent.`)}`, toneOf(response));
+    else if (r.status !== 401) env.toast(`Key not confirmed: ${describeError(r)} Check the screen before trying again.`, FAILED);
     refresh();
   }
 
@@ -623,7 +683,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     return matching.find((agent) => agent.row === jump.row) ?? (matching.length === 1 ? matching[0] : null);
   }
 
-  // Desktop shows the detail beside the list, so going to a waiting agent opens it.
+  // At 720 px and wider the detail is beside the list, so going to a waiting agent opens it.
   // Focus stays on its card, next to its quick keys, and Next can be pressed again.
   function openWaiting(agent) {
     const { href, scoped } = cards.get(agent.row);
@@ -647,16 +707,19 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   }
 
   function nextWaiting(card) {
-    // On desktop the agent on screen is the one the user is leaving.
-    const fromRow = card ?? (desktop && waitingAgents.some((agent) => agent.row === currentRow) ? currentRow : null);
-    const matches = fromRow ? (agent) => agent.row === fromRow
-      : (agent) => agent.identity === previousJump.current;
-    const previous = waitingAgents.findIndex(matches);
-    const ambiguous = !fromRow && previous !== waitingAgents.findLastIndex(matches);
-    const index = ambiguous ? 0 : (previous + 1) % waitingAgents.length;
-    const agent = waitingAgents[index];
+    // Start after the agent being left: the card's own, the one opened on screen, or the
+    // last one Next went to. One that no longer waits keeps its place in the order.
+    const order = groups.flatMap((group) => (group === selected ? selectedRows : group.rows));
+    const onScreen = wide ? currentRow : null;
+    const jumped = order.filter((row) => previousJump.current !== null && identityOf(row) === previousJump.current);
+    const last = jumped.length === 1 ? jumped[0] : null;
+    const waits = (row) => waitingAgents.some((agent) => agent.row === row);
+    const from = card ?? (detail && onScreen) ?? [onScreen, last].find(waits) ?? onScreen ?? last
+      // Nothing was visited yet: start at the top of the group shown.
+      ?? order[order.indexOf(selectedRows[0]) - 1];
+    const agent = waitingAfter(order, waitingAgents, from);
     if (!agent) return;
-    if (desktop) {
+    if (wide) {
       openWaiting(agent);
       return;
     }
@@ -694,7 +757,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
           const occurrence = occurrences.get(cardKey) || 0;
           occurrences.set(cardKey, occurrence + 1);
           return html`<${AgentCard} key=${JSON.stringify([cardKey, occurrence])} row=${row} session=${session} href=${href}
-            identity=${identity} current=${row === currentRow} age=${ageOf(row)} env=${env} onKeys=${sendKey} busy=${!!busyKeys[identity] || peerStatus.has(scoped)}
+            identity=${identity} current=${row === currentRow} desktop=${desktop} age=${ageOf(row)} env=${env} onKeys=${sendKey} busy=${!!busyKeys[identity] || peerStatus.has(scoped)}
             reopenRejected=${peerStatus.has(scoped) ? () => {
               // Unlike Next, opening the card itself moves the focus to the agent.
               listJump.current = null;
@@ -713,7 +776,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       aria-labelledby="tab-groups-title" ref=${panel}>
       <h2 class="group-panel-title" id="tab-groups-title">Tab Groups</h2>
       <div class="group-panel-body">
-        <${GroupLinks} groups=${groups} markers=${markers} pageKey=${pageKey} landmark=${false} badges=${true} />
+        <${GroupLinks} groups=${groups} markers=${markers} pageKey=${pageKey} landmark=${false} />
       </div>
     </nav>` : null}
     ${!desktop ? html`<header class="app-header" id="list-header" ref=${header}>
@@ -740,13 +803,17 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       </div>
     </header>` : null}
     ${env.notice ? html`<${Banner} id="banner-notice" tone="info" actions=${html`<button type="button" class="link-button" onClick=${env.clearNotice}>Dismiss</button>`}>${env.notice}<//>` : null}
-    <main class=${cx('list-main', stale && 'is-stale')} id="main" aria-label="Agent list" tabindex="-1" ref=${main} ...${holdHandlers}>
+    <main class=${cx('list-main', stale && 'is-stale')} id="main" aria-label="Agent list" tabindex="-1" ref=${main} ...${holdHandlers} onClickCapture=${settledKeys}>
       ${stale && state.error ? html`<${Banner} id="list-offline" tone="warn">${freshnessText(state, now)}<//>` : null}
       ${!data && (!state || state.loading) ? html`<p class="empty">Loading agents…</p>` : null}
       ${data && !selected ? html`<p class="empty" id="list-empty">${groupKey === undefined ? 'No agents are running.' : 'No agents in this group.'}</p>` : null}
       ${launch ? html`<${LaunchWait} env=${env} launched=${launch} data=${data} bannerRef=${launchBanner}
         setWaiting=${setWaitingForLaunch} onDone=${endLaunch} />` : null}
-      ${waitingElsewhere.length ? html`<${WaitingElsewhere} agents=${waitingElsewhere} session=${data.session} onOpen=${openWaiting} />` : null}
+      ${waitingElsewhere.length ? html`<${WaitingElsewhere} agents=${waitingElsewhere} session=${data.session}
+        limit=${wide ? 4 : 3} onOpen=${wide ? openWaiting : null} onFollow=${({ row }) => {
+          const { scoped } = cards.get(row);
+          if (peerStatus.has(scoped)) reopenPeer(scoped);
+        }} />` : null}
       ${selected ? renderGroup(selected) : null}
     </main>
     ${picker ? html`<${Sheet} id="sheet-groups" title="Switch group" onClose=${() => setPicker(false)} fallbackFocusRef=${main}>

@@ -46,6 +46,14 @@ test('malformed group routes open Agents home', () => {
   }
 });
 
+test('a card names the tab only when the page has nothing to decide', () => {
+  const agent = (state, run) => ({ id: 'live:dev:7', current_session: true, state, run, ref: { id: 'live:dev:7', kind: 'codex', session_id: 's' } });
+  assert.equal(cardDetail(agent('waiting', 'run-7'), 'local').tab, undefined);
+  assert.equal(cardDetail(agent('busy', 'run-7'), 'local').tab, 'timeline');
+  assert.equal(cardDetail(agent('idle', ''), 'local').tab, 'term');
+  assert.equal(parseHash(detailHash(cardDetail(agent('waiting', 'run-7'), 'local'))).tab, null);
+});
+
 test('peer cards use a scoped selection and a stripped selector allows only stored history', () => {
   const detailId = `peer-detail:v1:${'a'.repeat(64)}`;
   const otherId = `peer-detail:v1:${'b'.repeat(64)}`;

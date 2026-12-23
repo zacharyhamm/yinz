@@ -13,7 +13,8 @@
 // owner keeps its state and submit lock; this module moves focus into the task,
 // keeps it there while a request disables the form, returns it to the opener
 // when the task ends, and cancels on Escape unless a request is in flight.
-import { html, useLayoutEffect, useRef, cx } from './ui.js';
+import { KEYS } from '../api.js';
+import { html, useLayoutEffect, useRef, useState, cx } from './ui.js';
 
 const TOGGLE_ID = 'inspector-toggle';
 const INSPECTOR_ID = 'detail-inspector';
@@ -80,6 +81,111 @@ function focusUsable(element) {
   return document.activeElement === element;
 }
 
+// The column's narrowest width, and the least it leaves the center. app.css clamps
+// the column with the same two numbers, so a narrower window always wins.
+export const INSPECTOR_MIN = 280;
+export const CENTER_MIN = 480;
+const RESIZE_STEP = 16;
+const RESIZE_PAGE = 80;
+
+// The chosen width in px, or null for the default. It outlives the keyed views,
+// and storage keeps it across reloads where the browser allows that.
+let chosenWidth;
+function storedWidth(storage) {
+  if (chosenWidth === undefined) {
+    const value = Number(storage?.get(KEYS.inspectorWidth).value);
+    chosenWidth = Number.isInteger(value) && value >= INSPECTOR_MIN && value <= 10000 ? value : null;
+  }
+  return chosenWidth;
+}
+
+/**
+ * The column's left edge, as a focusable separator: drag it, or use the arrow keys
+ * (Shift for larger steps), Home for the narrowest and End for the widest width.
+ * Double-click or Enter restores the default. The width goes through a constructed
+ * stylesheet because the CSP allows no inline styles.
+ */
+function InspectorResizer({ aside, storage }) {
+  const [size, setSize] = useState({ now: INSPECTOR_MIN, max: INSPECTOR_MIN });
+  const sheet = useRef(null);
+  const drag = useRef(null);
+  const bounds = () => {
+    const { right } = aside.current.getBoundingClientRect();
+    const list = document.querySelector('.desktop-workbench > .list-page').getBoundingClientRect();
+    return { right, max: Math.max(INSPECTOR_MIN, Math.floor(right - list.right - CENTER_MIN)) };
+  };
+  const paint = (width) => sheet.current.replaceSync(width === null ? '' : `.desktop-workbench { --inspector-width: ${width}px; }`);
+  const clamp = (width) => Math.round(Math.max(INSPECTOR_MIN, Math.min(bounds().max, width)));
+  const commit = (width) => {
+    chosenWidth = width;
+    paint(width);
+    if (width === null) storage?.remove(KEYS.inspectorWidth);
+    else storage?.set(KEYS.inspectorWidth, String(width));
+  };
+  useLayoutEffect(() => {
+    sheet.current = new CSSStyleSheet();
+    document.adoptedStyleSheets.push(sheet.current);
+    paint(storedWidth(storage));
+    const measure = () => setSize((value) => {
+      const now = Math.round(aside.current.getBoundingClientRect().width);
+      const { max } = bounds();
+      return value.now === now && value.max === max ? value : { now, max };
+    });
+    const observer = new ResizeObserver(measure);
+    observer.observe(aside.current);
+    observer.observe(aside.current.parentElement);
+    measure();
+    return () => {
+      observer.disconnect();
+      document.adoptedStyleSheets = document.adoptedStyleSheets.filter((candidate) => candidate !== sheet.current);
+    };
+  }, []);
+  function onPointerDown(event) {
+    if (event.button !== 0) return;
+    endDrag(null, true);
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    event.currentTarget.focus({ preventScroll: true, focusVisible: false });
+    const left = aside.current.getBoundingClientRect().left;
+    drag.current = { id: event.pointerId, offset: event.clientX - left, start: chosenWidth, width: null };
+  }
+  function onPointerMove(event) {
+    const current = drag.current;
+    if (current?.id !== event.pointerId) return;
+    if (!event.buttons) {
+      endDrag(event, true); // The release happened where this page could not see it.
+      return;
+    }
+    current.width = clamp(bounds().right - event.clientX + current.offset);
+    paint(current.width);
+  }
+  function endDrag(event, keep) {
+    const current = drag.current;
+    if (!current || (event && current.id !== event.pointerId)) return;
+    drag.current = null;
+    if (current.width === null) return;
+    if (keep) commit(current.width);
+    else paint(current.start);
+  }
+  function onKeyDown(event) {
+    if (event.key === 'Escape' && drag.current) {
+      event.preventDefault();
+      endDrag(null, false);
+      return;
+    }
+    const step = event.shiftKey ? RESIZE_PAGE : RESIZE_STEP;
+    const width = { ArrowLeft: size.now + step, ArrowRight: size.now - step, Home: INSPECTOR_MIN, End: size.max }[event.key];
+    if (event.ctrlKey || event.altKey || event.metaKey || (width === undefined && event.key !== 'Enter')) return;
+    event.preventDefault();
+    commit(width === undefined ? null : clamp(width));
+  }
+  return html`<div class="inspector-resizer" id="inspector-resizer" role="separator" tabindex="0" aria-orientation="vertical"
+    aria-label="Inspector width" aria-controls=${INSPECTOR_ID} aria-valuemin=${INSPECTOR_MIN} aria-valuemax=${size.max} aria-valuenow=${size.now}
+    aria-valuetext=${`${size.now} pixels`} title="Drag to resize. Double-click to reset."
+    onPointerDown=${onPointerDown} onPointerMove=${onPointerMove} onPointerUp=${(event) => endDrag(event, true)}
+    onPointerCancel=${(event) => endDrag(event, false)} onLostPointerCapture=${(event) => endDrag(event, true)} onDblClick=${() => commit(null)} onKeyDown=${onKeyDown}></div>`;
+}
+
 /**
  * `mode` is 'column' or 'drawer'. `focusRequest` is set by user-initiated
  * opens (the toggle and the tab openers): `true` moves focus to the active
@@ -97,7 +203,7 @@ function focusUsable(element) {
  * that opened it, or to `fallbackFocus()`, but only if focus fell to <body> or
  * was still inside the task.
  */
-export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tabs, selected, onSelect, onClick, task = null }) {
+export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tabs, selected, onSelect, onClick, task = null, storage = null }) {
   const aside = useRef(null);
   const region = useRef(null);
   const active = tabs.find((tab) => tab.id === selected) ?? tabs[0];
@@ -253,5 +359,6 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
       </div>
       <div class="inspector-panel" id=${`inspector-panel-${active.id}`} role="tabpanel"
         aria-labelledby=${`inspector-tab-${active.id}`} tabindex="0">${active.render()}</div>` : null}
+    ${shown && !drawer ? html`<${InspectorResizer} aside=${aside} storage=${storage} />` : null}
   </aside>`;
 }

@@ -76,7 +76,8 @@ export function cardDetail(row, servingSession) {
   return {
     id: scoped ? row.detail_id : row.id,
     run: row.run,
-    tab: !bind || (row.run && row.state !== 'waiting') ? 'timeline' : 'term',
+    // A waiting agent's own page picks its view: Timeline can answer some prompts.
+    tab: bind && !row.run ? 'term' : bind && row.state === 'waiting' ? undefined : 'timeline',
     bind,
   };
 }

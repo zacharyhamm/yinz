@@ -10,6 +10,8 @@ export const KEYS = Object.freeze({
   returnHash: 'yinz.web.v1.return',
   notice: 'yinz.web.v1.notice',
   submissionPrefix: 'yinz.web.v1.submission:',
+  inspectorWidth: 'yinz.web.v1.inspector-width',
+  lastStart: 'yinz.web.v1.last-start',
 });
 
 export const QUICK_KEYS = Object.freeze([
