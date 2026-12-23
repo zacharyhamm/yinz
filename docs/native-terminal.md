@@ -295,8 +295,9 @@ the longest ones wrap, between words where possible, and a title is shortened
 only when it does not fit on all the rows. Free columns go to wrapped titles
 first. On each side that has tabs they then widen to fill it. Titles are centred
 in their buttons in both directions. The window moves them between rows for that, as
-with one line on two rows, and the text beside the buttons moves along. Only the
-swap-layout name and its keys stay in their row. Tabs, groups and
+with one line on two rows, and the text beside the buttons moves along. Lines
+that span groups and tabs stay in their rows, and so do the swap-layout name and
+its keys. Tabs, groups and
 the new-tab button have no arrows in the band, and alternate their background
 colours instead. With one row, a tab's name can
 be shortened so that it fits beside the notch. The new-tab button and the
@@ -311,12 +312,19 @@ without a second one, such as a hint, the scroll position or a host name without
 a session name, is centred in that height too. The session name is left out if
 the left side is too narrow for it.
 
+Two lines give way if that makes every tab visible: first the swap layout, which
+goes back to one line and is left out if that does not fit, and then the session
+name. If some tabs would be hidden either way, both stay. A hint never changes
+which of them are shown on two lines.
+
 With several tab groups, the group row takes the band's first row. The tabs take
 the others, so their titles wrap only if the band holds three rows or more. The
 two lines at each end span both, so groups and tabs start and end at the same
-columns. If either row is too short for that, first the swap layout and then the
-names go on one line in the group row. Hints are always in the group row. In a
-band of one row the tab row is below it and is laid out as usual, with arrows.
+columns. If either row is too short for that, or if it makes every tab visible,
+first the swap layout and then the names go on one line in the group row. Once
+every tab is visible, they do the same to make every group visible. Hints are
+always in the group row. In a band of one row the tab row is below it and is laid
+out as usual, with arrows.
 
 Other content in the band's rows is simply hidden behind the notch, such as a
 terminal pane that covers the tab bar or a layout without the builtin tab bar on

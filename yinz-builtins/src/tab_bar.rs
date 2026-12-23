@@ -78,8 +78,8 @@ struct Block {
 /// Some columns of one of a block's lines that have a target of their own.
 #[derive(Clone)]
 struct Link {
-    /// The text rows that take the pointer.
-    rows: Range<usize>,
+    /// The text row of the line.
+    row: usize,
     columns: Range<usize>,
     target: Target,
 }
@@ -101,21 +101,14 @@ impl Block {
         self.cols().max(self.len())
     }
 
-    /// The lines for a strip that has only these of the text rows of two stacked lines. A native
-    /// window can show a line that is alone in its strip between two rows, so its link takes all of
-    /// them.
+    /// The lines for a strip that has only these of the text rows.
     fn part(&self, rows: Range<usize>) -> Self {
-        let alone = !rows.contains(&stacked_rows(self.lines.len()).0);
         let link = self
             .link
             .clone()
-            .filter(|link| rows.contains(&link.rows.start))
+            .filter(|link| rows.contains(&link.row))
             .map(|link| Link {
-                rows: if alone {
-                    0..rows.len()
-                } else {
-                    link.rows.start - rows.start..link.rows.end - rows.start
-                },
+                row: link.row - rows.start,
                 ..link
             });
         let lines = self.lines.iter().take(rows.end).skip(rows.start);
@@ -150,6 +143,8 @@ struct Row {
     hinted: bool,
     /// The width of the names in front of its tiles beside a cutout.
     names: usize,
+    /// Whether it shows every tab or group.
+    whole: bool,
 }
 
 impl Row {
@@ -162,6 +157,7 @@ impl Row {
             cols: 0,
             hinted: false,
             names: 0,
+            whole: false,
         }
     }
 
@@ -401,8 +397,11 @@ impl Spaces {
 
 /// What stands at an end of a strip, beside its tiles and the plus button.
 enum End {
-    /// The names, or the hint or indicator, as far as they fit in the strip's own text rows.
-    Own,
+    /// The names, or the hint or indicator, as far as they fit in the strip's own text rows. Over
+    /// several rows they can be `stacked` in two lines. If not, the session name is left out there.
+    Own {
+        stacked: bool,
+    },
     /// This strip's lines of a block that the groups and the tabs share.
     Shared(Block),
     Nothing,
@@ -410,13 +409,17 @@ enum End {
 
 impl End {
     fn own(&self) -> bool {
-        matches!(self, Self::Own)
+        matches!(self, Self::Own { .. })
+    }
+
+    fn stacked(&self) -> bool {
+        matches!(self, Self::Own { stacked: true })
     }
 
     fn shared(&self) -> Option<&Block> {
         match self {
             Self::Shared(block) => Some(block),
-            Self::Own | Self::Nothing => None,
+            Self::Own { .. } | Self::Nothing => None,
         }
     }
 }
@@ -424,6 +427,8 @@ impl End {
 struct Ends {
     left: End,
     right: End,
+    /// Whether the right end can show the current hint.
+    hint: bool,
 }
 
 /// The tabs or groups to lay out in a row.
@@ -970,12 +975,7 @@ impl TabBar {
         let rows = if group_row {
             self.group_and_tab_rows(cutout_rows, cols, gap)
         } else {
-            let ends = Ends {
-                left: End::Own,
-                right: End::Own,
-            };
-            let row = self.tab_row(0, cutout_rows.max(1), cols, gap, ends);
-            row.into_iter().collect()
+            self.only_tab_row(cutout_rows.max(1), cols, gap)
         };
         for (index, row) in rows.into_iter().enumerate() {
             if index > 0 {
@@ -986,9 +986,64 @@ impl TabBar {
         frame
     }
 
+    /// Lays out the tabs without a group row. Over several text rows, first the two lines of the swap
+    /// layout and then those of the names give way if that shows every tab.
+    fn only_tab_row(&self, height: usize, cols: usize, gap: Option<CutoutColumns>) -> Vec<Row> {
+        let layout = |(names, swap), hint| {
+            let ends = Ends {
+                left: End::Own { stacked: names },
+                right: End::Own { stacked: swap },
+                hint,
+            };
+            Some(vec![self.tab_row(0, height, cols, gap, ends)?])
+        };
+        // What has only one line cannot give way.
+        let names = height > 1 && !self.session_label().is_empty();
+        let swap = self.indicator(height);
+        let swap = swap.is_some_and(|block| block.lines.len() > 1);
+        let stacked = [(true, true), (true, false), (false, true), (false, false)]
+            .into_iter()
+            .filter(|stacked| (stacked.0 || names) && (stacked.1 || swap));
+        self.most_whole(cols, stacked, layout).unwrap_or_default()
+    }
+
+    /// Lays out the rows with the first of these ends that shows every tab and group, or else every
+    /// tab, or else the first that fits. The current hint does not change which one that is, so that
+    /// it does not move the names, or the tabs across the cutout, and back.
+    fn most_whole<T: Copy>(
+        &self,
+        cols: usize,
+        ends: impl IntoIterator<Item = T>,
+        layout: impl Fn(T, bool) -> Option<Vec<Row>>,
+    ) -> Option<Vec<Row>> {
+        let mut best: Option<(usize, T, Vec<Row>)> = None;
+        for ends in ends {
+            let Some(rows) = layout(ends, false) else {
+                continue;
+            };
+            // The tabs are in the last row.
+            let whole = rows.iter().rev().take_while(|row| row.whole).count();
+            // With this many tabs some are always hidden.
+            let last = whole == rows.len() || self.tabs.len() > cols;
+            if best.as_ref().is_none_or(|(most, ..)| whole > *most) {
+                best = Some((whole, ends, rows));
+            }
+            if last {
+                break;
+            }
+        }
+        let (_, ends, rows) = best?;
+        if self.hint.is_some() {
+            layout(ends, true)
+        } else {
+            Some(rows)
+        }
+    }
+
     /// Lays out the groups and the tabs under them. If a cutout crosses both, the names and the swap
-    /// layout with its keys take the ends of both. The swap layout gives way first if one of the two
-    /// is too short, and then the names. What gives way goes on one line beside the groups.
+    /// layout with its keys take the ends of both. The swap layout gives way first, and then the
+    /// names, if one of the two rows is too short or if that shows every tab. What gives way goes on
+    /// one line beside the groups.
     fn group_and_tab_rows(
         &self,
         cutout_rows: usize,
@@ -998,16 +1053,17 @@ impl TabBar {
         // The groups take the first of the cutout's rows, and the tabs the others.
         let height = cutout_rows.saturating_sub(1);
         let tab_gap = gap.filter(|_| height > 0);
-        let layout = |names: Option<&Block>, swap: Option<&Block>| {
+        let layout = |(names, swap): (Option<&Block>, Option<&Block>), hint| {
             let ends = |rows: Range<usize>| {
                 let end = |shared: Option<&Block>| match shared {
                     Some(block) => End::Shared(block.part(rows.clone())),
-                    None if rows.start == 0 => End::Own,
+                    None if rows.start == 0 => End::Own { stacked: false },
                     None => End::Nothing,
                 };
                 Ends {
                     left: end(names),
                     right: end(swap),
+                    hint,
                 }
             };
             let groups = self.group_row(cols, gap, ends(0..1))?;
@@ -1020,23 +1076,29 @@ impl TabBar {
         } else {
             (None, None)
         };
-        // A hint that fits beside the groups replaces the swap layout.
-        let hinted = self
-            .hint(cols, true)
-            .and_then(|_| layout(names.as_ref(), None))
-            .filter(|rows| rows.iter().any(|row| row.hinted));
+        let (names, swap) = (names.as_ref(), swap.as_ref());
+        let neither = (None, None);
         // Without a session name, the host name is beside the groups only. The swap layout also gives
         // way if that leaves more of the host name.
-        let keeps_host = |rows: &Vec<Row>| {
+        let keeps_host = |rows: &[Row]| {
             let host = |rows: &[Row]| rows.first().map_or(0, |groups| groups.names);
             names.is_some()
                 || host(rows) >= self.host_label(self.host_name()).len
-                || layout(None, None).is_none_or(|without| host(rows) >= host(&without))
+                || layout(neither, false).is_none_or(|without| host(rows) >= host(&without))
         };
-        hinted
-            .or_else(|| layout(names.as_ref(), swap.as_ref()).filter(keeps_host))
-            .or_else(|| layout(names.as_ref(), None))
-            .or_else(|| layout(None, None))
+        let without_swap = [Some((names, None)), names.and(Some(neither))];
+        let without_swap = without_swap.into_iter().flatten();
+        // A hint that fits beside the groups replaces the swap layout.
+        self.hint(cols, true)
+            .and_then(|_| self.most_whole(cols, without_swap.clone(), layout))
+            .filter(|rows| rows.iter().any(|row| row.hinted))
+            .or_else(|| {
+                let with_swap = swap.map(|swap| (names, Some(swap)));
+                let ends = with_swap.into_iter().chain(without_swap);
+                self.most_whole(cols, ends, |ends, hint| {
+                    layout(ends, hint).filter(|rows| ends.1.is_none() || keeps_host(rows))
+                })
+            })
             .unwrap_or_default()
     }
 
@@ -1071,7 +1133,7 @@ impl TabBar {
                 frame.output.push_str(&shown.ansi);
                 cursor = part.start + shown.cols;
                 let link = part.block.link.as_ref();
-                if let Some(link) = link.filter(|link| link.rows.contains(&line)) {
+                if let Some(link) = link.filter(|link| link.row == line) {
                     let Range { start, end } = link.columns;
                     frame.regions.push(Region {
                         row: row.index + line,
@@ -1221,7 +1283,7 @@ impl TabBar {
         let usual = active_tile(MIN_NAME_BUDGET).room();
         // Two lines of names go past the cutout only where the host name does so by itself.
         let names = Some(strip.height)
-            .filter(|height| strip.ends.left.own() && *height > 1)
+            .filter(|height| strip.ends.left.stacked() && *height > 1)
             .and_then(|height| self.names(height))
             .filter(|names| {
                 names.cols() <= gap.start || self.host_label(self.host_name()).cols > gap.start
@@ -1282,7 +1344,12 @@ impl TabBar {
 
         // Shorten the active name for the usual controls, but not for a hint, which soon goes.
         let own_status = strip.ends.right.own();
-        let indicator = own_status.then(|| self.indicator(strip.height)).flatten();
+        let lines = if strip.ends.right.stacked() {
+            strip.height
+        } else {
+            1
+        };
+        let indicator = own_status.then(|| self.indicator(lines)).flatten();
         let indicator_width = indicator.as_ref().map_or(0, Block::room);
         let beside_controls = [button_room + indicator_width, button_room]
             .into_iter()
@@ -1312,7 +1379,7 @@ impl TabBar {
         let status = spare.and_then(|spare| {
             let widest = |room| {
                 self.hint(room, true)
-                    .filter(|_| own_status)
+                    .filter(|_| own_status && strip.ends.hint)
                     .map(|hint| (hint.into(), true))
                     .into_iter()
                     .chain(indicator.clone().map(|indicator| (indicator, false)))
@@ -1342,6 +1409,7 @@ impl TabBar {
         let sides = self.sides(strip, &|index| tiles[index].room());
         let visible = self.visible(strip, &tiles, &sides, spaces);
         let visible = self.use_both_sides(strip, &mut tiles, visible, spaces);
+        row.whole = visible.tiles.len() == strip.count;
 
         let (on_left, left, right) = spaces.split(&self.widths(strip, &tiles, &visible));
         if strip.height > 1 {
@@ -1580,6 +1648,7 @@ impl TabBar {
             right: 0,
         };
         let visible = self.visible(strip, &tiles, &sides, spaces);
+        row.whole = visible.tiles.len() == strip.count;
         for (tile, target, _) in self.shown(strip, tiles, visible) {
             row.target(tile.block(), target);
         }
@@ -1790,7 +1859,7 @@ impl TabBar {
         let before = (block.cols() - cols) / 2;
         let below = stacked_rows(height).1;
         block.link = link.map(|(Range { start, end }, target)| Link {
-            rows: below..below + 1,
+            row: below,
             columns: before + start..before + end,
             target,
         });
@@ -2058,6 +2127,9 @@ impl TabBar {
             }
             let mut keys = component_keys(&keys, 0, dim);
             if height > 1 {
+                // Text components leave their style on, and the next row can start with a name that
+                // does not set all of its own.
+                keys.ansi.push_str("\x1b[0m");
                 return Some(stack(keys, layout, height, self.background()));
             }
             keys.add(layout);

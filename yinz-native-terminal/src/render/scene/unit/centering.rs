@@ -157,6 +157,35 @@ fn groups_above_tabs_are_centred_in_their_own_row() {
     assert_eq!(centering.at(1, 0), 12);
 }
 
+/// The names and the swap layout with its keys have a line above the middle and one below it.
+#[test]
+fn two_lines_beside_groups_and_tabs_are_centred_in_both() {
+    for (rows, above, below) in [(2, 0, 1), (3, 0, 2), (4, 1, 2), (5, 1, 3)] {
+        let state = Painter::state(rows, 32, |painter| {
+            painter.text(above, 1, "host");
+            painter.text(below, 0, "(name)");
+            button(painter, 0, 8, false, &["work"]);
+            // The tabs are all on the right, so the names have more blank columns beside them.
+            let tab: Vec<_> = (1..rows)
+                .map(|row| if row == 1 { " tab " } else { "     " })
+                .collect();
+            button(painter, 1, 16, false, &tab);
+            button(painter, 0, 16, false, &["play "]);
+            painter.text(above, 24, "keys");
+            button(painter, below, 23, false, &[" base "]);
+        });
+        let centering = Centering::of(&state, &places(rows, CELL, (4, 4)), TEXT);
+        let moves = [(above, 1), (below, 0), (above, 24), (below, 24)];
+        let moves = moves.map(|(row, col)| centering.at(row, col));
+        // With two rows, each line is in line with the titles of one.
+        let expected = if rows == 2 { [-2, 2, -2, 2] } else { [0; 4] };
+        assert_eq!(moves, expected, "{rows} rows");
+        assert_eq!([8, 16].map(|col| centering.at(0, col)), [-2; 2]);
+        let tabs = rows as i32 - 1;
+        assert_eq!(centering.at(1, 17), (tabs - 1) * 10 + 2, "{rows} rows");
+    }
+}
+
 #[test]
 fn other_panes_and_rows_without_a_slot_do_not_move() {
     let pane = |x, cols| PaneRect {

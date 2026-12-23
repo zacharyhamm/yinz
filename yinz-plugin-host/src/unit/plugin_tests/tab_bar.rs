@@ -18,7 +18,8 @@ use yinz_plugin_sdk::{
 use yinz_terminal::panes::terminal_character::TerminalCharacter;
 use yinz_types::{
     data::{
-        ClientId, Event, EventType, InputMode, ModeInfo, Mouse, PluginCommand, StyledText, TabInfo,
+        ClientId, Event, EventType, InputMode, KeybindsVec, ModeInfo, Mouse, PluginCommand,
+        StyledText, TabInfo,
     },
     input::{actions::Action, options::PaneFrameStyle},
     internal_ids::TabPosition,
@@ -703,21 +704,22 @@ fn tab_bar_rust_plugin_matches_recorded_startup_duplicates_and_cached_keybinds()
     );
 }
 
+fn swap_keybinds() -> KeybindsVec {
+    let keys = [
+        ('[', Action::PreviousSwapLayout),
+        (']', Action::NextSwapLayout),
+    ]
+    .map(|(key, action)| {
+        let key = KeyWithModifier::new(BareKey::Char(key)).with_alt_modifier();
+        (key, vec![action])
+    });
+    vec![(InputMode::Normal, keys.to_vec())]
+}
+
 #[test]
 fn cutout_keeps_unicode_tiles_out_of_the_gap_in_every_row() {
     let mut bar = start("界");
-    let keybinds = vec![(
-        InputMode::Normal,
-        [
-            ('[', Action::PreviousSwapLayout),
-            (']', Action::NextSwapLayout),
-        ]
-        .map(|(key, action)| {
-            let key = KeyWithModifier::new(BareKey::Char(key)).with_alt_modifier();
-            (key, vec![action])
-        })
-        .to_vec(),
-    )];
+    let keybinds = swap_keybinds();
     // With a session name and a swap layout, the ends have two lines beside several rows.
     for (simple, ends) in [(true, false), (true, true), (false, false), (false, true)] {
         for (groups, rows, height) in [
@@ -773,6 +775,46 @@ fn cutout_keeps_unicode_tiles_out_of_the_gap_in_every_row() {
                     "{rows}x{cols}: {frame:?}"
                 );
             }
+        }
+    }
+    bar.verify().unwrap();
+}
+
+/// The keys of a swap layout can end the row above the one that starts with the host name.
+#[test]
+fn cutout_swap_layout_keys_leave_the_host_name_its_style() {
+    let mut bar = start("zeus");
+    for height in 2..=5 {
+        for dimmed in [None, Some(true)] {
+            let mut mode = ModeInfo {
+                keybinds: swap_keybinds(),
+                session_dimmed: dimmed,
+                ..Default::default()
+            };
+            mode.top_cutout = Some(yinz_types::data::CutoutColumns {
+                start: 40,
+                end: 56,
+                rows: height,
+            });
+            bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
+            let [without, with] = [None, Some("base".to_owned())].map(|layout| {
+                let mut tabs = tabs(&["A"], 0);
+                tabs[0].active_swap_layout_name.clone_from(&layout);
+                bar.update(CLIENT, Event::TabUpdate(tabs)).unwrap();
+                let done = bar.render(CLIENT, height, 100).unwrap();
+                let Ok(v1::Value::Frame(frame)) = done.value else {
+                    panic!("missing frame: {done:?}")
+                };
+                let drawn = cells(&frame, height, 100, &mode);
+                let text = |row: &[TerminalCharacter]| -> String {
+                    row.iter().map(|cell| cell.character).collect()
+                };
+                let has_keys = drawn.iter().any(|row| text(row).contains("Alt <[]>"));
+                assert_eq!(has_keys, layout.is_some(), "{frame:?}");
+                let host = drawn.iter().find(|row| text(row).starts_with(" zeus "));
+                vec![host.unwrap()[..6].to_vec()]
+            });
+            assert_same_cells(&without, &with, "the host name keeps its style");
         }
     }
     bar.verify().unwrap();

@@ -2359,11 +2359,16 @@ fn cutout_titles_are_centered_to_the_column() {
     assert!(wrapped);
 }
 
-/// The window moves the breadcrumb to the middle with the titles of the tabs if it is the only line
-/// beside them, so half of it can be in the row above the one that has its text.
+/// The window keeps the two lines of the names in their rows, also beside groups and tabs.
 #[test]
-fn cutout_breadcrumb_is_clickable_in_every_row_beside_the_tabs() {
-    for (height, groups, clickable) in [(1, false, 0..1), (2, true, 1..2), (3, true, 1..3)] {
+fn cutout_breadcrumb_is_clickable_in_the_row_of_its_text() {
+    for (height, groups, clickable) in [
+        (1, false, 0),
+        (2, true, 1),
+        (3, true, 2),
+        (4, true, 2),
+        (5, true, 3),
+    ] {
         let mut bar = Bar::new();
         let mut info = nested(mode(true));
         info.top_cutout = tall_cutout(60, 76, height).top_cutout;
@@ -2373,11 +2378,11 @@ fn cutout_breadcrumb_is_clickable_in_every_row_beside_the_tabs() {
             grouped(tab(1, "other", false), u32::from(groups), "play"),
         ]);
         let rows = bar.render(height, 140);
-        let shown = rows.iter().filter(|row| row.contains("(parent"));
-        assert_eq!(shown.count(), 1);
+        let shown = (0..height).filter(|row| rows[*row].contains("(parent"));
+        assert_eq!(shown.collect::<Vec<_>>(), [clickable]);
         let column = bar.at(Target::HostSession).1.start + 1;
         for row in 0..height {
-            if clickable.contains(&row) {
+            if row == clickable {
                 bar.click((row, column), PluginCommand::FocusHostSession);
             } else {
                 bar.click_does_nothing((row, column));
@@ -2650,7 +2655,7 @@ fn cutout_rows_keep_a_line_without_a_second_one_in_the_middle() {
 
 #[test]
 fn cutout_rows_give_up_the_session_name_before_the_active_name() {
-    let mut seen = vec![];
+    let (mut seen, mut whole) = (vec![], vec![]);
     for columns in 20..=130 {
         let gap = columns / 2 - 5;
         let info = tall_cutout(gap, gap + 10, 2);
@@ -2666,9 +2671,174 @@ fn cutout_rows_give_up_the_session_name_before_the_active_name() {
         }
         if seen.last() != Some(&(host, session)) {
             seen.push((host, session));
+            whole.push(shows_all(&bar, &rows, 2));
         }
     }
-    assert_eq!(seen, [(false, false), (true, false), (true, true)]);
+    // Where the plus button first fits beside both names, it would hide a tab, so the session name
+    // goes once more.
+    let (none, host, both) = ((false, false), (true, false), (true, true));
+    assert_eq!(seen, [none, host, both, host, both]);
+    assert_eq!(whole, [false, false, true, true, true]);
+}
+
+/// Whether a bar has this many tabs and no marker for a hidden tab or group.
+fn shows_all(bar: &Bar, rows: &[String], tabs: usize) -> bool {
+    (0..tabs).all(|index| bar.drawn(Target::Tab(index))) && !rows.concat().contains(['←', '→'])
+}
+
+/// Tabs with these names, the first of them active and with a swap layout.
+fn named_tabs(names: &[&str], layout: &str) -> Vec<TabInfo> {
+    let mut tabs: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| grouped(tab(index, name, index == 0), 0, "work"))
+        .collect();
+    tabs[0].active_swap_layout_name = Some(layout.into());
+    tabs
+}
+
+#[test]
+fn cutout_rows_leave_out_a_session_name_that_hides_tabs() {
+    let session = "s".repeat(52);
+    let mut bar = bar_with_ends("fedora", &session, "vertical", &tall_cutout(59, 81, 2));
+    let names = [
+        "database", "frontend", "worklogs", "releases", "payments", "settings", "monitors",
+        "scratch1",
+    ];
+    bar.tabs(&named_tabs(&names, "vertical"));
+    let rows = bar.render(2, 140);
+    assert!(shows_all(&bar, &rows, names.len()), "{rows:?}");
+    assert!(!rows.concat().contains("sss"), "{rows:?}");
+    columns_of(&rows[0], "Alt <[]>");
+    columns_of(&rows[1], "VERTICAL");
+    // A hint takes room from the tabs for a while, but does not move them past the cutout.
+    let start = bar.start(Target::Tab(0));
+    bar.hint(40, &"h".repeat(40));
+    let hinted = bar.render(2, 140);
+    assert!(hinted.concat().contains("hhh"), "{hinted:?}");
+    assert!(!hinted.concat().contains("sss"), "{hinted:?}");
+    assert!(!shows_all(&bar, &hinted, names.len()), "{hinted:?}");
+    assert_eq!(bar.start(Target::Tab(0)), start);
+    assert!(bar.timer());
+    assert_eq!(bar.render(2, 140), rows);
+    // The name stays if some tabs are hidden without it too.
+    bar.tabs(&named_tabs(&names.repeat(4), "vertical"));
+    let rows = bar.render(2, 140);
+    assert!(rows[1].contains(&session), "{rows:?}");
+}
+
+#[test]
+fn cutout_rows_leave_out_a_swap_layout_that_hides_tabs() {
+    let mut bar = bar_with_ends("zeus", "yz", "vertical", &tall_cutout(19, 34, 2));
+    bar.tabs(&named_tabs(&["payments", "zsh", "vim"], "vertical"));
+    let rows = bar.render(2, 56);
+    assert!(shows_all(&bar, &rows, 3), "{rows:?}");
+    assert!(!rows.concat().contains("VERTICAL"), "{rows:?}");
+    // The names are narrow enough to stay.
+    columns_of(&rows[0], "zeus");
+    columns_of(&rows[1], "(yz)");
+}
+
+#[test]
+fn cutout_names_and_swap_layout_hide_no_tabs_or_groups_that_fit_without_them() {
+    // The names and the swap layout go to the group row if the tabs need both ends.
+    let mut bar = bar_with_ends(
+        "zacharys-macbook-air",
+        "yinz",
+        "vertical",
+        &tall_cutout(46, 70, 3),
+    );
+    let names = ["editor main", "server logs", "tests", "database", "release"];
+    let with_groups = |names: &[&str], groups: &[&str]| {
+        let mut tabs = named_tabs(names, "vertical");
+        for (index, name) in groups.iter().enumerate() {
+            let tab = tab(tabs.len(), "elsewhere", false);
+            tabs.push(grouped(tab, index as u32 + 1, name));
+        }
+        tabs
+    };
+    // How many tabs there are when each of them has gone.
+    let mut seen = vec![];
+    for count in 1..=names.len() * 3 {
+        let names = names.repeat(3);
+        bar.tabs(&with_groups(&names[..count], &["play"]));
+        let rows = bar.render(3, 116);
+        let below = rows[1..].concat();
+        let ends = (below.contains("(yinz)"), below.contains("VERTICAL"));
+        let whole = shows_all(&bar, &rows, count);
+        assert!(whole || ends == (true, true), "{count}: {rows:?}");
+        if seen.last() != Some(&(whole, ends)) {
+            seen.push((whole, ends));
+        }
+    }
+    let (both, only_names, neither) = ((true, true), (true, false), (false, false));
+    assert_eq!(
+        seen,
+        [
+            (true, both),
+            (true, only_names),
+            (true, neither),
+            // Some are hidden either way.
+            (false, both)
+        ]
+    );
+
+    // A long session name can hide groups only.
+    let session = "s".repeat(24);
+    let mut bar = bar_with_ends(
+        "zacharys-macbook-air",
+        &session,
+        "base",
+        &tall_cutout(37, 55, 2),
+    );
+    let mut tabs = with_groups(&["payments"], &["play", "ops", "long group name"]);
+    tabs[0].active_swap_layout_name = None;
+    bar.tabs(&tabs);
+    let rows = bar.render(2, 82);
+    assert!(shows_all(&bar, &rows, 1), "{rows:?}");
+    assert!(!rows.concat().contains("sss"), "{rows:?}");
+}
+
+/// The bar without a session name shows how many tabs fit.
+#[test]
+fn cutout_session_name_hides_no_tabs_that_fit_without_it() {
+    let names = ["zsh", "api server", "payments", "a longer tab title"];
+    for groups in [false, true] {
+        let mut left_out = 0;
+        for columns in (50..=130).step_by(2) {
+            for (height, length) in [(2, 5), (2, 30), (3, 12), (4, 30)] {
+                let gap = columns / 2 - 8;
+                let mut info = tall_cutout(gap, gap + 14, height);
+                let session = "s".repeat(length);
+                let mut bar = bar_with_ends("fedora", &session, "base", &info);
+                let mut tabs = named_tabs(&names, "base");
+                if groups {
+                    tabs.push(grouped(tab(names.len(), "elsewhere", false), 1, "play"));
+                }
+                bar.tabs(&tabs);
+                let tabs_whole = |bar: &mut Bar| {
+                    let rows = bar.render(height, columns);
+                    let tab_rows = &rows[usize::from(groups)..];
+                    (shows_all(bar, tab_rows, names.len()), rows)
+                };
+                let (whole, rows) = tabs_whole(&mut bar);
+                info.style.hide_session_name = true;
+                info.session_name = Some(SessionName::from(session.as_str()));
+                bar.mode(&info);
+                let (fits, without) = tabs_whole(&mut bar);
+                assert!(whole || !fits, "{columns}: {rows:?} {without:?}");
+                let stacked = |rows: &[String]| rows[1..].concat().contains(&session);
+                left_out += usize::from(whole && !stacked(&rows));
+                // Nor does a hint move the names.
+                info.style.hide_session_name = false;
+                bar.mode(&info);
+                bar.hint(20, &"h".repeat(20));
+                let hinted = bar.render(height, columns);
+                assert_eq!(stacked(&hinted), stacked(&rows), "{hinted:?} {rows:?}");
+            }
+        }
+        assert!(left_out > 0);
+    }
 }
 
 #[test]

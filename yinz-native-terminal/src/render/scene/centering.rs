@@ -83,34 +83,65 @@ impl Centering {
             .collect();
         strips.sort_by_key(|(rows, pane)| (*rows.start(), *rows.end(), *pane));
         strips.dedup();
-        for (strip, pane) in strips {
-            let beside = |col: usize| {
-                pane_at(state, *strip.start(), col) == Some(pane)
-                    && !buttons
-                        .iter()
-                        .any(|button| button.rows == strip && button.cols.contains(&col))
-            };
-            let mut col = 0;
-            while col < size.cols {
-                let end = (col..size.cols)
-                    .find(|col| !beside(*col))
-                    .unwrap_or(size.cols);
-                let cols = col..end;
-                // A lower button keeps its row, and so does the text next to it. The text also must
-                // not run into a pane that covers a row below it.
-                let stays = strip.clone().any(|row| {
-                    cols.clone().any(|col| {
-                        state.screen().cell(row, col).button().is_some()
-                            || pane_at(state, row, col) != Some(pane)
-                    })
-                });
-                if !stays {
-                    centering.center(state, &rows, text, &strip, &cols, None);
+        let beside = |(strip, pane): &(RangeInclusive<usize>, PanePart), col: usize| {
+            pane_at(state, *strip.start(), col) == Some(*pane)
+                && !buttons
+                    .iter()
+                    .any(|button| button.rows == *strip && button.cols.contains(&col))
+        };
+        // A lower button keeps its row, and so does the text next to it. The text also must not run
+        // into a pane that covers a row below it.
+        let stays = |rows: &RangeInclusive<usize>, cols: &Range<usize>, pane| {
+            rows.clone().any(|row| {
+                cols.clone().any(|col| {
+                    state.screen().cell(row, col).button().is_some()
+                        || pane_at(state, row, col) != Some(pane)
+                })
+            })
+        };
+        for strip in &strips {
+            let (rows_of_strip, pane) = strip;
+            for cols in runs(size.cols, |col| beside(strip, col)) {
+                if !stays(rows_of_strip, &cols, *pane) {
+                    centering.center(state, &rows, text, rows_of_strip, &cols, None);
                 }
-                col = end + 1;
+            }
+        }
+
+        // Two lines can span the groups and the tabs below them, such as the names. They are laid out
+        // around the middle of both, so they do not follow the titles of either. If each has a row
+        // of titles beside it, both are in line with those already.
+        for lower in &strips {
+            let (below, pane) = lower;
+            let upper = strips
+                .iter()
+                .find(|(above, other)| other == pane && above.end() + 1 == *below.start());
+            let Some(upper) = upper.filter(|_| below.start() < below.end()) else {
+                continue;
+            };
+            let both = *upper.0.start()..=*below.end();
+            for cols in runs(size.cols, |col| beside(upper, col) && beside(lower, col)) {
+                let spans = below
+                    .clone()
+                    .any(|row| cols.clone().any(|col| has_glyph(state, row, col)));
+                if !spans {
+                    continue;
+                }
+                centering.stay(&both, &cols);
+                if !stays(&both, &cols, *pane) {
+                    centering.center(state, &rows, text, &both, &cols, None);
+                }
             }
         }
         centering
+    }
+
+    /// Leaves the text of these cells in its rows.
+    fn stay(&mut self, rows: &RangeInclusive<usize>, cols: &Range<usize>) {
+        for row in rows.clone() {
+            let start = (row - self.first) * self.cols;
+            self.moves[start + cols.start..start + cols.end].fill(0);
+        }
     }
 
     /// Moves the lines in these cells to the middle of the rows, as far as nothing of their letters
@@ -212,6 +243,18 @@ impl Centering {
             .min_by_key(|(_, slot)| (slot.start - y).max(y - slot.end + 1).max(0))
             .map_or(row, |(row, _)| row)
     }
+}
+
+/// The longest ranges of columns that are all `inside`.
+fn runs(cols: usize, inside: impl Fn(usize) -> bool) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for col in (0..cols).filter(|col| inside(*col)) {
+        match runs.last_mut() {
+            Some(run) if run.end == col => run.end += 1,
+            _ => runs.push(col..col + 1),
+        }
+    }
+    runs
 }
 
 /// The topmost pane at a cell. Until the session says where its panes are, the whole grid is the
