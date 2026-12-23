@@ -462,6 +462,8 @@ enum Status {
     /// The swap layout as it is without a scroll position and in the usual input mode. What is chosen
     /// with it does not change with those.
     Steady,
+    /// The widest swap layout in the displayed group, with the current keys.
+    Widest,
     /// The current indicator.
     Indicator,
     /// The current hint, or else the indicator.
@@ -1058,7 +1060,9 @@ impl TabBar {
         // In a single row nothing gives way here, and the scroll position never does. A swap layout
         // without keys does, although it has only one line.
         let names = height > 1 && !self.session_label().is_empty();
-        let swap = height > 1 && self.swap_layout_name(self.scroll).is_some();
+        let swap = height > 1
+            && !self.shows_scroll()
+            && self.widest_swap_layout_name(self.scroll).is_some();
         let stacked = [(true, true), (true, false), (false, true), (false, false)]
             .into_iter()
             .filter(|stacked| (stacked.0 || names) && (stacked.1 || swap));
@@ -1380,7 +1384,7 @@ impl TabBar {
             return None;
         }
         let right = cols.checked_sub(gap.end + self.button(strip, strip.count).cols())?;
-        let status = if strip.ends.right.own() {
+        let (status, reserved) = if strip.ends.right.own() {
             let budget = if strip.count > 1 {
                 right.saturating_sub(MIN_TAB_WIDTH)
             } else {
@@ -1391,16 +1395,17 @@ impl TabBar {
                 .flatten()
                 .filter(|hint| hint.room() <= budget);
             row.hinted = hint.is_some();
-            hint.map(Block::from).or_else(|| {
-                (strip.height == 1 || strip.ends.right.stacked())
-                    .then(|| self.indicator(strip.height, strip.ends.status))
-                    .flatten()
-                    .filter(|status| status.room() <= right)
-            })
+            if let Some(hint) = hint {
+                (Some(Block::from(hint)), 0)
+            } else if strip.height == 1 || strip.ends.right.stacked() {
+                self.notch_indicator(strip.height, right)
+            } else {
+                (None, 0)
+            }
         } else {
-            strip.ends.right.shared().cloned()
+            (strip.ends.right.shared().cloned(), 0)
         };
-        let right = right.checked_sub(status.as_ref().map_or(0, Block::cols))?;
+        let right = right.checked_sub(reserved.max(status.as_ref().map_or(0, Block::cols)))?;
         if strip.ends.right.shared().is_some() && strip.count > 1 && right < MIN_TAB_WIDTH {
             return None;
         }
@@ -1433,7 +1438,8 @@ impl TabBar {
         let place = range.end + usize::from(range.end < strip.count);
         row.place(self.button(strip, place), Some(strip.plus), gap.end + right);
         if let Some(status) = status {
-            row.push(status, None);
+            let start = cols - status.cols();
+            row.place(status, None, start);
         }
         Some(row)
     }
@@ -2239,7 +2245,13 @@ impl TabBar {
             TabWidth::Button(cols) => {
                 let mut budget = cols - 2;
                 let shortest = room(&name).min(SHORTEST_NAME);
-                clients = clients.filter(|slots| slots.len() + 2 + shortest <= budget);
+                let compact = match (tab.is_sync_panes_active, bell) {
+                    (true, "") => " SYNC",
+                    (true, _) => " S[!]",
+                    _ => bell,
+                };
+                clients =
+                    clients.filter(|slots| slots.len() + 2 + shortest + compact.len() <= budget);
                 if let Some(slots) = &clients {
                     budget -= slots.len() + 2;
                 }
@@ -2248,15 +2260,11 @@ impl TabBar {
                     wrap(&name, &flags, budget, height, shortest)
                 } else if height > 1 {
                     let (mut lines, shown) = wrap(&name, "", budget, height - 1, shortest);
-                    lines.push(ellipsize(flags.trim_start(), budget));
+                    let state = ellipsize(state.trim_start(), budget - bell.len());
+                    lines.push(state + bell);
                     (lines, shown)
                 } else {
-                    let flags = if shortest + bell.len() <= budget {
-                        bell
-                    } else {
-                        ""
-                    };
-                    wrap(&name, flags, budget, height, shortest)
+                    wrap(&name, compact, budget, height, shortest)
                 }
             },
         };
@@ -2366,6 +2374,34 @@ impl TabBar {
         Some(line)
     }
 
+    fn shows_scroll(&self) -> bool {
+        self.scroll.is_some()
+            && self
+                .tabs
+                .iter()
+                .any(|tab| self.swap_layout_name(tab, self.scroll).is_none())
+    }
+
+    /// Keep the plus button in place even when the focused tab has no layout.
+    fn notch_indicator(&self, height: usize, right: usize) -> (Option<Block>, usize) {
+        let widest = self.indicator(height, Status::Widest);
+        let scroll = self
+            .scroll
+            .filter(|_| self.shows_scroll())
+            .map(|position| self.scroll_indicator(position));
+        let reserved = widest
+            .iter()
+            .chain(&scroll)
+            .filter(|block| block.room() <= right)
+            .map(Block::cols)
+            .max()
+            .unwrap_or(0);
+        let status = self
+            .indicator(height, Status::Indicator)
+            .filter(|block| block.room() <= right && block.cols() <= reserved);
+        (status, reserved)
+    }
+
     /// The swap layout and its keys, or the active pane's scroll position. Over several text rows, the
     /// keys are above the layout.
     fn indicator(&self, height: usize, status: Status) -> Option<Block> {
@@ -2373,7 +2409,12 @@ impl TabBar {
         let scroll = self.scroll.filter(|_| !steady);
         let tab = &self.tabs[self.active];
         let dim = dimmed(&self.mode);
-        if let Some(name) = self.swap_layout_name(scroll) {
+        let name = if steady || status == Status::Widest {
+            self.widest_swap_layout_name(scroll)
+        } else {
+            self.swap_layout_name(tab, scroll)
+        };
+        if let Some(name) = name {
             let keys = if steady {
                 self.steady_swap_keys()
             } else {
@@ -2402,19 +2443,28 @@ impl TabBar {
             keys.add(layout);
             return Some(keys.into());
         }
-        let (position, length) = scroll?;
+        scroll.map(|position| self.scroll_indicator(position))
+    }
+
+    fn scroll_indicator(&self, (position, length): (usize, usize)) -> Block {
         let position = self.label(
             &format!("[ SCROLL {position}/{length} ]"),
             self.mode.style.colors.text_unselected.base,
             self.background(),
         );
-        Some(position.into())
+        position.into()
     }
 
-    /// The active tab's swap layout, unless this scroll position is shown instead.
-    fn swap_layout_name(&self, scroll: Option<(usize, usize)>) -> Option<String> {
-        self.tabs[self.active]
-            .active_swap_layout_name
+    fn widest_swap_layout_name(&self, scroll: Option<(usize, usize)>) -> Option<String> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| self.swap_layout_name(tab, scroll))
+            .max_by_key(|name| room(name))
+    }
+
+    /// The tab's swap layout, unless this scroll position is shown instead.
+    fn swap_layout_name(&self, tab: &TabInfo, scroll: Option<(usize, usize)>) -> Option<String> {
+        tab.active_swap_layout_name
             .as_ref()
             .filter(|_| !self.hide_swap_layout)
             .map(|name| strip_control_characters(name).to_uppercase())

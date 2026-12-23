@@ -1970,6 +1970,107 @@ fn cutout_allocates_buttons_before_titles_and_selection() {
 }
 
 #[test]
+fn cutout_reserves_the_same_layout_space_across_focus_changes() {
+    for (height, columns) in [(1, 80), (1, 84), (2, 84)] {
+        let mut bar = Bar::new();
+        bar.mode(&tall_cutout(36, 50, height));
+        let mut tabs = eight_tabs();
+        tabs.truncate(4);
+        tabs[0].active_swap_layout_name = Some("base".into());
+        tabs[1].active_swap_layout_name = Some("vertical".into());
+        let mut original = None;
+        for active in 0..3 {
+            for (index, tab) in tabs.iter_mut().enumerate() {
+                tab.active = index == active;
+            }
+            bar.tabs(&tabs);
+            let rows = bar.render(height, columns);
+            let text = rows.concat();
+            assert_eq!(text.contains("BASE"), active == 0);
+            assert_eq!(text.contains("VERTICAL"), active == 1);
+            let regions = original.get_or_insert_with(|| bar.regions().to_vec());
+            assert_eq!(bar.regions(), regions.as_slice(), "{rows:?}");
+            if columns == 80 {
+                assert!(text.contains("+1 →"));
+                bar.click((0, 63), switch(4));
+                bar.click((0, 67), NEW_TAB);
+            } else {
+                bar.click((0, 67), switch(4));
+            }
+        }
+    }
+}
+
+#[test]
+fn cutout_keeps_targets_with_scroll_or_shared_layout_keys() {
+    for height in [1, 3] {
+        let mut bar = Bar::new();
+        bar.mode(&tall_cutout(50, 70, height));
+        let mut tabs = grouped_tabs_with_layout();
+        let layout = if height == 1 {
+            "VERTICAL"
+        } else {
+            "VERTICAL-SPLIT"
+        };
+        tabs[1].active_swap_layout_name = Some(layout.into());
+        if height == 1 {
+            bar.event(Event::ActivePaneScroll(Some((2, 20))));
+        } else {
+            bar.event(Event::InitialKeybinds(swap_keybinds()));
+        }
+        bar.tabs(&tabs);
+        let rows = bar.render(height, 140);
+        assert!(rows
+            .concat()
+            .contains(if height == 1 { "SCROLL" } else { "BASE" }));
+        let expected = tab_regions(&bar);
+        tabs[0].active = false;
+        tabs[1].active = true;
+        bar.tabs(&tabs);
+        let rows = bar.render(height, 140);
+        assert!(rows.concat().contains(layout));
+        assert_eq!(tab_regions(&bar), expected);
+    }
+}
+
+#[test]
+fn cutout_narrow_button_shows_sync_on_return() {
+    let mut bar = Bar::new();
+    bar.mode(&cutout(30, 46));
+    let mut tabs = eight_tabs();
+    tabs[0].name = "server".into();
+    tabs[0].is_sync_panes_active = true;
+    for active in [0, 1, 0] {
+        tabs[0].active = active == 0;
+        tabs[1].active = active == 1;
+        bar.tabs(&tabs[..4]);
+        let rows = bar.render(1, 70);
+        assert_eq!(title(&bar, &rows, 0), ["se… SYNC"]);
+        assert_eq!(bar.at(Target::Tab(0)).1, 10..20);
+    }
+}
+
+#[test]
+fn cutout_narrow_button_keeps_pending_bell_after_flash() {
+    let mut bar = Bar::new();
+    bar.mode(&tall_cutout(26, 44, 2));
+    let mut tabs = eight_tabs();
+    tabs[0] = tab(0, "build", false);
+    tabs[0].is_fullscreen_active = true;
+    tabs[0].has_bell_notification = true;
+    tabs[1].active = true;
+    for flashing in [true, false] {
+        tabs[0].is_flashing_bell = flashing;
+        bar.tabs(&tabs[..4]);
+        let rows = bar.render(2, 70);
+        let lines = title(&bar, &rows, 0);
+        assert_eq!(lines[0], "build");
+        assert!(lines[1].ends_with("[!]"), "{rows:?}");
+        assert_eq!(bar.at(Target::Tab(0)).1, 6..16);
+    }
+}
+
+#[test]
 fn cutout_overflow_follows_focus_across_separate_bars() {
     let mut history = Vec::new();
     // The first and last bars each have one marker. In the middle both sides have
