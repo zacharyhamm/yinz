@@ -304,9 +304,8 @@ impl World {
                 // What the pane shows when the Enter reaches it.
                 let mut later = self.server.clone();
                 later.finish();
-                for pane in 0..3 {
-                    let text = later.programs[pane].text.clone();
-                    self.submitted.push((self.sent, pane, text));
+                for (pane, program) in later.programs.into_iter().enumerate() {
+                    self.submitted.push((self.sent, pane, program.text));
                 }
             },
             _ => {},
