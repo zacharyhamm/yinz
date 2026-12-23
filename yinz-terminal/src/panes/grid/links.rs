@@ -1,0 +1,259 @@
+//! Links for the URLs in a grid's text.
+//!
+//! They are read from the rows about to be rendered, never from the order in which the text was
+//! printed. An application may repaint only the cells that changed, move rows or place them with
+//! the cursor, and a link always has to open the URL the pane shows.
+
+use super::Grid;
+use crate::panes::link_handler::LinkHandler;
+use crate::panes::terminal_character::{LinkAnchor, RcCharacterStyles, TerminalCharacter};
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+
+/// The longest URL that becomes a link, and the most text read on either side of the viewport for
+/// a wrapped line that continues there. Explicit OSC 8 links are not limited by it.
+const MAX_URL_CELLS: usize = 8 * 1024;
+/// Parentheses open at once in a URL. Text full of them would be read again from each one.
+const MAX_OPEN_PARENTHESES: usize = 8;
+const URL_SCHEMES: [&str; 4] = ["https://", "http://", "ftp://", "mailto:"];
+
+fn ends_url(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '"' | '\'' | '`' | '<' | '>' | '{' | '}' | '“' | '”' | '⏎'
+        )
+        // Box drawing and block elements: the borders of tables and panels.
+        || ('\u{2500}'..='\u{259f}').contains(&c)
+}
+
+/// The scheme that starts at the beginning of `text`.
+fn scheme_at(text: impl Iterator<Item = char> + Clone) -> Option<&'static str> {
+    URL_SCHEMES.into_iter().find(|scheme| {
+        let mut text = text.clone();
+        scheme
+            .chars()
+            .all(|c| text.next().is_some_and(|t| t.eq_ignore_ascii_case(&c)))
+    })
+}
+
+/// Where the URL whose scheme ends at `from` ends, without the punctuation of the text around it.
+fn url_end(text: &[char], from: usize) -> usize {
+    let mut end = from;
+    let mut open_parentheses = Vec::new();
+    // Brackets belong to a URL only around an IPv6 host.
+    let mut in_ipv6_host = false;
+    for (at, c) in text.iter().enumerate().skip(from) {
+        match c {
+            '[' if at == from => in_ipv6_host = true,
+            ']' if in_ipv6_host => in_ipv6_host = false,
+            '[' | ']' => break,
+            '(' if open_parentheses.len() == MAX_OPEN_PARENTHESES => break,
+            '(' => open_parentheses.push(at),
+            ')' if open_parentheses.pop().is_none() => break,
+            c if ends_url(*c) => break,
+            _ => {},
+        }
+        end = at + 1;
+    }
+    if let Some(unclosed) = open_parentheses.first() {
+        end = *unclosed;
+    }
+    while end > from && matches!(text[end - 1], '.' | ',' | ';' | ':' | '!' | '?' | '*') {
+        end -= 1;
+    }
+    end
+}
+
+/// Whether what follows `scheme` can be opened, so that prose about schemes is not linked.
+fn has_target(scheme: &str, rest: &[char]) -> bool {
+    match scheme {
+        "mailto:" => rest.contains(&'@'),
+        "ftp://" => !rest.is_empty(),
+        _ => {
+            let host: String = rest
+                .iter()
+                .take_while(|c| !matches!(c, '/' | '?' | '#'))
+                .collect();
+            let has_port = host.rsplit_once(':').is_some_and(|(name, port)| {
+                !name.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+            });
+            !host.is_empty()
+                && (rest.contains(&'.')
+                    || has_port
+                    || host.starts_with('[')
+                    || host.eq_ignore_ascii_case("localhost"))
+        },
+    }
+}
+
+/// The URLs in a line of text, in order.
+fn find_urls(text: &[char]) -> Vec<Range<usize>> {
+    let mut urls = Vec::new();
+    let mut searched = 0;
+    while let Some(colon) = text[searched..].iter().position(|c| *c == ':') {
+        let colon = searched + colon;
+        let url = URL_SCHEMES.into_iter().find_map(|scheme| {
+            let start = colon.checked_sub(scheme.find(':')?)?;
+            let from = start + scheme.len();
+            (start >= searched && scheme_at(text[start..].iter().copied()) == Some(scheme))
+                .then(|| (scheme, start, from, url_end(text, from)))
+        });
+        searched = colon + 1;
+        if let Some((scheme, start, from, end)) = url {
+            searched = searched.max(end);
+            if end - start <= MAX_URL_CELLS && has_target(scheme, &text[from..end]) {
+                urls.push(start..end);
+            }
+        }
+    }
+    urls
+}
+
+impl Grid {
+    /// The table this grid's link anchors index.
+    pub fn links(&self) -> Rc<RefCell<LinkHandler>> {
+        self.link_handler.clone()
+    }
+
+    /// Link every URL in the rows the next render reads, and unlink cells whose URL is gone. A
+    /// link the application set with OSC 8 is left alone.
+    pub(super) fn refresh_detected_links(&mut self) {
+        let changed = self.output_buffer.changed_rows(self.viewport.len());
+        let mut start = 0;
+        while start < changed.len() {
+            let mut end = start + 1;
+            while end < changed.len() && self.url_may_continue_into(end) {
+                end += 1;
+            }
+            // A change can also have joined these rows to their neighbors, or split them off.
+            let near = start.saturating_sub(1)..(end + 1).min(changed.len());
+            if changed[near].contains(&true) {
+                self.refresh_links_of_line(start..end);
+            }
+            start = end;
+        }
+    }
+
+    /// Whether the viewport row `y` continues the text of the row above it.
+    fn url_may_continue_into(&self, y: usize) -> bool {
+        let (above, row) = (&self.viewport[y - 1], &self.viewport[y]);
+        if !row.is_canonical {
+            return true;
+        }
+        // Full-screen applications wrap text themselves and place each row with the cursor. Only
+        // a URL that reaches the pane's edge shows that it goes on.
+        let is_url_cell =
+            |cell: Option<&TerminalCharacter>| cell.is_some_and(|cell| !ends_url(cell.character));
+        self.alternate_screen_state.is_some()
+            && is_url_cell(above.columns.back())
+            && is_url_cell(row.columns.front())
+            && above.width() >= self.width
+            && scheme_at(row.columns.iter().map(|cell| cell.character)).is_none()
+    }
+
+    /// Refresh the links of the viewport rows that hold one line of text.
+    fn refresh_links_of_line(&mut self, rows: Range<usize>) {
+        // The line can begin in the scrollback, which keeps it as one row, and go on below a
+        // viewport that is scrolled up.
+        let above = self
+            .lines_above
+            .back()
+            .filter(|_| rows.start == 0 && !self.viewport[0].is_canonical)
+            .map(|row| {
+                let skipped = row.columns.len().saturating_sub(MAX_URL_CELLS);
+                row.columns.range(skipped..)
+            });
+        let below = self
+            .lines_below
+            .iter()
+            .filter(|_| rows.end == self.viewport.len())
+            .take_while(|row| !row.is_canonical)
+            .flat_map(|row| &row.columns)
+            .take(MAX_URL_CELLS);
+        let cells = || {
+            above
+                .clone()
+                .into_iter()
+                .flatten()
+                .chain(
+                    self.viewport
+                        .range(rows.clone())
+                        .flat_map(|row| &row.columns),
+                )
+                .chain(below.clone())
+        };
+        // Most lines have neither a URL nor a link to remove. Cells printed with one pen share
+        // their styles, so only the first of them is looked into.
+        let mut pen: Option<&RcCharacterStyles> = None;
+        let has_url_or_link = cells().any(|cell| {
+            if cell.character == ':' {
+                return true;
+            }
+            if pen.is_some_and(|pen| pen.ptr_eq(&cell.styles)) {
+                return false;
+            }
+            pen = Some(&cell.styles);
+            matches!(cell.styles.link_anchor, Some(LinkAnchor::Start(_)))
+        });
+        if !has_url_or_link {
+            return;
+        }
+
+        let handler = self.link_handler.clone();
+        let mut handler = handler.borrow_mut();
+        let first = above.as_ref().map_or(0, ExactSizeIterator::len);
+        let shown = self
+            .viewport
+            .range(rows.clone())
+            .map(|row| row.columns.len())
+            .sum::<usize>();
+        let cells: Vec<_> = cells().collect();
+        let text: Vec<_> = cells.iter().map(|cell| cell.character).collect();
+        let mut links: Vec<(Range<usize>, LinkAnchor)> = Vec::new();
+        for url in find_urls(&text) {
+            if url.end <= first || url.start >= first + shown {
+                continue;
+            }
+            let mut uri = String::new();
+            for cell in &cells[url.clone()] {
+                cell.push_text_to(&mut uri);
+            }
+            links.push((url, handler.link_to_detected_url(uri)));
+        }
+
+        let mut links = links.into_iter().peekable();
+        let mut at = first;
+        for y in rows {
+            let mut changed = false;
+            for cell in &mut self.viewport[y].columns {
+                while links.next_if(|(url, _)| url.end <= at).is_some() {}
+                let link = links
+                    .peek()
+                    .filter(|(url, _)| url.start <= at)
+                    .map(|(_, link)| *link);
+                at += 1;
+                let current = cell.styles.link_anchor;
+                let link = match (current, link) {
+                    (Some(LinkAnchor::Start(index)), _) if !handler.is_detected(index) => continue,
+                    (_, Some(link)) => link,
+                    (Some(LinkAnchor::Start(_)), None) => LinkAnchor::End,
+                    (_, None) => continue,
+                };
+                if current != Some(link) {
+                    cell.styles.update(|styles| styles.link_anchor = Some(link));
+                    changed = true;
+                }
+            }
+            if changed {
+                self.output_buffer.update_line(y);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../unit/links.rs"]
+mod tests;

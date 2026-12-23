@@ -733,15 +733,18 @@ fn native_layout(chunk: &CharacterChunk, cols: usize, dx: usize) -> NativeLayout
 /// Turns laid-out chunks into wire cells. The frame's rows and the panes' own grids share it,
 /// so both show the same colors, wide cells, clusters and links.
 struct CellEncoder<'a> {
+    /// The table for chunks that do not name their own.
     handler: Option<&'a LinkHandler>,
+    sends_links: bool,
     member_text: String,
     unit_text: String,
 }
 
 impl<'a> CellEncoder<'a> {
-    fn new(handler: Option<&'a LinkHandler>) -> Self {
+    fn new(handler: Option<&'a LinkHandler>, sends_links: bool) -> Self {
         Self {
             handler,
+            sends_links,
             member_text: String::new(),
             unit_text: String::new(),
         }
@@ -755,6 +758,11 @@ impl<'a> CellEncoder<'a> {
         cluster: &mut dyn FnMut(&str) -> Option<u32>,
         link: &mut dyn FnMut(&crate::panes::LinkIdentity<'_>) -> u8,
     ) -> Vec<WireCell> {
+        let links = chunk.links.as_ref().map(|links| links.borrow());
+        let handler = links
+            .as_deref()
+            .or(self.handler)
+            .filter(|_| self.sends_links);
         let mut cells = Vec::new();
         for unit in &layout.units {
             let members = &layout.cells[unit.start..unit.end];
@@ -807,8 +815,7 @@ impl<'a> CellEncoder<'a> {
                 if offset > 0 {
                     cell.attrs |= ATTR_GROUP_CONTINUE;
                 }
-                if let Some(identity) = self
-                    .handler
+                if let Some(identity) = handler
                     .and_then(|handler| handler.identity(character.styles.link_anchor))
                     .filter(|identity| identity.uri.len() <= MAX_LINK_URI_LEN)
                 {
@@ -1705,9 +1712,11 @@ impl Output {
             let handler = self
                 .client_link_handlers
                 .get(client)
-                .filter(|_| state.agreement.features & caps::LINKS != 0)
                 .map(|handler| handler.borrow());
-            let mut encoder = CellEncoder::new(handler.as_deref());
+            let mut encoder = CellEncoder::new(
+                handler.as_deref(),
+                state.agreement.features & caps::LINKS != 0,
+            );
             let mut clusters = ClusterInterner::default();
             let mut encoded = Vec::with_capacity(chunks.len());
             for (chunk, layout) in chunks.iter().zip(&layouts) {

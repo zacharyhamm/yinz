@@ -1540,11 +1540,12 @@ impl TerminalPaneOps for TerminalPane {
             });
             // we keep track of these so that we can clear them up later (see render function)
             self.fake_cursor_locations.insert((cursor_y, cursor_x));
-            let fake_cursor = CharacterChunk::new(
+            let mut fake_cursor = CharacterChunk::new(
                 vec![character_under_cursor],
                 self.get_content_x() + cursor_x,
                 self.get_content_y() + cursor_y,
             );
+            fake_cursor.links = Some(self.grid.links());
             cursor_chunk = Some(fake_cursor);
         }
         cursor_chunk

@@ -48,16 +48,20 @@ fn return_none_on_missing_link_id() {
 #[test]
 fn link_count_is_bounded_without_replacing_existing_targets() {
     let mut handler = LinkHandler::new();
-    let first = handler.new_link_from_url("https://first.example".into());
+    let first = handler.link_to_detected_url("https://first.example".into());
     let expected = handler.output_osc8(Some(first));
 
     for index in 1..=MAX_LINKS + 1 {
         let anchor = if index % 2 == 0 {
             handler
-                .dispatch_osc8(&[b"8", b"", b"https://explicit.example"])
+                .dispatch_osc8(&[
+                    b"8",
+                    b"",
+                    format!("https://explicit.example/{index}").as_bytes(),
+                ])
                 .unwrap()
         } else {
-            handler.new_link_from_url("https://detected.example".into())
+            handler.link_to_detected_url(format!("https://detected.example/{index}"))
         };
         let expected_anchor = if index < MAX_LINKS {
             LinkAnchor::Start(index as u32)
@@ -74,14 +78,14 @@ fn link_count_is_bounded_without_replacing_existing_targets() {
 #[test]
 fn link_bytes_are_bounded_without_replacing_existing_targets() {
     // Both the OSC id and URI consume the same budget.
-    for (params, uri) in [
-        ("id=".to_owned(), "x".repeat(1024)),
-        (format!("id={}", "x".repeat(1024)), "x".to_owned()),
-    ] {
+    let long = "x".repeat(1024);
+    for (id_padding, uri_padding) in [("", long.as_str()), (long.as_str(), "")] {
         let mut handler = LinkHandler::new();
-        let first = handler.new_link_from_url("https://first.example".into());
+        let first = handler.link_to_detected_url("https://first.example".into());
         let expected = handler.output_osc8(Some(first));
-        for _ in 0..100_000 {
+        for index in 0..20_000 {
+            let params = format!("id={index}{id_padding}");
+            let uri = format!("x{uri_padding}");
             handler.dispatch_osc8(&[b"8", params.as_bytes(), uri.as_bytes()]);
         }
         let stored = handler.links.len();
@@ -90,7 +94,10 @@ fn link_bytes_are_bounded_without_replacing_existing_targets() {
             "the byte budget must apply before the count cap"
         );
         assert!(handler.link_bytes <= MAX_LINK_BYTES);
-        assert_eq!(handler.new_link_from_url("x".repeat(1024)), LinkAnchor::End);
+        assert_eq!(
+            handler.link_to_detected_url("x".repeat(1024)),
+            LinkAnchor::End
+        );
         assert_eq!(handler.links.len(), stored);
         assert_eq!(handler.output_osc8(Some(first)), expected);
     }
@@ -149,10 +156,11 @@ mod props {
         );
     }
 
-    /// Two links must never collide on one index, or the second overwrites
-    /// the first and every cell anchored to it re-points.
+    /// Two different links must never collide on one index, or the second overwrites
+    /// the first and every cell anchored to it re-points. The same link sent again
+    /// must reuse its index, or repaints fill the table.
     #[hegel::test]
-    fn every_dispatched_link_gets_its_own_index(tc: hegel::TestCase) {
+    fn every_different_link_gets_its_own_index(tc: hegel::TestCase) {
         let uris = tc.draw(
             generators::vecs(
                 generators::text()
@@ -164,8 +172,7 @@ mod props {
             .max_size(30),
         );
         let mut link_handler = LinkHandler::default();
-        let mut indices = std::collections::HashSet::new();
-        let mut dispatched = 0;
+        let mut indices = std::collections::HashMap::new();
         for uri in &uris {
             if uri.is_empty() {
                 continue;
@@ -173,17 +180,11 @@ mod props {
             if let Some(LinkAnchor::Start(index)) =
                 link_handler.dispatch_osc8(&["8".as_bytes(), b"", uri.as_bytes()])
             {
-                assert!(indices.insert(index), "index {} was reused", index);
-                dispatched += 1;
+                assert_eq!(*indices.entry(uri).or_insert(index), index);
+                assert_eq!(&link_handler.links()[index as usize].uri, uri);
             }
         }
-        assert_eq!(
-            link_handler.links().len(),
-            dispatched,
-            "{} links dispatched but {} stored",
-            dispatched,
-            link_handler.links().len()
-        );
+        assert_eq!(link_handler.links().len(), indices.len());
     }
 
     /// OSC payloads come straight off the pty. `dispatch_osc8` indexes
@@ -206,7 +207,7 @@ fn identity_includes_only_program_supplied_ids() {
     let first = link_handler.dispatch_osc8(&[b"8", b"id=a", b"https://same.example"]);
     let second = link_handler.dispatch_osc8(&[b"8", b"id=b", b"https://same.example"]);
     let plain = link_handler.dispatch_osc8(&[b"8", b"", b"https://same.example"]);
-    let detected = Some(link_handler.new_link_from_url("https://same.example".into()));
+    let detected = Some(link_handler.link_to_detected_url("https://same.example".into()));
     let identity = |anchor| link_handler.identity(anchor).unwrap();
     assert_eq!(
         identity(first),
@@ -239,4 +240,29 @@ fn older_migrated_links_read_as_uri_keyed() {
             uri: "https://old.example"
         })
     );
+}
+
+#[test]
+fn repainting_the_same_links_does_not_use_up_the_table() {
+    let mut handler = LinkHandler::new();
+    for _ in 0..MAX_LINKS * 2 {
+        let plain = handler.dispatch_osc8(&[b"8", b"", b"https://a.example"]);
+        let with_id = handler.dispatch_osc8(&[b"8", b"id=1", b"https://a.example"]);
+        let detected = handler.link_to_detected_url("https://a.example".into());
+        assert_eq!(plain, Some(LinkAnchor::Start(0)));
+        assert_eq!(with_id, Some(LinkAnchor::Start(1)));
+        assert_eq!(detected, LinkAnchor::Start(2));
+    }
+    assert_eq!(handler.links().len(), 3);
+    assert!([false, false, true]
+        .into_iter()
+        .enumerate()
+        .all(|(index, detected)| handler.is_detected(index as u32) == detected));
+}
+
+#[test]
+fn an_osc8_target_keeps_its_semicolons() {
+    let mut handler = LinkHandler::new();
+    let anchor = handler.dispatch_osc8(&[b"8", b"", b"https://a.example/b", b"c=1", b"", b"d"]);
+    assert_eq!(handler.uri(anchor), Some("https://a.example/b;c=1;;d"));
 }

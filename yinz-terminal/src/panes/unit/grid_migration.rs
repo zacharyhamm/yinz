@@ -365,6 +365,41 @@ fn hyperlinks_merge_without_rebinding_existing_destination_links() {
 }
 
 #[test]
+fn snapshots_are_exchanged_with_servers_that_followed_printed_urls() {
+    let mut original = grid(b"https://a.example/b");
+    original.read_changes(0, 0);
+    let mut snapshot = original.migration_state().unwrap();
+    // Such a server requires the tracker's fields, and sends one that is in use.
+    assert_eq!(
+        snapshot["hyperlink_tracker"],
+        serde_json::json!({
+            "buffer": "",
+            "cursor_positions": [],
+            "start_position": null,
+            "last_cursor": null,
+        })
+    );
+    snapshot["hyperlink_tracker"] = serde_json::json!({
+        "buffer": "h",
+        "cursor_positions": [{"x": 0, "y": 0}],
+        "start_position": {"x": 0, "y": 0},
+        "last_cursor": {"x": 0, "y": 0},
+    });
+    let mut replacement = grid(b"");
+    replacement.restore_migration_state(snapshot).unwrap();
+    // The restored link still follows the text.
+    vte::Parser::new().advance(&mut replacement, b"\x1b[1;19Hc");
+    replacement.read_changes(0, 0);
+    let links = replacement.link_handler.borrow();
+    for cell in &replacement.viewport[0].columns {
+        assert_eq!(
+            links.uri(cell.styles.link_anchor),
+            Some("https://a.example/c")
+        );
+    }
+}
+
+#[test]
 fn colored_scrollback_snapshot_uses_compact_runs() {
     let mut original = grid(b"\x1b[31mcolored");
     let character = original.viewport[0].columns[0].clone();

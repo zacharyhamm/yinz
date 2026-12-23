@@ -71,7 +71,8 @@ struct Snapshot {
     osc8_hyperlinks: bool,
     supports_kitty_keyboard_protocol: bool,
     explicitly_disable_kitty_keyboard_protocol: bool,
-    hyperlink_tracker: HyperlinkTracker,
+    #[serde(skip_deserializing)]
+    hyperlink_tracker: RetiredHyperlinkTracker,
     pane_default_fg: Option<(u8, u8, u8)>,
     pane_default_bg: Option<(u8, u8, u8)>,
     application_fg: Option<(u8, u8, u8)>,
@@ -80,6 +81,16 @@ struct Snapshot {
     osc133_command_selection: bool,
     word_separators: String,
     osc7_payload: Option<String>,
+}
+
+/// State of the link detection that followed printed text. Links now come from the rows
+/// themselves, but older servers of the same format still require the field.
+#[derive(Default, Serialize)]
+struct RetiredHyperlinkTracker {
+    buffer: String,
+    cursor_positions: [(); 0],
+    start_position: Option<()>,
+    last_cursor: Option<()>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -463,7 +474,7 @@ impl Grid {
             supports_kitty_keyboard_protocol: self.supports_kitty_keyboard_protocol,
             explicitly_disable_kitty_keyboard_protocol: self
                 .explicitly_disable_kitty_keyboard_protocol,
-            hyperlink_tracker: self.hyperlink_tracker.clone(),
+            hyperlink_tracker: Default::default(),
             pane_default_fg: self.pane_default_fg,
             pane_default_bg: self.pane_default_bg,
             application_fg: self.application_fg,
@@ -543,7 +554,11 @@ impl Grid {
             .into_iter()
             .map(|row| {
                 row.into_iter()
-                    .map(|chunk| chunk.restore(&palettes, &links))
+                    .map(|chunk| {
+                        let mut chunk = chunk.restore(&palettes, &links)?;
+                        chunk.links = Some(self.link_handler.clone());
+                        Ok(chunk)
+                    })
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
@@ -621,7 +636,6 @@ impl Grid {
         self.supports_kitty_keyboard_protocol = state.supports_kitty_keyboard_protocol;
         self.explicitly_disable_kitty_keyboard_protocol =
             state.explicitly_disable_kitty_keyboard_protocol;
-        self.hyperlink_tracker = state.hyperlink_tracker;
         self.pane_default_fg = state.pane_default_fg;
         self.pane_default_bg = state.pane_default_bg;
         self.application_fg = state.application_fg;

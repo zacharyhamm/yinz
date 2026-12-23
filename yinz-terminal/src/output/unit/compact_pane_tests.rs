@@ -444,7 +444,10 @@ fn compact_pane_partial_rows_keep_links_and_clusters() {
         vec![(pane(1), bare(0, 0, 4, 2), 0)],
     );
     let linked = |scene: &Scene, uri: &str| {
-        let anchor = scene.links.borrow_mut().new_link_from_url(uri.to_owned());
+        let anchor = scene
+            .links
+            .borrow_mut()
+            .link_to_detected_url(uri.to_owned());
         TerminalCharacter::new_styled(
             'l',
             CharacterStyles {

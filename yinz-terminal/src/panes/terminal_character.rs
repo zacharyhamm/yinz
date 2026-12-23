@@ -420,7 +420,11 @@ impl CharacterStyles {
             diff.italic = new_styles.italic;
         }
         if self.link_anchor != new_styles.link_anchor {
-            diff.link_anchor = new_styles.link_anchor;
+            // A cell without a link ends the one before it, whether or not it says so.
+            diff.link_anchor = match (self.link_anchor, new_styles.link_anchor) {
+                (Some(LinkAnchor::Start(_)), None) => Some(LinkAnchor::End),
+                (_, link_anchor) => link_anchor,
+            };
         }
 
         // apply new styles

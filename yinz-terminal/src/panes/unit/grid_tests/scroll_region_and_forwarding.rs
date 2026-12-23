@@ -730,10 +730,9 @@ fn wrap_at_bottom_of_explicit_full_screen_scroll_region_keeps_wrap_flag() {
 }
 
 #[test]
-fn wrap_at_bottom_of_nonzero_top_scroll_region_keeps_hyperlink_tracking() {
+fn wrap_at_bottom_of_nonzero_top_scroll_region_keeps_the_whole_url_linked() {
     // A plain-text URL that wraps at the bottom of a region not anchored at
-    // the top: the auto-linkifier's tracked positions must follow the rows
-    // as the region scrolls, or the URL loses its clickable anchors
+    // the top: its rows stay one line as the region scrolls, so both are linked
     let mut content: Vec<u8> = Vec::new();
     content.extend_from_slice(b"AAA\r\nBBB\r\nCCC\r\nDDD\r\nEEE\r\nFFF");
     content.extend_from_slice(b"\x1b[3;6r\x1b[6;1H");
@@ -741,7 +740,8 @@ fn wrap_at_bottom_of_nonzero_top_scroll_region_keeps_hyperlink_tracking() {
     content.extend_from_slice(&[b'a'; 30]); // 50 chars: wraps at the region bottom
     content.extend_from_slice(b" ");
 
-    let grid = create_grid_with_size_and_raw(10, 40, &content);
+    let mut grid = create_grid_with_size_and_raw(10, 40, &content);
+    grid.read_changes(0, 0);
 
     let start_anchors_per_row: Vec<usize> = grid
         .viewport

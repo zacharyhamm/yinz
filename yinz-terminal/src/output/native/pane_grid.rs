@@ -633,7 +633,7 @@ impl GridState {
 /// The titles' cells as the wire has them, still in tab space.
 fn encode_titles(titles: &[PaneTitle]) -> Vec<(PaneId, TitleRow)> {
     // Titles have no hyperlinks.
-    let mut encoder = CellEncoder::new(None);
+    let mut encoder = CellEncoder::new(None, false);
     titles
         .iter()
         .filter_map(|title| {

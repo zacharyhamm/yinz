@@ -21,7 +21,7 @@ Text output dominates runtime, and its cost is per character rather than per byt
 
 - With 16 panes, ingest (vte parse and grid update) is 82–94% of a frame; grid update alone is 55–86%.
 - Grid update works on the 16-byte `TerminalCharacter`, whose styles are `Rc`s. The cost is `Rc` clones,
-  `HyperlinkTracker`, `VecDeque` pushes, and malloc/free. There is no primitive slice for vector code to work on.
+  `HyperlinkTracker` (since removed), `VecDeque` pushes, and malloc/free. There is no primitive slice for vector code to work on.
 - Ingest costs about 28 ns per byte. A byte scan in front of the parser costs about 0.25 ns per byte, under 2% of a frame.
 
 Revisit if cells move to a struct-of-arrays layout or CJK throughput becomes a goal.
@@ -95,7 +95,7 @@ Ranked by measured share of the text path. Shares are from the bench profile, wh
 | 1 | Style fast path when serializing | `yinz-terminal/src/output/mod.rs:202-275` (`serialize_chunks`; `write_changed_styles` at `:111`) and `yinz-terminal/src/panes/terminal_character.rs:322` (`update_and_return_diff`) | `CharacterStyles::eq` (`terminal_character.rs:232`) is 24–26% of a 1-pane frame | Skip `adjust_styles_*` and the style diff when the cell's style `Rc` is pointer-equal to the previous cell's and there are no selections, `changed_colors`, or pane defaults. Inline the call chain and drop the per-cell `with_context`. |
 | 2 | One vte call per escape sequence | `yinz-panes/src/panes/terminal_pane.rs:240-330` (`handle_pty_bytes`) | 7–16% of SGR-heavy ingest; 3–6% for colored and TUI output | See [below](#one-vte-call-per-escape-sequence). |
 | 3 | Per-character overhead in `Grid::print` | `yinz-terminal/src/panes/grid.rs` | 10–26% self time | Two `Rc` clones per character (`set_preceding_character` and the cell), plus a store-forwarding stall on the 16-byte cell. |
-| 4 | `HyperlinkTracker::update` | `yinz-terminal/src/panes/hyperlink_tracker.rs` | 7–8% | Called per character. |
+| 4 | `HyperlinkTracker::update` (addressed) | `yinz-terminal/src/panes/grid/links.rs` | 7–8% | Was called per character. URLs are now found once per render, in the rows that changed. |
 | 5 | Scrollback eviction | `bounded_push`, `Row::width` in `yinz-terminal/src/panes/grid.rs` | 4–11% | Reuse cached row widths. Partly bound by cache misses, since dropping the row touches the same lines. |
 | 6 | Zero-width characters | `diacritic_value` (`yinz-core/src/kitty_placeholders.rs:78`), called from `Grid::record_placeholder_diacritic` (`yinz-terminal/src/panes/grid.rs:2703`) | About 5% of 16-pane `unicode_wide` frames; 11% of 1-pane `unicode_wide` ingest | Binary search on every zero-width character. Check first whether the previous cell is a placeholder. |
 | 7 | SGR output formatting | `write_changed_styles` and `serialize_chunks` in `yinz-terminal/src/output/mod.rs`; `impl Display for CharacterStyles` in `yinz-terminal/src/panes/terminal_character.rs:568` | 3–12% of 1-pane frames | SGR goes through `core::fmt`, and each cell adds `anyhow` context. |

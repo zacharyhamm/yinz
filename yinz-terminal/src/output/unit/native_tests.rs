@@ -597,7 +597,7 @@ fn native_hyperlink_ids_are_reclaimed_on_full_repaint_and_deltas_carry_only_fres
     // Each repaint starts a new table, even after more than 255 lifetime URIs.
     for index in 0..300 {
         let uri = format!("https://example.com/{index}");
-        let anchor = handler.borrow_mut().new_link_from_url(uri.clone());
+        let anchor = handler.borrow_mut().link_to_detected_url(uri.clone());
         last_anchor = Some(anchor);
         let character = TerminalCharacter::new_styled(
             'x',
@@ -620,7 +620,7 @@ fn native_hyperlink_ids_are_reclaimed_on_full_repaint_and_deltas_carry_only_fres
     }
     let new_anchor = handler
         .borrow_mut()
-        .new_link_from_url("https://example.com/new".into());
+        .link_to_detected_url("https://example.com/new".into());
     // A new identity sends its entry once; a known one sends nothing.
     for (anchor, expected_id, carried) in [(new_anchor, 2, 1), (last_anchor.unwrap(), 1, 0)] {
         let character = TerminalCharacter::new_styled(
@@ -669,7 +669,7 @@ fn native_hyperlinks_are_bounded_before_assigning_ids() {
     let characters = uris
         .iter()
         .map(|uri| {
-            let anchor = handler.borrow_mut().new_link_from_url(uri.clone());
+            let anchor = handler.borrow_mut().link_to_detected_url(uri.clone());
             TerminalCharacter::new_styled(
                 'x',
                 CharacterStyles {
@@ -703,7 +703,7 @@ fn native_hyperlinks_are_bounded_before_assigning_ids() {
 }
 
 fn linked_character(handler: &mut LinkHandler, uri: &str, ch: char) -> TerminalCharacter {
-    let anchor = handler.new_link_from_url(uri.to_owned());
+    let anchor = handler.link_to_detected_url(uri.to_owned());
     TerminalCharacter::new_styled(
         ch,
         CharacterStyles {
@@ -1195,7 +1195,7 @@ fn explicit_osc8_ids_distinguish_links_to_one_uri() {
             links.dispatch_osc8(&[b"8", b"id=a", b"https://same"]),
             links.dispatch_osc8(&[b"8", b"id=b", b"https://same"]),
             links.dispatch_osc8(&[b"8", b"", b"https://same"]),
-            Some(links.new_link_from_url("https://same".into())),
+            Some(links.link_to_detected_url("https://same".into())),
             links.dispatch_osc8(&[b"8", b"id=a", b"https://same"]),
         ]
     };

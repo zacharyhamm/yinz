@@ -128,6 +128,31 @@ fn osc8(id: Option<&str>, uri: &str, text: &str) -> String {
     format!("\u{1b}]8;{params};{uri}\u{1b}\\{text}\u{1b}]8;;\u{1b}\\")
 }
 
+/// A click opens the URL the window shows, after repaints that wrote only a part of it.
+#[test]
+fn detected_links_follow_repainted_urls() {
+    for screen in ["", "\x1b[?1049h"] {
+        let mut trip = RoundTrip::new(4, 40, wide(40, 4));
+        trip.feed(screen)
+            .feed("\x1b[2;1Hsee https://a.b/pull/1 ")
+            .frame();
+        for (change, url) in [
+            ("\x1b[2;23H23", "https://a.b/pull/123"),
+            ("\x1b[2;13Hx", "https://x.b/pull/123"),
+            ("\x1b[2;24H\x1b[K", "https://x.b/pull/12"),
+        ] {
+            trip.feed(change).frame();
+            for col in 4..4 + url.len() {
+                assert_eq!(trip.link(1, col), Some(url), "column {col}");
+            }
+            assert_eq!(trip.link(1, 3), None);
+            assert_eq!(trip.link(1, 4 + url.len()), None);
+        }
+        trip.feed("\x1b[2;5Hno").frame();
+        assert!((0..40).all(|col| trip.link(1, col).is_none()));
+    }
+}
+
 #[test]
 fn combining_marks_arrive_as_one_cluster_cell() {
     let mut trip = RoundTrip::new(3, 20, wide(20, 3));

@@ -1,6 +1,5 @@
 pub use yinz_terminal::panes::{
-    alacritty_functions, grid, hyperlink_tracker, kitty_graphics, link_handler, selection, sixel,
-    terminal_character,
+    alacritty_functions, grid, kitty_graphics, link_handler, selection, sixel, terminal_character,
 };
 pub mod nested_session_modal;
 

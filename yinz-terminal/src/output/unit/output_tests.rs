@@ -3082,10 +3082,10 @@ mod shared_style_serialization {
         let handler = Rc::new(RefCell::new(LinkHandler::new()));
         handler
             .borrow_mut()
-            .new_link_from_url("https://first.example".into());
+            .link_to_detected_url("https://first.example".into());
         handler
             .borrow_mut()
-            .new_link_from_url("https://second.example".into());
+            .link_to_detected_url("https://second.example".into());
         serialize_chunks(
             &mut bytes,
             vec![chunk],
@@ -3691,7 +3691,7 @@ mod clusters {
         let handler = Rc::new(RefCell::new(LinkHandler::new()));
         let anchor = handler
             .borrow_mut()
-            .new_link_from_url("https://linked.example".into());
+            .link_to_detected_url("https://linked.example".into());
         let styles: RcCharacterStyles = CharacterStyles {
             underline: Some(AnsiCode::Underline(None)),
             reverse: Some(AnsiCode::On),
@@ -3823,7 +3823,9 @@ mod clusters {
     #[test]
     fn styles_on_links_do_not_leak_into_unit_detection() {
         let handler = Rc::new(RefCell::new(LinkHandler::new()));
-        let anchor = handler.borrow_mut().new_link_from_url("https://x".into());
+        let anchor = handler
+            .borrow_mut()
+            .link_to_detected_url("https://x".into());
         let mut cells = family_cells();
         for cell in &mut cells {
             cell.styles = CharacterStyles {

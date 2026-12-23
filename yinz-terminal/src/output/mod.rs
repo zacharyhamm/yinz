@@ -18,7 +18,10 @@ use crate::{
     panes::sixel::SixelImageStore,
     panes::terminal_character::{AnsiCode, CharacterStyles, RcCharacterStyles},
     panes::{grapheme_join, RESET_STYLES},
-    panes::{LinkHandler, PaneId, TerminalCharacter, DEFAULT_STYLES, EMPTY_TERMINAL_CHARACTER},
+    panes::{
+        LinkAnchor, LinkHandler, PaneId, TerminalCharacter, DEFAULT_STYLES,
+        EMPTY_TERMINAL_CHARACTER,
+    },
     ClientId,
 };
 use std::borrow::Cow;
@@ -280,6 +283,14 @@ fn write_changed_styles(
     Ok(())
 }
 
+/// End a link still open after a chunk. What is written next may be anywhere on the terminal, and
+/// its first cell is not compared with the chunk's last one.
+fn end_link(last_styles: &CharacterStyles, osc8_hyperlinks: bool, vte_output: &mut String) {
+    if osc8_hyperlinks && matches!(last_styles.link_anchor, Some(LinkAnchor::Start(_))) {
+        vte_output.push_str("\u{1b}]8;;\u{1b}\\");
+    }
+}
+
 fn serialize_chunks_with_newlines(
     character_chunks: Vec<(CharacterChunk, bool, Option<usize>)>,
     link_handler: Option<&mut Rc<RefCell<LinkHandler>>>,
@@ -406,9 +417,13 @@ fn serialize_chunks(
     // cells would land on a terminal that renders U+10EEEE as garbage, which is what a mosh
     // client sees. Blank them instead; the placeholder is width 1, so the row still lines up.
     let suppress_kitty_placeholders = kitty_input.is_none();
-    let link_handler = link_handler.map(|handler| handler.borrow());
     let mut unit_text = String::new();
     for character_chunk in character_chunks {
+        let link_handler = character_chunk
+            .links
+            .as_ref()
+            .or(link_handler)
+            .map(|handler| handler.borrow());
         // Skip chunks that are completely outside the size bounds
         if let Some(size) = max_size {
             if character_chunk.y >= size.rows {
@@ -505,6 +520,7 @@ fn serialize_chunks(
                     vte_output.push(t_character.character);
                 }
             }
+            end_link(&character_styles, osc8_hyperlinks, vte_output);
             continue;
         }
         let column_starts: Vec<usize> = cells
@@ -597,6 +613,7 @@ fn serialize_chunks(
             chunk_width += unit_columns;
             index = group.end;
         }
+        end_link(&character_styles, osc8_hyperlinks, vte_output);
     }
     if let Some(sixel_image_store) = sixel_image_store
         && let Some(sixel_chunks) = sixel_chunks
@@ -2334,6 +2351,7 @@ impl FloatingPanesStack {
                 left_chunk.theme_background = c_chunk.theme_background;
                 left_chunk.changed_colors = c_chunk.changed_colors;
                 left_chunk.agent_theme = c_chunk.agent_theme.clone();
+                left_chunk.links = c_chunk.links.clone();
                 left_chunk.row_shift = c_chunk.row_shift;
                 if !c_chunk.selection_and_colors.is_empty() {
                     left_chunk.selection_and_colors = c_chunk.selection_and_colors.clone();
@@ -2419,6 +2437,9 @@ pub struct CharacterChunk {
     /// Theme backgrounds remain eligible for the pane opacity setting.
     pub theme_background: bool,
     pub agent_theme: Option<Rc<crate::agent_theme::SourcePalette>>,
+    /// The table the cells' link anchors index. A pane keeps the table of the tab it was opened
+    /// in when it moves to another, so the table of the tab being drawn is only a fallback.
+    pub links: Option<Rc<RefCell<LinkHandler>>>,
     selection_and_colors: Vec<HighlightSelection>,
     /// The scroll this row took part in since the last render, when the grid allows native
     /// viewers to move its rows instead of receiving them again. Cuts and clones keep it, so
@@ -2603,6 +2624,7 @@ impl CharacterChunk {
             pane_default_bg: self.pane_default_bg,
             theme_background: self.theme_background,
             agent_theme: self.agent_theme.clone(),
+            links: self.links.clone(),
             terminal_characters: self.terminal_characters[..count].to_vec(),
             ..Default::default()
         })
@@ -2807,6 +2829,15 @@ impl OutputBuffer {
     /// Full-height scrolls since the last render.
     pub fn shifted_up(&self) -> usize {
         self.shifted_up
+    }
+    /// Which of the viewport's current rows the application changed since the last render. Rows
+    /// that only moved with a full-height scroll are not among them.
+    pub(crate) fn changed_rows(&self, viewport_height: usize) -> Vec<bool> {
+        if self.should_update_all_lines {
+            vec![true; viewport_height]
+        } else {
+            self.changed_since_shift(viewport_height)
+        }
     }
     /// The current rows changed since the shift, ignoring rows whose change scrolled out.
     fn changed_since_shift(&self, viewport_height: usize) -> Vec<bool> {

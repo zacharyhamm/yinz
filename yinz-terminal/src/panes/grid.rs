@@ -2,6 +2,7 @@ mod agent_theme;
 mod csi;
 mod highlights;
 mod kitty;
+mod links;
 mod migration;
 mod mouse;
 mod osc;
@@ -211,7 +212,6 @@ use crate::output::HighlightSelection;
 use crate::output::OutputBuffer;
 use crate::output::SixelImageChunk;
 use crate::panes::alacritty_functions::xparse_color;
-use crate::panes::hyperlink_tracker::HyperlinkTracker;
 use crate::panes::link_handler::LinkHandler;
 use crate::panes::search::SearchResult;
 use crate::panes::terminal_character::attaches_to_preceding_cell;
@@ -687,13 +687,6 @@ macro_rules! dump_screen_with_ansi {
     }};
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RegionRowsScrolled {
-    IntoScrollback,
-    Discarded,
-    Nothing,
-}
-
 /// What [`Grid::scroll_up_rows`] or [`Grid::scroll_down_rows`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowsScrolled {
@@ -867,7 +860,6 @@ pub struct Grid {
     explicitly_disable_kitty_keyboard_protocol: bool, // has kitty keyboard support been explicitly
     // disabled by user config?
     click: Click,
-    hyperlink_tracker: HyperlinkTracker,
     /// Pane-scoped override for the default foreground colour. Narrow
     /// to literal RGB by construction — the setters below refuse
     /// palette-indexed / named variants silently, so this field can be
@@ -1278,7 +1270,6 @@ impl Grid {
             supports_kitty_keyboard_protocol: false,
             explicitly_disable_kitty_keyboard_protocol,
             click: Click::default(),
-            hyperlink_tracker: HyperlinkTracker::new(),
             pane_default_fg: None,
             pane_default_bg: None,
             application_fg: None,
@@ -2073,9 +2064,10 @@ impl Grid {
         Vec<KittyImageChunk>,
     ) {
         self.kitty_refresh_placeholder_placements();
+        self.refresh_detected_links();
         let fresh_rows = self.rows_that_must_be_resent();
         self.overpainted_rows.clear();
-        let changed_character_chunks = self.output_buffer.changed_chunks_in_viewport(
+        let mut changed_character_chunks = self.output_buffer.changed_chunks_in_viewport(
             self.viewport.make_contiguous(),
             self.width,
             self.height,
@@ -2083,6 +2075,9 @@ impl Grid {
             y_offset,
             fresh_rows.as_deref(),
         );
+        for chunk in &mut changed_character_chunks {
+            chunk.links = Some(self.link_handler.clone());
+        }
         let changed_rects = self
             .output_buffer
             .changed_rects_in_viewport(self.viewport.len());
@@ -2722,13 +2717,13 @@ impl Grid {
         region_top: usize,
         region_bottom: usize,
         new_row: Row,
-    ) -> RegionRowsScrolled {
+    ) {
         if !self.plugin_highlights.is_empty() {
             self.mark_logical_line_dirty(at);
             self.mark_logical_line_dirty(region_bottom);
         }
         let before = self.kitty_row_snapshot();
-        let outcome = if at == 0
+        let into_scrollback = if at == 0
             && region_top == 0
             && self.alternate_screen_state.is_none()
             && !self.viewport.is_empty()
@@ -2751,12 +2746,12 @@ impl Grid {
             {
                 self.update_selected_lines(&old_flash, &current_flash);
             }
-            RegionRowsScrolled::IntoScrollback
-        } else if at < self.viewport.len() {
-            self.viewport.remove(at);
-            RegionRowsScrolled::Discarded
+            true
         } else {
-            RegionRowsScrolled::Nothing
+            if at < self.viewport.len() {
+                self.viewport.remove(at);
+            }
+            false
         };
         if self.viewport.len() >= region_bottom {
             self.viewport.insert(region_bottom, new_row);
@@ -2767,16 +2762,9 @@ impl Grid {
             self.mark_logical_line_dirty(at);
             self.mark_logical_line_dirty(region_bottom);
         }
-        self.kitty_region_scroll(
-            at,
-            region_bottom,
-            1,
-            before,
-            outcome == RegionRowsScrolled::IntoScrollback,
-        );
-        outcome
+        self.kitty_region_scroll(at, region_bottom, 1, before, into_scrollback);
     }
-    fn scroll_region_up_at_bottom(&mut self, new_row: Row, offset_hyperlinks: bool) {
+    fn scroll_region_up_at_bottom(&mut self, new_row: Row) {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
         if scroll_region_top >= self.viewport.len() {
             return;
@@ -2784,9 +2772,6 @@ impl Grid {
         if scroll_region_bottom == self.height.saturating_sub(1) && scroll_region_top == 0 {
             if self.alternate_screen_state.is_none() {
                 self.transfer_rows_to_lines_above(1);
-                if offset_hyperlinks {
-                    self.hyperlink_tracker.offset_cursor_lines(1);
-                }
             } else if !self.viewport.is_empty() {
                 self.viewport.pop_front();
             }
@@ -2802,43 +2787,18 @@ impl Grid {
                 self.output_buffer.update_all_lines();
             }
         } else {
-            let outcome = self.scroll_region_content_up(
+            self.scroll_region_content_up(
                 scroll_region_top,
                 scroll_region_top,
                 scroll_region_bottom,
                 new_row,
             );
-            if offset_hyperlinks {
-                match outcome {
-                    RegionRowsScrolled::IntoScrollback => {
-                        self.hyperlink_tracker.offset_cursor_lines(1)
-                    },
-                    RegionRowsScrolled::Discarded => {
-                        self.hyperlink_tracker.offset_cursor_lines_in_range(
-                            scroll_region_top as isize,
-                            scroll_region_bottom as isize,
-                            1,
-                        )
-                    },
-                    RegionRowsScrolled::Nothing => {},
-                }
-            }
             self.output_buffer.update_all_lines();
         }
     }
     /// Add a line feed and report whether it scrolled the grid.
     pub fn add_canonical_line(&mut self) -> bool {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
-        if let Some(rows) = self.hyperlink_tracker.update(
-            '\n',
-            &self.cursor,
-            self.width,
-            &mut self.viewport,
-            &mut self.lines_above,
-            &mut self.link_handler.borrow_mut(),
-        ) {
-            self.output_buffer.update_lines(*rows.start(), *rows.end());
-        }
         if self.cursor.y == scroll_region_bottom {
             if scroll_region_top >= self.viewport.len() {
                 return false;
@@ -2848,7 +2808,7 @@ impl Grid {
                 .canonical()
                 .with_bg_color(scroll_bg)
                 .with_agent_theme(Some(self.agent_theme.active.clone()));
-            self.scroll_region_up_at_bottom(new_row, false);
+            self.scroll_region_up_at_bottom(new_row);
             self.kitty_invalidate_anchors();
             return true;
         }
@@ -2876,16 +2836,6 @@ impl Grid {
         terminal_character: TerminalCharacter,
         should_insert_character: bool,
     ) {
-        if let Some(rows) = self.hyperlink_tracker.update(
-            terminal_character.character,
-            &self.cursor,
-            self.width,
-            &mut self.viewport,
-            &mut self.lines_above,
-            &mut self.link_handler.borrow_mut(),
-        ) {
-            self.output_buffer.update_lines(*rows.start(), *rows.end());
-        }
         // this function assumes the current line has enough room for terminal_character (that its
         // width has been checked beforehand)
         match self.viewport.get_mut(self.cursor.y) {
@@ -3181,7 +3131,7 @@ impl Grid {
             let wrapped_row = Row::new()
                 .with_bg_color(self.cursor.pending_styles.background)
                 .with_agent_theme(Some(self.agent_theme.active.clone()));
-            self.scroll_region_up_at_bottom(wrapped_row, true);
+            self.scroll_region_up_at_bottom(wrapped_row);
         } else if self.cursor.y == self.height.saturating_sub(1) {
             // the cursor is on the last line of the screen but below the scroll region's
             // bottom margin: there is nowhere to scroll to, so we wrap onto the same line
@@ -3912,6 +3862,7 @@ impl Grid {
                 let row = self.viewport.get(y);
                 let characters = OutputBuffer::extract_viewport_row(row, cols, cols < self.width);
                 let mut chunk = CharacterChunk::new(characters, 0, y);
+                chunk.links = Some(self.link_handler.clone());
                 chunk.theme_background = self.theme_background();
                 chunk.changed_colors = self.effective_colors();
                 chunk.add_pane_defaults(
