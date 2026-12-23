@@ -59,6 +59,78 @@ pub enum RemoteTransport {
     Quic,
 }
 
+/// How far a button stands out of the window or sinks into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ButtonDepth {
+    /// `true` draws edges as thick as the font's lines, and `false` draws none.
+    Lines(bool),
+    /// Logical pixels: positive is raised, 0 flat and negative sunken. KDL accepts
+    /// `-`[`MAX_BUTTON_DEPTH`]`..=`[`MAX_BUTTON_DEPTH`].
+    Pixels(i32),
+}
+
+/// Deepest accepted `button_depth` and `button_pressed_depth`, raised or sunken.
+pub const MAX_BUTTON_DEPTH: i32 = 16;
+
+/// One kind of button's edges after defaults: how thick they are, and whether they are sunken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ButtonRelief {
+    #[default]
+    Flat,
+    /// Edges as thick as the font's lines.
+    Line { sunken: bool },
+    /// Edges this many logical pixels thick, never 0.
+    Pixels { depth: u32, sunken: bool },
+}
+
+impl ButtonRelief {
+    fn of(depth: ButtonDepth) -> Self {
+        match depth {
+            ButtonDepth::Lines(false) | ButtonDepth::Pixels(0) => Self::Flat,
+            ButtonDepth::Lines(true) => Self::Line { sunken: false },
+            ButtonDepth::Pixels(depth) => Self::Pixels {
+                depth: depth.unsigned_abs(),
+                sunken: depth < 0,
+            },
+        }
+    }
+
+    /// The same edges with raised and sunken swapped.
+    fn opposite(self) -> Self {
+        match self {
+            Self::Flat => Self::Flat,
+            Self::Line { sunken } => Self::Line { sunken: !sunken },
+            Self::Pixels { depth, sunken } => Self::Pixels {
+                depth,
+                sunken: !sunken,
+            },
+        }
+    }
+}
+
+/// How a button's edges are shaded. Unset means [`ButtonEdge::Solid`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonEdge {
+    /// One light and one dark shade.
+    #[default]
+    Solid,
+    /// Each shade fades into the button's color.
+    Soft,
+}
+
+/// The font of a kind of button after inheritance. A part that is `None` follows the label's own
+/// style, or for the family and size the terminal's.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ButtonFont<'a> {
+    pub family: Option<&'a str>,
+    pub weight: Option<u16>,
+    pub italic: Option<bool>,
+    /// In points.
+    pub size: Option<f32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalConfig {
@@ -137,9 +209,9 @@ pub struct TerminalConfig {
     /// [`MIN_SCROLL_ANIMATION_MS`]`..=`[`MAX_SCROLL_ANIMATION_MS`]. Unset means
     /// [`DEFAULT_SCROLL_ANIMATION_MS`], see [`TerminalConfig::scroll_animation_duration_ms`].
     pub scroll_animation_duration: Option<u16>,
-    /// Whether tabs, key hints and pane titles look like raised buttons; unset means true,
-    /// see [`TerminalConfig::button_depth_enabled`].
-    pub button_depth: Option<bool>,
+    /// How far tabs, key hints, pane titles and other buttons stand out; unset means
+    /// [`ButtonDepth::Lines`]`(true)`, see [`TerminalConfig::button_relief`].
+    pub button_depth: Option<ButtonDepth>,
     pub open_links: Option<bool>,
     pub middle_click_paste: Option<bool>,
     /// Serves copies from a separate Linux clipboard publisher process instead of the
@@ -152,6 +224,37 @@ pub struct TerminalConfig {
     /// image that predates the setting still reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_transport: Option<RemoteTransport>,
+    /// How far a selected button stands out; unset means the opposite of `button_depth`, see
+    /// [`TerminalConfig::pressed_button_relief`]. This and the settings below are skipped when
+    /// unset for the same reason as `remote_transport`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button_pressed_depth: Option<ButtonDepth>,
+    /// How button edges are shaded; unset means [`ButtonEdge::Solid`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button_edge: Option<ButtonEdge>,
+    /// The family of button labels, which need not be monospace. Unset or blank means the
+    /// terminal's own, see [`TerminalConfig::button_font`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button_font: Option<String>,
+    /// KDL accepts 100..=900. Unset keeps each label's own regular or bold weight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button_font_weight: Option<u16>,
+    /// Unset keeps each label's own slant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button_font_italic: Option<bool>,
+    /// Points; KDL accepts 3..=384. Unset means `font_size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button_font_size: Option<f32>,
+    /// The family of pane titles. Unset means `button_font`, and blank the terminal's own, see
+    /// [`TerminalConfig::title_font`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_font_weight: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_font_italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_font_size: Option<f32>,
 }
 
 /// The scroll animation length when `scroll_animation_duration` is unset.
@@ -233,9 +336,48 @@ impl TerminalConfig {
         self.smooth_scrolling.unwrap_or(true)
     }
 
-    /// Whether buttons get light and dark edges; unset means true.
-    pub fn button_depth_enabled(&self) -> bool {
-        self.button_depth.unwrap_or(true)
+    /// The edges of a button that is not selected; unset means a raised line.
+    pub fn button_relief(&self) -> ButtonRelief {
+        ButtonRelief::of(self.button_depth.unwrap_or(ButtonDepth::Lines(true)))
+    }
+
+    /// The edges of a selected button; unset means the opposite of [`Self::button_relief`].
+    /// `true` is a sunken line, the usual look of a selected button.
+    pub fn pressed_button_relief(&self) -> ButtonRelief {
+        match self.button_pressed_depth {
+            None => self.button_relief().opposite(),
+            Some(ButtonDepth::Lines(true)) => ButtonRelief::Line { sunken: true },
+            Some(depth) => ButtonRelief::of(depth),
+        }
+    }
+
+    pub fn button_edge_or_default(&self) -> ButtonEdge {
+        self.button_edge.unwrap_or_default()
+    }
+
+    /// The font of button labels.
+    pub fn button_font(&self) -> ButtonFont<'_> {
+        ButtonFont {
+            family: named(self.button_font.as_deref()),
+            weight: self.button_font_weight,
+            italic: self.button_font_italic,
+            size: self.button_font_size,
+        }
+    }
+
+    /// The font of pane titles, which takes each part that `title_font*` leaves unset from
+    /// [`Self::button_font`].
+    pub fn title_font(&self) -> ButtonFont<'_> {
+        let buttons = self.button_font();
+        ButtonFont {
+            family: match &self.title_font {
+                Some(family) => named(Some(family)),
+                None => buttons.family,
+            },
+            weight: self.title_font_weight.or(buttons.weight),
+            italic: self.title_font_italic.or(buttons.italic),
+            size: self.title_font_size.or(buttons.size),
+        }
     }
 
     /// The scroll animation length in milliseconds; unset means
@@ -254,6 +396,11 @@ impl TerminalConfig {
     pub fn opacity_mode_or_default(&self) -> OpacityMode {
         self.opacity_mode.unwrap_or_default()
     }
+}
+
+/// A family that is not blank.
+fn named(family: Option<&str>) -> Option<&str> {
+    family.filter(|family| !family.trim().is_empty())
 }
 
 /// Parses one `font_features` entry: an optional single leading `+` (on, the

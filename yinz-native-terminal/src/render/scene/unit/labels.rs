@@ -1,0 +1,376 @@
+use super::*;
+use crate::emulation::color::{Paints, Srgb};
+use crate::emulation::selection::Selection;
+use crate::emulation::terminal::TerminalState;
+use crate::render::retained::RetainedScene;
+use crate::render::scene::tests::cache as grid_cache;
+use crate::render::scene::{
+    build_row, centred, row_places, BlinkPhase, CursorOptions, RowScratch, SceneInputs,
+};
+use crate::testing::painter::Painter;
+use crate::text::font::labels_tests::{proportional, stack};
+use crate::text::font::LabelFont;
+use yinz_types::structured_render::{ButtonCell, GeometryRecord, PaneRect, WireCell, WireColor};
+
+const FACE: Srgb = [100, 120, 140];
+const INK: Srgb = [250, 250, 250];
+
+fn on_button(cell: &mut WireCell) {
+    cell.bg = WireColor::Rgb(FACE[0], FACE[1], FACE[2]).pack();
+    cell.fg = WireColor::Rgb(INK[0], INK[1], INK[2]).pack();
+    cell.attrs |= ButtonCell::default().attrs();
+}
+
+fn cache() -> GlyphCache {
+    GlyphCache::new(stack(Some(proportional()), None))
+}
+
+fn context<'a>(state: &'a TerminalState, paints: &'a Paints, cache: &GlyphCache) -> RowContext<'a> {
+    RowContext::new(
+        SceneInputs {
+            state,
+            phase: BlinkPhase::On,
+            paints,
+            cursor: CursorOptions::default(),
+            hovered_link: None,
+            preedit: None,
+        },
+        cache,
+    )
+}
+
+fn row(state: &TerminalState, cache: &mut GlyphCache, selection: Option<&Selection>) -> RowScene {
+    let mut out = RowScene::default();
+    let paints = Paints::default();
+    let context = context(state, &paints, cache).with_selection(selection);
+    build_row(&context, cache, 0, &mut RowScratch::default(), &mut out);
+    out
+}
+
+/// The first and last pixel column of these glyphs.
+fn extent(glyphs: &[GlyphQuad]) -> (i32, i32) {
+    let left = glyphs.iter().map(|glyph| glyph.x).min().unwrap();
+    let right = glyphs
+        .iter()
+        .map(|glyph| glyph.x + glyph.entry.width as i32)
+        .max()
+        .unwrap();
+    (left, right)
+}
+
+/// A row of 24 cells with a button over `text` from the first cell.
+fn button(text: &str) -> TerminalState {
+    Painter::state(2, 24, |painter| {
+        painter.styled(0, 0, text, on_button);
+        painter.hidden_cursor(1, 0);
+    })
+}
+
+fn found(text: &str) -> Vec<(Range<usize>, usize, usize)> {
+    let state = button(text);
+    let mut cache = cache();
+    let paints = Paints::default();
+    let context = context(&state, &paints, &cache);
+    let mut scratch = RowScratch::default();
+    build_row(
+        &context,
+        &mut cache,
+        0,
+        &mut scratch,
+        &mut RowScene::default(),
+    );
+    segments(&scratch.row_paints, 0..text.chars().count())
+        .into_iter()
+        .map(|segment| (segment.cells, segment.before, segment.after))
+        .collect()
+}
+
+#[test]
+fn a_button_is_split_at_gaps_and_drawn_shapes() {
+    assert_eq!(found(" one two "), [(1..8, 1, 1)]);
+    assert_eq!(found("one  two"), [(0..3, 0, 2), (5..8, 2, 0)]);
+    assert_eq!(found("\u{e0b0} ab \u{e0b0}"), [(2..4, 1, 1)]);
+    assert_eq!(found("ab─cd"), [(0..2, 0, 0), (3..5, 0, 0)]);
+    assert_eq!(found("    "), []);
+}
+
+#[test]
+fn a_label_keeps_its_place_between_the_blanks_around_it() {
+    let segment = |before, after| Segment {
+        cells: 10..14,
+        before,
+        after,
+    };
+    // Cells 10 to 14 are pixels 100 to 140.
+    assert_eq!(place(&segment(1, 1), 10, 20.0), 110.0);
+    assert_eq!(place(&segment(3, 2), 10, 20.0), 110.0);
+    assert_eq!(place(&segment(1, 5), 10, 20.0), 100.0);
+    assert_eq!(place(&segment(5, 1), 10, 20.0), 120.0);
+    assert_eq!(place(&segment(0, 1), 10, 20.0), 100.0);
+    assert_eq!(place(&segment(1, 0), 10, 20.0), 100.0);
+    // A wider label uses half of the blanks.
+    assert_eq!(place(&segment(1, 1), 10, 50.0), 95.0);
+    assert_eq!(place(&segment(1, 5), 10, 48.0), 97.0);
+}
+
+#[test]
+fn a_label_is_centred_in_its_button_with_its_own_widths() {
+    let mut cache = cache();
+    let width = cache.metrics().width as i32;
+    let scene = row(&button(" illicit "), &mut cache, None);
+    assert_eq!(scene.glyphs.len(), 7);
+    let (left, right) = extent(&scene.glyphs);
+    assert!(right - left < 6 * width, "narrower than its cells");
+    assert!((left + right - 9 * width).abs() <= 3, "{left} {right}");
+    assert!(scene.glyphs.iter().all(|glyph| glyph.color == INK));
+
+    let grid = row(&button(" illicit "), &mut grid_cache(), None);
+    assert_eq!(scene.rects, grid.rects, "the button keeps its cells");
+}
+
+#[test]
+fn other_text_and_a_kind_without_a_font_keep_the_grid() {
+    let plain = Painter::state(2, 24, |painter| {
+        painter.text(0, 0, " illicit ");
+        painter.hidden_cursor(1, 0);
+    });
+    let mut title_only = GlyphCache::new(stack(None, Some(proportional())));
+    for (state, cache) in [
+        (&plain, &mut cache()),
+        (&button(" illicit "), &mut title_only),
+    ] {
+        let scene = row(state, cache, None);
+        let grid = row(state, &mut grid_cache(), None);
+        let places = |scene: &RowScene| -> Vec<(i32, i32)> {
+            scene.glyphs.iter().map(|quad| (quad.x, quad.y)).collect()
+        };
+        assert_eq!(places(&scene), places(&grid));
+    }
+}
+
+#[test]
+fn a_long_label_shrinks_and_then_ends_in_an_ellipsis() {
+    let mut cache = cache();
+    let metrics = cache.metrics();
+    let width = metrics.width as i32;
+    let ink = |cache: &mut GlyphCache, text: &str| {
+        let cells = text.chars().count() as i32;
+        let scene = row(&button(text), cache, None);
+        let (left, right) = extent(&scene.glyphs);
+        assert!(
+            left >= width / 2 && right <= cells * width - width / 2 + 1,
+            "{text}: {left} {right}"
+        );
+        let height = scene
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.entry.height)
+            .max()
+            .unwrap();
+        (scene.glyphs.len(), height)
+    };
+    let (whole, full) = ink(&mut cache, " Noel ");
+    assert_eq!(whole, 4);
+    // Nearly as wide as its cells: all of its letters, but smaller.
+    let (letters, smaller) = ink(&mut cache, " MMOON ");
+    assert_eq!(letters, 5);
+    assert!(smaller < full, "{smaller} {full}");
+    // Far wider than its cells.
+    let (letters, _) = ink(&mut cache, " WWWWWWWWWW ");
+    assert!((3..10).contains(&letters), "{letters}");
+}
+
+#[test]
+fn a_shortened_label_keeps_whole_characters_and_no_gap() {
+    let mut cache = cache();
+    let width = cache.metrics().width as i32;
+    let state = |text: &str| {
+        let wide = text.chars().count() * 2;
+        Painter::state(2, 24, |painter| {
+            for (at, character) in text.chars().enumerate() {
+                painter.wide_styled(0, at * 2, character, on_button);
+            }
+            painter.styled(0, wide, "W", on_button);
+            painter.hidden_cursor(1, 0);
+        })
+    };
+    // Emoji keep their cells, so there is no room for the W. All but the last fit.
+    let scene = row(&state("😀😀😀😀"), &mut cache, None);
+    assert_eq!(scene.color_glyphs.len(), 3);
+    assert_eq!(scene.glyphs.len(), 1, "the ellipsis");
+    assert!(extent(&scene.color_glyphs).1 <= extent(&scene.glyphs).0);
+    assert!(extent(&scene.glyphs).1 <= 9 * width);
+    // One would leave only the ellipsis, so it stays in its cells.
+    let one = state("😀");
+    let scene = row(&one, &mut cache, None);
+    let grid = row(&one, &mut grid_cache(), None);
+    assert_eq!(scene.color_glyphs.len(), 1);
+    assert_eq!(scene.glyphs.len(), grid.glyphs.len());
+
+    let scene = row(&button("WW WWWWWW"), &mut cache, None);
+    let last = &scene.glyphs[scene.glyphs.len() - 2..];
+    let gap = last[1].x - (last[0].x + last[0].entry.width as i32);
+    assert!(gap <= 2, "{gap}");
+}
+
+#[test]
+fn letters_have_the_colours_of_their_cells() {
+    let state = Painter::state(2, 24, |painter| {
+        painter.styled(0, 0, " ", on_button);
+        painter.styled(0, 1, "x", |cell| {
+            on_button(cell);
+            cell.fg = WireColor::Rgb(255, 0, 0).pack();
+        });
+        painter.styled(0, 2, " new ", on_button);
+        painter.hidden_cursor(1, 0);
+    });
+    let scene = row(&state, &mut cache(), None);
+    let colors: Vec<Srgb> = scene.glyphs.iter().map(|glyph| glyph.color).collect();
+    assert_eq!(colors, [[255, 0, 0], INK, INK, INK]);
+}
+
+#[test]
+fn characters_the_font_lacks_keep_their_cells_within_the_label() {
+    let mut cache = cache();
+    let metrics = cache.metrics();
+    let state = Painter::state(2, 24, |painter| {
+        painter.styled(0, 0, " ill ", on_button);
+        painter.wide_styled(0, 5, '😀', on_button);
+        painter.styled(0, 7, " ill ", on_button);
+        painter.hidden_cursor(1, 0);
+    });
+    let scene = row(&state, &mut cache, None);
+    assert_eq!(scene.glyphs.len(), 6);
+    let [emoji] = scene.color_glyphs[..] else {
+        panic!("{:?}", scene.color_glyphs);
+    };
+    let (before, after) = (extent(&scene.glyphs[..3]), extent(&scene.glyphs[3..]));
+    let end = emoji.x + emoji.entry.width as i32;
+    assert!(
+        before.1 < emoji.x && end < after.0,
+        "{before:?} {emoji:?} {after:?}"
+    );
+    let middle = (before.0 + after.1) / 2;
+    assert!((middle - 6 * metrics.width as i32).abs() <= 2, "{middle}");
+}
+
+#[test]
+fn selected_and_right_to_left_labels_stay_in_their_cells() {
+    let places = |scene: &RowScene| -> Vec<(i32, i32)> {
+        scene.glyphs.iter().map(|quad| (quad.x, quad.y)).collect()
+    };
+    let state = button(" illicit ");
+    let selection = Selection::at(0, 2).extended_to(0, 4);
+    assert_eq!(
+        places(&row(&state, &mut cache(), Some(&selection))),
+        places(&row(&state, &mut grid_cache(), Some(&selection)))
+    );
+    let state = button(" \u{5e9}\u{5dc}ab ");
+    assert_eq!(
+        places(&row(&state, &mut cache(), None)),
+        places(&row(&state, &mut grid_cache(), None))
+    );
+}
+
+#[test]
+fn a_button_in_a_panes_frame_is_a_title() {
+    let state = Painter::state(4, 24, |painter| {
+        painter.geometry(&GeometryRecord {
+            panes: vec![
+                PaneRect {
+                    cols: 24,
+                    rows: 3,
+                    top: 1,
+                    ..PaneRect::default()
+                },
+                PaneRect {
+                    x: 12,
+                    cols: 12,
+                    rows: 1,
+                    ..PaneRect::default()
+                },
+            ],
+        });
+    });
+    let (cache, paints) = (cache(), Paints::default());
+    let grid = context(&state, &paints, &cache);
+    assert_eq!(grid.label_kind(0, 2), LabelKind::Title);
+    assert_eq!(grid.label_kind(1, 2), LabelKind::Button, "in the content");
+    assert_eq!(grid.label_kind(0, 14), LabelKind::Button, "in a pane above");
+    assert_eq!(grid.label_kind(3, 2), LabelKind::Button, "in no pane");
+    let title = context(&state, &paints, &cache).with_title(true);
+    assert_eq!(title.label_kind(1, 2), LabelKind::Title);
+}
+
+#[test]
+fn a_larger_label_stays_in_its_row() {
+    let label = LabelFont {
+        scale: Some(3.0),
+        ..proportional()
+    };
+    let mut cache = GlyphCache::new(stack(Some(label), None));
+    let height = cache.metrics().height as i32;
+    let scene = row(&button("      jggq|Q      "), &mut cache, None);
+    assert!(!scene.glyphs.is_empty());
+    for glyph in &scene.glyphs {
+        assert!(glyph.y >= 0 && glyph.y + glyph.entry.height as i32 <= height);
+    }
+}
+
+/// Rows closer together than cells are drawn one by one, so each has the whole label. Whole rows are
+/// drawn together and have it once.
+#[test]
+fn a_label_moves_to_the_middle_of_its_rows_beside_a_notch() {
+    let mut cache = cache();
+    let (height, text) = (cache.metrics().height, cache.text_span());
+    let state = Painter::state(3, 24, |painter| {
+        painter.styled(0, 0, " illicit ", on_button);
+        painter.styled(1, 0, "         ", |cell| {
+            on_button(cell);
+            cell.attrs |= ButtonCell {
+                joined: true,
+                ..ButtonCell::default()
+            }
+            .attrs();
+        });
+        painter.hidden_cursor(2, 0);
+    });
+    let still = row(&state, &mut cache, None).glyphs;
+    assert!(!still.is_empty());
+    for crop in [0, 2] {
+        let pitch = height - 2 * crop;
+        let places = row_places(0..2, 0, (pitch, crop), 0..2 * pitch as i32, (0, 0));
+        let mut scene = RetainedScene::new();
+        scene.set_buttons(None, centred(places, (pitch, crop), height));
+        scene.refresh(
+            SceneInputs {
+                state: &state,
+                phase: BlinkPhase::On,
+                paints: &Paints::default(),
+                cursor: CursorOptions::default(),
+                hovered_link: None,
+                preedit: None,
+            },
+            &mut cache,
+        );
+        let above = text.top as i32 - crop as i32;
+        let below = 2 * pitch as i32 - above - text.height as i32;
+        let moved = |down: i32| -> Vec<GlyphQuad> {
+            let glyphs = still.iter().cloned();
+            glyphs
+                .map(|glyph| GlyphQuad {
+                    y: glyph.y + down,
+                    ..glyph
+                })
+                .collect()
+        };
+        let down = (below - above) / 2;
+        assert!(down > 0);
+        assert_eq!(scene.rows()[0].glyphs, moved(down), "{crop}");
+        let second = match crop {
+            0 => vec![],
+            _ => moved(down + (height - pitch) as i32),
+        };
+        assert_eq!(scene.rows()[1].glyphs, second, "{crop}");
+    }
+}

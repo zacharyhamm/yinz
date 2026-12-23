@@ -2,6 +2,7 @@ use crate::text::font::font_file;
 use crate::text::font::has_weight_axis;
 use crate::text::font::is_color_capable;
 use crate::text::font::weight_coords;
+use crate::text::font::FaceRequest;
 use crate::text::font::FaceStyle;
 use crate::text::font::FontId;
 use crate::text::font::FontOptions;
@@ -176,8 +177,17 @@ impl FontStack {
 
     /// The face of `family` closest to `style`, loaded into the stack.
     pub(super) fn requested_style(&mut self, family: &str, style: FaceStyle) -> Option<FontId> {
+        self.requested_face(family, style, self.request(style))
+    }
+
+    /// The face of `family` closest to `request`, loaded into the stack for text in `style`.
+    pub(super) fn requested_face(
+        &mut self,
+        family: &str,
+        style: FaceStyle,
+        request: FaceRequest,
+    ) -> Option<FontId> {
         let discovery = self.discovery?;
-        let request = self.request(style);
         let (path, index) = discovery.match_family(family, request)?;
         let font = self.adopt(path.clone(), index, request.weight)?;
         if let Some(diagnostic) = super::files::face_mismatch(&self.faces[font.0], request) {

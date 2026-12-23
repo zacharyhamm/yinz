@@ -5608,7 +5608,7 @@ fn extended_padding_margins_follow_mode_origin_remainder_and_transparency() {
 #[test]
 #[cfg(unix)]
 fn extended_padding_has_the_edges_of_the_buttons_beside_it() {
-    use yinz_types::input::native_terminal::PaddingColor;
+    use yinz_types::input::native_terminal::{ButtonDepth, PaddingColor};
     use yinz_types::structured_render::{ButtonCell, WireColor};
 
     let mut app = switch_app(CliArgs::default());
@@ -5678,7 +5678,7 @@ fn extended_padding_has_the_edges_of_the_buttons_beside_it() {
         }
     }
 
-    app.settings.button_depth = Some(false);
+    app.settings.button_depth = Some(ButtonDepth::Lines(false));
     assert!(app.button_margins(None, window, origin).is_empty());
     assert!(app.button_margins(Some(band), window, origin).is_empty());
 }

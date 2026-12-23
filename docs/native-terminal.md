@@ -211,6 +211,16 @@ terminal {
     cursor_unfocused_hollow true
     smooth_scrolling true
     button_depth true
+    button_pressed_depth true
+    button_edge "solid"
+    button_font "Inter"
+    button_font_weight 600
+    button_font_italic false
+    button_font_size 11.0
+    title_font "Inter"
+    title_font_weight 400
+    title_font_italic true
+    title_font_size 11.0
     scroll_animation_duration 100
     startup_mode "remember"
     macos_option_as_alt "none"
@@ -747,7 +757,10 @@ with the session's effective saved files, where omission means `true`, so an
 explicit `true` against an unset saved value is equivalent. `smooth_scrolling`,
 `button_depth` and `scroll_animation_duration` work the same way: each requires
 `--write` or a saved edit and is compared with the effective saved files, where
-omission means `true`, `true` and 100 milliseconds respectively. An invalid fragment, with or without `--write`, is refused with
+omission means `true`, `true` and 100 milliseconds respectively. So do
+`button_pressed_depth`, `button_edge` and the `button_font*` and `title_font*`
+settings, whose defaults are under [Button font and depth](#button-font-and-depth).
+An invalid fragment, with or without `--write`, is refused with
 the same per-entry message as file validation, such as the `"ss1"` error above; it
 names the entry rather than drawing the source pointer that `yinz setup --check`
 shows. For example, disable and then restore ligatures:
@@ -1085,20 +1098,6 @@ session switch, a font or cell metric change, and a reload that changes either
 setting cancel running slides. Headless capture applies the same frames but
 never draws. Touchpad momentum is not provided.
 
-`button_depth` takes a plain boolean, `true` by default. The server marks the cells
-of tabs, tab groups, key hints, other ribbons, command palette buttons and, with
-`pane_frame_style "titles"`, pane titles. The window draws a light edge at the top
-and left of each button and a dark one at the bottom and right, or the reverse for
-a selected button, which looks pressed in. Pane titles are always raised. The
-shades come from each button's own color, by the rules of Tk's 3D borders. Where a
-button ends in an arrow, the arrow stays and that side gets no edge. A tab that
-takes several rows beside a notch is one button, and the edges follow the rows
-where the window spaces or crops them. `false` draws buttons flat; titles beside a
-notch are still centred. A reload that
-changes the setting rebuilds rows only, without font or geometry work. The mark is
-three bits of a cell's attributes, needs no negotiated feature, and is ignored by
-older windows. ANSI clients never receive it.
-
 Issue #115 observations (2026-11-24): this worktree's debug binary ran in
 bounded foreground headless Sway 1.12 sessions (GLES2 renderer) on a
 1200×600 output at scale 2. A second empty output received focus, and a
@@ -1139,6 +1138,64 @@ but middle click still reads the regular clipboard. Set it in the local
 configuration too.
 Ctrl+Shift+plus/minus/0 or Command+plus/minus/0 changes or resets font zoom.
 Host queries do not receive clipboard contents.
+
+### Button font and depth
+
+The server marks the cells of tabs, tab groups, key hints, other ribbons, command
+palette buttons and, with `pane_frame_style "titles"` (the default), pane titles. The
+window gives those buttons raised or sunken edges, and can draw their labels in a font of
+their own. All these settings go in `terminal { }` and reload while the window is open:
+
+| Setting | Value | When omitted |
+|---|---|---|
+| `button_font` | Any installed family, monospace or not | The terminal's font |
+| `button_font_weight` | Integer from 100 to 900 | Each label's own weight, regular or bold |
+| `button_font_italic` | `true` or `false` | Each label's own slant |
+| `button_font_size` | Points from 3 to 384 | `font_size` |
+| `title_font`, `title_font_weight`, `title_font_italic`, `title_font_size` | The same, for pane titles only | The matching `button_font` setting |
+| `button_depth` | Whole logical pixels from -16 to 16, or a boolean | `true` |
+| `button_pressed_depth` | The same, for selected buttons | The opposite of `button_depth` |
+| `button_edge` | `"solid"` or `"soft"` | `"solid"` |
+
+```kdl
+terminal {
+    button_font "Inter"
+    button_font_weight 600
+    title_font_italic true
+    button_depth 3
+    button_pressed_depth -2
+    button_edge "soft"
+}
+```
+
+A positive depth raises a button, a negative one sinks it in, and 0 or `false` draws it
+flat. `true` draws an edge as thick as the font's lines: raised for `button_depth`, sunken
+for `button_pressed_depth`. Pane titles always use `button_depth`. Depths in pixels follow
+zoom and the display's scale. An edge takes at most a third of the row's height and one
+cell of its width, so a deeper setting looks the same from there on; a larger `line_height`
+makes room for more. The light and dark shades come from each button's own color, by the
+rules of Tk's 3D borders. `"soft"` fades them into that color, which needs an edge of two or
+more pixels to show. Where a button ends in an arrow, the arrow stays and that side gets no
+edge. A tab that takes several rows beside a notch is one button, and the edges follow the
+rows where the window spaces or crops them. Its title is centred there also if buttons are
+flat.
+
+The session sizes buttons in cells of the terminal's font, so a label font does not change
+how wide a button is or where clicks land. A label is centered where its cells were, or
+stays at the side it was aligned to. One that is too wide shrinks to as little as 70% of its
+size and then ends in `…`. A font that is too tall for the row shrinks to fit it. Characters
+that the font lacks, such as emoji and icons, keep the terminal's fonts and cells. A label
+is drawn in cells of the terminal's font while part of it is selected or under the cursor,
+and always if it has right-to-left text.
+
+A blank `button_font` or `title_font` is the terminal's font, so `title_font ""` keeps
+titles in it when buttons have another. With `system_fonts false` no family is looked up,
+and with a family that is not installed the window logs that and uses the terminal's font.
+A family without the weight you ask for, or without an italic, uses its closest face and
+logs that too.
+None of these settings affect other terminals or the web client. The mark is three bits of a
+cell's attributes, needs no negotiated feature, and is ignored by older windows. ANSI
+clients never receive it.
 
 ### Text size of one pane
 

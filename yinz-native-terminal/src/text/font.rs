@@ -10,10 +10,14 @@ use swash::FontRef;
 
 use crate::text::discovery::Discovery;
 
+#[cfg(test)]
+pub(crate) use labels::tests as labels_tests;
+pub use labels::{LabelFace, LabelFont, LabelKind, ShapedLabel, LABEL_STEPS};
 pub use swash::GlyphId;
 
 mod clusters;
 mod files;
+mod labels;
 mod lookup;
 mod raster;
 mod shaping;
@@ -82,6 +86,9 @@ pub enum FaceStyle {
 }
 
 impl FaceStyle {
+    /// Every style, by its [`Self::index`].
+    pub const ALL: [Self; 4] = [Self::Regular, Self::Bold, Self::Italic, Self::BoldItalic];
+
     pub fn of(bold: bool, italic: bool) -> Self {
         match (bold, italic) {
             (false, false) => FaceStyle::Regular,
@@ -287,6 +294,12 @@ pub struct FontOptions {
     pub weight: u16,
     pub features: Vec<FontFeature>,
     pub cell: CellAdjust,
+    /// The font of button labels and that of pane titles. `None` draws them in cells like other
+    /// text. Skipped then, so a native resume record without them keeps its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buttons: Option<LabelFont>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub titles: Option<LabelFont>,
 }
 
 impl FontOptions {
@@ -314,6 +327,8 @@ impl Default for FontOptions {
             weight: DEFAULT_FONT_WEIGHT,
             features: Vec::new(),
             cell: CellAdjust::default(),
+            buttons: None,
+            titles: None,
         }
     }
 }
@@ -399,6 +414,8 @@ pub struct FontStack {
     coords: Vec<Vec<i16>>,
     color_capable: Vec<bool>,
     primary: [FontId; 4],
+    /// Whether `primary` comes from the requested family and not from the embedded fonts.
+    named_primary: bool,
     /// Faces from the families set for one style each, tried before that
     /// style's primary face.
     styled: [Option<StyleFace>; 4],
@@ -412,6 +429,7 @@ pub struct FontStack {
     /// How far the characters of [`TextSpan`] reach above and below the baseline in any style, if
     /// the primary faces have outlines for them.
     letters: Option<(f32, f32)>,
+    labels: labels::Labels,
     context: ScaleContext,
     shaping: ShapeContext,
     discovery: Option<Discovery>,
@@ -473,6 +491,7 @@ impl FontStack {
             coords,
             color_capable,
             primary: embedded_primary,
+            named_primary: false,
             styled: [None; 4],
             fallbacks: match emoji {
                 Some(_) => vec![FontId(4), EMOJI_FONT, SYMBOLS_FONT],
@@ -485,6 +504,7 @@ impl FontStack {
             metrics,
             placement,
             letters: None,
+            labels: labels::Labels::default(),
             context: ScaleContext::new(),
             shaping: ShapeContext::new(),
             discovery,
@@ -510,7 +530,10 @@ impl FontStack {
                 );
             } else {
                 match stack.requested_family(family) {
-                    Some(primary) => stack.primary = primary,
+                    Some(primary) => {
+                        stack.primary = primary;
+                        stack.named_primary = true;
+                    },
                     None => report!(
                         "no font family named {:?} resolved; \
                      rendering with the embedded font instead",
@@ -531,6 +554,7 @@ impl FontStack {
         stack.metrics = metrics;
         stack.placement = placement;
         stack.styled = stack.requested_styles(options);
+        stack.load_labels(options);
         stack.letters = stack.measure_letters();
         stack.report_unprovided_features(&options.features);
         Ok(stack)
@@ -589,7 +613,8 @@ impl FontStack {
             })
         });
         let style_changed = old_styled != self.styled;
-        if style_changed {
+        // Label fonts move only with the cell, which is a change of glyph placement below.
+        if self.place_labels() || style_changed {
             self.letters = self.measure_letters();
         }
         if old_metrics.width != metrics.width || style_changed {
@@ -651,39 +676,49 @@ impl FontStack {
     }
 
     /// Measures every style's face: tab titles are bold, and a bold face can reach higher than
-    /// the regular one.
+    /// the regular one. Labels can have a font of their own.
     fn measure_letters(&mut self) -> Option<(f32, f32)> {
-        let mut faces = [
-            FaceStyle::Regular,
-            FaceStyle::Bold,
-            FaceStyle::Italic,
-            FaceStyle::BoldItalic,
-        ]
-        .map(|style| self.primary_of(style).0)
-        .to_vec();
+        let faces = FaceStyle::ALL.map(|style| self.primary_of(style));
+        [self.reach_of(&faces, self.size), self.label_reach()]
+            .into_iter()
+            .flatten()
+            .reduce(farthest)
+    }
+
+    /// How far the letters of any of these faces reach above and below their baseline.
+    fn reach_of(&mut self, faces: &[FontId], size: f32) -> Option<(f32, f32)> {
+        let mut faces: Vec<usize> = faces.iter().map(|font| font.0).collect();
         faces.sort_unstable();
         faces.dedup();
         faces
             .into_iter()
-            .filter_map(|index| self.measure_letters_of(index))
+            .filter_map(|index| {
+                let letters = ('0'..='9')
+                    .chain('A'..='Z')
+                    .chain('a'..='z')
+                    // The tab bar writes `[!]`, `(FULLSCREEN)` and `+` itself.
+                    .chain("()[]!+".chars());
+                self.reach(index, size, letters)
+            })
             .reduce(farthest)
     }
 
-    fn measure_letters_of(&mut self, index: usize) -> Option<(f32, f32)> {
+    fn reach(
+        &mut self,
+        index: usize,
+        size: f32,
+        letters: impl Iterator<Item = char>,
+    ) -> Option<(f32, f32)> {
         let font = self.faces[index];
         let mut scaler = self
             .context
             .builder(font)
-            .size(self.size)
+            .size(size)
             .hint(false)
             .normalized_coords(self.coords[index].iter())
             .build();
         let charmap = font.charmap();
-        ('0'..='9')
-            .chain('A'..='Z')
-            .chain('a'..='z')
-            // The tab bar writes `[!]`, `(FULLSCREEN)` and `+` itself.
-            .chain("()[]!+".chars())
+        letters
             .filter_map(|letter| scaler.scale_outline(charmap.map(letter)))
             .map(|outline| outline.bounds())
             .filter(|bounds| !bounds.is_empty())

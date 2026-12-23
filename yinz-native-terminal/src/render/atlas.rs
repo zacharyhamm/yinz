@@ -9,7 +9,7 @@ use crate::emulation::screen_buffer::TermSize;
 use crate::render::sprites;
 use crate::text::font::{
     CellChange, CellMetrics, ClusterRaster, FaceStyle, FontId, FontStack, Glyph, GlyphBitmap,
-    GlyphContent, GlyphId, ShapedGlyph, TextSpan,
+    GlyphContent, GlyphId, LabelFace, LabelKind, ShapedGlyph, ShapedLabel, TextSpan,
 };
 
 const ATLAS_WIDTH: u32 = 4096;
@@ -28,6 +28,16 @@ pub struct RasterKey {
     pub glyph: GlyphId,
     pub budget: u32,
     pub spill: u32,
+}
+
+/// A glyph of a button label, which has its own size and can start between two pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LabelKey {
+    pub font: FontId,
+    pub glyph: GlyphId,
+    /// In steps of a pixel's [`crate::text::font::LABEL_STEPS`]th, like `shift`.
+    pub size: u32,
+    pub shift: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -316,6 +326,7 @@ pub struct GlyphCache {
     color: GlyphAtlas,
     entries: HashMap<RasterKey, Option<RenderedGlyph>>,
     clusters: HashMap<(FaceStyle, GlyphKey, u32), ClusterLookup>,
+    labels: HashMap<LabelKey, Option<RenderedGlyph>>,
     generation: u64,
     exhausted: bool,
     overflowed_at: Option<Instant>,
@@ -340,6 +351,7 @@ impl GlyphCache {
             color,
             entries: HashMap::new(),
             clusters: HashMap::new(),
+            labels: HashMap::new(),
             generation: next_revision(),
             exhausted: false,
             overflowed_at: None,
@@ -410,6 +422,7 @@ impl GlyphCache {
         self.color = self.color.renewed();
         self.entries.clear();
         self.clusters.clear();
+        self.labels.clear();
         self.generation = next_revision();
         self.exhausted = false;
         self.flushes += 1;
@@ -450,6 +463,15 @@ impl GlyphCache {
         self.fonts.primary_of(style)
     }
 
+    /// Whether a character's glyph is drawn as it is in its cells, and not fitted into them.
+    pub fn fills_cell(&mut self, style: FaceStyle, character: char) -> bool {
+        sprites::is_sprite(character)
+            || self
+                .fonts
+                .lookup(style, character)
+                .is_none_or(|glyph| self.fonts.is_primary(glyph.font))
+    }
+
     pub fn face_of(&mut self, style: FaceStyle, character: char) -> Option<FontId> {
         self.fonts.lookup(style, character).map(|glyph| glyph.font)
     }
@@ -485,10 +507,60 @@ impl GlyphCache {
             ClusterRaster::Uncovered => ClusterLookup::PerCell,
         };
         self.clusters.insert(cache_key, lookup);
-        if self.entries.len() + self.clusters.len() >= MAX_ENTRIES {
+        self.limit_entries();
+        lookup
+    }
+
+    /// Whether any kind of label has a font of its own.
+    pub fn has_labels(&self) -> bool {
+        [LabelKind::Button, LabelKind::Title]
+            .into_iter()
+            .any(|kind| self.label_face(kind, FaceStyle::Regular).is_some())
+    }
+
+    /// The font of labels in `style`, or `None` if they are drawn in cells.
+    pub fn label_face(&self, kind: LabelKind, style: FaceStyle) -> Option<LabelFace> {
+        self.fonts.label_face(kind, style)
+    }
+
+    /// Whether `font` draws every character of `text`.
+    pub fn draws(&self, font: FontId, text: &str) -> bool {
+        self.fonts.draws(font, text)
+    }
+
+    pub fn shape_label(&mut self, font: FontId, size: f32, text: &str) -> Rc<ShapedLabel> {
+        self.fonts.shape_label(font, size, text)
+    }
+
+    pub fn label_glyph(&mut self, key: LabelKey) -> Lookup {
+        if let Some(cached) = self.labels.get(&key) {
+            return cached.map_or(Lookup::Blank, Lookup::Rendered);
+        }
+        if self.exhausted {
+            return Lookup::Blank;
+        }
+        let glyph = Glyph {
+            font: key.font,
+            glyph: key.glyph,
+        };
+        let bitmap = self.fonts.rasterize_label(glyph, key.size, key.shift);
+        let rendered = match bitmap.map(|bitmap| self.insert(&bitmap)) {
+            Some(Insertion::Placed(rendered)) => Some(rendered),
+            Some(Insertion::OutOfRoom) => {
+                self.exhausted = true;
+                return Lookup::Blank;
+            },
+            Some(Insertion::Impossible) | None => None,
+        };
+        self.labels.insert(key, rendered);
+        self.limit_entries();
+        rendered.map_or(Lookup::Blank, Lookup::Rendered)
+    }
+
+    fn limit_entries(&mut self) {
+        if self.entries.len() + self.clusters.len() + self.labels.len() >= MAX_ENTRIES {
             self.exhausted = true;
         }
-        lookup
     }
 
     pub fn shaped_glyph(&mut self, font: FontId, glyph: GlyphId, budget: u32) -> Lookup {
@@ -588,9 +660,7 @@ impl GlyphCache {
 
     fn remember(&mut self, key: RasterKey, rendered: Option<RenderedGlyph>) {
         self.entries.insert(key, rendered);
-        if self.entries.len() + self.clusters.len() >= MAX_ENTRIES {
-            self.exhausted = true;
-        }
+        self.limit_entries();
     }
 
     fn insert(&mut self, bitmap: &GlyphBitmap) -> Insertion {

@@ -18,7 +18,7 @@ use crate::input::links::LinkRun;
 use crate::render::atlas::{AtlasEntry, GlyphCache};
 use crate::render::cursor_trail::CursorSnapshot;
 use crate::render::sprites::is_sprite;
-use crate::text::font::{CellMetrics, FaceStyle, FontId, TextSpan};
+use crate::text::font::{CellMetrics, FaceStyle, FontId, LabelKind, TextSpan};
 use yinz_types::input::native_terminal::OpacityMode;
 
 mod bevel;
@@ -26,6 +26,7 @@ mod centering;
 mod decorations;
 mod glyphs;
 mod images;
+mod labels;
 mod margins;
 mod runs;
 mod units;
@@ -38,7 +39,7 @@ use runs::{next_run, push_run, run_key, ShapedRun};
 use units::{mark_units, push_unit, UnitCols};
 
 pub(crate) use bevel::has_buttons;
-pub use bevel::{centred, margin_places, placed_edges, row_places, RowPlace};
+pub use bevel::{centred, margin_places, placed_edges, row_places, ButtonEdges, RowPlace};
 pub use images::{image_area, images_of, resident_images};
 pub(crate) use margins::cut_out;
 use margins::row_span;
@@ -936,15 +937,17 @@ pub struct RowContext<'a> {
     held_out: &'a [HeldOut],
     only: Option<&'a HeldOut>,
     selection: Option<&'a Selection>,
-    /// Whether buttons get edges.
-    button_edges: bool,
+    /// `None` if buttons have no edges.
+    button_edges: Option<ButtonEdges>,
     /// The rows whose colours cover more or less than their cells.
     places: &'a [RowPlace],
     centering: Centering,
+    /// Whether the whole grid is a pane's title.
+    title: bool,
 }
 
 impl<'a> RowContext<'a> {
-    pub fn with_buttons(mut self, edges: bool, places: &'a [RowPlace]) -> Self {
+    pub fn with_buttons(mut self, edges: Option<ButtonEdges>, places: &'a [RowPlace]) -> Self {
         self.button_edges = edges;
         self.places = places;
         self
@@ -966,6 +969,26 @@ impl<'a> RowContext<'a> {
         let (place, slot) = self.centred_place(row)?;
         let end = place.cell + self.metrics.height as i32;
         Some(slot.start.max(place.cell) - place.cell..slot.end.min(end) - place.cell)
+    }
+
+    pub fn with_title(mut self, title: bool) -> Self {
+        self.title = title;
+        self
+    }
+
+    /// Whether a button here is a pane's title, which is in the pane but not in its content.
+    fn label_kind(&self, row: usize, col: usize) -> LabelKind {
+        let in_title = || {
+            let (x, y) = (u16::try_from(col).ok()?, u16::try_from(row).ok()?);
+            let panes = &self.state.geometry().panes;
+            let pane = panes.iter().rev().find(|pane| pane.contains(x, y))?;
+            Some(!pane.content_contains(x, y))
+        };
+        if self.title || in_title().unwrap_or(false) {
+            LabelKind::Title
+        } else {
+            LabelKind::Button
+        }
     }
 
     pub fn with_held_out(mut self, held_out: &'a [HeldOut]) -> Self {
@@ -1080,9 +1103,10 @@ impl<'a> RowContext<'a> {
             held_out: &[],
             only: None,
             selection: None,
-            button_edges: false,
+            button_edges: None,
             places: &[],
             centering: Centering::default(),
+            title: false,
         }
     }
 
@@ -1360,17 +1384,23 @@ fn push_cells(
 
     shaped.clear();
     shaped.resize(context.size.cols, false);
+    let place = (source, target, origin_y);
+    labels::push_labels(out, context, cache, row_paints, place, shaped);
     if context.shaping {
         run_keys.clear();
         for (col, paint) in row_paints.iter().enumerate().take(context.size.cols) {
-            let key = run_key(
-                cache,
-                paint,
-                state.geometry(),
-                row,
-                col,
-                context.cursor_breaks_runs,
-            );
+            let key = match shaped[col] {
+                // A label drew it.
+                true => None,
+                false => run_key(
+                    cache,
+                    paint,
+                    state.geometry(),
+                    row,
+                    col,
+                    context.cursor_breaks_runs,
+                ),
+            };
             run_keys.push(key.filter(|key| own || key.down != 0));
         }
         let mut run = Run {

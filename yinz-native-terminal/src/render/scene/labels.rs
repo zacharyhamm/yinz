@@ -1,0 +1,543 @@
+//! Button labels and pane titles in a font of their own. The session sizes a button in cells, so a
+//! label keeps to the button's cells, but its letters have their font's own widths.
+use crate::emulation::screen_buffer::Occupancy;
+use crate::render::atlas::{GlyphCache, LabelKey, Lookup};
+use crate::render::scene::glyphs::{is_invisible, push_glyphs, spill_room};
+use crate::render::scene::runs::{clipped, push_run_glyph};
+use crate::render::scene::units::{push_unit, UnitCols};
+use crate::render::scene::{GlyphQuad, RowCell, RowContext, RowScene};
+use crate::render::sprites::is_sprite;
+use crate::text::font::{FaceStyle, LabelFace, LabelKind, ShapedLabel, LABEL_STEPS};
+use std::ops::Range;
+use std::rc::Rc;
+use swash::text::{Codepoint, Script};
+use yinz_types::structured_render::ATTR_REVERSE;
+
+/// The least part of its size a label is drawn at. Below that it ends in an ellipsis.
+const SMALLEST: f32 = 0.7;
+const ELLIPSIS: &str = "…";
+
+/// Text in a button without a wider gap in it, and the blank cells on both sides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Segment {
+    cells: Range<usize>,
+    before: usize,
+    after: usize,
+}
+
+enum Piece {
+    /// Text in the label's font, and the cell of each of its characters.
+    Text {
+        style: FaceStyle,
+        text: String,
+        cells: Vec<usize>,
+    },
+    /// Cells whose text that font lacks, such as an emoji. They look as in any other text.
+    Cells(Range<usize>),
+}
+
+enum Laid {
+    Text {
+        face: LabelFace,
+        shaped: Rc<ShapedLabel>,
+        cells: Vec<usize>,
+    },
+    Cells(Range<usize>),
+}
+
+fn is_blank(entry: &RowCell) -> bool {
+    !entry.cluster && is_invisible(entry.cell.character())
+}
+
+/// Whether text from right to left needs its cells, which the session put in reading order.
+fn runs_leftwards(character: char) -> bool {
+    matches!(
+        character.script(),
+        Script::Arabic | Script::Hebrew | Script::Syriac | Script::Thaana | Script::Nko
+    )
+}
+
+/// The segments of the button whose face is `face`.
+fn segments(cells: &[RowCell], face: Range<usize>) -> Vec<Segment> {
+    let mut found: Vec<Segment> = Vec::new();
+    // The blank cells since the last other cell.
+    let mut blank = 0;
+    // Whether the last segment may continue.
+    let mut open = false;
+    for col in face.clone() {
+        let entry = &cells[col];
+        if entry.occupancy == Occupancy::WideTail {
+            if let Some(last) = found.last_mut().filter(|_| open) {
+                last.cells.end = col + 1;
+            }
+            continue;
+        }
+        // The cells' own colours, which a selection does not change.
+        let background = |at: usize| {
+            let cell = &cells[at].cell;
+            if cell.has(ATTR_REVERSE) {
+                cell.fg
+            } else {
+                cell.bg
+            }
+        };
+        let other = col > face.start
+            && (background(col) != background(col - 1) || cells[col].down != cells[col - 1].down);
+        if is_sprite(entry.cell.character()) || other {
+            open = false;
+            blank = 0;
+        }
+        if is_sprite(entry.cell.character()) {
+            continue;
+        }
+        if is_blank(entry) {
+            blank += 1;
+            if let Some(last) = found.last_mut().filter(|_| open) {
+                last.after = blank;
+            }
+            continue;
+        }
+        match found.last_mut().filter(|_| open && blank <= 1) {
+            Some(last) => {
+                last.cells.end = col + 1;
+                last.after = 0;
+            },
+            None => found.push(Segment {
+                cells: col..col + 1,
+                before: blank,
+                after: 0,
+            }),
+        }
+        open = true;
+        blank = 0;
+    }
+    found
+}
+
+/// The x of a label this wide. It keeps the side of its own cells that has less room beside it, and
+/// is centred in them if both have the same. The label can use half of a blank cell on each side.
+fn place(segment: &Segment, cell: u32, width: f32) -> f32 {
+    let cell = cell as f32;
+    let (start, end) = (
+        segment.cells.start as f32 * cell,
+        segment.cells.end as f32 * cell,
+    );
+    let (before, after) = (segment.before, segment.after);
+    let x = if before == 0 || after == 0 {
+        // Something covers the rest of the label, which must not move with it.
+        start
+    } else if before.abs_diff(after) <= 1 {
+        (start + end - width) / 2.0
+    } else if before < after {
+        start
+    } else {
+        end - width
+    };
+    let (left, right) = room(segment, cell);
+    x.min(right - width).max(left)
+}
+
+/// The pixels a label can use.
+fn room(segment: &Segment, cell: f32) -> (f32, f32) {
+    let half = |blank: usize| if blank > 0 { cell / 2.0 } else { 0.0 };
+    (
+        segment.cells.start as f32 * cell - half(segment.before),
+        segment.cells.end as f32 * cell + half(segment.after),
+    )
+}
+
+/// Splits a segment into text in the label's font and cells that it lacks.
+fn pieces(
+    context: &RowContext<'_>,
+    cache: &mut GlyphCache,
+    cells: &[RowCell],
+    row: usize,
+    segment: &Segment,
+    kind: LabelKind,
+) -> Option<Vec<Piece>> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut unit = String::new();
+    let mut col = segment.cells.start;
+    while col < segment.cells.end {
+        let entry = &cells[col];
+        let end = entry.unit_end.clamp(col + 1, segment.cells.end);
+        unit.clear();
+        for (at, part) in cells.iter().enumerate().take(end).skip(col) {
+            if part.occupancy != Occupancy::WideTail {
+                context.push_text_to(row, at, &mut unit);
+            }
+        }
+        if unit.chars().any(runs_leftwards) {
+            return None;
+        }
+        let style = entry.paint.style;
+        let face = cache.label_face(kind, style)?;
+        if cache.draws(face.font, &unit) {
+            let same = match pieces.last_mut() {
+                Some(Piece::Text {
+                    style: last,
+                    text,
+                    cells,
+                }) if *last == style => Some((text, cells)),
+                _ => None,
+            };
+            let characters = std::iter::repeat_n(col, unit.chars().count());
+            match same {
+                Some((text, cells)) => {
+                    text.push_str(&unit);
+                    cells.extend(characters);
+                },
+                None => pieces.push(Piece::Text {
+                    style,
+                    text: unit.clone(),
+                    cells: characters.collect(),
+                }),
+            }
+            col = end;
+            continue;
+        }
+        // An icon can fill the blank cell after it too.
+        let spills = !entry.complex
+            && end < segment.cells.end
+            && spill_room(cells, context.state.geometry(), row, col) > 0
+            && !cache.fills_cell(style, entry.cell.character());
+        let end = end + usize::from(spills);
+        match pieces.last_mut() {
+            Some(Piece::Cells(last)) => last.end = end,
+            _ => pieces.push(Piece::Cells(col..end)),
+        }
+        col = end;
+    }
+    Some(pieces)
+}
+
+fn width_of(piece: &Laid, cell: u32, scale: f32) -> f32 {
+    match piece {
+        Laid::Text { shaped, .. } => shaped.width * scale,
+        Laid::Cells(cells) => cells.len() as f32 * cell as f32,
+    }
+}
+
+/// Keeps what fits in `room` with an ellipsis after it, or nothing if only that would be left.
+fn shorten(
+    laid: Vec<Laid>,
+    cache: &mut GlyphCache,
+    row: &[RowCell],
+    (cell, scale, room): (u32, f32, f32),
+) -> Option<Vec<Laid>> {
+    let face = laid.iter().rev().find_map(|piece| match piece {
+        Laid::Text { face, .. } => Some(*face),
+        Laid::Cells(_) => None,
+    })?;
+    let mark = if cache.draws(face.font, ELLIPSIS) {
+        ELLIPSIS
+    } else {
+        "..."
+    };
+    let shaped = cache.shape_label(face.font, face.size, mark);
+    let mut left = room - shaped.width * scale;
+    let mut kept = Vec::new();
+    // The cell whose colour the ellipsis has.
+    let mut end = None;
+    for piece in laid {
+        let width = width_of(&piece, cell, scale);
+        let whole = width <= left;
+        left -= width;
+        let piece = match piece {
+            piece if whole => piece,
+            Laid::Text {
+                face,
+                shaped,
+                cells,
+            } => {
+                let mut glyphs = shaped.glyphs.clone();
+                glyphs.retain(|glyph| glyph.end * scale <= left + width);
+                // No gap before the ellipsis.
+                while let Some(last) = glyphs.last()
+                    && cells
+                        .get(last.source)
+                        .is_none_or(|col| is_blank(&row[*col]))
+                {
+                    glyphs.pop();
+                }
+                let width = glyphs.last().map_or(0.0, |glyph| glyph.end);
+                Laid::Text {
+                    face,
+                    shaped: Rc::new(ShapedLabel { glyphs, width }),
+                    cells,
+                }
+            },
+            Laid::Cells(cells) => {
+                let mut fits = cells.start;
+                while fits < cells.end {
+                    let next = row[fits].unit_end.max(fits + 1);
+                    if (next - cells.start) as f32 * cell as f32 > left + width {
+                        break;
+                    }
+                    fits = next;
+                }
+                Laid::Cells(cells.start..fits)
+            },
+        };
+        let last = match &piece {
+            Laid::Text { shaped, cells, .. } => shaped
+                .glyphs
+                .last()
+                .and_then(|glyph| cells.get(glyph.source).copied()),
+            Laid::Cells(cells) => cells.clone().next(),
+        };
+        if last.is_some() {
+            end = last;
+            kept.push(piece);
+        }
+        if !whole {
+            break;
+        }
+    }
+    kept.push(Laid::Text {
+        face,
+        shaped,
+        cells: vec![end?; mark.chars().count()],
+    });
+    Some(kept)
+}
+
+/// Moves what was drawn since `from` to the right by `dx`.
+fn shift(out: &mut RowScene, (rects, glyphs, colors): (usize, usize, usize), dx: i32) {
+    for rect in &mut out.rects[rects..] {
+        rect.x += dx;
+    }
+    for quad in out.glyphs[glyphs..]
+        .iter_mut()
+        .chain(&mut out.color_glyphs[colors..])
+    {
+        quad.x += dx;
+    }
+}
+
+/// Draws the labels in the row `source` that have a font of their own, and marks their cells in
+/// `drawn`. The cells start at `origin_y` in the scene of the row `target`. Of another row than its
+/// own, that is only the labels that move.
+pub(super) fn push_labels(
+    out: &mut RowScene,
+    context: &RowContext<'_>,
+    cache: &mut GlyphCache,
+    cells: &[RowCell],
+    (source, target, origin_y): (usize, usize, i32),
+    drawn: &mut [bool],
+) {
+    if !cache.has_labels() {
+        return;
+    }
+    let mut col = 0;
+    while col < cells.len() {
+        let Some(mark) = cells[col].cell.button() else {
+            col += 1;
+            continue;
+        };
+        let kind = context.label_kind(source, col);
+        let end = (col + 1..cells.len())
+            .find(|at| {
+                cells[*at].cell.button() != Some(mark) || context.label_kind(source, *at) != kind
+            })
+            .unwrap_or(cells.len());
+        if cache.label_face(kind, FaceStyle::Regular).is_some() {
+            for segment in segments(cells, col..end) {
+                let down = cells[segment.cells.start].down;
+                if source != target && down == 0 {
+                    continue;
+                }
+                let place = (source, origin_y + down);
+                if push_segment(out, context, cache, cells, place, &segment, kind) {
+                    drawn[segment.cells].fill(true);
+                }
+            }
+        }
+        col = end;
+    }
+}
+
+fn push_segment(
+    out: &mut RowScene,
+    context: &RowContext<'_>,
+    cache: &mut GlyphCache,
+    cells: &[RowCell],
+    (row, origin_y): (usize, i32),
+    segment: &Segment,
+    kind: LabelKind,
+) -> bool {
+    // A selection, the cursor and an input method show cells, which then have to be where the
+    // letters are.
+    let in_cells = segment.cells.clone().any(|col| {
+        let entry = &cells[col];
+        entry.held
+            || entry.composing
+            || context.selects(row, col)
+            || context.cursor_breaks_runs == Some((row, col))
+    });
+    if in_cells {
+        return false;
+    }
+    let Some(pieces) = pieces(context, cache, cells, row, segment, kind) else {
+        return false;
+    };
+    let metrics = context.metrics;
+    let mut laid: Vec<Laid> = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        laid.push(match piece {
+            Piece::Text { style, text, cells } => {
+                let Some(face) = cache.label_face(kind, style) else {
+                    return false;
+                };
+                Laid::Text {
+                    face,
+                    shaped: cache.shape_label(face.font, face.size, &text),
+                    cells,
+                }
+            },
+            Piece::Cells(cells) => Laid::Cells(cells),
+        });
+    }
+
+    let steps = |size: f32| (size * LABEL_STEPS as f32) as u32;
+    let size_of = |laid: &[Laid]| {
+        laid.iter().find_map(|piece| match piece {
+            Laid::Text { face, .. } => Some(face.size),
+            Laid::Cells(_) => None,
+        })
+    };
+    let Some(size) = size_of(&laid) else {
+        // Nothing here is in the label's font.
+        return false;
+    };
+    let (left, right) = room(segment, metrics.width as f32);
+    let fixed: f32 = laid
+        .iter()
+        .filter(|piece| matches!(piece, Laid::Cells(_)))
+        .map(|piece| width_of(piece, metrics.width, 1.0))
+        .sum();
+    let text: f32 = laid
+        .iter()
+        .map(|piece| width_of(piece, metrics.width, 1.0))
+        .sum::<f32>()
+        - fixed;
+    let fit = ((right - left - fixed) / text.max(1.0)).min(1.0);
+    let raster = if fit < 1.0 {
+        steps(size * fit.max(SMALLEST))
+    } else {
+        (size * LABEL_STEPS as f32).round() as u32
+    }
+    .max(1);
+    // Glyphs have only some sizes, and their places follow the one they get.
+    let scale = raster as f32 / LABEL_STEPS as f32 / size;
+    if fixed + text * scale > right - left && fit < SMALLEST {
+        let Some(short) = shorten(laid, cache, cells, (metrics.width, scale, right - left)) else {
+            return false;
+        };
+        laid = short;
+    }
+    let width: f32 = laid
+        .iter()
+        .map(|piece| width_of(piece, metrics.width, scale))
+        .sum();
+
+    let height = origin_y..origin_y + metrics.height as i32;
+    let limits = (left.floor() as i32, right.ceil() as i32);
+    let mut pen = place(segment, metrics.width, width);
+    for piece in &laid {
+        match piece {
+            Laid::Cells(range) => {
+                let from = (out.rects.len(), out.glyphs.len(), out.color_glyphs.len());
+                push_cells(out, context, cache, cells, (row, origin_y), range.clone());
+                let own = (range.start as u32 * metrics.width) as i32;
+                shift(out, from, pen.round() as i32 - own);
+            },
+            Laid::Text {
+                face,
+                shaped,
+                cells: sources,
+            } => {
+                let baseline = origin_y + metrics.baseline as i32 - face.rise;
+                for glyph in &shaped.glyphs {
+                    let Some(source) = sources.get(glyph.source).map(|col| &cells[*col]) else {
+                        continue;
+                    };
+                    if !source.paint.draw_glyph {
+                        continue;
+                    }
+                    let at = ((pen + glyph.x * scale) * LABEL_STEPS as f32).round() as i32;
+                    let key = LabelKey {
+                        font: face.font,
+                        glyph: glyph.glyph,
+                        size: raster,
+                        shift: at.rem_euclid(LABEL_STEPS as i32) as u32,
+                    };
+                    let Lookup::Rendered(rendered) = cache.label_glyph(key) else {
+                        continue;
+                    };
+                    let x = at.div_euclid(LABEL_STEPS as i32) + rendered.entry.left;
+                    let y = baseline - (glyph.y * scale).round() as i32 - rendered.entry.top;
+                    let Some((x, entry)) = clipped(rendered.entry, x, limits.0, limits.1) else {
+                        continue;
+                    };
+                    let mut quad = GlyphQuad {
+                        x,
+                        y,
+                        entry,
+                        color: source.paint.foreground,
+                    };
+                    quad.cut_to(&height);
+                    if quad.entry.height > 0 {
+                        push_run_glyph(
+                            out,
+                            quad.x,
+                            quad.y,
+                            quad.entry,
+                            rendered.content,
+                            &source.paint,
+                        );
+                    }
+                }
+            },
+        }
+        pen += width_of(piece, metrics.width, scale);
+    }
+    true
+}
+
+/// Draws cells of a label as in any other text, at their own place.
+fn push_cells(
+    out: &mut RowScene,
+    context: &RowContext<'_>,
+    cache: &mut GlyphCache,
+    cells: &[RowCell],
+    (row, origin_y): (usize, i32),
+    range: Range<usize>,
+) {
+    let metrics = context.metrics;
+    let mut text = String::new();
+    for col in range {
+        let entry = &cells[col];
+        if !entry.paint.draw_glyph {
+            continue;
+        }
+        if entry.complex {
+            if entry.unit_end > col {
+                let unit = UnitCols {
+                    row,
+                    start: col,
+                    end: entry.unit_end,
+                };
+                push_unit(out, context, cache, cells, &mut text, unit, origin_y);
+            }
+            continue;
+        }
+        let spill = spill_room(cells, context.state.geometry(), row, col);
+        let origin = ((col as u32 * metrics.width) as i32, origin_y);
+        push_glyphs(out, cache, entry, origin, metrics, spill);
+    }
+}
+
+#[cfg(test)]
+#[path = "unit/labels.rs"]
+mod tests;

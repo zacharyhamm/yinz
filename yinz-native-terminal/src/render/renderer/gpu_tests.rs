@@ -3697,13 +3697,18 @@ fn title_drawn(
     .rows();
     let bevelled = (0..bar.size().rows).any(|row| crate::render::scene::has_buttons(bar, row));
     let places = bevelled.then(|| rows.places(bar.size().cols, compact));
-    cells.set_buttons(bevelled, places.clone().unwrap_or_default());
+    let edges = crate::render::scene::ButtonEdges::default();
+    cells.set_buttons(
+        bevelled.then_some(edges),
+        places.clone().unwrap_or_default(),
+    );
     cells.refresh(inputs(bar), &mut scene.compact);
     let mut fill = rows.fill(bar, &paints, compact, scene.transparency, 768);
     fill.extend(crate::render::scene::placed_edges(
         bar,
         &paints,
         compact,
+        edges,
         &places.unwrap_or_default(),
     ));
     let pass = PanePass {
@@ -3819,8 +3824,8 @@ fn rows_of_colour(picture: &[u8], colour: impl Fn([u8; 3]) -> bool) -> Vec<(u32,
 #[test]
 fn titles_beside_a_notch_are_in_the_middle_of_their_buttons() {
     use crate::render::scene::{
-        band_rects, centred, has_buttons, placed_edges, row_places, BlinkPhase, CursorOptions,
-        SceneInputs, Transparency,
+        band_rects, centred, has_buttons, placed_edges, row_places, BlinkPhase, ButtonEdges,
+        CursorOptions, SceneInputs, Transparency,
     };
     use crate::testing::painter::Painter;
     use yinz_types::structured_render::{ButtonCell, WireColor};
@@ -3893,9 +3898,10 @@ fn titles_beside_a_notch_are_in_the_middle_of_their_buttons() {
                     (0, 0),
                     true,
                 );
-                margins.extend(placed_edges(state, &paints, metrics, &places));
+                let edges = ButtonEdges::default();
+                margins.extend(placed_edges(state, &paints, metrics, edges, &places));
                 let mut retained = RetainedScene::new();
-                retained.set_buttons(true, places);
+                retained.set_buttons(Some(edges), places);
                 retained.refresh(
                     SceneInputs {
                         state,
@@ -4071,7 +4077,7 @@ fn compact_titles_of_single_rows_beside_a_notch_are_whole() {
 /// show in the rows below it.
 #[test]
 fn notch_band_button_edges_stay_in_the_band() {
-    use crate::render::scene::{band_rects, placed_edges, row_places};
+    use crate::render::scene::{band_rects, placed_edges, row_places, ButtonEdges};
     use crate::render::scene::{BlinkPhase, CursorOptions, SceneInputs, Transparency};
     use crate::testing::painter::Painter;
     use yinz_types::structured_render::{ButtonCell, WireColor};
@@ -4110,9 +4116,10 @@ fn notch_band_button_edges_stay_in_the_band() {
             (0, 0),
             false,
         );
-        margins.extend(placed_edges(&state, &paints, metrics, &places));
+        let edges = ButtonEdges::default();
+        margins.extend(placed_edges(&state, &paints, metrics, edges, &places));
         let mut retained = RetainedScene::new();
-        retained.set_buttons(true, places);
+        retained.set_buttons(Some(edges), places);
         retained.refresh(
             SceneInputs {
                 state: &state,
@@ -4181,7 +4188,7 @@ fn band_drawn(
         places = centred(places, crop, band.cell);
     }
     let mut retained = RetainedScene::new();
-    retained.set_buttons(false, places);
+    retained.set_buttons(None, places);
     retained.refresh(
         SceneInputs {
             state,
@@ -4348,6 +4355,99 @@ fn letters_reach_over_the_edge_of_a_band_that_its_rows_fill() {
             let rows = whole[0].0..whole.last().unwrap().0;
             assert!(rows.contains(&band.height), "{text} stays in its row");
             assert_eq!(ink(&beside), whole, "{text}");
+        }
+    });
+}
+
+/// A label in a proportional font and deep edges look the same in a notch band as in other rows.
+#[test]
+fn proportional_labels_and_deep_edges_are_drawn_in_and_below_a_notch_band() {
+    use crate::render::scene::{
+        placed_edges, row_places, BlinkPhase, ButtonEdges, CursorOptions, SceneInputs,
+    };
+    use crate::testing::painter::Painter;
+    use crate::text::font::labels_tests::{proportional, stack};
+    use yinz_types::input::native_terminal::{ButtonDepth, TerminalConfig};
+    use yinz_types::structured_render::{ButtonCell, WireColor};
+    with_renderer(|renderer| {
+        let mut cache = crate::render::atlas::GlyphCache::new(stack(Some(proportional()), None));
+        let metrics = cache.metrics();
+        let paints = crate::emulation::color::Paints::default();
+        let (face, ink) = ([100, 120, 140], [255, 255, 255]);
+        let state = Painter::state(3, 16, |painter| {
+            for row in [0, 2] {
+                painter.styled(row, 1, "  illicit  ", |cell| {
+                    cell.bg = WireColor::Rgb(face[0], face[1], face[2]).pack();
+                    cell.fg = WireColor::Rgb(ink[0], ink[1], ink[2]).pack();
+                    cell.attrs |= ButtonCell::default().attrs();
+                });
+            }
+            painter.hidden_cursor(1, 0);
+        });
+        // The band has the first row, one pixel lower than its cell would be.
+        let band = Band {
+            origin: (0, 1),
+            height: metrics.height + 1,
+            rows: 1,
+            cell: metrics.height,
+            pitch: metrics.height,
+            crop: 0,
+        };
+        let origin = (0, 1);
+        let span = 0..metrics.height as i32;
+        let places = row_places(0..1, 0, (band.pitch, 0), span, (0, 0));
+        let settings = TerminalConfig {
+            button_depth: Some(ButtonDepth::Pixels(3)),
+            ..TerminalConfig::default()
+        };
+        let edges = ButtonEdges::new(&settings, 1.0).unwrap();
+        let margins = placed_edges(&state, &paints, metrics, edges, &places);
+        let mut retained = RetainedScene::new();
+        retained.set_buttons(Some(edges), places);
+        retained.refresh(
+            SceneInputs {
+                state: &state,
+                phase: BlinkPhase::On,
+                paints: &paints,
+                cursor: CursorOptions::default(),
+                hovered_link: None,
+                preedit: None,
+            },
+            &mut cache,
+        );
+        renderer.draw_retained(
+            &retained,
+            cache.atlases(),
+            (768, 384),
+            Frame {
+                origin,
+                band: Some(band),
+                margins: &margins,
+                ..Default::default()
+            },
+        );
+        let picture = read_framebuffer(renderer);
+        let pixel = |x: u32, y: u32| {
+            let at = ((384 - 1 - y) * 768 + x) as usize * 4;
+            [picture[at], picture[at + 1], picture[at + 2]]
+        };
+        let (light, dark) = ([177, 187, 197], [60, 72, 84]);
+        let (left, right) = (metrics.width, 12 * metrics.width - 1);
+        for top in [1, 1 + 2 * metrics.height] {
+            let (middle, bottom) = (top + metrics.height / 2, top + metrics.height - 1);
+            for inset in 0..3 {
+                assert_eq!(pixel(left + 6, top + inset), light, "{top} {inset}");
+                assert_eq!(pixel(left + 6, bottom - inset), dark, "{top} {inset}");
+                assert_eq!(pixel(left + inset, middle), light, "{top} {inset}");
+                assert_eq!(pixel(right - inset, middle), dark, "{top} {inset}");
+            }
+            assert_eq!(pixel(left + 3, middle), face, "{top}");
+            // The letters are bright, and together narrower than their seven cells.
+            let bright = |x: u32| (top + 3..bottom - 2).any(|y| pixel(x, y)[0] > 200);
+            let lit: Vec<u32> = (left + 3..right - 2).filter(|x| bright(*x)).collect();
+            let (first, last) = (lit[0], lit[lit.len() - 1]);
+            assert!(last - first < 6 * metrics.width, "{top}: {first} {last}");
+            assert!(first > 3 * metrics.width && last < 10 * metrics.width);
         }
     });
 }

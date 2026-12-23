@@ -318,7 +318,7 @@ impl App {
         let cursor_surface = self.cursor_surface().map(PaneSurface::id);
         let cursor = self.cursor_options();
         let transparency = self.effective_transparency();
-        let depth = self.settings.button_depth_enabled();
+        let edges = self.button_edges();
         let contrast = self.settings.minimum_contrast_ratio();
         let mut places: Vec<_> = areas
             .iter()
@@ -349,7 +349,8 @@ impl App {
             scene.set_contrast(contrast);
             let places = places.iter_mut().find(|(at, _)| *at == id);
             let places = places.map(|(_, places)| std::mem::take(places));
-            scene.set_buttons(depth, places.unwrap_or_default());
+            scene.set_buttons(edges, places.unwrap_or_default());
+            scene.set_title(surface.title().is_some());
             scene.set_selection(
                 self.scaled
                     .selection
@@ -517,11 +518,12 @@ impl App {
                         self.effective_transparency(),
                         window.0,
                     );
-                    if self.settings.button_depth_enabled() {
+                    if let Some(edges) = self.button_edges() {
                         fill.extend(crate::render::scene::placed_edges(
                             surface.state(),
                             &self.paints,
                             cell,
+                            edges,
                             &bar.places(size.cols, cell),
                         ));
                     }
@@ -559,11 +561,12 @@ impl App {
                     self.effective_transparency(),
                     left_over,
                 );
-                if self.settings.button_depth_enabled() {
+                if let Some(edges) = self.button_edges() {
                     fill.extend(crate::render::scene::placed_edges(
                         surface.state(),
                         &self.paints,
                         cell,
+                        edges,
                         &margin_places(size, 0, cell, left_over),
                     ));
                 }

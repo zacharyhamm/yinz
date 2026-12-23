@@ -197,12 +197,7 @@ fn layer_at(scene: &mut Scene, cache: &mut GlyphCache, at: Instant) -> ScrollLay
     layer_with(scene, cache, at, true)
 }
 
-fn layer_with(
-    scene: &mut Scene,
-    cache: &mut GlyphCache,
-    at: Instant,
-    button_depth: bool,
-) -> ScrollLayer {
+fn layer_with(scene: &mut Scene, cache: &mut GlyphCache, at: Instant, edges: bool) -> ScrollLayer {
     let mut layer = ScrollLayer::default();
     let contrast = Contrast::new(1.0);
     scene.scroll.build_layer(
@@ -218,7 +213,7 @@ fn layer_with(
         cache,
         Transparency::OPAQUE,
         &contrast,
-        button_depth,
+        edges.then(ButtonEdges::default),
         &[],
         at,
     );

@@ -8,7 +8,7 @@ use crate::text::font::FALLBACK_SOURCES;
 use crate::text::font::PRIMARY_SOURCES;
 use swash::scale::image::Content;
 use swash::scale::{Render, Source};
-use swash::zeno::Format;
+use swash::zeno::{Format, Vector};
 use swash::FontRef;
 use swash::GlyphId;
 
@@ -249,6 +249,18 @@ impl FontStack {
         size: f32,
         sources: &[Source],
     ) -> Option<GlyphBitmap> {
+        self.render_shifted(font, coords, glyph, size, sources, Vector::new(0.0, 0.0))
+    }
+
+    pub(super) fn render_shifted(
+        &mut self,
+        font: FontRef<'static>,
+        coords: &[i16],
+        glyph: GlyphId,
+        size: f32,
+        sources: &[Source],
+        shift: Vector,
+    ) -> Option<GlyphBitmap> {
         let mut scaler = self
             .context
             .builder(font)
@@ -258,6 +270,7 @@ impl FontStack {
             .build();
         let image = Render::new(sources)
             .format(Format::Alpha)
+            .offset(shift)
             .render(&mut scaler, glyph)?;
 
         let placement = image.placement;

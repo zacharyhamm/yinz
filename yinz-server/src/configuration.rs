@@ -155,8 +155,16 @@ fn changed_saved_terminal_settings(
         .map(|_| "smooth_scrolling");
     let button_depth = requested
         .button_depth
-        .filter(|value| *value != current.button_depth_enabled())
+        .filter(|_| requested.button_relief() != current.button_relief())
         .map(|_| "button_depth");
+    let button_pressed_depth = requested
+        .button_pressed_depth
+        .filter(|_| requested.pressed_button_relief() != current.pressed_button_relief())
+        .map(|_| "button_pressed_depth");
+    let button_edge = requested
+        .button_edge
+        .filter(|value| *value != current.button_edge_or_default())
+        .map(|_| "button_edge");
     let scroll_animation_duration = requested
         .scroll_animation_duration
         .filter(|value| *value != current.scroll_animation_duration_ms())
@@ -184,6 +192,54 @@ fn changed_saved_terminal_settings(
     .chain(smooth_scrolling)
     .chain(scroll_animation_duration)
     .chain(button_depth)
+    .chain(button_pressed_depth)
+    .chain(button_edge)
+    .chain(changed_button_fonts(requested, current))
+}
+
+/// The requested button and title font settings whose effect differs from the saved ones.
+fn changed_button_fonts(
+    requested: &TerminalConfig,
+    current: &TerminalConfig,
+) -> impl Iterator<Item = &'static str> {
+    let (button, saved_button) = (requested.button_font(), current.button_font());
+    let (title, saved_title) = (requested.title_font(), current.title_font());
+    [
+        (
+            "button_font",
+            requested.button_font.is_some() && button.family != saved_button.family,
+        ),
+        (
+            "button_font_weight",
+            requested.button_font_weight.is_some() && button.weight != saved_button.weight,
+        ),
+        (
+            "button_font_italic",
+            requested.button_font_italic.is_some() && button.italic != saved_button.italic,
+        ),
+        (
+            "button_font_size",
+            requested.button_font_size.is_some() && button.size != saved_button.size,
+        ),
+        (
+            "title_font",
+            requested.title_font.is_some() && title.family != saved_title.family,
+        ),
+        (
+            "title_font_weight",
+            requested.title_font_weight.is_some() && title.weight != saved_title.weight,
+        ),
+        (
+            "title_font_italic",
+            requested.title_font_italic.is_some() && title.italic != saved_title.italic,
+        ),
+        (
+            "title_font_size",
+            requested.title_font_size.is_some() && title.size != saved_title.size,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, changed)| changed.then_some(name))
 }
 
 struct SavedTerminalReconfigure {
@@ -208,6 +264,18 @@ impl SavedTerminalReconfigure {
                 .scroll_animation_duration
                 .map(|_| "scroll_animation_duration"),
             requested.button_depth.map(|_| "button_depth"),
+            requested
+                .button_pressed_depth
+                .map(|_| "button_pressed_depth"),
+            requested.button_edge.map(|_| "button_edge"),
+            requested.button_font.as_ref().map(|_| "button_font"),
+            requested.button_font_weight.map(|_| "button_font_weight"),
+            requested.button_font_italic.map(|_| "button_font_italic"),
+            requested.button_font_size.map(|_| "button_font_size"),
+            requested.title_font.as_ref().map(|_| "title_font"),
+            requested.title_font_weight.map(|_| "title_font_weight"),
+            requested.title_font_italic.map(|_| "title_font_italic"),
+            requested.title_font_size.map(|_| "title_font_size"),
         ];
         let saved_changes = if names.iter().any(Option::is_some) {
             let (file, dir, search) = with_session(session_data, |session| {
@@ -1982,7 +2050,9 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         macos_option_as_alt, cursor_blink, cursor_trail, cursor_unfocused_hollow,
         smooth_scrolling, scroll_animation_duration, button_depth, open_links,
         middle_click_paste,
-        clipboard_publisher, remote_transport,
+        clipboard_publisher, remote_transport, button_pressed_depth, button_edge, button_font,
+        button_font_weight, button_font_italic, button_font_size, title_font, title_font_weight,
+        title_font_italic, title_font_size,
     });
     fields!(web: WebConfig {
         enabled, address, port, allow_non_loopback, plugin, allowed_hosts, allowed_origins,

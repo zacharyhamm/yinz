@@ -7,8 +7,8 @@ use crate::input::links::LinkRun;
 use crate::render::atlas::GlyphCache;
 use crate::render::scene::SceneInputs;
 use crate::render::scene::{
-    self, CursorOptions, HeldOut, ImageKey, ImageQuad, PixelRect, Rect, RowContext, RowPlace,
-    RowScene, RowScratch, Transparency, UnderlineSpan,
+    self, ButtonEdges, CursorOptions, HeldOut, ImageKey, ImageQuad, PixelRect, Rect, RowContext,
+    RowPlace, RowScene, RowScratch, Transparency, UnderlineSpan,
 };
 use crate::text::font::{CellMetrics, TextSpan};
 use std::time::Instant;
@@ -40,8 +40,9 @@ pub struct RetainedScene {
     held: Vec<HeldOut>,
     held_changed: bool,
     selection: Option<Selection>,
-    button_edges: bool,
+    button_edges: Option<ButtonEdges>,
     places: Vec<RowPlace>,
+    title: bool,
     generation: u64,
     scratch: RowScratch,
     rebuilt_everything: bool,
@@ -78,8 +79,9 @@ impl RetainedScene {
             held: Vec::new(),
             held_changed: false,
             selection: None,
-            button_edges: false,
+            button_edges: None,
             places: Vec::new(),
+            title: false,
             generation: 0,
             scratch: RowScratch::default(),
             rebuilt_everything: true,
@@ -169,13 +171,22 @@ impl RetainedScene {
         self.selection = selection;
     }
 
-    /// Sets whether buttons get edges, and where the rows are that the window places itself.
-    pub fn set_buttons(&mut self, edges: bool, mut places: Vec<RowPlace>) {
+    /// Sets whether the whole scene is a pane's title.
+    pub fn set_title(&mut self, title: bool) {
+        if self.title != title {
+            self.title = title;
+            self.everything = true;
+        }
+    }
+
+    /// Sets the edges of buttons, if they have any, and where the rows are that the window places
+    /// itself.
+    pub fn set_buttons(&mut self, edges: Option<ButtonEdges>, mut places: Vec<RowPlace>) {
         if edges != self.button_edges {
             self.button_edges = edges;
             self.everything = true;
         }
-        if !edges {
+        if edges.is_none() {
             // Only edges depend on the other places, which change with every pixel of the window.
             places.retain(|place| place.slot.is_some());
         }
@@ -323,7 +334,8 @@ impl RetainedScene {
             .with_contrast(&self.contrast)
             .with_held_out(&self.held)
             .with_selection(self.selection.as_ref())
-            .with_buttons(self.button_edges, &self.places);
+            .with_buttons(self.button_edges, &self.places)
+            .with_title(self.title);
         let (width, height) = (context.width(), context.height());
         if self.generation != cache.generation()
             || self.rows.len() != context.size.rows
@@ -363,7 +375,7 @@ impl RetainedScene {
             self.held_changed = false;
         }
 
-        if self.button_edges && !self.everything {
+        if self.button_edges.is_some() && !self.everything {
             // Whether a button has a bottom edge depends on the row below it.
             for row in 1..self.rows.len() {
                 if self.dirty[row] && !self.dirty[row - 1] && scene::has_buttons(state, row - 1) {

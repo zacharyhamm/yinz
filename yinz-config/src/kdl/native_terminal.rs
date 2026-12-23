@@ -1,7 +1,8 @@
 use super::*;
 use crate::kdl_parsing_error;
 use yinz_types::input::native_terminal::{
-    TerminalConfig, MAX_CONTRAST, MAX_SCROLL_ANIMATION_MS, MIN_CONTRAST, MIN_SCROLL_ANIMATION_MS,
+    TerminalConfig, MAX_BUTTON_DEPTH, MAX_CONTRAST, MAX_SCROLL_ANIMATION_MS, MIN_CONTRAST,
+    MIN_SCROLL_ANIMATION_MS,
 };
 
 pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
@@ -256,13 +257,23 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
         }
         if matches!(
             name,
-            "cursor_trail" | "cursor_unfocused_hollow" | "smooth_scrolling" | "button_depth"
+            "cursor_trail"
+                | "cursor_unfocused_hollow"
+                | "smooth_scrolling"
+                | "button_font_italic"
+                | "title_font_italic"
         ) && (value.as_bool().is_none()
             || node.ty().is_some()
             || node.entries()[0].ty().is_some())
         {
             return Err(kdl_parsing_error!(
                 format!("terminal {name} must be a plain boolean true or false"),
+                node
+            ));
+        }
+        if let Some(expected) = button_setting_error(name, node) {
+            return Err(kdl_parsing_error!(
+                format!("terminal {name} must be {expected}"),
                 node
             ));
         }
@@ -365,6 +376,42 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
     }
     Ok(config)
 }
+
+/// What a button setting takes, if `node` does not have that. The node has one positional entry.
+fn button_setting_error(name: &str, node: &KdlNode) -> Option<String> {
+    let entry = node.entries().first()?;
+    let value = entry.value();
+    let integer = value.as_i64();
+    let number = integer.map(|value| value as f64).or_else(|| value.as_f64());
+    let (valid, expected) = match name {
+        "button_depth" | "button_pressed_depth" => (
+            value.as_bool().is_some()
+                || integer.is_some_and(|depth| depth.unsigned_abs() <= MAX_BUTTON_DEPTH as u64),
+            format!(
+                "true, false or a plain integer between -{MAX_BUTTON_DEPTH} and {MAX_BUTTON_DEPTH} logical pixels"
+            ),
+        ),
+        "button_edge" => (
+            matches!(value.as_string(), Some("solid" | "soft")),
+            "\"solid\" or \"soft\"".to_owned(),
+        ),
+        "button_font" | "title_font" => (
+            value.as_string().is_some(),
+            "a plain font family name".to_owned(),
+        ),
+        "button_font_weight" | "title_font_weight" => (
+            integer.is_some_and(|weight| (100..=900).contains(&weight)),
+            "a plain integer between 100 and 900".to_owned(),
+        ),
+        "button_font_size" | "title_font_size" => (
+            number.is_some_and(|size| (3.0..=384.0).contains(&size)),
+            "a plain number between 3 and 384 points".to_owned(),
+        ),
+        _ => return None,
+    };
+    (!valid || node.ty().is_some() || entry.ty().is_some()).then_some(expected)
+}
+
 /// One `font_features` node with zero or more plain string arguments; a bare node
 /// is an explicitly empty list. Each entry is validated with its own span.
 fn font_features_from_kdl(node: &KdlNode) -> Result<Vec<String>, ConfigError> {

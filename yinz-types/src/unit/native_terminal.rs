@@ -631,3 +631,36 @@ fn remote_transport_defaults_to_ssh_and_is_omitted_when_unset() {
         );
     }
 }
+
+#[test]
+fn button_settings_are_left_out_when_unset() {
+    let unset = serde_json::to_value(TerminalConfig::default()).unwrap();
+    for name in [
+        "button_pressed_depth",
+        "button_edge",
+        "button_font",
+        "button_font_weight",
+        "button_font_italic",
+        "button_font_size",
+        "title_font",
+        "title_font_weight",
+        "title_font_italic",
+        "title_font_size",
+    ] {
+        assert!(unset.get(name).is_none(), "{name}");
+    }
+    // Images from before pixel depths read and write a boolean.
+    for (value, depth) in [
+        (serde_json::json!(true), ButtonDepth::Lines(true)),
+        (serde_json::json!(false), ButtonDepth::Lines(false)),
+        (serde_json::json!(-3), ButtonDepth::Pixels(-3)),
+    ] {
+        let config: TerminalConfig =
+            serde_json::from_value(serde_json::json!({ "button_depth": value })).unwrap();
+        assert_eq!(config.button_depth, Some(depth));
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["button_depth"],
+            value
+        );
+    }
+}

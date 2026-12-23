@@ -24,6 +24,39 @@ fn native_resume_validates_the_complete_cli_fixture_and_dpi_state() {
 }
 
 #[test]
+fn native_resume_keeps_button_settings_and_leaves_them_out_when_unset() {
+    let mut state = fixture();
+    let bytes = serde_json::to_string(&state).unwrap();
+    for name in [
+        "button_font",
+        "button_pressed",
+        "button_edge",
+        "title_font",
+        "\"buttons\"",
+        "titles",
+    ] {
+        assert!(!bytes.contains(name), "{name}");
+    }
+
+    state.settings.font_size = Some(11.0);
+    state.settings.button_font = Some("Inter".into());
+    state.settings.button_font_size = Some(9.7);
+    state.settings.title_font_italic = Some(true);
+    state.fonts = window::effective_font_options(&state.settings, state.zoom, state.scale);
+    assert!(state.fonts.buttons.is_some() && state.fonts.titles.is_some());
+    state.validate().unwrap();
+    let bytes = serde_json::to_string(&state).unwrap();
+    let mut read: NativeResume = serde_json::from_str(&bytes).unwrap();
+    read.validate().unwrap();
+    assert_eq!(read.fonts, state.fonts);
+    read.settings.title_font_italic = None;
+    assert!(
+        read.validate().is_err(),
+        "the fonts are not those settings'"
+    );
+}
+
+#[test]
 fn native_resume_requires_a_grant_correlated_with_its_operation() {
     let state = fixture();
     state.validate().unwrap();

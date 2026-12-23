@@ -12024,17 +12024,15 @@ mod cursor_trail_reconfigure {
     #[derive(Clone, Copy)]
     pub(super) struct SavedBoolean {
         pub(super) name: &'static str,
-        pub(super) field: fn(&mut TerminalConfig) -> &mut Option<bool>,
+        pub(super) get: fn(&TerminalConfig) -> Option<bool>,
+        pub(super) set: fn(&mut TerminalConfig, bool),
     }
 
     pub(super) const CURSOR_TRAIL: SavedBoolean = SavedBoolean {
         name: "cursor_trail",
-        field: |terminal| &mut terminal.cursor_trail,
+        get: |terminal| terminal.cursor_trail,
+        set: |terminal, value| terminal.cursor_trail = Some(value),
     };
-
-    fn get(setting: SavedBoolean, terminal: &TerminalConfig) -> Option<bool> {
-        *(setting.field)(&mut terminal.clone())
-    }
 
     pub(super) fn failed_save_leaves_runtime_intact_and_unsaved_retry_is_refused(
         setting: SavedBoolean,
@@ -12047,7 +12045,7 @@ mod cursor_trail_reconfigure {
                     fixture.with(|session| {
                         let configuration = &mut session.session_configuration;
                         let mut runtime = configuration.get_client_configuration(&CLIENT);
-                        *(setting.field)(&mut runtime.terminal) = Some(false);
+                        (setting.set)(&mut runtime.terminal, false);
                         configuration.set_client_runtime_configuration(CLIENT, runtime);
                     });
                 }
@@ -12095,7 +12093,7 @@ mod cursor_trail_reconfigure {
                     &yinz_runtime::ConfigSearch::empty(),
                 )
                 .unwrap();
-                assert_eq!(get(setting, &saved.terminal), Some(false));
+                assert_eq!((setting.get)(&saved.terminal), Some(false));
                 assert_eq!(saved.options.mouse_mode, Some(false));
                 request(
                     &format!("terminal {{ {name} false; }}\nmouse_mode true"),
@@ -12106,7 +12104,7 @@ mod cursor_trail_reconfigure {
                     let runtime = session
                         .session_configuration
                         .get_client_configuration(&CLIENT);
-                    assert_eq!(get(setting, &runtime.terminal), Some(false));
+                    assert_eq!((setting.get)(&runtime.terminal), Some(false));
                     assert_eq!(runtime.options.mouse_mode, Some(true));
                 });
             }
@@ -12157,7 +12155,7 @@ mod cursor_trail_reconfigure {
                 &yinz_runtime::ConfigSearch::empty(),
             )
             .unwrap();
-            assert_eq!(get(setting, &loaded.terminal), Some(false));
+            assert_eq!((setting.get)(&loaded.terminal), Some(false));
 
             // Now toggling back to true without --write is also refused.
             let revert_refused = fixture.all(
@@ -12189,7 +12187,8 @@ mod cursor_unfocused_hollow_reconfigure {
 
     const CURSOR_UNFOCUSED_HOLLOW: SavedBoolean = SavedBoolean {
         name: "cursor_unfocused_hollow",
-        field: |terminal| &mut terminal.cursor_unfocused_hollow,
+        get: |terminal| terminal.cursor_unfocused_hollow,
+        set: |terminal, value| terminal.cursor_unfocused_hollow = Some(value),
     };
 
     #[test]
@@ -12210,7 +12209,8 @@ mod smooth_scrolling_reconfigure {
 
     const SMOOTH_SCROLLING: SavedBoolean = SavedBoolean {
         name: "smooth_scrolling",
-        field: |terminal| &mut terminal.smooth_scrolling,
+        get: |terminal| terminal.smooth_scrolling,
+        set: |terminal, value| terminal.smooth_scrolling = Some(value),
     };
 
     #[test]
@@ -12226,10 +12226,17 @@ mod smooth_scrolling_reconfigure {
 
 mod button_depth_reconfigure {
     use super::cursor_trail_reconfigure::{self as shared, SavedBoolean};
+    use super::ligature_reconfigure::Fixture;
+    use super::*;
+    use yinz_types::input::native_terminal::ButtonDepth;
 
     const BUTTON_DEPTH: SavedBoolean = SavedBoolean {
         name: "button_depth",
-        field: |terminal| &mut terminal.button_depth,
+        get: |terminal| match terminal.button_depth {
+            Some(ButtonDepth::Lines(lines)) => Some(lines),
+            _ => None,
+        },
+        set: |terminal, value| terminal.button_depth = Some(ButtonDepth::Lines(value)),
     };
 
     #[test]
@@ -12240,6 +12247,39 @@ mod button_depth_reconfigure {
     #[test]
     fn unsaved_changes_refuse_whole_fragment_and_write_persists() {
         shared::unsaved_changes_refuse_whole_fragment_and_write_persists(BUTTON_DEPTH);
+    }
+
+    #[test]
+    fn unsaved_button_settings_are_refused_by_name_and_accepted_once_saved() {
+        for (name, value, equivalent) in [
+            ("button_depth", "3", "button_depth true"),
+            ("button_pressed_depth", "-2", "button_pressed_depth true"),
+            ("button_edge", "\"soft\"", "button_edge \"solid\""),
+            ("button_font", "\"Inter\"", "button_font \"\""),
+            ("button_font_weight", "600", ""),
+            ("button_font_italic", "true", ""),
+            ("button_font_size", "11.5", ""),
+            ("title_font", "\"Lora\"", "title_font \" \""),
+            ("title_font_weight", "300", ""),
+            ("title_font_italic", "false", ""),
+            ("title_font_size", "10", ""),
+        ] {
+            let fixture = Fixture::new(&[CLIENT], None);
+            let before = fixture.snapshot();
+            let fragment = format!("terminal {{ {name} {value}; }}\nmouse_mode false");
+            let refused = fixture.all(&fragment, false);
+            assert_eq!(refused.exit_status, Some(1), "{name}");
+            let error = refused.error_message.unwrap();
+            assert!(error.contains(name) && error.contains("--write"), "{error}");
+            assert_eq!(fixture.snapshot(), before, "{name}");
+
+            if !equivalent.is_empty() {
+                let equivalent = format!("terminal {{ {equivalent}; }}\nmouse_mode false");
+                assert_eq!(fixture.all(&equivalent, false).exit_status, None, "{name}");
+            }
+            assert_eq!(fixture.all(&fragment, true).exit_status, None, "{name}");
+            assert_eq!(fixture.all(&fragment, false).exit_status, None, "{name}");
+        }
     }
 }
 

@@ -8,9 +8,101 @@ use crate::render::scene::{
 };
 use crate::text::font::CellMetrics;
 use std::ops::Range;
+use yinz_types::input::native_terminal::{ButtonEdge, ButtonRelief, TerminalConfig};
 use yinz_types::structured_render::WireColor;
 
 use super::RowCell;
+
+/// The edges that buttons get, in pixels of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonEdges {
+    raised: ButtonRelief,
+    pressed: ButtonRelief,
+    shading: ButtonEdge,
+}
+
+impl Default for ButtonEdges {
+    fn default() -> Self {
+        Self {
+            raised: ButtonRelief::Line { sunken: false },
+            pressed: ButtonRelief::Line { sunken: true },
+            shading: ButtonEdge::Solid,
+        }
+    }
+}
+
+impl ButtonEdges {
+    /// The edges set in `settings` with `scale` pixels to a logical one, or `None` if no button has
+    /// any.
+    pub fn new(settings: &TerminalConfig, scale: f64) -> Option<Self> {
+        let scaled = |relief| match relief {
+            ButtonRelief::Pixels { depth, sunken } => ButtonRelief::Pixels {
+                depth: (f64::from(depth) * scale).round().max(1.0) as u32,
+                sunken,
+            },
+            relief => relief,
+        };
+        let edges = Self {
+            raised: scaled(settings.button_relief()),
+            pressed: scaled(settings.pressed_button_relief()),
+            shading: settings.button_edge_or_default(),
+        };
+        let flat = (edges.raised, edges.pressed) == (ButtonRelief::Flat, ButtonRelief::Flat);
+        (!flat).then_some(edges)
+    }
+
+    /// The nested rings of a button in a row this high, from the outermost, and whether it is
+    /// sunken.
+    fn rings(&self, pressed: bool, metrics: CellMetrics, height: u32) -> (Rings, bool) {
+        let relief = if pressed { self.pressed } else { self.raised };
+        let (depth, sunken) = match relief {
+            ButtonRelief::Flat => (0, false),
+            ButtonRelief::Line { sunken } => {
+                let stroke = metrics.stroke.min(height / 4).min(metrics.width / 4).max(1);
+                (if height > 2 * stroke { stroke } else { 0 }, sunken)
+            },
+            // A third of the row stays free for the label, and an edge stays in its cell.
+            ButtonRelief::Pixels { depth, sunken } => {
+                (depth.min(height / 3).min(metrics.width), sunken)
+            },
+        };
+        let whole =
+            self.shading == ButtonEdge::Solid && matches!(relief, ButtonRelief::Line { .. });
+        let rings = Rings {
+            depth,
+            stroke: if whole { depth.max(1) } else { 1 },
+            soft: self.shading == ButtonEdge::Soft,
+        };
+        (rings, sunken)
+    }
+}
+
+/// An edge as rings inside each other. One pixel each lets the light and the dark sides meet in a
+/// diagonal; the default edge is a single ring.
+#[derive(Debug, Clone, Copy)]
+struct Rings {
+    depth: u32,
+    stroke: u32,
+    soft: bool,
+}
+
+impl Rings {
+    /// How far each ring is inside the button.
+    fn insets(self) -> impl Iterator<Item = u32> {
+        (0..self.depth).step_by(self.stroke as usize)
+    }
+
+    /// The colour of the ring at `inset` whose outermost one is `shade`.
+    fn color(self, shade: Srgb, face: Srgb, inset: u32) -> Srgb {
+        if !self.soft {
+            return shade;
+        }
+        std::array::from_fn(|channel| {
+            let (shade, face) = (u32::from(shade[channel]), u32::from(face[channel]));
+            ((shade * (self.depth - inset) + face * inset) / self.depth) as u8
+        })
+    }
+}
 
 /// Where a row is that the window places itself, and the space its colours cover. That can be more
 /// than the row's cells, or less if the row shows only a part of them.
@@ -134,6 +226,7 @@ fn push_edges(
     out: &mut Vec<Rect>,
     state: &TerminalState,
     metrics: CellMetrics,
+    edges: ButtonEdges,
     row: usize,
     span: Range<i32>,
     (left, right): (u32, i32),
@@ -141,26 +234,20 @@ fn push_edges(
 ) {
     let size = state.size();
     let height = (span.end - span.start).max(0) as u32;
-    let stroke = metrics.stroke.min(height / 4).min(metrics.width / 4).max(1);
-    if height <= 2 * stroke {
-        return;
-    }
     let button = |row: usize, col: Option<usize>| {
         let col = col.filter(|col| *col < size.cols && row < size.rows)?;
         state.screen().cell(row, col).button()
     };
-    // The rects of the line along the top and along the bottom, to continue in the next column.
-    let mut lines: [Option<usize>; 2] = [None, None];
+    // The rects of each ring's line along the top and along the bottom, to continue in the next
+    // column.
+    let mut lines: Vec<[Option<usize>; 2]> = Vec::new();
     for col in 0..size.cols {
         let Some((mark, face)) = button(row, Some(col)).zip(face(col)) else {
             continue;
         };
+        let (rings, sunken) = edges.rings(mark.pressed, metrics, height);
         let (light, dark) = shades(face);
-        let (upper, lower) = if mark.pressed {
-            (dark, light)
-        } else {
-            (light, dark)
-        };
+        let (upper, lower) = if sunken { (dark, light) } else { (light, dark) };
         let from = match col {
             0 => -(left as i32),
             _ => (col as u32 * metrics.width) as i32,
@@ -170,45 +257,65 @@ fn push_edges(
             to += right;
         }
         let ends_below = !button(row + 1, Some(col)).is_some_and(|below| below.joined);
-        let sides = [
-            (!mark.joined, span.start, upper),
-            (ends_below, span.end - stroke as i32, lower),
-        ];
-        for (line, (shown, y, color)) in lines.iter_mut().zip(sides) {
-            if !shown {
-                continue;
-            }
-            if let Some(rect) = line.and_then(|index| out.get_mut(index))
-                && rect.color == color
-                && rect.x + rect.width as i32 == from
-            {
-                rect.width = (to - rect.x) as u32;
-                continue;
-            }
-            *line = Some(out.len());
-            out.push(Rect {
-                x: from,
-                y,
-                width: (to - from) as u32,
-                height: stroke,
-                color,
-            });
-        }
         // An arrow already ends the button on its side. One on the face of the next button is that
         // button's.
         let next = button(row, Some(col + 1));
         let starts = button(row, col.checked_sub(1)) != Some(mark) && !is_arrow(state, row, col);
         let ends = next != Some(mark)
             && !(next.is_none() && col + 1 < size.cols && is_arrow(state, row, col + 1));
-        for (shown, x, color) in [(starts, from, upper), (ends, to - stroke as i32, lower)] {
-            if shown {
+        for (ring, inset) in rings.insets().enumerate() {
+            let (upper, lower) = (
+                rings.color(upper, face, inset),
+                rings.color(lower, face, inset),
+            );
+            let stroke = rings.stroke;
+            let inside = |edge: bool| if edge { inset as i32 } else { 0 };
+            let (from, to) = (from + inside(starts), to - inside(ends));
+            let (top, bottom) = (
+                span.start + inside(!mark.joined),
+                span.end - inside(ends_below),
+            );
+            if from >= to {
+                break;
+            }
+            if lines.len() == ring {
+                lines.push([None, None]);
+            }
+            let sides = [
+                (!mark.joined, top, upper),
+                (ends_below, bottom - stroke as i32, lower),
+            ];
+            for (line, (shown, y, color)) in lines[ring].iter_mut().zip(sides) {
+                if !shown {
+                    continue;
+                }
+                if let Some(rect) = line.and_then(|index| out.get_mut(index))
+                    && rect.color == color
+                    && rect.y == y
+                    && rect.x + rect.width as i32 == from
+                {
+                    rect.width = (to - rect.x) as u32;
+                    continue;
+                }
+                *line = Some(out.len());
                 out.push(Rect {
-                    x,
-                    y: span.start,
-                    width: stroke,
-                    height,
+                    x: from,
+                    y,
+                    width: (to - from) as u32,
+                    height: stroke,
                     color,
                 });
+            }
+            for (shown, x, color) in [(starts, from, upper), (ends, to - stroke as i32, lower)] {
+                if shown {
+                    out.push(Rect {
+                        x,
+                        y: top,
+                        width: stroke,
+                        height: (bottom - top) as u32,
+                        color,
+                    });
+                }
             }
         }
     }
@@ -223,9 +330,9 @@ pub(super) fn push_row_edges(
     cells: &[RowCell],
     row: usize,
 ) {
-    if !context.button_edges {
+    let Some(button_edges) = context.button_edges else {
         return;
-    }
+    };
     let origin = (row as u32 * context.metrics.height) as i32;
     let place = context.places.iter().find(|place| place.row == row);
     let (span, around) = match place {
@@ -240,6 +347,7 @@ pub(super) fn push_row_edges(
         &mut edges,
         context.state,
         context.metrics,
+        button_edges,
         row,
         origin + span.start..origin + span.end,
         around,
@@ -255,6 +363,7 @@ pub(super) fn push_row_edges(
             context.state,
             context.paints,
             context.metrics,
+            button_edges,
             place,
             |col| !cells[col].held,
         );
@@ -291,11 +400,12 @@ pub fn placed_edges(
     state: &TerminalState,
     paints: &Paints,
     metrics: CellMetrics,
+    edges: ButtonEdges,
     places: &[RowPlace],
 ) -> Vec<Rect> {
     let mut rects = Vec::new();
     for place in places.iter().filter(|place| place.row < state.size().rows) {
-        push_placed_edges(&mut rects, state, paints, metrics, place, |_| true);
+        push_placed_edges(&mut rects, state, paints, metrics, edges, place, |_| true);
     }
     rects
 }
@@ -306,6 +416,7 @@ fn push_placed_edges(
     state: &TerminalState,
     paints: &Paints,
     metrics: CellMetrics,
+    edges: ButtonEdges,
     place: &RowPlace,
     draws: impl Fn(usize) -> bool,
 ) {
@@ -315,6 +426,7 @@ fn push_placed_edges(
         out,
         state,
         metrics,
+        edges,
         place.row,
         place.span.clone(),
         (place.left, place.right),

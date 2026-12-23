@@ -7,7 +7,8 @@ use crate::render::retained::RetainedScene;
 use crate::render::scene::bevel::shades;
 use crate::render::scene::tests::cache;
 use crate::render::scene::{
-    centred, row_places, BlinkPhase, CursorOptions, OpacityMode, SceneInputs, Transparency,
+    centred, row_places, BlinkPhase, ButtonEdges, CursorOptions, OpacityMode, SceneInputs,
+    Transparency,
 };
 use crate::testing::painter::Painter;
 use crate::text::font::{CellMetrics, FontStack};
@@ -407,7 +408,7 @@ fn a_changed_row_moves_the_whole_title() {
     let mut cache = cache();
     let height = cache.metrics().height;
     let places = |rows| scene_places(rows, height, 0);
-    for edges in [false, true] {
+    for edges in [None, Some(ButtonEdges::default())] {
         let mut state = Painter::state(4, 8, |painter| {
             button(painter, 0, 0, false, &["HE", "  "]);
         });
@@ -456,7 +457,7 @@ fn a_row_that_leaves_the_band_moves_the_title() {
     let state = Painter::state(4, 8, |painter| {
         button(painter, 0, 0, false, &["HE", "  ", "  "]);
     });
-    for edges in [false, true] {
+    for edges in [None, Some(ButtonEdges::default())] {
         let mut scene = RetainedScene::new();
         for rows in [3, 2] {
             scene.set_buttons(edges, scene_places(rows, height, 0));
@@ -475,7 +476,10 @@ fn wider_rows_are_drawn_again_only_for_their_edges() {
     let mut cache = cache();
     let height = cache.metrics().height;
     let state = Painter::state(3, 8, |painter| button(painter, 2, 0, false, &["HE"]));
-    for (edges, rebuilt) in [(false, vec![]), (true, vec![0, 1, 2])] {
+    for (edges, rebuilt) in [
+        (None, vec![]),
+        (Some(ButtonEdges::default()), vec![0, 1, 2]),
+    ] {
         let mut scene = RetainedScene::new();
         for right in [4, 5] {
             let end = 3 * height as i32;
@@ -498,7 +502,7 @@ fn every_row_draws_its_part_of_a_title() {
     });
     let places = scene_places(6, height, 3);
     let mut scene = RetainedScene::new();
-    scene.set_buttons(false, places.clone());
+    scene.set_buttons(None, places.clone());
     refresh(&mut scene, &state, &mut cache);
     let mut shown = vec![];
     for (place, row) in places.iter().zip(scene.rows()) {
@@ -533,7 +537,7 @@ fn a_block_that_moves_is_as_high_as_its_row() {
         let places = scene_places(2, height, crop);
         let pitch = height - 2 * crop;
         let mut scene = RetainedScene::new();
-        scene.set_buttons(false, places.clone());
+        scene.set_buttons(None, places.clone());
         refresh(&mut scene, &state, &mut cache);
         let blocks: Vec<_> = places
             .iter()
@@ -582,7 +586,7 @@ fn a_cursor_moves_with_the_text() {
         let down = Centering::of(&state, &places, cache.text_span()).at(0, 1);
         let mut cursors = |places, down| {
             let mut scene = RetainedScene::new();
-            scene.set_buttons(false, places);
+            scene.set_buttons(None, places);
             refresh_with(&mut scene, &state, &mut cache, options);
             [0, 1].map(|row: usize| -> Vec<_> {
                 let rects = scene.rows()[row].rects.iter();
@@ -628,7 +632,7 @@ fn the_windows_own_color_shows_on_a_button() {
     assert_eq!(Centering::of(&state, &places, text).at(0, 0), 0);
     for (places, shown) in [(places, vec![0, 1, 3]), (vec![], vec![0, 1])] {
         let mut scene = RetainedScene::new();
-        scene.set_buttons(false, places);
+        scene.set_buttons(None, places);
         scene.set_selection(Some(Selection::at(0, 0).extended_to(0, 1)));
         refresh(&mut scene, &state, &mut cache);
         let rects = scene.rows()[0].rects.iter();
@@ -653,14 +657,14 @@ fn a_changed_row_below_a_title_leaves_it_in_the_middle() {
         button(painter, 0, 0, false, &["HE", "  "]);
     });
     let mut scene = RetainedScene::new();
-    scene.set_buttons(true, places.clone());
+    scene.set_buttons(Some(ButtonEdges::default()), places.clone());
     refresh(&mut scene, &state, &mut cache);
     assert!(!scene.rows()[1].glyphs.is_empty());
     Painter::apply(&mut state, |painter| painter.text(2, 0, "ls"));
     scene.mark_row(2);
     refresh(&mut scene, &state, &mut cache);
     let mut whole = RetainedScene::new();
-    whole.set_buttons(true, places);
+    whole.set_buttons(Some(ButtonEdges::default()), places);
     refresh(&mut whole, &state, &mut cache);
     assert_eq!(scene.flatten(), whole.flatten());
 }
@@ -680,7 +684,7 @@ fn a_selection_moves_with_the_text() {
         }
     });
     let mut scene = RetainedScene::new();
-    scene.set_buttons(false, scene_places(2, height, 0));
+    scene.set_buttons(None, scene_places(2, height, 0));
     scene.set_selection(Some(Selection::at(0, 0).extended_to(0, 1)));
     refresh(&mut scene, &state, &mut cache);
     let selected: Vec<_> = scene
@@ -709,7 +713,10 @@ fn edges_are_drawn_over_a_selection_that_moved() {
             let span = -above..height as i32 + below;
             let places = row_places(0..1, 0, (height, 0), span.clone(), (0, 0));
             let mut scene = RetainedScene::new();
-            scene.set_buttons(true, centred(places, (height, 0), height));
+            scene.set_buttons(
+                Some(ButtonEdges::default()),
+                centred(places, (height, 0), height),
+            );
             scene.set_selection(Some(Selection::at(0, 0).extended_to(0, 1)));
             refresh(&mut scene, &state, &mut cache);
             let drawn = |y: i32| {
@@ -759,7 +766,7 @@ fn a_marker_that_moves_leaves_a_see_through_button_see_through() {
         opacity: 0.5,
         mode: OpacityMode::Background,
     });
-    scene.set_buttons(false, scene_places(2, cache.metrics().height, 0));
+    scene.set_buttons(None, scene_places(2, cache.metrics().height, 0));
     refresh(&mut scene, &state, &mut cache);
     let mut rects = scene.rows().iter().flat_map(|row| &row.rects).peekable();
     assert!(rects.peek().is_some());

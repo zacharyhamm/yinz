@@ -981,7 +981,7 @@ fn selections_take_a_title_from_where_the_window_moved_it() {
     let whole = (cell, 0);
     let places = row_places(0..2, 0, whole, 0..height, (0, 0));
     for (places, text) in [(vec![], ""), (centred(places, whole, cell), "title")] {
-        fixture.app.retained.set_buttons(false, places);
+        fixture.app.retained.set_buttons(None, places);
         let selected = select(&mut fixture, cell as i32 + 1, width);
         assert_eq!(selected.as_deref(), Some(text));
     }

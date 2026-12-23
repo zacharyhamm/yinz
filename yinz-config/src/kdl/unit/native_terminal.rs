@@ -143,7 +143,12 @@ fn documented_native_terminal_example_loads() {
     assert_eq!(config.terminal.cursor_trail, Some(true));
     assert_eq!(config.terminal.cursor_unfocused_hollow, Some(true));
     assert_eq!(config.terminal.smooth_scrolling, Some(true));
-    assert_eq!(config.terminal.button_depth, Some(true));
+    assert_eq!(
+        config.terminal.button_depth,
+        Some(yinz_types::input::native_terminal::ButtonDepth::Lines(true))
+    );
+    assert_eq!(config.terminal.button_font.as_deref(), Some("Inter"));
+    assert_eq!(config.terminal.title_font_italic, Some(true));
     assert_eq!(config.terminal.scroll_animation_duration, Some(100));
     assert_eq!(config.terminal.cell_width, Some(1.0));
     assert_eq!(config.terminal.line_height, Some(1.0));
@@ -1513,31 +1518,157 @@ fn opacity_boundaries_are_validated_at_the_node() {
 }
 
 #[test]
-fn button_depth_validates_and_roundtrips() {
-    let unset = Config::from_kdl("terminal { padding 2; }", None).unwrap();
-    assert_eq!(unset.terminal.button_depth, None);
-    assert!(unset.terminal.button_depth_enabled());
-    for enabled in [false, true] {
-        let input = format!("terminal {{ button_depth {enabled}; }}");
-        let config = Config::from_kdl(&input, None).unwrap();
-        assert_eq!(config.terminal.button_depth_enabled(), enabled);
+fn button_depths_validate_and_roundtrip() {
+    use yinz_types::input::native_terminal::ButtonRelief::{self, Flat, Line, Pixels};
+    let (raised, sunken) = (Line { sunken: false }, Line { sunken: true });
+    let pixels = |depth, sunken| Pixels { depth, sunken };
+    let cases: [(&str, ButtonRelief, ButtonRelief); 13] = [
+        ("", raised, sunken),
+        ("button_depth true;", raised, sunken),
+        ("button_depth false;", Flat, Flat),
+        ("button_depth 0;", Flat, Flat),
+        ("button_depth 3;", pixels(3, false), pixels(3, true)),
+        ("button_depth -3;", pixels(3, true), pixels(3, false)),
+        ("button_depth 16;", pixels(16, false), pixels(16, true)),
+        ("button_depth -16;", pixels(16, true), pixels(16, false)),
+        ("button_pressed_depth false;", raised, Flat),
+        ("button_pressed_depth 2;", raised, pixels(2, false)),
+        (
+            "button_depth 4; button_pressed_depth true;",
+            pixels(4, false),
+            sunken,
+        ),
+        (
+            "button_depth 4; button_pressed_depth -1;",
+            pixels(4, false),
+            pixels(1, true),
+        ),
+        (
+            "button_depth false; button_pressed_depth true;",
+            Flat,
+            sunken,
+        ),
+    ];
+    for (settings, normal, pressed) in cases {
+        let config = Config::from_kdl(&format!("terminal {{ {settings} }}"), None).unwrap();
+        assert_eq!(config.terminal.button_relief(), normal, "{settings}");
+        assert_eq!(
+            config.terminal.pressed_button_relief(),
+            pressed,
+            "{settings}"
+        );
         let text = config.to_string(false).unwrap();
-        assert!(text.contains(&format!("button_depth {enabled}")), "{text}");
+        for setting in settings.split_terminator(';') {
+            assert!(text.contains(setting.trim()), "{text}");
+        }
         assert_eq!(
             Config::from_kdl(&text, None).unwrap().terminal,
             config.terminal
         );
     }
-    for bad in ["button_depth 1", "button_depth \"true\""] {
-        let input = format!("terminal {{ {bad}; }}");
-        let ConfigError::KdlError(error) = Config::from_kdl(&input, None).unwrap_err() else {
-            panic!("{input}: expected KdlError");
-        };
-        assert_eq!(
-            error.error_message,
-            "terminal button_depth must be a plain boolean true or false"
-        );
+}
+
+#[test]
+fn button_settings_reject_other_values_at_their_node() {
+    let depth = "true, false or a plain integer between -16 and 16 logical pixels";
+    let edge = "\"solid\" or \"soft\"";
+    let family = "a plain font family name";
+    let weight = "a plain integer between 100 and 900";
+    let italic = "a plain boolean true or false";
+    let size = "a plain number between 3 and 384 points";
+    for (name, expected, bad) in [
+        (
+            "button_depth",
+            depth,
+            vec!["17", "-17", "1.5", "\"true\"", "(px)2", "null"],
+        ),
+        ("button_pressed_depth", depth, vec!["17", "\"2\""]),
+        (
+            "button_edge",
+            edge,
+            vec!["\"round\"", "true", "(e)\"soft\""],
+        ),
+        ("button_font", family, vec!["12", "true", "(f)\"Inter\""]),
+        ("title_font", family, vec!["12"]),
+        (
+            "button_font_weight",
+            weight,
+            vec!["99", "901", "400.5", "\"400\""],
+        ),
+        ("title_font_weight", weight, vec!["0"]),
+        ("button_font_italic", italic, vec!["1", "\"true\""]),
+        ("title_font_italic", italic, vec!["0"]),
+        ("button_font_size", size, vec!["2.9", "385", "\"12\""]),
+        ("title_font_size", size, vec!["-1"]),
+    ] {
+        for value in bad {
+            let input = format!("terminal {{ padding 2; {name} {value}; }}");
+            let ConfigError::KdlError(error) = Config::from_kdl(&input, None).unwrap_err() else {
+                panic!("{input}: expected KdlError");
+            };
+            assert_eq!(
+                error.error_message,
+                format!("terminal {name} must be {expected}"),
+                "{input}"
+            );
+            assert!(input[error.offset.unwrap()..].starts_with(name), "{input}");
+        }
+        let input = format!("terminal {{ {name} 1 2; }}");
+        assert!(Config::from_kdl(&input, None).is_err(), "{input}");
     }
+    let input = "terminal { button_edge \"soft\"; button_edge \"soft\"; }";
+    assert!(Config::from_kdl(input, None).is_err());
+}
+
+#[test]
+fn title_fonts_inherit_each_part_from_button_fonts_across_layers() {
+    use yinz_types::input::native_terminal::ButtonFont;
+    let base = Config::from_kdl(
+        r#"terminal {
+            button_font "Inter"
+            button_font_weight 600
+            button_font_italic false
+            button_font_size 11.5
+        }"#,
+        None,
+    )
+    .unwrap();
+    let buttons = ButtonFont {
+        family: Some("Inter"),
+        weight: Some(600),
+        italic: Some(false),
+        size: Some(11.5),
+    };
+    assert_eq!(base.terminal.button_font(), buttons);
+    assert_eq!(base.terminal.title_font(), buttons);
+
+    let titled = Config::from_kdl(
+        r#"terminal { title_font "Lora"; title_font_italic true; }"#,
+        Some(base),
+    )
+    .unwrap();
+    assert_eq!(titled.terminal.button_font(), buttons);
+    assert_eq!(
+        titled.terminal.title_font(),
+        ButtonFont {
+            family: Some("Lora"),
+            italic: Some(true),
+            ..buttons
+        }
+    );
+    let text = titled.to_string(false).unwrap();
+    assert_eq!(
+        Config::from_kdl(&text, None).unwrap().terminal,
+        titled.terminal
+    );
+
+    // A blank title family is the terminal's own, not the buttons'.
+    let blank = Config::from_kdl(r#"terminal { title_font " "; }"#, Some(titled)).unwrap();
+    assert_eq!(blank.terminal.button_font().family, Some("Inter"));
+    assert_eq!(blank.terminal.title_font().family, None);
+    let cleared = Config::from_kdl(r#"terminal { button_font ""; }"#, Some(blank)).unwrap();
+    assert_eq!(cleared.terminal.button_font().family, None);
+    assert_eq!(cleared.terminal.button_font().weight, Some(600));
 }
 
 #[test]

@@ -21,13 +21,13 @@ use crate::render::pacing::{Decision, Pacer};
 use crate::render::renderer::{Band, Frame, Renderer};
 use crate::render::retained::{blink_active, blink_damage, RetainedScene};
 use crate::render::scene::{
-    notice_scene, BlinkPhase, ContactNotice, CursorOptions, Margins, Notice, NoticeScroll,
-    RecoveryNotice, RowContext, RowScene, SceneInputs,
+    notice_scene, BlinkPhase, ButtonEdges, ContactNotice, CursorOptions, Margins, Notice,
+    NoticeScroll, RecoveryNotice, RowContext, RowScene, SceneInputs,
 };
 use crate::render::scroll_animation::{ScrollAnimations, ScrollLayer, ScrollSettings};
 use crate::resume;
 use crate::session::{self, Recorder, Sender};
-use crate::text::font::{points_to_pixels, CellChange, FontOptions};
+use crate::text::font::{points_to_pixels, CellChange, FontOptions, LabelFont};
 use crate::Host;
 use capture::PendingCapture;
 use glutin::config::ConfigTemplateBuilder;
@@ -58,7 +58,7 @@ use yinz_ipc::ipc::{ClientToServerMsg, ExitReason, PixelDimensions, ServerToClie
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::SessionConnection;
 use yinz_types::input::actions::Action;
-use yinz_types::input::native_terminal::{PaddingColor, StartupMode, TerminalConfig};
+use yinz_types::input::native_terminal::{ButtonFont, PaddingColor, StartupMode, TerminalConfig};
 use yinz_types::input::options::Options;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::{Size, SizeInPixels};
@@ -1140,7 +1140,21 @@ pub(crate) fn font_options(settings: &TerminalConfig, zoom: f32) -> FontOptions 
     fn named(family: &Option<String>) -> Option<String> {
         family.clone().filter(|value| !value.trim().is_empty())
     }
+    // As a part of the terminal's size, a label's size follows zoom, the monitor and the text size
+    // of the pane it is in.
+    let label = |font: ButtonFont<'_>| {
+        (font != ButtonFont::default()).then(|| LabelFont {
+            family: font.family.map(str::to_owned),
+            weight: font.weight,
+            italic: font.italic,
+            scale: font
+                .size
+                .map(|size| size / settings.font_size.unwrap_or(12.0)),
+        })
+    };
     FontOptions {
+        buttons: label(settings.button_font()),
+        titles: label(settings.title_font()),
         family: named(&settings.font_family),
         bold_family: named(&settings.font_bold),
         italic_family: named(&settings.font_italic),
@@ -1401,6 +1415,8 @@ pub(crate) fn apply_settings(
     comparison.minimum_contrast = next_settings.minimum_contrast;
     // The next draw passes this to set_buttons, which rebuilds rows on a change.
     comparison.button_depth = next_settings.button_depth;
+    comparison.button_pressed_depth = next_settings.button_pressed_depth;
+    comparison.button_edge = next_settings.button_edge;
     retained.set_contrast(next_settings.minimum_contrast_ratio());
     // The next draw passes the effective transparency to set_transparency,
     // which rebuilds every row once when it changed, and only then: marking
@@ -3635,6 +3651,11 @@ impl App {
         places
     }
 
+    /// The edges of buttons, or `None` if they have none. They grow with the text.
+    fn button_edges(&self) -> Option<ButtonEdges> {
+        ButtonEdges::new(&self.settings, f64::from(self.zoom) * self.scale)
+    }
+
     /// The button edges around the grid's cells, over the colours that continue there.
     fn button_margins(
         &self,
@@ -3642,12 +3663,12 @@ impl App {
         target: (u32, u32),
         origin: (i32, i32),
     ) -> Vec<crate::render::scene::Rect> {
-        if !self.settings.button_depth_enabled() {
+        let Some(edges) = self.button_edges() else {
             return Vec::new();
-        }
+        };
         let (size, metrics) = (self.state.size(), self.cache.metrics());
         let edges = |places: &[_]| {
-            crate::render::scene::placed_edges(&self.state, &self.paints, metrics, places)
+            crate::render::scene::placed_edges(&self.state, &self.paints, metrics, edges, places)
         };
         let mut in_band = self.button_places(band, target, origin);
         let padded = in_band.split_off(band.map_or(0, |band| band.rows as usize).min(size.rows));
@@ -4559,9 +4580,9 @@ impl App {
             let band = self
                 .padding_layout()
                 .band_origin(origin, self.cache.metrics());
-            let depth = self.settings.button_depth_enabled();
+            let edges = self.button_edges();
             let places = self.button_places(band, size, origin);
-            self.retained.set_buttons(depth, places);
+            self.retained.set_buttons(edges, places);
             let measured = self.measured_metrics();
             let panes =
                 self.refresh_pane_surfaces(preedit.as_ref(), size, origin, band, Instant::now());
@@ -4680,6 +4701,7 @@ impl App {
             return false;
         }
         let cursor = self.cursor_options();
+        let edges = self.button_edges();
         self.scroll_animations.build_layer(
             &mut self.scroll_layer,
             SceneInputs {
@@ -4693,7 +4715,7 @@ impl App {
             &mut self.cache,
             self.retained.transparency(),
             self.retained.contrast(),
-            self.settings.button_depth_enabled(),
+            edges,
             self.retained.all_images(),
             now,
         );
