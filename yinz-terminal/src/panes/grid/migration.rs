@@ -178,6 +178,8 @@ struct RowState {
     continues_url: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     is_cut: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    goes_on: bool,
     bg_color: Option<AnsiCode>,
     markers: Vec<row::Osc133Marker>,
     placeholders: Vec<PlaceholderState>,
@@ -224,6 +226,7 @@ impl RowState {
             canonical: row.is_canonical,
             continues_url: row.continues_url,
             is_cut: row.is_cut,
+            goes_on: row.edge == row::RowEdge::GoesOn,
             bg_color: row.bg_color,
             markers: row.osc133_markers.clone(),
             placeholders: row
@@ -264,6 +267,9 @@ impl RowState {
         row.is_canonical = self.canonical;
         row.continues_url = self.continues_url;
         row.is_cut = self.is_cut;
+        if self.goes_on {
+            row.edge = row::RowEdge::GoesOn;
+        }
         row.bg_color = self.bg_color;
         row.osc133_markers = self.markers;
         row.placeholder_marks = self

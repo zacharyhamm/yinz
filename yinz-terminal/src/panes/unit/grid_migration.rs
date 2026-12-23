@@ -530,6 +530,17 @@ fn snapshots_keep_where_lines_of_the_alternate_screen_end() {
         .unwrap();
     let whole = format!("{url}next");
     assert_eq!(shown_uris(&mut replacement), linked(&whole, &whole));
+
+    // The prompt of less is in place of the next row, which less prints after the move.
+    let height = original.height;
+    let page = format!("\x1b[?1049h\x1b[{};1H{url} \x08:\x1b[K", height - 1);
+    let original = grid(page.as_bytes());
+    let mut replacement = grid(b"");
+    replacement
+        .restore_migration_state(original.migration_state().unwrap())
+        .unwrap();
+    vte::Parser::new().advance(&mut replacement, b"\r\x1b[Knext\r\n:\x1b[K");
+    assert_eq!(shown_uris(&mut replacement), linked(&whole, &whole));
 }
 
 #[test]

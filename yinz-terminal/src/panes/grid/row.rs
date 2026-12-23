@@ -13,6 +13,19 @@ use std::fmt::Formatter;
 use std::rc::Rc;
 use std::str;
 
+/// What a program on the alternate screen did after it printed a row up to its right edge. Unlike
+/// `continues_url`, this stays while the prompt of a pager is below the row in place of the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RowEdge {
+    #[default]
+    Unknown,
+    /// The row was printed after a reverse index, and the cursor left it without a line feed. The
+    /// line goes on if the program is less. In others it may have ended.
+    LeftAfterReverseIndex,
+    /// The line goes on in the next row.
+    GoesOn,
+}
+
 #[derive(Clone)]
 pub struct Row {
     pub(super) palettes: crate::panes::palette_spans::PaletteSpans,
@@ -21,12 +34,13 @@ pub struct Row {
     pub is_canonical: bool,
     /// Whether a URL goes on here from the row above, where `is_canonical` does not tell. It does
     /// if a full-screen application went from the right edge of that row straight to the start of
-    /// this one and printed there, or scrolled back and printed that row above this one without
-    /// ending its line. It does not if only one of the two rows was moved since.
+    /// this one and printed there, or if the `edge` of that row tells so. It does not if only one
+    /// of the two rows was moved since.
     pub(super) continues_url: Option<bool>,
     /// The pane became narrower than the row, and the text now at its right edge has not been
     /// printed since. The next row does not go on where that text is cut.
     pub(super) is_cut: bool,
+    pub(super) edge: RowEdge,
     pub(super) width: Option<usize>,
     /// Whether every character in the row occupies exactly one cell. When it does, a cell's
     /// column index *is* its index into `columns`, which lets the width-aware lookups skip their
@@ -83,6 +97,7 @@ impl Row {
             is_canonical: false,
             continues_url: None,
             is_cut: false,
+            edge: RowEdge::Unknown,
             width: None,
             all_single_width: None,
             bg_color: None,
@@ -98,6 +113,7 @@ impl Row {
             is_canonical: false,
             continues_url: None,
             is_cut: false,
+            edge: RowEdge::Unknown,
             width: None,
             all_single_width: None,
             bg_color: None,

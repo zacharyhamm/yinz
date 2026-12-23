@@ -20,6 +20,7 @@ pub use highlights::CompiledHighlight;
 use row::Osc133Marker;
 use row::Osc133MarkerKind;
 pub use row::Row;
+use row::RowEdge;
 
 use super::kitty_graphics::diacritic_value;
 use super::kitty_graphics::KittyCommandParser;
@@ -711,6 +712,24 @@ enum RowEntry {
     Reversed,
 }
 
+/// How far a program got with taking its prompt away from the last row of the screen, as pagers do
+/// before they print text there or scroll back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptRow {
+    /// The cursor is in another row, or the program does something else in this one.
+    Other,
+    /// The cursor was placed at the start of the row.
+    Positioned,
+    /// A carriage return came next. Right after `Positioned` it moves nothing, but less sends it.
+    /// curses leaves out what does not move the cursor.
+    Returned { after_positioned: bool },
+    /// The row was then erased. Text may have been printed in it since.
+    Erased,
+}
+
+/// less prints this line where it leaves out text, not as a part of the line above.
+const LESS_SKIPPED_TEXT: &str = "...skipping...";
+
 /// What [`Grid::scroll_up_rows`] or [`Grid::scroll_down_rows`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowsScrolled {
@@ -857,6 +876,7 @@ pub struct Grid {
     /// Whether the cursor's row was blank after [`RowEntry::Reversed`] and has been printed from
     /// its start since, without another movement.
     is_filling_reversed_row: bool,
+    prompt_row: PromptRow,
     /// Whether a row of the viewport may have `is_cut` set.
     has_cut_rows: bool,
     ring_bell: bool,
@@ -1270,6 +1290,7 @@ impl Grid {
             row_entry: RowEntry::Settled,
             returned_from_edge_of: None,
             is_filling_reversed_row: false,
+            prompt_row: PromptRow::Other,
             has_cut_rows: false,
             ring_bell: false,
             scrollback_buffer_lines: 0,
@@ -2876,6 +2897,7 @@ impl Grid {
         } else {
             RowEntry::Moved
         };
+        self.join_text_printed_over_prompt();
         let scrolled = self.feed_line(scroll_region_top, scroll_region_bottom);
         self.enter_row(entry);
         scrolled
@@ -2912,6 +2934,11 @@ impl Grid {
     }
     pub fn move_cursor_to_beginning_of_line(&mut self) {
         self.is_filling_reversed_row = false;
+        if self.cursor.y + 1 == self.height && self.prompt_row != PromptRow::Erased {
+            self.prompt_row = PromptRow::Returned {
+                after_positioned: self.prompt_row == PromptRow::Positioned && self.cursor.x == 0,
+            };
+        }
         // A terminal driver can send more than one carriage return before a line feed.
         if self.cursor.x > 0 {
             self.returned_from_edge_of = self.is_at_printed_edge().then_some(self.cursor.y);
@@ -2931,6 +2958,7 @@ impl Grid {
         self.row_entry = entry;
         self.returned_from_edge_of = None;
         self.is_filling_reversed_row = false;
+        self.prompt_row = PromptRow::Other;
     }
     /// Whether the cursor is where printing at the right edge of its row left it.
     fn is_at_printed_edge(&self) -> bool {
@@ -2986,19 +3014,75 @@ impl Grid {
     /// The cursor leaves the printed right edge of its row for another position. less scrolls
     /// back by printing rows from the bottom up, each at the top of the screen. It ends a line
     /// with a line feed also when the line just fits, so without one the line goes on in the row
-    /// below. Editors move only the rows of their text, and print a line from its first row on.
+    /// below. curses programs leave a line that just fits in the same way, so the rows are joined
+    /// only once [`Grid::prompt_row_erased`] tells that this is less.
     fn edge_left_without_line_feed(&mut self) {
-        if !self.is_filling_reversed_row {
+        if self.is_filling_reversed_row
+            && let Some(row) = self.viewport.get_mut(self.cursor.y)
+        {
+            row.edge = RowEdge::LeftAfterReverseIndex;
+        }
+    }
+    /// The cursor's row was erased from its start on.
+    fn prompt_row_erased(&mut self) {
+        let PromptRow::Returned { after_positioned } = self.prompt_row else {
+            return;
+        };
+        self.prompt_row = PromptRow::Erased;
+        if !after_positioned {
             return;
         }
-        let below = self.cursor.y + 1;
-        if let Some(row) = self.viewport.get_mut(below) {
+        // less has scrolled back and is about to print its prompt.
+        for y in 0..self.cursor.y.min(self.viewport.len()) {
+            if self.viewport[y].edge != RowEdge::LeftAfterReverseIndex {
+                continue;
+            }
+            self.viewport[y].edge = RowEdge::GoesOn;
+            let below = y + 1;
+            if below < self.cursor.y {
+                self.viewport[below].continues_url = Some(true);
+                self.output_buffer.update_line(below);
+            }
+        }
+    }
+    /// The cursor leaves its row for the next one. If a pager printed text there in place of its
+    /// prompt, that is the rest of the line above, unless that line had ended. The prompt itself
+    /// never scrolls up, so before this the text could have been another prompt.
+    fn join_text_printed_over_prompt(&mut self) {
+        let y = self.cursor.y;
+        if self.prompt_row != PromptRow::Erased
+            || self.scroll_region != (0, self.height.saturating_sub(1))
+            || y == 0
+            || y + 1 != self.height
+            || self
+                .viewport
+                .get(y - 1)
+                .is_none_or(|row| row.edge != RowEdge::GoesOn)
+        {
+            return;
+        }
+        let Some(row) = self.viewport.get_mut(y) else {
+            return;
+        };
+        let text = row.columns.iter().map(|cell| cell.character);
+        if text
+            .take(LESS_SKIPPED_TEXT.len())
+            .eq(LESS_SKIPPED_TEXT.chars())
+        {
+            self.start_line_at(y);
+        } else {
             row.continues_url = Some(true);
-            self.output_buffer.update_line(below);
+            self.output_buffer.update_line(y);
         }
     }
     /// The viewport row `y` came to be below another one than before.
     fn end_urls_above(&mut self, y: usize) {
+        if let Some(above) = y
+            .checked_sub(1)
+            .and_then(|above| self.viewport.get_mut(above))
+        {
+            above.edge = RowEdge::Unknown;
+        }
         if let Some(row) = self.viewport.get_mut(y)
             && (!row.is_canonical || row.continues_url.is_some())
         {
@@ -3102,8 +3186,15 @@ impl Grid {
             self.row_printed_after_entry(x, changed);
         }
         self.move_cursor_forward_until_edge(character_width);
-        if self.has_cut_rows && self.cursor.x >= self.width {
-            self.edge_printed();
+        if self.cursor.x >= self.width {
+            if self.alternate_screen_state.is_some()
+                && let Some(row) = self.viewport.get_mut(self.cursor.y)
+            {
+                row.edge = RowEdge::Unknown;
+            }
+            if self.has_cut_rows {
+                self.edge_printed();
+            }
         }
     }
     /// The text at the right edge of the cursor's row is what the program put there.
@@ -3209,6 +3300,7 @@ impl Grid {
             first_row.min(rows)..last_row.saturating_add(1).clamp(first_row.min(rows), rows),
         ) {
             row.is_cut = false;
+            row.edge = RowEdge::Unknown;
         }
         let start = first_row.saturating_add(1);
         let end = last_row.saturating_add(2).min(self.viewport.len());
@@ -3348,6 +3440,12 @@ impl Grid {
         self.output_buffer.update_all_lines();
     }
     fn line_wrap(&mut self) {
+        if self.alternate_screen_state.is_some() {
+            self.join_text_printed_over_prompt();
+            if let Some(row) = self.viewport.get_mut(self.cursor.y) {
+                row.edge = RowEdge::GoesOn;
+            }
+        }
         self.cursor.x = 0;
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
         if self.cursor.y == scroll_region_bottom {
@@ -3455,6 +3553,9 @@ impl Grid {
             (0, y) if from == (1, y) && self.row_entry == RowEntry::Wrapped => RowEntry::Wrapped,
             _ => RowEntry::Positioned,
         });
+        if self.cursor.x == 0 && self.cursor.y + 1 == self.height {
+            self.prompt_row = PromptRow::Positioned;
+        }
         self.pad_lines_until(self.cursor.y, pad_character.clone());
         self.pad_current_line_until(self.cursor.x, pad_character);
     }

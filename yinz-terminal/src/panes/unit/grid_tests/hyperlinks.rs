@@ -412,6 +412,114 @@ fn less_row_above(text: &str, ends_line: bool) -> String {
     format!("\r\x1b[K\x1b[H\x1bM{text}{end}\x1b[4;1H\r\x1b[K:\x1b[K")
 }
 
+/// What less sends to scroll on by one row. It makes the terminal wrap a line that goes on.
+fn less_row_below(text: &str, ends_line: bool) -> String {
+    let end = if ends_line { "\r\n" } else { " \x08" };
+    format!("\r\x1b[K{text}{end}:\x1b[K")
+}
+
+#[test]
+fn a_wrapped_url_stays_one_link_when_less_scrolls_on_to_its_next_row() {
+    let first = "https://a.com/end";
+    let width = first.len();
+    let page = "\x1b[?1049h1\r\n2\r\n3\r\n:\x1b[K";
+    let whole = format!("{first}/more");
+    let joined = [link(first, &whole), link("/more", &whole)];
+
+    // The first row is above the prompt after scrolling back until the others left the screen.
+    let back = [
+        less_row_above("/more", true),
+        less_row_above(first, false),
+        less_row_above("b", true),
+        less_row_above("a", true),
+    ];
+    let mut steps = vec![page];
+    steps.extend(back.iter().map(String::as_str));
+    assert_eq!(links_after(4, width, &steps), [link(first, first)]);
+    let more = less_row_below("/more", true);
+    steps.push(&more);
+    assert_eq!(links_after(4, width, &steps), joined);
+    let next = less_row_below("Next", true);
+    steps.push(&next);
+    assert_eq!(links_after(4, width, &steps), joined);
+    // One key scrolled back all of it.
+    let together = back.concat();
+    assert_eq!(links_after(4, width, &[page, &together, &more]), joined);
+
+    // The first row is above the prompt after scrolling on.
+    let start = less_row_below(first, false);
+    assert_eq!(links_after(4, width, &[page, &start, &more]), joined);
+    assert_eq!(links_after(4, width, &[page, &start, &more, &next]), joined);
+    // A long prompt takes the place of the next row in the meantime.
+    let prompt = "\r\x1b[K/a.txt 50%\x1b[K";
+    let steps = [page, &together, prompt];
+    assert_eq!(links_after(4, width, &steps), [link(first, first)]);
+    assert_eq!(
+        links_after(4, width, &[page, &together, prompt, &more]),
+        joined
+    );
+
+    // A row in the middle fills the pane as well.
+    let middle = "/a/b/c/d/e/f/g/hi";
+    assert_eq!(middle.len(), width);
+    let whole = format!("{first}{middle}/more");
+    for first_row in [&together, &start] {
+        assert_eq!(
+            links_after(
+                4,
+                width,
+                &[page, first_row, &less_row_below(middle, false), &more]
+            ),
+            [
+                link(first, &whole),
+                link(middle, &whole),
+                link("/more", &whole)
+            ]
+        );
+    }
+}
+
+#[test]
+fn scrolling_on_does_not_join_a_url_with_another_line() {
+    let url = "https://a.com/end";
+    let width = url.len();
+    let page = "\x1b[?1049h1\r\n2\r\n3\r\n:\x1b[K";
+    let next = less_row_below("Next", true);
+    // less ends a line that just fits, in both directions.
+    let below = less_row_below(url, true);
+    assert_eq!(
+        links_after(4, width, &[page, &below, &next]),
+        [link(url, url)]
+    );
+    let back = less_row_above(url, true) + &less_row_above("b", true) + &less_row_above("a", true);
+    assert_eq!(
+        links_after(4, width, &[page, &back, &next]),
+        [link(url, url)]
+    );
+    // less leaves out the rest of the line when it jumps.
+    let back = less_row_above(url, false) + &less_row_above("b", true) + &less_row_above("a", true);
+    let start = less_row_below(url, false);
+    for first_row in [&back, &start] {
+        let jump = "\r\x1b[K...skipping...\r\n7\r\n:\x1b[K";
+        assert_eq!(
+            links_after(4, width, &[page, first_row, jump]),
+            [link(url, url)]
+        );
+    }
+    // The row that went on was replaced by a line that just fits.
+    let repaint = format!("\x1b[3;1H{url}\x1b[H\x1b[4;1H");
+    assert_eq!(
+        links_after(4, width, &[page, &back, &repaint, &next]),
+        [link(url, url)]
+    );
+    // curses scrolls on with a line feed and leaves the row with a cursor position.
+    let row = format!("\x1b[4;1H\n{url}\x1b[4;1H");
+    assert_eq!(
+        links_after(4, width, &["\x1b[?1049h", &row, "\nNext\r"]),
+        [link(url, url)]
+    );
+}
+
 #[test]
 fn a_wrapped_url_stays_one_link_when_less_scrolls_back_to_it() {
     let first = "https://a.com/end";
@@ -485,6 +593,28 @@ fn scrolling_back_does_not_join_a_url_with_another_line() {
             [link(url, url)],
             "{scroll:?}"
         );
+    }
+    // curses programs that use the whole screen, such as nano --zero, leave a line that just fits
+    // without a line feed.
+    let page = "\x1b[?1049hNext\x1b[2;1Hx";
+    for leave in [
+        "\x1b[1;1H",
+        "\x1b[2;1H",
+        "\x1b[4;1H",
+        "\x1b[4;7H",
+        "\x1b[2d\r",
+    ] {
+        for home in ["\x1b[H", "\r"] {
+            let row = format!("{home}\x1bM{url}{leave}");
+            for steps in [
+                vec![page, &row],
+                vec![page, &row, "\x1b[H\x1bMline1\r"],
+                vec![page, &row, "\x1b[4;1H\x1b[K\x1b[1;1H"],
+                vec![page, &row, "\x1b[4;1Hstatus\r\x1b[K"],
+            ] {
+                assert_eq!(links_after(4, width, &steps), [link(url, url)], "{steps:?}");
+            }
+        }
     }
     // Text that replaces the second row begins a new line.
     let wrapped = less_row_above("/more", true) + &less_row_above(url, false);

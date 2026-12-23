@@ -291,6 +291,9 @@ impl Grid {
             }
             if clear_type == 0 {
                 self.replace_characters_in_line_after_cursor(char_to_replace);
+                if self.cursor.x == 0 {
+                    self.prompt_row_erased();
+                }
             } else if clear_type == 1 {
                 self.replace_characters_in_line_before_cursor(char_to_replace);
             } else if clear_type == 2 {
