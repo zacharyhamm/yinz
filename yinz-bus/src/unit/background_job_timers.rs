@@ -321,6 +321,11 @@ impl Worker {
         self.pacing.input_typed(tokio::time::Instant::now());
     }
 
+    fn hold_pass_back(&self) -> bool {
+        let _clock = self.runtime.enter();
+        self.pacing.hold_pass_back(tokio::time::Instant::now())
+    }
+
     fn finish_pass(&self) {
         let _clock = self.runtime.enter();
         self.pacing.pass_finished(tokio::time::Instant::now());
@@ -369,6 +374,35 @@ fn a_redraw_in_two_parts_gets_one_pass() {
         worker.send(BackgroundJob::RenderToClients);
         worker.advance(5);
         assert_eq!(worker.render_passes(), 1);
+        worker.finish_pass();
+        worker.advance(50);
+        assert_eq!(worker.render_passes(), 0);
+    }
+}
+
+#[test]
+fn a_pass_held_back_for_a_redraw_runs_once_when_the_echo_has_waited_long_enough() {
+    // A command typed at a prompt clears the screen just after the pass for the echo of Enter
+    // was sent. Its own request arrives before or after the pass is held back.
+    for heard_first in [true, false] {
+        let worker = Worker::new();
+        worker.type_input();
+        worker.send(BackgroundJob::RenderToClients);
+        worker.advance(2);
+        assert_eq!(worker.render_passes(), 1);
+        worker.pacing.redraw_started();
+        if heard_first {
+            worker.send(BackgroundJob::RenderToClients);
+            worker.advance(1);
+        }
+        assert!(worker.hold_pass_back());
+        worker.send(BackgroundJob::RenderToClients);
+        worker.finish_pass();
+        worker.advance(if heard_first { 6 } else { 7 });
+        assert_eq!(worker.render_passes(), 0);
+        worker.advance(2);
+        assert_eq!(worker.render_passes(), 1, "10 ms after the echo");
+        assert!(!worker.hold_pass_back());
         worker.finish_pass();
         worker.advance(50);
         assert_eq!(worker.render_passes(), 0);

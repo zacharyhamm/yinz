@@ -816,6 +816,8 @@ pub struct Grid {
     disable_linewrap: bool,
     new_line_mode: bool, // Automatic newline LNM
     clear_viewport_before_rendering: bool,
+    /// See [`Self::take_screen_replaced`].
+    screen_replaced: bool,
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) pending_messages_to_pty: Vec<Vec<u8>>,
@@ -1219,6 +1221,7 @@ impl Grid {
             new_line_mode: false,
             alternate_screen_state: None,
             clear_viewport_before_rendering: false,
+            screen_replaced: false,
             active_charset: Default::default(),
             pending_messages_to_pty: vec![],
             terminal_emulator_colors,
@@ -2546,6 +2549,15 @@ impl Grid {
     fn is_mid_frame_at(&self, now: std::time::Instant) -> bool {
         self.render_lock_deadline
             .is_some_and(|deadline| now < deadline)
+    }
+    /// Whether output cleared the whole screen or switched to the other one since the last call.
+    /// The program is then likely to be in the middle of a redraw. Synchronized output does not
+    /// count: it says itself when the redraw is complete.
+    pub fn take_screen_replaced(&mut self) -> bool {
+        std::mem::take(&mut self.screen_replaced)
+    }
+    fn note_screen_replaced(&mut self) {
+        self.screen_replaced |= !self.is_mid_frame();
     }
     /// When the synchronized-output lock lapses, if one is held. The screen wakes up then, so a
     /// pane whose application never ends its frame repaints without waiting for more output.

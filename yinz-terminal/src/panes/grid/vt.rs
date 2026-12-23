@@ -217,6 +217,7 @@ impl Perform for Grid {
             },
             (b'c', None) => {
                 self.reset_terminal_state();
+                self.note_screen_replaced();
             },
             (b'H', None) => {
                 self.set_horizontal_tabstop();

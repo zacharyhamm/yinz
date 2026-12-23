@@ -38,6 +38,10 @@ impl Clock {
         self.request(micros)
     }
 
+    fn hold_back(&self, micros: u64) -> bool {
+        self.pacing.hold_pass_back(self.at(micros))
+    }
+
     fn finish(&self, micros: u64) {
         self.pacing.pass_finished(self.at(micros));
     }
@@ -99,6 +103,78 @@ fn typed_input_makes_one_pass_prompt() {
     assert_eq!(clock.wait(66_000), Some(75_000));
     assert!(!clock.request(70_000));
     assert_eq!(clock.wait(75_000), None);
+}
+
+#[test]
+fn a_redraw_after_typed_input_is_drawn_whole() {
+    // The clear arrives with the echo of Enter, or answers the key itself.
+    for (echo, clear) in [(Some(50_300), 50_900), (None, 50_300)] {
+        for pause in [1_500, 3_000, 6_000, 9_000] {
+            let clock = Clock::idle();
+            clock.typed(50_000);
+            if let Some(echo) = echo {
+                assert!(clock.request(echo));
+                assert_eq!(clock.wait(echo), Some(echo + 1_000));
+            }
+            clock.pacing.redraw_started();
+            clock.request(clear);
+            let due = echo.unwrap_or(clear) + 10_000;
+            assert_eq!(clock.wait(clear + 1_000), Some(due));
+            if clear + pause < due {
+                assert!(!clock.request(clear + pause), "one pass covers both parts");
+            }
+            assert_eq!(clock.wait(due - 1), Some(due));
+            assert_eq!(clock.wait(due), None);
+            // The next echo is prompt again.
+            clock.finish(due + 100);
+            assert!(clock.echo(90_000));
+            assert_eq!(clock.wait(90_000), Some(91_000));
+        }
+    }
+}
+
+#[test]
+fn a_redraw_that_overtakes_its_pass_holds_it_back() {
+    // The background thread hears of the redraw before the screen thread gets to the pass, or
+    // only after.
+    for heard_first in [true, false] {
+        let clock = Clock::idle();
+        assert!(clock.echo(50_000));
+        assert_eq!(clock.wait(51_000), None);
+        clock.pacing.redraw_started();
+        if heard_first {
+            assert!(clock.request(51_050));
+            assert_eq!(clock.wait(51_050), Some(61_050));
+        }
+        assert!(clock.hold_back(51_100));
+        clock.finish(51_100);
+        assert_eq!(clock.request(51_150), !heard_first);
+        assert_eq!(clock.wait(51_150), Some(60_000), "the echo waits no longer");
+        assert_eq!(clock.wait(60_000), None);
+        // It has waited long enough, even if the screen was cleared again.
+        clock.pacing.redraw_started();
+        assert!(!clock.hold_back(60_000));
+        clock.finish(60_100);
+        // The time of the request that was held back does not carry over.
+        assert!(clock.request(70_000));
+        assert_eq!(clock.wait(70_000), Some(80_000));
+    }
+}
+
+#[test]
+fn a_pass_without_a_later_redraw_is_not_held_back() {
+    let clock = Clock::new();
+    clock.pacing.redraw_started();
+    assert!(!clock.hold_back(0), "no pass was sent");
+    let clock = Clock::idle();
+    clock.pacing.redraw_started();
+    assert!(clock.echo(50_000));
+    assert_eq!(clock.wait(60_000), None);
+    assert!(!clock.hold_back(60_000), "the pass is for that redraw");
+    clock.finish(60_100);
+    assert!(clock.echo(80_000));
+    assert_eq!(clock.wait(81_000), None);
+    assert!(!clock.hold_back(81_100));
 }
 
 #[test]

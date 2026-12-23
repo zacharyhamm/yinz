@@ -9,14 +9,15 @@ use yinz_types::internal_ids::TabNumber;
 use yinz_types::pane_size::Size;
 
 pub(super) fn render_to_clients(state: &mut EventLoopState, screen: &mut Screen) -> Result<()> {
-    let result = run_render_pass(state, screen);
+    let pacing = screen.core.bus.senders.render_pacing.clone();
+    let result = if pacing.hold_pass_back(tokio::time::Instant::now()) {
+        screen.request_render_pass();
+        Ok(())
+    } else {
+        run_render_pass(state, screen)
+    };
     // Also after a pass that was held back: it asked for another, which has to wait its turn.
-    screen
-        .core
-        .bus
-        .senders
-        .render_pacing
-        .pass_finished(tokio::time::Instant::now());
+    pacing.pass_finished(tokio::time::Instant::now());
     result
 }
 

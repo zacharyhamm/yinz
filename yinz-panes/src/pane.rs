@@ -119,6 +119,8 @@ pub trait TerminalPaneIo {
     fn drain_clipboard_updates(&mut self) -> Vec<String>;
     fn drain_desktop_notifications(&mut self) -> Vec<PendingNotification>;
     fn drain_osc7_cwd(&mut self) -> Option<std::path::PathBuf>;
+    /// See [`Grid::take_screen_replaced`](crate::panes::grid::Grid::take_screen_replaced).
+    fn take_screen_replaced(&mut self) -> bool;
 }
 
 /// Plugin input delivery, per-client output, and loading state.

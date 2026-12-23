@@ -380,6 +380,9 @@ impl TerminalPaneIo for TerminalPane {
     fn drain_osc7_cwd(&mut self) -> Option<std::path::PathBuf> {
         self.grid.take_pending_osc7_cwd()
     }
+    fn take_screen_replaced(&mut self) -> bool {
+        self.grid.take_screen_replaced()
+    }
 }
 
 impl PaneGeometry for TerminalPane {

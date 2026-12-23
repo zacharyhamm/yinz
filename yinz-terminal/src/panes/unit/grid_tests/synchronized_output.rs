@@ -110,3 +110,37 @@ fn repeating_the_begin_marker_keeps_the_original_deadline() {
     assert!(grid.is_mid_frame());
     assert!(grid.sync_output_deadline().unwrap() >= lapsed + SYNCHRONIZED_OUTPUT_TIMEOUT);
 }
+
+#[test]
+fn output_that_replaces_the_screen_is_reported_once() {
+    for (output, replaced) in [
+        (&b"\x1b[H\x1b[2J"[..], true),
+        (b"\x1b[H\x1b[J", true),
+        (b"\x1bc", true),
+        (b"\x1b[?1049h", true),
+        (b"\x1b[2Jand drawn again", true),
+        // Shells and line editors erase from the cursor, and one line, with every key.
+        (b"\r\x1b[J$ ", false),
+        (b"\x1b[2K", false),
+        (b"\x1b[3J", false),
+        // There is no other screen to leave.
+        (b"\x1b[?1049l", false),
+        (b"text\r\n", false),
+        // The program says itself when this redraw is complete.
+        (b"\x1b[?2026h\x1b[2Jframe\x1b[?2026l", false),
+        (b"\x1b[?2026h\x1b[?1049h", false),
+    ] {
+        let mut grid = create_grid_with_size_and_raw(4, 20, b"one\r\ntwo");
+        assert!(!grid.take_screen_replaced());
+        feed_bytes(&mut grid, output);
+        let shown = String::from_utf8_lossy(output);
+        assert_eq!(grid.take_screen_replaced(), replaced, "{shown:?}");
+        assert!(!grid.take_screen_replaced(), "{shown:?}");
+    }
+    let mut grid = create_grid_with_size_and_raw(4, 20, b"\x1b[?1049h");
+    assert!(grid.take_screen_replaced());
+    feed_bytes(&mut grid, b"\x1b[?1049h");
+    assert!(!grid.take_screen_replaced(), "it is on that screen already");
+    feed_bytes(&mut grid, b"\x1b[?1049l");
+    assert!(grid.take_screen_replaced());
+}

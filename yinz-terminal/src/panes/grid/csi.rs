@@ -310,10 +310,14 @@ impl Grid {
         }
         if let Some(clear_type) = params_iter.next().map(|param| param[0]) {
             if clear_type == 0 {
+                if (self.cursor.x, self.cursor.y) == (0, 0) {
+                    self.note_screen_replaced();
+                }
                 self.clear_all_after_cursor(char_to_replace);
             } else if clear_type == 1 {
                 self.clear_all_before_cursor(char_to_replace);
             } else if clear_type == 2 {
+                self.note_screen_replaced();
                 self.set_scroll_region_to_viewport_size();
                 self.fill_viewport(char_to_replace);
                 if let Some(images_to_reap) = self.sixel_grid.clear() {
@@ -353,6 +357,7 @@ impl Grid {
                     1049 => {
                         if let Some(mut alternate_screen_state) = self.alternate_screen_state.take()
                         {
+                            self.note_screen_replaced();
                             self.kitty.grid.teardown();
                             alternate_screen_state.apply_contents_to(
                                 &mut self.lines_above,
@@ -453,6 +458,7 @@ impl Grid {
                         if self.alternate_screen_state.is_some() {
                             continue;
                         }
+                        self.note_screen_replaced();
                         let current_lines_above = std::mem::take(&mut self.lines_above);
                         let current_viewport = std::mem::replace(
                             &mut self.viewport,

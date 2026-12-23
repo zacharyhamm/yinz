@@ -84,9 +84,22 @@ impl Typing {
     /// Whether a render asked for by `instruction` on an idle screen waits only for the quiet
     /// period.
     fn next_pass_is_prompt(&mut self, instruction: ScreenInstruction) -> bool {
-        let pacing = self.screen.core.bus.senders.render_pacing.clone();
         let now = tokio::time::Instant::now();
         self.run(instruction);
+        self.pass_is_prompt(now)
+    }
+
+    /// The same for output a terminal prints in answer to a key.
+    fn pass_for_output_after_a_key_is_prompt(&mut self, pane: TerminalId, output: &[u8]) -> bool {
+        self.settle();
+        let now = tokio::time::Instant::now();
+        assert!(!self.letter());
+        self.run(ScreenInstruction::PtyBytes(pane, output.to_vec()));
+        self.pass_is_prompt(now)
+    }
+
+    fn pass_is_prompt(&mut self, now: tokio::time::Instant) -> bool {
+        let pacing = self.screen.core.bus.senders.render_pacing.clone();
         pacing.pass_finished(now - REPAINT_DELAY);
         assert!(pacing.request(now));
         let prompt = pacing.turn(now) == RenderTurn::Wait(now + REPAINT_QUIET_PERIOD);
@@ -332,7 +345,7 @@ fn a_render_pass_reports_its_end() {
 #[test]
 fn only_what_follows_typed_input_is_drawn_promptly() {
     let mut typing = Typing::new(5);
-    let output = || ScreenInstruction::PtyBytes(TERMINAL, b"\x1b[2J".to_vec());
+    let output = || ScreenInstruction::PtyBytes(TERMINAL, b"output".to_vec());
     for typed in [
         ScreenInstruction::WriteCharacter(
             Some(KeyWithModifier::new(BareKey::Enter)),
@@ -352,4 +365,72 @@ fn only_what_follows_typed_input_is_drawn_promptly() {
     }
     let resize = ScreenInstruction::RecomputeTabSize(CLIENT, Size { cols: 70, rows: 18 });
     assert!(!typing.next_pass_is_prompt(resize));
+}
+
+#[test]
+fn a_redraw_that_answers_a_key_waits_for_its_rest() {
+    let mut typing = Typing::new(5);
+    for (output, prompt) in [
+        (&b"a"[..], true),
+        (b"\r\n\x1b[H\x1b[2J\x1b[3J", false),
+        (b"a", true),
+        (b"\x1b[?1049h", false),
+        (b"\x1b[?1049l", false),
+        (b"\x1b[?2026h\x1b[H\x1b[2Jframe\x1b[?2026l", true),
+    ] {
+        assert_eq!(
+            typing.pass_for_output_after_a_key_is_prompt(TERMINAL, output),
+            prompt,
+            "{:?}",
+            String::from_utf8_lossy(output)
+        );
+    }
+}
+
+#[test]
+fn a_redraw_nobody_sees_does_not_delay_an_echo() {
+    let clear = b"\x1b[H\x1b[2J";
+    let other = TerminalId::new(2);
+    let mut typing = Typing::new(5);
+    add_pane_to_tab(
+        &mut typing.screen,
+        TabId::new(0),
+        PaneId::Terminal(other),
+        true,
+    );
+    typing.tab().hide_floating_panes();
+    assert!(typing.pass_for_output_after_a_key_is_prompt(other, clear));
+    typing
+        .tab()
+        .toggle_floating_panes(Some(CLIENT), None, None)
+        .unwrap();
+    assert!(!typing.pass_for_output_after_a_key_is_prompt(other, clear));
+
+    // Nor does one in a tab no client is on.
+    let mut typing = Typing::new(5);
+    new_tab(&mut typing.screen, 2, TabId::new(1));
+    assert!(typing.pass_for_output_after_a_key_is_prompt(TERMINAL, clear));
+    assert!(!typing.pass_for_output_after_a_key_is_prompt(other, clear));
+}
+
+#[test]
+fn a_pass_a_redraw_overtook_is_asked_for_again() {
+    let mut typing = Typing::new(5);
+    let pacing = typing.screen.core.bus.senders.render_pacing.clone();
+    typing.run(ScreenInstruction::PtyBytes(TERMINAL, b"\r\n".to_vec()));
+    // Its deadline cannot pass while the test runs.
+    let requested = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert!(pacing.request(requested));
+    assert_eq!(pacing.turn(requested + REPAINT_DELAY), RenderTurn::Send);
+    typing.run(ScreenInstruction::PtyBytes(
+        TERMINAL,
+        b"\x1b[H\x1b[2J".to_vec(),
+    ));
+    drain_background_jobs(&typing.jobs);
+    assert!(!typing.sends_a_frame(), "it would show the empty screen");
+    assert!(drain_background_jobs(&typing.jobs).contains(&BackgroundJob::RenderToClients));
+    typing.run(ScreenInstruction::PtyBytes(TERMINAL, b"text".to_vec()));
+    assert!(pacing.request(requested));
+    assert_eq!(pacing.turn(requested + REPAINT_DELAY), RenderTurn::Send);
+    assert!(typing.sends_a_frame(), "the pass is for the redraw");
 }

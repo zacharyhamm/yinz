@@ -705,7 +705,7 @@ fn background_jobs_with_runtime(
                         while let RenderTurn::Wait(deadline) =
                             senders.render_pacing.turn(tokio::time::Instant::now())
                         {
-                            tokio::time::sleep_until(deadline).await;
+                            senders.render_pacing.wait_until(deadline).await;
                         }
                         let _ = senders.send_to_screen(ScreenInstruction::RenderToClients);
                     });

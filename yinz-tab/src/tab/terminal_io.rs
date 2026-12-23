@@ -255,6 +255,7 @@ impl Tab {
             let clipboard_updates = terminal_output.drain_clipboard_updates();
             let desktop_notifications = terminal_output.drain_desktop_notifications();
             let osc7_cwd = terminal_output.drain_osc7_cwd();
+            let screen_replaced = terminal_output.take_screen_replaced();
             for event in agent_theme_updates {
                 self.senders
                     .send_to_pty_writer(PtyWriteInstruction::RetainAgentTheme(pid, event))
@@ -298,6 +299,14 @@ impl Tab {
                 let _ = self
                     .senders
                     .send_to_pty(PtyInstruction::NotifyCwdFromOsc7(pid, path));
+            }
+            if screen_replaced
+                && !self.has_no_connected_clients()
+                && self
+                    .kitty_visible_pane_ids()
+                    .contains(&PaneId::Terminal(pid))
+            {
+                self.senders.render_pacing.redraw_started();
             }
         }
         Ok(())
