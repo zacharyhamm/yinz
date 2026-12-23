@@ -1,4 +1,8 @@
 use super::*;
+
+/// How long a repeated key gets to act before it is sent again.
+const PICKER_KEY_REPEAT: Duration = Duration::from_millis(500);
+
 fn start(s: &Session, tag: &str) {
     s.start(json!({"columns":160,"rows":40,"backgroundPlugins":[shared(tag)]}))
 }
@@ -381,12 +385,16 @@ exec /bin/sh
                 let picker = "Ctrl+Enter: select folder";
                 for key in ["Esc", "Ctrl Enter"] {
                     // A closed picker leaves the screen before its result reaches the wizard,
-                    // which ignores keys until then. Repeats are harmless: the wizard ignores
-                    // them while a picker is open, and the picker has no Ctrl f binding.
+                    // which ignores keys until then, so an early key has to be repeated. The
+                    // wizard ignores repeats while a picker is open, and the picker has no
+                    // Ctrl f binding. A repeat on every poll would queue keys faster than the
+                    // wizard handles them, and the picker's result waits behind that queue.
+                    let mut pressed: Option<Instant> = None;
                     s.until(picker, || {
                         let open = s.screen().contains(picker);
-                        if !open {
+                        if !open && pressed.is_none_or(|at| at.elapsed() >= PICKER_KEY_REPEAT) {
                             s.key("Ctrl f");
+                            pressed = Some(Instant::now());
                         }
                         open
                     });
