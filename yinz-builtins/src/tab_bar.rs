@@ -148,6 +148,8 @@ struct Row {
     cols: usize,
     /// Whether it shows the current hint.
     hinted: bool,
+    /// The width of the names in front of its tiles beside a cutout.
+    names: usize,
 }
 
 impl Row {
@@ -159,6 +161,7 @@ impl Row {
             len: 0,
             cols: 0,
             hinted: false,
+            names: 0,
         }
     }
 
@@ -1022,8 +1025,16 @@ impl TabBar {
             .hint(cols, true)
             .and_then(|_| layout(names.as_ref(), None))
             .filter(|rows| rows.iter().any(|row| row.hinted));
+        // Without a session name, the host name is beside the groups only. The swap layout also gives
+        // way if that leaves more of the host name.
+        let keeps_host = |rows: &Vec<Row>| {
+            let host = |rows: &[Row]| rows.first().map_or(0, |groups| groups.names);
+            names.is_some()
+                || host(rows) >= self.host_label(self.host_name()).len
+                || layout(None, None).is_none_or(|without| host(rows) >= host(&without))
+        };
         hinted
-            .or_else(|| layout(names.as_ref(), swap.as_ref()))
+            .or_else(|| layout(names.as_ref(), swap.as_ref()).filter(keeps_host))
             .or_else(|| layout(names.as_ref(), None))
             .or_else(|| layout(None, None))
             .unwrap_or_default()
@@ -1225,11 +1236,16 @@ impl TabBar {
                 (whole.widest(), shortest, false),
             ]
             .into_iter()
-            .find_map(|(limit, active, with_button)| {
+            // The session name goes before the host name gets any shorter.
+            .flat_map(|limits| {
+                let both_names = names.as_ref().map(|names| (limits, Some(names)));
+                both_names.into_iter().chain([(limits, None)])
+            })
+            .find_map(|((limit, active, with_button), names)| {
                 let mut row = Row::new(strip);
                 if strip.ends.left.own() {
                     let limit = limit.saturating_sub(marker.width);
-                    self.prefix(&mut row, limit, names.as_ref(), &active_tile);
+                    self.prefix(&mut row, limit, names, &active_tile);
                 }
                 row.flow(gap);
                 let spaces = Spaces {
@@ -1262,6 +1278,7 @@ impl TabBar {
                 return None;
             }
         }
+        row.names = row.len;
 
         // Shorten the active name for the usual controls, but not for a hint, which soon goes.
         let own_status = strip.ends.right.own();

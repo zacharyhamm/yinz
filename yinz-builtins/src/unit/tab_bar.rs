@@ -2671,6 +2671,30 @@ fn cutout_rows_give_up_the_session_name_before_the_active_name() {
     assert_eq!(seen, [(false, false), (true, false), (true, true)]);
 }
 
+#[test]
+fn cutout_rows_keep_the_host_name_when_the_session_name_does_not_fit() {
+    let mut dropped = 0;
+    for columns in 25..=60 {
+        for gap in 4..columns / 2 {
+            let mut info = tall_cutout(gap, gap + 14, 3);
+            let mut bar = bar_with_ends("zeus", "yinz", "base", &info);
+            let tabs: Vec<_> = (0..4).map(|index| tab(index, "zsh", index == 0)).collect();
+            bar.tabs(&tabs);
+            let both = bar.render(3, columns).concat();
+            info.session_name = Some(SessionName::from("yinz"));
+            info.style.hide_session_name = true;
+            bar.mode(&info);
+            let alone = bar.render(3, columns).concat();
+            assert!(
+                both.contains("zeus") || !alone.contains("zeus"),
+                "{columns}, {gap}: {both:?} {alone:?}"
+            );
+            dropped += usize::from(both.contains("zeus") && !both.contains("yinz"));
+        }
+    }
+    assert!(dropped > 0);
+}
+
 /// Two lines that do not fit beside the cutout would leave its left side empty.
 #[test]
 fn cutout_rows_drop_a_session_name_wider_than_the_left_side() {
@@ -2816,6 +2840,32 @@ fn cutout_names_and_swap_layout_fall_back_to_the_group_row() {
         }
         // The names have two lines first as the bar gets wider.
         assert_eq!(seen, [(false, false), (true, false), (true, true)]);
+    }
+}
+
+#[test]
+fn cutout_swap_layout_gives_way_before_the_host_name_is_shortened() {
+    for height in [2, 3] {
+        let mut spans = false;
+        for columns in 40..=140 {
+            let gap = columns / 3;
+            let mut info = tall_cutout(gap, gap + 19, height);
+            info.style.hide_session_name = true;
+            let mut bar = bar_with_ends("a-long-hostname", "yinz", "base", &info);
+            let mut tabs = grouped_tabs_with_layout();
+            bar.tabs(&tabs);
+            let with_layout = bar.render(height, columns);
+            tabs[0].active_swap_layout_name = None;
+            bar.tabs(&tabs);
+            let without = bar.render(height, columns);
+            let whole = |rows: &[String]| rows[0].contains(" a-long-hostname ");
+            assert!(
+                whole(&with_layout) || !whole(&without),
+                "{columns}: {with_layout:?} {without:?}"
+            );
+            spans |= with_layout[1..].concat().contains("BASE");
+        }
+        assert!(spans);
     }
 }
 
