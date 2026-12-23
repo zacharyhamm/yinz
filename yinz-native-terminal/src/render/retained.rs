@@ -10,7 +10,7 @@ use crate::render::scene::{
     self, CursorOptions, HeldOut, ImageKey, ImageQuad, PixelRect, Rect, RowContext, RowPlace,
     RowScene, RowScratch, Transparency, UnderlineSpan,
 };
-use crate::text::font::CellMetrics;
+use crate::text::font::{CellMetrics, TextSpan};
 use std::time::Instant;
 
 fn next_identity() -> u64 {
@@ -170,25 +170,49 @@ impl RetainedScene {
     }
 
     /// Sets whether buttons get edges, and where the rows are that the window places itself.
-    pub fn set_buttons(&mut self, edges: bool, places: Vec<RowPlace>) {
+    pub fn set_buttons(&mut self, edges: bool, mut places: Vec<RowPlace>) {
         if edges != self.button_edges {
             self.button_edges = edges;
             self.everything = true;
+        }
+        if !edges {
+            // Only edges depend on the other places, which change with every pixel of the window.
+            places.retain(|place| place.slot.is_some());
         }
         if places == self.places {
             return;
         }
         let (before, after) = (&self.places, &places);
-        let rows: Vec<usize> = before
+        let changed: Vec<_> = before
             .iter()
             .filter(|place| !after.contains(place))
             .chain(after.iter().filter(|place| !before.contains(place)))
+            .collect();
+        // Where a title goes depends on all the rows it is centred in, also on one that is gone.
+        let titles = changed.iter().any(|place| place.slot.is_some());
+        let centred = after.iter().filter(|place| titles && place.slot.is_some());
+        let rows: Vec<usize> = changed
+            .iter()
+            .copied()
+            .chain(centred)
             .map(|place| place.row)
             .collect();
         for row in rows {
             self.mark_row(row);
         }
         self.places = places;
+    }
+
+    /// The row whose text shows at `y` in the column of a cell, which the window can move beside a
+    /// notch. `y` is measured as in the places of [`Self::set_buttons`].
+    pub(crate) fn text_row(
+        &self,
+        state: &TerminalState,
+        text: TextSpan,
+        cell: (usize, usize),
+        y: i32,
+    ) -> usize {
+        scene::text_row(state, &self.places, text, cell, y)
     }
 
     pub fn resident_images(&self) -> &[ImageKey] {

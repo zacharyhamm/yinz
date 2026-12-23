@@ -6,10 +6,10 @@
 use crate::emulation::terminal::TerminalState;
 use crate::render::scene::bevel::is_arrow;
 use crate::render::scene::glyphs::is_invisible;
-use crate::render::scene::runs::region_of;
-use crate::render::scene::RowPlace;
+use crate::render::scene::{RowPlace, WHOLE_GRID};
 use crate::text::font::TextSpan;
 use std::ops::{Range, RangeInclusive};
+use yinz_types::structured_render::{WireCell, WireColor, ATTR_REVERSE};
 
 /// How far down the text of each cell moves, for the rows that have a [`RowPlace::slot`].
 #[derive(Debug, Default)]
@@ -22,7 +22,14 @@ pub(super) struct Centering {
 struct Button {
     rows: RangeInclusive<usize>,
     cols: Range<usize>,
-    region: Option<usize>,
+    pane: Option<PanePart>,
+}
+
+/// A pane's content or its frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PanePart {
+    index: usize,
+    content: bool,
 }
 
 impl Centering {
@@ -48,11 +55,11 @@ impl Centering {
         // The others are lower than the buttons beside them, such as the name of a layout.
         let tallest: Vec<_> = buttons
             .iter()
-            .map(|button| (button.rows.clone(), button.region))
+            .map(|button| (button.rows.clone(), button.pane))
             .collect();
         buttons.retain(|button| {
-            !tallest.iter().any(|(rows, region)| {
-                *region == button.region
+            !tallest.iter().any(|(rows, pane)| {
+                *pane == button.pane
                     && *rows != button.rows
                     && rows.contains(button.rows.start())
                     && rows.contains(button.rows.end())
@@ -66,22 +73,19 @@ impl Centering {
         };
         for button in &buttons {
             let face = state.screen().cell(*button.rows.start(), button.cols.start);
-            let shows = |row, col| {
-                has_glyph(state, row, col) || !same_background(state.screen().cell(row, col), face)
-            };
-            centering.center(&rows, text, &button.rows, &button.cols, shows);
+            centering.center(state, &rows, text, &button.rows, &button.cols, Some(face));
         }
 
         // Text beside the buttons, such as the session's name, stays in line with theirs.
         let mut strips: Vec<_> = buttons
             .iter()
-            .filter_map(|button| Some((button.rows.clone(), button.region?)))
+            .filter_map(|button| Some((button.rows.clone(), button.pane?)))
             .collect();
-        strips.sort_by_key(|(rows, region)| (*rows.start(), *rows.end(), *region));
+        strips.sort_by_key(|(rows, pane)| (*rows.start(), *rows.end(), *pane));
         strips.dedup();
-        for (strip, region) in strips {
+        for (strip, pane) in strips {
             let beside = |col: usize| {
-                region_of(state.geometry(), *strip.start(), col) == Some(region)
+                pane_at(state, *strip.start(), col) == Some(pane)
                     && !buttons
                         .iter()
                         .any(|button| button.rows == strip && button.cols.contains(&col))
@@ -92,36 +96,40 @@ impl Centering {
                     .find(|col| !beside(*col))
                     .unwrap_or(size.cols);
                 let cols = col..end;
-                let lower_button = strip.clone().any(|row| {
-                    cols.clone()
-                        .any(|col| state.screen().cell(row, col).button().is_some())
+                // A lower button keeps its row, and so does the text next to it. The text also must
+                // not run into a pane that covers a row below it.
+                let stays = strip.clone().any(|row| {
+                    cols.clone().any(|col| {
+                        state.screen().cell(row, col).button().is_some()
+                            || pane_at(state, row, col) != Some(pane)
+                    })
                 });
-                if !lower_button {
-                    centering.center(&rows, text, &strip, &cols, |row, col| {
-                        has_glyph(state, row, col)
-                    });
+                if !stays {
+                    centering.center(state, &rows, text, &strip, &cols, None);
                 }
                 col = end + 1;
-            }
-        }
-        for (index, place) in rows.iter().enumerate() {
-            for col in (0..size.cols).filter(|col| is_end(state, place.row, *col)) {
-                centering.moves[index * size.cols + col] = 0;
             }
         }
         centering
     }
 
     /// Moves the lines in these cells to the middle of the rows, as far as nothing of their letters
-    /// is cut off: the window shows each row only in its slot.
+    /// is cut off: the window shows each row only in its [`RowPlace::slot`]. On a button, what is
+    /// not in the color of its `face` is a part of a line too.
     fn center(
         &mut self,
+        state: &TerminalState,
         places: &[&RowPlace],
         text: TextSpan,
         rows: &RangeInclusive<usize>,
         cols: &Range<usize>,
-        shows: impl Fn(usize, usize) -> bool,
+        face: Option<WireCell>,
     ) {
+        let cell = |row, col| state.screen().cell(row, col);
+        let shows = |row, col| {
+            has_glyph(state, row, col)
+                || face.is_some_and(|face| !same_background(cell(row, col), face))
+        };
         let mut lines = rows
             .clone()
             .filter(|row| cols.clone().any(|col| shows(*row, col)));
@@ -153,9 +161,17 @@ impl Centering {
         let below = bottom.span.end - letters.end;
         // Half a pixel is not worth a move.
         let down = ((below - above) / 2).clamp(least, most);
+        // The borders in a single row, as of an entry in a stack, go on in the rows beside it, which
+        // move differently.
+        let single = rows.start() == rows.end();
         for row in rows.clone() {
-            let start = (row - self.first) * self.cols;
-            self.moves[start + cols.start..start + cols.end].fill(down);
+            for col in cols.clone() {
+                let border =
+                    single && matches!(cell(row, col).character(), '\u{2500}'..='\u{257f}');
+                if !border && !is_end(state, row, col) {
+                    self.moves[(row - self.first) * self.cols + col] = down;
+                }
+            }
         }
     }
 
@@ -167,12 +183,57 @@ impl Centering {
             .unwrap_or(0)
     }
 
-    pub(super) fn moves_row(&self, row: usize) -> bool {
-        (0..self.cols).any(|col| self.at(row, col) != 0)
+    /// Whether a row has cells that move into another one, which is `below` it by this much.
+    pub(super) fn reaches(&self, row: usize, below: i32, height: u32) -> bool {
+        (0..self.cols).any(|col| {
+            let down = self.at(row, col);
+            down != 0 && (down - below).unsigned_abs() < height
+        })
+    }
+
+    /// The row whose text shows at `y` in the column of a cell, which is not always the cell's own
+    /// row if the text moves. Beyond the lines that move with it, it is the nearest of them. `y` is
+    /// measured as in the places.
+    pub(super) fn text_row(
+        &self,
+        places: &[RowPlace],
+        (row, col): (usize, usize),
+        y: i32,
+    ) -> usize {
+        let down = self.at(row, col);
+        if down == 0 {
+            return row;
+        }
+        let y = y - down;
+        places
+            .iter()
+            .filter(|place| self.at(place.row, col) == down)
+            .filter_map(|place| Some((place.row, place.slot.as_ref()?)))
+            .min_by_key(|(_, slot)| (slot.start - y).max(y - slot.end + 1).max(0))
+            .map_or(row, |(row, _)| row)
     }
 }
 
-/// The buttons that start in these rows.
+/// The topmost pane at a cell. Until the session says where its panes are, the whole grid is the
+/// content of one.
+fn pane_at(state: &TerminalState, row: usize, col: usize) -> Option<PanePart> {
+    let panes = &state.geometry().panes;
+    if panes.is_empty() {
+        return Some(PanePart {
+            index: WHOLE_GRID,
+            content: true,
+        });
+    }
+    let (x, y) = (u16::try_from(col).ok()?, u16::try_from(row).ok()?);
+    let index = panes.iter().rposition(|pane| pane.contains(x, y))?;
+    Some(PanePart {
+        index,
+        content: panes[index].content_contains(x, y),
+    })
+}
+
+/// The buttons that start in these rows. One ends above the first row in which it does not go on in
+/// all its columns: a pane covers a part of it there, and its text must not run into that pane.
 fn buttons(state: &TerminalState, rows: Range<usize>) -> Vec<Button> {
     let cols = state.size().cols;
     let mark = |row, col| state.screen().cell(row, col).button();
@@ -181,21 +242,25 @@ fn buttons(state: &TerminalState, rows: Range<usize>) -> Vec<Button> {
         let mut col = 0;
         while col < cols {
             let start = col;
-            let button = mark(row, start);
+            let (button, pane) = (mark(row, start), pane_at(state, row, start));
             col = (start + 1..cols)
-                .find(|col| mark(row, *col) != button)
+                .find(|col| mark(row, *col) != button || pane_at(state, row, *col) != pane)
                 .unwrap_or(cols);
             if button.is_none_or(|button| button.joined) {
                 continue;
             }
+            let cols = start..col;
             let last = (row + 1..rows.end)
-                .take_while(|row| mark(*row, start).is_some_and(|below| below.joined))
+                .take_while(|row| {
+                    let mut marks = cols.clone().map(|col| mark(*row, col));
+                    marks.all(|mark| mark.is_some_and(|mark| mark.joined))
+                })
                 .last()
                 .unwrap_or(row);
             buttons.push(Button {
                 rows: row..=last,
-                cols: start..col,
-                region: region_of(state.geometry(), row, start),
+                cols,
+                pane,
             });
         }
     }
@@ -210,37 +275,44 @@ fn is_end(state: &TerminalState, row: usize, col: usize) -> bool {
     is_arrow(state, row, col) && mark(col) != before
 }
 
-/// The first cell of the button a cell is part of, which has the color of the button's face. Other
-/// cells are their own.
-pub(super) fn face_of(state: &TerminalState, row: usize, col: usize) -> (usize, usize) {
+/// For each cell of a row, the first cell of the button it is part of, which has the color of the
+/// button's face. Other cells are their own.
+pub(super) fn faces_of(state: &TerminalState, row: usize) -> Vec<(usize, usize)> {
     let mark = |row, col| state.screen().cell(row, col).button();
-    if mark(row, col).is_none() {
-        return (row, col);
+    let cols = state.size().cols;
+    let mut faces: Vec<(usize, usize)> = Vec::with_capacity(cols);
+    for col in 0..cols {
+        let mut top = row;
+        while top > 0
+            && mark(top, col).is_some_and(|mark| mark.joined)
+            && mark(top - 1, col).is_some()
+        {
+            top -= 1;
+        }
+        let button = mark(top, col);
+        let left = match faces.last() {
+            _ if button.is_none() => col,
+            // The window asks for every frame, so this must not walk back through a wide button
+            // from each of its cells.
+            Some((above, left)) if *above == top && mark(top, col - 1) == button => *left,
+            _ => (0..col)
+                .rev()
+                .take_while(|left| mark(top, *left) == button)
+                .last()
+                .unwrap_or(col),
+        };
+        faces.push((top, left));
     }
-    let mut top = row;
-    while top > 0 && mark(top, col).is_some_and(|mark| mark.joined) && mark(top - 1, col).is_some()
-    {
-        top -= 1;
-    }
-    let button = mark(top, col);
-    let mut left = col;
-    while left > 0 && mark(top, left - 1) == button {
-        left -= 1;
-    }
-    (top, left)
+    faces
 }
 
-pub(super) fn same_background(
-    cell: yinz_types::structured_render::WireCell,
-    other: yinz_types::structured_render::WireCell,
-) -> bool {
-    use yinz_types::structured_render::ATTR_REVERSE;
-    let color = |cell: yinz_types::structured_render::WireCell| {
-        if cell.has(ATTR_REVERSE) {
-            cell.fg
-        } else {
-            cell.bg
-        }
+pub(super) fn same_background(cell: WireCell, other: WireCell) -> bool {
+    let color = |cell: WireCell| {
+        let reversed = cell.has(ATTR_REVERSE);
+        let color = if reversed { cell.fg } else { cell.bg };
+        // The default color of text and that of its background have the same value.
+        let text = reversed && WireColor::unpack(color) == WireColor::Default;
+        (color, text)
     };
     color(cell) == color(other)
 }

@@ -285,7 +285,8 @@ the longest ones wrap, between words where possible, and a title is shortened
 only when it does not fit on all the rows. Free columns go to wrapped titles
 first. On each side that has tabs they then widen to fill it. Titles are centred
 in their buttons in both directions. The window moves them between rows for that, as
-with one line on two rows, and the text beside the buttons moves along. Tabs, groups and
+with one line on two rows, and the text beside the buttons moves along. Only the
+swap-layout name and its keys stay in their row. Tabs, groups and
 the new-tab button have no arrows in the band, and alternate their background
 colours instead. With one row, a tab's name can
 be shortened so that it fits beside the notch. The new-tab button and the

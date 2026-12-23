@@ -1,5 +1,6 @@
 //! A window whose right pane is drawn from its own compact cells.
 use super::*;
+use crate::render::scene::{centred, row_places};
 use crate::window::compact_panes::PointerTarget;
 use yinz_types::render_negotiation as caps;
 use yinz_types::structured_render::*;
@@ -888,6 +889,101 @@ fn compact_tab_bar_takes_the_pointer_over_its_whole_height() {
         });
         assert_eq!(found, Some(Some(Some((0, count as u16 - 1)))));
         left_button(&mut fixture.app, ElementState::Released);
+    }
+}
+
+/// Beside a notch, the one line of a title is between the two rows of its button. Its lower half is
+/// over the second row, which has no text.
+#[test]
+fn selections_take_a_title_from_where_the_window_moved_it() {
+    let button = |cols: usize, rows: usize| -> Vec<WireCell> {
+        (0..rows * cols)
+            .map(|index| WireCell {
+                ch: " title".chars().nth(index).unwrap_or(' ') as u32,
+                attrs: ButtonCell {
+                    joined: index >= cols,
+                    ..Default::default()
+                }
+                .attrs(),
+                ..WireCell::BLANK
+            })
+            .collect()
+    };
+    let select = |fixture: &mut Fixture, y: i32, width: u16| {
+        fixture.app.modifiers = ModifiersState::SHIFT;
+        fixture.point(i32::from(width), y);
+        left_button(&mut fixture.app, ElementState::Pressed);
+        fixture.point(5 * i32::from(width), y);
+        left_button(&mut fixture.app, ElementState::Released);
+        fixture.app.modifiers = ModifiersState::empty();
+        fixture.app.selected_text()
+    };
+
+    // The bar draws its own compact rows.
+    let mut fixture = Fixture::new();
+    fixture.geometry.panes = vec![
+        PaneRect {
+            y: 2,
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        },
+        PaneRect {
+            cols: 20,
+            rows: 2,
+            ..Default::default()
+        },
+    ];
+    fixture.fill(0);
+    let (cols, rows) = fixture.size();
+    fixture.grids.panes[PANE].bar = true;
+    fixture.grids.panes[PANE].cursor = None;
+    fixture.grids.panes[PANE].cells = button(cols, rows);
+    fixture.frame();
+    let metrics = &fixture.grids.metrics;
+    let (normal, compact) = (metrics.normal, metrics.cell(TextScale::COMPACT));
+    let origin = fixture.app.content_origin((0, 0));
+    let height = 2 * i32::from(normal.1);
+    // The rows are where they would be without a band.
+    let band = Band {
+        origin,
+        height: (height + 2 * origin.1) as u32,
+        rows: 2,
+        cell: normal.1.into(),
+        pitch: normal.1.into(),
+        crop: 0,
+    };
+    for (band, text) in [(None, ""), (Some(band), "title")] {
+        let now = Instant::now();
+        let areas = fixture
+            .app
+            .refresh_pane_surfaces(None, (900, 600), origin, band, now);
+        assert_eq!(areas.len(), 1);
+        let first = (height - rows as i32 * i32::from(compact.1)) / 2;
+        let second = first + i32::from(compact.1);
+        let selected = select(&mut fixture, second + 1, compact.0);
+        assert_eq!(selected.as_deref(), Some(text));
+    }
+
+    // The frame has the bar.
+    let mut fixture = Fixture::new();
+    fixture.geometry.panes.swap(0, PANE);
+    fixture.end_grid();
+    fixture.grids.metrics.epoch += 1;
+    let mut bar = FrameBuilder::new(20, 6, fixture.seq + 1);
+    for (row, cells) in button(10, 2).chunks(10).enumerate() {
+        bar.push_row(row as u16, 0, cells);
+    }
+    bar.push_geometry(&fixture.geometry);
+    bar.push_pane_grids(&fixture.grids);
+    fixture.apply(&bar.finish());
+    let (width, cell) = (normal.0, u32::from(normal.1));
+    let whole = (cell, 0);
+    let places = row_places(0..2, 0, whole, 0..height, (0, 0));
+    for (places, text) in [(vec![], ""), (centred(places, whole, cell), "title")] {
+        fixture.app.retained.set_buttons(false, places);
+        let selected = select(&mut fixture, cell as i32 + 1, width);
+        assert_eq!(selected.as_deref(), Some(text));
     }
 }
 

@@ -2,7 +2,7 @@ use crate::emulation::color::{Contrast, Paints, Srgb};
 use crate::emulation::pane_surface::HORIZONTAL_LINE;
 use crate::emulation::screen_buffer::Occupancy;
 use crate::emulation::terminal::TerminalState;
-use crate::render::scene::centering::face_of;
+use crate::render::scene::centering::faces_of;
 use crate::render::scene::paint_of;
 use crate::render::scene::shows_window_background;
 use crate::render::scene::PixelRect;
@@ -95,13 +95,8 @@ pub fn band_rects(
     }
     let (width, pitch) = (metrics.width as i32, pitch as i32);
     let mut rects: Vec<Rect> = Vec::new();
-    let mut push = |(row, col): (usize, usize), x: i32, w: u32| {
-        let (face_row, face_col) = if centred {
-            face_of(state, row, col)
-        } else {
-            (row, col)
-        };
-        let Some(color) = edge_fill(state, paints, transparency, face_row, face_col) else {
+    let mut push = |row: usize, (from_row, from_col): (usize, usize), x: i32, w: u32| {
+        let Some(color) = edge_fill(state, paints, transparency, from_row, from_col) else {
             return;
         };
         let Range {
@@ -130,11 +125,13 @@ pub fn band_rects(
     };
     let last_col = size.cols - 1;
     for row in rows.clone() {
-        push((row, 0), -(left as i32), left);
+        let faces = centred.then(|| faces_of(state, row));
+        let from = |col: usize| faces.as_ref().map_or((row, col), |faces| faces[col]);
+        push(row, from(0), -(left as i32), left);
         for col in 0..size.cols {
-            push((row, col), col as i32 * width, metrics.width);
+            push(row, from(col), col as i32 * width, metrics.width);
         }
-        push((row, last_col), width * size.cols as i32, right);
+        push(row, from(last_col), width * size.cols as i32, right);
     }
     rects
 }

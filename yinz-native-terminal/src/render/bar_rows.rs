@@ -237,7 +237,7 @@ impl BarRows {
                     ),
                 );
                 if part.in_band {
-                    centred(places, (part.pitch, part.crop))
+                    centred(places, (part.pitch, part.crop), self.cell)
                 } else {
                     places
                 }

@@ -304,7 +304,7 @@ fn a_scene_draws_edges_only_if_asked_and_where_its_rows_are_placed() {
         frame(0, 2, 5 * width, height - 4, colors).to_vec(),
     );
 
-    // Edges beyond the cells are not the row's to draw, because it is drawn in the grid too.
+    // Edges beyond the cells are not the row's to draw, because no title moves there.
     let stretched = row_places(0..1, 10, (height, 0), 4..height as i32 + 20, (3, 3));
     scene.set_buttons(true, stretched);
     refresh(&mut scene, &state, &mut cache);
@@ -317,6 +317,27 @@ fn a_scene_draws_edges_only_if_asked_and_where_its_rows_are_placed() {
     scene.set_buttons(false, vec![]);
     refresh(&mut scene, &state, &mut cache);
     assert_eq!(scene.flatten(), flat);
+}
+
+/// What a centred title has in another color moves with it, so the edges keep the shades of the
+/// face.
+#[test]
+fn a_marker_does_not_color_the_edges_of_a_centred_title() {
+    let CellMetrics { width, height, .. } = metrics();
+    let state = Painter::state(1, 8, |painter| {
+        painter.styled(0, 2, " ab ", face(RAISED));
+        painter.styled(0, 4, "b", |cell| {
+            face(RAISED)(cell);
+            cell.bg = WireColor::Rgb(0, 250, 0).pack();
+        });
+    });
+    let crop = (height, 0);
+    let places = || row_places(0..1, 0, crop, -3..height as i32 + 3, (0, 0));
+    let button = frame(2 * width as i32, -3, 4 * width, height + 6, shades(FACE));
+    let whole = edges(&state, Some(centred(places(), crop, height)));
+    assert_same(whole, button.to_vec());
+    // Without that, each cell has the edges of its own color.
+    assert!(edges(&state, Some(places())).len() > button.len());
 }
 
 #[test]

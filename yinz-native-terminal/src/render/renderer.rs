@@ -348,11 +348,15 @@ impl Renderer {
                     let band_bottom = (band.height as i32).clamp(0, target_height);
                     self.gl.enable(glow::SCISSOR_TEST);
                     // Whole cells are drawn together. Rows closer than that take a pass each.
-                    let (passes, rows) = if band.pitch == band.cell {
+                    let whole = band.pitch == band.cell;
+                    let (passes, rows) = if whole {
                         (1, band.rows)
                     } else {
                         (band.rows, 1)
                     };
+                    // If the grid follows whole cells without a gap, its first row and the last one
+                    // of the band can reach into each other, as any two rows.
+                    let next = usize::from(whole && band.height == band.rows * band.cell);
                     for row in 0..passes {
                         let top = band.origin.1 + (row * band.pitch) as i32;
                         let bottom = top + (rows * band.pitch) as i32;
@@ -364,7 +368,7 @@ impl Renderer {
                         let (x, y) = (band.origin.0, band.grid_y(row));
                         // A centred title reaches into the next row, which draws that part itself.
                         self.draw_grid(
-                            row as usize..(row + rows) as usize,
+                            row as usize..(row + rows) as usize + next,
                             layer,
                             frame.trail,
                             &atlases,
@@ -373,13 +377,25 @@ impl Renderer {
                         );
                         self.draw_panes(frame.panes, viewport, (x, y), (top, bottom));
                         self.gl.enable(glow::SCISSOR_TEST);
+                        // A title that moves out of whole cells shows in the pixels left over
+                        // beside them.
+                        let beside = [(0, top), (bottom, band_bottom)].into_iter();
+                        for (top, bottom) in beside.filter(|(top, end)| whole && top < end) {
+                            self.gl.scissor(
+                                0,
+                                target_height - bottom,
+                                target.0 as i32,
+                                bottom - top,
+                            );
+                            self.draw_cells(0..rows as usize, viewport, (x as f32, y as f32));
+                        }
                     }
                     self.gl
                         .scissor(0, 0, target.0 as i32, target_height - band_bottom);
-                    // Without the band's rows: what a centred title moves out of the last one
-                    // would show at the top of the grid.
+                    // Without the band's rows that are elsewhere in it: what a centred title moves
+                    // out of the last one would show at the top of the grid.
                     self.draw_grid(
-                        band.rows as usize..usize::MAX,
+                        (band.rows as usize).saturating_sub(next)..usize::MAX,
                         layer,
                         frame.trail,
                         &atlases,
@@ -418,6 +434,41 @@ impl Renderer {
                 self.draw_overlay(notice, &atlases, viewport, (x as f32, y as f32));
             }
             self.gl.bind_vertex_array(None);
+        }
+    }
+
+    /// Draws what the rows themselves consist of, without images and anything else over the grid.
+    unsafe fn draw_cells(&mut self, rows: Range<usize>, viewport: (f32, f32), origin: (f32, f32)) {
+        unsafe {
+            self.gl.active_texture(glow::TEXTURE0);
+            draw_rows(
+                &self.gl,
+                &self.solid,
+                &self.solid_rows,
+                rows.clone(),
+                viewport,
+                origin,
+            );
+            self.gl
+                .bind_texture(glow::TEXTURE_2D, Some(self.mask_atlas.texture));
+            draw_rows(
+                &self.gl,
+                &self.glyph,
+                &self.glyph_rows,
+                rows.clone(),
+                viewport,
+                origin,
+            );
+            self.gl
+                .bind_texture(glow::TEXTURE_2D, Some(self.color_atlas.texture));
+            draw_rows(
+                &self.gl,
+                &self.color,
+                &self.color_rows,
+                rows,
+                viewport,
+                origin,
+            );
         }
     }
 
@@ -652,19 +703,21 @@ impl Renderer {
                         viewport,
                         (left, 0.0),
                     );
-                    // Whole cells are drawn together. Rows closer than that take a pass each.
+                    // Whole cells are drawn together, and what reaches out of them shows in the
+                    // pixels left over beside them. Rows closer than that take a pass each.
                     let count = part.rows.len() as i32;
-                    let (passes, rows) = if part.pitch == bar.cell {
-                        (1, count)
-                    } else {
-                        (count, 1)
-                    };
+                    let whole = part.pitch == bar.cell;
+                    let (passes, rows) = if whole { (1, count) } else { (count, 1) };
                     for pass in 0..passes {
                         let top = part.first + pass * part.pitch as i32;
-                        let slot = PixelRect {
-                            top,
-                            bottom: top + rows * part.pitch as i32,
-                            ..region
+                        let slot = if whole {
+                            region
+                        } else {
+                            PixelRect {
+                                top,
+                                bottom: top + part.pitch as i32,
+                                ..region
+                            }
                         };
                         let Some(slot) = slot.intersection(&region) else {
                             continue;

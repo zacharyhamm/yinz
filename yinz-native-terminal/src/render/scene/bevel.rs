@@ -2,8 +2,10 @@
 use crate::emulation::color::{Paints, Srgb};
 use crate::emulation::screen_buffer::TermSize;
 use crate::emulation::terminal::TerminalState;
-use crate::render::scene::centering::face_of;
-use crate::render::scene::{paint_of, row_span, Margins, Rect, RowContext, RowScene};
+use crate::render::scene::centering::faces_of;
+use crate::render::scene::{
+    cut_out, paint_of, row_span, Margins, PixelRect, Rect, RowContext, RowScene,
+};
 use crate::text::font::CellMetrics;
 use std::ops::Range;
 use yinz_types::structured_render::WireColor;
@@ -22,15 +24,23 @@ pub struct RowPlace {
     pub left: u32,
     /// The pixels after the last cell, or how much of that cell is cut off, as a negative number.
     pub right: i32,
-    /// The pixels that show the row's own cells, if the text of its buttons is centred in them.
+    /// The pixels that show what the row draws, if the text of its buttons is centred. Rows closer
+    /// together than cells are cut to their own pixels. Whole rows are drawn together, and the
+    /// first and last one also in the pixels left over beside them.
     pub slot: Option<Range<i32>>,
 }
 
-/// Centres the text of the buttons in rows that [`row_places`] placed with this pitch and crop.
-pub fn centred(mut places: Vec<RowPlace>, (pitch, crop): (u32, u32)) -> Vec<RowPlace> {
+/// Centres the text of the buttons in rows of cells `height` high, which [`row_places`] placed with
+/// this pitch and crop.
+pub fn centred(mut places: Vec<RowPlace>, (pitch, crop): (u32, u32), height: u32) -> Vec<RowPlace> {
     for place in &mut places {
         let top = place.cell + crop as i32;
-        place.slot = Some(top..top + pitch as i32);
+        let slot = top..top + pitch as i32;
+        place.slot = Some(if pitch >= height {
+            place.span.clone()
+        } else {
+            slot
+        });
     }
     places
 }
@@ -204,9 +214,9 @@ fn push_edges(
     }
 }
 
-/// Adds the edges of a scene row's buttons, over the backgrounds of its cells. The parts outside
-/// the cells are left to [`placed_edges`]: below a notch band, the row would show them again at
-/// its place in the grid.
+/// Adds the edges of a scene row's buttons, over the backgrounds of its cells. [`placed_edges`]
+/// draws the parts outside the cells with the colours around the rows. The row draws those again
+/// only where a title can move over them.
 pub(super) fn push_row_edges(
     out: &mut RowScene,
     context: &RowContext<'_>,
@@ -216,9 +226,9 @@ pub(super) fn push_row_edges(
     if !context.button_edges {
         return;
     }
-    let places = context.places;
     let origin = (row as u32 * context.metrics.height) as i32;
-    let (span, around) = match places.iter().find(|place| place.row == row) {
+    let place = context.places.iter().find(|place| place.row == row);
+    let (span, around) = match place {
         Some(place) => (
             place.span.start - place.cell..place.span.end - place.cell,
             (place.left, place.right),
@@ -237,6 +247,29 @@ pub(super) fn push_row_edges(
     );
     let width = (context.size.cols as u32 * context.metrics.width) as i32;
     let bottom = origin + context.metrics.height as i32;
+    if let Some(place) = place.filter(|place| place.slot.as_ref() == Some(&place.span)) {
+        // Whole rows show what moves out of them.
+        let mut outside = Vec::new();
+        push_placed_edges(
+            &mut outside,
+            context.state,
+            context.paints,
+            context.metrics,
+            place,
+            |col| !cells[col].held,
+        );
+        for rect in &mut outside {
+            rect.y += origin - place.cell;
+        }
+        let cells = PixelRect {
+            left: 0,
+            top: origin,
+            right: width,
+            bottom,
+        };
+        cut_out(&mut outside, &cells);
+        out.rects.extend(outside);
+    }
     out.rects.extend(edges.into_iter().filter_map(|rect| {
         let x = rect.x.max(0);
         let y = rect.y.max(origin);
@@ -262,26 +295,36 @@ pub fn placed_edges(
 ) -> Vec<Rect> {
     let mut rects = Vec::new();
     for place in places.iter().filter(|place| place.row < state.size().rows) {
-        push_edges(
-            &mut rects,
-            state,
-            metrics,
-            place.row,
-            place.span.clone(),
-            (place.left, place.right),
-            |col| {
-                // What a centred title has in another colour moves with it.
-                let (row, col) = match place.slot {
-                    Some(_) => face_of(state, place.row, col),
-                    None => (place.row, col),
-                };
-                let cell = state.screen().cell(row, col);
-                let occupancy = state.occupancy(row, col);
-                Some(paint_of(cell, occupancy, paints, None).background)
-            },
-        );
+        push_placed_edges(&mut rects, state, paints, metrics, place, |_| true);
     }
     rects
+}
+
+/// The edges in one placed row of the columns that it draws.
+fn push_placed_edges(
+    out: &mut Vec<Rect>,
+    state: &TerminalState,
+    paints: &Paints,
+    metrics: CellMetrics,
+    place: &RowPlace,
+    draws: impl Fn(usize) -> bool,
+) {
+    // What a centred title has in another colour moves with it.
+    let faces = place.slot.is_some().then(|| faces_of(state, place.row));
+    push_edges(
+        out,
+        state,
+        metrics,
+        place.row,
+        place.span.clone(),
+        (place.left, place.right),
+        |col| {
+            let (row, face) = faces.as_ref().map_or((place.row, col), |faces| faces[col]);
+            let cell = state.screen().cell(row, face);
+            let paint = paint_of(cell, state.occupancy(row, face), paints, None);
+            draws(col).then_some(paint.background)
+        },
+    );
 }
 
 #[cfg(test)]

@@ -3612,7 +3612,7 @@ impl App {
                 target.0.saturating_sub(left.saturating_add(grid_width)) as i32,
             ),
         );
-        crate::render::scene::centred(places, (band.pitch, band.crop))
+        crate::render::scene::centred(places, (band.pitch, band.crop), band.cell)
     }
 
     /// Where the rows are whose colours reach beyond their cells: notch mode's, and those that

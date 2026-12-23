@@ -2120,6 +2120,20 @@ fn cutout_hints_wider_than_the_right_side_give_way() {
     }
 }
 
+/// Beside a notch the window can move a hint into the next row, which only has the bar's color.
+#[test]
+fn cutout_hints_have_the_background_of_the_bar() {
+    let mut bar = Bar::new();
+    bar.tabs(&[tab(0, "A", true)]);
+    bar.hint(4, "HINT");
+    let hint = Text::new("HINT").color_indices(0, vec![0]);
+    let hint = serialize_text(&hint.color_indices(4, vec![2]).opaque());
+    for rows in 1..=3 {
+        bar.mode(&tall_cutout(30, 50, rows));
+        assert!(bar.raw(rows, 100).contains(&hint), "{rows}");
+    }
+}
+
 #[test]
 fn cutout_shortens_a_long_first_tab_to_use_the_left_side() {
     let mut bar = Bar::new();
@@ -2305,8 +2319,8 @@ fn title(bar: &Bar, rows: &[String], index: usize) -> Vec<String> {
         .collect()
 }
 
-/// Lines are centered in the widest one and that one in its button, which must not add up two odd
-/// columns on the same side.
+/// Every line is in the middle of its button to within a column, even one that is shorter than the
+/// widest.
 #[test]
 fn cutout_titles_are_centered_to_the_column() {
     let names = [

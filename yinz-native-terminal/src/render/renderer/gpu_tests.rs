@@ -3879,7 +3879,7 @@ fn titles_beside_a_notch_are_in_the_middle_of_their_buttons() {
                 let crop = (band.pitch, band.crop);
                 let mut places = row_places(0..rows, first, crop, span.clone(), (0, 0));
                 if centre {
-                    places = centred(places, crop);
+                    places = centred(places, crop, band.cell);
                 }
                 let mut margins = band_rects(
                     state,
@@ -4022,6 +4022,51 @@ fn compact_titles_beside_a_notch_are_in_the_middle_of_their_buttons() {
     });
 }
 
+/// The compact rows of a group and of the tabs below it are centred on their own, and what moves out
+/// of them is not cut.
+#[test]
+fn compact_titles_of_single_rows_beside_a_notch_are_whole() {
+    use crate::testing::painter::Painter;
+    use yinz_types::structured_render::{ButtonCell, WireColor, ATTR_BOLD};
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::sized(crate::text::font::FontOptions::default().size);
+        let (normal, compact) = (scene.normal.metrics(), scene.compact.metrics());
+        let cols = (14 * normal.width / compact.width) as usize;
+        for (row, title) in [0, 1]
+            .into_iter()
+            .flat_map(|row| ["\u{c9}", "\u{c7}"].map(|title| (row, title)))
+        {
+            let bar = Painter::state(2, cols, |painter| {
+                painter.styled(row, 2, title, |cell| {
+                    cell.fg = WireColor::Rgb(250, 0, 0).pack();
+                    cell.attrs |= ATTR_BOLD | ButtonCell::default().attrs();
+                });
+            });
+            let height = 2 * compact.height + 12;
+            let band = Band {
+                origin: (0, 0),
+                height,
+                rows: 2,
+                cell: normal.height,
+                pitch: (height / 2).min(normal.height),
+                crop: 0,
+            };
+            let mut shown = |band| {
+                let (picture, rows) = tab_bar_drawn(renderer, &mut scene, &bar, 2, band, false);
+                assert_eq!(rows.parts[0].pitch, compact.height);
+                let first = rows.parts[0].first as u32 + row as u32 * compact.height;
+                // Also where the letters are over the edges of the button, which are grey.
+                let ink = rows_of_colour(&picture, |[r, g, _]| r > g.saturating_add(60));
+                let counts: Vec<_> = ink.iter().map(|(_, count)| *count).collect();
+                (ink[0].0 as i32 - first as i32, counts)
+            };
+            let ((still, whole), (moved, beside)) = (shown(None), shown(Some(band)));
+            assert_eq!(beside, whole, "{title} in row {row}");
+            assert_eq!(moved < still, row == 0, "{title} in row {row}");
+        }
+    });
+}
+
 /// Buttons in a frame row of a notch band reach the band's top and bottom, and none of their edges
 /// show in the rows below it.
 #[test]
@@ -4117,16 +4162,59 @@ fn notch_band_button_edges_stay_in_the_band() {
     });
 }
 
-/// A character as high as its cell reaches out of the row once its title moves. That part is cut off
-/// in the band, and must not show at the top of the grid instead.
+/// Draws a scene of one row's buttons in a notch band and gives the picture. The band's rows are
+/// centred if their `text` is.
+fn band_drawn(
+    renderer: &mut Renderer,
+    cache: &mut crate::render::atlas::GlyphCache,
+    state: &crate::emulation::terminal::TerminalState,
+    band: Band,
+    text: bool,
+) -> Vec<u8> {
+    use crate::render::scene::{centred, row_places, BlinkPhase, CursorOptions, SceneInputs};
+    let origin = (0, band.height as i32 - (band.rows * band.cell) as i32);
+    let crop = (band.pitch, band.crop);
+    let span = -origin.1..band.height as i32 - origin.1;
+    let first = band.origin.1 - origin.1;
+    let mut places = row_places(0..band.rows as usize, first, crop, span, (0, 0));
+    if text {
+        places = centred(places, crop, band.cell);
+    }
+    let mut retained = RetainedScene::new();
+    retained.set_buttons(false, places);
+    retained.refresh(
+        SceneInputs {
+            state,
+            phase: BlinkPhase::On,
+            paints: &crate::emulation::color::Paints::default(),
+            cursor: CursorOptions::default(),
+            hovered_link: None,
+            preedit: None,
+        },
+        cache,
+    );
+    renderer.draw_retained(
+        &retained,
+        cache.atlases(),
+        (768, 384),
+        Frame {
+            origin,
+            band: Some(band),
+            ..Default::default()
+        },
+    );
+    read_framebuffer(renderer)
+}
+
+/// A character as high as its cell reaches out of the row once its title moves. It is still whole
+/// there, and does not show at the top of the grid too.
 #[test]
 fn a_title_moved_beside_a_notch_does_not_show_below_the_band() {
-    use crate::render::scene::{centred, row_places, BlinkPhase, CursorOptions, SceneInputs};
     use crate::testing::painter::Painter;
     use yinz_types::structured_render::{ButtonCell, WireColor};
     with_renderer(|renderer| {
         let mut scene = CompactPaneScene::sized(crate::text::font::FontOptions::default().size);
-        let metrics = scene.normal.metrics();
+        let cell = scene.normal.metrics().height;
         let state = Painter::state(3, 8, |painter| {
             painter.styled(0, 2, " \u{2588} ", |cell| {
                 cell.fg = WireColor::Rgb(250, 0, 0).pack();
@@ -4137,44 +4225,130 @@ fn a_title_moved_beside_a_notch_does_not_show_below_the_band() {
         // All the space left over is below the row.
         let band = Band {
             origin: (0, 0),
-            height: metrics.height + 12,
+            height: cell + 12,
             rows: 1,
-            cell: metrics.height,
-            pitch: metrics.height,
+            cell,
+            pitch: cell,
             crop: 0,
         };
-        let origin = (0, 12);
-        let crop = (band.pitch, band.crop);
-        let span = -origin.1..band.height as i32 - origin.1;
-        let places = centred(row_places(0..1, -origin.1, crop, span, (0, 0)), crop);
-        let mut retained = RetainedScene::new();
-        retained.set_buttons(false, places);
-        retained.refresh(
-            SceneInputs {
-                state: &state,
-                phase: BlinkPhase::On,
-                paints: &crate::emulation::color::Paints::default(),
-                cursor: CursorOptions::default(),
-                hovered_link: None,
-                preedit: None,
-            },
-            &mut scene.normal,
-        );
-        renderer.draw_retained(
-            &retained,
-            scene.normal.atlases(),
-            (768, 384),
-            Frame {
-                origin,
-                band: Some(band),
-                ..Default::default()
-            },
-        );
-        let picture = read_framebuffer(renderer);
+        let picture = band_drawn(renderer, &mut scene.normal, &state, band, true);
         let shown = rows_of_colour(&picture, |[r, _, _]| r > 140);
-        let (first, last) = (shown[0].0, shown.last().unwrap().0);
-        assert!(first > 0, "the title did not move");
-        assert_eq!(last, metrics.height - 1);
+        assert!(shown[0].0 > 0, "the title did not move");
+        assert_eq!(shown.len() as u32, cell);
+    });
+}
+
+/// The groups are in the first row of a band and the tabs in the second one, so each row centres its
+/// own titles, with the pixels left over beside it.
+#[test]
+fn titles_of_single_rows_beside_a_notch_are_whole_and_in_the_middle() {
+    use crate::testing::painter::Painter;
+    use yinz_types::structured_render::{ButtonCell, WireColor, ATTR_BOLD};
+    with_renderer(|renderer| {
+        for size in [9.0, 11.0, 13.0, 16.0, 19.0] {
+            let mut scene = CompactPaneScene::sized(size);
+            let cell = scene.normal.metrics().height;
+            for (row, extra) in [0, 1]
+                .into_iter()
+                .flat_map(|row| [10, 30].map(|extra| (row, extra)))
+            {
+                let first = extra / 2;
+                let band = Band {
+                    origin: (0, first as i32),
+                    height: 2 * cell + extra,
+                    rows: 2,
+                    cell,
+                    pitch: cell,
+                    crop: 0,
+                };
+                // The pixels above and below the title in its strip. Accents can reach out of it.
+                let between = first + cell;
+                let strip = [0..between, between..band.height][row].clone();
+                let around = |shown: &[(u32, usize)]| {
+                    let end = shown.last().unwrap().0 as i32 + 1;
+                    [
+                        shown[0].0 as i32 - strip.start as i32,
+                        strip.end as i32 - end,
+                    ]
+                };
+                let text = scene.normal.text_span();
+                let cell_top = first + row as u32 * cell - strip.start;
+                let letters = [
+                    cell_top + text.top,
+                    strip.end - strip.start - cell_top - text.top - text.height,
+                ]
+                .map(|pixels| pixels as i32);
+                for title in ["\u{c9}", "\u{dc}", "\u{c5}", "\u{c7}", "gj"] {
+                    let state = Painter::state(4, 8, |painter| {
+                        painter.styled(row, 1, title, |cell| {
+                            cell.fg = WireColor::Rgb(250, 0, 0).pack();
+                            cell.attrs |= ATTR_BOLD | ButtonCell::default().attrs();
+                        });
+                    });
+                    let mut shown = |centred| {
+                        let normal = &mut scene.normal;
+                        let picture = band_drawn(renderer, normal, &state, band, centred);
+                        rows_of_colour(&picture, |[r, _, _]| r > 60)
+                    };
+                    let (still, moved) = (shown(false), shown(true));
+                    let what = format!("{title} at {size} points in row {row} of {band:?}");
+                    let counts = |rows: &[(u32, usize)]| -> Vec<_> {
+                        rows.iter().map(|(_, count)| *count).collect()
+                    };
+                    assert_eq!(counts(&moved), counts(&still), "{what}");
+                    let [above, below] = around(&moved);
+                    let [inset_top, inset_bottom] = around(&still);
+                    let above = above - inset_top + letters[0];
+                    let below = below - inset_bottom + letters[1];
+                    assert!((above - below).abs() <= 1, "{what}: {above} and {below}");
+                }
+            }
+        }
+    });
+}
+
+/// Letters can be higher than their cells. At the edge of a band without a gap they reach into the
+/// next row as in any grid.
+#[test]
+fn letters_reach_over_the_edge_of_a_band_that_its_rows_fill() {
+    use crate::render::scene::{BlinkPhase, CursorOptions, SceneInputs};
+    use crate::testing::painter::Painter;
+    let mut options = crate::text::font::FontOptions::default();
+    options.cell.line_height = 0.7;
+    with_renderer(|renderer| {
+        let mut cache = fixture_cache(&options);
+        let cell = cache.metrics().height;
+        let band = Band {
+            origin: (0, 0),
+            height: 2 * cell,
+            rows: 2,
+            cell,
+            pitch: cell,
+            crop: 0,
+        };
+        for (row, text) in [(1, "gj\u{c7}|"), (2, "\u{c9}\u{dc}|")] {
+            let state = Painter::state(4, 8, |painter| painter.text(row, 1, text));
+            let beside = band_drawn(renderer, &mut cache, &state, band, true);
+            let mut retained = RetainedScene::new();
+            retained.refresh(
+                SceneInputs {
+                    state: &state,
+                    phase: BlinkPhase::On,
+                    paints: &crate::emulation::color::Paints::default(),
+                    cursor: CursorOptions::default(),
+                    hovered_link: None,
+                    preedit: None,
+                },
+                &mut cache,
+            );
+            renderer.draw_retained(&retained, cache.atlases(), (768, 384), Frame::default());
+            let plain = read_framebuffer(renderer);
+            let ink = |picture: &[u8]| rows_of_colour(picture, |[r, _, _]| r > 60);
+            let whole = ink(&plain);
+            let rows = whole[0].0..whole.last().unwrap().0;
+            assert!(rows.contains(&band.height), "{text} stays in its row");
+            assert_eq!(ink(&beside), whole, "{text}");
+        }
     });
 }
 

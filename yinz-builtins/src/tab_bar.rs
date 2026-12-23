@@ -51,7 +51,8 @@ enum Target {
     NewGroup,
 }
 
-/// Where a target was drawn. The columns are the ones the terminal filled.
+/// Where a target takes the pointer: every text row of its strip, even one that shows nothing of it.
+/// The columns are the ones the terminal filled.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Region {
     row: usize,
@@ -173,8 +174,8 @@ enum Shown {
 /// A tab, group or marker between its two arrows.
 struct Tile {
     left: Line,
-    /// A line for each text row. They are centered in `width` only when the tile is drawn: padding
-    /// them more than once would add up the odd columns on one side.
+    /// A line for each text row. They are centered in `width` only when the tile is drawn or cut:
+    /// padding them more than once would add up the odd columns on one side.
     lines: Vec<Line>,
     /// The columns between the arrows.
     width: usize,
@@ -1091,7 +1092,7 @@ impl TabBar {
         };
         let status = spare.and_then(|spare| {
             let widest = |room| {
-                self.hint(room)
+                self.hint(room, true)
                     .filter(|_| strip.row == 0)
                     .into_iter()
                     .chain(indicator.clone())
@@ -1344,7 +1345,7 @@ impl TabBar {
         // What is left once every hidden tile has a marker. Without it, a marker is missing.
         let spare = room.checked_sub(tiles[active].room() + sides.both());
         let status = spare.filter(|_| row.index == 0).and_then(|spare| {
-            self.hint(spare)
+            self.hint(spare, false)
                 .or_else(|| self.indicator())
                 .filter(|status| status.room() <= spare)
         });
@@ -1716,13 +1717,18 @@ impl TabBar {
     }
 
     /// The widest version of the current hint that fits. Full pane frames show hints themselves.
-    fn hint(&self, budget: usize) -> Option<Line> {
+    /// Beside a cutout it is `filled` with the bar's color, because the window can move it into the
+    /// next row, which has nothing else there.
+    fn hint(&self, budget: usize, filled: bool) -> Option<Line> {
         if self.mode.pane_frame_style == Some(PaneFrameStyle::Full) {
             return None;
         }
         let (_, hint) = self.hint.as_ref()?.range(..=budget).next_back()?;
         let length = hint.text.chars().count();
         let mut text = Text::new(&hint.text);
+        if filled {
+            text = text.opaque();
+        }
         if dimmed(&self.mode) {
             text = text.disabled();
         }

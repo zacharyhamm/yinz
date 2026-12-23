@@ -1746,6 +1746,7 @@ fn nothing_spreads_past_the_last_column_or_into_a_neighbour_with_text() {
                     occupancy,
                     paint: paint_of(cell, occupancy, &paints, None),
                     explicit_background: false,
+                    distinct: false,
                     on_cursor: false,
                     inverted_by_cursor: false,
                     composing: false,

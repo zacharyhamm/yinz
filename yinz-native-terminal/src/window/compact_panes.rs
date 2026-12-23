@@ -706,8 +706,7 @@ impl App {
         })
     }
 
-    /// The surface and cell under the pointer. Links, selection and copy all use this, so they
-    /// agree with what is drawn there. Popups, frames and header rows belong to the frame.
+    /// The surface and cell under the pointer. Popups, frames and header rows belong to the frame.
     pub(super) fn pointer_target(&self) -> PointerTarget {
         let (row, col) = self.cell();
         // The frame's cells under a title are not what the window shows there.
@@ -740,8 +739,44 @@ impl App {
         }
     }
 
-    pub(super) fn link_under_pointer(&self) -> Option<links::LinkRun> {
+    /// The surface and cell whose text is under the pointer. Links, selection and copy all use
+    /// this, so they agree with what is drawn there. Beside a notch that can be in another row than
+    /// [`Self::pointer_target`], because the window moves titles to the middle of their buttons.
+    pub(super) fn text_target(&self) -> PointerTarget {
         match self.pointer_target() {
+            PointerTarget::Base(row, col) => {
+                PointerTarget::Base(self.text_row(None, row, col), col)
+            },
+            PointerTarget::Pane(id, row, col) => {
+                PointerTarget::Pane(id, self.text_row(Some(id), row, col), col)
+            },
+            PointerTarget::Padding => PointerTarget::Padding,
+        }
+    }
+
+    /// The row whose text the pointer is on in a surface, or in the frame, if the pointer is in
+    /// this cell.
+    fn text_row(&self, surface: Option<u64>, row: usize, col: usize) -> usize {
+        let y = self.pointer.1.floor() as i32;
+        let Some(id) = surface else {
+            let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
+            let y = y - self.content_origin(window).1;
+            let text = self.cache.text_span();
+            return self.retained.text_row(&self.state, text, (row, col), y);
+        };
+        let scene = self.scaled.scenes.iter().find(|(at, _)| *at == id);
+        let surface = self.surface(id);
+        let glyphs = surface.and_then(|surface| self.pane_glyphs(surface.scale()));
+        match (scene, surface, glyphs) {
+            (Some((_, scene)), Some(surface), Some(glyphs)) => {
+                scene.text_row(surface.state(), glyphs.cache.text_span(), (row, col), y)
+            },
+            _ => row,
+        }
+    }
+
+    pub(super) fn link_under_pointer(&self) -> Option<links::LinkRun> {
+        match self.text_target() {
             PointerTarget::Base(row, col) => links::run_at(self.state.screen(), row, col),
             PointerTarget::Pane(id, row, col) => {
                 links::run_at(self.surface(id)?.state().screen(), row, col)
@@ -752,7 +787,7 @@ impl App {
 
     /// Start a local selection in the surface under the pointer, clearing any other.
     pub(super) fn start_selection(&mut self) {
-        let target = self.pointer_target();
+        let target = self.text_target();
         self.clear_selection();
         match target {
             PointerTarget::Base(row, col) => self.selection.start(&self.state, row, col),
@@ -788,15 +823,15 @@ impl App {
                 let pointer = self.measured_pointer(event)?;
                 let (col, row) = grids.project(self.state.geometry(), pointer, surface.token())?;
                 let size = surface.state().size();
-                Some((
-                    row.clamp(0, size.rows as i32 - 1) as usize,
-                    col.clamp(0, size.cols as i32 - 1) as usize,
-                ))
+                let row = row.clamp(0, size.rows as i32 - 1) as usize;
+                let col = col.clamp(0, size.cols as i32 - 1) as usize;
+                Some((self.text_row(Some(id), row, col), col))
             });
             if let Some(((_, selection), (row, col))) = self.scaled.selection.as_mut().zip(cell) {
                 selection.extend(row, col);
             }
         } else {
+            let row = self.text_row(None, row, col);
             self.selection.extend(row, col);
         }
         self.pacer.schedule();
