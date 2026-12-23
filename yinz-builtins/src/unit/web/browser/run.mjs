@@ -14655,6 +14655,8 @@ async function everydayStartMemory(open) {
   const reopen = async (what) => {
     await page.click('#start-agent');
     await until(`${what}: the form`, () => form.getByLabel('Provider').isVisible());
+    // Before the choices load, the selects are empty whatever the form kept.
+    await formIdle(page, '#detail-inspector', what);
   };
   // This sign-in is not remembered, so neither are its choices.
   const memory = () => page.evaluate(() => localStorage.getItem('yinz.web.v1.last-start') ?? sessionStorage.getItem('yinz.web.v1.last-start'));
@@ -14708,7 +14710,8 @@ async function everydayStartMemory(open) {
   await textUntil(page, '#toast', 'No room.', 'the rejection of a hidden form');
   await page.setViewportSize({ width: 1280, height: 800 });
   await textUntil(page, '#detail-inspector [role=alert]', 'No room.', 'the returning form shows the rejection');
-  check(await values() === 'codex,Review,/review', 'the returning form lost the rejected fields');
+  // The selects show nothing until the returning form has read its choices again.
+  await until('the returning form kept the rejected fields', async () => await values() === 'codex,Review,/review');
   await form.getByRole('button', { name: 'Cancel' }).click();
 
   // A project that no longer exists is not chosen.
