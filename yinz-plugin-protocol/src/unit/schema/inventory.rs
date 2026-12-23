@@ -112,7 +112,7 @@ const GROUPS: &[(&str,&str)] = &[
         UpdateYinzPrerelease:U UpdateYinzFromSource:U YinzUpdateStatus:U FocusHostSession:U
         ResolveNotification:O SetPaneSubtitle:O SetPaneTitlePrefix:O TestPlugin:O
         CancelPluginTest:N SetPaneAgent:O SetPaneAgentActivity:O SetPaneAgentRun:O SetQuitNotice:O
-        ReloadPluginByUrl:N"),
+        SetPaneCloseGuard:O ReloadPluginByUrl:N"),
 ];
 
 pub(super) fn model_name(command: &CommandType) -> String {
@@ -156,8 +156,8 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             );
         }
     }
-    ensure!(expected.len() == 289 && models.len() == 57);
-    ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 163);
+    ensure!(expected.len() == 290 && models.len() == 57);
+    ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 164);
     ensure!(
         expected
             .values()
@@ -165,7 +165,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             .count()
             == 29
     );
-    for (form, count) in [("U", 59), ("N", 104), ("T", 56), ("O", 70)] {
+    for (form, count) in [("U", 59), ("N", 104), ("T", 56), ("O", 71)] {
         ensure!(expected.values().filter(|(_, f)| *f == form).count() == count);
     }
     let defs = &document["definitions"];
@@ -184,7 +184,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             "wrong reply {name}"
         );
     }
-    ensure!(kinds.len() == 289 && lookup.len() == 289);
+    ensure!(kinds.len() == 290 && lookup.len() == 290);
     let union = defs["GrantedSuccess"]["anyOf"].as_array().unwrap();
     ensure!(
         union.len() == 57
@@ -240,7 +240,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
         }
     }
     ensure!(
-        seen.len() == 289
+        seen.len() == 290
             && seen == rows(guide, "CommandArgs")
             && seen == rows(guide, "CommandReplies")
     );

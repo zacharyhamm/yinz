@@ -182,8 +182,8 @@ use sessions::{
     delete_all_dead_sessions_and_reply, delete_dead_session, delete_dead_session_and_reply, detach,
     disconnect_other_clients, dump_session_layout, get_disconnect_targets, get_session_list,
     kill_sessions, kill_sessions_and_reply, list_orphaned_panes, quit_yinz, rename_session,
-    save_session, set_quit_notice, switch_session, warp_pane_from_session, warp_pane_to_session,
-    warp_tab_from_session, warp_tab_to_session,
+    save_session, set_pane_close_guard, set_quit_notice, switch_session, warp_pane_from_session,
+    warp_pane_to_session, warp_tab_from_session, warp_tab_to_session,
 };
 use std::sync::atomic;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
@@ -724,6 +724,9 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 ))
             },
             PluginCommand::SetQuitNotice { notice, guard } => set_quit_notice(env, notice, guard),
+            PluginCommand::SetPaneCloseGuard { pane_id, reason } => {
+                set_pane_close_guard(env, pane_id, reason)
+            },
             PluginCommand::Pick(command) => {
                 return finish(crate::plugin_bridge::picker::dispatch(env, command))
                     .map_err(guest_error)

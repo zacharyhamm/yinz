@@ -1,0 +1,685 @@
+//! `SetPaneCloseGuard`: a plugin's guard on a terminal refuses every request to close it, and
+//! nothing else. Each test drives the instruction or screen method that a real request reaches.
+
+use super::agent_control::{
+    close_completed, finish_paste, hook, identified_prompt, manage_web_agent, prompt, replies,
+    report, report_kind, setup, wait_submission, web_agents_reference, web_agents_snapshot, PANE,
+};
+use super::overlays::{open_overlay_plugin, popup_coordinates};
+use super::paneless_plugins::{
+    answer, completion, mount_compact_tooltip, release_tooltip_tab_terminals, Completion, Harness,
+    CLIENT, PLUGIN,
+};
+use super::*;
+use crate::background_jobs::BackgroundJob;
+use crate::screen::thread_main::{process_instruction, EventLoopState};
+use crate::PluginId;
+use std::time::{Duration, Instant};
+use yinz_types::agent::control::AgentOutcome;
+use yinz_types::internal_ids::SupervisorId;
+use yinz_types::multipane::{MultipaneDirection, MultipaneOperation, MultipaneSplit};
+use yinz_types::pane_tabs::{PaneTabDescriptor, PaneTabsCommand, PaneTabsLayout};
+
+const TAB: TabId = TabId::new(0);
+const GUARDED: TerminalId = TerminalId::new(1);
+const GUARDED_PANE: PaneId = PaneId::Terminal(GUARDED);
+const OTHER: TerminalId = TerminalId::new(2);
+const OTHER_PANE: PaneId = PaneId::Terminal(OTHER);
+const GUARD: PluginId = PluginId::new(20);
+const GENERATION: u64 = 5;
+const REASON: &str = "Agent is still working";
+const REFUSAL: &str = "Agent is still working (plugin_20)";
+
+type Jobs = Receiver<(BackgroundJob, ErrorContext)>;
+
+struct Fixture {
+    harness: Harness,
+    jobs: Jobs,
+    state: EventLoopState,
+}
+
+/// Terminal 1, guarded, beside terminal 2.
+fn guarded() -> Fixture {
+    let mut fixture = unguarded();
+    guard(&mut fixture.harness.screen, GUARDED);
+    fixture
+}
+
+fn unguarded() -> Fixture {
+    let mut harness = Harness::new();
+    let (to_jobs, jobs) = channels::unbounded();
+    harness.screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(to_jobs));
+    let mut fixture = Fixture {
+        harness,
+        jobs,
+        state: EventLoopState::default(),
+    };
+    fixture.add_terminal(OTHER_PANE);
+    fixture.freed();
+    fixture
+}
+
+fn guard(screen: &mut Screen, terminal: TerminalId) {
+    screen.set_pane_close_guard(GUARD, GENERATION, terminal, Some(REASON.into()));
+}
+
+impl Fixture {
+    fn screen(&mut self) -> &mut Screen {
+        &mut self.harness.screen
+    }
+
+    fn tab(&mut self) -> &mut crate::tab::Tab {
+        self.harness.screen.core.tabs.get_mut(&TAB).unwrap()
+    }
+
+    fn add_terminal(&mut self, pane: PaneId) {
+        self.tab()
+            .new_pane(
+                pane,
+                None,
+                None,
+                false,
+                true,
+                NewPanePlacement::default(),
+                Some(CLIENT),
+                None,
+            )
+            .unwrap();
+    }
+
+    fn dispatch(&mut self, instruction: ScreenInstruction) {
+        assert!(
+            process_instruction(&mut self.harness.screen, &mut self.state, instruction)
+                .unwrap()
+                .is_continue()
+        );
+    }
+
+    /// The panes the pty thread was asked to close since the last call.
+    fn freed(&self) -> Vec<PaneId> {
+        self.harness
+            .pty_instructions()
+            .into_iter()
+            .flat_map(|instruction| match instruction {
+                PtyInstruction::ClosePane(pane, _) => vec![pane],
+                PtyInstruction::CloseTab(panes) => panes,
+                _ => vec![],
+            })
+            .collect()
+    }
+
+    fn has(&self, pane: PaneId) -> bool {
+        self.harness.screen.tab_containing_pane(pane).is_some()
+    }
+
+    /// The refusals drawn since the last call, with the panes they are drawn on.
+    fn errors(&self) -> Vec<(Vec<PaneId>, String)> {
+        errors(&self.jobs)
+    }
+
+    /// Nothing closed, and the reason was drawn once, on `drawn_on`.
+    #[track_caller]
+    fn assert_refused(&self, drawn_on: &[PaneId]) {
+        assert_eq!(self.errors(), [(drawn_on.to_vec(), REFUSAL.to_owned())]);
+        assert_eq!(self.freed(), []);
+        assert!(self.has(GUARDED_PANE));
+    }
+
+    fn close_by_id(&mut self, pane: PaneId) -> Completion {
+        let (completion, rx) = completion();
+        self.dispatch(ScreenInstruction::CloseFocus {
+            target: PaneTarget::Pane(pane),
+            completion: Some(completion),
+        });
+        rx
+    }
+
+    fn create_multipane(&mut self, children: [PaneId; 2]) {
+        self.screen()
+            .multipane_command(
+                MultipaneOperation::Create {
+                    children,
+                    split: MultipaneSplit {
+                        direction: MultipaneDirection::LeftRight,
+                        ratio: 5000,
+                    },
+                    placement: OverlayPlacement::dismissible(Some(popup_coordinates())),
+                    focus: Some(0),
+                    min_cells: 0,
+                },
+                CLIENT,
+            )
+            .unwrap()
+            .unwrap();
+        self.freed();
+    }
+
+    fn mount_tabs(&mut self, pane: PaneId) -> yinz_types::pane_tabs::PaneTabsId {
+        let tabs = ["Conversation", "Overview"]
+            .map(|label| PaneTabDescriptor {
+                metadata: Default::default(),
+                label: label.into(),
+                location: "yinz:fixture-plugin-for-tests".into(),
+                configuration: BTreeMap::new(),
+                initial_cwd: None,
+            })
+            .to_vec();
+        let id = self
+            .screen()
+            .pane_tabs_command(
+                PaneTabsCommand::Mount {
+                    pane_id: pane,
+                    layout: PaneTabsLayout { active: 0, tabs },
+                    existing: 0,
+                },
+                CLIENT,
+            )
+            .unwrap()
+            .unwrap()
+            .id;
+        self.freed();
+        id
+    }
+}
+
+fn errors(jobs: &Jobs) -> Vec<(Vec<PaneId>, String)> {
+    drain_background_jobs(jobs)
+        .into_iter()
+        .filter_map(|job| match job {
+            BackgroundJob::DisplayPaneError(None, panes, message) => Some((panes, message)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[track_caller]
+fn assert_error(rx: Completion) {
+    let result = answer(rx);
+    assert_eq!(result.exit_status, Some(1));
+    assert_eq!(result.error_message.as_deref(), Some(REFUSAL));
+}
+
+#[track_caller]
+fn assert_success(rx: Completion) {
+    let result = answer(rx);
+    assert_eq!(result.error_message, None);
+    assert_ne!(result.exit_status, Some(1));
+}
+
+/// Every request that answers a completion, by name.
+const REQUESTS: [&str; 4] = ["focused", "id", "reference", "instruction"];
+
+fn request(fixture: &mut Fixture, how: &str) -> Completion {
+    let (completion, rx) = completion();
+    let completion = Some(completion);
+    let instruction = match how {
+        "focused" => {
+            fixture
+                .tab()
+                .focus_pane_with_id(GUARDED_PANE, false, false, CLIENT)
+                .unwrap();
+            ScreenInstruction::CloseFocus {
+                target: PaneTarget::Focused(CLIENT),
+                completion,
+            }
+        },
+        "id" => ScreenInstruction::CloseFocus {
+            target: PaneTarget::Pane(GUARDED_PANE),
+            completion,
+        },
+        "reference" => {
+            use yinz_bus::os_input_output::{TerminalSource, TerminalSourceRef};
+            let reference = SupervisorId::new("0123456789abcdef");
+            fixture.screen().core.bus.os_input = Some(Box::new(FakeInputOutput {
+                pane_source: Arc::new(Mutex::new(Some(TerminalSource {
+                    terminal_id: GUARDED,
+                    reference: TerminalSourceRef::Supervisor(reference.clone()),
+                }))),
+                ..Default::default()
+            }));
+            ScreenInstruction::ClosePaneByRef(reference, completion)
+        },
+        _ => ScreenInstruction::ClosePane(GUARDED_PANE, None, completion, None),
+    };
+    fixture.dispatch(instruction);
+    rx
+}
+
+#[test]
+fn a_guard_refuses_each_request_until_it_is_withdrawn() {
+    for how in REQUESTS {
+        for withdrawal in [None, Some(" \n\t ".to_owned())] {
+            let mut fixture = guarded();
+
+            assert_error(request(&mut fixture, how));
+
+            fixture.assert_refused(&[GUARDED_PANE]);
+
+            fixture.dispatch(ScreenInstruction::SetPaneCloseGuard {
+                plugin_id: GUARD,
+                generation: GENERATION,
+                pane_id: GUARDED,
+                reason: withdrawal,
+            });
+            assert!(fixture.screen().core.pane_close_guards.is_empty());
+
+            assert_success(request(&mut fixture, how));
+
+            assert_eq!(fixture.freed(), [GUARDED_PANE], "{how}");
+            assert_eq!(fixture.errors(), [], "{how}");
+            assert!(!fixture.has(GUARDED_PANE), "{how}");
+        }
+    }
+}
+
+#[test]
+fn a_close_replayed_after_placement_is_refused() {
+    let mut fixture = guarded();
+    let (completion, rx) = completion();
+
+    crate::screen::replay_pending_plugin_events(
+        fixture.screen(),
+        vec![ScreenInstruction::ClosePane(
+            GUARDED_PANE,
+            None,
+            Some(completion),
+            None,
+        )],
+    )
+    .unwrap();
+
+    assert_error(rx);
+    fixture.assert_refused(&[GUARDED_PANE]);
+}
+
+#[test]
+fn every_plugin_has_to_withdraw_and_the_lowest_id_is_named() {
+    let mut fixture = guarded();
+    let first = PluginId::new(3);
+    fixture
+        .screen()
+        .set_pane_close_guard(first, 9, GUARDED, Some("Merge in progress".into()));
+
+    let result = answer(fixture.close_by_id(GUARDED_PANE));
+    assert_eq!(
+        result.error_message.as_deref(),
+        Some("Merge in progress (plugin_3)")
+    );
+    fixture.errors();
+
+    fixture
+        .screen()
+        .set_pane_close_guard(first, 9, GUARDED, None);
+    assert_error(fixture.close_by_id(GUARDED_PANE));
+    fixture.assert_refused(&[GUARDED_PANE]);
+
+    fixture
+        .screen()
+        .set_pane_close_guard(GUARD, GENERATION, GUARDED, None);
+    assert_success(fixture.close_by_id(GUARDED_PANE));
+    assert!(!fixture.has(GUARDED_PANE));
+}
+
+#[test]
+fn a_reason_is_replaced_and_kept_to_one_printable_line() {
+    let mut fixture = guarded();
+    fixture.screen().set_pane_close_guard(
+        GUARD,
+        GENERATION,
+        GUARDED,
+        Some(" two\u{1b}[31m\r\nlines\u{2028} ".into()),
+    );
+
+    let result = answer(fixture.close_by_id(GUARDED_PANE));
+
+    assert_eq!(
+        result.error_message.as_deref(),
+        Some("two[31mlines (plugin_20)")
+    );
+}
+
+#[test]
+fn a_guard_on_a_pane_outside_the_session_is_ignored() {
+    let mut fixture = unguarded();
+
+    guard(fixture.screen(), TerminalId::new(99));
+
+    assert!(fixture.screen().core.pane_close_guards.is_empty());
+}
+
+#[test]
+fn a_held_pane_closes_despite_its_guard() {
+    let mut fixture = guarded();
+    fixture
+        .tab()
+        .hold_pane(GUARDED_PANE, Some(0), false, RunCommand::default());
+
+    assert_success(fixture.close_by_id(GUARDED_PANE));
+
+    assert_eq!(fixture.freed(), [GUARDED_PANE]);
+    assert_eq!(fixture.errors(), []);
+    assert!(!fixture.has(GUARDED_PANE));
+    assert!(fixture.screen().core.pane_close_guards.is_empty());
+}
+
+#[test]
+fn a_natural_exit_closes_a_guarded_pane_and_drops_its_guard() {
+    let mut fixture = guarded();
+    guard(fixture.screen(), OTHER);
+
+    fixture.dispatch(ScreenInstruction::ClosePane(
+        GUARDED_PANE,
+        None,
+        None,
+        Some(0),
+    ));
+
+    assert!(!fixture.has(GUARDED_PANE));
+    assert_eq!(fixture.errors(), []);
+    let guards = &fixture.screen().core.pane_close_guards;
+    let left: Vec<_> = guards[&(GUARD, GENERATION)].keys().copied().collect();
+    assert_eq!(left, [OTHER]);
+}
+
+#[test]
+fn a_multipane_with_a_guarded_member_closes_none_of_its_members() {
+    let mut fixture = guarded();
+    fixture.create_multipane([OTHER_PANE, GUARDED_PANE]);
+
+    assert_error(fixture.close_by_id(OTHER_PANE));
+
+    fixture.assert_refused(&[GUARDED_PANE, OTHER_PANE]);
+    assert!(fixture.has(OTHER_PANE));
+    assert!(fixture.tab().multipane_info(OTHER_PANE).is_some());
+
+    fixture
+        .screen()
+        .set_pane_close_guard(GUARD, GENERATION, GUARDED, None);
+    assert_success(fixture.close_by_id(OTHER_PANE));
+    assert!(!fixture.has(OTHER_PANE) && !fixture.has(GUARDED_PANE));
+}
+
+#[test]
+fn pane_tabs_over_a_guarded_terminal_report_the_refusal() {
+    let mut fixture = guarded();
+    let id = fixture.mount_tabs(GUARDED_PANE);
+
+    let (response, result) = channels::bounded(1);
+    fixture.dispatch(ScreenInstruction::PaneTabs {
+        command: PaneTabsCommand::Close { id },
+        client_id: CLIENT,
+        response,
+    });
+
+    assert_eq!(result.recv().unwrap().unwrap_err(), REFUSAL);
+    fixture.assert_refused(&[GUARDED_PANE]);
+    assert!(fixture.tab().pane_tabs_info(id).is_some());
+
+    fixture
+        .screen()
+        .set_pane_close_guard(GUARD, GENERATION, GUARDED, None);
+    let closed = fixture
+        .screen()
+        .pane_tabs_command(PaneTabsCommand::Close { id }, CLIENT)
+        .unwrap();
+    assert!(closed.is_none());
+    assert!(!fixture.has(GUARDED_PANE));
+}
+
+#[test]
+fn closing_an_editor_over_a_guarded_terminal_flashes_the_visible_pane_too() {
+    let mut fixture = guarded();
+    let editor = PaneId::Terminal(TerminalId::new(99));
+    fixture
+        .tab()
+        .replace_pane_with_editor_pane(editor, GUARDED_PANE)
+        .unwrap();
+    fixture.freed();
+
+    assert_error(fixture.close_by_id(editor));
+
+    fixture.assert_refused(&[GUARDED_PANE, editor]);
+    assert!(fixture.has(editor));
+}
+
+#[test]
+fn close_self_beside_a_guarded_terminal_takes_only_the_plugin() {
+    let mut fixture = guarded();
+    let (_, plugin) = open_overlay_plugin(fixture.screen(), PLUGIN, TAB, popup_coordinates());
+    fixture.create_multipane([plugin, GUARDED_PANE]);
+
+    fixture.dispatch(ScreenInstruction::CloseSelf(PLUGIN, CLIENT));
+
+    fixture.assert_refused(&[GUARDED_PANE, plugin]);
+
+    // The plugin thread unloads the plugin whatever the screen made of its request.
+    fixture.harness.unloaded(PLUGIN, &mut HashMap::new());
+
+    assert!(!fixture.harness.has_pane(PLUGIN));
+    assert!(fixture.has(GUARDED_PANE));
+    assert!(!fixture.freed().contains(&GUARDED_PANE));
+    assert_error(fixture.close_by_id(GUARDED_PANE));
+}
+
+#[test]
+fn dropping_an_old_instances_guards_keeps_those_of_its_replacement() {
+    let mut fixture = guarded();
+    fixture.screen().set_pane_close_guard(
+        GUARD,
+        GENERATION + 1,
+        GUARDED,
+        Some("Replacement".into()),
+    );
+    let drop = |generation| ScreenInstruction::DropPaneCloseGuards {
+        plugin_id: GUARD,
+        generation,
+    };
+
+    fixture.dispatch(drop(GENERATION));
+
+    let result = answer(fixture.close_by_id(GUARDED_PANE));
+    assert_eq!(
+        result.error_message.as_deref(),
+        Some("Replacement (plugin_20)")
+    );
+
+    fixture.dispatch(drop(GENERATION + 1));
+    assert_success(fixture.close_by_id(GUARDED_PANE));
+}
+
+#[test]
+fn releasing_a_launch_closes_its_guarded_slot() {
+    let mut fixture = guarded();
+    let gate = Arc::new(yinz_bus::agent_launch::LaunchGate::new(
+        "launch".into(),
+        false,
+    ));
+    fixture
+        .screen()
+        .core
+        .bus
+        .senders
+        .launches
+        .gates
+        .lock()
+        .unwrap()
+        .insert(GUARDED, gate.clone());
+
+    let (reply, released) = std::sync::mpsc::channel();
+    fixture.dispatch(ScreenInstruction::ReleaseAgentLaunch {
+        terminal_id: GUARDED,
+        reply,
+    });
+
+    assert!(released.recv().unwrap());
+    assert!(gate.snapshot().layout_released);
+    assert!(!fixture.has(GUARDED_PANE));
+    assert_eq!(fixture.errors(), []);
+}
+
+#[test]
+fn a_tab_warp_drops_guards_and_still_removes_its_mounted_tooltip() {
+    let mut harness = Harness::new();
+    mount_compact_tooltip(&mut harness, 0, 3);
+    guard(&mut harness.screen, GUARDED);
+
+    let screen = &mut harness.screen;
+    let (tab, terminals, prepared) = screen.check_tab_can_be_warped(None, CLIENT).unwrap();
+    let released = release_tooltip_tab_terminals(terminals);
+    screen
+        .take_released_tab_for_warp(None, tab, released, prepared)
+        .unwrap();
+
+    assert!(screen.core.pane_close_guards.is_empty());
+    assert!(!harness.has_pane(PLUGIN));
+}
+
+#[test]
+fn a_warped_pane_loses_its_guard() {
+    let mut fixture = guarded();
+    let (_, released) = release_tooltip_tab_terminals(vec![GUARDED]).remove(0);
+
+    fixture
+        .screen()
+        .take_released_pane_for_warp(None, GUARDED, released)
+        .unwrap();
+
+    assert!(fixture.screen().core.pane_close_guards.is_empty());
+}
+
+/// Watches the pty and background jobs of a screen from `agent_control::setup`.
+fn watch(screen: &mut Screen) -> (Receiver<(PtyInstruction, ErrorContext)>, Jobs) {
+    let (to_pty, pty) = channels::unbounded();
+    let (to_jobs, jobs) = channels::unbounded();
+    screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+    screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(to_jobs));
+    for tab in screen.core.tabs.values_mut() {
+        tab.senders_mut().to_pty = screen.core.bus.senders.to_pty.clone();
+    }
+    (pty, jobs)
+}
+
+#[test]
+fn a_refused_web_close_answers_with_the_reason_and_records_no_focus() {
+    use yinz_bus::web::{WebFocusError, WebManageAction};
+    let (mut screen, _messages, _writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    let (pty, jobs) = watch(&mut screen);
+    let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
+    let PaneId::Terminal(terminal) = PANE else {
+        unreachable!()
+    };
+    guard(&mut screen, terminal);
+
+    let refused = manage_web_agent(&mut screen, &agent, WebManageAction::Close);
+
+    assert!(
+        matches!(&refused, Err(WebFocusError::Unavailable(message)) if message == REFUSAL),
+        "{refused:?}"
+    );
+    assert!(screen.core.focus_before_web_mutation.is_empty());
+    assert_eq!(errors(&jobs), [(vec![PANE], REFUSAL.to_owned())]);
+    assert!(screen.tab_containing_pane(PANE).is_some());
+    let closes_pane = |pty: &Receiver<(PtyInstruction, ErrorContext)>| {
+        pty.try_iter()
+            .any(|(instruction, _)| matches!(instruction, PtyInstruction::ClosePane(PANE, _)))
+    };
+    assert!(!closes_pane(&pty));
+
+    screen.set_pane_close_guard(GUARD, GENERATION, terminal, None);
+    manage_web_agent(&mut screen, &agent, WebManageAction::Close).unwrap();
+    assert!(closes_pane(&pty));
+    assert!(screen.tab_containing_pane(PANE).is_none());
+}
+
+#[test]
+fn a_refused_agent_close_reports_that_the_pane_survived() {
+    let (mut screen, messages, writes) = setup("codex");
+    let (_pty, jobs) = watch(&mut screen);
+    report(&mut screen, hook("SessionStart"));
+    screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
+    finish_paste(&writes);
+    report(&mut screen, hook("UserPromptSubmit"));
+    report(&mut screen, hook("Stop"));
+    let submission = replies(&messages, CLIENT)
+        .pop()
+        .unwrap()
+        .submission_id
+        .unwrap();
+    let PaneId::Terminal(terminal) = PANE else {
+        unreachable!()
+    };
+    guard(&mut screen, terminal);
+
+    close_completed(&mut screen, &submission);
+
+    assert_ne!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::Ok
+    );
+    assert_eq!(errors(&jobs), [(vec![PANE], REFUSAL.to_owned())]);
+    assert!(screen.tab_containing_pane(PANE).is_some());
+
+    screen.set_pane_close_guard(GUARD, GENERATION, terminal, None);
+    close_completed(&mut screen, &submission);
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::Ok
+    );
+}
+
+/// A closed agent's completed turn stays answerable. A refused close must not record one, or the
+/// live agent would be answered for as closed.
+#[test]
+fn a_refused_close_retains_no_closed_agent() {
+    for refused in [true, false] {
+        let (mut screen, messages, writes) = setup("claude");
+        let _watched = watch(&mut screen);
+        report_kind(&mut screen, "claude", hook("SessionStart"));
+        screen.agent_control_with_clear(identified_prompt("kept", true), CLIENT, &writes);
+        finish_paste(&writes);
+        report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
+        let mut stop = hook("Stop");
+        stop.claude_mut().answered = Some(true).into();
+        stop.claude_mut().background = Some(false).into();
+        stop.message_mut().last_assistant_message = Some("DONE".into()).into();
+        stop.envelope.cwd = Some("/work".into()).into();
+        report_kind(&mut screen, "claude", stop);
+        replies(&messages, CLIENT);
+        let PaneId::Terminal(terminal) = PANE else {
+            unreachable!()
+        };
+        if refused {
+            guard(&mut screen, terminal);
+        }
+
+        let (completion, rx) = completion();
+        screen
+            .close_pane_from_instruction(
+                PANE,
+                None,
+                Some(completion),
+                None,
+                &mut Default::default(),
+            )
+            .unwrap();
+        if refused {
+            assert_error(rx);
+            // Take the pane away without any of the cleanup that samples its agent.
+            screen
+                .tab_containing_pane_mut(PANE)
+                .unwrap()
+                .close_pane(PANE, false, None);
+        } else {
+            assert_success(rx);
+        }
+
+        screen.agent_control_at(
+            wait_submission("kept"),
+            crate::screen::agent_control::Reply::Client(CLIENT),
+            Instant::now() + Duration::from_millis(1),
+        );
+        let response = replies(&messages, CLIENT).pop().unwrap();
+        assert_eq!(response.retained_submission.is_none(), refused);
+    }
+}

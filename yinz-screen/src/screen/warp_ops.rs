@@ -819,6 +819,7 @@ impl Screen {
         }
         self.invalidate_agent_lifecycle(pane_id, "warped");
         self.agents.forget_launch(pane_id);
+        self.forget_pane_close_guards(pane_id);
         self.core
             .bus
             .senders
@@ -1588,7 +1589,7 @@ impl Screen {
                 // the child would start a sibling load in the departing tab.
                 let pane = PaneId::Plugin(id);
                 if self.core.tabs[&tab_index].pane_tabs_of(pane).is_some() {
-                    self.close_pane_explicitly(pane, None);
+                    self.close_pane_unchecked(pane, None);
                     continue;
                 }
                 self.remove_plugin_pane_quietly(id);

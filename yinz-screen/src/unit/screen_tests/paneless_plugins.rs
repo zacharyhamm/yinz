@@ -2837,7 +2837,7 @@ fn compact_tooltip_hidden_companion_rejects_group_warp_and_keeps_terminal() {
         .is_some());
 }
 
-fn mount_compact_tooltip(
+pub(super) fn mount_compact_tooltip(
     harness: &mut Harness,
     active: usize,
     slots: usize,
@@ -2957,7 +2957,7 @@ fn compact_tooltip_last_slot_retirement_returns_absence_once() {
     }
 }
 
-fn release_tooltip_tab_terminals(
+pub(super) fn release_tooltip_tab_terminals(
     terminals: Vec<TerminalId>,
 ) -> Vec<(
     TerminalId,

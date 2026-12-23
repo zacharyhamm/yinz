@@ -32,7 +32,7 @@ pub(super) fn release_agent_launch(
     let gate = screen.core.bus.senders.launches.gate(terminal_id);
     let owned = gate.is_some_and(|gate| !gate.snapshot().finished);
     if owned {
-        screen.close_pane_explicitly(PaneId::Terminal(terminal_id), None);
+        screen.close_pane_unchecked(PaneId::Terminal(terminal_id), None);
     }
     let released = owned
         && screen

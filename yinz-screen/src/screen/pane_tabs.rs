@@ -136,7 +136,9 @@ impl Screen {
                     .pane_tabs_info(id)
                     .context("unknown pane tabs")?
                     .pane_id;
-                self.close_pane_explicitly(pane, None);
+                if let Some(refusal) = self.close_pane_explicitly(pane, None) {
+                    bail!(refusal);
+                }
                 return Ok(None);
             },
         };

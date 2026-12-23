@@ -142,7 +142,11 @@ impl Screen {
         exit_status: Option<i32>,
         pending: &mut PendingEvents,
     ) -> Result<()> {
-        self.retain_closed_agent(id, std::time::Instant::now());
+        let requested = client_id.is_some() || completion_tx.is_some();
+        // An explicit close of a placed pane retains its agents itself, once no guard refuses it.
+        if !requested || self.tab_containing_pane(id).is_none() {
+            self.retain_closed_agent(id, std::time::Instant::now());
+        }
         // A headless plugin has no pane to close, nor has one still resolving its repository:
         // closing it unloads it. The plugin thread reports the unload with `PluginUnloaded`; the
         // action is done once it is asked.
@@ -155,7 +159,7 @@ impl Screen {
         }
         if self.core.destroyed_panes.contains(&id) && self.tab_containing_pane(id).is_none() {
             drop(completion_tx);
-        } else if client_id.is_some() || completion_tx.is_some() {
+        } else if requested {
             if self.tab_containing_pane(id).is_some() {
                 self.close_pane_explicitly(id, completion_tx);
             } else {

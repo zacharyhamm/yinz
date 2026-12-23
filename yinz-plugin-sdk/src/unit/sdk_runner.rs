@@ -371,6 +371,8 @@ mod native {
             },
             Some("probe") => return Ok(run(super::peers::Probe::default())?),
             Some("guard") => return Ok(run(super::peers::Guard(false))?),
+            Some("close-guard") => return Ok(run(super::peers::CloseGuard(false))?),
+            Some("guarded-closer") => return Ok(run(super::peers::GuardedCloser(false))?),
             Some("watch") => return Ok(run(super::peers::Watch("before departure".into()))?),
             Some("pipe-pane") => return Ok(run(super::peers::PipePane::default())?),
             Some("network") => return Ok(run(super::network::Network::default())?),

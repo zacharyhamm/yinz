@@ -494,6 +494,7 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         | SetPaneAgentActivity
         | SetPaneAgentRun
         | SetQuitNotice
+        | SetPaneCloseGuard
         | ReloadPluginByUrl => ReplyModel::Unit,
     }
 }

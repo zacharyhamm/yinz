@@ -566,6 +566,8 @@ impl ScreenInstruction {
             | I::CleanupAgentTab(..)
             | I::AgentReport(..)
             | I::SetQuitNotice(..)
+            | I::SetPaneCloseGuard { .. }
+            | I::DropPaneCloseGuards { .. }
             | I::ClearHintTextCache
             | I::BroadcastModeUpdate(..)
             | I::ClosePaneByRef(..)

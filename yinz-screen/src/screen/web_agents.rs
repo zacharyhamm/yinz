@@ -202,6 +202,10 @@ impl Screen {
                         "Closing this agent would also close other panes.".into(),
                     ));
                 }
+                // Before the focus is recorded below: a refused close changes nothing.
+                if let Some(refusal) = self.refuse_guarded_close(pane) {
+                    return Err(WebFocusError::Unavailable(refusal));
+                }
                 None
             },
             WebManageAction::Move(destination) => {

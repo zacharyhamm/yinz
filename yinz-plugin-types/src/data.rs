@@ -3855,6 +3855,18 @@ pub enum PluginCommand {
         notice: Option<String>,
         guard: bool,
     },
+    /// Refuse requests to close the terminal pane `pane_id`, showing `reason` instead.
+    ///
+    /// Replaces this plugin's earlier guard on the pane. `None` or a blank reason withdraws it.
+    /// Control characters and line breaks are removed from the reason. A pane that is not in
+    /// this session is ignored.
+    ///
+    /// The guard lasts until it is withdrawn, the pane leaves the session, or this plugin
+    /// instance ends. A process that exits, or that is held after exiting, is not guarded.
+    SetPaneCloseGuard {
+        pane_id: crate::internal_ids::TerminalId,
+        reason: Option<String>,
+    },
     /// Reload every running instance of the plugin at `url` in place, opening nothing. For a
     /// plugin that is not running this does nothing; `StartOrReloadPlugin` is the one that opens
     /// a pane. Fires `BeforeClose` on the old instance first, for state worth keeping.

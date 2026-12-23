@@ -1223,6 +1223,15 @@ impl PluginProcess {
             ))
             .context("removing disposed plugin pane-output subscriptions")
             .non_fatal();
+        // Workers guard under their parent's generation, so a worker's own disposal drops nothing.
+        self.env()
+            .senders
+            .send_to_screen(yinz_bus::screen::ScreenInstruction::DropPaneCloseGuards {
+                plugin_id: self.env().plugin_id,
+                generation: self.generation,
+            })
+            .context("removing disposed plugin pane close guards")
+            .non_fatal();
         self.env()
             .senders
             .send_to_screen(yinz_bus::screen::ScreenInstruction::CommandPalette(

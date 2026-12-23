@@ -2119,6 +2119,16 @@ pub(super) fn dispatch(
         ScreenInstruction::SetQuitNotice(plugin_id, notice, guard) => {
             screen.set_quit_notice(plugin_id, notice, guard);
         },
+        ScreenInstruction::SetPaneCloseGuard {
+            plugin_id,
+            generation,
+            pane_id,
+            reason,
+        } => screen.set_pane_close_guard(plugin_id, generation, pane_id, reason),
+        ScreenInstruction::DropPaneCloseGuards {
+            plugin_id,
+            generation,
+        } => screen.drop_pane_close_guards(plugin_id, generation),
         ScreenInstruction::ConfirmQuit(client_id, completion) => {
             screen.confirm_quit(client_id, false, completion)?;
         },

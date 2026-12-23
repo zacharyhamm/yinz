@@ -2285,6 +2285,7 @@ mod client_timezone;
 mod clients;
 #[cfg(unix)]
 mod clipboard;
+mod close_guard;
 mod command_palette;
 mod command_respawn;
 mod context_menu;

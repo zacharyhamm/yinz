@@ -696,6 +696,63 @@ permissions "ChangeApplicationState"
     yinz.quit();
 }
 
+#[test]
+fn a_guarded_terminal_survives_a_plugins_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let pane = |name: &str, mode: &str| {
+        let plugin = yinz_test_support::stage_sdk_peer(directory.path(), name, "");
+        fs::write(
+            plugin.join("plugin.kdl"),
+            format!(
+                r#"runner "exec"
+command "./peer" "{mode}"
+pane
+permissions "ReadApplicationState" "ChangeApplicationState"
+"#
+            ),
+        )
+        .unwrap();
+        plugin.display().to_string()
+    };
+    let guard = pane("guard", "close-guard");
+    let closer = pane("closer", "guarded-closer");
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config_dir(directory.path().to_owned())
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified(format!(
+            r#"layout {{ pane; pane {{ plugin location="file:{guard}"; }}; pane focus=true {{ plugin location="file:{closer}"; }}; }}"#
+        )))
+        .start();
+    let terminal = yinz.expect_pty_spawn();
+    assert_eq!(
+        terminal.terminal_id(),
+        yinz_types::internal_ids::TerminalId::new(0),
+        "the peers name this terminal"
+    );
+    terminal.output(b"TERMINAL READY\r\n");
+    yinz.wait_until("the guard is set and the closer is ready", |grid| {
+        grid.contains("GUARD SET")
+            && grid.contains("CLOSER READY")
+            && grid.contains("TERMINAL READY")
+    });
+
+    yinz.send_stdin(b"x");
+
+    // Both host calls wait for the screen's answer, so both closes were handled by now.
+    yinz.wait_until("both closes were answered", |grid| {
+        grid.contains("CLOSES ANSWERED")
+    });
+    // The reason is drawn for a second only, so look for it in everything received.
+    yinz.wait_until_raw_output("the reason is drawn on the frame", |bytes| {
+        String::from_utf8_lossy(bytes).contains("Still working (plugin_")
+    });
+    assert!(!terminal.is_exited());
+    yinz.wait_until("the terminal is still shown", |grid| {
+        grid.contains("TERMINAL READY")
+    });
+    yinz.quit();
+}
+
 #[path = "unit/manifest_plugins/client_timezone.rs"]
 mod client_timezone;
 

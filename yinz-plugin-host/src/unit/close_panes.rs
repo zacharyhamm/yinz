@@ -26,6 +26,15 @@ fn is_input_received(instruction: &PluginInstruction) -> bool {
 /// Run `close` and assert that it sent the screen exactly one close for each of `expected`, in
 /// order, and asked nothing of the pty and plugin threads.
 fn assert_closes_through_the_screen(close: impl FnOnce(&PluginEnv), expected: &[PaneId]) {
+    assert_screen_decides(close, expected, None);
+}
+
+/// The same, with the screen refusing each close with `refusal`, as it does for a guarded pane.
+fn assert_screen_decides(
+    close: impl FnOnce(&PluginEnv),
+    expected: &[PaneId],
+    refusal: Option<&'static str>,
+) {
     let mut env = crate::test_env::test_env();
     let (to_screen, screen): ChannelWithContext<ScreenInstruction> = channels::unbounded();
     let (to_pty, pty): ChannelWithContext<PtyInstruction> = channels::unbounded();
@@ -33,12 +42,18 @@ fn assert_closes_through_the_screen(close: impl FnOnce(&PluginEnv), expected: &[
     env.senders.to_screen = Some(SenderWithContext::new(to_screen));
     env.senders.to_pty = Some(SenderWithContext::new(to_pty));
     env.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
-    // Each close waits for its completion, so answer it as the screen would: by dropping it.
+    // Each close waits for its completion, which the screen answers by dropping it.
     let host = thread::spawn(move || {
         screen
             .iter()
             .map(|(instruction, _)| match instruction {
-                ScreenInstruction::ClosePane(pane, None, Some(_completion), None) => pane,
+                ScreenInstruction::ClosePane(pane, None, Some(mut completion), None) => {
+                    if let Some(refusal) = refusal {
+                        completion.set_exit_status(1);
+                        completion.set_error_message(refusal.into());
+                    }
+                    pane
+                },
                 other => panic!("expected a routed close, got {other:?}"),
             })
             .collect::<Vec<_>>()
@@ -84,4 +99,19 @@ fn close_multiple_panes_sends_one_screen_close_per_pane() {
         PaneId::Plugin(PluginId::new(10)),
     ];
     assert_closes_through_the_screen(|env| close_multiple_panes(env, panes.to_vec()), &panes);
+}
+
+#[test]
+fn a_close_refused_by_a_close_guard_frees_nothing() {
+    let refusal = Some("Agent is still working (plugin_7)");
+    assert_screen_decides(
+        |env| close_terminal_pane(env, TerminalId::new(7)),
+        &[TERMINAL],
+        refusal,
+    );
+    assert_screen_decides(
+        |env| close_multiple_panes(env, vec![TERMINAL, PLUGIN]),
+        &[TERMINAL, PLUGIN],
+        refusal,
+    );
 }

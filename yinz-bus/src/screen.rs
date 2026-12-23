@@ -1080,6 +1080,19 @@ pub enum ScreenInstruction {
     /// What a plugin wants said, and decided, when the session is about to end. Keyed by the
     /// plugin's id; see `PluginCommand::SetQuitNotice`.
     SetQuitNotice(PluginId, Option<String>, bool),
+    /// Set, replace or withdraw a plugin's guard on a terminal pane. `generation` is that of the
+    /// plugin's parent process, also for its workers. See `PluginCommand::SetPaneCloseGuard`.
+    SetPaneCloseGuard {
+        plugin_id: PluginId,
+        generation: u64,
+        pane_id: TerminalId,
+        reason: Option<String>,
+    },
+    /// Drop every close guard of one plugin instance, because that instance is gone.
+    DropPaneCloseGuards {
+        plugin_id: PluginId,
+        generation: u64,
+    },
     /// Raise the quit confirmation as a modal, carrying whatever the plugins asked to have said.
     ///
     /// The one place the confirmation is built. `route.rs` sends this rather than the

@@ -13,10 +13,10 @@ use yinz_types::command::PaneTarget;
 use yinz_types::internal_ids::PluginId;
 use yinz_types::keys::{BareKey, KeyWithModifier};
 
-const PANE: PaneId = PaneId::Terminal(TerminalId::new(7));
-const CLIENT: ClientId = ClientId::new(1);
+pub(super) const PANE: PaneId = PaneId::Terminal(TerminalId::new(7));
+pub(super) const CLIENT: ClientId = ClientId::new(1);
 
-fn setup(
+pub(super) fn setup(
     command: &str,
 ) -> (
     Screen,
@@ -116,7 +116,7 @@ fn pane_targets() -> [PaneTarget; 2] {
     [PaneTarget::Local, PaneTarget::ssh("test-host").unwrap()]
 }
 
-fn replies(messages: &CapturedClientMessages, client: ClientId) -> Vec<AgentResponse> {
+pub(super) fn replies(messages: &CapturedClientMessages, client: ClientId) -> Vec<AgentResponse> {
     messages
         .lock()
         .unwrap()
@@ -139,7 +139,7 @@ fn bubblewrap_support_probe_confirms_the_exact_token() {
     assert_eq!(response.output.as_deref(), Some("agent-bubblewrap-v1"));
 }
 
-fn hook(name: &str) -> AgentHook {
+pub(super) fn hook(name: &str) -> AgentHook {
     flat_hook(json!({
         "hook_event_name": name,
         "session_id": "conversation",
@@ -165,11 +165,11 @@ fn permission_wait(kind: &str) -> AgentHook {
     }
 }
 
-fn report(screen: &mut Screen, hook: AgentHook) {
+pub(super) fn report(screen: &mut Screen, hook: AgentHook) {
     report_kind(screen, "codex", hook);
 }
 
-fn report_kind(screen: &mut Screen, kind: &str, hook: AgentHook) {
+pub(super) fn report_kind(screen: &mut Screen, kind: &str, hook: AgentHook) {
     let state = match hook_outcome(kind, &hook) {
         HookOutcome::Ended => AgentReportState::Clear,
         HookOutcome::Reported(agent) => AgentReportState::Set(agent),
@@ -221,7 +221,7 @@ fn reported_lifecycle(screen: &Screen, kind: &str, conversation: &str) -> bool {
         })
 }
 
-fn prompt(wait: bool) -> AgentRequest {
+pub(super) fn prompt(wait: bool) -> AgentRequest {
     AgentRequest::Prompt {
         preserve_draft: false,
         submission_id: None,
@@ -2481,7 +2481,9 @@ fn exit_wait_survives_session_end_until_exit_timeout_replacement_or_closure() {
                 replacement.envelope.session_id = Some("replacement".into());
                 report(&mut screen, replacement);
             },
-            AgentOutcome::TargetClosed => screen.close_pane_explicitly(PANE, None),
+            AgentOutcome::TargetClosed => {
+                screen.close_pane_explicitly(PANE, None);
+            },
             _ => unreachable!(),
         }
         screen.refresh_agent_controls_at(if expected == AgentOutcome::TimedOut {
@@ -2912,7 +2914,7 @@ fn tool_and_completion_reports_do_not_clear_a_draft_typed_while_busy() {
         .all(|(instruction, _)| !matches!(instruction, PtyWriteInstruction::Write(..))));
 }
 
-fn finish_paste(writes: &Receiver<(PtyWriteInstruction, ErrorContext)>) -> Vec<u8> {
+pub(super) fn finish_paste(writes: &Receiver<(PtyWriteInstruction, ErrorContext)>) -> Vec<u8> {
     writes
         .try_iter()
         .filter_map(|(instruction, _)| match instruction {
@@ -2933,7 +2935,7 @@ impl Screen {
     }
 
     // Tests of post-delivery behavior advance only the clearing phase; the prompt write stays pending.
-    fn agent_control_with_clear(
+    pub(super) fn agent_control_with_clear(
         &mut self,
         request: AgentRequest,
         client: ClientId,
@@ -3372,7 +3374,9 @@ fn clear_tracking_is_discarded_on_unrelated_lifecycle_or_cleanup() {
                 screen.agent_write_for_test();
             },
             "invalidate" => screen.invalidate_agent_lifecycle(PANE, "test"),
-            "closed" => screen.close_pane_explicitly(PANE, None),
+            "closed" => {
+                screen.close_pane_explicitly(PANE, None);
+            },
             "process" => {
                 let tab = screen.tab_containing_pane_mut(PANE).unwrap();
                 tab.hold_pane(PANE, Some(0), false, tab.pane_run_command(PANE).unwrap());
@@ -3552,7 +3556,9 @@ fn enter_is_cancelled_on_input_failure_early_acknowledgement_or_replacement() {
                     false,
                 );
             },
-            "closed" => screen.close_pane_explicitly(PANE, None),
+            "closed" => {
+                screen.close_pane_explicitly(PANE, None);
+            },
             "timeout" => {},
             _ => unreachable!(),
         }
@@ -4434,7 +4440,9 @@ fn recovery_rejects_busy_waiting_unreported_and_dead_targets() {
         match condition {
             "busy" => report(&mut screen, hook("UserPromptSubmit")),
             "waiting" => report(&mut screen, hook("PermissionRequest")),
-            "closed" => screen.close_pane_explicitly(PANE, None),
+            "closed" => {
+                screen.close_pane_explicitly(PANE, None);
+            },
             "exited" => {
                 screen.tab_containing_pane_mut(PANE).unwrap().hold_pane(
                     PANE,
@@ -7273,7 +7281,7 @@ fn a_codex_plan_prompt_keeps_the_turn_complete_and_the_next_hook_clears_waiting(
     assert!(replies(&messages, CLIENT).is_empty());
 }
 
-fn identified_prompt(id: &str, wait: bool) -> AgentRequest {
+pub(super) fn identified_prompt(id: &str, wait: bool) -> AgentRequest {
     let mut request = prompt(wait);
     if let AgentRequest::Prompt { submission_id, .. } = &mut request {
         *submission_id = Some(id.into());
@@ -7281,7 +7289,7 @@ fn identified_prompt(id: &str, wait: bool) -> AgentRequest {
     request
 }
 
-fn wait_submission(id: &str) -> AgentRequest {
+pub(super) fn wait_submission(id: &str) -> AgentRequest {
     AgentRequest::WaitTurn {
         pane_id: PANE,
         expected_session_id: Some("conversation".into()),
@@ -7975,7 +7983,9 @@ fn plugin_agent_delayed_submit_preserves_host_input_and_identity_guards() {
                     false,
                 );
             },
-            "closed" => screen.close_pane_explicitly(PANE, None),
+            "closed" => {
+                screen.close_pane_explicitly(PANE, None);
+            },
             "timeout" => {},
             "unload" => {
                 unregister_owner(owner);
@@ -10748,7 +10758,9 @@ fn hook_flash_is_cleared_on_replacement_clear_and_pane_removal() {
             "kind" => agent.kind = "claude".into(),
             "session" => agent.session_id = Some("replacement".into()),
             "run" => agent.run_id = Some("replacement".into()),
-            "pane" => screen.close_pane_explicitly(PANE, None),
+            "pane" => {
+                screen.close_pane_explicitly(PANE, None);
+            },
             _ => {},
         }
         if change != "pane" {
@@ -13213,7 +13225,7 @@ fn completed_worker_close_requires_latest_accepted_submission() {
     assert!(screen.tab_containing_pane(PANE).is_none());
 }
 
-fn close_completed(screen: &mut Screen, submission_id: &str) {
+pub(super) fn close_completed(screen: &mut Screen, submission_id: &str) {
     screen.agent_control(
         AgentRequest::CloseCompleted {
             pane_id: PANE,
@@ -17411,7 +17423,7 @@ pub(super) fn web_agents_reference(
         session_id: agent.session_id.clone().unwrap(),
     }
 }
-fn manage_web_agent(
+pub(super) fn manage_web_agent(
     screen: &mut Screen,
     reference: &yinz_bus::web::WebAgentRef,
     action: yinz_bus::web::WebManageAction,

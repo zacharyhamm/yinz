@@ -22,7 +22,7 @@ use yinz_routing::{wait_for_action_completion, wait_for_session_save, PLUGIN_SAV
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{ConnectToSession, OrphanedPane, SessionConnection, WarpPlacement};
 use yinz_types::input::actions::Action;
-use yinz_types::internal_ids::{SessionName, SupervisorId, TabId, TabNumber};
+use yinz_types::internal_ids::{SessionName, SupervisorId, TabId, TabNumber, TerminalId};
 
 pub(super) fn detach(env: &PluginEnv) {
     let action = Action::Detach;
@@ -669,6 +669,28 @@ pub(super) fn set_quit_notice(env: &PluginEnv, notice: Option<String>, guard: bo
         notice,
         guard,
     ));
+}
+
+/// Guards a terminal pane against closing, or withdraws that guard when there is no `reason`.
+///
+/// A worker runs under its own generation. It acts for its parent, so that both hold one guard
+/// on a pane and disposing the parent drops it.
+pub(super) fn set_pane_close_guard(env: &PluginEnv, pane_id: TerminalId, reason: Option<String>) {
+    let generation = match &env.workers {
+        Some(workers) => Some(workers.parent_generation),
+        None => env.generation,
+    };
+    let Some(generation) = generation else {
+        return;
+    };
+    let _ = env
+        .senders
+        .send_to_screen(ScreenInstruction::SetPaneCloseGuard {
+            plugin_id: env.plugin_id,
+            generation,
+            pane_id,
+            reason,
+        });
 }
 
 pub(super) fn get_disconnect_targets(

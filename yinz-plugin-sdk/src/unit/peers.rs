@@ -327,6 +327,73 @@ impl Plugin for Guard {
     }
 }
 
+/// Guards terminal 0 once a tab holds it, then says so.
+pub struct CloseGuard(pub bool);
+impl Plugin for CloseGuard {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        h.raw_json(json!({"Subscribe":["PaneUpdate"]})).unwrap();
+    }
+    fn update(&mut self, event: yinz_plugin_sdk::Event, h: &mut Host<'_>) -> bool {
+        let yinz_plugin_sdk::Event::PaneUpdate(manifest) = event else {
+            return false;
+        };
+        let terminal = yinz_plugin_sdk::types::internal_ids::TerminalId::new(0);
+        let placed = manifest
+            .panes
+            .values()
+            .flatten()
+            .any(|pane| pane.id == yinz_plugin_sdk::types::data::PaneId::Terminal(terminal));
+        if self.0 || !placed {
+            return false;
+        }
+        self.0 = true;
+        h.command(C::SetPaneCloseGuard {
+            pane_id: terminal,
+            reason: Some("Still working".into()),
+        })
+        .unwrap();
+        true
+    }
+    fn render(&mut self, _: usize, _: usize, _: &mut Host<'_>) -> String {
+        // The guard was sent to the screen before this frame.
+        if self.0 { "GUARD SET" } else { "WAITING" }.into()
+    }
+}
+
+/// Closes terminal 0 both ways on a key, then says that both calls returned.
+pub struct GuardedCloser(pub bool);
+impl Plugin for GuardedCloser {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        h.raw_json(json!({"Subscribe":["Key"]})).unwrap();
+    }
+    fn update(&mut self, event: yinz_plugin_sdk::Event, h: &mut Host<'_>) -> bool {
+        if !matches!(event, yinz_plugin_sdk::Event::Key(_)) {
+            return false;
+        }
+        h.raw_json(json!({"CloseTerminalPane":0})).unwrap();
+        h.raw_json(json!({"CloseMultiplePanes":[{"Terminal":0}]}))
+            .unwrap();
+        self.0 = true;
+        true
+    }
+    fn render(&mut self, _: usize, _: usize, _: &mut Host<'_>) -> String {
+        if self.0 {
+            "CLOSES ANSWERED"
+        } else {
+            "CLOSER READY"
+        }
+        .into()
+    }
+}
+
 #[derive(Default)]
 pub struct Probe {
     config: std::collections::BTreeMap<String, String>,

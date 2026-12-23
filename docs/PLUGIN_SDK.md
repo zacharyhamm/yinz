@@ -238,6 +238,60 @@ tab bar does with its hit regions, and drop them in `retire_client`.
 `GetCellPixelSize` reports the cell of the client's frame, not the pane's scaled
 cell.
 
+### Guard a pane against closing
+
+`SetPaneCloseGuard` refuses requests to close a terminal pane, for example
+while an agent in it is still working. It needs `ChangeApplicationState`.
+
+```rust
+h.command(C::SetPaneCloseGuard {
+    pane_id,
+    reason: Some("Agent is still working".into()),
+})?;
+```
+
+A later call replaces the reason. `None` or a blank reason withdraws the
+guard. Control characters and line breaks are removed. A pane that is not in
+the session is ignored, so set the guard after `PaneUpdate` shows the pane.
+
+A refused request closes nothing. The pane's frame shows the reason and the
+plugin, such as `Agent is still working (plugin_7)`, and a CLI request fails
+with the same text. If several plugins guard a pane, each must withdraw. The
+message names the one with the lowest ID.
+
+A guard covers these requests, including one from the guarding plugin itself:
+
+- the close-pane key and CLI closes by pane ID or pane ref
+- closing an agent from the web app or through agent control
+- `CloseTerminalPane`, `ClosePluginPane` and `CloseMultiplePanes`
+- closing pane tabs
+- closing another pane that would take the guarded one with it, such as a
+  multipane sibling or the scrollback editor over it
+
+`CloseTerminalPane` and the other close commands reply `null` even when
+refused. Subscribe to `PaneClosed` to learn that a pane has closed.
+
+A guard does not cover:
+
+- closing the pane's tab or tab group
+- quitting or killing the session
+- a layout override, replacing the pane in place, or moving it to another session
+- the `--max-panes` limit, which closes older panes to make room
+- signals, the process exiting, and a held pane, which runs no process
+
+`CloseSelf` from a plugin beside a guarded pane in a multipane shows the
+refusal, but the plugin is still unloaded and leaves. The guarded pane stays.
+`CloseSelf` from a plugin that stands in for a guarded pane restores that pane
+and is not refused.
+
+The guard follows the last state your plugin sent. A close that the host
+handles before the guard arrives succeeds, and an outdated guard refuses until
+you withdraw it. Update it from the events that change your answer.
+
+Guards end with the plugin instance: on reload, crash or unload. An instance
+that belongs to one client ends when that client disconnects. Use one shared
+background plugin so guards do not depend on who is attached.
+
 ### Porting Scheme plugins
 
 Move initialization to `Plugin::load` and event handling to `Plugin::update`.

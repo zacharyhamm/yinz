@@ -1813,6 +1813,122 @@ fn named_command_call_refuses_an_oversized_reply() {
         .any(|(i, _)| matches!(i, PluginInstruction::ReplyToCall { .. })));
 }
 
+/// Guards terminal 7 from the running instance and returns the generation that owns the guard.
+fn set_close_guard(test: &TestBridge, id: PluginId) -> u64 {
+    use yinz_types::data::PluginCommand;
+    let instance = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(ClientId::new(1)))
+        .unwrap();
+    crate::yinz_exports::run_plugin_command(
+        instance.lock().unwrap().env_mut(),
+        PluginCommand::SetPaneCloseGuard {
+            pane_id: yinz_types::internal_ids::TerminalId::new(7),
+            reason: Some("busy".into()),
+        },
+    )
+    .unwrap();
+    test.receiver::<ScreenInstruction>()
+        .try_iter()
+        .find_map(|(instruction, _)| match instruction {
+            ScreenInstruction::SetPaneCloseGuard {
+                plugin_id,
+                generation,
+                ..
+            } if plugin_id == id => Some(generation),
+            _ => None,
+        })
+        .expect("the guard is sent to the screen")
+}
+
+/// The generations of `id` whose guards the screen was asked to drop since the last call.
+fn dropped_close_guards(
+    screen: &channels::Receiver<(ScreenInstruction, yinz_types::diagnostics::ErrorContext)>,
+    id: PluginId,
+) -> Vec<u64> {
+    screen
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            ScreenInstruction::DropPaneCloseGuards {
+                plugin_id,
+                generation,
+            } if plugin_id == id => Some(generation),
+            _ => None,
+        })
+        .collect()
+}
+
+const CLOSE_GUARD: &str = "permissions \"ChangeApplicationState\"";
+
+#[test]
+fn close_guard_is_dropped_by_reload_before_the_replacement_initializes() {
+    let (_dir, root) = commands_fixture("commands", CLOSE_GUARD, &[]);
+    let mut test = TestBridge::new();
+    let id = start(&mut test, shared(&root, true));
+    let old = set_close_guard(&test, id);
+    let screen = test.receiver::<ScreenInstruction>();
+    let seen = Arc::new(Mutex::new(vec![]));
+    let trace = seen.clone();
+    let _probe = discovery::observe(&root.join("plugin.kdl"), move |_, _, _, event| {
+        if event == discovery::Event::Initialized {
+            trace
+                .lock()
+                .unwrap()
+                .push(dropped_close_guards(&screen, id));
+        }
+    });
+
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+
+    assert_eq!(*seen.lock().unwrap(), [[old]]);
+    assert_ne!(set_close_guard(&test, id), old);
+}
+
+#[test]
+fn close_guard_is_dropped_by_unload_and_crash() {
+    for crash in [false, true] {
+        let (_dir, root) = commands_fixture("commands", CLOSE_GUARD, &[]);
+        let mut test = TestBridge::new();
+        let id = start(&mut test, shared(&root, true));
+        let generation = set_close_guard(&test, id);
+        if crash {
+            test.pipe(id, "crash");
+            test.settle(id);
+            let (failed, instance, error) = test
+                .receiver::<PluginInstruction>()
+                .try_iter()
+                .find_map(|(i, _)| match i {
+                    PluginInstruction::PluginFailed {
+                        generation,
+                        instance_id,
+                        error,
+                        failed_to_load: false,
+                        ..
+                    } => Some((generation, instance_id, error)),
+                    _ => None,
+                })
+                .expect("the crash is reported");
+            test.bridge
+                .plugin_failed(id, None, failed, instance, error, false)
+                .unwrap();
+        } else {
+            test.bridge.unload_plugin(id).unwrap();
+        }
+        test.wait_for_executor(id);
+
+        let screen = test.receiver::<ScreenInstruction>();
+        assert_eq!(
+            dropped_close_guards(&screen, id),
+            [generation],
+            "crash: {crash}"
+        );
+    }
+}
+
 const TWO: &str = "workers \"first\" \"second\"";
 
 fn registry(test: &TestBridge) -> Arc<Workers> {

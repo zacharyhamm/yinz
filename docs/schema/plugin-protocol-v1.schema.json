@@ -6237,6 +6237,9 @@
         "SetPaneBorderless": {
           "$ref": "#/definitions/ReplyUnit"
         },
+        "SetPaneCloseGuard": {
+          "$ref": "#/definitions/ReplyUnit"
+        },
         "SetPaneColor": {
           "$ref": "#/definitions/ReplyUnit"
         },
@@ -20033,6 +20036,34 @@
           },
           "required": [
             "SetQuitNotice"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "SetPaneCloseGuard": {
+              "additionalProperties": false,
+              "properties": {
+                "pane_id": {
+                  "$ref": "#/definitions/TerminalId"
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "pane_id",
+                "reason"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "SetPaneCloseGuard"
           ],
           "type": "object"
         },

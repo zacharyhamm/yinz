@@ -915,6 +915,11 @@ struct ScreenCore {
     /// Keyed by plugin id and dropped when that plugin's pane closes, so a plugin that goes away
     /// cannot leave a guard behind that nothing can lift. See `PluginCommand::SetQuitNotice`.
     quit_notices: BTreeMap<PluginId, QuitNotice>,
+    /// Why each plugin instance refuses to have a terminal pane closed.
+    ///
+    /// Keyed by the instance's generation too, so that dropping the guards of a replaced
+    /// instance leaves those of its replacement. See `PluginCommand::SetPaneCloseGuard`.
+    pane_close_guards: BTreeMap<(PluginId, u64), BTreeMap<TerminalId, String>>,
     /// Retained after loading so replacement terminals hold on natural exit.
     pub(super) replacement_tab: Option<TabId>,
     /// Waiting to relocate the emptied tabs and, if still needed, ask for confirmation.
@@ -1699,6 +1704,7 @@ impl Screen {
                 last_composed_at: None,
                 watcher_chrome_replay: ChromeReplay::default(),
                 quit_notices: BTreeMap::new(),
+                pane_close_guards: BTreeMap::new(),
                 replacement_tab: None,
                 replacement_pending: false,
                 deferred_tab_closes: HashSet::new(),
@@ -3296,8 +3302,10 @@ impl Screen {
             return Ok(None);
         };
         let closing = self.get_active_pane_id(&client_id);
-        if let Some(id) = closing {
-            self.close_pane_explicitly(id, completion_tx);
+        if let Some(id) = closing
+            && self.close_pane_explicitly(id, completion_tx).is_some()
+        {
+            return Ok(None);
         }
         Ok(closing)
     }
@@ -3339,6 +3347,7 @@ impl Screen {
             self.core.render_blocker.remove_blocking_plugin(plugin_id);
             self.drop_quit_notice(plugin_id);
         }
+        self.forget_pane_close_guards(id);
         self.clear_nested_guest(id);
         self.core.pane_output_activity.remove(&id);
         for state in self.core.native_render_clients.values_mut() {
@@ -3346,7 +3355,86 @@ impl Screen {
         }
     }
 
+    /// Close a pane, and every pane that goes with it, because someone asked for it.
+    ///
+    /// Closes nothing if a plugin guards one of those panes. The refusal is then reported on the
+    /// completion and drawn on the pane, and returned for a caller with another way to report it.
     pub(crate) fn close_pane_explicitly(
+        &mut self,
+        id: PaneId,
+        mut completion_tx: Option<NotificationEnd>,
+    ) -> Option<String> {
+        if let Some(refusal) = self.refuse_guarded_close(id) {
+            if let Some(completion) = completion_tx.as_mut() {
+                completion.set_exit_status(1);
+                completion.set_error_message(refusal.clone());
+            }
+            return Some(refusal);
+        }
+        self.close_pane_unchecked(id, completion_tx);
+        None
+    }
+
+    /// Why a plugin's guard refuses an explicit close of `id`, also drawn on the pane.
+    /// `None` when nothing guards the panes that would close.
+    pub(super) fn refuse_guarded_close(&self, id: PaneId) -> Option<String> {
+        let (guarded, refusal) = self.close_guard_refusal(id)?;
+        // The guarded pane can be hidden, behind its scrollback editor or in another pane tab.
+        let mut panes = vec![guarded];
+        if id != guarded {
+            panes.push(id);
+        }
+        self.core
+            .bus
+            .senders
+            .send_to_background_jobs(BackgroundJob::DisplayPaneError(
+                None,
+                panes,
+                refusal.clone(),
+            ))
+            .context("failed to show a refused close")
+            .non_fatal();
+        Some(refusal)
+    }
+
+    /// The first guard, in plugin ID order, on a pane an explicit close of `id` would destroy.
+    fn close_guard_refusal(&self, id: PaneId) -> Option<(PaneId, String)> {
+        if self.core.pane_close_guards.is_empty() {
+            return None;
+        }
+        let tab = self.tab_containing_pane(id)?;
+        let closing: Vec<TerminalId> = tab
+            .explicit_close_pane_ids(id)
+            .into_iter()
+            .filter_map(|pane| match pane {
+                // A held pane runs nothing that a close could stop.
+                PaneId::Terminal(terminal)
+                    if !tab
+                        .get_pane_with_id(pane)
+                        .and_then(|pane| pane.terminal())
+                        .is_some_and(|terminal| terminal.is_held()) =>
+                {
+                    Some(terminal)
+                },
+                _ => None,
+            })
+            .collect();
+        self.core
+            .pane_close_guards
+            .iter()
+            .find_map(|((plugin, _), guards)| {
+                closing.iter().find_map(|terminal| {
+                    let reason = guards.get(terminal)?;
+                    Some((
+                        PaneId::Terminal(*terminal),
+                        format!("{reason} ({})", PaneId::Plugin(*plugin)),
+                    ))
+                })
+            })
+    }
+
+    /// `close_pane_explicitly` for the host's own cleanup, which no plugin can refuse.
+    pub(super) fn close_pane_unchecked(
         &mut self,
         id: PaneId,
         completion_tx: Option<NotificationEnd>,
@@ -3393,6 +3481,63 @@ impl Screen {
     /// that nothing could lift, and the session could never close its last pane again.
     pub(crate) fn drop_quit_notice(&mut self, plugin_id: PluginId) {
         self.core.quit_notices.remove(&plugin_id);
+    }
+
+    /// Set or replace a plugin instance's guard on a terminal pane. No reason, or a blank one,
+    /// withdraws it.
+    pub(crate) fn set_pane_close_guard(
+        &mut self,
+        plugin_id: PluginId,
+        generation: u64,
+        pane_id: TerminalId,
+        reason: Option<String>,
+    ) {
+        let owner = (plugin_id, generation);
+        // Drawn on the frame and printed by the CLI, so it has to stay on one line.
+        let reason = reason
+            .map(|reason| {
+                yinz_types::graphemes::strip_control_characters(&reason)
+                    .trim()
+                    .to_owned()
+            })
+            .filter(|reason| !reason.is_empty());
+        match reason {
+            Some(reason) => {
+                if self
+                    .tab_containing_pane(PaneId::Terminal(pane_id))
+                    .is_some()
+                {
+                    self.core
+                        .pane_close_guards
+                        .entry(owner)
+                        .or_default()
+                        .insert(pane_id, reason);
+                }
+            },
+            None => {
+                if let Some(guards) = self.core.pane_close_guards.get_mut(&owner) {
+                    guards.remove(&pane_id);
+                    if guards.is_empty() {
+                        self.core.pane_close_guards.remove(&owner);
+                    }
+                }
+            },
+        }
+    }
+
+    /// Forget what one plugin instance guards, because it is gone and cannot withdraw it.
+    pub(crate) fn drop_pane_close_guards(&mut self, plugin_id: PluginId, generation: u64) {
+        self.core.pane_close_guards.remove(&(plugin_id, generation));
+    }
+
+    /// Forget every guard on a pane that has left this session.
+    pub(super) fn forget_pane_close_guards(&mut self, id: PaneId) {
+        if let PaneId::Terminal(terminal) = id {
+            self.core.pane_close_guards.retain(|_, guards| {
+                guards.remove(&terminal);
+                !guards.is_empty()
+            });
+        }
     }
 
     /// Whether any plugin has asked for the session's last pane closing to be confirmed.

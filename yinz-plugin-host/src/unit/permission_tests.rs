@@ -2954,3 +2954,72 @@ fn retired_plugin_tests_refuse_once_for_the_requesting_instance() {
         assert!(events.is_empty());
     }
 }
+
+fn close_guard_command() -> PluginCommand {
+    PluginCommand::SetPaneCloseGuard {
+        pane_id: TerminalId::new(7),
+        reason: Some("busy".into()),
+    }
+}
+
+#[test]
+fn close_guard_needs_change_application_state() {
+    use yinz_bus::screen::ScreenInstruction;
+    let mut env = crate::test_env::test_env();
+    let (to_screen, screen) = yinz_runtime::channels::unbounded();
+    env.senders.to_screen = Some(yinz_runtime::channels::SenderWithContext::new(to_screen));
+    env.generation = Some(5);
+
+    assert_eq!(
+        check_command_permission(&env, &close_guard_command()),
+        (
+            PermissionStatus::Denied,
+            Some(PermissionType::ChangeApplicationState)
+        )
+    );
+    // Like other commands that reply `null`, a denied one is logged and does nothing.
+    let _denied = run_plugin_command(&mut env, close_guard_command());
+    assert!(screen.try_recv().is_err());
+
+    *env.permissions.lock().unwrap() =
+        Some(HashSet::from([PermissionType::ChangeApplicationState]));
+    let reply = run_plugin_command(&mut env, close_guard_command()).unwrap();
+
+    assert!(reply.expect_json().is_null());
+    let (sent, _) = screen.try_recv().unwrap();
+    assert!(
+        matches!(
+            &sent,
+            ScreenInstruction::SetPaneCloseGuard { plugin_id, generation: 5, pane_id, reason }
+                if *plugin_id == env.plugin_id
+                    && *pane_id == TerminalId::new(7)
+                    && reason.as_deref() == Some("busy")
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn close_guard_of_a_worker_belongs_to_its_parent() {
+    use yinz_bus::screen::ScreenInstruction;
+    let mut env = crate::test_env::test_env();
+    let (to_screen, screen) = yinz_runtime::channels::unbounded();
+    env.senders.to_screen = Some(yinz_runtime::channels::SenderWithContext::new(to_screen));
+    env.generation = Some(9);
+    env.workers = Some(std::sync::Arc::new(crate::background_worker::Workers::new(
+        4,
+    )));
+    *env.permissions.lock().unwrap() =
+        Some(HashSet::from([PermissionType::ChangeApplicationState]));
+
+    run_plugin_command(&mut env, close_guard_command()).unwrap();
+
+    let (sent, _) = screen.try_recv().unwrap();
+    assert!(
+        matches!(
+            sent,
+            ScreenInstruction::SetPaneCloseGuard { generation: 4, .. }
+        ),
+        "{sent:?}"
+    );
+}

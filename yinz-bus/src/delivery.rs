@@ -334,6 +334,8 @@ impl ScreenInstruction {
             | Self::AgentWorktreeResolved { .. }
             | Self::SetPaneAgentRun(..)
             | Self::SetQuitNotice(..)
+            | Self::SetPaneCloseGuard { .. }
+            | Self::DropPaneCloseGuards { .. }
             | Self::ConfirmQuit(..)
             | Self::DesktopNotificationResponse(..)
             | Self::UpdateBackgroundPluginSubscriptions(..)

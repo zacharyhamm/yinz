@@ -437,6 +437,7 @@ pub(super) fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::SetPaneAgentActivity
         | CommandType::SetPaneAgentRun
         | CommandType::SetQuitNotice
+        | CommandType::SetPaneCloseGuard
         | CommandType::GroupAndUngroupPanes
         | CommandType::HighlightAndUnhighlightPanes
         | CommandType::RevealPaneWithId

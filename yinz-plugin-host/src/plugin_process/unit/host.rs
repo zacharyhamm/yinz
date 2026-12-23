@@ -431,6 +431,60 @@ fn builtin_sdk_pane_policy() {
 }
 
 #[test]
+fn close_guard_of_a_builtin_is_dropped_with_its_process() {
+    use yinz_bus::screen::ScreenInstruction;
+    let root = tempfile::tempdir().unwrap();
+    let entry = root.path().join("source-free");
+    let mut spec = super::peer::spec(&entry, "manifest-logs");
+    let Recipe::Command { payload, .. } = &mut spec.recipe else {
+        unreachable!()
+    };
+    payload.runner = Value::Null;
+    let mut env = env();
+    env.plugin_config.location = RunPluginLocation::File(root.path().join("plugin.kdl"));
+    *env.permissions.lock().unwrap() = Some(HashSet::from([
+        yinz_types::data::PermissionType::ChangeApplicationState,
+    ]));
+    let (to_screen, screen) = channels::unbounded();
+    env.senders.to_screen = Some(SenderWithContext::new(to_screen));
+    let mut process = PluginProcess::start(spec, env, Arc::default()).unwrap();
+    process.env_mut().builtin_sdk = true;
+    let id = process.env().plugin_id;
+    crate::yinz_exports::run_plugin_command(
+        process.env_mut(),
+        yinz_types::data::PluginCommand::SetPaneCloseGuard {
+            pane_id: yinz_types::internal_ids::TerminalId::new(7),
+            reason: Some("busy".into()),
+        },
+    )
+    .unwrap();
+
+    // Disposing twice drops the guards once.
+    process.dispose_with_cleanup(false);
+    process.dispose_with_cleanup(false);
+
+    let mut set = vec![];
+    let mut dropped = vec![];
+    for (instruction, _) in screen.try_iter() {
+        match instruction {
+            ScreenInstruction::SetPaneCloseGuard {
+                plugin_id,
+                generation,
+                ..
+            } => set.push((plugin_id, generation)),
+            ScreenInstruction::DropPaneCloseGuards {
+                plugin_id,
+                generation,
+            } => dropped.push((plugin_id, generation)),
+            _ => {},
+        }
+    }
+    assert_eq!(set.len(), 1);
+    assert_eq!(set[0].0, id);
+    assert_eq!(dropped, set);
+}
+
+#[test]
 fn builtin_permission_cancellation_preserves_detached_owner_wait_in_same_drain() {
     use yinz_bus::ServerInstruction;
 

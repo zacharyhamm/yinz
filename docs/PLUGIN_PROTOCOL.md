@@ -520,6 +520,7 @@ interface CommandArgs {
   SetPaneAgentActivity: { expected: Wire<"AgentInfo">; pane_id: Wire<"PaneId">; state: Wire<"AgentState"> };
   SetPaneAgentRun: { pane_id: Wire<"PaneId">; run_id: string | null };
   SetPaneBorderless: [Wire<"PaneId">, boolean];
+  SetPaneCloseGuard: { pane_id: Integer; reason: string | null };
   SetPaneColor: [Wire<"PaneId">, string | null, string | null];
   SetPaneFrameStyle: "full" | "titles" | "none";
   SetPaneMetadata: [Wire<"PaneId">, string, JsonValue];
@@ -814,6 +815,7 @@ interface CommandReplies {
   SetPaneAgentActivity: null;
   SetPaneAgentRun: null;
   SetPaneBorderless: null;
+  SetPaneCloseGuard: null;
   SetPaneColor: null;
   SetPaneFrameStyle: null;
   SetPaneMetadata: boolean;
@@ -1782,6 +1784,11 @@ A fresh resolving Git load can return it before declaration or placement as
 described under [launch replies](#pane-and-agent-launch-replies). `context` is
 reserved and plugin panes do not echo it. An ordinary headless load still
 returns the Plugin identity and leaves the target in place.
+
+`SetPaneCloseGuard` makes the host refuse requests to close a terminal pane, and
+every close that would take that pane with it. The close commands still reply
+`null` when refused. See [guarding a pane](PLUGIN_SDK.md#guard-a-pane-against-closing)
+for what a guard covers and how long it lasts.
 
 ## Data watch delivery
 
