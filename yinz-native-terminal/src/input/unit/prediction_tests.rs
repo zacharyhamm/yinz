@@ -7,8 +7,9 @@ use crate::testing::painter::Painter;
 use yinz_types::input::actions::Action;
 use yinz_types::mouse::MouseEvent;
 use yinz_types::position::Position;
-use yinz_types::structured_render::PaneMouse;
+use yinz_types::structured_render::{PaneMouse, ATTR_DIM};
 
+const PLACEHOLDER: &str = "Try \"fix it\"";
 const STEP: Duration = Duration::from_millis(200);
 
 /// Sends keys and shows whole frames. Every frame arrives one [`STEP`] after the last event
@@ -17,6 +18,8 @@ struct Window {
     predictor: Predictor,
     state: TerminalState,
     columns: Range<usize>,
+    /// The number of the pane that has the cursor.
+    pane: Option<u64>,
     now: Instant,
     sent: u64,
 }
@@ -27,6 +30,7 @@ impl Window {
             predictor: Predictor::default(),
             state: TerminalState::new(6, cols),
             columns: 0..cols,
+            pane: Some(1),
             now: Instant::now(),
             sent: 0,
         }
@@ -104,8 +108,13 @@ impl Window {
             painter.full_repaint();
             paint(painter);
         });
+        let pane_row = PaneRow {
+            columns: self.columns.clone(),
+            row_above: self.state.cursor_position().0 > 0,
+            pane: self.pane,
+        };
         self.predictor
-            .frame(self.state.screen(), self.columns.clone(), handled, self.now);
+            .frame(self.state.screen(), &pane_row, handled, self.now);
     }
 
     /// Show `lines` from the top, with the cursor at `cursor`.
@@ -114,6 +123,59 @@ impl Window {
             draw(painter, lines);
             painter.cursor(cursor.0, cursor.1, CursorShape::Block);
         });
+    }
+
+    /// An empty composer on a connection that has sent nothing.
+    fn in_composer() -> Self {
+        let mut window = Self::new(40);
+        window.composer("", Some(0));
+        window
+    }
+
+    /// Show Claude's composer with `text` in it, or its placeholder.
+    fn composer(&mut self, text: &str, handled: Option<u64>) {
+        let rule = "─".repeat(self.columns.len());
+        self.paint(handled, |painter| {
+            painter.text(0, 0, &rule);
+            painter.text(1, 0, &format!("❯\u{a0}{text}"));
+            if text.is_empty() {
+                painter.styled(1, 2, PLACEHOLDER, |cell| cell.attrs |= ATTR_DIM);
+            }
+            painter.cursor(1, 2 + text.chars().count(), CursorShape::Block);
+        });
+    }
+
+    /// Type `text` in the composer, with an echo for each letter.
+    fn compose(&mut self, text: &str) {
+        for length in 1..=text.len() {
+            self.press(text.as_bytes()[length - 1].into());
+            self.composer(&text[..length], Some(self.sent));
+        }
+    }
+
+    /// Send a message that the pane echoes, so that it counts as proved.
+    fn prove(&mut self) {
+        self.compose("ok");
+        self.submit();
+    }
+
+    /// Enter, then the emptied composer once the server has handled it.
+    fn submit(&mut self) {
+        self.key(BareKey::Enter);
+        self.composer("", Some(self.sent));
+    }
+
+    /// The first letter of the next message is drawn at once.
+    #[track_caller]
+    fn predicts_the_next_message(&mut self) {
+        self.composer("", Some(self.sent));
+        self.draws_nothing();
+        self.press('x');
+        self.draws(0, "x");
+    }
+
+    fn wait(&mut self, millis: u64) {
+        self.now += Duration::from_millis(millis);
     }
 
     fn hidden(&mut self, lines: &[&str], handled: Option<u64>) {
@@ -171,6 +233,7 @@ fn typed_text_is_drawn_after_the_first_echo() {
             column: 3,
             cover: 0,
             text: "it".to_owned(),
+            clear: 0,
             cursor_column: 5,
             underline: true,
         })
@@ -1656,4 +1719,837 @@ fn a_steadily_slow_link_gets_its_underline() {
         speed.record(Duration::from_secs(1));
     }
     assert!(speed.show && speed.underline);
+}
+
+// Empty composers.
+
+#[test]
+fn the_first_letter_in_an_empty_composer_is_drawn_at_once() {
+    for typed in "h/@#$&:~".chars() {
+        let mut window = Window::in_composer();
+        window.press(typed);
+        assert_eq!(
+            window.predictor.prediction(),
+            Some(Prediction {
+                row: 1,
+                column: 2,
+                cover: 0,
+                text: typed.to_string(),
+                clear: PLACEHOLDER.len(),
+                cursor_column: 3,
+                underline: true,
+            })
+        );
+        // Frames without news leave it, whether or not they have a cursor.
+        window.composer("", Some(0));
+        window.hidden(&[], Some(0));
+        window.composer("", Some(0));
+        window.draws(0, &typed.to_string());
+        window.press('i');
+        window.composer(&typed.to_string(), Some(1));
+        window.draws(0, "i");
+        assert_eq!(window.predictor.prediction().map(|it| it.clear), Some(0));
+        window.composer(&format!("{typed}i"), Some(2));
+        window.draws_nothing();
+    }
+}
+
+#[test]
+fn a_prompt_without_the_rule_waits_for_an_echo() {
+    let mut window = Window::at(40, "❯ ");
+    window.type_text("ls");
+    window.draws_nothing();
+    window.line("❯ l", Some(1));
+    window.draws(0, "s");
+}
+
+#[test]
+fn deleting_everything_in_a_composer_goes_on() {
+    let mut window = Window::in_composer();
+    window.press('h');
+    window.erase(1);
+    window.draws_nothing();
+    window.type_text("hello");
+    window.draws(0, "hello");
+    // The late first letter, its deletion, and the word.
+    window.composer("h", Some(1));
+    window.draws(0, "ello");
+    window.composer("", Some(2));
+    window.draws(0, "hello");
+    window.composer("hello", Some(7));
+    window.draws_nothing();
+    window.erase(5);
+    window.draws(5, "");
+    window.press('a');
+    window.draws(5, "a");
+    window.composer("", Some(12));
+    window.draws(0, "a");
+    // One Backspace more than there is text.
+    window.erase(2);
+    window.draws_nothing();
+    window.press('b');
+    window.draws(0, "b");
+}
+
+#[test]
+fn a_key_that_the_composer_ignores_disappears_when_it_was_handled() {
+    let mut window = Window::in_composer();
+    window.press('j');
+    window.draws(0, "j");
+    window.composer("", Some(1));
+    window.draws_nothing();
+    // The program can still show it, so the next text waits for an echo.
+    window.type_text("ab");
+    window.draws_nothing();
+    window.composer("a", Some(2));
+    window.draws(0, "b");
+    window.composer("ab", Some(3));
+    window.submit();
+    window.predicts_the_next_message();
+}
+
+#[test]
+fn letters_with_a_meaning_in_an_empty_composer_are_not_drawn() {
+    for typed in ['!', '?'] {
+        let mut window = Window::in_composer();
+        window.type_text(&format!("{typed}ab"));
+        window.draws_nothing();
+        window.composer("", Some(0));
+        window.draws_nothing();
+        // Once it was handled, a composer that is still empty takes text again.
+        let mut window = Window::in_composer();
+        window.press(typed);
+        window.composer("", Some(1));
+        window.press('a');
+        window.draws(0, "a");
+        // Behind text both are ordinary characters.
+        window.press(typed);
+        window.draws(0, &format!("a{typed}"));
+    }
+    // What was drawn before it stays covered until the program deletes it.
+    let mut window = Window::in_composer();
+    window.compose("h");
+    window.erase(1);
+    window.press('!');
+    window.draws(1, "");
+    window.composer("h", Some(1));
+    window.draws(1, "");
+    window.composer("", Some(2));
+    window.draws_nothing();
+}
+
+/// At any other prompt they are text.
+#[test]
+fn exclamation_and_question_marks_prove_an_ordinary_prompt() {
+    for prompt in ["$ ", "❯ "] {
+        for typed in ['!', '?'] {
+            let mut window = Window::at(40, prompt);
+            window.key(BareKey::Enter);
+            window.line(prompt, Some(1));
+            window.type_text(&format!("{typed}git"));
+            window.draws_nothing();
+            window.line(&format!("{prompt}{typed}"), Some(2));
+            window.draws(0, "git");
+        }
+    }
+}
+
+/// The composer is recognized, but the count does not cover the Enter yet.
+#[test]
+fn a_mark_is_a_break_in_a_composer_that_is_not_trusted_yet() {
+    for typed in ['!', '?'] {
+        let mut window = Window::in_composer();
+        window.compose("ok");
+        window.key(BareKey::Enter);
+        window.composer("", Some(2));
+        window.press(typed);
+        window.draws_nothing();
+        window.composer("", Some(4));
+        window.press('a');
+        window.draws(0, "a");
+        // Typed ahead of the composer, it is a pending letter like any other.
+        let mut window = Window::in_composer();
+        window.compose("ok");
+        window.key(BareKey::Enter);
+        window.type_text(&format!("{typed}a"));
+        window.composer("", Some(3));
+        window.draws_nothing();
+        window.press('b');
+        window.draws_nothing();
+    }
+}
+
+#[test]
+fn the_next_message_waits_for_the_count_of_the_enter() {
+    let mut window = Window::in_composer();
+    window.compose("ok");
+    window.key(BareKey::Enter);
+    window.composer("", Some(2));
+    window.press('a');
+    window.draws_nothing();
+    window.composer("", Some(3));
+    window.draws_nothing();
+    window.press('b');
+    window.draws_nothing();
+    window.composer("a", Some(4));
+    window.draws(0, "b");
+
+    let mut window = Window::in_composer();
+    window.prove();
+    window.predicts_the_next_message();
+}
+
+#[test]
+fn motion_before_the_first_letter_has_to_settle() {
+    let mut window = Window::in_composer();
+    window.send(motion());
+    window.press('a');
+    window.draws_nothing();
+
+    let mut window = Window::in_composer();
+    window.send(motion());
+    window.wait(1000);
+    window.press('a');
+    window.draws(0, "a");
+
+    // An Enter sent after the motion was handled.
+    let mut window = Window::in_composer();
+    window.send(motion());
+    window.key(BareKey::Enter);
+    window.composer("", Some(1));
+    window.press('a');
+    window.draws(0, "a");
+}
+
+#[test]
+fn what_replaces_a_composer_has_to_echo() {
+    for prompt in ["Password: ", "$ ", "❯ "] {
+        let mut window = Window::in_composer();
+        window.type_text("abc");
+        window.draws(0, "abc");
+        window.line(prompt, Some(0));
+        window.draws_nothing();
+        window.press('d');
+        window.draws_nothing();
+        window.line(prompt, Some(4));
+        window.draws_nothing();
+        window.press('e');
+        window.line(&format!("{prompt}*"), Some(4));
+        window.draws_nothing();
+    }
+}
+
+/// Text of an earlier message arrives at the prompt that took the composer's place.
+#[test]
+fn a_late_echo_after_a_composer_run_proves_nothing() {
+    let mut window = Window::in_composer();
+    window.prove();
+    window.type_text("ab");
+    window.key(BareKey::Enter);
+    window.line("Password: ", Some(window.sent));
+    window.type_text("cb");
+    window.line("Password: a", Some(window.sent));
+    window.draws_nothing();
+    window.line("Password: ab", Some(window.sent));
+    window.draws_nothing();
+}
+
+/// The replaced composer no longer proves text, so a letter that older text explains does not either.
+#[test]
+fn an_idle_run_does_not_follow_what_replaces_its_composer() {
+    let mut window = Window::in_composer();
+    window.compose("x");
+    window.press('a');
+    window.key(BareKey::Enter);
+    window.composer("xa", Some(window.sent));
+    window.composer("", Some(window.sent));
+    window.type_text("ab");
+    window.draws(0, "ab");
+    window.line("$ ", Some(window.sent - 2));
+    window.draws_nothing();
+    window.line("$ a", Some(window.sent - 2));
+    window.draws_nothing();
+}
+
+#[test]
+fn a_command_after_several_messages_is_drawn_after_its_first_echo() {
+    let mut window = Window::in_composer();
+    for message in ["please list the tests", "now fix the first bug", "/exit"] {
+        let (first, rest) = message.split_at(2);
+        window.type_text(first);
+        window.draws(0, first);
+        window.composer(first, Some(window.sent));
+        window.type_text(rest);
+        window.draws(0, rest);
+        window.key(BareKey::Enter);
+        window.composer(message, Some(window.sent - 3));
+        window.composer("", Some(window.sent));
+    }
+    window.line("$ ", Some(window.sent));
+    window.type_text("list");
+    window.draws_nothing();
+    window.line("$ l", Some(window.sent - 3));
+    window.draws(0, "ist");
+}
+
+// Text that no frame showed.
+
+fn click() -> ClientToServerMsg {
+    pointer(MouseEvent::new_left_press_event(Position::new(1, 1)))
+}
+
+fn pointer(event: MouseEvent) -> ClientToServerMsg {
+    ClientToServerMsg::PaneMouse(PaneMouse {
+        epoch: 0,
+        revision: 0,
+        token: 0,
+        dx: 0,
+        dy: 0,
+        event,
+    })
+}
+
+fn action(action: Action) -> ClientToServerMsg {
+    ClientToServerMsg::Action {
+        action,
+        terminal_id: None,
+        client_id: None,
+        is_cli_client: false,
+    }
+}
+
+#[test]
+fn unanswered_text_before_a_pointer_message_stays_in_its_place() {
+    let messages: [fn() -> ClientToServerMsg; 3] =
+        [motion, click, || action(Action::ToggleFocusFullscreen)];
+    for message in messages {
+        let mut window = Window::in_composer();
+        window.type_text("hello");
+        window.send(message());
+        window.wait(1100);
+        window.type_text(" world");
+        window.draws(0, "hello");
+        window.composer("hello", Some(0));
+        window.draws_nothing();
+        window.composer("hello", Some(5));
+        window.draws_nothing();
+        window.composer("hello world", Some(11));
+        window.draws_nothing();
+    }
+    // Handled, but the motion is recent.
+    let mut window = Window::in_composer();
+    window.type_text("hello");
+    window.composer("hello", Some(5));
+    window.send(motion());
+    window.composer("", Some(5));
+    window.press('a');
+    window.draws_nothing();
+}
+
+/// Counted input can still wait in a program that stalls.
+#[test]
+fn text_that_a_stalled_program_did_not_show_blocks_the_next() {
+    let nothing: fn(&mut Window) = |_| {};
+    let between: [fn(&mut Window); 3] = [
+        nothing,
+        |window| window.key(BareKey::Enter),
+        |window| {
+            window.send(motion());
+            window.wait(1100);
+        },
+    ];
+    for (index, between) in between.into_iter().enumerate() {
+        for pasted in [false, true] {
+            // ` wor` is pending when the count arrives, or typed after it.
+            for early in [false, true] {
+                let mut window = Window::in_composer();
+                if pasted {
+                    window.send(ClientToServerMsg::Paste("hello".to_owned()));
+                } else {
+                    window.type_text("hello");
+                }
+                let handled = window.sent;
+                window.wait(300);
+                between(&mut window);
+                if early {
+                    window.type_text(" wor");
+                }
+                window.composer("", Some(handled));
+                window.draws_nothing();
+                if !early {
+                    window.composer("", Some(window.sent));
+                    window.wait(1100);
+                    window.type_text(" wor");
+                }
+                window.draws_nothing();
+                window.composer("", Some(window.sent));
+                window.draws_nothing();
+                window.composer("hello", Some(window.sent));
+                window.draws_nothing();
+                if index == 1 {
+                    window.composer("", Some(window.sent));
+                    window.draws_nothing();
+                    window.composer(" wor", Some(window.sent));
+                    window.draws_nothing();
+                    // `hello` and ` wor` never stood together, so only an echo helps.
+                    window.press('d');
+                    window.composer(" word", Some(window.sent));
+                } else {
+                    window.composer("hello wor", Some(window.sent));
+                }
+                window.draws_nothing();
+                window.submit();
+                window.predicts_the_next_message();
+            }
+        }
+    }
+}
+
+/// The previous message is still on the screen while the program is busy.
+#[test]
+fn an_older_message_on_the_screen_proves_nothing() {
+    let mut window = Window::in_composer();
+    window.compose("abc");
+    window.key(BareKey::Enter);
+    window.type_text("hello");
+    window.composer("abc", Some(window.sent));
+    window.composer("", Some(window.sent));
+    window.type_text(" wor");
+    window.draws_nothing();
+
+    // The same after the other pane proved itself, which forgets the old text.
+    let mut window = Window::in_composer();
+    window.compose("abc");
+    window.key(BareKey::Enter);
+    window.type_text("hello");
+    window.send(motion());
+    window.pane = Some(2);
+    window.line("$ ", Some(window.sent));
+    window.type_text("ls");
+    window.line("$ l", Some(window.sent));
+    window.line("$ ls", Some(window.sent));
+    window.send(motion());
+    window.pane = Some(1);
+    window.composer("abc", Some(window.sent));
+    window.press('c');
+    window.composer("abc", Some(window.sent - 1));
+    window.composer("", Some(window.sent - 1));
+    window.draws_nothing();
+    window.wait(1100);
+    window.press('d');
+    window.draws_nothing();
+}
+
+/// Ways to give another pane the focus.
+const CHANGES: [fn(&mut Window); 3] = [
+    |window| window.send(click()),
+    |window| window.key_with(BareKey::Char('l'), &[KeyModifier::Alt]),
+    |window| window.send(motion()),
+];
+
+impl Window {
+    /// Focus `pane`, which shows `text` in a composer or at a shell prompt, and let motion settle.
+    fn focus(&mut self, change: fn(&mut Self), pane: u64, composer: bool, text: &str) {
+        change(self);
+        self.pane = Some(pane);
+        self.shows(composer, text);
+        self.wait(1100);
+    }
+
+    /// Everything sent was handled.
+    fn shows(&mut self, composer: bool, text: &str) {
+        if composer {
+            self.composer(text, Some(self.sent));
+        } else {
+            self.line(&format!("$ {text}"), Some(self.sent));
+        }
+    }
+}
+
+#[test]
+fn each_pane_proves_itself() {
+    for change in CHANGES {
+        for (composer, types) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut window = Window::in_composer();
+            window.type_text("hello");
+            window.composer("", Some(5));
+            window.focus(change, 2, composer, "");
+            if types {
+                window.type_text("is");
+                window.draws_nothing();
+                window.sent -= 1;
+                window.shows(composer, "i");
+                window.sent += 1;
+                window.draws(0, "s");
+                window.shows(composer, "is");
+                window.key(BareKey::Enter);
+                window.shows(composer, "");
+            }
+            window.focus(change, 1, true, "");
+            window.type_text(" wor");
+            window.draws_nothing();
+            for text in ["", "hello", "hello wor"] {
+                window.composer(text, Some(window.sent));
+                window.draws_nothing();
+            }
+            // An echo in this pane, and then its next message.
+            window.press('d');
+            window.composer("hello word", Some(window.sent));
+            window.submit();
+            window.predicts_the_next_message();
+        }
+    }
+}
+
+#[test]
+fn only_motion_leaves_the_other_pane_its_proof() {
+    for (index, change) in CHANGES.into_iter().enumerate() {
+        let mut window = Window::in_composer();
+        window.type_text("hello");
+        window.composer("", Some(5));
+        window.focus(change, 2, true, "");
+        window.compose("ok");
+        window.submit();
+        window.focus(change, 1, true, "");
+        window.press('a');
+        window.draws_nothing();
+        window.composer("a", Some(window.sent));
+        window.focus(change, 2, true, "");
+        window.press('b');
+        if index == 2 {
+            window.draws(0, "b");
+        } else {
+            window.draws_nothing();
+        }
+    }
+}
+
+#[test]
+fn a_pane_without_a_number_counts_as_proved_only_before_anything_was_missed() {
+    let mut window = Window::in_composer();
+    window.pane = None;
+    window.composer("", Some(0));
+    window.predicts_the_next_message();
+    window.composer("x", Some(1));
+    window.submit();
+    window.predicts_the_next_message();
+    window.composer("", Some(window.sent));
+    window.compose("ok");
+    window.submit();
+    window.press('a');
+    window.draws_nothing();
+}
+
+#[test]
+fn text_kept_after_a_break_is_not_drawn_in_another_composer() {
+    let mut window = Window::in_composer();
+    window.press('h');
+    window.send(click());
+    window.draws(0, "h");
+    window.pane = Some(2);
+    window.composer("", Some(0));
+    window.draws_nothing();
+}
+
+/// The last letters of a message are seen before or with the count, so nothing was missed.
+#[test]
+fn text_shown_after_its_enter_does_not_block() {
+    // The count comes with the emptied composer, or with a second frame that shows the text.
+    for counted_late in [false, true] {
+        let mut window = Window::in_composer();
+        window.compose("hel");
+        window.type_text("lo");
+        window.key(BareKey::Enter);
+        window.composer("hello", Some(if counted_late { 3 } else { window.sent }));
+        if counted_late {
+            window.composer("hello", Some(window.sent));
+        }
+        window.predicts_the_next_message();
+    }
+    // The last row of a wrapped message.
+    let mut window = Window::in_composer();
+    window.compose("first");
+    window.type_text(" second");
+    window.key(BareKey::Enter);
+    let rule = "─".repeat(40);
+    window.screen(&[&rule, "❯ first", "  second"], (2, 8), Some(window.sent));
+    window.predicts_the_next_message();
+}
+
+// Input that can send later letters elsewhere.
+
+#[test]
+fn letters_after_a_key_that_can_redirect_them_wait_for_an_echo() {
+    let redirect: [fn(&mut Window); 3] = [
+        |window| window.key_with(BareKey::Char('n'), &[KeyModifier::Ctrl]),
+        // On another pane or on a bar, with the cursor still in the composer.
+        |window| window.send(click()),
+        |window| window.key(BareKey::Esc),
+    ];
+    for redirect in redirect {
+        for end in [BareKey::Esc, BareKey::Enter] {
+            let mut window = Window::in_composer();
+            redirect(&mut window);
+            window.composer("", Some(window.sent));
+            for typed in ['h', 'j', 'h'] {
+                window.press(typed);
+                window.draws_nothing();
+            }
+            window.composer("", Some(window.sent));
+            window.draws_nothing();
+            window.wait(1100);
+            window.press('h');
+            window.draws_nothing();
+            window.key(end);
+            window.composer("", Some(window.sent));
+            window.type_text("ok");
+            window.draws_nothing();
+            window.composer("o", Some(window.sent - 1));
+            window.draws(0, "k");
+            window.composer("ok", Some(window.sent));
+            window.submit();
+            window.predicts_the_next_message();
+        }
+    }
+}
+
+#[test]
+fn only_listed_input_leaves_the_proofs_alone() {
+    let key = |bare_key, modifiers: &[KeyModifier]| ClientToServerMsg::Key {
+        key: KeyWithModifier::new_with_modifiers(bare_key, modifiers.iter().copied().collect()),
+        raw_bytes: Vec::new(),
+        is_kitty_keyboard_protocol: false,
+    };
+    let at = Position::new(1, 1);
+    let drag = MouseEvent {
+        left: true,
+        ..MouseEvent::new_buttonless_motion(at)
+    };
+    let wheel = MouseEvent {
+        wheel_up: true,
+        ..MouseEvent::new_buttonless_motion(at)
+    };
+    let press = MouseEvent::new_left_press_event(at);
+    let release = MouseEvent::new_left_release_event(at);
+    let mouse_action = |event| action(Action::MouseEvent { event });
+    let plain = MouseEvent::new_buttonless_motion(at);
+    let blocking = [
+        key(BareKey::Char('x'), &[KeyModifier::Alt]),
+        key(BareKey::Char('x'), &[KeyModifier::Ctrl]),
+        key(BareKey::Char('x'), &[KeyModifier::Super]),
+        key(BareKey::Enter, &[KeyModifier::Alt]),
+        key(BareKey::Backspace, &[KeyModifier::Ctrl]),
+        key(BareKey::Tab, &[]),
+        key(BareKey::Left, &[]),
+        key(BareKey::Esc, &[]),
+        key(BareKey::F(1), &[]),
+        key(BareKey::Char('日'), &[]),
+        pointer(press),
+        pointer(release),
+        pointer(drag),
+        pointer(wheel),
+        mouse_action(press),
+        mouse_action(drag),
+        mouse_action(wheel),
+        action(Action::ToggleFocusFullscreen),
+    ];
+    let allowed = [
+        key(BareKey::Char('x'), &[]),
+        key(BareKey::Char('X'), &[KeyModifier::Shift]),
+        key(BareKey::Char('!'), &[]),
+        key(BareKey::Backspace, &[]),
+        key(BareKey::Enter, &[]),
+        key(BareKey::Enter, &[KeyModifier::Shift]),
+        pointer(plain),
+        mouse_action(plain),
+    ];
+    let proofs = |message: &ClientToServerMsg, before: Option<BTreeSet<u64>>| {
+        let mut window = Window::in_composer();
+        window.predictor.proved_panes = before;
+        window.send(message.clone());
+        window.predictor.proved_panes
+    };
+    let proved = Some(BTreeSet::from([1]));
+    for message in blocking {
+        for before in [None, proved.clone()] {
+            let after = proofs(&message, before);
+            assert_eq!(after, Some(BTreeSet::new()), "{message:?}");
+        }
+    }
+    for message in allowed {
+        for before in [None, proved.clone()] {
+            assert_eq!(proofs(&message, before.clone()), before, "{message:?}");
+        }
+    }
+    // Messages that are no input.
+    let resize = ClientToServerMsg::RequestRepaint;
+    assert_eq!(proofs(&resize, None), None);
+}
+
+#[test]
+fn a_message_after_a_click_into_the_composer_lifts_the_block() {
+    let mut window = Window::in_composer();
+    window.send(click());
+    window.compose("ok");
+    window.submit();
+    window.predicts_the_next_message();
+
+    // All within one round trip. Only the late frame shows the message.
+    let mut window = Window::in_composer();
+    window.send(click());
+    window.type_text("ok");
+    window.key(BareKey::Enter);
+    window.draws_nothing();
+    window.composer("ok", Some(0));
+    window.predicts_the_next_message();
+}
+
+#[test]
+fn text_from_before_a_redirecting_key_lifts_nothing() {
+    // The letter after the key equals the last one of the text, or not.
+    for typed in ['h', 'k'] {
+        let mut window = Window::in_composer();
+        window.type_text("ok");
+        window.key(BareKey::Enter);
+        window.key_with(BareKey::Char('n'), &[KeyModifier::Ctrl]);
+        window.composer("ok", Some(0));
+        window.composer("", Some(0));
+        window.composer("", Some(window.sent));
+        window.press(typed);
+        window.draws_nothing();
+        window.composer("", Some(window.sent));
+        window.press(typed);
+        window.draws_nothing();
+
+        let mut window = Window::in_composer();
+        window.type_text("ok");
+        window.key(BareKey::Enter);
+        window.key_with(BareKey::Char('n'), &[KeyModifier::Ctrl]);
+        window.press(typed);
+        window.composer("ok", Some(0));
+        window.composer("", Some(window.sent));
+        window.press(typed);
+        window.draws_nothing();
+    }
+}
+
+/// The letter was taken by a mode, but an older frame seems to show it.
+#[test]
+fn older_text_that_ends_with_a_taken_letter_lifts_nothing() {
+    let mut window = Window::in_composer();
+    window.compose("ok");
+    window.key(BareKey::Enter);
+    window.key_with(BareKey::Char('n'), &[KeyModifier::Ctrl]);
+    window.press('k');
+    window.composer("ok", Some(window.sent));
+    window.composer("", Some(window.sent));
+    window.press('h');
+    window.draws_nothing();
+}
+
+/// The palette is a popup, which has no number, and Enter can leave another mode behind.
+#[test]
+fn letters_echoed_in_a_popup_prove_no_pane() {
+    let mut window = Window::in_composer();
+    window.key_with(BareKey::Char('p'), &[KeyModifier::Ctrl]);
+    window.pane = None;
+    window.line("> ", Some(window.sent));
+    window.type_text("re");
+    window.line("> r", Some(window.sent - 1));
+    window.draws(0, "e");
+    window.line("> re", Some(window.sent));
+    window.key(BareKey::Enter);
+    window.pane = Some(1);
+    window.composer("", Some(window.sent));
+    window.press('h');
+    window.draws_nothing();
+}
+
+// Letters typed before the composer appeared.
+
+#[test]
+fn the_answer_to_a_dialog_is_not_drawn_in_the_composer() {
+    for hidden in [false, true] {
+        let mut window = Window::in_composer();
+        if hidden {
+            window.hidden(&["1. Yes", "2. No"], Some(0));
+        } else {
+            window.screen(&["1. Yes", "2. No"], (0, 0), Some(0));
+        }
+        window.press('1');
+        window.draws_nothing();
+        window.composer("", Some(0));
+        window.draws_nothing();
+        window.type_text("ok");
+        window.draws_nothing();
+        window.composer("", Some(1));
+        window.draws_nothing();
+        window.composer("o", Some(2));
+        window.draws(0, "k");
+        window.composer("ok", Some(3));
+        window.submit();
+        window.predicts_the_next_message();
+    }
+}
+
+#[test]
+fn text_typed_ahead_waits_for_its_echo() {
+    let mut window = Window::in_composer();
+    window.compose("ok");
+    window.key(BareKey::Enter);
+    window.type_text("ab");
+    window.composer("", Some(3));
+    window.draws_nothing();
+    window.press('c');
+    window.draws_nothing();
+    window.composer("a", Some(4));
+    window.draws(0, "bc");
+}
+
+#[test]
+fn a_letter_for_a_pane_that_closed_is_not_drawn_in_the_next() {
+    let mut window = Window::in_composer();
+    window.press('h');
+    window.pane = Some(2);
+    window.composer("", Some(0));
+    window.draws_nothing();
+    window.press('i');
+    window.draws_nothing();
+    window.composer("", Some(1));
+    window.press('j');
+    window.draws_nothing();
+    window.composer("i", Some(2));
+    window.draws(0, "j");
+}
+
+#[test]
+fn a_letter_typed_to_a_dialog_does_not_join_the_text_in_the_composer() {
+    // Its cursor is hidden.
+    let mut window = Window::in_composer();
+    window.press('h');
+    window.hidden(&["1. Yes"], Some(0));
+    window.press('1');
+    window.composer("", Some(0));
+    window.draws_nothing();
+    // The text in the composer was shown and deleted.
+    for hidden in [false, true] {
+        let mut window = Window::in_composer();
+        window.compose("h");
+        window.erase(1);
+        if hidden {
+            window.hidden(&["1. Yes"], Some(1));
+        } else {
+            window.screen(&["1. Yes"], (0, 0), Some(1));
+        }
+        window.press('1');
+        window.composer("", Some(2));
+        window.draws_nothing();
+    }
+    // A frame without a cursor and no letter typed during it change nothing.
+    let mut window = Window::in_composer();
+    window.press('h');
+    window.hidden(&["1. Yes"], Some(0));
+    window.composer("", Some(0));
+    window.press('i');
+    window.draws(0, "hi");
 }

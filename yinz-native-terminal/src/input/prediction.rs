@@ -2,7 +2,8 @@
 //!
 //! [`Predictor`] takes the input messages sent, the frames applied, the count of input the
 //! server has handled and the time. It returns the text to draw at the cursor until the echo
-//! arrives. It knows nothing about windows, links or particular programs.
+//! arrives. It knows nothing about windows or links, and of particular programs only what an empty
+//! composer of Claude or Codex looks like, see [`crate::input::composer`].
 //!
 //! The text typed since the last break is kept as `base`, which the program is known to show,
 //! and a queue of pending edits. Applying the first few edits to `base` gives every text the
@@ -12,8 +13,8 @@
 //!
 //! # What proves an echo
 //!
-//! Nothing is drawn until the program has echoed a character typed since the last break, so
-//! text typed at a silent or masked prompt stays hidden. Any real echo counts, including the
+//! Outside of an empty composer, nothing is drawn until the program has echoed a character typed
+//! since the last break, so text typed at a silent or masked prompt stays hidden. Any real echo counts, including the
 //! terminal's own. After `ssh host` and Enter, the terminal still echoes until `ssh` turns echo
 //! off to ask for a password. Password letters typed in that interval appear on the screen and
 //! prove the run, so letters typed after them can be drawn until the frame with the prompt
@@ -23,6 +24,26 @@
 //! An echo can also belong to text typed before the break. `stale` keeps such text, and an echo
 //! that it explains, alone or together with the text typed after it, proves nothing. Repeated
 //! letters can still, rarely, defeat this check.
+//!
+//! # Empty composers
+//!
+//! An empty composer of Claude or Codex shows what is typed, so a letter typed while it is on the
+//! screen starts a run that counts as proven, with an empty `base`. `!` and `?` are the exceptions:
+//! both programs act on them there. Such a composer run also differs from others in that the empty
+//! text is a text the program can show, so deleting everything does not end it.
+//!
+//! The composer on the screen can be out of date, or the letter can be meant for something else.
+//! A run therefore starts only if
+//!
+//! - no edit is pending. Letters typed before the composer appeared can have answered a dialog;
+//! - the server has handled everything sent before the letter, and pointer motion, which is not
+//!   counted, is followed by a handled key or [`MOTION_SETTLES`] old;
+//! - the pane has proved itself since something was sent that no frame showed, or that can send
+//!   later letters elsewhere. Handled input was passed on, but a stalled program can show it any
+//!   time later. And after Ctrl+n, for example, `h` resizes a pane while the composer stays on the
+//!   screen. `proved_panes` holds the panes that showed an echo since.
+//!
+//! In every other case the letters wait for an echo, as they do anywhere else.
 //!
 //! # What a break leaves drawn
 //!
@@ -41,15 +62,18 @@
 //! On a link that went silent, text drawn like the program's own would look accepted. Once the
 //! oldest input behind a prediction is [`UNANSWERED`] old, the text is underlined at any speed.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use unicode_width::UnicodeWidthChar;
 use yinz_ipc::ipc::ClientToServerMsg;
 use yinz_types::data::{BareKey, KeyModifier, KeyWithModifier};
+use yinz_types::input::actions::Action;
+use yinz_types::mouse::{MouseEvent, MouseEventType};
 
 use crate::emulation::screen_buffer::{Occupancy, ScreenBuffer};
+use crate::input::composer::{self, PaneRow};
 
 /// Mosh's thresholds, as round-trip times: predictions show above the first and stop at the
 /// second, and the same for their underline.
@@ -71,6 +95,9 @@ const UNANSWERED: Duration = Duration::from_secs(3);
 /// Programs wrap words, and swallow the space before them, within this many columns of the
 /// right edge.
 const WRAP_MARGIN: usize = 4;
+/// Pointer motion can move the focus, and the server does not count it. A frame has shown the
+/// result after this time.
+const MOTION_SETTLES: Duration = Duration::from_secs(1);
 
 /// Text to draw over the last frame until the program shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +109,9 @@ pub struct Prediction {
     /// those it does not reach become blank.
     pub cover: usize,
     pub text: String,
+    /// How many cells from `column` on lose what they show, because `text` replaces a
+    /// placeholder. Those that `text` does not reach become blank.
+    pub clear: usize,
     /// Where the cursor belongs after `text`.
     pub cursor_column: usize,
     pub underline: bool,
@@ -108,6 +138,9 @@ pub struct Predictor {
     /// Edits from before the current run, or given up in it, whose echo may still arrive, oldest
     /// first. A break does not separate them: one frame can show the text on both sides of it.
     stale: Vec<Change>,
+    /// How many entries of `stale` are from before the last input that can send later letters
+    /// elsewhere.
+    stale_before: usize,
     /// The text from before `stale` and `unsettled`. It was echoed, but a program that wraps a
     /// word or redraws its line prints it again.
     settled: Vec<char>,
@@ -116,8 +149,17 @@ pub struct Predictor {
     /// The echo pushes text to the right, so the user types in the middle of a line.
     middle: bool,
     anchor: Option<Anchor>,
+    /// The run started in an empty composer. Only while `proven`.
+    composer: Option<ComposerRun>,
+    /// The panes that echoed text since some was last left unshown, or since input that can send
+    /// later letters elsewhere. `None` while neither happened, so every pane counts as proved.
+    proved_panes: Option<BTreeSet<u64>>,
+    /// The last pointer motion: how many counted messages came before it, and when it was sent.
+    motion: Option<(u64, Instant)>,
     /// The last frame with a visible cursor.
     view: Option<View>,
+    /// The last frame of any kind hid the cursor.
+    cursor_hidden: bool,
     /// `view` shows `base` directly left of its cursor.
     matched: bool,
     /// A frame without a cursor showed the final text up to the right edge.
@@ -130,6 +172,14 @@ pub struct Predictor {
     /// The run that the last Enter, pointer message or complete deletion ended, while its
     /// prediction is still drawn.
     kept: Option<Box<Kept>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ComposerRun {
+    /// The pane it started in, if the frame had a number for it.
+    pane: Option<u64>,
+    /// A frame showed visible text of the run.
+    confirmed: bool,
 }
 
 /// A copy of a run that ended. It receives no input.
@@ -245,12 +295,12 @@ impl Kept {
     fn follow(
         &mut self,
         screen: &ScreenBuffer,
-        columns: Range<usize>,
+        pane_row: &PaneRow,
         handled: Option<u64>,
         now: Instant,
     ) -> bool {
         let place = self.run.place();
-        self.run.run_frame(screen, columns, handled, now);
+        self.run.run_frame(screen, pane_row, handled, now);
         if self.run.run_prediction().is_none() {
             return false;
         }
@@ -295,6 +345,12 @@ struct Anchor {
     index: usize,
 }
 
+/// Where the text of a composer starts.
+const COMPOSER_START: Anchor = Anchor {
+    column: composer::TEXT_COLUMN,
+    index: 0,
+};
+
 impl Predictor {
     /// Record a message written to the server. Call this once for each, in order.
     ///
@@ -305,19 +361,7 @@ impl Predictor {
             ClientToServerMsg::Key { key, .. } => {
                 self.sent += 1;
                 match change(key) {
-                    Some(change) => {
-                        let starts = self.is_deleted();
-                        self.kept.take_if(|kept| !kept.outlasts(change, starts));
-                        self.pending.push_back(Edit {
-                            number: self.sent,
-                            change,
-                            at: now,
-                        });
-                        if self.is_deleted() {
-                            self.keep_drawn();
-                        }
-                        self.restart_after_empty();
-                    },
+                    Some(change) => self.edit(change, now),
                     None => {
                         if key.bare_key == BareKey::Enter && key.key_modifiers.is_empty() {
                             self.keep_drawn();
@@ -327,45 +371,208 @@ impl Predictor {
                         } else {
                             self.kept = None;
                         }
-                        self.forget_run();
+                        self.end_run();
                     },
                 }
             },
             ClientToServerMsg::Text(text) | ClientToServerMsg::Paste(text) => {
                 self.sent += 1;
                 self.kept = None;
-                self.forget_run();
+                self.end_run();
                 self.stale
                     .extend(text.chars().map(|typed| Change::Type(fold(typed))));
+                self.distrust_panes();
             },
             // These can move the focus or the program's cursor. Even plain motion can, with
             // `focus_follows_mouse`.
             ClientToServerMsg::PaneMouse(_) | ClientToServerMsg::Action { .. } => {
                 self.keep_drawn();
-                self.forget_run();
+                self.end_run();
+                if is_motion(message) {
+                    self.motion = Some((self.sent, now));
+                }
             },
             _ => {},
+        }
+        if can_redirect(message) {
+            self.distrust_panes();
+            self.stale_before = self.stale.len();
         }
         self.check_overdue(now);
     }
 
+    /// A character was typed or deleted.
+    fn edit(&mut self, change: Change, now: Instant) {
+        let starts = self.is_deleted();
+        self.kept.take_if(|kept| !kept.outlasts(change, starts));
+        if let Change::Type(typed) = change {
+            let in_composer = self.composer.is_some() || self.shown_composer().is_some();
+            if starts && in_composer && matches!(typed, '!' | '?') {
+                // The program acts on it instead of inserting it.
+                self.keep_drawn();
+                self.end_run();
+                return;
+            }
+            self.leave_changed_composer();
+            self.start_in_composer(now);
+        }
+        self.pending.push_back(Edit {
+            number: self.sent,
+            change,
+            at: now,
+        });
+        if self.composer.is_none() {
+            if self.is_deleted() {
+                self.keep_drawn();
+            }
+            self.restart_after_empty();
+        }
+    }
+
+    /// The last frame, if it shows an empty composer and the cursor in it.
+    fn shown_composer(&self) -> Option<&View> {
+        self.view
+            .as_ref()
+            .filter(|view| !self.cursor_hidden && view.empty_composer)
+    }
+
+    /// Before a letter is added: it was not typed at the composer if the last frame shows
+    /// something else.
+    fn leave_changed_composer(&mut self) {
+        let Some(run) = self.composer else {
+            return;
+        };
+        let same_pane = self.view.as_ref().is_some_and(|view| view.pane == run.pane);
+        if self.matched && same_pane && !self.cursor_hidden {
+            return;
+        }
+        if self.base.is_empty() {
+            self.drop_proof();
+        }
+        self.composer = None;
+        self.restart_after_empty();
+    }
+
+    /// Start a run with the letter that was just sent, if an empty composer is sure to show it.
+    fn start_in_composer(&mut self, now: Instant) {
+        if self.proven || !self.base.is_empty() || !self.pending.is_empty() {
+            return;
+        }
+        let Some(pane) = self.shown_composer().map(|view| view.pane) else {
+            return;
+        };
+        let all_handled = self.handled + 1 >= self.sent;
+        let motion_settled = self.motion.is_none_or(|(sent, at)| {
+            self.handled > sent || now.saturating_duration_since(at) >= MOTION_SETTLES
+        });
+        let proved = match &self.proved_panes {
+            None => true,
+            Some(proved) => pane.is_some_and(|pane| proved.contains(&pane)),
+        };
+        if !all_handled || !motion_settled || !proved {
+            return;
+        }
+        self.reset_run();
+        self.kept = None;
+        self.joined = false;
+        self.complete_at_edge = false;
+        self.proven = true;
+        self.matched = true;
+        self.anchor = Some(COMPOSER_START);
+        self.composer = Some(ComposerRun {
+            pane,
+            confirmed: false,
+        });
+    }
+
+    /// Text was sent that no frame showed, or input that can send later letters elsewhere. Which
+    /// pane gets it is not always known, so every pane has to echo something again.
+    fn distrust_panes(&mut self) {
+        self.proved_panes = Some(BTreeSet::new());
+    }
+
+    fn prove_pane(&mut self, pane: Option<u64>) {
+        if let (Some(proved), Some(pane)) = (&mut self.proved_panes, pane) {
+            proved.insert(pane);
+        }
+    }
+
+    /// Text that a frame can show late proves its pane too, once it is there. Text typed before
+    /// `stale_before` does not, because later letters can go elsewhere.
+    fn prove_by_late_text(&mut self) {
+        let Some(view) = self.view.as_ref().filter(|_| !self.stale.is_empty()) else {
+            return;
+        };
+        if self.cursor_hidden || self.proved_panes.is_none() || view.empty_composer {
+            return;
+        }
+        let (older, newer) = self.stale.split_at(self.stale_before);
+        // What the row can end with without any of the newer text.
+        let is_older = |text: &[char]| {
+            let mut line = self.settled.clone();
+            line.ends_with(text)
+                || older.iter().any(|change| {
+                    change.apply(&mut line);
+                    line.ends_with(text)
+                })
+        };
+        let shows = |text: &[char]| {
+            let standing = view.standing(text);
+            let shown = &text[text.len() - standing..];
+            let before = &view.cells[..view.column - standing];
+            shown.iter().any(|typed| *typed != ' ')
+                && (standing == text.len() || before.iter().all(|cell| cell.is_blank()))
+                && !is_older(shown)
+        };
+        let mut text = Vec::new();
+        for change in newer {
+            change.apply(&mut text);
+        }
+        let shown = !newer.is_empty()
+            && (shows(&text)
+                || self.pending.iter().any(|edit| {
+                    edit.change.apply(&mut text);
+                    shows(&text)
+                }));
+        if shown {
+            let pane = view.pane;
+            self.prove_pane(pane);
+        }
+    }
+
+    /// Nothing older than the current run can still arrive.
+    fn clear_stale(&mut self) {
+        self.stale.clear();
+        self.stale_before = 0;
+    }
+
+    /// The general rules apply to the edits still pending.
+    fn drop_proof(&mut self) {
+        self.proven = false;
+        self.composer = None;
+        self.anchor = None;
+        self.matched = false;
+    }
+
     /// Compare a frame that was just applied with the typed text.
     ///
-    /// `columns` are the focused pane's content columns in `screen`. `handled` is the number
+    /// `pane_row` tells where `screen` shows the focused pane's content. `handled` is the number
     /// of the newest message the server had handled, if the frame carries one.
     pub fn frame(
         &mut self,
         screen: &ScreenBuffer,
-        columns: Range<usize>,
+        pane_row: &PaneRow,
         handled: Option<u64>,
         now: Instant,
     ) {
-        self.run_frame(screen, columns.clone(), handled, now);
+        self.cursor_hidden = !screen.cursor_is_visible();
+        self.run_frame(screen, pane_row, handled, now);
+        self.prove_by_late_text();
         if self.proven || !screen.cursor_is_visible() {
             self.kept = None;
         }
         self.kept
-            .take_if(|kept| !kept.follow(screen, columns, handled, now));
+            .take_if(|kept| !kept.follow(screen, pane_row, handled, now));
         self.check_overdue(now);
     }
 
@@ -423,12 +630,12 @@ impl Predictor {
     fn run_frame(
         &mut self,
         screen: &ScreenBuffer,
-        columns: Range<usize>,
+        pane_row: &PaneRow,
         handled: Option<u64>,
         now: Instant,
     ) {
         self.handled = self.handled.max(handled.unwrap_or(0));
-        let columns = columns.start..columns.end.min(screen.size().cols);
+        let columns = pane_row.columns.start..pane_row.columns.end.min(screen.size().cols);
         if !screen.cursor_is_visible() {
             // Yinz hides the cursor after a character fills the last column, so a frame that
             // shows everything can lack one. It does not say on which row that happened.
@@ -441,6 +648,7 @@ impl Predictor {
         let (row, column) = screen.cursor_position();
         if !columns.contains(&column) {
             self.arrived.clear();
+            self.drop_unconfirmed_composer();
             self.forget_handled();
             return;
         }
@@ -449,6 +657,8 @@ impl Predictor {
             column: column - columns.start,
             cells: read_row(screen, row, columns.clone()),
             left: columns.start,
+            pane: pane_row.pane,
+            empty_composer: composer::is_empty(screen, pane_row),
         };
         if self.proven {
             self.follow(before.as_ref(), &view, now);
@@ -485,15 +695,33 @@ impl Predictor {
         if cover == 0 && text.is_empty() {
             return None;
         }
+        // Both programs replace their whole placeholder at the first character.
+        let clear = if view.empty_composer && self.base.is_empty() && !text.is_empty() {
+            view.cells[view.column..]
+                .iter()
+                .rposition(|cell| !cell.is_blank())
+                .map_or(0, |last| last + 1)
+        } else {
+            0
+        };
         let cursor = (start + text.chars().count()).min(end.saturating_sub(1).max(start));
         Some(Prediction {
             row: view.row,
             column: view.left + view.column,
             cover,
             text,
+            clear,
             cursor_column: view.left + cursor,
             underline: self.speed.underline || self.overdue,
         })
+    }
+
+    /// Start over after a break. Text still pending was never shown.
+    fn end_run(&mut self) {
+        if !self.pending.is_empty() {
+            self.distrust_panes();
+        }
+        self.forget_run();
     }
 
     /// Start over. The echo of the text typed so far may still arrive.
@@ -505,10 +733,8 @@ impl Predictor {
 
     fn reset_run(&mut self) {
         self.base.clear();
-        self.proven = false;
+        self.drop_proof();
         self.middle = false;
-        self.anchor = None;
-        self.matched = false;
         self.arrived.clear();
     }
 
@@ -556,9 +782,9 @@ impl Predictor {
             .drain(..)
             .chain(self.pending.drain(..handled));
         self.stale.extend(edits.map(|edit| edit.change));
+        self.distrust_panes();
         self.base.clear();
-        self.proven = false;
-        self.anchor = None;
+        self.drop_proof();
         self.restart_after_empty();
     }
 
@@ -608,15 +834,19 @@ impl Predictor {
         match self.find(view, handled..=self.pending.len()) {
             Found::State(state) => {
                 self.middle |= before.is_some_and(|before| view.pushed_text_since(before));
+                self.confirm_composer(&state.text, view);
                 self.measure(state.edits, now);
                 self.show(state.text, state.edits);
                 self.anchor = Some(state.anchor);
                 self.matched = true;
             },
-            Found::Unclear => self.anchor = None,
+            Found::Unclear => {
+                self.anchor = None;
+                self.drop_unconfirmed_composer();
+            },
             // Without the anchor, the next frame would no longer see that the blanks fit.
-            Found::BlanksOrWrap => {},
-            Found::Nothing if handled == 0 => {},
+            Found::BlanksOrWrap => self.drop_unconfirmed_composer(),
+            Found::Nothing if handled == 0 => self.drop_unconfirmed_composer(),
             Found::Nothing => {
                 // The program ignored handled edits if it still shows the text before them.
                 let earlier = self.find(view, 0..=handled - 1);
@@ -629,14 +859,36 @@ impl Predictor {
                         .drain(..)
                         .chain(self.pending.drain(..ignored));
                     self.stale.extend(edits.map(|edit| edit.change));
-                    self.proven = false;
-                    self.anchor = None;
+                    self.distrust_panes();
+                    self.drop_proof();
                     self.restart_after_empty();
                 } else {
+                    self.drop_unconfirmed_composer();
                     self.forget_handled();
                 }
             },
         }
+    }
+
+    /// A composer was idle or is gone. Whatever took its place has to echo the text first.
+    fn drop_unconfirmed_composer(&mut self) {
+        if self.composer.is_some() && self.base.is_empty() {
+            self.drop_proof();
+        }
+    }
+
+    /// The first frame with visible text of a composer run proves what an echo does elsewhere.
+    fn confirm_composer(&mut self, text: &[char], view: &View) {
+        let Some(run) = &mut self.composer else {
+            return;
+        };
+        if run.confirmed || text.iter().all(|typed| *typed == ' ') {
+            return;
+        }
+        run.confirmed = true;
+        self.clear_stale();
+        self.settled.clear();
+        self.prove_pane(view.pane);
     }
 
     /// Check whether the cursor moved past characters typed since the last break.
@@ -730,14 +982,26 @@ impl Predictor {
         self.matched = true;
         // Programs echo in order, so nothing older can still arrive. `stale` starts afresh, and
         // what arrived so far cannot tell its future entries from new text.
-        self.stale.clear();
+        self.clear_stale();
         self.arrived.clear();
+        self.prove_pane(view.pane);
         // The part of the text that does not stand here is gone from `base`.
         self.restart_after_empty();
     }
 
     /// Find the only text that fits the frame, among those with a number of edits in `edits`.
     fn find(&self, view: &View, edits: std::ops::RangeInclusive<usize>) -> Found {
+        if self
+            .composer
+            .is_some_and(|run| view.empty_composer && view.pane == run.pane)
+            && let Some(edits) = self.first_empty(edits.clone())
+        {
+            return Found::State(State {
+                text: Vec::new(),
+                edits,
+                anchor: COMPOSER_START,
+            });
+        }
         let margin = view.cells.len().saturating_sub(WRAP_MARGIN);
         let mut by_column = Best::default();
         let mut by_wrap = Best::default();
@@ -842,6 +1106,17 @@ impl Predictor {
         }
     }
 
+    /// The fewest pending edits, among those in `edits`, that leave no text.
+    fn first_empty(&self, edits: std::ops::RangeInclusive<usize>) -> Option<usize> {
+        let mut text = self.base.clone();
+        (0..=*edits.end()).find(|count| {
+            if let Some(edit) = count.checked_sub(1).and_then(|at| self.pending.get(at)) {
+                edit.change.apply(&mut text);
+            }
+            text.is_empty() && edits.contains(count)
+        })
+    }
+
     fn final_text(&self) -> Vec<char> {
         let mut text = self.base.clone();
         for edit in &self.pending {
@@ -859,6 +1134,8 @@ impl Predictor {
                 column: cells.len(),
                 cells,
                 left: columns.start,
+                pane: None,
+                empty_composer: false,
             };
             view.fits_anchor(&text, self.anchor).is_some()
                 || view.fits_wrap(&text, self.joined, true).is_some()
@@ -880,6 +1157,52 @@ fn change(key: &KeyWithModifier) -> Option<Change> {
             (character.width() == Some(1)).then(|| Change::Type(fold(character)))
         },
         _ => None,
+    }
+}
+
+/// Whether the message is pointer motion without a button or wheel. It can still move the focus,
+/// with `focus_follows_mouse`.
+fn is_motion(message: &ClientToServerMsg) -> bool {
+    let event = match message {
+        ClientToServerMsg::PaneMouse(mouse) => &mouse.event,
+        ClientToServerMsg::Action {
+            action: Action::MouseEvent { event },
+            ..
+        } => event,
+        _ => return false,
+    };
+    let MouseEvent {
+        event_type: MouseEventType::Motion,
+        left: false,
+        right: false,
+        middle: false,
+        wheel_up: false,
+        wheel_down: false,
+        wheel_left: false,
+        wheel_right: false,
+        ..
+    } = event
+    else {
+        return false;
+    };
+    true
+}
+
+/// Whether input can make later letters go elsewhere, for example to one of Yinz's modes, a menu or
+/// another pane. The window cannot know what a key or click does, so this lists what cannot.
+fn can_redirect(message: &ClientToServerMsg) -> bool {
+    match message {
+        ClientToServerMsg::Key { key, .. } => {
+            let enter = key.bare_key == BareKey::Enter
+                && key
+                    .key_modifiers
+                    .iter()
+                    .all(|modifier| *modifier == KeyModifier::Shift);
+            !enter && change(key).is_none()
+        },
+        ClientToServerMsg::PaneMouse(_) | ClientToServerMsg::Action { .. } => !is_motion(message),
+        // Text and pastes only have to show up first. Other messages are no input.
+        _ => false,
     }
 }
 
@@ -940,6 +1263,10 @@ struct View {
     cells: Vec<Cell>,
     /// The pane's first column on the screen.
     left: usize,
+    /// The server's number for the pane, if the frame had one.
+    pane: Option<u64>,
+    /// The cursor stands in an empty composer.
+    empty_composer: bool,
 }
 
 impl View {
@@ -1065,7 +1392,8 @@ impl View {
 
     /// Whether the text right of the old cursor moved along with the cursor.
     fn pushed_text_since(&self, before: &View) -> bool {
-        if !self.advanced_from(before) {
+        // The first character replaces a placeholder and does not push it.
+        if !self.advanced_from(before) || before.empty_composer {
             return false;
         }
         let distance = self.column - before.column;
@@ -1188,6 +1516,12 @@ impl Speed {
     }
 }
 
+#[cfg(test)]
+#[path = "unit/prediction_composer_props.rs"]
+mod composer_props;
+#[cfg(test)]
+#[path = "unit/prediction_composer_tests.rs"]
+mod composer_tests;
 #[cfg(test)]
 #[path = "unit/prediction_props.rs"]
 mod props;

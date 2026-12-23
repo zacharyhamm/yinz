@@ -8,6 +8,7 @@ pub struct Preedit {
     text: String,
     cursor: Option<(usize, usize)>,
     cover: usize,
+    clear: usize,
     style: PreeditStyle,
 }
 
@@ -41,6 +42,7 @@ impl Preedit {
             text: prediction.text.clone(),
             cursor: Some((end, end)),
             cover: prediction.cover,
+            clear: prediction.clear,
             style: PreeditStyle::Predicted {
                 underline: prediction.underline,
             },
@@ -51,6 +53,12 @@ impl Preedit {
     /// those it does not reach become blank.
     pub fn cover(&self) -> usize {
         self.cover
+    }
+
+    /// How many cells from the cursor on lose what they show. Those that the text does not reach
+    /// become blank. Always 0 for text of an input method.
+    pub fn clear(&self) -> usize {
+        self.clear
     }
 
     pub fn style(&self) -> PreeditStyle {

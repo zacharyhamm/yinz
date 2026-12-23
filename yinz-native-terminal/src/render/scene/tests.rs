@@ -1024,6 +1024,7 @@ fn predicted(state: &TerminalState, cover: usize, text: &str, underline: bool) -
         column,
         cover,
         text: text.into(),
+        clear: 0,
         cursor_column: column - cover + text.chars().count(),
         underline,
     })
@@ -1068,6 +1069,49 @@ fn predicted_text_covers_cells_and_blanks_the_rest() {
                 cursor,
                 "{cover} {text:?}"
             );
+        });
+    }
+}
+
+/// The first character replaces the whole placeholder, as the program does.
+#[test]
+fn predicted_text_blanks_a_placeholder() {
+    let bg = WireColor::Rgb(4, 5, 6).pack();
+    let state = Painter::state(1, 12, |painter| {
+        painter.styled(0, 0, "> hint", |cell| {
+            cell.bg = bg;
+            if !matches!(cell.character(), '>' | ' ') {
+                cell.attrs |= ATTR_DIM;
+            }
+        });
+        // Another pane, behind the end of this one.
+        painter.text(0, 8, "next");
+        painter.cursor(0, 2, CursorShape::Block);
+    });
+    for (text, clear, row) in [
+        ("a", 4, "> a     next"),
+        ("abcdef", 4, "> abcdefnext"),
+        ("a", 1, "> aint  next"),
+        // More than the row has.
+        ("a", 40, "> a         "),
+    ] {
+        let (row_index, column) = state.cursor_position();
+        let preedit = Preedit::predicted(&crate::input::prediction::Prediction {
+            row: row_index,
+            column,
+            cover: 0,
+            text: text.into(),
+            clear,
+            cursor_column: column + text.len(),
+            underline: false,
+        });
+        with_context(&state, &preedit, |context| {
+            assert_eq!(context.text_rows(), [row], "{text:?} {clear}");
+            assert_eq!(context.cursor_trail_state().0.col, column + text.len());
+            for column in 2..2 + text.len().max(clear).min(10) {
+                let cell = context.drawn_cell(0, column);
+                assert_eq!((cell.bg, cell.attrs & ATTR_DIM), (bg, 0), "{column}");
+            }
         });
     }
 }

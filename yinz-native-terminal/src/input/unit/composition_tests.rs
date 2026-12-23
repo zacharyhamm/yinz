@@ -222,6 +222,7 @@ fn a_prediction_puts_the_cursor_where_its_text_says() {
         column: 8,
         cover,
         text: text.into(),
+        clear: 0,
         cursor_column,
         underline: true,
     };
@@ -237,7 +238,13 @@ fn a_prediction_puts_the_cursor_where_its_text_says() {
         assert_eq!(preedit.cursor_column(), Some(cursor), "{text:?}");
         assert_eq!(preedit.style(), PreeditStyle::Predicted { underline: true });
     }
+    let replacing = Prediction {
+        clear: 12,
+        ..prediction(0, "ls", 10)
+    };
+    assert_eq!(Preedit::predicted(&replacing).clear(), 12);
     assert_eq!(preedit_of("ni").cover(), 0);
+    assert_eq!(preedit_of("ni").clear(), 0);
     assert_eq!(preedit_of("ni").style(), PreeditStyle::Composition);
 }
 

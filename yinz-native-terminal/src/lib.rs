@@ -14,6 +14,7 @@ pub mod input {
     pub(crate) mod clipboard_helper;
     #[cfg(target_os = "linux")]
     pub(crate) mod clipboard_publisher;
+    pub mod composer;
     pub mod composition;
     pub mod keyboard;
     pub mod links;

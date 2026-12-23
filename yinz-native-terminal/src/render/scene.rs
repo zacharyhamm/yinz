@@ -899,7 +899,8 @@ impl PreeditOverlay {
             link: LINK_NONE,
             ..base
         };
-        while cells.len() < preedit.cover() {
+        let blanked = (preedit.cover() + preedit.clear()).min(size.cols - start);
+        while cells.len() < blanked {
             cells.push((blank, Occupancy::Single, None));
         }
         if cells.is_empty() {

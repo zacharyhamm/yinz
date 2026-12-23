@@ -1,0 +1,445 @@
+{
+ "provider": "claude",
+ "interface": "inline",
+ "version": "2.1.357",
+ "rows": 20,
+ "cols": 60,
+ "chunks": [
+  {
+   "key": "start",
+   "output": "\u001b7\u001b[r\u001b8\u001b[?25h\u001b[?25l\u001b[?2004h\u001b[?2031h\u001b[?1004h\u001b]0;Claude Code\u0007\u001b[2G\u001b[38;5;174m\u2590\u001b[48;5;16m\u259b\u2588\u2588\u2588\u259b\u2588\u001b[12G\u001b[0;1mClaude Code \u001b[0;38;5;248mv2.1.357\u001b[m\r\r\n\u001b[38;5;174m\u259d\u259c\u001b[48;5;16m\u2588\u2588\u2588\u2588\u2588\u001b[49m\u2588\u2580  \u001b[38;5;248mOpus 5.6 with high effort \u00b7 Claude Plan \u001b[m\r\r\n \u001b[38;5;174m\u259d\u259d  \u001b[6G \u259d\u259d  \u001b[11G \u001b[38;5;248m/\u2026xxxxxxxxxxxxxxxxxxxxxxxxxx/project\u001b[m\r\r\n\r\n\u001b[38;5;220m\u26a0 \u001b[3GSafe mode: all customizations are off (CLAUDE.md, skills,\u001b[m\r\r\n  \u001b[38;5;220mplugins, hooks, MCP, agents, and more)\u001b[m\r\r\n  \u001b[38;5;248mRestart without --safe-mode to turn customizations back on\u001b[m\r\r\n\r\n\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[m\r\r\n\u276f\u00a0\u001b[2mTry \"fix lint errors\"\u001b[m\r\r\n\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[m\r\r\n  \u001b[38;5;220m\u23f5\u23f5 auto mode on\u001b[m\r\r\n\u001b[3G\u001b[3A\u001b[?25h\u001b]11;?\u0007\u001b[c\u001b]0;\u2733 Claude Code\u0007\u001b[3B\u001b[19G\u001b[A\u001b[38;5;248m(shift+tab to cycle) \u00b7 \u001b[42G\u2190 \u001b[44Gfor agents\u001b[m\u001b[3G\u001b[2A\u001b[?25h\u001b[>0q\u001b[?u\u001b]7501;?\u0007\u001b[c\u001b[c\r\u001b[2K\u001b[8m\u001b[16G \u2500\u001b[6n\u001b[16G e\u0301\u001b[6n\u001b[16G \u2764\ufe0f\u001b[6n\u001b[16G 1\ufe0f\u20e3\u001b[6n\u001b[16G \ud83c\uddef\ud83c\uddf5\u001b[6n\u001b[16G \ud83d\udc69\ud83c\udffd\u200d\u2764\ufe0f\u200d\ud83d\udc8b\u200d\ud83d\udc68\ud83c\udfff\u001b[6n\u001b[16G \ud83e\udd71\u001b[6n\u001b[16G \ud83e\udee0\u001b[6n\u001b[16G \ud83e\ude77\u001b[6n\u001b[16G \ud83e\udee9\u001b[6n\u001b[16G \ud83e\udeea\u001b[6n\u001b[16G \u2500\u001b[2b\u001b[6n\u001b[16G \u001b[6n\u001b[c\u001b[m\r\u001b[2K\u001b[3B\r\u001b[3A\u276f\u00a0\u001b[2mTry \"fix lint errors\"\u001b[m\u001b[K\r\r\n\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\r\n  \u001b[38;5;220m\u23f5\u23f5 auto mode on \u001b[38;5;248m(shift+tab to cycle) \u00b7 \u2190 for agents\u001b[m\u001b[K\r\r\n\u001b[K\u001b[3G\u001b[3A\u001b[?25h\u001b[3B\r\u001b[K  \u001b[38;5;220mxxx'xx xxxx xx% xx xxxx xxxxxx xxxxx \u00b7 \u001b[42Gxxxxxx xxx xx, x\u2026\u001b[m\r\r\n\u001b[3G\u001b[4A\u001b[?25h"
+  },
+  {
+   "key": "h",
+   "output": "\u001b[4B\u001b[3G\u001b[4Ah\u001b[K\u001b[39G\u001b[2B\u001b[K\u001b[4G\u001b[2A\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[4B\u001b[3G\u001b[4A\u001b[2mTry \"fix lint errors\"\u001b[40G\u001b[2B\u001b[0;38;5;248m\u00b7 \u001b[42G\u2190 \u001b[44Gfor agents\u001b[m\u001b[3G\u001b[2A\u001b[?25h"
+  },
+  {
+   "key": "!",
+   "output": "\u001b[4B\r\u001b[5A\u001b[38;5;211m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\r\n!\u00a0\r\r\n\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\r\n  ! for shell mode\u001b[m\u001b[K\u001b[3G\u001b[2A\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[4B\r\u001b[5A\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\r\n\u001b[m\u276f\u00a0\r\r\n\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\r\n  \u001b[38;5;220m\u23f5\u23f5 auto mode on \u001b[38;5;248m(shift+tab to cycle) \u00b7 \u2190 for agents\u001b[m\u001b[3G\u001b[2A\u001b[?25h"
+  },
+  {
+   "key": "?",
+   "output": "\u001b[4B\r\u001b[K\u001b[2A  \u001b[38;5;248m! for shell     esc twice to clear     ctrl+shift+_ to\r\r\n  mode            input                  undo\u001b[m\u001b[K\r\r\n  \u001b[38;5;248m/ for commands  shift+tab to cycle\u001b[42Gctrl+z to suspend\u001b[m\r\r\n  \u001b[38;5;248m@ for file\u001b[19Gmodes\u001b[42Gctrl+v to paste\u001b[m\r\r\n  \u001b[38;5;248mpaths\u001b[19Gshift+\u2191/\u2193 to change  \u001b[40G  images\u001b[m\r\r\n  \u001b[38;5;248m/btw for side   effort\u001b[42Galt+p to switch\u001b[m\r\r\n  \u001b[38;5;248mquestion\u001b[19Gctrl+o to see full\u001b[42Gmodel\u001b[m\r\r\n\u001b[19G\u001b[38;5;248mtranscript\u001b[42Gctrl+s to stash\u001b[m\r\r\n\u001b[19G\u001b[38;5;248mctrl+t to toggle\u001b[42Gprompt\u001b[m\r\r\n\u001b[19G\u001b[38;5;248mtasks\u001b[42Gctrl+g to edit in\u001b[m\r\r\n\u001b[19G\u001b[38;5;248mbackslash (\\) then\u001b[42G$EDITOR\u001b[m\r\r\n\u001b[19G\u001b[38;5;248menter to add a line    /keybindings to\u001b[m\r\r\n\u001b[42G\u001b[38;5;248mcustomize\u001b[m\r\r\n\u001b[3G\u001b[15A\u001b[?25h"
+  },
+  {
+   "key": "Escape",
+   "output": "\u001b[?25l\u001b[H\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[H \u001b[38;5;174m\u2590\u001b[48;5;16m\u259b\u2588\u2588\u2588\u259b\u2588\u001b[12G\u001b[0;1mClaude Code \u001b[0;38;5;248mv2.1.357\u001b[m\r\r\n\u001b[38;5;174m\u259d\u259c\u001b[48;5;16m\u2588\u2588\u2588\u2588\u2588\u001b[49m\u2588\u2580  \u001b[38;5;248mOpus 5.6 with high effort \u00b7 Claude Plan \u001b[m\r\r\n \u001b[38;5;174m\u259d\u259d  \u001b[6G \u259d\u259d  \u001b[11G \u001b[38;5;248m/\u2026xxxxxxxxxxxxxxxxxxxxxxxxxx/project\u001b[m\r\r\n\r\n\u001b[38;5;220m\u26a0 \u001b[3GSafe mode: all customizations are off (CLAUDE.md, skills,\u001b[m\r\r\n  \u001b[38;5;220mplugins, hooks, MCP, agents, and more)\u001b[m\r\r\n  \u001b[38;5;248mRestart without --safe-mode to turn customizations back on\u001b[m\r\r\n\r\n\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[m\r\r\n\u276f\u00a0\u001b[2mTry \"fix lint errors\"\u001b[m\r\r\n\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[m\r\r\n  \u001b[38;5;220m\u23f5\u23f5 auto mode on \u001b[38;5;248m(shift+tab to cycle) \u00b7 \u2190 for agents\u001b[m\r\r\n  \u001b[38;5;220mxxx'xx xxxx xx% xx xxxx xxxxxx xxxxx \u00b7 \u001b[42Gxxxxxx xxx xx, x\u2026\u001b[m\r\r\n\u001b[3G\u001b[4A\u001b[?25h"
+  },
+  {
+   "key": "/",
+   "output": "\u001b[4B\r\u001b[K\u001b[3G\u001b[4A/\u001b[K\r\r\n\r\n  \u001b[38;5;153m\u276f \u001b[5G/code-review            Review the current diff or a\r\r\n                            PR for bugs\u001b[m\u001b[K\r\r\n    \u001b[38;5;248m/workflow-authoring\u001b[29GLoad the reference for writin\u2026\u001b[m\r\r\n    \u001b[38;5;248m/run\u001b[29GLaunch this project\u2019s \u001b[51Gapp to \u2026\u001b[m\r\r\n    \u001b[38;5;248m/doctor\u001b[29GHealth-check your setup and f\u2026\u001b[m\r\r\n    \u001b[38;5;248m/claude-api\u001b[29GBuild and debug apps that use\u2026\u001b[m\r\r\n    \u001b[38;5;248m/access\u001b[29GView the verification program\u2026\u001b[m\r\r\n    \u001b[38;5;248m/add-dir\u001b[29GAdd a working directory\u001b[m\r\r\n    \u001b[38;5;248m/advisor\u001b[29GLet Claude consult a stronger\u2026\u001b[m\r\r\n    \u001b[38;5;248m\u2193 \u001b[7G108 more\u001b[m\r\r\n\u001b[4G\u001b[12A\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?25l\u001b[H\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[2K\u001b[1B\u001b[H \u001b[38;5;174m\u2590\u001b[48;5;16m\u259b\u2588\u2588\u2588\u259b\u2588\u001b[12G\u001b[0;1mClaude Code \u001b[0;38;5;248mv2.1.357\u001b[m\r\r\n\u001b[38;5;174m\u259d\u259c\u001b[48;5;16m\u2588\u2588\u2588\u2588\u2588\u001b[49m\u2588\u2580  \u001b[38;5;248mOpus 5.6 with high effort \u00b7 Claude Plan \u001b[m\r\r\n \u001b[38;5;174m\u259d\u259d  \u001b[6G \u259d\u259d  \u001b[11G \u001b[38;5;248m/\u2026xxxxxxxxxxxxxxxxxxxxxxxxxx/project\u001b[m\r\r\n\r\n\u001b[38;5;220m\u26a0 \u001b[3GSafe mode: all customizations are off (CLAUDE.md, skills,\u001b[m\r\r\n  \u001b[38;5;220mplugins, hooks, MCP, agents, and more)\u001b[m\r\r\n  \u001b[38;5;248mRestart without --safe-mode to turn customizations back on\u001b[m\r\r\n\r\n\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[m\r\r\n\u276f\u00a0\u001b[2mTry \"fix lint errors\"\u001b[m\r\r\n\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[m\r\r\n  \u001b[38;5;220m\u23f5\u23f5 auto mode on \u001b[38;5;248m(shift+tab to cycle) \u00b7 \u2190 for agents\u001b[m\r\r\n  \u001b[38;5;220mxxx'xx xxxx xx% xx xxxx xxxxxx xxxxx \u00b7 \u001b[42Gxxxxxx xxx xx, x\u2026\u001b[m\r\r\n\u001b[3G\u001b[4A\u001b[?25h"
+  },
+  {
+   "key": "p",
+   "output": "\u001b[4B\u001b[3G\u001b[4Ap\u001b[K\u001b[39G\u001b[2B\u001b[K\u001b[4G\u001b[2A\u001b[?25h"
+  },
+  {
+   "key": "l",
+   "output": "\u001b[4B\u001b[4G\u001b[4Al\u001b[?25h"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[4B\u001b[5G\u001b[4Ae\u001b[?25h"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[4B\u001b[6G\u001b[4Aa\u001b[?25h"
+  },
+  {
+   "key": "s",
+   "output": "\u001b[4B\u001b[7G\u001b[4As\u001b[?25h"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[4B\u001b[8G\u001b[4Ae\u001b[?25h"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[10G"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[4B\u001b[10G\u001b[4Ae\u001b[?25h"
+  },
+  {
+   "key": "x",
+   "output": "\u001b[4B\u001b[11G\u001b[4Ax\u001b[?25h"
+  },
+  {
+   "key": "p",
+   "output": "\u001b[4B\u001b[12G\u001b[4Ap\u001b[?25h"
+  },
+  {
+   "key": "l",
+   "output": "\u001b[4B\u001b[13G\u001b[4Al\u001b[?25h"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[4B\u001b[14G\u001b[4Aa\u001b[?25h"
+  },
+  {
+   "key": "i",
+   "output": "\u001b[4B\u001b[15G\u001b[4Ai\u001b[?25h"
+  },
+  {
+   "key": "n",
+   "output": "\u001b[4B\u001b[16G\u001b[4An\u001b[?25h"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[18G"
+  },
+  {
+   "key": "h",
+   "output": "\u001b[4B\u001b[18G\u001b[4Ah\u001b[?25h"
+  },
+  {
+   "key": "o",
+   "output": "\u001b[4B\u001b[19G\u001b[4Ao\u001b[?25h\u001b[4B\r\u001b[K\u001b[A\u001b[K\u001b[20G\u001b[3A\u001b[?25h"
+  },
+  {
+   "key": "w",
+   "output": "\u001b[3B\u001b[20G\u001b[3Aw\u001b[?25h"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[22G"
+  },
+  {
+   "key": "t",
+   "output": "\u001b[3B\u001b[22G\u001b[3At\u001b[?25h"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[3B\u001b[23G\u001b[3Ae\u001b[?25h"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[3B\u001b[24G\u001b[3Ar\u001b[?25h"
+  },
+  {
+   "key": "m",
+   "output": "\u001b[3B\u001b[25G\u001b[3Am\u001b[?25h"
+  },
+  {
+   "key": "i",
+   "output": "\u001b[3B\u001b[26G\u001b[3Ai\u001b[?25h"
+  },
+  {
+   "key": "n",
+   "output": "\u001b[3B\u001b[27G\u001b[3An\u001b[?25h"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[3B\u001b[28G\u001b[3Aa\u001b[?25h"
+  },
+  {
+   "key": "l",
+   "output": "\u001b[3B\u001b[29G\u001b[3Al\u001b[?25h"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[31G"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[3B\u001b[31G\u001b[3Ae\u001b[?25h"
+  },
+  {
+   "key": "m",
+   "output": "\u001b[3B\u001b[32G\u001b[3Am\u001b[?25h"
+  },
+  {
+   "key": "u",
+   "output": "\u001b[3B\u001b[33G\u001b[3Au\u001b[?25h"
+  },
+  {
+   "key": "l",
+   "output": "\u001b[3B\u001b[34G\u001b[3Al\u001b[?25h"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[3B\u001b[35G\u001b[3Aa\u001b[?25h"
+  },
+  {
+   "key": "t",
+   "output": "\u001b[3B\u001b[36G\u001b[3At\u001b[?25h"
+  },
+  {
+   "key": "o",
+   "output": "\u001b[3B\u001b[37G\u001b[3Ao\u001b[?25h"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[3B\u001b[38G\u001b[3Ar\u001b[?25h"
+  },
+  {
+   "key": "s",
+   "output": "\u001b[3B\u001b[39G\u001b[3As\u001b[?25h"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[41G"
+  },
+  {
+   "key": "w",
+   "output": "\u001b[3B\u001b[41G\u001b[3Aw\u001b[?25h"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[3B\u001b[42G\u001b[3Ar\u001b[?25h"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[3B\u001b[43G\u001b[3Aa\u001b[?25h"
+  },
+  {
+   "key": "p",
+   "output": "\u001b[3B\u001b[44G\u001b[3Ap\u001b[?25h"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[46G"
+  },
+  {
+   "key": "l",
+   "output": "\u001b[3B\u001b[46G\u001b[3Al\u001b[?25h"
+  },
+  {
+   "key": "o",
+   "output": "\u001b[3B\u001b[47G\u001b[3Ao\u001b[?25h"
+  },
+  {
+   "key": "n",
+   "output": "\u001b[3B\u001b[48G\u001b[3An\u001b[?25h"
+  },
+  {
+   "key": "g",
+   "output": "\u001b[3B\u001b[49G\u001b[3Ag\u001b[?25h"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[51G"
+  },
+  {
+   "key": "w",
+   "output": "\u001b[3B\u001b[51G\u001b[3Aw\u001b[?25h"
+  },
+  {
+   "key": "o",
+   "output": "\u001b[3B\u001b[52G\u001b[3Ao\u001b[?25h"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[3B\u001b[53G\u001b[3Ar\u001b[?25h"
+  },
+  {
+   "key": "d",
+   "output": "\u001b[3B\u001b[54G\u001b[3Ad\u001b[?25h"
+  },
+  {
+   "key": "s",
+   "output": "\u001b[3B\u001b[55G\u001b[3As\u001b[?25h"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[57G"
+  },
+  {
+   "key": "n",
+   "output": "\u001b[3B\u001b[57G\u001b[3An\u001b[?25h"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[3B\u001b[58G\u001b[3Ae\u001b[?25h"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[3B\r\u001b[K\u001b[56G\u001b[3A\u001b[K\r\r\n  nea\u001b[K\r\r\n\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\r\n  \u001b[38;5;220m\u23f5\u23f5 auto mode on \u001b[38;5;248m(shift+tab to cycle)\u001b[m\r\r\n\u001b[6G\u001b[3A\u001b[?25h"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[3B\u001b[6G\u001b[3Ar\u001b[?25h"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[8G"
+  },
+  {
+   "key": "t",
+   "output": "\u001b[3B\u001b[8G\u001b[3At\u001b[?25h"
+  },
+  {
+   "key": "h",
+   "output": "\u001b[3B\u001b[9G\u001b[3Ah\u001b[?25h"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[3B\u001b[10G\u001b[3Ae\u001b[?25h"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[12G"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[3B\u001b[12G\u001b[3Ae\u001b[?25h"
+  },
+  {
+   "key": "d",
+   "output": "\u001b[3B\u001b[13G\u001b[3Ad\u001b[?25h"
+  },
+  {
+   "key": "g",
+   "output": "\u001b[3B\u001b[14G\u001b[3Ag\u001b[?25h"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[3B\u001b[15G\u001b[3Ae\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[15G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[14G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[13G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[11G\u001b[3A\u001b[K\u001b[12G\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[11G"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[10G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[9G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[7G\u001b[3A\u001b[K\u001b[8G\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[7G"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[6G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\r\u001b[K\u001b[57G\u001b[4Ane\r\r\n\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\r\n  \u001b[38;5;220m\u23f5\u23f5 auto mode on \u001b[38;5;248m(shift+tab to cycle)\u001b[m\u001b[K\r\r\n\u001b[K\u001b[59G\u001b[3A\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[58G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Newline",
+   "output": "\u001b[3B\r\u001b[K\u001b[2A\u001b[K\r\r\n\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\r\n  \u001b[38;5;220m\u23f5\u23f5 auto mode on \u001b[38;5;248m(shift+tab to cycle)\u001b[m\r\r\n\u001b[3G\u001b[3A\u001b[?25h"
+  },
+  {
+   "key": "t",
+   "output": "\u001b[3B\r\u001b[3A  t\u001b[?25h"
+  },
+  {
+   "key": "h",
+   "output": "\u001b[3B\r\u001b[3A  th\u001b[?25h"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[3B\r\u001b[3A  the\u001b[?25h"
+  },
+  {
+   "key": "n",
+   "output": "\u001b[3B\u001b[6G\u001b[3An\u001b[?25h"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[8G"
+  },
+  {
+   "key": "m",
+   "output": "\u001b[3B\u001b[8G\u001b[3Am\u001b[?25h"
+  },
+  {
+   "key": "o",
+   "output": "\u001b[3B\u001b[9G\u001b[3Ao\u001b[?25h"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[3B\u001b[10G\u001b[3Ar\u001b[?25h"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[3B\u001b[11G\u001b[3Ae\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[11G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[10G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[9G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[7G\u001b[3A\u001b[K\u001b[8G\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[7G"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[6G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[5G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[4G\u001b[3A\u001b[K\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\r\u001b[3A\u001b[K\u001b[3G\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\r\u001b[K\u001b[3A\u001b[38;5;244m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\r\n  \u001b[38;5;220m\u23f5\u23f5 auto mode on \u001b[38;5;248m(shift+tab to cycle)\u001b[m\u001b[K\r\r\n\u001b[K\u001b[58G\u001b[3A\u001b[?25h"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[3B\u001b[56G\u001b[3A\u001b[K\u001b[57G\u001b[?25h"
+  }
+ ]
+}

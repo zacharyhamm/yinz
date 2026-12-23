@@ -235,7 +235,11 @@ impl Session {
         });
         self.predictor.frame(
             self.state.screen(),
-            0..self.cols,
+            &PaneRow {
+                columns: 0..self.cols,
+                row_above: false,
+                pane: None,
+            },
             Some(self.handled as u64),
             self.now,
         );

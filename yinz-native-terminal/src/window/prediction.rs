@@ -3,9 +3,9 @@
 //! needs, so any other window never has the state here.
 use super::*;
 use crate::emulation::pane_surface::PaneSurface;
+use crate::input::composer::PaneRow;
 use crate::input::prediction::{Prediction, Predictor};
 use crate::render::scene::HeldOut;
-use std::ops::Range;
 
 /// The predictions of one connection.
 pub(super) struct ConnectionPrediction {
@@ -84,16 +84,23 @@ impl App {
         };
         let surface = self.cursor_surface();
         active.surface = surface.map(PaneSurface::id);
-        let (screen, columns) = match surface {
+        let (screen, pane_row) = match surface {
             Some(surface) => {
                 let state = surface.state();
-                (state.screen(), 0..state.size().cols)
+                // The surface holds nothing but the pane's content. Its number is the one the
+                // pane has in the window's grid.
+                let pane_row = PaneRow {
+                    columns: 0..state.size().cols,
+                    row_above: state.cursor_position().0 > 0,
+                    pane: Some(surface.token()).filter(|token| *token != 0),
+                };
+                (state.screen(), pane_row)
             },
-            None => (self.state.screen(), self.cursor_columns()),
+            None => (self.state.screen(), self.cursor_pane_row()),
         };
         active
             .predictor
-            .frame(screen, columns, handled, received_at);
+            .frame(screen, &pane_row, handled, received_at);
     }
 
     /// The active connection's prediction, whether or not the window can draw it now.
@@ -128,34 +135,50 @@ impl App {
             .is_some()
     }
 
-    /// The columns around the cursor that show the content of its pane. Empty if the cursor is on
-    /// no pane's content.
-    fn cursor_columns(&self) -> Range<usize> {
+    /// The content around the cursor that belongs to its pane. Its columns are empty if the cursor
+    /// is on no pane's content.
+    fn cursor_pane_row(&self) -> PaneRow {
         let (row, column) = self.state.cursor_position();
         let geometry = self.state.geometry();
+        let unknown = |columns| PaneRow {
+            columns,
+            row_above: false,
+            pane: None,
+        };
         if geometry.panes.is_empty() {
-            return 0..self.state.size().cols;
+            return unknown(0..self.state.size().cols);
         }
         let topmost = u16::try_from(column)
             .ok()
             .zip(u16::try_from(row).ok())
             .and_then(|(x, y)| geometry.panes.iter().rposition(|pane| pane.contains(x, y)));
-        let Some(pane) = topmost.and_then(|index| HeldOut::of(geometry, index)) else {
-            return 0..0;
+        let Some((index, held)) =
+            topmost.and_then(|index| Some((index, HeldOut::of(geometry, index)?)))
+        else {
+            return unknown(0..0);
         };
-        if !pane.holds(row, column) {
-            return 0..0;
+        if !held.holds(row, column) {
+            return unknown(0..0);
         }
-        let end = pane.content.x + pane.content.cols;
-        let start = (pane.content.x..column)
+        let end = held.content.x + held.content.cols;
+        let start = (held.content.x..column)
             .rev()
-            .take_while(|column| pane.holds(row, *column))
+            .take_while(|column| held.holds(row, *column))
             .last()
             .unwrap_or(column);
         let end = (column..end)
-            .find(|column| !pane.holds(row, *column))
+            .find(|column| !held.holds(row, *column))
             .unwrap_or(end);
-        start..end
+        // The record has one entry for each pane of the geometry. A popup has the number 0.
+        let grids = self.state.pane_grids.as_ref();
+        PaneRow {
+            columns: start..end,
+            row_above: row > 0 && (start..end).all(|column| held.holds(row - 1, column)),
+            pane: grids
+                .and_then(|grids| grids.panes.get(index))
+                .map(|grid| grid.token)
+                .filter(|token| *token != 0),
+        }
     }
 
     /// The prediction to draw. There is none while the window refuses input, or unless the cursor

@@ -37,6 +37,8 @@ struct Remote {
     peer: IpcReceiverWithContext<ClientToServerMsg>,
     seq: u64,
     panes: Vec<PaneRect>,
+    /// The numbers of `panes`, if frames carry them.
+    grids: Option<PaneGrids>,
     /// How long after the newest input each frame arrives.
     latency: Duration,
 }
@@ -64,6 +66,7 @@ impl Remote {
                 rows: ROWS,
                 ..Default::default()
             }],
+            grids: None,
             latency: SLOW,
         };
         let mut offer = remote.offer();
@@ -103,6 +106,10 @@ impl Remote {
         builder.push_geometry(&GeometryRecord {
             panes: self.panes.clone(),
         });
+        if let Some(grids) = &mut self.grids {
+            grids.metrics.epoch = self.seq;
+            builder.push_pane_grids(grids);
+        }
         builder
     }
 
@@ -115,6 +122,50 @@ impl Remote {
         self.app
             .handle_frame(&builder.finish(), || received)
             .unwrap();
+    }
+
+    /// Frames number the panes from now on.
+    fn number_panes(&mut self, tokens: &[u64]) {
+        let session::Handshake::Selected(agreement, _) = &self.app.handshake else {
+            unreachable!()
+        };
+        self.app.state.negotiate(agreement.clone(), None);
+        self.grids = Some(PaneGrids {
+            metrics: PaneMetrics {
+                epoch: 1,
+                revision: 1,
+                ..self.app.measured_metrics()
+            },
+            panes: tokens
+                .iter()
+                .map(|token| PaneGrid {
+                    token: *token,
+                    ..Default::default()
+                })
+                .collect(),
+        });
+    }
+
+    /// Show Claude's composer with `text` or its placeholder in `cols` columns, with the rule at
+    /// (`row`, `col`).
+    fn composer(&mut self, (row, col): (u16, u16), cols: u16, text: &str, handled: u64) {
+        let mut builder = self.build();
+        let rule = "─".repeat(cols.into());
+        builder.push_row(row, col, &cells(&rule, |_| {}));
+        let mut line = cells("❯\u{a0}", |_| {});
+        line.extend(match text {
+            "" => cells("Try it", |cell| cell.attrs |= ATTR_DIM),
+            text => cells(text, |_| {}),
+        });
+        line.resize(cols.into(), WireCell::BLANK);
+        builder.push_row(row + 1, col, &line);
+        builder.set_cursor(CursorState {
+            x: col + 2 + text.chars().count() as u16,
+            y: row + 1,
+            visible: true,
+            ..Default::default()
+        });
+        self.apply(builder, handled);
     }
 
     /// Show `text` at (`row`, `col`) with the cursor behind it.
@@ -586,14 +637,42 @@ impl ScaledPane {
         self.remote.apply(builder, handled);
     }
 
+    /// Show Claude's composer from the pane's first row on.
+    fn composer(&mut self, text: &str, handled: u64) {
+        let grid = &mut self.grids.panes[0];
+        let (cols, rows) = (usize::from(grid.size.0), usize::from(grid.size.1));
+        grid.cells = vec![WireCell::BLANK; cols * rows];
+        grid.cells[..cols].copy_from_slice(&cells(&"─".repeat(cols), |_| {}));
+        let line = cells(&format!("❯\u{a0}{text}"), |_| {});
+        grid.cells[cols..cols + line.len()].copy_from_slice(&line);
+        grid.cursor = Some(CursorState {
+            x: line.len() as u16,
+            y: 1,
+            visible: true,
+            ..Default::default()
+        });
+        self.grids.metrics.epoch = self.remote.seq + 1;
+        let mut builder = self.remote.build();
+        builder.push_pane_grids(&self.grids);
+        self.remote.apply(builder, handled);
+    }
+
     fn row(&self) -> String {
+        self.drawn_row(0)
+    }
+
+    fn composer_row(&self) -> String {
+        self.drawn_row(1)
+    }
+
+    fn drawn_row(&self, row: usize) -> String {
         let app = &self.remote.app;
         let surface = app.cursor_surface().expect("the pane has the cursor");
         let shown = app.shown_preedit();
         let rows = app
             .drawn_context(surface.state(), shown.as_ref())
             .text_rows();
-        rows[0].trim_end().to_owned()
+        rows[row].trim_end().to_owned()
     }
 
     fn rebuilt(&mut self) -> Vec<usize> {
@@ -1060,4 +1139,228 @@ fn typed_keys_are_sent_once_and_at_once() {
         keys,
         [BareKey::Char('b'), BareKey::Char('b'), BareKey::Backspace]
     );
+}
+
+// Empty composers.
+
+/// The whole window is one pane with an empty composer.
+fn composer(setting: Option<bool>) -> Remote {
+    let mut remote = Remote::new(setting);
+    remote.composer((0, 0), COLS, "", 0);
+    remote.refresh();
+    remote
+}
+
+#[test]
+fn the_first_character_is_drawn_over_the_placeholder() {
+    let mut remote = composer(Some(true));
+    remote.draws(1, "❯\u{a0}Try it");
+    remote.key('h');
+    remote.redraws();
+    remote.draws(1, "❯\u{a0}h");
+    assert_eq!(remote.refresh(), [1]);
+    let shown = remote.app.shown_preedit().unwrap();
+    let context = remote.app.drawn_context(&remote.app.state, Some(&shown));
+    assert_eq!(context.cursor_trail_state().0.col, 3);
+    assert_eq!(context.drawn_cell(1, 2).attrs & ATTR_DIM, 0);
+    // The session's screen, the selection and the copy have the placeholder.
+    let screen = remote.app.state.screen();
+    assert_eq!(screen.cell(1, 2).character(), 'T');
+    remote.app.selection.start(&remote.app.state, 1, 2);
+    remote.app.selection.extend(1, 7);
+    assert_eq!(remote.app.selected_text().as_deref(), Some("Try it"));
+    remote.app.clear_selection();
+    remote.refresh();
+
+    remote.key('i');
+    remote.composer((0, 0), COLS, "h", 1);
+    remote.draws(1, "❯\u{a0}hi");
+    remote.composer((0, 0), COLS, "hi", 2);
+    remote.draws(1, "❯\u{a0}hi");
+    assert_eq!(remote.app.shown_preedit(), None);
+}
+
+#[test]
+fn an_empty_composer_predicts_nothing_with_the_setting_off() {
+    for setting in [None, Some(false)] {
+        let mut remote = composer(setting);
+        remote.key('h');
+        assert_eq!(remote.app.shown_preedit(), None);
+        remote.draws(1, "❯\u{a0}Try it");
+        assert!(remote.refresh().is_empty());
+    }
+}
+
+#[test]
+fn a_shell_prompt_with_claudes_character_waits_for_its_echo() {
+    let whole = PaneRect {
+        cols: COLS,
+        rows: ROWS,
+        ..Default::default()
+    };
+    // A separator as `pane_frame_style "none"` draws it: outside of both panes' content.
+    let separated = vec![
+        PaneRect {
+            rows: 2,
+            bottom: 1,
+            ..whole
+        },
+        PaneRect {
+            y: 2,
+            rows: 1,
+            ..whole
+        },
+    ];
+    // The bottom border of a floating pane that covers the row above the cursor.
+    let floating = vec![
+        whole,
+        PaneRect {
+            rows: 2,
+            top: 1,
+            bottom: 1,
+            flags: PANE_FLOATING | PANE_FRAMED,
+            ..whole
+        },
+    ];
+    for (panes, above) in [
+        (vec![whole], ""),
+        (separated, "─"),
+        (floating, "─"),
+        // A frame without panes does not say what the line belongs to.
+        (vec![], "─"),
+    ] {
+        let mut remote = Remote::new(Some(true));
+        remote.panes = panes.clone();
+        let mut builder = remote.build();
+        builder.push_row(1, 0, &cells(&above.repeat(COLS.into()), |_| {}));
+        builder.push_row(2, 0, &cells("❯ ", |_| {}));
+        builder.set_cursor(CursorState {
+            x: 2,
+            y: 2,
+            visible: true,
+            ..Default::default()
+        });
+        remote.apply(builder, 0);
+        remote.key('l');
+        assert_eq!(remote.app.shown_preedit(), None, "{panes:?}");
+        remote.text((2, 0), &cells("❯ l", |_| {}), 1);
+        remote.key('s');
+        remote.draws(2, "❯ ls");
+    }
+}
+
+#[test]
+fn a_composer_is_recognized_in_its_own_pane() {
+    let whole = PaneRect {
+        cols: COLS,
+        rows: ROWS,
+        ..Default::default()
+    };
+    // Below a separator, with the rule inside its content.
+    let lower = vec![
+        PaneRect {
+            rows: 1,
+            bottom: 1,
+            ..whole
+        },
+        PaneRect {
+            y: 1,
+            rows: 2,
+            ..whole
+        },
+    ];
+    let beside = vec![
+        PaneRect { cols: 10, ..whole },
+        PaneRect {
+            x: 10,
+            cols: COLS - 10,
+            left: 1,
+            ..whole
+        },
+    ];
+    for (panes, at, cols, drawn) in [
+        (lower, (1, 0), COLS, "❯\u{a0}h"),
+        (beside, (0, 11), COLS - 11, "           ❯\u{a0}h"),
+    ] {
+        let mut remote = Remote::new(Some(true));
+        remote.panes = panes;
+        remote.composer(at, cols, "", 0);
+        remote.key('h');
+        remote.draws(usize::from(at.0) + 1, drawn);
+    }
+}
+
+/// Text that a stalled program did not show blocks its pane until an echo, also after another pane
+/// proved itself.
+#[test]
+fn panes_are_told_apart_by_their_numbers() {
+    let left = PaneRect {
+        cols: 12,
+        rows: ROWS,
+        ..Default::default()
+    };
+    let right = PaneRect { x: 12, ..left };
+    // Popups have the number 0, and a frame can lack the record.
+    for (tokens, flags) in [(&[4, 9][..], 0), (&[0, 0], PANE_POPUP), (&[], 0)] {
+        let mut remote = Remote::open(Some(true), forwarded(), caps::PANE_GRIDS);
+        remote.panes = [left, right]
+            .map(|pane| PaneRect { flags, ..pane })
+            .to_vec();
+        if !tokens.is_empty() {
+            remote.number_panes(tokens);
+        }
+        remote.composer((0, 0), 12, "", 0);
+        remote.type_text("hello");
+        remote.draws(1, "❯\u{a0}hello");
+        remote.composer((0, 0), 12, "", 5);
+        remote.draws(1, "❯\u{a0}Try it");
+        // The other pane has a shell.
+        remote.text((0, 12), &cells("$ ", |_| {}), 5);
+        remote.type_text("is");
+        remote.text((0, 12), &cells("$ i", |_| {}), 6);
+        remote.text((0, 12), &cells("$ is", |_| {}), 7);
+        remote.named(NamedKey::Enter);
+        remote.composer((0, 0), 12, "", 8);
+        remote.type_text(" wor");
+        assert_eq!(remote.app.shown_preedit(), None, "{tokens:?}");
+        // After an echo of its own only a pane with a number is trusted again.
+        remote.composer((0, 0), 12, "hello wo", 11);
+        remote.composer((0, 0), 12, "hello wor", 12);
+        remote.named(NamedKey::Enter);
+        remote.composer((0, 0), 12, "", 13);
+        remote.key('x');
+        assert_eq!(
+            remote.app.shown_preedit().is_some(),
+            tokens == [4, 9],
+            "{tokens:?}"
+        );
+    }
+}
+
+/// The number stays when a pane gets its own text size, and so does what it proved.
+#[test]
+fn a_pane_keeps_its_proof_when_its_text_size_changes() {
+    let mut pane = ScaledPane::echoed();
+    pane.remote.type_text("b");
+    pane.remote.named(NamedKey::Escape);
+    pane.composer("", 3);
+    pane.remote.key('x');
+    assert_eq!(pane.remote.app.shown_preedit(), None);
+    pane.composer("x", 4);
+    pane.remote.named(NamedKey::Enter);
+    pane.composer("", 5);
+    pane.remote.key('y');
+    assert_eq!(pane.composer_row(), "❯\u{a0}y");
+    pane.composer("y", 6);
+    pane.remote.named(NamedKey::Enter);
+    // The same pane in the window's own cells.
+    let grids = &pane.grids;
+    pane.remote.grids = Some(PaneGrids {
+        metrics: grids.metrics,
+        panes: grids.panes.iter().map(PaneGrid::token_only).collect(),
+    });
+    pane.remote.composer((0, 0), COLS, "", 7);
+    assert!(pane.remote.app.cursor_surface().is_none());
+    pane.remote.key('z');
+    pane.remote.draws(1, "❯\u{a0}z");
 }

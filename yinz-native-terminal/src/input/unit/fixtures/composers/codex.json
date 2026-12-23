@@ -1,0 +1,445 @@
+{
+ "provider": "codex",
+ "interface": "inline",
+ "version": "0.180.0",
+ "rows": 20,
+ "cols": 60,
+ "chunks": [
+  {
+   "key": "start",
+   "output": "\u001b[?2004h\u001b[>4;0m\u001b[>7u\u001b[?1004h\u001b[?u\u001b[8$p\u001b[?1007$p\u001b[c\u001b[6n\u001b]10;?\u001b\\\u001b]11;?\u001b\\\u001b[?2026h\u001b[?2026h\u001b[1;1H\u001b[J\u001b[?25l\u001b[1;2H\u001b[0m\u001b[K\u001b[2;29H\u001b[0m\u001b[K\u001b[3;13H\u001b[0m\u001b[K\u001b[4;2H\u001b[0m\u001b[K\u001b[6;27H\u001b[0m\u001b[K\u001b[8;18H\u001b[0m\u001b[K\u001b[1;1H \u001b[2;1H  \u001b[38;5;75;49m>_ \u001b[1m\u001b[39;49mOpenAI Codex\u001b[22m\u001b[2m (v0.180.0)\u001b[3;1H\u001b[22m     \u001b[2mloading\u001b[4;1H\u001b[22m \u001b[5;1H\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[6;1H\u001b[1m\u001b[39;49m\u203a\u001b[22m \u001b[2mAsk Codex to do anything\u001b[7;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[8;1H\u001b[39;49m  \u001b[1m?\u001b[22m for shortcuts\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[3;6H\u001b[2m/home/user/work/xxxxxxxxxxxxxxxxxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b]0;project\u0007\u001b]7501;state=idle:app=codex\u001b\\\u001b[?2026h\u001b[1;1H\u001b[J\u001b[?25l\u001b[1;2H\u001b[0m\u001b[K\u001b[2;29H\u001b[0m\u001b[K\u001b[3;56H\u001b[0m\u001b[K\u001b[4;2H\u001b[0m\u001b[K\u001b[6;27H\u001b[0m\u001b[K\u001b[9;33H\u001b[0m\u001b[K\u001b[1;1H \u001b[2;1H  \u001b[38;5;75;49m>_ \u001b[1m\u001b[39;49mOpenAI Codex\u001b[22m\u001b[2m (v0.180.0)\u001b[3;1H\u001b[22m     \u001b[2m/home/user/work/xxxxxxxxxxxxxxxxxxxxxxxxxx/project\u001b[4;1H\u001b[22m \u001b[5;1H\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[6;1H\u001b[1m\u001b[39;49m\u203a\u001b[22m \u001b[2mAsk Codex to do anything\u001b[7;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[8;1H\u001b[39;49m  \u001b[38;5;25;49mGPT-6.3 Astra default\u001b[39;49m \u00b7 \u001b[38;5;130;49m/home/user/work/xxxxxxxxxxxxxxxxx\u2026\u001b[9;1H\u001b[39;49m  \u001b[1m\u2190\u001b[22m for agents \u00b7 \u001b[1m?\u001b[22m for shortcuts\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[6;3H\u001b[?25h\u001b[?2026l\u001b]0;\u2819 project\u0007\u001b[?2026h\u001b[1;1H\u001b[J\u001b[1;20r\u001b[1;1H\u001bM\u001bM\u001bM\u001b[r\u001b[1;3r\u001b[1;1H\r\n\u001b[39;49m\u001b[K\u001b[39m\u001b[49m\u001b[0m\r\n\u001b[39;49m\u001b[K  \u001b[38;5;75;49m>_ \u001b[1m\u001b[39;49mOpenAI Codex\u001b[22m\u001b[2m (v0.180.0)\u001b[39m\u001b[49m\u001b[0m\r\n\u001b[39;49m\u001b[K     \u001b[2m/home/user/work/xxxxxxxxxxxxxxxxxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[r\u001b[6;3H\u001b[?25l\u001b[4;2H\u001b[0m\u001b[K\u001b[5;54H\u001b[0m\u001b[K\u001b[6;10H\u001b[0m\u001b[K\u001b[7;2H\u001b[0m\u001b[K\u001b[8;57H\u001b[0m\u001b[K\u001b[9;6H\u001b[0m\u001b[K\u001b[10;47H\u001b[0m\u001b[K\u001b[11;52H\u001b[0m\u001b[K\u001b[12;57H\u001b[0m\u001b[K\u001b[13;47H\u001b[0m\u001b[K\u001b[14;2H\u001b[0m\u001b[K\u001b[15;20H\u001b[0m\u001b[K\u001b[17;27H\u001b[0m\u001b[K\u001b[20;33H\u001b[0m\u001b[K\u001b[4;1H \u001b[5;1H\u001b[2m  To get started, describe a task or try one of these\u001b[6;1Hcommands:\u001b[7;1H\u001b[22m \u001b[8;1H  /init\u001b[2m - create an AGENTS.md file with instructions for\u001b[9;1HCodex\u001b[10;1H\u001b[22m  /status\u001b[2m - show current session configuration\u001b[11;1H\u001b[22m  /permissions\u001b[2m - choose what Codex is allowed to do\u001b[12;1H\u001b[22m  /model\u001b[2m - choose what model and reasoning effort to use\u001b[13;1H\u001b[22m  /review\u001b[2m - review any changes and find issues\u001b[14;1H\u001b[22m \u001b[15;1H  Local  \u001b[1m^x b\u001b[22m\u001b[2m cycle\u001b[16;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[17;1H\u001b[1m\u001b[39;49m\u203a\u001b[22m \u001b[2mAsk Codex to do anything\u001b[18;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[19;1H\u001b[39;49m  \u001b[38;5;25;49mGPT-6.3 Astra high\u001b[39;49m \u00b7 \u001b[38;5;130;49m/home/user/work/xxxxxxxxxxxxxxxxxxxx\u2026\u001b[20;1H\u001b[39;49m  \u001b[1m\u2190\u001b[22m for agents \u00b7 \u001b[1m?\u001b[22m for shortcuts\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b]0;\u2839 project\u0007\u001b]0;\u2838 project\u0007\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b]0;\u283c project\u0007\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b]0;\u2834 project\u0007\u001b]0;\u2826 project\u0007\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b]0;\u2827 project\u0007\u001b]0;project\u0007\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "h",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;4H\u001b[0m\u001b[K\u001b[19;56H\u001b[0m\u001b[K\u001b[20;21H\u001b[0m\u001b[K\u001b[17;3Hh\u001b[20;3H\u001b[38;5;130;49mxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[17;4H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;4H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;3H\u001b[2mAsk Codex to do anything\u001b[19;56H\u001b[22m\u001b[38;5;130;49mscra\u2026\u001b[20;3H\u001b[1m\u001b[39;49m\u2190\u001b[22m for agents \u00b7 \u001b[1m?\u001b[22m for\u001b[20;24Hshortcuts\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "!",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;2H\u001b[0m\u001b[K\u001b[17;1H\u001b[1m\u001b[38;5;9;49m!\u001b[20;3H\u001b[22m\u001b[39;49m \u001b[20;5H   \u001b[20;9H      \u001b[20;16H \u001b[20;18H \u001b[20;20H   \u001b[20;24H         \u001b[20;50H\u001b[38;5;9;49mShell mode\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[20;33H\u001b[0m\u001b[K\u001b[17;1H\u001b[1m\u203a\u001b[17;3H\u001b[22m\u001b[2mAsk Codex to do anything\u001b[20;3H\u001b[22m\u001b[1m\u2190\u001b[20;5H\u001b[22mfor\u001b[20;9Hagents\u001b[20;16H\u00b7\u001b[20;18H\u001b[1m?\u001b[20;20H\u001b[22mfor\u001b[20;24Hshortcuts\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "?",
+   "output": "\u001b[?2026h\u001b[1;3r\u001b[3;1H\r\n\r\n\r\n\u001b[r\u001b[17;3H\u001b[1;1H\u001b[J\u001b[?25l\u001b[1;2H\u001b[0m\u001b[K\u001b[2;21H\u001b[0m\u001b[K\u001b[3;2H\u001b[0m\u001b[K\u001b[4;10H\u001b[0m\u001b[K\u001b[5;24H\u001b[0m\u001b[K\u001b[6;29H\u001b[0m\u001b[K\u001b[7;29H\u001b[0m\u001b[K\u001b[8;24H\u001b[0m\u001b[K\u001b[9;27H\u001b[0m\u001b[K\u001b[10;31H\u001b[0m\u001b[K\u001b[11;30H\u001b[0m\u001b[K\u001b[12;33H\u001b[0m\u001b[K\u001b[13;2H\u001b[0m\u001b[K\u001b[14;22H\u001b[0m\u001b[K\u001b[15;20H\u001b[0m\u001b[K\u001b[17;27H\u001b[0m\u001b[K\u001b[20;16H\u001b[0m\u001b[K\u001b[1;1H \u001b[2;1H  \u001b[1mKeyboard shortcuts\u001b[3;1H\u001b[22m \u001b[4;1H  \u001b[1mCompose\u001b[5;1H\u001b[22m  \u001b[38;5;75;49m/\u001b[39;49m            Commands\u001b[6;1H  \u001b[38;5;75;49m@\u001b[39;49m            Mention files\u001b[7;1H  \u001b[38;5;75;49m!\u001b[39;49m            Shell command\u001b[8;1H  \u001b[38;5;75;49mshift+enter\u001b[39;49m  New line\u001b[9;1H  \u001b[38;5;75;49m^v\u001b[39;49m           Paste image\u001b[10;1H  \u001b[38;5;75;49m^g\u001b[39;49m           External editor\u001b[11;1H  \u001b[38;5;75;49m^r\u001b[39;49m           Search history\u001b[12;1H  \u001b[38;5;75;49mesc esc\u001b[39;49m      Edit last message\u001b[13;1H \u001b[14;1H  \u001b[2m\u2026 resize to see all\u001b[15;1H\u001b[22m  \u001b[38;5;75;49m/keymap\u001b[39;49m customize\u001b[16;1H\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[17;1H\u001b[1m\u001b[39;49m\u203a\u001b[22m \u001b[2mAsk Codex to do anything\u001b[18;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[19;1H\u001b[39;49m  \u001b[38;5;25;49mGPT-6.3 Astra high\u001b[39;49m \u00b7 \u001b[38;5;130;49m/home/user/work/xxxxxxxxxxxxxxxxxxxx\u2026\u001b[20;1H\u001b[39;49m  \u001b[1m?\u001b[22m / \u001b[1mesc\u001b[22m close\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[r\u001b[0m\u001b[H\u001b[2J\u001b[3J\u001b[H\u001b[1;1H\u001b[J\u001b[1;20r\u001b[1;1H\u001bM\u001bM\u001bM\u001b[r\u001b[1;3r\u001b[1;1H\r\n\u001b[39;49m\u001b[K\u001b[39m\u001b[49m\u001b[0m\r\n\u001b[39;49m\u001b[K  \u001b[38;5;75;49m>_ \u001b[1m\u001b[39;49mOpenAI Codex\u001b[22m\u001b[2m (v0.180.0)\u001b[39m\u001b[49m\u001b[0m\r\n\u001b[39;49m\u001b[K     \u001b[2m/home/user/work/xxxxxxxxxxxxxxxxxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[r\u001b[1;1H\u001b[?25l\u001b[4;2H\u001b[0m\u001b[K\u001b[5;54H\u001b[0m\u001b[K\u001b[6;10H\u001b[0m\u001b[K\u001b[7;2H\u001b[0m\u001b[K\u001b[8;57H\u001b[0m\u001b[K\u001b[9;6H\u001b[0m\u001b[K\u001b[10;47H\u001b[0m\u001b[K\u001b[11;52H\u001b[0m\u001b[K\u001b[12;57H\u001b[0m\u001b[K\u001b[13;47H\u001b[0m\u001b[K\u001b[14;2H\u001b[0m\u001b[K\u001b[15;20H\u001b[0m\u001b[K\u001b[17;27H\u001b[0m\u001b[K\u001b[20;33H\u001b[0m\u001b[K\u001b[4;1H \u001b[5;1H\u001b[2m  To get started, describe a task or try one of these\u001b[6;1Hcommands:\u001b[7;1H\u001b[22m \u001b[8;1H  /init\u001b[2m - create an AGENTS.md file with instructions for\u001b[9;1HCodex\u001b[10;1H\u001b[22m  /status\u001b[2m - show current session configuration\u001b[11;1H\u001b[22m  /permissions\u001b[2m - choose what Codex is allowed to do\u001b[12;1H\u001b[22m  /model\u001b[2m - choose what model and reasoning effort to use\u001b[13;1H\u001b[22m  /review\u001b[2m - review any changes and find issues\u001b[14;1H\u001b[22m \u001b[15;1H  Local  \u001b[1m^x b\u001b[22m\u001b[2m cycle\u001b[16;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[17;1H\u001b[1m\u001b[39;49m\u203a\u001b[22m \u001b[2mAsk Codex to do anything\u001b[18;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[19;1H\u001b[39;49m  \u001b[38;5;25;49mGPT-6.3 Astra high\u001b[39;49m \u00b7 \u001b[38;5;130;49m/home/user/work/xxxxxxxxxxxxxxxxxxxx\u2026\u001b[20;1H\u001b[39;49m  \u001b[1m\u2190\u001b[22m for agents \u00b7 \u001b[1m?\u001b[22m for shortcuts\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "/",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;4H\u001b[0m\u001b[K\u001b[19;56H\u001b[0m\u001b[K\u001b[20;21H\u001b[0m\u001b[K\u001b[17;3H/\u001b[20;3H\u001b[38;5;130;49mxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[17;4H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[1;3r\u001b[3;1H\r\n\r\n\r\n\u001b[r\u001b[17;4H\u001b[1;1H\u001b[J\u001b[?25l\u001b[1;2H\u001b[0m\u001b[K\u001b[2;52H\u001b[0m\u001b[K\u001b[3;57H\u001b[0m\u001b[K\u001b[4;47H\u001b[0m\u001b[K\u001b[5;2H\u001b[0m\u001b[K\u001b[8;37H\u001b[0m\u001b[K\u001b[9;57H\u001b[0m\u001b[K\u001b[10;59H\u001b[0m\u001b[K\u001b[11;56H\u001b[0m\u001b[K\u001b[12;29H\u001b[0m\u001b[K\u001b[13;48H\u001b[0m\u001b[K\u001b[14;49H\u001b[0m\u001b[K\u001b[15;43H\u001b[0m\u001b[K\u001b[17;4H\u001b[0m\u001b[K\u001b[19;56H\u001b[0m\u001b[K\u001b[20;21H\u001b[0m\u001b[K\u001b[1;1H \u001b[2;1H  /permissions\u001b[2m - choose what Codex is allowed to do\u001b[3;1H\u001b[22m  /model\u001b[2m - choose what model and reasoning effort to use\u001b[4;1H\u001b[22m  /review\u001b[2m - review any changes and find issues\u001b[5;1H\u001b[22m \u001b[6;1H\u001b[7m\u001b[1m\u203a /model         \u001b[22mGPT-6.3 Astra \u00b7 choose model and reasoning\u001b[1m \u001b[7;1H                 \u001b[22meffort\u001b[1m                                     \u001b[8;1H\u001b[27m\u001b[22m  /plan          \u001b[2mswitch to Plan mode\u001b[9;1H\u001b[22m  /clear         \u001b[2mclear the terminal and start a new chat\u001b[10;1H\u001b[22m  /review        \u001b[2mreview my current changes and find issues\u001b[11;1H\u001b[22m  /status        \u001b[2mshow current session configuration and\u001b[12;1H\u001b[22m                 \u001b[2mtoken usage\u001b[13;1H\u001b[22m  /usage         \u001b[2mview ChatGPT account analytics\u001b[14;1H\u001b[22m  /hooks         \u001b[2mview and manage lifecycle hooks\u001b[15;1H\u001b[22m  /fast          \u001b[2m2x speed, increased usage\u001b[16;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[17;1H\u001b[1m\u001b[39;49m\u203a\u001b[22m /\u001b[18;1H\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[19;1H\u001b[39;49m  \u001b[38;5;25;49mGPT-6.3 Astra high\u001b[39;49m \u00b7 \u001b[38;5;130;49m/home/user/work/xxxxxxxxxxxxxxxx\u001b[20;1H\u001b[39;49m  \u001b[38;5;130;49mxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[17;4H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[r\u001b[0m\u001b[H\u001b[2J\u001b[3J\u001b[H\u001b[1;1H\u001b[J\u001b[1;20r\u001b[1;1H\u001bM\u001bM\u001bM\u001b[r\u001b[1;3r\u001b[1;1H\r\n\u001b[39;49m\u001b[K\u001b[39m\u001b[49m\u001b[0m\r\n\u001b[39;49m\u001b[K  \u001b[38;5;75;49m>_ \u001b[1m\u001b[39;49mOpenAI Codex\u001b[22m\u001b[2m (v0.180.0)\u001b[39m\u001b[49m\u001b[0m\r\n\u001b[39;49m\u001b[K     \u001b[2m/home/user/work/xxxxxxxxxxxxxxxxxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[r\u001b[1;1H\u001b[?25l\u001b[4;2H\u001b[0m\u001b[K\u001b[5;54H\u001b[0m\u001b[K\u001b[6;10H\u001b[0m\u001b[K\u001b[7;2H\u001b[0m\u001b[K\u001b[8;57H\u001b[0m\u001b[K\u001b[9;6H\u001b[0m\u001b[K\u001b[10;47H\u001b[0m\u001b[K\u001b[11;52H\u001b[0m\u001b[K\u001b[12;57H\u001b[0m\u001b[K\u001b[13;47H\u001b[0m\u001b[K\u001b[14;2H\u001b[0m\u001b[K\u001b[15;20H\u001b[0m\u001b[K\u001b[17;27H\u001b[0m\u001b[K\u001b[20;33H\u001b[0m\u001b[K\u001b[4;1H \u001b[5;1H\u001b[2m  To get started, describe a task or try one of these\u001b[6;1Hcommands:\u001b[7;1H\u001b[22m \u001b[8;1H  /init\u001b[2m - create an AGENTS.md file with instructions for\u001b[9;1HCodex\u001b[10;1H\u001b[22m  /status\u001b[2m - show current session configuration\u001b[11;1H\u001b[22m  /permissions\u001b[2m - choose what Codex is allowed to do\u001b[12;1H\u001b[22m  /model\u001b[2m - choose what model and reasoning effort to use\u001b[13;1H\u001b[22m  /review\u001b[2m - review any changes and find issues\u001b[14;1H\u001b[22m \u001b[15;1H  Local  \u001b[1m^x b\u001b[22m\u001b[2m cycle\u001b[16;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[17;1H\u001b[1m\u001b[39;49m\u203a\u001b[22m \u001b[2mAsk Codex to do anything\u001b[18;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[19;1H\u001b[39;49m  \u001b[38;5;25;49mGPT-6.3 Astra high\u001b[39;49m \u00b7 \u001b[38;5;130;49m/home/user/work/xxxxxxxxxxxxxxxxxxxx\u2026\u001b[20;1H\u001b[39;49m  \u001b[1m\u2190\u001b[22m for agents \u00b7 \u001b[1m?\u001b[22m for shortcuts\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "p",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;4H\u001b[0m\u001b[K\u001b[19;56H\u001b[0m\u001b[K\u001b[20;21H\u001b[0m\u001b[K\u001b[17;3Hp\u001b[20;3H\u001b[38;5;130;49mxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[17;4H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;4H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "l",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;4Hl\u001b[39m\u001b[49m\u001b[0m\u001b[17;5H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;5H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;5He\u001b[39m\u001b[49m\u001b[0m\u001b[17;6H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;6H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;6Ha\u001b[39m\u001b[49m\u001b[0m\u001b[17;7H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;7H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "s",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;7Hs\u001b[39m\u001b[49m\u001b[0m\u001b[17;8H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;8H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;8He\u001b[39m\u001b[49m\u001b[0m\u001b[17;9H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;9H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;10H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;10H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;10He\u001b[39m\u001b[49m\u001b[0m\u001b[17;11H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;11H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "x",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;11Hx\u001b[39m\u001b[49m\u001b[0m\u001b[17;12H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;12H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "p",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;12Hp\u001b[39m\u001b[49m\u001b[0m\u001b[17;13H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;13H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "l",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;13Hl\u001b[39m\u001b[49m\u001b[0m\u001b[17;14H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;14H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;14Ha\u001b[39m\u001b[49m\u001b[0m\u001b[17;15H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;15H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "i",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;15Hi\u001b[39m\u001b[49m\u001b[0m\u001b[17;16H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;16H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "n",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;16Hn\u001b[39m\u001b[49m\u001b[0m\u001b[17;17H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;17H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;18H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;18H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "h",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;18Hh\u001b[39m\u001b[49m\u001b[0m\u001b[17;19H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;19H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "o",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;19Ho\u001b[39m\u001b[49m\u001b[0m\u001b[17;20H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;20H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "w",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;20Hw\u001b[39m\u001b[49m\u001b[0m\u001b[17;21H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;21H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;22H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;22H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "t",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;22Ht\u001b[39m\u001b[49m\u001b[0m\u001b[17;23H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;23H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;23He\u001b[39m\u001b[49m\u001b[0m\u001b[17;24H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;24H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;24Hr\u001b[39m\u001b[49m\u001b[0m\u001b[17;25H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;25H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "m",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;25Hm\u001b[39m\u001b[49m\u001b[0m\u001b[17;26H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;26H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "i",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;26Hi\u001b[39m\u001b[49m\u001b[0m\u001b[17;27H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;27H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "n",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;27Hn\u001b[39m\u001b[49m\u001b[0m\u001b[17;28H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;28H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;28Ha\u001b[39m\u001b[49m\u001b[0m\u001b[17;29H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;29H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "l",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;29Hl\u001b[39m\u001b[49m\u001b[0m\u001b[17;30H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;30H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;31H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;31H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;31He\u001b[39m\u001b[49m\u001b[0m\u001b[17;32H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;32H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "m",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;32Hm\u001b[39m\u001b[49m\u001b[0m\u001b[17;33H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;33H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "u",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;33Hu\u001b[39m\u001b[49m\u001b[0m\u001b[17;34H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;34H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "l",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;34Hl\u001b[39m\u001b[49m\u001b[0m\u001b[17;35H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;35H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;35Ha\u001b[39m\u001b[49m\u001b[0m\u001b[17;36H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;36H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "t",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;36Ht\u001b[39m\u001b[49m\u001b[0m\u001b[17;37H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;37H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "o",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;37Ho\u001b[39m\u001b[49m\u001b[0m\u001b[17;38H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;38H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;38Hr\u001b[39m\u001b[49m\u001b[0m\u001b[17;39H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;39H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "s",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;39Hs\u001b[39m\u001b[49m\u001b[0m\u001b[17;40H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;40H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;41H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;41H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "w",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;41Hw\u001b[39m\u001b[49m\u001b[0m\u001b[17;42H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;42H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;42Hr\u001b[39m\u001b[49m\u001b[0m\u001b[17;43H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;43H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;43Ha\u001b[39m\u001b[49m\u001b[0m\u001b[17;44H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;44H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "p",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;44Hp\u001b[39m\u001b[49m\u001b[0m\u001b[17;45H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;45H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;46H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;46H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "l",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;46Hl\u001b[39m\u001b[49m\u001b[0m\u001b[17;47H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;47H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "o",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;47Ho\u001b[39m\u001b[49m\u001b[0m\u001b[17;48H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;48H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "n",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;48Hn\u001b[39m\u001b[49m\u001b[0m\u001b[17;49H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;49H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "g",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;49Hg\u001b[39m\u001b[49m\u001b[0m\u001b[17;50H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;50H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;51H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;51H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "w",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;51Hw\u001b[39m\u001b[49m\u001b[0m\u001b[17;52H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;52H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "o",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;52Ho\u001b[39m\u001b[49m\u001b[0m\u001b[17;53H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;53H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;53Hr\u001b[39m\u001b[49m\u001b[0m\u001b[17;54H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;54H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "d",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;54Hd\u001b[39m\u001b[49m\u001b[0m\u001b[17;55H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;55H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "s",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;55Hs\u001b[39m\u001b[49m\u001b[0m\u001b[17;56H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;56H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;57H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;57H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "n",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;57Hn\u001b[39m\u001b[49m\u001b[0m\u001b[17;58H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;58H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;58He\u001b[39m\u001b[49m\u001b[0m\u001b[17;59H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;59H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "a",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;59H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[1;3r\u001b[3;1H\r\n\u001b[r\u001b[17;59H\u001b[3;1H\u001b[J\u001b[?25l\u001b[3;2H\u001b[0m\u001b[K\u001b[4;54H\u001b[0m\u001b[K\u001b[5;10H\u001b[0m\u001b[K\u001b[6;2H\u001b[0m\u001b[K\u001b[7;57H\u001b[0m\u001b[K\u001b[8;6H\u001b[0m\u001b[K\u001b[9;47H\u001b[0m\u001b[K\u001b[10;52H\u001b[0m\u001b[K\u001b[11;57H\u001b[0m\u001b[K\u001b[12;47H\u001b[0m\u001b[K\u001b[13;2H\u001b[0m\u001b[K\u001b[14;20H\u001b[0m\u001b[K\u001b[16;60H\u001b[0m\u001b[K\u001b[17;2H\u001b[0m\u001b[K\u001b[19;56H\u001b[0m\u001b[K\u001b[20;21H\u001b[0m\u001b[K\u001b[3;1H \u001b[4;1H\u001b[2m  To get started, describe a task or try one of these\u001b[5;1Hcommands:\u001b[6;1H\u001b[22m \u001b[7;1H  /init\u001b[2m - create an AGENTS.md file with instructions for\u001b[8;1HCodex\u001b[9;1H\u001b[22m  /status\u001b[2m - show current session configuration\u001b[10;1H\u001b[22m  /permissions\u001b[2m - choose what Codex is allowed to do\u001b[11;1H\u001b[22m  /model\u001b[2m - choose what model and reasoning effort to use\u001b[12;1H\u001b[22m  /review\u001b[2m - review any changes and find issues\u001b[13;1H\u001b[22m \u001b[14;1H  Local  \u001b[1m^x b\u001b[22m\u001b[2m cycle\u001b[15;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[16;1H\u001b[1m\u001b[39;49m\u203a\u001b[22m please explain how terminal emulators wrap long words nea\u001b[17;1H \u001b[18;1H\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[19;1H\u001b[39;49m  \u001b[38;5;25;49mGPT-6.3 Astra high\u001b[39;49m \u00b7 \u001b[38;5;130;49m/home/user/work/xxxxxxxxxxxxxxxx\u001b[20;1H\u001b[39;49m  \u001b[38;5;130;49mxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[16;56H\u001b[0m\u001b[K\u001b[17;3Hnear\u001b[39m\u001b[49m\u001b[0m\u001b[17;7H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;8H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;8H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "t",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;8Ht\u001b[39m\u001b[49m\u001b[0m\u001b[17;9H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;9H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "h",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;9Hh\u001b[39m\u001b[49m\u001b[0m\u001b[17;10H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;10H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;10He\u001b[39m\u001b[49m\u001b[0m\u001b[17;11H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;11H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;12H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;12H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;12He\u001b[39m\u001b[49m\u001b[0m\u001b[17;13H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;13H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "d",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;13Hd\u001b[39m\u001b[49m\u001b[0m\u001b[17;14H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;14H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "g",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;14Hg\u001b[39m\u001b[49m\u001b[0m\u001b[17;15H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;15H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;15He\u001b[39m\u001b[49m\u001b[0m\u001b[17;16H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;16H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;15H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;15H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;14H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;14H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;13H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;13H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;11H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;12H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;11H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;10H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;10H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;9H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;9H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;7H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;8H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;7H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;2H\u001b[0m\u001b[K\u001b[16;57Hnea\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[3;1H\u001b[J\u001b[?25l\u001b[3;2H\u001b[0m\u001b[K\u001b[4;54H\u001b[0m\u001b[K\u001b[5;10H\u001b[0m\u001b[K\u001b[6;2H\u001b[0m\u001b[K\u001b[7;57H\u001b[0m\u001b[K\u001b[8;6H\u001b[0m\u001b[K\u001b[9;47H\u001b[0m\u001b[K\u001b[10;52H\u001b[0m\u001b[K\u001b[11;57H\u001b[0m\u001b[K\u001b[12;47H\u001b[0m\u001b[K\u001b[13;2H\u001b[0m\u001b[K\u001b[14;20H\u001b[0m\u001b[K\u001b[16;59H\u001b[0m\u001b[K\u001b[18;56H\u001b[0m\u001b[K\u001b[19;21H\u001b[0m\u001b[K\u001b[3;1H \u001b[4;1H\u001b[2m  To get started, describe a task or try one of these\u001b[5;1Hcommands:\u001b[6;1H\u001b[22m \u001b[7;1H  /init\u001b[2m - create an AGENTS.md file with instructions for\u001b[8;1HCodex\u001b[9;1H\u001b[22m  /status\u001b[2m - show current session configuration\u001b[10;1H\u001b[22m  /permissions\u001b[2m - choose what Codex is allowed to do\u001b[11;1H\u001b[22m  /model\u001b[2m - choose what model and reasoning effort to use\u001b[12;1H\u001b[22m  /review\u001b[2m - review any changes and find issues\u001b[13;1H\u001b[22m \u001b[14;1H  Local  \u001b[1m^x b\u001b[22m\u001b[2m cycle\u001b[15;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[16;1H\u001b[1m\u001b[39;49m\u203a\u001b[22m please explain how terminal emulators wrap long words ne\u001b[17;1H\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[18;1H\u001b[39;49m  \u001b[38;5;25;49mGPT-6.3 Astra high\u001b[39;49m \u00b7 \u001b[38;5;130;49m/home/user/work/xxxxxxxxxxxxxxxx\u001b[19;1H\u001b[39;49m  \u001b[38;5;130;49mxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[16;59H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[16;58H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[16;58H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Newline",
+   "output": "\u001b[?2026h\u001b[3;1H\u001b[J\u001b[?25l\u001b[3;2H\u001b[0m\u001b[K\u001b[4;54H\u001b[0m\u001b[K\u001b[5;10H\u001b[0m\u001b[K\u001b[6;2H\u001b[0m\u001b[K\u001b[7;57H\u001b[0m\u001b[K\u001b[8;6H\u001b[0m\u001b[K\u001b[9;47H\u001b[0m\u001b[K\u001b[10;52H\u001b[0m\u001b[K\u001b[11;57H\u001b[0m\u001b[K\u001b[12;47H\u001b[0m\u001b[K\u001b[13;2H\u001b[0m\u001b[K\u001b[14;20H\u001b[0m\u001b[K\u001b[16;58H\u001b[0m\u001b[K\u001b[17;2H\u001b[0m\u001b[K\u001b[19;56H\u001b[0m\u001b[K\u001b[20;21H\u001b[0m\u001b[K\u001b[3;1H \u001b[4;1H\u001b[2m  To get started, describe a task or try one of these\u001b[5;1Hcommands:\u001b[6;1H\u001b[22m \u001b[7;1H  /init\u001b[2m - create an AGENTS.md file with instructions for\u001b[8;1HCodex\u001b[9;1H\u001b[22m  /status\u001b[2m - show current session configuration\u001b[10;1H\u001b[22m  /permissions\u001b[2m - choose what Codex is allowed to do\u001b[11;1H\u001b[22m  /model\u001b[2m - choose what model and reasoning effort to use\u001b[12;1H\u001b[22m  /review\u001b[2m - review any changes and find issues\u001b[13;1H\u001b[22m \u001b[14;1H  Local  \u001b[1m^x b\u001b[22m\u001b[2m cycle\u001b[15;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[16;1H\u001b[1m\u001b[39;49m\u203a\u001b[22m please explain how terminal emulators wrap long words n\u001b[17;1H \u001b[18;1H\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[19;1H\u001b[39;49m  \u001b[38;5;25;49mGPT-6.3 Astra high\u001b[39;49m \u00b7 \u001b[38;5;130;49m/home/user/work/xxxxxxxxxxxxxxxx\u001b[20;1H\u001b[39;49m  \u001b[38;5;130;49mxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "t",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;3Ht\u001b[39m\u001b[49m\u001b[0m\u001b[17;4H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;4H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "h",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;4Hh\u001b[39m\u001b[49m\u001b[0m\u001b[17;5H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;5H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;5He\u001b[39m\u001b[49m\u001b[0m\u001b[17;6H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;6H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "n",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;6Hn\u001b[39m\u001b[49m\u001b[0m\u001b[17;7H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;7H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": " ",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;8H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;8H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "m",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;8Hm\u001b[39m\u001b[49m\u001b[0m\u001b[17;9H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;9H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "o",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;9Ho\u001b[39m\u001b[49m\u001b[0m\u001b[17;10H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;10H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "r",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;10Hr\u001b[39m\u001b[49m\u001b[0m\u001b[17;11H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;11H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "e",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;11He\u001b[39m\u001b[49m\u001b[0m\u001b[17;12H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;12H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;11H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;11H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;10H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;10H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;9H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;9H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;7H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;8H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[17;7H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;6H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;6H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;5H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;5H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;4H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;4H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[17;2H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[17;3H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[3;1H\u001b[J\u001b[?25l\u001b[3;2H\u001b[0m\u001b[K\u001b[4;54H\u001b[0m\u001b[K\u001b[5;10H\u001b[0m\u001b[K\u001b[6;2H\u001b[0m\u001b[K\u001b[7;57H\u001b[0m\u001b[K\u001b[8;6H\u001b[0m\u001b[K\u001b[9;47H\u001b[0m\u001b[K\u001b[10;52H\u001b[0m\u001b[K\u001b[11;57H\u001b[0m\u001b[K\u001b[12;47H\u001b[0m\u001b[K\u001b[13;2H\u001b[0m\u001b[K\u001b[14;20H\u001b[0m\u001b[K\u001b[16;58H\u001b[0m\u001b[K\u001b[18;56H\u001b[0m\u001b[K\u001b[19;21H\u001b[0m\u001b[K\u001b[3;1H \u001b[4;1H\u001b[2m  To get started, describe a task or try one of these\u001b[5;1Hcommands:\u001b[6;1H\u001b[22m \u001b[7;1H  /init\u001b[2m - create an AGENTS.md file with instructions for\u001b[8;1HCodex\u001b[9;1H\u001b[22m  /status\u001b[2m - show current session configuration\u001b[10;1H\u001b[22m  /permissions\u001b[2m - choose what Codex is allowed to do\u001b[11;1H\u001b[22m  /model\u001b[2m - choose what model and reasoning effort to use\u001b[12;1H\u001b[22m  /review\u001b[2m - review any changes and find issues\u001b[13;1H\u001b[22m \u001b[14;1H  Local  \u001b[1m^x b\u001b[22m\u001b[2m cycle\u001b[15;1H\u001b[22m\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[16;1H\u001b[1m\u001b[39;49m\u203a\u001b[22m please explain how terminal emulators wrap long words n\u001b[17;1H\u001b[38;5;244;49m\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[18;1H\u001b[39;49m  \u001b[38;5;25;49mGPT-6.3 Astra high\u001b[39;49m \u00b7 \u001b[38;5;130;49m/home/user/work/xxxxxxxxxxxxxxxx\u001b[19;1H\u001b[39;49m  \u001b[38;5;130;49mxxxxxxxxxx/project\u001b[39m\u001b[49m\u001b[0m\u001b[16;58H\u001b[?25h\u001b[?2026l"
+  },
+  {
+   "key": "Backspace",
+   "output": "\u001b[?2026h\u001b[?25l\u001b[16;56H\u001b[0m\u001b[K\u001b[39m\u001b[49m\u001b[0m\u001b[16;57H\u001b[?25h\u001b[?2026l"
+  }
+ ]
+}
