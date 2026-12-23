@@ -671,17 +671,14 @@ impl Tab {
                 .get_pane_with_id(list.visible)
                 .zip(list.rank_of(&pane_id))
         {
-            let headers_visible = if self.floating_panes.panes_contain(&list.visible) {
-                self.floating_stack_headers_visible(list)
-            } else {
-                !self.tiled_panes.fullscreen_is_active()
-            };
             let header = Self::stack_list_header_geom(
                 visible.render_geom(),
                 visible.get_content_offset(),
                 rank,
             );
-            if headers_visible && self.waiting_border_is_uncovered(list.visible, &[header]) {
+            if self.stack_list_headers_are_drawn(list)
+                && self.waiting_border_is_uncovered(list.visible, &[header])
+            {
                 return true;
             }
         }
@@ -720,6 +717,58 @@ impl Tab {
                 return true;
             }
         }
+        self.title_row_is_visible(pane_id)
+    }
+
+    /// Whether a frame on screen shows `pane_id`'s own title, which is where an error about the
+    /// pane is written.
+    ///
+    /// Unlike for `agent_title_is_visible`, a stack list entry or a pane tab is not enough: those
+    /// show the pane's name whatever is written in its title.
+    pub fn frame_title_is_visible(&self, pane_id: PaneId) -> bool {
+        let Some(pane) = self.get_pane_with_id(pane_id) else {
+            return false;
+        };
+        if let Some(info) = self.multipane_info(pane_id) {
+            // The children share the container's frame, titled by the child a client is in.
+            let titled = self.connected_clients.to_vec().into_iter().any(|client| {
+                self.overlay_panes
+                    .active_pane_id(client)
+                    .filter(|active| info.children.contains(active))
+                    .unwrap_or(info.children[0])
+                    == pane_id
+            });
+            return titled
+                && !pane.borderless()
+                && self.title_surface_is_visible(pane_id)
+                && self
+                    .overlay_panes
+                    .outer_geom(pane_id)
+                    .is_some_and(|mut title| {
+                        title.rows = Dimension::fixed(1);
+                        title.cols.as_usize() > 2
+                            && self.waiting_border_is_uncovered(pane_id, &[title])
+                    });
+        }
+        // The visible member of a stack list has a blank title below the list's entries.
+        let title_is_blank = self
+            .stack_list_id_of_member(&pane_id)
+            .and_then(|id| self.stack_lists.get(&id))
+            .is_some_and(|list| self.stack_list_headers_are_drawn(list));
+        // Pane tabs and subtitles also move the content down, so ask for the frame's own row.
+        let has_title_row = pane.get_content_offset().top > 0 || pane.current_geom().is_stacked();
+        !title_is_blank && has_title_row && self.title_row_is_visible(pane_id)
+    }
+
+    fn stack_list_headers_are_drawn(&self, list: &super::StackList) -> bool {
+        if self.floating_panes.panes_contain(&list.visible) {
+            self.floating_stack_headers_visible(list)
+        } else {
+            !self.tiled_panes.fullscreen_is_active()
+        }
+    }
+
+    fn title_row_is_visible(&self, pane_id: PaneId) -> bool {
         let Some(pane) = self.get_pane_with_id(pane_id) else {
             return false;
         };

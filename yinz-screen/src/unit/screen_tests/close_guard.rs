@@ -683,3 +683,140 @@ fn a_refused_close_retains_no_closed_agent() {
         assert_eq!(response.retained_submission.is_none(), refused);
     }
 }
+
+/// The corner notifications that are up.
+fn notified(screen: &Screen) -> Vec<&str> {
+    screen
+        .notices
+        .notifications
+        .iter()
+        .map(|notification| notification.text.as_str())
+        .collect()
+}
+
+#[test]
+fn a_refusal_without_a_title_to_draw_it_on_is_notified_once() {
+    for mode in ["none", "tiled no-UI", "floating no-UI", "stack list"] {
+        let mut fixture = guarded();
+        let floating = PaneId::Terminal(TerminalId::new(3));
+        let closed = if mode == "floating no-UI" {
+            floating
+        } else {
+            GUARDED_PANE
+        };
+        let style = if mode == "none" {
+            PaneFrameStyle::None
+        } else {
+            PaneFrameStyle::Titles
+        };
+        if mode == "stack list" {
+            fixture.screen().core.stacked_pane_list.set(true);
+            fixture
+                .tab()
+                .new_pane(
+                    floating,
+                    None,
+                    None,
+                    false,
+                    true,
+                    NewPanePlacement::Stacked {
+                        pane_id_to_stack_under: Some(GUARDED_PANE),
+                        borderless: None,
+                    },
+                    Some(CLIENT),
+                    None,
+                )
+                .unwrap();
+        } else if mode == "floating no-UI" {
+            fixture
+                .tab()
+                .new_pane(
+                    floating,
+                    None,
+                    None,
+                    false,
+                    true,
+                    NewPanePlacement::Floating(None),
+                    Some(CLIENT),
+                    None,
+                )
+                .unwrap();
+            guard(fixture.screen(), TerminalId::new(3));
+        }
+        let tab = fixture.tab();
+        tab.set_pane_frames(style);
+        tab.focus_pane_with_id(closed, false, false, CLIENT)
+            .unwrap();
+        if mode.ends_with("no-UI") {
+            tab.toggle_active_pane_no_ui_fullscreen(CLIENT);
+        }
+        assert_eq!(tab.has_stack_lists(), mode == "stack list");
+
+        for _ in 0..2 {
+            fixture.dispatch(ScreenInstruction::CloseFocus {
+                target: PaneTarget::Focused(CLIENT),
+                completion: None,
+            });
+            assert_eq!(notified(fixture.screen()), [REFUSAL], "{mode}");
+            assert_eq!(
+                fixture.errors(),
+                [(vec![closed], REFUSAL.to_owned())],
+                "{mode}"
+            );
+        }
+        assert!(fixture.has(closed), "{mode}");
+    }
+}
+
+#[test]
+fn a_refusal_drawn_on_a_title_is_not_notified_too() {
+    for mode in ["titles", "full", "fullscreen", "floating", "multipane"] {
+        let mut fixture = guarded();
+        let mut closed = GUARDED_PANE;
+        match mode {
+            "floating" => {
+                closed = PaneId::Terminal(TerminalId::new(3));
+                fixture
+                    .tab()
+                    .new_pane(
+                        closed,
+                        None,
+                        None,
+                        false,
+                        true,
+                        NewPanePlacement::Floating(None),
+                        Some(CLIENT),
+                        None,
+                    )
+                    .unwrap();
+                guard(fixture.screen(), TerminalId::new(3));
+            },
+            "multipane" => fixture.create_multipane([OTHER_PANE, GUARDED_PANE]),
+            _ => {},
+        }
+        let tab = fixture.tab();
+        // Floating panes and overlays have a frame in every style.
+        tab.set_pane_frames(match mode {
+            "titles" | "fullscreen" => PaneFrameStyle::Titles,
+            "full" => PaneFrameStyle::Full,
+            _ => PaneFrameStyle::None,
+        });
+        tab.focus_pane_with_id(closed, false, false, CLIENT)
+            .unwrap();
+        if mode == "fullscreen" {
+            tab.toggle_active_pane_fullscreen(CLIENT);
+        }
+
+        fixture.dispatch(ScreenInstruction::CloseFocus {
+            target: PaneTarget::Focused(CLIENT),
+            completion: None,
+        });
+
+        assert_eq!(
+            fixture.errors(),
+            [(vec![closed], REFUSAL.to_owned())],
+            "{mode}"
+        );
+        assert!(notified(fixture.screen()).is_empty(), "{mode}");
+    }
+}

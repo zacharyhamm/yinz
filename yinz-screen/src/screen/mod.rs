@@ -3358,7 +3358,7 @@ impl Screen {
     /// Close a pane, and every pane that goes with it, because someone asked for it.
     ///
     /// Closes nothing if a plugin guards one of those panes. The refusal is then reported on the
-    /// completion and drawn on the pane, and returned for a caller with another way to report it.
+    /// completion and shown to the user, and returned for a caller with another way to report it.
     pub(crate) fn close_pane_explicitly(
         &mut self,
         id: PaneId,
@@ -3375,15 +3375,19 @@ impl Screen {
         None
     }
 
-    /// Why a plugin's guard refuses an explicit close of `id`, also drawn on the pane.
+    /// Why a plugin's guard refuses an explicit close of `id`, also shown to the user.
     /// `None` when nothing guards the panes that would close.
-    pub(super) fn refuse_guarded_close(&self, id: PaneId) -> Option<String> {
+    pub(super) fn refuse_guarded_close(&mut self, id: PaneId) -> Option<String> {
         let (guarded, refusal) = self.close_guard_refusal(id)?;
         // The guarded pane can be hidden, behind its scrollback editor or in another pane tab.
         let mut panes = vec![guarded];
         if id != guarded {
             panes.push(id);
         }
+        let drawn = panes.iter().any(|pane| {
+            self.tab_containing_pane(*pane)
+                .is_some_and(|tab| tab.frame_title_is_visible(*pane))
+        });
         self.core
             .bus
             .senders
@@ -3394,6 +3398,18 @@ impl Screen {
             ))
             .context("failed to show a refused close")
             .non_fatal();
+        // Without a title to draw it on, such as in no-UI fullscreen, a key would seem to do
+        // nothing. Trying again while the notification is up does not stack another.
+        let notified = self
+            .notices
+            .notifications
+            .iter()
+            .any(|notification| notification.text == refusal && !notification.is_dismissing());
+        if !drawn && !notified {
+            self.receive_toast(refusal.clone(), None, None, None, None)
+                .context("failed to notify of a refused close")
+                .non_fatal();
+        }
         Some(refusal)
     }
 

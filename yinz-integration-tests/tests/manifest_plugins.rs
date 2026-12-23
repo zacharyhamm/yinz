@@ -753,6 +753,61 @@ permissions "ReadApplicationState" "ChangeApplicationState"
     yinz.quit();
 }
 
+/// The close key has no caller to answer, so its refusal has to be visible without a title too.
+#[test]
+fn a_guarded_terminal_without_a_title_explains_a_refused_close_key() {
+    for no_ui_fullscreen in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let guard = yinz_test_support::stage_sdk_peer(directory.path(), "guard", "");
+        fs::write(
+            guard.join("plugin.kdl"),
+            r#"runner "exec"
+command "./peer" "close-guard"
+pane
+permissions "ReadApplicationState" "ChangeApplicationState"
+"#,
+        )
+        .unwrap();
+        let style = if no_ui_fullscreen { "titles" } else { "none" };
+        let mut yinz = TestRunner::new(TERMINAL_SIZE)
+            .with_config_dir(directory.path().to_owned())
+            .with_config(&format!(
+                r#"load_plugins clear-defaults=true {{}}
+pane_frame_style "{style}"
+keybinds {{
+    shared {{
+        bind "F1" {{ CloseFocus; }}
+        bind "F2" {{ ToggleFocusNoUiFullscreen; }}
+    }}
+}}"#
+            ))
+            .with_layout(LayoutInfo::Stringified(format!(
+                r#"layout {{ pane focus=true; pane {{ plugin location="file:{}"; }}; }}"#,
+                guard.display()
+            )))
+            .start();
+        let terminal = yinz.expect_pty_spawn();
+        terminal.output(b"TERMINAL READY\r\n");
+        yinz.wait_until("the guard is set", |grid| {
+            grid.contains("GUARD SET") && grid.contains("TERMINAL READY")
+        });
+        if no_ui_fullscreen {
+            yinz.send_stdin(b"\x1bOQ");
+            yinz.wait_until("the terminal covers the screen", |grid| {
+                !grid.contains("GUARD SET") && grid.contains("TERMINAL READY")
+            });
+        }
+
+        yinz.send_stdin(b"\x1bOP");
+
+        yinz.wait_until("the reason is notified", |grid| {
+            grid.contains("Still working (plugin_")
+        });
+        assert!(!terminal.is_exited());
+        yinz.quit();
+    }
+}
+
 #[path = "unit/manifest_plugins/client_timezone.rs"]
 mod client_timezone;
 
