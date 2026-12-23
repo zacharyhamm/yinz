@@ -312,10 +312,9 @@ without a second one, such as a hint, the scroll position or a host name without
 a session name, is centred in that height too. The session name is left out if
 the left side is too narrow for it.
 
-Two lines give way if that makes every tab visible: first the swap layout, which
-goes back to one line and is left out if that does not fit, and then the session
-name. If some tabs would be hidden either way, both stay. A hint never changes
-which of them are shown on two lines.
+First the swap layout and then the session name are left out if that makes every
+tab visible. If some tabs would be hidden either way, both stay. A hint never
+changes which of them are shown on two lines.
 
 With several tab groups, the group row takes the band's first row. The tabs take
 the others, so their titles wrap only if the band holds three rows or more. The

@@ -40,6 +40,9 @@ const GROUP_NAME_CAP: usize = 40;
 const HINT_SECONDS: f64 = 5.0;
 /// Emphasis levels a text component accepts.
 const TEXT_LEVELS: usize = 9;
+/// Resets the style that a text component leaves on. Beside a cutout, the row after it can start with
+/// a name that does not set all of its own.
+const COMPONENT_END: &str = "\x1b[0m";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Target {
@@ -398,7 +401,8 @@ impl Spaces {
 /// What stands at an end of a strip, beside its tiles and the plus button.
 enum End {
     /// The names, or the hint or indicator, as far as they fit in the strip's own text rows. Over
-    /// several rows they can be `stacked` in two lines. If not, the session name is left out there.
+    /// several rows they can be `stacked` in two lines. If not, the session name is left out there,
+    /// and so is the indicator: on one line it is wider still.
     Own {
         stacked: bool,
     },
@@ -986,8 +990,8 @@ impl TabBar {
         frame
     }
 
-    /// Lays out the tabs without a group row. Over several text rows, first the two lines of the swap
-    /// layout and then those of the names give way if that shows every tab.
+    /// Lays out the tabs without a group row. Over several text rows, first the swap layout and then
+    /// the session name are left out if that shows every tab.
     fn only_tab_row(&self, height: usize, cols: usize, gap: Option<CutoutColumns>) -> Vec<Row> {
         let layout = |(names, swap), hint| {
             let ends = Ends {
@@ -1004,21 +1008,27 @@ impl TabBar {
         let stacked = [(true, true), (true, false), (false, true), (false, false)]
             .into_iter()
             .filter(|stacked| (stacked.0 || names) && (stacked.1 || swap));
-        self.most_whole(cols, stacked, layout).unwrap_or_default()
+        // The current hint does not change which ends these are, so that it does not move the names, or
+        // the tabs across the cutout, and back.
+        self.most_whole(cols, stacked, |ends| layout(ends, false))
+            .and_then(|(ends, rows)| match self.hint {
+                Some(_) => layout(ends, true),
+                None => Some(rows),
+            })
+            .unwrap_or_default()
     }
 
     /// Lays out the rows with the first of these ends that shows every tab and group, or else every
-    /// tab, or else the first that fits. The current hint does not change which one that is, so that
-    /// it does not move the names, or the tabs across the cutout, and back.
+    /// tab, or else the first that fits. Returns those ends too.
     fn most_whole<T: Copy>(
         &self,
         cols: usize,
         ends: impl IntoIterator<Item = T>,
-        layout: impl Fn(T, bool) -> Option<Vec<Row>>,
-    ) -> Option<Vec<Row>> {
+        layout: impl Fn(T) -> Option<Vec<Row>>,
+    ) -> Option<(T, Vec<Row>)> {
         let mut best: Option<(usize, T, Vec<Row>)> = None;
         for ends in ends {
-            let Some(rows) = layout(ends, false) else {
+            let Some(rows) = layout(ends) else {
                 continue;
             };
             // The tabs are in the last row.
@@ -1032,12 +1042,7 @@ impl TabBar {
                 break;
             }
         }
-        let (_, ends, rows) = best?;
-        if self.hint.is_some() {
-            layout(ends, true)
-        } else {
-            Some(rows)
-        }
+        best.map(|(_, ends, rows)| (ends, rows))
     }
 
     /// Lays out the groups and the tabs under them. If a cutout crosses both, the names and the swap
@@ -1086,20 +1091,22 @@ impl TabBar {
                 || host(rows) >= self.host_label(self.host_name()).len
                 || layout(neither, false).is_none_or(|without| host(rows) >= host(&without))
         };
-        let without_swap = [Some((names, None)), names.and(Some(neither))];
-        let without_swap = without_swap.into_iter().flatten();
-        // A hint that fits beside the groups replaces the swap layout.
+        let ends = [
+            swap.map(|swap| (names, Some(swap))),
+            Some((names, None)),
+            names.and(Some(neither)),
+        ];
+        let best = self.most_whole(cols, ends.into_iter().flatten(), |ends| {
+            layout(ends, false).filter(|rows| ends.1.is_none() || keeps_host(rows))
+        });
+        let Some(((names, _), rows)) = best else {
+            return vec![];
+        };
+        // A hint that fits beside the groups replaces the swap layout. The names stay where they are.
         self.hint(cols, true)
-            .and_then(|_| self.most_whole(cols, without_swap.clone(), layout))
+            .and_then(|_| layout((names, None), true))
             .filter(|rows| rows.iter().any(|row| row.hinted))
-            .or_else(|| {
-                let with_swap = swap.map(|swap| (names, Some(swap)));
-                let ends = with_swap.into_iter().chain(without_swap);
-                self.most_whole(cols, ends, |ends, hint| {
-                    layout(ends, hint).filter(|rows| ends.1.is_none() || keeps_host(rows))
-                })
-            })
-            .unwrap_or_default()
+            .unwrap_or(rows)
     }
 
     fn draw(&self, frame: &mut Frame, row: Row) {
@@ -1216,7 +1223,7 @@ impl TabBar {
         let marker = sides.least_beside(active_tile(SHORTEST_NAME).room(), whole);
         if strip.ends.left.own() {
             let limit = cols.saturating_sub(marker.width);
-            self.prefix(&mut row, limit, None, &active_tile);
+            self.prefix(&mut row, limit, true, None, &active_tile);
         }
         let room = cols.saturating_sub(row.room());
         let budget = room
@@ -1299,15 +1306,12 @@ impl TabBar {
             ]
             .into_iter()
             // The session name goes before the host name gets any shorter.
-            .flat_map(|limits| {
-                let both_names = names.as_ref().map(|names| (limits, Some(names)));
-                both_names.into_iter().chain([(limits, None)])
-            })
-            .find_map(|((limit, active, with_button), names)| {
+            .flat_map(|limits| [(limits, true), (limits, false)])
+            .find_map(|((limit, active, with_button), session)| {
                 let mut row = Row::new(strip);
                 if strip.ends.left.own() {
                     let limit = limit.saturating_sub(marker.width);
-                    self.prefix(&mut row, limit, names, &active_tile);
+                    self.prefix(&mut row, limit, session, names.as_ref(), &active_tile);
                 }
                 row.flow(gap);
                 let spaces = Spaces {
@@ -1344,12 +1348,9 @@ impl TabBar {
 
         // Shorten the active name for the usual controls, but not for a hint, which soon goes.
         let own_status = strip.ends.right.own();
-        let lines = if strip.ends.right.stacked() {
-            strip.height
-        } else {
-            1
-        };
-        let indicator = own_status.then(|| self.indicator(lines)).flatten();
+        let indicator = (own_status && (strip.height == 1 || strip.ends.right.stacked()))
+            .then(|| self.indicator(strip.height))
+            .flatten();
         let indicator_width = indicator.as_ref().map_or(0, Block::room);
         let beside_controls = [button_room + indicator_width, button_room]
             .into_iter()
@@ -1801,12 +1802,14 @@ impl TabBar {
     /// Adds the host and session names. `cols` excludes the room kept for an overflow marker. In a
     /// short row the session name goes first, as soon as the active tile would need a name below its
     /// usual minimum. The host name is shortened only once the active name cannot be, and goes when
-    /// nothing of it would be left to read. Over several text rows, `names` has both names, one above
-    /// the other, if there is a session name that can be shown.
+    /// nothing of it would be left to read. Without `session` only the host name is shown. Over several
+    /// text rows, `names` has both names, one above the other, if there is a session name that can be
+    /// shown.
     fn prefix(
         &self,
         row: &mut Row,
         cols: usize,
+        session: bool,
         names: Option<&Block>,
         active_tile: &dyn Fn(usize) -> Tile,
     ) {
@@ -1818,6 +1821,10 @@ impl TabBar {
             if !matches!(name.as_str(), "" | "…") {
                 row.add(self.host_label(&name));
             }
+            return;
+        }
+        if !session {
+            row.add(host);
             return;
         }
         let room = cols.saturating_sub(active_tile(MIN_NAME_BUDGET).room());
@@ -2087,11 +2094,15 @@ impl TabBar {
             let indices = indices.iter().copied().filter(|index| *index < length);
             text = text.color_indices(level, indices.collect());
         }
-        Some(Line::encoded(
+        let mut line = Line::encoded(
             serialize_text(&text),
             width(&hint.text),
             grid_width(&hint.text),
-        ))
+        );
+        if filled {
+            line.ansi.push_str(COMPONENT_END);
+        }
+        Some(line)
     }
 
     /// The swap layout and its keys, or the active pane's scroll position. Over several text rows, the
@@ -2127,9 +2138,7 @@ impl TabBar {
             }
             let mut keys = component_keys(&keys, 0, dim);
             if height > 1 {
-                // Text components leave their style on, and the next row can start with a name that
-                // does not set all of its own.
-                keys.ansi.push_str("\x1b[0m");
+                keys.ansi.push_str(COMPONENT_END);
                 return Some(stack(keys, layout, height, self.background()));
             }
             keys.add(layout);

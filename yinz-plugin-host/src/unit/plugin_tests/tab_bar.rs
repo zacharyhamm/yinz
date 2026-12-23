@@ -820,6 +820,65 @@ fn cutout_swap_layout_keys_leave_the_host_name_its_style() {
     bar.verify().unwrap();
 }
 
+/// So can a hint, which is beside the groups.
+#[test]
+fn cutout_hint_leaves_the_host_name_its_style() {
+    let mut bar = start("zeus");
+    let mut tabs = tabs(&["A", "B"], 0);
+    for (id, tab) in tabs.iter_mut().enumerate() {
+        tab.group = Some(TabGroupInfo {
+            id: id as u32,
+            name: "work".into(),
+        });
+    }
+    bar.update(CLIENT, Event::TabUpdate(tabs)).unwrap();
+    for height in 2..=5 {
+        for dimmed in [None, Some(true)] {
+            let mut mode = ModeInfo {
+                session_name: Some("s".into()),
+                session_dimmed: dimmed,
+                ..Default::default()
+            };
+            mode.top_cutout = Some(yinz_types::data::CutoutColumns {
+                start: 40,
+                end: 56,
+                rows: height,
+            });
+            bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
+            let [without, with] = [false, true].map(|hinted| {
+                let hint = StyledText {
+                    text: "hint".into(),
+                    ..Default::default()
+                };
+                let hints = if hinted {
+                    bar.expect(
+                        PluginCommand::SetTimeout(FractionalSeconds::new(5.0)),
+                        TypedReply::Unit(()),
+                    )
+                    .unwrap();
+                    BTreeMap::from([(4, hint)])
+                } else {
+                    BTreeMap::new()
+                };
+                bar.update(CLIENT, Event::HintText(hints)).unwrap();
+                let done = bar.render(CLIENT, height, 100).unwrap();
+                let Ok(v1::Value::Frame(frame)) = done.value else {
+                    panic!("missing frame: {done:?}")
+                };
+                let drawn = cells(&frame, height, 100, &mode);
+                let text = |row: &[TerminalCharacter]| -> String {
+                    row.iter().map(|cell| cell.character).collect()
+                };
+                assert_eq!(text(&drawn[0]).contains("hint"), hinted, "{frame:?}");
+                let host = drawn.iter().find(|row| text(row).starts_with(" zeus "));
+                vec![host.unwrap()[..6].to_vec()]
+            });
+            assert_same_cells(&without, &with, "the host name keeps its style");
+        }
+    }
+    bar.verify().unwrap();
+}
+
 #[test]
 fn cutout_and_plain_swap_ribbons_fit_when_client_and_grid_arrows_differ() {
     let mut bar = start("host");

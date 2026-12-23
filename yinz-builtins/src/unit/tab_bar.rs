@@ -2739,6 +2739,37 @@ fn cutout_rows_leave_out_a_swap_layout_that_hides_tabs() {
     columns_of(&rows[1], "(yz)");
 }
 
+/// On one line it is wider than on two, so it must not come back there.
+#[test]
+fn cutout_swap_layout_hides_no_tabs_that_fit_without_it() {
+    let (mut kept, mut left_out) = (0, 0);
+    for columns in 50..=120 {
+        for height in 2..=5 {
+            let gap = columns * 2 / 5;
+            let info = tall_cutout(gap, gap + 12, height);
+            let mut bar = bar_with_ends("a-hostname", "yz", "vertical", &info);
+            let mut tabs = named_tabs(&["tests", "zsh", "server", "logs"], "vertical");
+            bar.tabs(&tabs);
+            let rows = bar.render(height, columns);
+            let whole = shows_all(&bar, &rows, tabs.len());
+            let text = rows.concat();
+            let (session, layout) = (text.contains("(yz)"), text.contains("VERTICAL"));
+            tabs[0].active_swap_layout_name = None;
+            bar.tabs(&tabs);
+            let without = bar.render(height, columns);
+            let fits = shows_all(&bar, &without, tabs.len());
+            assert!(whole || !fits, "{columns}: {rows:?} {without:?}");
+            // The session name does not go in its place.
+            if fits && without.concat().contains("(yz)") {
+                assert!(session, "{columns}: {rows:?} {without:?}");
+                kept += usize::from(layout);
+                left_out += usize::from(!layout);
+            }
+        }
+    }
+    assert!(kept > 0 && left_out > 0);
+}
+
 #[test]
 fn cutout_names_and_swap_layout_hide_no_tabs_or_groups_that_fit_without_them() {
     // The names and the swap layout go to the group row if the tabs need both ends.
@@ -2843,26 +2874,33 @@ fn cutout_session_name_hides_no_tabs_that_fit_without_it() {
 
 #[test]
 fn cutout_rows_keep_the_host_name_when_the_session_name_does_not_fit() {
-    let mut dropped = 0;
-    for columns in 25..=60 {
-        for gap in 4..columns / 2 {
-            let mut info = tall_cutout(gap, gap + 14, 3);
-            let mut bar = bar_with_ends("zeus", "yinz", "base", &info);
-            let tabs: Vec<_> = (0..4).map(|index| tab(index, "zsh", index == 0)).collect();
-            bar.tabs(&tabs);
-            let both = bar.render(3, columns).concat();
-            info.session_name = Some(SessionName::from("yinz"));
-            info.style.hide_session_name = true;
-            bar.mode(&info);
-            let alone = bar.render(3, columns).concat();
-            assert!(
-                both.contains("zeus") || !alone.contains("zeus"),
-                "{columns}, {gap}: {both:?} {alone:?}"
-            );
-            dropped += usize::from(both.contains("zeus") && !both.contains("yinz"));
+    for (height, groups) in [(1, false), (3, false), (2, true)] {
+        let mut dropped = 0;
+        for columns in 25..=60 {
+            for gap in 4..columns / 2 {
+                let mut info = tall_cutout(gap, gap + 14, height);
+                let mut bar = bar_with_ends("zeus", "yinz", "base", &info);
+                let tabs: Vec<_> = (0..4)
+                    .map(|index| {
+                        let group = if groups { index as u32 } else { 0 };
+                        grouped(tab(index, "zsh", index == 0), group, "work")
+                    })
+                    .collect();
+                bar.tabs(&tabs);
+                let both = bar.render(height, columns).concat();
+                info.session_name = Some(SessionName::from("yinz"));
+                info.style.hide_session_name = true;
+                bar.mode(&info);
+                let alone = bar.render(height, columns).concat();
+                assert!(
+                    both.contains("zeus") || !alone.contains("zeus"),
+                    "{height}, {columns}, {gap}: {both:?} {alone:?}"
+                );
+                dropped += usize::from(both.contains("zeus") && !both.contains("yinz"));
+            }
         }
+        assert!(dropped > 0);
     }
-    assert!(dropped > 0);
 }
 
 /// Two lines that do not fit beside the cutout would leave its left side empty.
@@ -2976,6 +3014,41 @@ fn cutout_names_and_swap_layout_span_the_groups_and_the_tabs() {
         bar.hint(130, &"h".repeat(130));
         assert_eq!(bar.render(height, 140), rows);
     }
+}
+
+/// Without the swap layout on two lines, some of these bars would show more groups with the names on
+/// one.
+#[test]
+fn cutout_hint_beside_the_groups_leaves_the_names_in_their_rows() {
+    let tabs: Vec<_> = ["frontend-1", "backend-main", "a-long-group-name-"]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| grouped(tab(index, "main", index == 1), index as u32, name))
+        .map(|tab| TabInfo {
+            active_swap_layout_name: Some("vertical".into()),
+            ..tab
+        })
+        .collect();
+    let mut stacked = 0;
+    for columns in 90..=130 {
+        for height in [2, 5] {
+            let gap = columns * 3 / 5 - 7;
+            let info = tall_cutout(gap, gap + 14, height);
+            let mut bar = bar_with_ends("a-long-hostname", "yinz", "base", &info);
+            bar.tabs(&tabs);
+            let names = |rows: &[String]| {
+                ["a-long-hostname", "(yinz)"]
+                    .map(|name| rows.iter().position(|row| row.contains(name)))
+            };
+            let rows = bar.render(height, columns);
+            bar.hint(12, &"h".repeat(12));
+            let hinted = bar.render(height, columns);
+            assert!(hinted[0].contains("hhh"), "{columns}: {hinted:?}");
+            assert_eq!(names(&hinted), names(&rows), "{rows:?} {hinted:?}");
+            stacked += usize::from(rows[1..].concat().contains("(yinz)"));
+        }
+    }
+    assert!(stacked > 0);
 }
 
 #[test]
