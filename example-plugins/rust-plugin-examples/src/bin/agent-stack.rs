@@ -51,7 +51,9 @@ impl Plugin for AgentStack {
     fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
         if let Event::PaneUpdate(manifest) = event {
             let before = std::mem::take(&mut self.arranged);
-            for (groups, tree) in manifest.panes.values().filter_map(|tab| arrangement(tab)) {
+            // The manifest is a hash map. Visit the tabs in position order.
+            let tabs: BTreeMap<_, _> = manifest.panes.into_iter().collect();
+            for (groups, tree) in tabs.values().filter_map(|tab| arrangement(tab)) {
                 if !before.contains(&groups) {
                     // A refused tab is not remembered, so the next update tries it again.
                     if let Err(error) = h.command(C::ArrangePanes(tree)) {
