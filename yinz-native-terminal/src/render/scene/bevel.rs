@@ -257,6 +257,7 @@ fn push_edges(
     // column.
     let mut lines: Vec<[Option<usize>; 2]> = Vec::new();
     for col in 0..size.cols {
+        let last_is_next = col + 2 == size.cols && face(col + 1).is_some();
         let Some((mark, face)) = button(row, Some(col)).zip(face(col)) else {
             continue;
         };
@@ -278,6 +279,9 @@ fn push_edges(
         let starts = button(row, col.checked_sub(1)) != Some(mark) && !is_arrow(state, row, col);
         let ends = next != Some(mark)
             && !(next.is_none() && col + 1 < size.cols && is_arrow(state, row, col + 1));
+        // The last cell can show less of itself than the edge is deep. The inner rings then end here.
+        let button_end =
+            (last_is_next && next == Some(mark)).then(|| to + metrics.width as i32 + right);
         for (ring, inset) in rings.insets().enumerate() {
             let (upper, lower) = (
                 rings.color(upper, face, inset),
@@ -285,7 +289,12 @@ fn push_edges(
             );
             let stroke = rings.stroke;
             let inside = |edge: bool| if edge { inset as i32 } else { 0 };
-            let (from, to) = (from + inside(starts), to - inside(ends));
+            let from = from + inside(starts);
+            let end_before = button_end.map(|end| end - inset as i32);
+            let (to, ends) = match end_before.filter(|end| *end <= to) {
+                Some(end) => (end, true),
+                None => (to - inside(ends), ends),
+            };
             let (top, bottom) = (
                 span.start + inside(!mark.joined),
                 span.end - inside(ends_below),

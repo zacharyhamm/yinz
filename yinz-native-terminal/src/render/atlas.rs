@@ -523,7 +523,7 @@ impl GlyphCache {
         self.fonts.label_face(kind, style)
     }
 
-    /// Whether `font` draws every character of `text`.
+    /// Whether labels have `text` in `font`, as in [`FontStack::draws`].
     pub fn draws(&self, font: FontId, text: &str) -> bool {
         self.fonts.draws(font, text)
     }

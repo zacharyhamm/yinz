@@ -1,5 +1,6 @@
 use super::*;
 use crate::emulation::color::{Paints, Srgb};
+use crate::emulation::screen_buffer::CursorShape;
 use crate::emulation::selection::Selection;
 use crate::emulation::terminal::TerminalState;
 use crate::render::retained::RetainedScene;
@@ -351,6 +352,109 @@ fn a_character_over_cells_with_different_paint_keeps_them() {
     );
 }
 
+/// The default colours of text and of what is behind it have the same value in a cell.
+#[test]
+fn reversed_cells_in_the_default_colours_have_a_label_of_their_own() {
+    let mut cache = cache();
+    let width = cache.metrics().width as i32;
+    let mark = |cell: &mut WireCell| cell.attrs |= ButtonCell::default().attrs();
+    let state = Painter::state(2, 24, |painter| {
+        painter.styled(0, 0, " iiiiii", mark);
+        painter.styled(0, 7, "WWW ", |cell| {
+            mark(cell);
+            cell.attrs |= ATTR_REVERSE;
+        });
+        painter.hidden_cursor(1, 0);
+    });
+    let scene = row(&state, &mut cache, None);
+    let (narrow, reversed): (Vec<_>, Vec<_>) = scene
+        .glyphs
+        .iter()
+        .partition(|quad| quad.color == Paints::default().foreground);
+    assert_eq!(narrow.len(), 6);
+    assert!(!reversed.is_empty());
+    assert!(extent(&narrow).1 <= 7 * width);
+    assert!(extent(&reversed).0 >= 7 * width);
+}
+
+/// Letters have only some sizes. One above the size set would not leave room for all of them.
+#[test]
+fn a_label_that_just_fits_is_drawn_whole() {
+    let label = LabelFont {
+        size: Some(14.64),
+        ..proportional()
+    };
+    let mut cache = GlyphCache::new(stack(Some(label), None));
+    let width = cache.metrics().width as f32;
+    let face = cache
+        .label_face(LabelKind::Button, FaceStyle::Regular)
+        .unwrap();
+    assert_eq!(face.size, 14.64);
+    let mut tight = 0;
+    for (wide, narrow) in (0..24).flat_map(|wide| (0..24 - wide).map(move |narrow| (wide, narrow)))
+    {
+        let text = format!("{}{}W", "m".repeat(wide), "i".repeat(narrow));
+        let shaped = cache.shape_label(face.font, face.size, &text);
+        let room = text.len() as f32 * width;
+        // With letters of 14.75 pixels these would be wider than their cells.
+        if shaped.width > room || shaped.width * 14.75 / 14.64 <= room {
+            continue;
+        }
+        tight += 1;
+        let last = *row(&button(&text), &mut cache, None).glyphs.last().unwrap();
+        let mut sizes = (0..LABEL_STEPS).flat_map(|shift| [(58, shift), (59, shift)]);
+        let whole = sizes.any(|(size, shift)| {
+            let key = LabelKey {
+                font: face.font,
+                glyph: shaped.glyphs.last().unwrap().glyph,
+                size,
+                shift,
+            };
+            matches!(cache.label_glyph(key), Lookup::Rendered(glyph) if glyph.entry == last.entry)
+        });
+        assert!(whole, "{text}: {last:?}");
+    }
+    assert!(tight > 0);
+}
+
+#[test]
+fn a_wide_blank_after_a_label_is_not_a_part_of_it() {
+    let state = Painter::state(2, 24, |painter| {
+        painter.styled(0, 0, " WWWW", on_button);
+        painter.wide_styled(0, 5, '\u{3000}', on_button);
+        painter.hidden_cursor(1, 0);
+    });
+    let mut cache = cache();
+    let paints = Paints::default();
+    let context = context(&state, &paints, &cache);
+    let mut scratch = RowScratch::default();
+    let mut scene = RowScene::default();
+    build_row(&context, &mut cache, 0, &mut scratch, &mut scene);
+    let [segment] = &segments(&scratch.row_paints, 0..7, &[])[..] else {
+        panic!("one label");
+    };
+    assert_eq!((&segment.cells, segment.before), (&(1..5), 1));
+    assert!(segment.after > 0);
+}
+
+/// Several cells can be drawn as one character, also where their backgrounds differ.
+#[test]
+fn a_character_over_the_end_of_a_label_is_drawn_whole() {
+    let other: fn(&mut WireCell) = |cell| {
+        cell.bg = WireColor::Rgb(10, 20, 30).pack();
+        cell.attrs |= ATTR_GROUP_CONTINUE;
+    };
+    for text in ["b", "\u{f013}"] {
+        let state = styled_button(&[(" a", plain), (text, other), (" ", plain)]);
+        let (labels, grid) = (
+            row(&state, &mut cache(), None),
+            row(&state, &mut grid_cache(), None),
+        );
+        assert!(!grid.glyphs.is_empty());
+        assert_eq!(places(&labels), places(&grid), "{text:?}");
+    }
+}
+
 #[test]
 fn a_label_does_not_move_when_it_blinks() {
     // Without a blink's paint, both letters have the same one and are kerned.
@@ -453,6 +557,31 @@ fn selected_and_right_to_left_labels_stay_in_their_cells() {
         places(&row(&state, &mut cache(), Some(&selection))),
         places(&row(&state, &mut grid_cache(), Some(&selection)))
     );
+    // This label is wider than its cells and reaches into the blanks beside them, which look
+    // different while they are selected or have the cursor.
+    let wide = button(" MMOON  ");
+    let free = places(&row(&wide, &mut cache(), None));
+    let grid = places(&row(&wide, &mut grid_cache(), None));
+    assert_ne!(free, grid);
+    for (start, end, expected) in [(6, 7, &grid), (7, 9, &free)] {
+        let selection = Selection::at(0, start).extended_to(0, end);
+        let scene = row(&wide, &mut cache(), Some(&selection));
+        assert_eq!(&places(&scene), expected, "{start} {end}");
+    }
+    for (col, expected) in [(0, &grid), (6, &grid), (7, &free)] {
+        let with_cursor = Painter::state(2, 24, |painter| {
+            painter.styled(0, 0, " MMOON  ", on_button);
+            painter.cursor(0, col, CursorShape::Block);
+        });
+        let scene = row(&with_cursor, &mut cache(), None);
+        assert_eq!(&places(&scene), expected, "{col}");
+    }
+    // One that keeps to its cells stays in its font.
+    let selection = Selection::at(0, 8).extended_to(0, 9);
+    assert_eq!(
+        places(&row(&state, &mut cache(), Some(&selection))),
+        places(&row(&state, &mut cache(), None))
+    );
     // Hebrew, Arabic, its numbers, Adlam and Samaritan.
     for text in [
         "\u{5e9}\u{5dc}",
@@ -512,6 +641,23 @@ fn a_larger_label_stays_in_its_row() {
     assert!(!scene.glyphs.is_empty());
     for glyph in &scene.glyphs {
         assert!(glyph.y >= 0 && glyph.y + glyph.entry.height as i32 <= height);
+    }
+}
+
+#[test]
+fn an_accent_over_a_capital_is_not_cut_off() {
+    let mut cache = GlyphCache::new(stack(Some(LabelFont::default()), None));
+    for text in [" \u{c9} ", " \u{c5} "] {
+        let state = button(text);
+        let drawn = |scene: RowScene| {
+            let quads = scene.glyphs.iter();
+            quads
+                .map(|quad| (quad.y, quad.entry.height))
+                .collect::<Vec<_>>()
+        };
+        let grid = drawn(row(&state, &mut grid_cache(), None));
+        assert!(grid[0].0 < 0, "{text} should reach over its cell");
+        assert_eq!(drawn(row(&state, &mut cache, None)), grid, "{text}");
     }
 }
 

@@ -542,6 +542,39 @@ fn deep_edges_go_around_a_button_of_two_rows() {
     assert_eq!(pixel(&edges, x, 2 * height - 3), Some(dark));
 }
 
+/// A pane title can end within its last cell, of which then less shows than its edge is deep.
+#[test]
+fn deep_edges_are_whole_beside_a_last_cell_that_is_cut_off() {
+    let state = Painter::state(1, 8, |painter| {
+        painter.styled(0, 0, "        ", face(RAISED));
+    });
+    let CellMetrics { width, height, .. } = metrics();
+    let (width, height) = (width as i32, height as i32);
+    for shading in [ButtonEdge::Solid, ButtonEdge::Soft] {
+        for depth in [1, 3, 16] {
+            let set = edges_set(depths(depth, None, Some(shading)), 1.0).unwrap();
+            let cut_by = |cut: i32| {
+                let places = row_places(0..1, 0, (height as u32, 0), 0..height, (0, -cut));
+                edges_of(&state, set, Some(places))
+            };
+            let whole = cut_by(0);
+            for cut in 1..width {
+                let edges = cut_by(cut);
+                let end = 8 * width - cut;
+                assert!(edges.iter().all(|rect| rect.width > 0 && rect.height > 0));
+                assert!(edges.iter().all(|rect| rect.x + rect.width as i32 <= end));
+                for (x, y) in (0..3 * width).flat_map(|x| (0..height).map(move |y| (x, y))) {
+                    assert_eq!(
+                        pixel(&edges, end - 1 - x, y),
+                        pixel(&whole, 8 * width - 1 - x, y),
+                        "{shading:?} {depth} {cut}: {x} {y}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_change_of_edges_rebuilds_the_scene() {
     let mut cache = cache();

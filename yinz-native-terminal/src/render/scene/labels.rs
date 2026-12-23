@@ -2,7 +2,7 @@
 //! label keeps to the button's cells, but its letters have their font's own widths.
 use crate::emulation::screen_buffer::Occupancy;
 use crate::render::atlas::{GlyphCache, LabelKey, Lookup};
-use crate::render::scene::centering::pane_at;
+use crate::render::scene::centering::{pane_at, same_background};
 use crate::render::scene::glyphs::{is_invisible, push_glyphs, spill_room};
 use crate::render::scene::runs::{clipped, push_run_glyph};
 use crate::render::scene::units::{push_unit, UnitCols};
@@ -105,22 +105,16 @@ fn segments(cells: &[RowCell], face: Range<usize>, lines: &[usize]) -> Vec<Segme
     for col in face.clone() {
         let entry = &cells[col];
         if entry.occupancy == Occupancy::WideTail {
-            if let Some(last) = found.last_mut().filter(|_| open) {
+            // That of a blank character is as blank.
+            if let Some(last) = found.last_mut().filter(|_| open && blank == 0) {
                 last.cells.end = col + 1;
             }
             continue;
         }
         // The cells' own colours, which a selection does not change.
-        let background = |at: usize| {
-            let cell = &cells[at].cell;
-            if cell.has(ATTR_REVERSE) {
-                cell.fg
-            } else {
-                cell.bg
-            }
-        };
         let other = col > face.start
-            && (background(col) != background(col - 1) || cells[col].down != cells[col - 1].down);
+            && (!same_background(entry.cell, cells[col - 1].cell)
+                || entry.down != cells[col - 1].down);
         if is_sprite(entry.cell.character()) || other {
             open = false;
             blank = 0;
@@ -437,14 +431,20 @@ fn push_segment(
 ) -> bool {
     // A selection, the cursor and an input method show cells, which then have to be where the
     // letters are.
-    let in_cells = segment.cells.clone().any(|col| {
+    let shows_cell = |col: usize| {
         let entry = &cells[col];
         entry.held
             || entry.composing
             || context.selects(row, col)
             || context.cursor_breaks_runs == Some((row, col))
-    });
-    if in_cells || has_fixed_parts(&cells[segment.cells.clone()]) {
+    };
+    let in_cells = segment.cells.clone().any(shows_cell);
+    // The cells of one character can have different backgrounds or be in different panes.
+    let splits_character = cells[segment.cells.start].continuation
+        || cells[segment.cells.clone()]
+            .iter()
+            .any(|entry| entry.unit_end > segment.cells.end);
+    if in_cells || splits_character || has_fixed_parts(&cells[segment.cells.clone()]) {
         return false;
     }
     let Some(pieces) = pieces(context, cache, cells, row, &mut segment, kind) else {
@@ -493,14 +493,16 @@ fn push_segment(
         .sum::<f32>()
         - fixed;
     let fit = ((right - left - fixed) / text.max(1.0)).min(1.0);
-    let raster = if fit < 1.0 {
-        steps(size * fit.max(SMALLEST))
+    // Glyphs have only some sizes, and their places follow the one they get.
+    let scale_of = |raster: u32| raster as f32 / LABEL_STEPS as f32 / size;
+    let nearest = (size * LABEL_STEPS as f32).round() as u32;
+    let raster = if fixed + text * scale_of(nearest) <= right - left {
+        nearest
     } else {
-        (size * LABEL_STEPS as f32).round() as u32
+        steps(size * fit.max(SMALLEST))
     }
     .max(1);
-    // Glyphs have only some sizes, and their places follow the one they get.
-    let scale = raster as f32 / LABEL_STEPS as f32 / size;
+    let scale = scale_of(raster);
     if fixed + text * scale > right - left && fit < SMALLEST {
         let Some(short) = shorten(laid, cache, cells, (metrics.width, scale, right - left)) else {
             return false;
@@ -512,9 +514,18 @@ fn push_segment(
         .map(|piece| width_of(piece, metrics.width, scale))
         .sum();
 
+    let mut pen = place(&segment, metrics.width, width);
+    // The letters can reach into a blank cell on each side, which then must not show either.
+    let own = segment.cells.start as f32 * metrics.width as f32
+        ..segment.cells.end as f32 * metrics.width as f32;
+    if (segment.before > 0 && pen < own.start && shows_cell(segment.cells.start - 1))
+        || (segment.after > 0 && pen + width > own.end && shows_cell(segment.cells.end))
+    {
+        return false;
+    }
+
     let height = origin_y..origin_y + metrics.height as i32;
     let limits = (left.floor() as i32, right.ceil() as i32);
-    let mut pen = place(&segment, metrics.width, width);
     for piece in &laid {
         match piece {
             Laid::Cells(range) => {
@@ -557,7 +568,11 @@ fn push_segment(
                         entry,
                         color: source.paint.foreground,
                     };
-                    quad.cut_to(&height);
+                    // The accent of a letter can reach over the cell as in other text, but not a
+                    // stack of marks, or a symbol higher than the letters, such as a bar.
+                    if source.cluster || !source.cell.character().is_alphabetic() {
+                        quad.cut_to(&height);
+                    }
                     if quad.entry.height > 0 {
                         push_run_glyph(
                             out,

@@ -2,9 +2,9 @@
 //! in the terminal's cells, and their shaped text. Without such a font, a label is drawn in cells like
 //! any other text.
 use crate::text::font::{
-    farthest, own_script, FaceRequest, FaceStyle, FontFeature, FontId, FontOptions, FontStack,
-    Glyph, GlyphBitmap, GlyphId, EMBEDDED_BOLD_THRESHOLD, LIGATURE_FEATURES, MAX_FONT_SIZE,
-    MIN_FONT_SIZE, PRIMARY_SOURCES,
+    farthest, own_script, wants_color, FaceRequest, FaceStyle, FontFeature, FontId, FontOptions,
+    FontStack, Glyph, GlyphBitmap, GlyphId, EMBEDDED_BOLD_THRESHOLD, LIGATURE_FEATURES,
+    MAX_FONT_SIZE, MIN_FONT_SIZE, PRIMARY_SOURCES, TEXT_PRESENTATION,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -328,10 +328,14 @@ impl FontStack {
         })
     }
 
-    /// Whether `font` draws every character of `text`.
+    /// Whether labels have `text` in `font`. An emoji that other text has in color is not, even if
+    /// the font has it in one color.
     pub fn draws(&self, font: FontId, text: &str) -> bool {
-        text.chars()
-            .all(|character| self.map(font, character).is_some())
+        let in_color = wants_color(text) && !text.contains(TEXT_PRESENTATION);
+        !in_color
+            && text
+                .chars()
+                .all(|character| self.map(font, character).is_some())
     }
 
     /// The features set for labels in `font`: those of other text if it is the terminal's font.

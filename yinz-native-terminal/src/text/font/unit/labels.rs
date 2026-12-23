@@ -1,6 +1,6 @@
 use super::*;
 use crate::text::discovery::Discovery;
-use crate::text::font::DEFAULT_FONT_SIZE;
+use crate::text::font::{DEFAULT_FONT_SIZE, EMOJI_FONT};
 
 /// Inter Regular and Bold: a proportional family with printable ASCII and an ellipsis.
 pub(crate) const PROPORTIONAL: &str = "Inter";
@@ -296,6 +296,24 @@ fn a_label_in_the_terminals_family_follows_its_ligatures_by_any_name() {
     assert_eq!(glyphs(terminal, "iosevka TERM", false), apart);
     // Another font than the terminal's keeps its own.
     assert_eq!(glyphs(None, "Iosevka Term", false), joined);
+}
+
+/// Families such as DejaVu Sans have many emoji in one colour, and U+FE0F, which asks for all of them.
+#[test]
+fn an_emoji_that_other_text_has_in_color_is_not_drawn_in_a_label_font() {
+    let fonts = stack(Some(proportional()), None);
+    // The only font here with such characters. Which one it is does not matter.
+    for (text, drawn) in [
+        ("\u{2764}", true),
+        ("\u{1f1e9}\u{1f1ea}", false),
+        ("\u{1f44d}\u{1f3fb}", false),
+    ] {
+        let has_all = text
+            .chars()
+            .all(|character| fonts.map(EMOJI_FONT, character).is_some());
+        assert!(has_all, "{text:?}");
+        assert_eq!(fonts.draws(EMOJI_FONT, text), drawn, "{text:?}");
+    }
 }
 
 #[test]
