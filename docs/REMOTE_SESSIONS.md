@@ -801,9 +801,24 @@ Not run for the outage check:
 - closing a laptop for 5 minutes and opening it again;
 - changing from one Wi-Fi network to another while attached;
 - an outage of over 10 minutes on real hardware;
-- anything on macOS.
+- the two cuts above with macOS on either end.
 
 `remote_transport "ssh"` stays the default until these have been done.
+
+#### macOS test results
+
+Checked on 2026-12-22 at commit `651b8896d` on macOS 27.3, arm64, with Rust 1.100.1 (#1061). These are
+automated tests on one machine. The tunnel ran over loopback, and local programs stood in for SSH.
+
+| Command | Result |
+|---|---|
+| `cargo x test -- -p yinz-tunnel` | 83 passed, then 6 more runs of all 83 passed |
+| `cargo x test -- -p yinz -p yinz-client -p yinz-native-terminal -p yinz-process --no-fail-fast -E 'test(quic) \| test(tunnel) \| test(relay)'` | 67 passed |
+| `cargo x test -- -p yinz --test remote_tunnel` | 9 passed |
+
+They cover the relay and helper processes, attaching through a tunnel, the fallback to SSH, cuts that a
+proxy on loopback emulates, and restarting a native window. They do not cover sleep, a change of network, a
+real link, a tailnet or a real SSH server on macOS.
 
 ### Native inventory
 

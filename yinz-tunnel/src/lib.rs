@@ -136,7 +136,7 @@
 //!   for about a minute, and the client comes back from another IP address. The fixture's
 //!   `quic_window_` tests take a native window through such a cut and through one that outlasts the
 //!   idle timeout. A physical network change, such as from Wi-Fi to a mobile network, has not been
-//!   tested, and nothing here has run on macOS.
+//!   tested. On macOS only the tests listed under Platforms have run.
 //!
 //! # Sleep
 //!
@@ -184,13 +184,16 @@
 //!
 //! # Platforms
 //!
-//! Built and tested on Linux x86_64 only. For Linux aarch64 and macOS aarch64, only the dependency
-//! graph has been resolved, which does not show that the crate builds there. Release CI builds the
-//! `yinz` binary, and so this crate, for both, but runs none of its tests there. Before relying on
-//! macOS, run `cargo x test -- -p yinz-tunnel`, `cargo x test -- -p yinz --test remote_tunnel` and
-//! `cargo x test -- -p yinz --test session_recreation -E 'test(/^remote_relay_process::/)'` on a Mac.
-//! The outage tests that give the client a new IP address run on Linux only. [`bridge`] describes an
-//! assumption about Unix sockets that has been verified on Linux only.
+//! Built and tested on Linux x86_64 and macOS aarch64. For Linux aarch64, only the dependency graph
+//! has been resolved, which does not show that the crate builds there. Release CI builds the `yinz`
+//! binary, and so this crate, for all three, but runs none of its tests on the aarch64 targets.
+//!
+//! On macOS 27.3 these passed on 2026-12-22, all on one machine and over loopback:
+//! `cargo x test -- -p yinz-tunnel`, `cargo x test -- -p yinz --test remote_tunnel` and the tests of
+//! the relay process, `remote_relay_process`, in `session_recreation`. docs/REMOTE_SESSIONS.md has the
+//! details. The two `#[ignore]`d tests above were not run there, so the measured recovery times are
+//! from Linux only. The outage tests that give the client a new IP address exist on Linux only.
+//! [`bridge`] and the helper's tests describe where Unix sockets behave differently on macOS.
 //!
 //! Source updates (`cargo x source-build <target>` and "Update Yinz from local main") compile the
 //! binary with cargo-zigbuild, so they now compile the C and assembly sources of aws-lc-sys with
