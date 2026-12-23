@@ -3170,13 +3170,16 @@ impl Screen {
             .unwrap_or(false)
     }
 
-    /// Whether the client's focus is on an overlay pane or a floating plugin pane, the places
-    /// where dialogs and pickers open.
+    /// Whether the client's focus is on an overlay pane, a floating plugin pane or a plugin pane
+    /// standing in for a hidden one, the places where dialogs and pickers open. The `agent_exit`
+    /// prompt stands in for its agent's pane, usually a tiled one.
     pub(super) fn dialog_holds_focus(&self, client_id: ClientId) -> bool {
         self.get_active_tab(client_id).is_ok_and(|tab| {
             tab.overlay_holds_focus(client_id)
                 || tab.get_active_pane_id(client_id).is_some_and(|pane| {
-                    matches!(pane, PaneId::Plugin(_)) && tab.pane_id_is_floating(&pane)
+                    matches!(pane, PaneId::Plugin(_))
+                        && (tab.pane_id_is_floating(&pane)
+                            || tab.stands_in_for_a_pane(pane).is_some())
                 })
         })
     }

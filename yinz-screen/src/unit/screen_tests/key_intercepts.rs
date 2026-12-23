@@ -162,11 +162,12 @@ fn a_key_a_layer_resolved_goes_to_the_intercepting_plugin_first() {
     assert_eq!(intercepted_keys(&events), [(plugin, 'b')]);
 }
 
-/// Dialogs and pickers, in overlay or floating plugin panes, keep their keys while a plugin has a key layer.
+/// Dialogs and pickers keep their keys while a plugin has a key layer. They open in overlay or
+/// floating plugin panes, or in place of a pane they hide.
 #[test]
 fn the_overlay_check_reports_a_focused_dialog() {
     use crate::route::NotificationEnd;
-    use yinz_bus::screen::FOCUSED_DIALOG_WANTS_KEY;
+    use yinz_bus::{pty::ReplacedPane, screen::FOCUSED_DIALOG_WANTS_KEY};
 
     let mut mock = MockScreen::new(Size { cols: 80, rows: 24 });
     let client = mock.main_client_id;
@@ -234,6 +235,43 @@ fn the_overlay_check_reports_a_focused_dialog() {
         send(ScreenInstruction::ClosePane(pane, None, None, None));
         assert_eq!(answer(), "false", "{pane:?} closed");
     }
+
+    let agent = PaneId::Terminal(crate::TerminalId::new(60));
+    open(
+        agent,
+        NewPanePlacement::Tiled {
+            direction: None,
+            borderless: None,
+        },
+    );
+    assert_eq!(answer(), "false", "a tiled terminal");
+    let replace = |pane, replaced| {
+        send(ScreenInstruction::ReplacePane(Box::new(
+            ReplacePaneRequest {
+                new_pane_id: pane,
+                hold_for_command: None,
+                pane_title: None,
+                invoked_with: None,
+                replaced,
+                client_id_tab_index_or_pane_id: ClientTabIndexOrPaneId::PaneId(agent),
+                completion_tx: None,
+            },
+        )));
+    };
+    // Like the `agent_exit` prompt, which hides the exited agent's tiled pane.
+    let prompt = PaneId::Plugin(PluginId::new(103));
+    replace(prompt, ReplacedPane::Suppress);
+    assert_eq!(answer(), FOCUSED_DIALOG_WANTS_KEY, "a tiled prompt");
+    send(ScreenInstruction::ClosePane(prompt, None, None, None));
+    assert_eq!(answer(), "false", "the agent's pane is back");
+
+    let editor = PaneId::Terminal(crate::TerminalId::new(61));
+    replace(editor, ReplacedPane::Suppress);
+    assert_eq!(answer(), "false", "a terminal over a tiled pane");
+    send(ScreenInstruction::ClosePane(editor, None, None, None));
+
+    replace(PaneId::Plugin(PluginId::new(104)), ReplacedPane::Close);
+    assert_eq!(answer(), "false", "a tiled plugin pane that hides nothing");
     mock.teardown(vec![thread]);
 }
 

@@ -365,10 +365,12 @@ A key resolves in this order:
    user unlocks into Normal mode: plugins cannot intercept unbound keys there, and
    layers get them.
 4. A focused overlay pane or floating plugin pane gets the key as it does without
-   layers, and no layer sees it. Dialogs and pickers such as the quit confirmation,
-   the file finder and the configuration open in such panes, so the keys they show
-   keep working. A focused tiled plugin pane does not come first: it receives no key
-   that a layer binds or swallows.
+   layers, and no layer sees it. So does a focused plugin pane that hides the pane it
+   was opened in place of, tiled or not. Dialogs and pickers such as the quit
+   confirmation, the file finder and the configuration open in such panes, and so does
+   the `yinz:agent-exit` prompt over an exited agent, so the keys they show keep
+   working. Any other focused tiled plugin pane does not come first: it receives no
+   key that a layer binds or swallows.
 5. Layers are searched from newest to oldest. The first match runs. Below a layer
    with `swallow_unmatched`, no older layer is searched and an unmatched key is
    dropped.

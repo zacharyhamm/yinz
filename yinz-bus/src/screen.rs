@@ -78,8 +78,9 @@ pub struct InitialClientMode {
 }
 
 /// The answer to [`ScreenInstruction::ContextMenuHandleKeyIfOpen`] when nothing took the key but
-/// an overlay pane or a floating plugin pane has the client's focus. Dialogs and pickers are such
-/// panes, and they come before the plugins' key layers.
+/// an overlay pane, a floating plugin pane or a plugin pane standing in for a hidden one has the
+/// client's focus. Dialogs, pickers and the `agent_exit` prompt are such panes, and they come
+/// before the plugins' key layers.
 pub const FOCUSED_DIALOG_WANTS_KEY: &str = "focused-dialog";
 
 /// Instructions that can be sent to the [`Screen`].
