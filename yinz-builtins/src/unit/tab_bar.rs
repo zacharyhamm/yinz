@@ -2052,6 +2052,30 @@ fn cutout_keeps_tab_four_clickable_after_focus_and_scroll_updates() {
 }
 
 #[test]
+fn cutout_shows_scroll_when_two_tabs_fit_on_each_side() {
+    for columns in [89, 94] {
+        let mut bar = Bar::new();
+        bar.mode(&cutout(36, 50));
+        let mut tabs = named_tabs(&["one", "two", "three", "four"], "vertical");
+        tabs[1].active_swap_layout_name = Some("vertical".into());
+        tabs[2].active_swap_layout_name = Some("base".into());
+        bar.tabs(&tabs);
+        bar.render(1, columns);
+        let expected = bar.regions().to_vec();
+        tabs[0].active = false;
+        tabs[2].active = true;
+        bar.tabs(&tabs);
+        bar.event(Event::ActivePaneScroll(Some((2, 20))));
+        let rows = bar.render(1, columns);
+        assert!(rows[0].contains("[ SCROLL 2/20 ]"), "{rows:?}");
+        assert!(shows_all(&bar, &rows, 4));
+        assert_eq!(bar.regions(), expected);
+        bar.click((0, 67), switch(4));
+        bar.click((0, 70), NEW_TAB);
+    }
+}
+
+#[test]
 fn cutout_keeps_targets_with_scroll_or_shared_layout_keys() {
     for height in [1, 3] {
         let mut bar = Bar::new();

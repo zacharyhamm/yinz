@@ -1381,6 +1381,7 @@ impl TabBar {
             return None;
         }
         let right = cols.checked_sub(gap.end + self.button(strip, strip.count).cols())?;
+        let spaces = Spaces { left, right };
         let (mut status, reserved) = if strip.ends.right.own() {
             let budget = if strip.count > 1 {
                 right.saturating_sub(MIN_TAB_WIDTH)
@@ -1395,7 +1396,7 @@ impl TabBar {
             if let Some(hint) = hint {
                 (Some(Block::from(hint)), 0)
             } else if strip.height == 1 || strip.ends.right.stacked() {
-                self.notch_indicator(strip.height, right)
+                self.notch_indicator(strip.height, spaces)
             } else {
                 (None, 0)
             }
@@ -1403,7 +1404,7 @@ impl TabBar {
             (strip.ends.right.shared().cloned(), 0)
         };
         let width = reserved.max(status.as_ref().map_or(0, Block::cols));
-        let mut spaces = Spaces { left, right }.reserve(true, width)?;
+        let mut spaces = spaces.reserve(true, width)?;
         if strip.ends.right.shared().is_some() && strip.count > 1 && spaces.right < MIN_TAB_WIDTH {
             return None;
         }
@@ -2384,7 +2385,8 @@ impl TabBar {
     }
 
     /// A pane's scroll position can change with focus. Fit it inside the group's layout slot.
-    fn notch_indicator(&self, height: usize, right: usize) -> (Option<Block>, usize) {
+    fn notch_indicator(&self, height: usize, spaces: Spaces) -> (Option<Block>, usize) {
+        let right = spaces.right;
         let status = self
             .indicator(height, Status::Indicator)
             .filter(|block| block.room() <= right);
@@ -2394,12 +2396,17 @@ impl TabBar {
         let Some(widest) = self.indicator(height, Status::Widest) else {
             return (status, 0);
         };
-        if widest.room() > right {
+        let Some(buttons) = spaces.reserve(true, widest.room()) else {
             return (None, 0);
-        }
-        // Leave room for every tab after the first before widening the layout for scrollback.
-        let spare = right.saturating_sub((self.tabs.len() - 1) * MIN_TAB_WIDTH);
+        };
         let mut reserved = widest.cols();
+        // Preserve room for the right-hand tabs in the group's proportional split.
+        let count = self.tabs.len();
+        let spare = if buttons.capacity() >= count {
+            right - (count - buttons.tabs_on_left(count)) * MIN_TAB_WIDTH
+        } else {
+            0
+        };
         if spare >= "[ SCROLL 0/0 ]".len()
             && self
                 .tabs
