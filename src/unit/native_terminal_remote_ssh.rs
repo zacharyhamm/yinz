@@ -1898,9 +1898,9 @@ while True:
     }
 
     /// An outage past the limit of 10 minutes, which both ends keep by themselves. Nothing shortens
-    /// it here, so the test takes about 12 minutes.
+    /// it here, so the test takes about 11 minutes.
     #[test]
-    #[ignore = "requires the Docker SSH fixture and takes about 12 minutes"]
+    #[ignore = "requires the Docker SSH fixture and takes about 11 minutes"]
     fn quic_window_recovers_over_ssh_after_an_outage_past_the_relays_limit() {
         let _lease = fixture();
         let far = Far::new();

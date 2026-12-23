@@ -133,9 +133,10 @@
 //!   a wildcard address.
 //! - The SSH fixture's test `quic_tunnel_ssh` (docs/REMOTE_SESSIONS.md) runs the relay and the helper
 //!   as two processes in two network namespaces on Linux. The kernel drops every packet between them
-//!   for about a minute, and the client comes back from another IP address. A physical network
-//!   change, such as from Wi-Fi to a mobile network, has not been tested, and nothing here has run
-//!   on macOS.
+//!   for about a minute, and the client comes back from another IP address. The fixture's
+//!   `quic_window_` tests take a native window through such a cut and through one that outlasts the
+//!   idle timeout. A physical network change, such as from Wi-Fi to a mobile network, has not been
+//!   tested, and nothing here has run on macOS.
 //!
 //! # Sleep
 //!

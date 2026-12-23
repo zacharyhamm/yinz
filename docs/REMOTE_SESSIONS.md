@@ -610,6 +610,29 @@ and release through a real SSH server, and that an unused relay ends by itself:
 cargo x remote-test --test -- --exact the_quic_relay_outlives_the_ssh_that_started_it_and_ends_without_a_client
 ```
 
+Two more take a window through an outage on `Rtt150`. The first takes about 1.5 minutes. It cuts the link
+for 75 seconds, longer than SSH lasts, and brings it back with another client address. The window must keep
+its tunnel, show what the session drew meanwhile, and deliver the keys typed before, during and after the
+cut once and in order:
+
+```sh
+cargo x remote-test --build
+cargo x remote-test --test -- --exact tests::native_terminal_remote_ssh::sequential_ssh::quic_window_survives_a_cut_and_a_new_address_on_a_slow_link
+```
+
+The second takes about 11 minutes, because it waits for the real limit of 10 minutes. The window must stay
+attached until then, and the relay must end by itself. Once the link is back, the window must attach to the
+same session through a new tunnel, and keys typed during the outage must not arrive late:
+
+```sh
+cargo x remote-test --build
+cargo x remote-test --test -- --exact tests::native_terminal_remote_ssh::sequential_ssh::quic_window_recovers_over_ssh_after_an_outage_past_the_relays_limit
+```
+
+Both print the times they measure. Through nextest they take the fixture lease themselves, need a fixture
+built from the current clean commit, and run `target/debug/yinz` as it is. See
+[Outage results](#outage-results).
+
 Host traffic reaches the far container through Toxiproxy (TCP) or the `link-relay`
 service (UDP). Give a new host-facing port an entry in one of them. A port
 published on `remote` itself bypasses the shaping under rootless Podman.
@@ -663,6 +686,9 @@ builtins, readiness, commit, and installation claim cleanup are exercised.
 For sleep/wake verification on both Linux and macOS, attach to a session that prints a recognizable marker, sleep the client machine, and wake it after the SSH connection has expired. Verify the local status, a full replacement repaint, and continued input in the same remote process. Also change networks while attached and cancel an outage with Ctrl-C. These manual checks complement the SSH proxy tests.
 
 Repeat it in a native window with `remote_transport "quic"`, once with a sleep of under 10 minutes and once with a longer one. After the short sleep, the window must accept input without ever showing the reconnecting overlay. It may briefly show `No contact with HOST for N s`, and N must include the time asleep. After the long one, it must reconnect within seconds of waking. See [When the machine sleeps](#when-the-machine-sleeps).
+
+This procedure for a native window over QUIC has not been run yet, on Linux or on macOS. See
+[Outage results](#outage-results) for what has been tested instead.
 
 ### Tailnet check
 
@@ -746,6 +772,37 @@ Not tested over a tailnet:
 - Tailscale SSH, including a live check. The description of [check mode](#tailscale) comes from the source,
   Tailscale's documentation, and an `ssh` stand-in that printed a URL and waited, run with Yinz
   0.1.2-alpha.45.
+
+#### Outage results
+
+Checked on 2026-12-22 with Yinz 0.1.2-alpha.48 (commit `a6eedddc5`, whose product code is that of
+`ced56fc90`) on Pop!_OS 24.04, x86_64. The outages were emulated: window and session ran on one machine, with
+the session in a container, and the kernel dropped every packet between them. The link had the profile
+`Rtt150` (150 ms, 1% loss each way, 512 kbit/s) before and after each cut. The windows ran the production
+window code without a display. Commands are in [Slow links](#slow-links).
+
+| Case | Runs | Outcome | Measured |
+|---|---|---|---|
+| Cut of 75 s, new client address | 3 | The window kept its socket, helper and relay, and did not try to reconnect. It showed what the session had drawn during the cut. | Current screen and all input 1.4, 1.6 and 1.7 s after the link returned |
+| Cut past the limit of 10 minutes | 1 | The window stayed attached until the limit, and the relay ended by itself. While the link was still cut, the first attempt to reconnect failed. The second one attached to the same session through SSH and a new tunnel, and the window showed the current screen. | Notice after 2.6 s, reconnecting after 599 s, relay seen to be gone at 606 s, attached again 6.1 s after the link returned |
+
+Typed input:
+
+- **Cut of 75 s.** The session received the keys typed before, during and after the cut once and in order.
+- **Cut past the limit.** The keys typed during the outage were lost, and did not arrive after the reconnect.
+  The session received the keys from before and after it.
+
+The new address was that of another container in front of the relay. The client's own network did not change.
+The times are observations on one machine, not limits.
+
+Not run for the outage check:
+
+- closing a laptop for 5 minutes and opening it again;
+- changing from one Wi-Fi network to another while attached;
+- an outage of over 10 minutes on real hardware;
+- anything on macOS.
+
+`remote_transport "ssh"` stays the default until these have been done.
 
 ### Native inventory
 

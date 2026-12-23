@@ -232,7 +232,7 @@ filter = 'binary(remote_pane_ssh) & test(/^quic_tunnel_ssh::/)'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
 # Waits out the tunnel's real limit of 10 minutes, then the attempts that fail before the link
-# returns and one over a slow link: about 12 minutes. Its longest wait for the limit ends after 11.
+# returns and one over a slow link: about 11 minutes. Its longest wait for the limit ends after 11.
 # It must precede the next override, because the first match decides.
 [[profile.unit.overrides]]
 filter = 'binary(yinz) & test(=tests::native_terminal_remote_ssh::sequential_ssh::quic_window_recovers_over_ssh_after_an_outage_past_the_relays_limit)'
