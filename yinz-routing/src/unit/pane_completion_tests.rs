@@ -3,7 +3,7 @@ use crate::completion::ACTION_COMPLETION_TIMEOUT;
 use crossbeam::channel::{unbounded, RecvTimeoutError};
 use std::time::Duration;
 use yinz_runtime::channels::SenderWithContext;
-use yinz_types::internal_ids::TerminalId;
+use yinz_types::internal_ids::{PluginId, TerminalId};
 
 #[test]
 fn start_or_reload_plugin_preserves_the_requesting_client() {
@@ -255,4 +255,92 @@ fn palette_completion_requires_an_acknowledgement() {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     drop(NotificationEnd::new(sender));
     assert!(wait_for_action_completion(receiver, "test", false).confirmed);
+}
+
+#[test]
+fn cli_plugin_launches_wait_for_the_plugin_past_the_action_timeout() {
+    let plugin_pane = PaneId::Plugin(PluginId::new(7));
+    let launches = || {
+        [
+            Action::LaunchOrFocusPlugin {
+                plugin: Default::default(),
+                should_float: false,
+                move_to_focused_tab: false,
+                should_open_in_place: false,
+                close_replaced_pane: false,
+                skip_cache: false,
+                tab_id: None,
+            },
+            Action::LaunchPlugin {
+                plugin: Default::default(),
+                should_float: false,
+                should_open_in_place: false,
+                close_replaced_pane: false,
+                skip_cache: false,
+                cwd: None,
+                no_focus: false,
+                tab_id: None,
+            },
+        ]
+    };
+    let mut routes = vec![];
+    for cli_client in [Some(ClientId::new(2)), None] {
+        for action in launches() {
+            let name = action.to_string();
+            let (screen_tx, screen_rx) = unbounded();
+            let (result_tx, result_rx) = unbounded();
+            let route = std::thread::spawn(move || {
+                let result = route_action(
+                    action,
+                    ClientId::new(1),
+                    cli_client,
+                    None,
+                    ThreadSenders {
+                        to_screen: Some(SenderWithContext::new(screen_tx)),
+                        ..Default::default()
+                    }
+                    .or_sink(),
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                )
+                .unwrap()
+                .1
+                .unwrap();
+                result_tx.send(result).unwrap();
+            });
+            let completion = match screen_rx.recv_timeout(Duration::from_secs(10)).unwrap().0 {
+                ScreenInstruction::LaunchOrFocusPlugin(request) => request.completion_tx,
+                ScreenInstruction::LaunchPlugin(request) => request.completion_tx,
+                _ => panic!("unexpected screen instruction"),
+            }
+            .expect("the launch carries a completion");
+            routes.push((name, cli_client, completion, result_rx, route));
+        }
+    }
+    // Hold every completion beyond the deadline that used to report success without an ID.
+    assert!(matches!(
+        routes[0]
+            .3
+            .recv_timeout(ACTION_COMPLETION_TIMEOUT + Duration::from_millis(500)),
+        Err(RecvTimeoutError::Timeout)
+    ));
+    for (name, cli_client, mut completion, result_rx, route) in routes {
+        if cli_client.is_some() {
+            assert!(result_rx.try_recv().is_err(), "{name} returned early");
+            completion.set_affected_pane_id(plugin_pane);
+            drop(completion);
+            let result = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(result.confirmed, "{name}");
+            assert_eq!(result.affected_pane_id, Some(plugin_pane), "{name}");
+        } else {
+            // A key binding gives up at the ordinary deadline, with its launch still pending.
+            let result = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(!result.confirmed, "{name}");
+            drop(completion);
+        }
+        route.join().unwrap();
+    }
 }

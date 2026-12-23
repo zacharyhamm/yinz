@@ -181,6 +181,15 @@ pub fn route_action_with_key_origin(
     // can report its identity while resolving, through an overlay slot, or when headless.
     // Blocking panes retain their separate command-exit/unblock-condition wait.
     let mut wait_forever = creates_pane || creates_group;
+    // A CLI launch prints the plugin's ID on success, so it waits for the load too: a busy host
+    // can take longer than the ordinary timeout to read a manifest, and giving up then would
+    // report success without an ID or a pane. A key binding must not hold its client's input.
+    if matches!(
+        action,
+        Action::LaunchPlugin { .. } | Action::LaunchOrFocusPlugin { .. }
+    ) {
+        wait_forever = cli_client_id.is_some();
+    }
     // A CLI save reports whether it was saved. A key binding has nobody to tell, and must not
     // hold its client's input for the disk.
     let reports_save = matches!(action, Action::SaveSession) && cli_client_id.is_some();
