@@ -190,8 +190,9 @@ pub fn write_only_requests_a_clear_scroll_render_when_scrolled() {
     mock_screen.teardown(vec![pty_writer_thread, screen_thread]);
 
     // These count synchronous render requests from fixed instruction paths, not asynchronous
-    // frames, so scheduler-side render coalescing cannot change the totals.
-    assert_eq!(unscrolled_render_requests, 1);
+    // frames, so scheduler-side render coalescing cannot change the totals. A write that only
+    // reaches the program requests none: its output does.
+    assert_eq!(unscrolled_render_requests, 0);
     assert_eq!(scrolled_render_requests, 2);
 }
 

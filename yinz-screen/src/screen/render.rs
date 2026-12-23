@@ -760,13 +760,8 @@ impl Screen {
                 has_osc7_update |= self.forward_osc7(&mut output, client);
             }
 
-            // A pane grid's cursor or size can change without any row to make the output dirty.
-            let pane_grids_differ = self
-                .core
-                .native_render_clients
-                .iter()
-                .any(|(client, state)| output.pane_grids_differ(*client, state));
-            if output.is_dirty() || has_bell || has_osc7_update || pane_grids_differ {
+            if output.is_dirty() || has_bell || has_osc7_update || self.native_panes_differ(&output)
+            {
                 if trace_attach {
                     log::info!("attach trace: render output serialization begin");
                 }
@@ -1222,6 +1217,27 @@ impl Screen {
                 .collect(),
         );
         output.set_native_geometry(client, geometry, scroll);
+    }
+
+    /// Whether a native client has to be told something about its panes that has no row to make
+    /// the output dirty: a pane grid's cursor or size, or what a pane does with the mouse.
+    fn native_panes_differ(&self, output: &Output) -> bool {
+        self.core
+            .native_render_clients
+            .iter()
+            .any(|(client, state)| {
+                output.pane_grids_differ(*client, state)
+                    || self
+                        .core
+                        .active_tab_ids
+                        .get(client)
+                        .and_then(|tab| self.core.tabs.get(tab))
+                        .is_some_and(|tab| {
+                            output.pane_source_differs(*client, state, || {
+                                tab.native_geometry_with_scroll(*client, false)
+                            })
+                        })
+            })
     }
 
     /// Take the native clients that cannot have a frame of this pass out of it: those with a

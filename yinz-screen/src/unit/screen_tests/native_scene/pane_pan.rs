@@ -838,6 +838,82 @@ fn a_press_reports_the_cell_the_panned_client_sees() {
     }
 }
 
+/// A program can turn mouse reporting on or off without drawing. The window needs a frame that
+/// says so, or its next press is refused as one on panes it no longer has.
+#[test]
+fn a_press_right_after_mouse_reporting_changes_is_accepted() {
+    for (rig, last) in [
+        (Rig::new as fn() -> Rig, (FRAME.0 - 1, FRAME.1 - 1)),
+        (Rig::compact, (GRID.0 - 1, GRID.1 - 1)),
+    ] {
+        for (on, off) in [
+            ("\x1b[?1000h", "\x1b[?1000l"),
+            ("\x1b[?1002h", "\x1b[?1002l"),
+            ("\x1b[?1003h", "\x1b[?1003l"),
+            ("\x1b[?1000h", "\x1bc"),
+        ] {
+            let mut rig = rig();
+            rig.fill();
+            rig.output("\x1b[?1006h");
+            assert!(!rig.entry(NATIVE).0.wants_mouse());
+
+            rig.output(on);
+            // An own grid is sent whole with any change to the panes. The shell drew nothing.
+            if rig.own(NATIVE).is_none() {
+                assert_eq!(rig.sent, [], "{on:?}");
+            }
+            assert!(rig.entry(NATIVE).0.wants_mouse(), "{on:?}");
+            rig.input.clear();
+            rig.mouse(NATIVE, last, MouseEvent::new_left_press_event);
+            rig.mouse(NATIVE, last, MouseEvent::new_left_release_event);
+            let (x, y) = (last.0 + 1, last.1 + 1);
+            let expected = format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
+            assert_eq!(rig.input, expected, "{on:?}");
+
+            // Asking for what is already on changes nothing, so no frame says it again.
+            let seq = rig.windows[0].viewer.seq;
+            rig.output(on);
+            assert_eq!(rig.windows[0].viewer.seq, seq, "{on:?} again");
+
+            rig.output(off);
+            assert!(!rig.entry(NATIVE).0.wants_mouse(), "{off:?}");
+            rig.input.clear();
+            // The drag now belongs to Yinz, which selects with it.
+            rig.mouse(NATIVE, (0, 0), MouseEvent::new_left_press_event);
+            rig.mouse(NATIVE, (3, 0), MouseEvent::new_left_motion_event);
+            assert_eq!(rig.input, "", "{off:?}");
+            assert!(
+                rig.pane(SHELL).get_selected_text(NATIVE).is_some(),
+                "{off:?}"
+            );
+        }
+    }
+}
+
+/// The same for a window that shows only the last rows of the shell, while the one that shows
+/// them all is behind and takes no frames.
+#[test]
+fn a_press_right_after_mouse_reporting_changes_is_accepted_in_a_panned_view() {
+    let mut rig = Rig::new();
+    rig.attach_window(SECOND_NATIVE, HALF);
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Compact);
+    rig.fill();
+    for _ in 0..8 {
+        rig.pan(NATIVE, Direction::Down);
+    }
+    let bottom = GRID.1 - FRAME.1;
+    rig.assert_sees(NATIVE, (0, bottom), FRAME);
+    rig.silent = vec![SECOND_NATIVE];
+    for n in 0..5 {
+        rig.cursor_to((30, 32 + n));
+    }
+    assert!(rig.screen.native_window_is_full(SECOND_NATIVE));
+    rig.output("\x1b[?1000h\x1b[?1006h");
+    rig.input.clear();
+    rig.mouse(NATIVE, (4, 3), MouseEvent::new_left_press_event);
+    assert_eq!(rig.input, format!("\x1b[<0;5;{}M", bottom + 4));
+}
+
 /// A viewer that is the size's owner, holds a panned view of a smaller own grid, and shares the
 /// shell with an ordinary client.
 fn guest_rig() -> Rig {

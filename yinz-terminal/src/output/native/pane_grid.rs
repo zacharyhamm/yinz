@@ -321,11 +321,7 @@ impl NativeRenderState {
             || self.size != Some(size)
             || s.size != size
             || s.presentation != presentation
-            || &s.source != source
-            || s.ids
-                .iter()
-                .copied()
-                .ne(scroll.iter().map(|v| (v.pane, v.header_rows)))
+            || !s.has_source(source, scroll)
             || s.metrics != grids.metrics
         {
             return None;
@@ -378,20 +374,24 @@ impl GridState {
         size: Size,
         presentation: Option<Presentation>,
     ) {
-        let ids: Vec<_> = scroll.iter().map(|p| (p.pane, p.header_rows)).collect();
-        if self.source != *g
-            || self.ids != ids
-            || self.size != size
-            || self.presentation != presentation
-        {
+        if !self.has_source(g, scroll) || self.size != size || self.presentation != presentation {
             self.binding = None;
             self.source = g.clone();
-            self.ids = ids;
+            self.ids = scroll.iter().map(|p| (p.pane, p.header_rows)).collect();
             self.size = size;
             self.presentation = presentation;
             self.tokens
                 .retain(|pane, _| self.ids.iter().any(|(id, _)| id == pane));
         }
+    }
+    /// Whether the last frame was composed for these panes.
+    fn has_source(&self, g: &GeometryRecord, scroll: &[NativePaneScroll]) -> bool {
+        self.source == *g
+            && self
+                .ids
+                .iter()
+                .copied()
+                .eq(scroll.iter().map(|p| (p.pane, p.header_rows)))
     }
     /// Whether this pass changes a pane grid without writing any of its rows.
     pub(super) fn differs(&self, pass: &PaneLocalPass) -> bool {
@@ -770,6 +770,23 @@ impl Output {
         self.pane_local
             .get(&client)
             .is_some_and(|pass| state.grid.differs(pass))
+    }
+    /// Whether `client`'s panes are no longer the ones its last frame described, as after a
+    /// program only turns mouse reporting on or off. That has no rows either, and `pane_hit`
+    /// refuses the pointer until a frame brings it. `panes` is asked only for a client that this
+    /// pass can send a frame.
+    pub fn pane_source_differs(
+        &self,
+        client: ClientId,
+        state: &NativeRenderState,
+        panes: impl FnOnce() -> (GeometryRecord, Vec<NativePaneScroll>),
+    ) -> bool {
+        state.agreement.features & caps::GEOMETRY != 0
+            && self.client_character_chunks.contains_key(&client)
+            && {
+                let (geometry, scroll) = panes();
+                !state.grid.has_source(&geometry, &scroll)
+            }
     }
     pub fn note_resized_pane_grid(&mut self, client: ClientId) {
         self.resized_pane_grids.insert(client);

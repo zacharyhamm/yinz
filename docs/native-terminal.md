@@ -1783,6 +1783,10 @@ hidden.
 | `PANE_POPUP` | A screen overlay. Its insets are zero, so its border belongs to the popup rather than to the pane beneath. A sliding toast's rect covers only the columns it has revealed. |
 | `PANE_SELECTABLE`, `PANE_WANTS_MOUSE`, `PANE_PLUGIN_UI` | The pane accepts focus, its program has requested mouse reporting, or it is plugin chrome without text selection. |
 
+A change to a pane's record alone, such as a program turning mouse reporting on
+without drawing, sends a frame without rows. The server refuses presses from a
+window whose last frame described other panes.
+
 Popups never own images. A Kitty placement or Sixel anchor beneath a toast or
 the palette belongs to the pane under it. If no pane's content contains the
 anchor, the viewer discards the Sixel chunk or removes the Kitty placement with

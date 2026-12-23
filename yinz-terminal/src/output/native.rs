@@ -1786,10 +1786,8 @@ impl Output {
                 // Scroll hints index the panes, which come before the popups.
                 let pane_count = geometry.panes.len();
                 let scroll = self.native_scroll.remove(client).unwrap_or_default();
-                if grids {
-                    state.grid.source(&geometry, &scroll, size, presentation);
-                    has_geometry = true;
-                }
+                state.grid.source(&geometry, &scroll, size, presentation);
+                has_geometry = grids;
                 let content: Vec<_> = geometry
                     .panes
                     .iter()

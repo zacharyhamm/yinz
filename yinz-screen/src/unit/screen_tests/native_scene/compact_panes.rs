@@ -895,7 +895,10 @@ fn compact_pane_clipped_by_a_refused_reflow_returns_when_it_fits() {
 #[test]
 fn compact_pane_changes_outside_the_frame_send_one_frame_each() {
     let mut scene = Scene::compact();
+    assert_eq!(scene.step(), 0);
+    // What the pane does with the mouse is part of the geometry a press is checked against.
     scene.selectable();
+    assert_eq!(scene.step(), 1);
     let (cols, rows) = scene.grid_size(NATIVE).unwrap();
     assert_eq!(scene.step(), 0);
 
