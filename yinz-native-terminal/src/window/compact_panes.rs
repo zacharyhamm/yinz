@@ -350,7 +350,10 @@ impl App {
             let places = places.iter_mut().find(|(at, _)| *at == id);
             let places = places.map(|(_, places)| std::mem::take(places));
             scene.set_buttons(edges, places.unwrap_or_default());
-            scene.set_title(surface.title().is_some());
+            scene.set_title(surface.title().map(|_| {
+                let lines = surface.lines().iter();
+                lines.map(|(column, _)| *column).collect()
+            }));
             scene.set_selection(
                 self.scaled
                     .selection

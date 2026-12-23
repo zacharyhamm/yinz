@@ -42,7 +42,7 @@ pub struct RetainedScene {
     selection: Option<Selection>,
     button_edges: Option<ButtonEdges>,
     places: Vec<RowPlace>,
-    title: bool,
+    title: Option<Vec<usize>>,
     generation: u64,
     scratch: RowScratch,
     rebuilt_everything: bool,
@@ -81,7 +81,7 @@ impl RetainedScene {
             selection: None,
             button_edges: None,
             places: Vec::new(),
-            title: false,
+            title: None,
             generation: 0,
             scratch: RowScratch::default(),
             rebuilt_everything: true,
@@ -171,8 +171,8 @@ impl RetainedScene {
         self.selection = selection;
     }
 
-    /// Sets whether the whole scene is a pane's title.
-    pub fn set_title(&mut self, title: bool) {
+    /// Sets the columns with border lines if the whole scene is a pane's title.
+    pub fn set_title(&mut self, title: Option<Vec<usize>>) {
         if self.title != title {
             self.title = title;
             self.everything = true;
@@ -335,7 +335,7 @@ impl RetainedScene {
             .with_held_out(&self.held)
             .with_selection(self.selection.as_ref())
             .with_buttons(self.button_edges, &self.places)
-            .with_title(self.title);
+            .with_title(self.title.as_deref());
         let (width, height) = (context.width(), context.height());
         if self.generation != cache.generation()
             || self.rows.len() != context.size.rows

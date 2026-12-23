@@ -942,8 +942,8 @@ pub struct RowContext<'a> {
     /// The rows whose colours cover more or less than their cells.
     places: &'a [RowPlace],
     centering: Centering,
-    /// Whether the whole grid is a pane's title.
-    title: bool,
+    /// The columns with border lines if the whole grid is a pane's title. Their cells are blank.
+    title: Option<&'a [usize]>,
 }
 
 impl<'a> RowContext<'a> {
@@ -971,7 +971,7 @@ impl<'a> RowContext<'a> {
         Some(slot.start.max(place.cell) - place.cell..slot.end.min(end) - place.cell)
     }
 
-    pub fn with_title(mut self, title: bool) -> Self {
+    pub fn with_title(mut self, title: Option<&'a [usize]>) -> Self {
         self.title = title;
         self
     }
@@ -984,7 +984,7 @@ impl<'a> RowContext<'a> {
             let pane = panes.iter().rev().find(|pane| pane.contains(x, y))?;
             Some(!pane.content_contains(x, y))
         };
-        if self.title || in_title().unwrap_or(false) {
+        if self.title.is_some() || in_title().unwrap_or(false) {
             LabelKind::Title
         } else {
             LabelKind::Button
@@ -1106,7 +1106,7 @@ impl<'a> RowContext<'a> {
             button_edges: None,
             places: &[],
             centering: Centering::default(),
-            title: false,
+            title: None,
         }
     }
 

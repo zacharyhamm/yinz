@@ -1191,7 +1191,8 @@ the terminal's font, and another font keeps its own ligatures.
 
 A blank `button_font` or `title_font` is the terminal's font, so `title_font ""` keeps
 titles in it when buttons have another. With `system_fonts false` no family is looked up,
-and with a family that is not installed the window logs that and uses the terminal's font.
+and with a family that is not installed, or that has only bitmaps, the window logs that and
+uses the terminal's font.
 A family without the weight you ask for, or without an italic, uses its closest face and
 logs that too.
 None of these settings affect other terminals or the web client. The mark is three bits of a

@@ -580,3 +580,28 @@ fn deep_edges_are_as_thick_in_every_row_of_a_button() {
     };
     assert_eq!(thickness(height / 2), thickness(height + height / 2));
 }
+
+/// Rows beside a notch can be closer together than cells, and the first and last one also cover the
+/// rest of the notch's band.
+#[test]
+fn deep_edges_are_as_thick_in_every_row_beside_a_notch() {
+    let state = Painter::state(3, 8, |painter| {
+        painter.styled(0, 1, "    ", face(RAISED));
+        painter.styled(1, 1, "    ", face(JOINED));
+        painter.styled(2, 1, "    ", face(JOINED));
+    });
+    let metrics = metrics();
+    let set = edges_set(depths(16, None, None), 1.0).unwrap();
+    let (pitch, crop) = (metrics.height - 6, 3);
+    let pixels = pitch as i32;
+    let places = row_places(0..3, 0, (pitch, crop), -6..3 * pixels + 6, (0, 0));
+    let places = centred(places, (pitch, crop), metrics.height);
+    let edges = edges_of(&state, set, Some(places));
+    let left = metrics.width as i32;
+    let thickness = |row: i32| {
+        (left..left + 4 * metrics.width as i32)
+            .take_while(|x| pixel(&edges, *x, row * pixels + pixels / 2).is_some())
+            .count()
+    };
+    assert_eq!([0, 1, 2].map(thickness), [pitch as usize / 3; 3]);
+}

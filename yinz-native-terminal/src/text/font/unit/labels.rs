@@ -224,3 +224,23 @@ fn labels_in_the_terminals_font_follow_its_ligatures_and_features() {
     });
     assert_eq!(glyphs(&mut fonts), apart);
 }
+
+/// The bundled emoji font has digits, but only as bitmaps.
+#[test]
+fn a_family_without_outlines_leaves_labels_in_the_terminals_font() {
+    let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    let discovery = Discovery::synthetic(&fonts)
+        .expect("label font tests need fixture discovery/libfontconfig");
+    let options = FontOptions {
+        buttons: Some(LabelFont {
+            family: Some("Noto Color Emoji".to_owned()),
+            ..LabelFont::default()
+        }),
+        ..FontOptions::default()
+    };
+    let mut fonts = FontStack::build_with(&options, Some(discovery)).unwrap();
+    let face = button(&fonts, FaceStyle::Regular);
+    let digit = fonts.map(face.font, '1').unwrap();
+    assert!(fonts.rasterize_label(digit, 56, 0).is_some());
+    assert_eq!(face.font, fonts.primary[0]);
+}

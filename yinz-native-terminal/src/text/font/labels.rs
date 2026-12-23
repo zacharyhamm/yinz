@@ -145,6 +145,18 @@ impl FontStack {
             return None;
         }
         let mut found = self.requested_faces(family, label);
+        if found
+            .iter()
+            .flatten()
+            .any(|font| self.lacks_outlines(*font))
+        {
+            report!(
+                "the font family {:?} has no outlines for {:?} labels; using the terminal's font",
+                family,
+                kind
+            );
+            return None;
+        }
         let regular = found.iter().flatten().next().copied();
         if regular.is_none() {
             report!(
@@ -155,6 +167,14 @@ impl FontStack {
         }
         let regular = regular?;
         Some(FaceStyle::ALL.map(|style| found[style.index()].take().unwrap_or(regular)))
+    }
+
+    /// Whether a font has letters or digits but no outlines for them, as one of bitmaps. Labels are
+    /// drawn only from outlines.
+    fn lacks_outlines(&mut self, font: FontId) -> bool {
+        let mut ascii = ('0'..='9').chain('A'..='Z').chain('a'..='z');
+        ascii.any(|letter| self.map(font, letter).is_some())
+            && self.reach_of(&[font], self.size).is_none()
     }
 
     /// The faces of `family` for each style of a label. Styles that ask for the same face look it up,

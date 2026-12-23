@@ -59,8 +59,9 @@ fn runs_leftwards(character: char) -> bool {
     )
 }
 
-/// The segments of the button whose face is `face`.
-fn segments(cells: &[RowCell], face: Range<usize>) -> Vec<Segment> {
+/// The segments of the button whose face is `face`. The columns `lines` have blank cells over which
+/// the window draws a line, which text beside it must not reach.
+fn segments(cells: &[RowCell], face: Range<usize>, lines: &[usize]) -> Vec<Segment> {
     let mut found: Vec<Segment> = Vec::new();
     // The blank cells since the last other cell.
     let mut blank = 0;
@@ -93,6 +94,9 @@ fn segments(cells: &[RowCell], face: Range<usize>) -> Vec<Segment> {
             continue;
         }
         if is_blank(entry) {
+            if blank == 0 && lines.contains(&col) {
+                open = false;
+            }
             blank += 1;
             if let Some(last) = found.last_mut().filter(|_| open) {
                 last.after = blank;
@@ -106,7 +110,10 @@ fn segments(cells: &[RowCell], face: Range<usize>) -> Vec<Segment> {
             },
             None => found.push(Segment {
                 cells: col..col + 1,
-                before: blank,
+                before: match col.checked_sub(1) {
+                    Some(line) if lines.contains(&line) => 0,
+                    _ => blank,
+                },
                 after: 0,
                 spills: false,
             }),
@@ -354,7 +361,7 @@ pub(super) fn push_labels(
             })
             .unwrap_or(cells.len());
         if cache.label_face(kind, FaceStyle::Regular).is_some() {
-            for segment in segments(cells, col..end) {
+            for segment in segments(cells, col..end, context.title.unwrap_or_default()) {
                 let down = cells[segment.cells.start].down;
                 if source != target && down == 0 {
                     continue;

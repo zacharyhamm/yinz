@@ -79,7 +79,7 @@ fn found(text: &str) -> Vec<(Range<usize>, usize, usize)> {
         &mut scratch,
         &mut RowScene::default(),
     );
-    segments(&scratch.row_paints, 0..text.chars().count())
+    segments(&scratch.row_paints, 0..text.chars().count(), &[])
         .into_iter()
         .map(|segment| (segment.cells, segment.before, segment.after))
         .collect()
@@ -306,7 +306,7 @@ fn a_button_in_a_panes_frame_is_a_title() {
     assert_eq!(grid.label_kind(1, 2), LabelKind::Button, "in the content");
     assert_eq!(grid.label_kind(0, 14), LabelKind::Button, "in a pane above");
     assert_eq!(grid.label_kind(3, 2), LabelKind::Button, "in no pane");
-    let title = context(&state, &paints, &cache).with_title(true);
+    let title = context(&state, &paints, &cache).with_title(Some(&[]));
     assert_eq!(title.label_kind(1, 2), LabelKind::Title);
 }
 
@@ -448,4 +448,26 @@ fn an_icon_cut_from_its_blank_does_not_cover_the_ellipsis() {
             }
         }
     }
+}
+
+/// The window draws the border lines of a title itself, and their cells here are blank.
+#[test]
+fn a_border_line_in_a_title_splits_its_label() {
+    let lines = [3];
+    let state = button("ill feature-branch");
+    let mut cache = GlyphCache::new(stack(None, Some(proportional())));
+    let line = 3 * cache.metrics().width as i32 + cache.metrics().width as i32 / 2;
+    let paints = Paints::default();
+    let mut out = RowScene::default();
+    let context = context(&state, &paints, &cache).with_title(Some(&lines));
+    build_row(
+        &context,
+        &mut cache,
+        0,
+        &mut RowScratch::default(),
+        &mut out,
+    );
+    let (before, after) = out.glyphs.split_at(3);
+    assert!(extent(before).1 <= line, "{before:?}");
+    assert!(extent(after).0 >= line, "{line} {after:?}");
 }

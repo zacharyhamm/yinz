@@ -124,6 +124,19 @@ pub struct RowPlace {
     pub slot: Option<Range<i32>>,
 }
 
+impl RowPlace {
+    /// The cells that edges are sized for: as high as they show in every row of a button. The first
+    /// and last row can cover more than that.
+    fn shown(&self, metrics: CellMetrics) -> CellMetrics {
+        let slot = self.slot.as_ref();
+        let height = slot.map_or(metrics.height, |slot| (slot.end - slot.start).max(0) as u32);
+        CellMetrics {
+            height: height.min(metrics.height),
+            ..metrics
+        }
+    }
+}
+
 /// Centres the text of the buttons in rows of cells `height` high, which [`row_places`] placed with
 /// this pitch and crop.
 pub fn centred(mut places: Vec<RowPlace>, (pitch, crop): (u32, u32), height: u32) -> Vec<RowPlace> {
@@ -348,7 +361,7 @@ pub(super) fn push_row_edges(
     push_edges(
         &mut edges,
         context.state,
-        context.metrics,
+        place.map_or(context.metrics, |place| place.shown(context.metrics)),
         button_edges,
         row,
         origin + span.start..origin + span.end,
@@ -427,7 +440,7 @@ fn push_placed_edges(
     push_edges(
         out,
         state,
-        metrics,
+        place.shown(metrics),
         edges,
         place.row,
         place.span.clone(),
