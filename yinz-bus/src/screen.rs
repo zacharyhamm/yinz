@@ -265,6 +265,9 @@ pub enum ScreenInstruction {
     /// `stdout_message` carries the answer back as `"true"`/`"false"`.
     ContextMenuHandleKeyIfOpen {
         key: Option<KeyWithModifier>,
+        /// Set when a plugin's key layer resolved the key: what a plugin intercepting this
+        /// client's keys gets instead. A user's keybinding is never intercepted.
+        intercept_as: Option<KeyWithModifier>,
         toggle_command_palette: bool,
         open_agents: bool,
         client_id: ClientId,

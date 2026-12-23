@@ -358,10 +358,14 @@ A key resolves in this order:
 
 1. An open menu or the command palette takes it.
 2. The user's Normal-mode bindings apply, including ones the user left empty.
-3. Layers are searched from newest to oldest. The first match runs. Below a layer
+3. A plugin that called `InterceptKeyPresses` for this client gets the key as
+   `InterceptedKeyPress`, and no layer sees it. `yinz:multiple-select` does this
+   while it is open. For these keys it also comes before an open menu, as it does
+   without layers.
+4. Layers are searched from newest to oldest. The first match runs. Below a layer
    with `swallow_unmatched`, no older layer is searched and an unmatched key is
    dropped.
-4. The key does what it does without layers, usually reaching the terminal.
+5. The key does what it does without layers, usually reaching the terminal.
 
 Each plugin instance has one layer per client. Setting it again replaces it and
 keeps its position. `None` (`null`) removes it, and removing a missing layer

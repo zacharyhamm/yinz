@@ -10,8 +10,10 @@ use yinz_types::keys::KeyWithModifier;
 use yinz_types::position::Position;
 
 pub(super) fn context_menu_handle_key_if_open(
+    state: &EventLoopState,
     screen: &mut Screen,
     key: Option<KeyWithModifier>,
+    intercept_as: Option<KeyWithModifier>,
     toggle_command_palette: bool,
     open_agents: bool,
     client_id: ClientId,
@@ -22,7 +24,9 @@ pub(super) fn context_menu_handle_key_if_open(
         screen.render()?;
         true
     } else {
+        // The same order as `Screen::write_character`.
         screen.command_palette_handles_input(&key, &[], toggle_command_palette, client_id)
+            || screen.intercepts_key(&intercept_as, client_id, &state.keybind_intercepts)
             || screen.context_menu_handles_key(&key, client_id)
     };
     if let Some(mut completion) = completion {

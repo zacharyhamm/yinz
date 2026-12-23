@@ -10,6 +10,7 @@ use crate::thread_bus::ThreadSenders;
 use crate::{change_client_mode, remove_client_and_flush_forwards, ServerInstruction};
 use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::time::Duration;
 use yinz_config::config::Config;
 use yinz_ipc::ipc::{ClientToServerMsg, IpcReceiverWithContext, IpcSenderWithContext};
@@ -61,6 +62,8 @@ struct Fixture {
     state: Arc<RwLock<SessionState>>,
     first: ClientId,
     second: ClientId,
+    /// The keys an intercepting plugin got from the overlay check, while there is such a plugin.
+    intercepted: Mutex<Option<Vec<KeyWithModifier>>>,
 }
 
 impl Fixture {
@@ -93,6 +96,7 @@ impl Fixture {
             state: Arc::new(RwLock::new(state)),
             first,
             second,
+            intercepted: Mutex::new(None),
         }
     }
 
@@ -196,10 +200,19 @@ impl Fixture {
                 while let Ok((instruction, _)) = screen.recv() {
                     if let ScreenInstruction::ContextMenuHandleKeyIfOpen {
                         completion: Some(mut completion),
+                        intercept_as,
                         ..
                     } = instruction
                     {
-                        completion.set_stdout_message(overlay.to_string());
+                        let mut intercepted = self.intercepted.lock().unwrap();
+                        let taken = match (intercepted.as_mut(), intercept_as) {
+                            (Some(keys), Some(key)) => {
+                                keys.push(key);
+                                true
+                            },
+                            _ => overlay,
+                        };
+                        completion.set_stdout_message(taken.to_string());
                     }
                 }
             });
@@ -440,6 +453,35 @@ fn an_open_menu_takes_enter_and_esc_before_a_layer() {
             ran("layer")
         );
     }
+}
+
+#[test]
+fn a_plugin_intercepting_keys_gets_them_before_a_layer() {
+    let fixture = normal_bindings("bind \"b\" { WriteChars \"user\"; }");
+    let client = fixture.first;
+    let bindings = [
+        ("Esc", ran("layer")),
+        ("e", vec![]),
+        ("Enter", ran("layer")),
+    ];
+    fixture.set(client, OLD, layer(&bindings, true));
+    *fixture.intercepted.lock().unwrap() = Some(vec![]);
+
+    // Bound by the layer, bound to nothing, and swallowed.
+    for text in ["Esc", "e", "c"] {
+        assert_eq!(fixture.press(client, text), [], "{text}");
+    }
+    // Without layers a legacy LF is written, and so intercepted, as Ctrl+J.
+    assert_eq!(fixture.press_lf(client), []);
+    // The user's own binding is not intercepted, as without layers.
+    assert_eq!(fixture.press(client, "b"), ran("user"));
+    assert_eq!(
+        fixture.intercepted.lock().unwrap().take(),
+        Some(vec![key("Esc"), key("e"), key("c"), key("Ctrl j")])
+    );
+
+    assert_eq!(fixture.press(client, "Esc"), ran("layer"));
+    assert_eq!(fixture.press(client, "c"), [Action::NoOp]);
 }
 
 #[test]

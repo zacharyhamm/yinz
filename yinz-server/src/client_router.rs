@@ -308,6 +308,16 @@ fn legacy_lf_key(session: &SessionMetaData, client_id: ClientId) -> KeyWithModif
     }
 }
 
+/// The key of a lone write.
+fn written_key(actions: &[Action]) -> Option<KeyWithModifier> {
+    match actions {
+        [Action::Write {
+            key_with_modifier, ..
+        }] => key_with_modifier.clone(),
+        _ => None,
+    }
+}
+
 fn resolve_client_paste(
     action: Action,
     is_cli_client: bool,
@@ -972,29 +982,38 @@ pub(crate) fn route_thread_main(
                                                 bytes: raw_bytes,
                                                 is_kitty_keyboard_protocol,
                                             }],
+                                            None,
                                         ));
                                     }
                                     let (kb, im, dim) =
                                         s.get_client_keybinds_and_mode(&client_id)?;
-                                    let actions: Vec<Action> = s
+                                    let layer_actions = s
                                         .input_layers
-                                        .actions_for_key(client_id, kb, im, &key, &raw_bytes)
-                                        .unwrap_or_else(|| {
-                                            kb.get_actions_for_key_in_mode_or_default_action(
-                                                im,
-                                                &key,
-                                                raw_bytes,
-                                                dim,
-                                                is_kitty_keyboard_protocol,
-                                            )
-                                        });
+                                        .actions_for_key(client_id, kb, im, &key, &raw_bytes);
+                                    let default_actions = kb
+                                        .get_actions_for_key_in_mode_or_default_action(
+                                            im,
+                                            &key,
+                                            raw_bytes,
+                                            dim,
+                                            is_kitty_keyboard_protocol,
+                                        );
+                                    // A plugin intercepting keys comes before the layers, and
+                                    // gets the key that would be written without them.
+                                    let (actions, intercept_as) = match layer_actions {
+                                        Some(actions) => {
+                                            (actions, written_key(&default_actions))
+                                        },
+                                        None => (default_actions, None),
+                                    };
                                     Some((
                                         s.senders.clone(),
                                         s.default_shell.clone(),
                                         actions,
+                                        intercept_as,
                                     ))
                                 });
-                            if let Some((senders, default_shell, actions)) =
+                            if let Some((senders, default_shell, actions, intercept_as)) =
                                 dispatch_inputs
                             {
                                 // Only a single write retaining the original key can go straight
@@ -1009,6 +1028,7 @@ pub(crate) fn route_thread_main(
                                     let sent = senders.send_to_screen(
                                         ScreenInstruction::ContextMenuHandleKeyIfOpen {
                                             key: Some(key_for_overlay_check),
+                                            intercept_as,
                                             toggle_command_palette: actions.contains(&Action::ToggleCommandPalette),
                                             open_agents: actions.contains(&Action::OpenAgents),
                                             client_id,

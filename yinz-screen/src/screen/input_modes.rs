@@ -126,6 +126,28 @@ impl Screen {
         self.render()
     }
 
+    /// Hands the key to the plugin intercepting this client's keys, if there is one.
+    pub(super) fn intercepts_key(
+        &self,
+        key: &Option<KeyWithModifier>,
+        client_id: ClientId,
+        keybind_intercepts: &HashMap<ClientId, PluginId>,
+    ) -> bool {
+        let (Some(plugin_id), Some(key)) = (keybind_intercepts.get(&client_id), key) else {
+            return false;
+        };
+        let _ = self
+            .core
+            .bus
+            .senders
+            .send_to_plugin(PluginInstruction::Update(vec![(
+                Some(*plugin_id),
+                Some(client_id),
+                Event::InterceptedKeyPress(key.clone()),
+            )]));
+        true
+    }
+
     /// A key or text from a client: hands it to the plugin intercepting that client's keys, to an
     /// open context menu, to the tab or pane being renamed, to the search term, or to the active
     /// terminal(s), in that order of precedence.
@@ -144,18 +166,7 @@ impl Screen {
         if self.command_palette_handles_input(&key_with_modifier, &raw_bytes, false, client_id) {
             return Ok(false);
         }
-        if let Some(plugin_id) = keybind_intercepts.get(&client_id)
-            && let Some(key_with_modifier) = key_with_modifier
-        {
-            let _ = self
-                .core
-                .bus
-                .senders
-                .send_to_plugin(PluginInstruction::Update(vec![(
-                    Some(*plugin_id),
-                    Some(client_id),
-                    Event::InterceptedKeyPress(key_with_modifier),
-                )]));
+        if self.intercepts_key(&key_with_modifier, client_id, keybind_intercepts) {
             return Ok(false);
         }
         // An open context menu takes the keys it uses - arrows, Enter, Esc - before any

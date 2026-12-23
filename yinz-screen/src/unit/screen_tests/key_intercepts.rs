@@ -121,6 +121,47 @@ fn manifest_reload_returns_shared_clients_to_terminal_until_fresh_intercept() {
     );
 }
 
+/// A key layer replaces the write that interception normally sees, so the overlay check offers
+/// the key to the intercepting plugin.
+#[test]
+fn a_key_a_layer_resolved_goes_to_the_intercepting_plugin_first() {
+    use crate::route::NotificationEnd;
+
+    let mut mock = MockScreen::new(Size { cols: 80, rows: 24 });
+    let client = mock.main_client_id;
+    let other_client = ClientId::new(2);
+    let plugin = PluginId::new(8);
+    let plugins = mock.plugin_receiver.take().unwrap();
+    let thread = mock.run(None, vec![]);
+    let send = |instruction| mock.to_screen.send(instruction).unwrap();
+    // Whether the screen took the key, so that the layer's actions do not run.
+    let taken = |key: char, from_layer: bool, client_id| {
+        let key = KeyWithModifier::new(BareKey::Char(key));
+        let (sender, completed) = tokio::sync::oneshot::channel();
+        send(ScreenInstruction::ContextMenuHandleKeyIfOpen {
+            key: Some(key.clone()),
+            intercept_as: from_layer.then_some(key),
+            toggle_command_palette: false,
+            open_agents: false,
+            client_id,
+            completion: Some(NotificationEnd::new(sender)),
+        });
+        completed.blocking_recv().unwrap().stdout_message.as_deref() == Some("true")
+    };
+
+    assert!(!taken('a', true, client));
+    send(ScreenInstruction::InterceptKeyPresses(plugin, client));
+    assert!(taken('b', true, client));
+    assert!(!taken('c', false, client), "a user's keybinding");
+    assert!(!taken('d', true, other_client));
+    send(ScreenInstruction::ClearKeyPressesIntercepts(plugin, None));
+    assert!(!taken('e', true, client));
+
+    mock.teardown(vec![thread]);
+    let events: Vec<_> = plugins.try_iter().map(|(event, _)| event).collect();
+    assert_eq!(intercepted_keys(&events), [(plugin, 'b')]);
+}
+
 #[test]
 fn only_client_keyboard_completion_waits_for_plugin_input() {
     use crate::route::NotificationEnd;

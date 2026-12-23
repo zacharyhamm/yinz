@@ -3585,10 +3585,10 @@ pub enum PluginCommand {
     },
     /// Set or replace this plugin's key layer for its client. `None` removes it.
     ///
-    /// Layers apply in Normal mode to keys the user has not bound there. The newest layer is
-    /// searched first, and replacing a layer keeps its position. Each binding must hold exactly
-    /// one key, and no two bindings may share one. The layer ends with this plugin instance or
-    /// when the client disconnects.
+    /// Layers apply in Normal mode to keys the user has not bound there, unless a plugin is
+    /// intercepting the client's keys. The newest layer is searched first, and replacing a layer
+    /// keeps its position. Each binding must hold exactly one key, and no two bindings may share
+    /// one. The layer ends with this plugin instance or when the client disconnects.
     ///
     /// The reply is sent once the change applies. Requires InterceptInput and RunActionsAsUser.
     SetInputLayer {

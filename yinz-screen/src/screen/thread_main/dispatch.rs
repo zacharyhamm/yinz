@@ -583,13 +583,16 @@ pub(super) fn dispatch(
         },
         ScreenInstruction::ContextMenuHandleKeyIfOpen {
             key,
+            intercept_as,
             toggle_command_palette,
             open_agents,
             client_id,
             completion,
         } => input::context_menu_handle_key_if_open(
+            state,
             screen,
             key,
+            intercept_as,
             toggle_command_palette,
             open_agents,
             client_id,
