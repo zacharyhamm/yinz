@@ -110,7 +110,7 @@ fn command_byte_carriers() {
             let (template, path) = wire::direct_fixture(i);
             exercise(template, path, true, wire::direct_bytes);
         }
-        for i in [0, 1, 2, 4, 5] {
+        for i in [0, 1, 2, 4, 5, 6] {
             for leaf in 0..9 {
                 for wrapped in [false, true] {
                     let (mut action, tail) = wire::action_fixture(leaf);
@@ -182,7 +182,7 @@ fn command_byte_carriers() {
                 }
             }
         }
-        assert_eq!(paths.len(), 4 + 5 * 9 * 2 + 1 + 2 + 7 * 2 * 6);
+        assert_eq!(paths.len(), 4 + 6 * 9 * 2 + 1 + 2 + 7 * 2 * 6);
         let tags = paths
             .iter()
             .map(|s| s.split('/').nth(1).unwrap())
@@ -197,6 +197,7 @@ fn command_byte_carriers() {
                 "RunAction",
                 "RebindKeys",
                 "RebindKeysGuarded",
+                "SetInputLayer",
                 "SetContextMenu",
                 "DataDefineEntity",
                 "DataApply",

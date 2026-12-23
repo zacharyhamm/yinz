@@ -5,7 +5,7 @@ use crate::plugin_bridge::handle_plugin_crash;
 use crate::plugin_map::PluginEnv;
 use crate::plugin_panes::Surface;
 use crate::{LoadPluginRequest, PaneId, PluginInstruction};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Duration;
@@ -18,7 +18,8 @@ use yinz_runtime::errors::prelude::*;
 use yinz_runtime::home::absolute_lexical;
 use yinz_session::sessions::generate_random_name as generate_random_name_impl;
 use yinz_types::data::{
-    Event, EventType, InputMode, MessageToPlugin, PermissionType, PluginIds, PluginMessage,
+    Event, EventType, InputLayer, InputMode, MessageToPlugin, PermissionType, PluginIds,
+    PluginMessage,
 };
 use yinz_types::input::actions::Action;
 use yinz_types::input::keybinds::Keybinds;
@@ -556,6 +557,51 @@ pub(super) fn rebind_keys_guarded(
         .recv_timeout(std::time::Duration::from_secs(30))
         .map(TypedReply::Rebind)
         .context("the server did not confirm the key rebinding")
+}
+
+/// Sets, replaces or removes this plugin's key layer for its client.
+///
+/// A worker acts under its parent's generation, so that both hold one layer and disposing the
+/// parent removes it. Without an answer from the server the outcome is unknown.
+pub(super) fn set_input_layer(env: &PluginEnv, layer: Option<InputLayer>) -> Result<TypedReply> {
+    if let Some(layer) = &layer {
+        validate_input_layer(layer)?;
+    }
+    let generation = match &env.workers {
+        Some(workers) => Some(workers.parent_generation),
+        None => env.generation,
+    }
+    .context("this plugin has no running instance to own a key layer")?;
+    let (reply, receiver) = crossbeam::channel::bounded(1);
+    env.senders
+        .send_to_server(ServerInstruction::SetInputLayer {
+            generation,
+            client_id: Some(env.client_id),
+            layer,
+            reply: Some(reply),
+        })
+        .context("requesting a key layer change")?;
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .context("the server did not confirm the key layer change")?
+        .map_err(|reason| anyhow!("the key layer was refused: {reason}"))?;
+    Ok(TypedReply::Unit(()))
+}
+
+fn validate_input_layer(layer: &InputLayer) -> Result<()> {
+    let mut seen = HashMap::new();
+    for (index, binding) in layer.bindings.iter().enumerate() {
+        let [key] = binding.keys.as_slice() else {
+            bail!(
+                "layer binding {index} has {} keys; it must have exactly one",
+                binding.keys.len()
+            );
+        };
+        if let Some(first) = seen.insert(key, index) {
+            bail!("layer binding {index} repeats the key {key} of binding {first}");
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn register_default_keybindings(env: &PluginEnv, keybindings: String) -> Result<()> {

@@ -6231,6 +6231,9 @@
         "SetFloatingPanePinned": {
           "$ref": "#/definitions/ReplyUnit"
         },
+        "SetInputLayer": {
+          "$ref": "#/definitions/ReplyUnit"
+        },
         "SetPaneAgent": {
           "$ref": "#/definitions/ReplyUnit"
         },
@@ -10528,6 +10531,25 @@
       ],
       "type": "object"
     },
+    "InputLayer": {
+      "additionalProperties": false,
+      "properties": {
+        "bindings": {
+          "items": {
+            "$ref": "#/definitions/LayerBinding"
+          },
+          "type": "array"
+        },
+        "swallow_unmatched": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "bindings",
+        "swallow_unmatched"
+      ],
+      "type": "object"
+    },
     "InputMode": {
       "oneOf": [
         {
@@ -10673,6 +10695,28 @@
         "tool",
         "prompt",
         "kind"
+      ],
+      "type": "object"
+    },
+    "LayerBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "items": {
+            "$ref": "#/definitions/Action"
+          },
+          "type": "array"
+        },
+        "keys": {
+          "items": {
+            "$ref": "#/definitions/KeyWithModifier"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "keys",
+        "actions"
       ],
       "type": "object"
     },
@@ -17873,6 +17917,34 @@
           },
           "required": [
             "RebindKeysGuarded"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "SetInputLayer": {
+              "additionalProperties": false,
+              "properties": {
+                "layer": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/InputLayer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "layer"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "SetInputLayer"
           ],
           "type": "object"
         },

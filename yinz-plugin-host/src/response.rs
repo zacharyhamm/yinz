@@ -80,6 +80,7 @@ pub(crate) fn denied(
         InspectConfiguration
         | EditConfiguration
         | RebindKeysGuarded
+        | SetInputLayer
         | FsRead
         | FsList
         | FsMetadata

@@ -2260,6 +2260,25 @@ impl From<&ModeInfo> for ExpectedBindings {
     }
 }
 
+/// A plugin's key layer for one client. See [`PluginCommand::SetInputLayer`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputLayer {
+    pub bindings: Vec<LayerBinding>,
+    /// Drop keys that neither the user nor a layer binds, and hide every older layer.
+    #[serde(default)]
+    pub swallow_unmatched: bool,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerBinding {
+    /// Exactly one key for now.
+    pub keys: Vec<KeyWithModifier>,
+    /// What the key does. Empty means nothing.
+    pub actions: Vec<Action>,
+}
+
 /// What a guarded rebinding did. A host error instead of an outcome means it is unknown.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3563,6 +3582,17 @@ pub enum PluginCommand {
         keys_to_unbind: Vec<(InputMode, KeyWithModifier)>,
         write_config_to_disk: bool,
         expected: Box<ExpectedBindings>,
+    },
+    /// Set or replace this plugin's key layer for its client. `None` removes it.
+    ///
+    /// Layers apply in Normal mode to keys the user has not bound there. The newest layer is
+    /// searched first, and replacing a layer keeps its position. Each binding must hold exactly
+    /// one key, and no two bindings may share one. The layer ends with this plugin instance or
+    /// when the client disconnects.
+    ///
+    /// The reply is sent once the change applies. Requires InterceptInput and RunActionsAsUser.
+    SetInputLayer {
+        layer: Option<InputLayer>,
     },
     RegisterDefaultKeybindings(String),
     /// Register a provider for this plugin instance. Requires RunCommands.

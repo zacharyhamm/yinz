@@ -168,6 +168,15 @@ pub(super) fn action_container(container: usize, action: Value) -> (Value, &'sta
             command["RebindKeysGuarded"]["expected"]["keybinds"][0][1][0][1][1] = action;
             (command, "/RebindKeysGuarded/expected/keybinds/0/1/0/1/1")
         },
+        6 => (
+            json!({"SetInputLayer":{"layer":{"bindings":[
+                {"keys":[[{"Char":"j"},[]]],"actions":[]},
+                {"keys":[[{"Char":"k"},["Alt"]]],"actions":[
+                    {"SearchInput":{"input":[42]}}, action
+                ]}
+            ],"swallow_unmatched":true}}}),
+            "/SetInputLayer/layer/bindings/1/actions/1",
+        ),
         _ => unreachable!(),
     }
 }
@@ -189,6 +198,7 @@ pub(super) fn action_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
         PluginCommand::RunAction(action, _) => action,
         PluginCommand::RebindKeys { keys_to_rebind, .. } => &mut keys_to_rebind[0].2[1],
         PluginCommand::SetContextMenu { items, .. } => &mut items[1].actions[0],
+        PluginCommand::SetInputLayer { layer: Some(layer) } => &mut layer.bindings[1].actions[1],
         // Whichever list the container filled in.
         PluginCommand::RebindKeysGuarded {
             keys_to_rebind,
@@ -461,7 +471,7 @@ fn direct_and_action_containers_accept_empty_and_non_utf8_bytes() {
             let (wire, path) = direct_fixture(slot);
             check_blob(wire, path, true, bytes, direct_bytes);
         }
-        for container in 0..6 {
+        for container in 0..7 {
             for leaf in 0..9 {
                 check_action(container, leaf, bytes);
             }
@@ -500,7 +510,7 @@ fn named_and_positional_blob_slots_accept_both_input_shapes() {
 #[test]
 fn action_arrays_are_required_in_legacy_containers() {
     let action = wrapped(wrapped(json!({"SearchInput":{"input":[0,128,255]}})));
-    for container in 0..6 {
+    for container in 0..7 {
         let (mut wire, root) = action_container(container, action.clone());
         let mut decoded = decode_command(wire.clone()).unwrap();
         assert_eq!(action_bytes(&mut decoded), SMALL);

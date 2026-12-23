@@ -96,8 +96,8 @@ for its current-server fallback. Rust authors can use
 
 At compact command, event and reply byte positions the writer uses `{"$yinz-bytes":"…"}`.
 Readers also accept legacy byte arrays and positional plugin-data rows. Actions inside
-events, `RebindKeys`, `RebindKeysGuarded` and `SetContextMenu` retain integer arrays. `RunAction`
-uses compact bytes. In `DataApply`, direct binary comparisons in `Update.filter`
+events, `RebindKeys`, `RebindKeysGuarded`, `SetInputLayer` and `SetContextMenu` retain integer
+arrays. `RunAction` uses compact bytes. In `DataApply`, direct binary comparisons in `Update.filter`
 use numeric arrays. See the [wire format](PLUGIN_RUNNERS.md#wire-format) for
 the full list of byte positions. Pane render reports use keys such as
 `terminal_7` and `plugin_7`. Nonfinite event timers and host data-cell `Real`
@@ -524,6 +524,7 @@ interface CommandArgs {
   SetCommands: Wire<"CommandInfo">[];
   SetContextMenu: { items: Wire<"CommandMenuItem">[]; request_id: Integer }; // SDK ContextMenuItem
   SetFloatingPanePinned: [Wire<"PaneId">, boolean];
+  SetInputLayer: { layer: Wire<"InputLayer"> | null };
   SetPaneAgent: { agent: Wire<"AgentInfo"> | null; pane_id: Wire<"PaneId"> };
   SetPaneAgentActivity: { expected: Wire<"AgentInfo">; pane_id: Wire<"PaneId">; state: Wire<"AgentState"> };
   SetPaneAgentRun: { pane_id: Wire<"PaneId">; run_id: string | null };
@@ -821,6 +822,7 @@ interface CommandReplies {
   SetCommands: null;
   SetContextMenu: null;
   SetFloatingPanePinned: null;
+  SetInputLayer: null;
   SetPaneAgent: null;
   SetPaneAgentActivity: null;
   SetPaneAgentRun: null;
@@ -1810,6 +1812,10 @@ returns the Plugin identity and leaves the target in place.
 every close that would take that pane with it. The close commands still reply
 `null` when refused. See [guarding a pane](PLUGIN_SDK.md#guard-a-pane-against-closing)
 for what a guard covers and how long it lasts.
+
+`SetInputLayer` sets, replaces or, with a null `layer`, removes this plugin's key
+layer for its client. It requires both `InterceptInput` and `RunActionsAsUser`. See
+[key layers](PLUGIN_SDK.md#key-layers) for the order in which keys resolve.
 
 ## Arranging a tab's panes
 

@@ -175,6 +175,17 @@ pub(crate) fn check_command_permission(
     {
         return (PermissionStatus::Denied, Some(permission));
     }
+    // A layer takes keys the user types, and its actions run as the user. The first is checked
+    // through `command_permission` below.
+    if matches!(command, PluginCommand::SetInputLayer { .. })
+        && has_permission(plugin_env, PermissionType::InterceptInput)
+        && !has_permission(plugin_env, PermissionType::RunActionsAsUser)
+    {
+        return (
+            PermissionStatus::Denied,
+            Some(PermissionType::RunActionsAsUser),
+        );
+    }
     // A launch that tags its pane writes pane metadata, which `SetPaneMetadata` gates behind
     // `ChangeApplicationState`, on top of the `RunCommands` every agent request needs below.
     if let PluginCommand::AgentControl { request, .. } = command
@@ -531,9 +542,9 @@ pub(super) fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::FsRemove
         | CommandType::FsCreateDir
         | CommandType::FsRename => PermissionType::WriteFiles,
-        CommandType::InterceptKeyPresses | CommandType::ClearKeyPressesIntercepts => {
-            PermissionType::InterceptInput
-        },
+        CommandType::InterceptKeyPresses
+        | CommandType::ClearKeyPressesIntercepts
+        | CommandType::SetInputLayer => PermissionType::InterceptInput,
         CommandType::GetPaneScrollback | CommandType::SubscribePaneOutput => {
             PermissionType::ReadPaneContents
         },

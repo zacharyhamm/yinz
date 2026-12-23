@@ -33,6 +33,7 @@ fn direct_slots_and_recursive_actions_are_exact() {
                 "/RebindKeys/keys_to_rebind/1/2/0",
                 "/RebindKeysGuarded/keys_to_rebind/1/2/0",
                 "/RebindKeysGuarded/expected/keybinds/1/1/0/1/0",
+                "/SetInputLayer/layer/bindings/1/actions/0",
                 "/SetContextMenu/items/1/actions/0",
                 "/SetContextMenu/items/1/3/0",
             ] {

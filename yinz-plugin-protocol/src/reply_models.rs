@@ -451,6 +451,7 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         | ReloadPlugin
         | LoadNewPlugin
         | RebindKeys
+        | SetInputLayer
         | RegisterDefaultKeybindings
         | PublishProjectLocations
         | SetCommands

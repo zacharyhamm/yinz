@@ -9,7 +9,9 @@ use crate::{
 };
 use serde_json::{json, Value};
 use yinz_types::{
-    data::{ContextMenuItem, InputMode, PluginCommand, WarpedPane, WarpedTab},
+    data::{
+        ContextMenuItem, InputLayer, InputMode, LayerBinding, PluginCommand, WarpedPane, WarpedTab,
+    },
     input::{
         actions::Action,
         layout::{LayoutConstraint, TabLayoutInfo},
@@ -113,6 +115,21 @@ fn later_wrapped_action_origins_are_validated_in_all_command_containers() {
             }),
         }
     }
+    fn layer(client: ClientId) -> PluginCommand {
+        let binding = |key, actions| LayerBinding {
+            keys: vec![KeyWithModifier::new(BareKey::Char(key))],
+            actions,
+        };
+        PluginCommand::SetInputLayer {
+            layer: Some(InputLayer {
+                bindings: vec![
+                    binding('a', vec![Action::CloseFocus]),
+                    binding('b', vec![Action::CloseFocus, wrapped(client)]),
+                ],
+                swallow_unmatched: false,
+            }),
+        }
+    }
     let menu_with_origin = |client| {
         menu(vec![
             ContextMenuItem::new("Earlier", vec![Action::CloseFocus]),
@@ -124,7 +141,7 @@ fn later_wrapped_action_origins_are_validated_in_all_command_containers() {
         ])
     };
     type CommandFixture = fn(ClientId) -> PluginCommand;
-    let cases: [(CommandFixture, &str, &str); 5] = [
+    let cases: [(CommandFixture, &str, &str); 6] = [
         (
             |client| run_action(skip_confirm(skip_confirm(run(client)))),
             "RunAction[0]",
@@ -144,6 +161,11 @@ fn later_wrapped_action_origins_are_validated_in_all_command_containers() {
             |client| guarded(rebind(CLIENT), vec![Action::CloseFocus, wrapped(client)]),
             "RebindKeysGuarded.expected.keybinds[1][1][0][1][1]",
             "/RebindKeysGuarded/expected/keybinds/1/1/0/1/1",
+        ),
+        (
+            layer,
+            "SetInputLayer.layer.bindings[1].actions[1]",
+            "/SetInputLayer/layer/bindings/1/actions/1",
         ),
         (
             menu_with_origin,

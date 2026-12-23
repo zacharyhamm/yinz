@@ -4,7 +4,7 @@ use crate::route::NotificationEnd;
 use crate::{ClientId, PaneId, PluginId};
 use yinz_config::config::{DiskConfigChange, DiskConfigDelivery};
 use yinz_runtime::errors::ErrorInstruction;
-use yinz_types::data::{InputMode, SessionConnection};
+use yinz_types::data::{InputLayer, InputMode, SessionConnection};
 use yinz_types::geometry::Direction;
 use yinz_types::input::actions::Action;
 use yinz_types::input::cli_assets::CliAssets;
@@ -151,6 +151,15 @@ pub enum ServerInstruction {
         client_id: ClientId,
         rebind: Box<GuardedRebind>,
         reply: crossbeam::channel::Sender<yinz_types::data::RebindOutcome>,
+    },
+    /// Set, replace or remove a plugin instance's key layer. No layer removes it, and no client
+    /// means every client. See `PluginCommand::SetInputLayer`.
+    SetInputLayer {
+        /// The plugin's own generation, which its workers share.
+        generation: u64,
+        client_id: Option<ClientId>,
+        layer: Option<InputLayer>,
+        reply: Option<crossbeam::channel::Sender<Result<(), String>>>,
     },
     ClearMouseHelpText(ClientId),
     ClearCommandOutputFlash(PaneId),

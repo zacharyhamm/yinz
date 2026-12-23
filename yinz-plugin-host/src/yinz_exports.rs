@@ -59,6 +59,9 @@ mod filesystem;
 #[cfg(test)]
 #[path = "unit/guarded_rebind.rs"]
 mod guarded_rebind_tests;
+#[cfg(test)]
+#[path = "unit/input_layer.rs"]
+mod input_layer_tests;
 mod launch_transaction;
 #[cfg(test)]
 #[path = "unit/layout_cwd_tests.rs"]
@@ -173,8 +176,8 @@ use plugins::{
     intercept_key_presses, load_new_plugin, message_to_plugin, post_message_to,
     post_message_to_plugin, project_config, read_plugin_log, rebind_keys, rebind_keys_guarded,
     reconfigure, register_default_keybindings, reload_plugin, reload_plugin_by_url, report_panic,
-    set_selectable, show_cursor, start_or_reload_plugin, subscribe, unblock_cli_pipe_input,
-    unsubscribe,
+    set_input_layer, set_selectable, show_cursor, start_or_reload_plugin, subscribe,
+    unblock_cli_pipe_input, unsubscribe,
 };
 use queries::{
     get_focused_pane_info, get_pane_cwd, get_pane_git_probe, get_pane_info, get_pane_pid,
@@ -1540,6 +1543,9 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                     },
                 ))
                 .map_err(guest_error)
+            },
+            PluginCommand::SetInputLayer { layer } => {
+                return finish(set_input_layer(env, layer)).map_err(guest_error)
             },
             PluginCommand::RegisterDefaultKeybindings(keybindings) => {
                 register_default_keybindings(env, keybindings)?

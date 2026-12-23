@@ -2188,6 +2188,161 @@ fn named_command_plugin_call_refuses_what_it_cannot_deliver() {
     );
 }
 
+/// What the plugins of a test asked the server to do with their key layers, oldest first.
+#[derive(Clone, Debug, PartialEq)]
+enum Layer {
+    Set(ClientId, u64),
+    Removed(u64),
+}
+
+/// Answers every key layer request, as the server does, and keeps a log of them.
+fn serve_layers(test: &TestBridge) -> Watched<Vec<Layer>> {
+    let server = test.receiver::<ServerInstruction>();
+    let log = Watched::new(vec![]);
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        while let Ok((instruction, _)) = server.recv() {
+            let ServerInstruction::SetInputLayer {
+                generation,
+                client_id,
+                layer,
+                reply,
+            } = instruction
+            else {
+                continue;
+            };
+            seen.lock().push(match (client_id, layer) {
+                (Some(client), Some(_)) => Layer::Set(client, generation),
+                (None, None) => Layer::Removed(generation),
+                other => panic!("unexpected key layer request {other:?}"),
+            });
+            if let Some(reply) = reply {
+                reply.send(Ok(())).unwrap();
+            }
+        }
+    });
+    log
+}
+
+fn wait_for_layers(log: &Watched<Vec<Layer>>, count: usize) -> Vec<Layer> {
+    log.wait_until("key layer requests", rv::default_timeout(), |log| {
+        (log.len() >= count).then(|| log.clone())
+    })
+}
+
+const LAYER_GRANTS: &str = r#"permissions "InterceptInput" "RunActionsAsUser""#;
+const FIRST: ClientId = ClientId::new(1);
+
+fn set_generation(entry: &Layer) -> u64 {
+    match entry {
+        Layer::Set(_, generation) => *generation,
+        Layer::Removed(_) => panic!("expected a new layer, got {entry:?}"),
+    }
+}
+
+#[test]
+fn input_layer_is_removed_by_reload_before_the_replacement_sets_its_own() {
+    let (_dir, root) = fixture("layer", LAYER_GRANTS);
+    let mut test = TestBridge::new();
+    let log = serve_layers(&test);
+    let id = start(&mut test, shared(&root, true));
+    let old = set_generation(&wait_for_layers(&log, 1)[0]);
+
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+
+    let seen = wait_for_layers(&log, 3);
+    let new = set_generation(&seen[2]);
+    assert_ne!(new, old);
+    assert_eq!(
+        seen,
+        [
+            Layer::Set(FIRST, old),
+            Layer::Removed(old),
+            Layer::Set(FIRST, new)
+        ]
+    );
+}
+
+#[test]
+fn input_layer_set_by_a_failed_load_is_removed() {
+    let (_dir, root) = fixture("layer-load-crash", LAYER_GRANTS);
+    let mut test = TestBridge::new();
+    let log = serve_layers(&test);
+    let config = test.bridge.select_plugin(&run(&root)).unwrap();
+    let context = test.selected_context(1, FIRST, config, false);
+    assert!(test.load(context).is_err());
+
+    let seen = wait_for_layers(&log, 2);
+    let generation = set_generation(&seen[0]);
+    assert_eq!(
+        seen,
+        [Layer::Set(FIRST, generation), Layer::Removed(generation)]
+    );
+}
+
+#[test]
+fn input_layer_is_removed_by_unload() {
+    let (_dir, root) = fixture("layer", LAYER_GRANTS);
+    let mut test = TestBridge::new();
+    let log = serve_layers(&test);
+    let id = start(&mut test, shared(&root, true));
+    test.bridge.unload_plugin(id).unwrap();
+
+    let seen = wait_for_layers(&log, 2);
+    let generation = set_generation(&seen[0]);
+    assert_eq!(
+        seen,
+        [Layer::Set(FIRST, generation), Layer::Removed(generation)]
+    );
+}
+
+#[test]
+fn input_layer_of_one_crashed_client_leaves_the_others() {
+    let (_dir, root) = fixture("layer-crash", LAYER_GRANTS);
+    let mut test = TestBridge::new();
+    let log = serve_layers(&test);
+    let id = start(&mut test, run(&root));
+    let second = ClientId::new(2);
+    test.bridge.add_client(second).unwrap();
+    test.finish_reload(id);
+    let before = wait_for_layers(&log, 2);
+    let (crashed, healthy) = (set_generation(&before[0]), set_generation(&before[1]));
+    assert_eq!(
+        before,
+        [Layer::Set(FIRST, crashed), Layer::Set(second, healthy)]
+    );
+
+    update(&mut test, id);
+    let (failed, instance, error) = test
+        .receiver::<PluginInstruction>()
+        .try_iter()
+        .find_map(|(i, _)| match i {
+            PluginInstruction::PluginFailed {
+                generation,
+                instance_id,
+                error,
+                failed_to_load: false,
+                ..
+            } => Some((generation, instance_id, error)),
+            _ => None,
+        })
+        .expect("the crash is reported");
+    assert_eq!(failed, Some(crashed));
+    test.bridge
+        .plugin_failed(id, None, failed, instance, error, false)
+        .unwrap();
+    test.wait_for_executor(id);
+    assert_eq!(wait_for_layers(&log, 3)[2..], [Layer::Removed(crashed)]);
+
+    // The healthy instance keeps its layer until it goes too.
+    test.bridge.unload_plugin(id).unwrap();
+    assert_eq!(
+        wait_for_layers(&log, 4)[2..],
+        [Layer::Removed(crashed), Layer::Removed(healthy)]
+    );
+}
+
 const TWO: &str = "workers \"first\" \"second\"";
 
 fn registry(test: &TestBridge) -> Arc<Workers> {

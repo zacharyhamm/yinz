@@ -8,8 +8,8 @@ use yinz_types::{
         AgentInfo, AgentSource, AgentState,
     },
     data::{
-        CommandOrPlugin, ContextMenuItem, HeldTerminal, InputMode, PluginCommand,
-        RemotePaneHandoff, WarpedPane, WarpedTab,
+        CommandOrPlugin, ContextMenuItem, HeldTerminal, InputLayer, InputMode, LayerBinding,
+        PluginCommand, RemotePaneHandoff, WarpedPane, WarpedTab,
     },
     input::{
         actions::Action,
@@ -88,6 +88,39 @@ pub(super) fn skip_confirm(action: Action) -> Action {
     Action::SkipConfirm {
         action: Box::new(action),
     }
+}
+
+#[test]
+fn input_layers_round_trip_and_default_to_passing_keys_through() {
+    assert_eq!(
+        wire_round_trip(&PluginCommand::SetInputLayer { layer: None }),
+        json!({"SetInputLayer":{"layer":null}})
+    );
+    let layer = |swallow_unmatched| PluginCommand::SetInputLayer {
+        layer: Some(InputLayer {
+            bindings: vec![
+                LayerBinding {
+                    keys: vec![KeyWithModifier::new(BareKey::Char('j')).with_ctrl_modifier()],
+                    actions: vec![Action::CloseFocus],
+                },
+                LayerBinding {
+                    keys: vec![KeyWithModifier::new(BareKey::Esc)],
+                    actions: vec![],
+                },
+            ],
+            swallow_unmatched,
+        }),
+    };
+    let bindings = json!([
+        {"keys":[{"bare_key":{"Char":"j"},"key_modifiers":["Ctrl"]}],"actions":["CloseFocus"]},
+        {"keys":[{"bare_key":"Esc","key_modifiers":[]}],"actions":[]}
+    ]);
+    assert_eq!(
+        wire_round_trip(&layer(true)),
+        json!({"SetInputLayer":{"layer":{"bindings":bindings,"swallow_unmatched":true}}})
+    );
+    let defaulted = json!({"SetInputLayer":{"layer":{"bindings":bindings}}});
+    assert_eq!(decode_command(defaulted).unwrap(), layer(false));
 }
 
 #[test]

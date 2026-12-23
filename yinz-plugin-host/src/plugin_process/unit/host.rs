@@ -485,6 +485,77 @@ fn close_guard_of_a_builtin_is_dropped_with_its_process() {
 }
 
 #[test]
+fn input_layer_of_a_builtin_is_removed_before_its_replacement_sets_one() {
+    use yinz_bus::ServerInstruction;
+    use yinz_types::data::{InputLayer, PermissionType, PluginCommand};
+    let root = tempfile::tempdir().unwrap();
+    let (to_server, server) = channels::unbounded();
+    let answers = std::thread::spawn(move || {
+        let mut log = vec![];
+        while let Ok((instruction, _)) = server.recv() {
+            if let ServerInstruction::SetInputLayer {
+                generation,
+                layer,
+                reply,
+                ..
+            } = instruction
+            {
+                log.push((generation, layer.is_some()));
+                if let Some(reply) = reply {
+                    reply.send(Ok(())).unwrap();
+                }
+            }
+        }
+        log
+    });
+    let start = || {
+        let mut spec = super::peer::spec(&root.path().join("source-free"), "manifest-logs");
+        let Recipe::Command { payload, .. } = &mut spec.recipe else {
+            unreachable!()
+        };
+        payload.runner = Value::Null;
+        let mut env = env();
+        env.plugin_config.location = RunPluginLocation::File(root.path().join("plugin.kdl"));
+        *env.permissions.lock().unwrap() = Some(HashSet::from([
+            PermissionType::InterceptInput,
+            PermissionType::RunActionsAsUser,
+        ]));
+        env.senders.to_server = Some(SenderWithContext::new(to_server.clone()));
+        let mut process = PluginProcess::start(spec, env, Arc::default()).unwrap();
+        process.env_mut().builtin_sdk = true;
+        crate::yinz_exports::run_plugin_command(
+            process.env_mut(),
+            PluginCommand::SetInputLayer {
+                layer: Some(InputLayer {
+                    bindings: vec![],
+                    swallow_unmatched: true,
+                }),
+            },
+        )
+        .unwrap();
+        process
+    };
+    let mut generations = vec![];
+    for _ in 0..2 {
+        let mut process = start();
+        generations.push(process.generation);
+        // Disposing twice removes the layer once.
+        process.dispose_with_cleanup(false);
+        process.dispose_with_cleanup(false);
+    }
+    drop(to_server);
+
+    let [old, new] = generations[..] else {
+        unreachable!()
+    };
+    assert_ne!(old, new);
+    assert_eq!(
+        answers.join().unwrap(),
+        [(old, true), (old, false), (new, true), (new, false)]
+    );
+}
+
+#[test]
 fn builtin_permission_cancellation_preserves_detached_owner_wait_in_same_drain() {
     use yinz_bus::ServerInstruction;
 

@@ -1045,6 +1045,16 @@ fn manifest(
                     let reply = callback(named_commands()?, None)?;
                     writeln!(log, "{}", named_commands_outcome(reply))?;
                 }
+                if mode.starts_with("manifest-layer") {
+                    let layer = json!({"bindings":[
+                        {"keys":[{"bare_key":{"Char":"j"},"key_modifiers":[]}],"actions":["NoOp"]}
+                    ]});
+                    let reply = callback(json!({"SetInputLayer":{"layer":layer}}), None)??;
+                    assert_eq!(reply, Json::Null);
+                }
+                if mode == "manifest-layer-load-crash" {
+                    return Ok(());
+                }
                 if mode == "manifest-workers-load-crash" {
                     return Ok(());
                 }
@@ -1189,7 +1199,7 @@ fn manifest(
                     return Ok(());
                 }
                 if e.event == "ConfigWasWrittenToDisk" {
-                    if mode == "manifest-register-crash" {
+                    if matches!(mode, "manifest-register-crash" | "manifest-layer-crash") {
                         return Ok(());
                     }
                     if mode == "manifest-register-timeout" {

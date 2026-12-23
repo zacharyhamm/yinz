@@ -28,6 +28,7 @@ fn session_with(
         effective_layout: Default::default(),
         key_passthrough_clients: HashMap::new(),
         locked_escapes: HashMap::new(),
+        input_layers: Default::default(),
         command_palette_restore_modes: HashMap::new(),
         pending_mouse_updates: Vec::new(),
         keyboards: HashMap::new(),

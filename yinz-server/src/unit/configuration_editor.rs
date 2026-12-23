@@ -525,6 +525,7 @@ fn session(
         effective_layout: Default::default(),
         key_passthrough_clients: Default::default(),
         locked_escapes: Default::default(),
+        input_layers: Default::default(),
         command_palette_restore_modes: Default::default(),
         pending_mouse_updates: Vec::new(),
         keyboards: HashMap::new(),

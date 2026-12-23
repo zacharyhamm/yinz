@@ -298,6 +298,99 @@ Guards end with the plugin instance: on reload, crash or unload. An instance
 that belongs to one client ends when that client disconnects. Use one shared
 background plugin so guards do not depend on who is attached.
 
+### Key layers
+
+`SetInputLayer` gives your plugin its own key bindings for one client, without
+touching the user's configuration. It needs both `InterceptInput` and
+`RunActionsAsUser`. It acts for the client in `host.actor()`, so call it once for
+each client that should have the layer.
+
+An `InputLayer` holds `bindings` and `swallow_unmatched`, which is false when
+omitted. Each binding has `keys` and `actions`. For now `keys` must hold exactly
+one key. Empty `actions` make the key do nothing. This plugin switches between
+two layers when it receives a pipe message named `command` or `insert`:
+
+```rust
+use yinz_plugin_sdk::{json, Capabilities, Error, Host, Json, PipeMessage, Plugin};
+
+struct Modal;
+impl Modal {
+    fn enter(&self, mode: &str, host: &mut Host<'_>) -> Result<(), Error> {
+        let id = host.get_plugin_ids()?.plugin_id;
+        let bind = |key: Json, actions: Json| {
+            json!({"keys": [{"bare_key": key, "key_modifiers": []}], "actions": actions})
+        };
+        // Sends `name` to `pipe` below for the client that pressed the key.
+        let call = |name: &str| {
+            json!([{"KeybindPipe": {
+                "name": name, "plugin_id": id, "launch_new": false, "skip_cache": false
+            }}])
+        };
+        let layer = match mode {
+            "command" => json!({"swallow_unmatched": true, "bindings": [
+                bind(json!({"Char": "h"}), json!([{"MoveFocus": {"direction": "Left"}}])),
+                bind(json!({"Char": "l"}), json!([{"MoveFocus": {"direction": "Right"}}])),
+                bind(json!({"Char": "i"}), call("insert")),
+                bind(json!({"Char": "q"}), call("off")),
+            ]}),
+            "insert" => json!({"bindings": [bind(json!("Esc"), call("command"))]}),
+            _ => Json::Null,
+        };
+        host.raw_json(json!({"SetInputLayer": {"layer": layer}}))?;
+        Ok(())
+    }
+}
+impl Plugin for Modal {
+    const CAPABILITIES: Capabilities = Capabilities { pipe: true, ..Capabilities::NONE };
+    fn pipe(&mut self, message: PipeMessage, host: &mut Host<'_>) -> bool {
+        if let Err(error) = self.enter(&message.name, host) {
+            host.log(&format!("key layer: {error}"));
+        }
+        false
+    }
+}
+```
+
+Get the plugin's own ID from `get_plugin_ids`. A `KeybindPipe` with that
+`plugin_id` reaches this instance, whatever its URL or configuration.
+
+A key resolves in this order:
+
+1. An open menu or the command palette takes it.
+2. The user's Normal-mode bindings apply, including ones the user left empty.
+3. Layers are searched from newest to oldest. The first match runs. Below a layer
+   with `swallow_unmatched`, no older layer is searched and an unmatched key is
+   dropped.
+4. The key does what it does without layers, usually reaching the terminal.
+
+Each plugin instance has one layer per client. Setting it again replaces it and
+keeps its position. `None` (`null`) removes it, and removing a missing layer
+succeeds.
+
+Layers apply only in Normal mode. With `default_mode "locked"` they work only
+after the user unlocks into Normal mode. In the default configuration Ctrl+g is
+bound in Normal mode, so it wins over any layer and switches to Locked mode, where
+keys reach the terminal again. That way out depends on the user's binding. If the
+user removed it, bind a key that removes a swallowing layer.
+
+Keys sent to a nested session, pasted text and text committed by an input method
+bypass layers. On a legacy keyboard Ctrl+J and Enter can be the same byte. A layer
+sees that byte as Enter, unless the user bound Ctrl+J in Normal mode, even to
+nothing.
+
+The whole command is refused, and nothing changes, if a binding has no key or more
+than one, if two bindings share a key (`A` and `Shift a` are the same key), if a
+permission is missing, or if the client is no longer attached. A timeout error
+leaves the outcome unknown.
+
+The reply is `null` and arrives once the change applies. The server waits up to one
+second for a `KeybindPipe` handler before it reads the next key. A layer set inside
+the handler therefore applies to the next key, unless the handler takes longer.
+
+A layer ends when its plugin instance reloads, crashes or unloads, and when its
+client disconnects. Layers are not saved, so set them again after a restart. A
+worker shares its parent's layer.
+
 ### Porting Scheme plugins
 
 Move initialization to `Plugin::load` and event handling to `Plugin::update`.

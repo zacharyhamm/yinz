@@ -20,6 +20,7 @@ use configuration::{
     rebind_client_keys, rebind_client_keys_guarded, reconfigure_all_clients, reconfigure_client,
     report_changes_in_config_file, SessionConfiguration,
 };
+mod input_layers;
 mod locked_escape;
 pub(crate) use yinz_bus::pty;
 pub use yinz_plugin_host::{plugin_authoring, probe_manifest};
@@ -167,6 +168,7 @@ pub(crate) struct SessionMetaData {
     pub effective_layout: Layout,
     pub key_passthrough_clients: HashMap<ClientId, PaneId>,
     pub locked_escapes: HashMap<ClientId, locked_escape::LockedEscape>,
+    input_layers: input_layers::InputLayers,
     // Holds Locked through palette note editing; final dismissal resumes notification browsing.
     command_palette_restore_modes: HashMap<ClientId, InputMode>,
     pending_mouse_updates: Vec<(ClientId, bool)>,
@@ -334,6 +336,7 @@ impl SessionMetaData {
         self.current_input_modes.remove(&client_id);
         self.command_palette_restore_modes.remove(&client_id);
         self.keyboards.remove(&client_id);
+        self.input_layers.forget_client(client_id);
         self.pending_mouse_updates
             .retain(|(client, _)| *client != client_id);
         self.session_configuration.remove_client(client_id);
@@ -3396,6 +3399,21 @@ fn run_server(
                             .non_fatal(),
                     }
                 },
+                ServerInstruction::SetInputLayer {
+                    generation,
+                    client_id,
+                    layer,
+                    reply,
+                } => {
+                    input_layers::set_input_layer(
+                        generation,
+                        client_id,
+                        layer,
+                        reply,
+                        &session_state,
+                        &session_data,
+                    );
+                },
                 ServerInstruction::TerminalPixelDimensions {
                     client_id,
                     pixel_dimensions,
@@ -3990,6 +4008,7 @@ fn init_session(
         background_jobs_thread: None,
         key_passthrough_clients: HashMap::new(),
         locked_escapes: HashMap::new(),
+        input_layers: Default::default(),
         command_palette_restore_modes: HashMap::new(),
         pending_mouse_updates: Vec::new(),
         keyboards: HashMap::new(),

@@ -976,14 +976,18 @@ pub(crate) fn route_thread_main(
                                     }
                                     let (kb, im, dim) =
                                         s.get_client_keybinds_and_mode(&client_id)?;
-                                    let actions: Vec<Action> = kb
-                                        .get_actions_for_key_in_mode_or_default_action(
-                                            im,
-                                            &key,
-                                            raw_bytes,
-                                            dim,
-                                            is_kitty_keyboard_protocol,
-                                        );
+                                    let actions: Vec<Action> = s
+                                        .input_layers
+                                        .actions_for_key(client_id, kb, im, &key, &raw_bytes)
+                                        .unwrap_or_else(|| {
+                                            kb.get_actions_for_key_in_mode_or_default_action(
+                                                im,
+                                                &key,
+                                                raw_bytes,
+                                                dim,
+                                                is_kitty_keyboard_protocol,
+                                            )
+                                        });
                                     Some((
                                         s.senders.clone(),
                                         s.default_shell.clone(),

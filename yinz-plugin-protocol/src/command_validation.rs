@@ -65,6 +65,22 @@ pub fn validate_command_native_metadata(command: &PluginCommand) -> Result<()> {
             }
             Ok(())
         },
+        PluginCommand::SetInputLayer { layer: Some(layer) } => {
+            for (binding_index, binding) in layer.bindings.iter().enumerate() {
+                for (index, action) in binding.actions.iter().enumerate() {
+                    path.with(
+                        &[
+                            Field("SetInputLayer.layer.bindings"),
+                            Index(binding_index),
+                            Field("actions"),
+                            Index(index),
+                        ],
+                        |path| validate_action(path, action),
+                    )?;
+                }
+            }
+            Ok(())
+        },
         PluginCommand::SetContextMenu { items, .. } => {
             for (item_index, item) in items.iter().enumerate() {
                 for (index, action) in item.actions.iter().enumerate() {

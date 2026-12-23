@@ -1232,6 +1232,19 @@ impl PluginProcess {
             })
             .context("removing disposed plugin pane close guards")
             .non_fatal();
+        // The same holds for key layers. Every set was queued before this removal.
+        self.env()
+            .senders
+            .send_to_server(
+                yinz_bus::server_instruction::ServerInstruction::SetInputLayer {
+                    generation: self.generation,
+                    client_id: None,
+                    layer: None,
+                    reply: None,
+                },
+            )
+            .context("removing disposed plugin key layers")
+            .non_fatal();
         self.env()
             .senders
             .send_to_screen(yinz_bus::screen::ScreenInstruction::CommandPalette(
