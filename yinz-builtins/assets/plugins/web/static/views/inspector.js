@@ -103,7 +103,8 @@ function storedWidth(storage) {
  * The column's left edge, as a focusable separator: drag it, or use the arrow keys
  * (Shift for larger steps), Home for the narrowest and End for the widest width.
  * Double-click or Enter restores the default. The width goes through a constructed
- * stylesheet because the CSP allows no inline styles.
+ * stylesheet because the CSP allows no inline styles, so browsers without them (Safari
+ * before 16.4) keep the default width and get no separator.
  */
 function InspectorResizer({ aside, storage }) {
   const [size, setSize] = useState({ now: INSPECTOR_MIN, max: INSPECTOR_MIN });
@@ -359,6 +360,6 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
       </div>
       <div class="inspector-panel" id=${`inspector-panel-${active.id}`} role="tabpanel"
         aria-labelledby=${`inspector-tab-${active.id}`} tabindex="0">${active.render()}</div>` : null}
-    ${shown && !drawer ? html`<${InspectorResizer} aside=${aside} storage=${storage} />` : null}
+    ${shown && !drawer && 'adoptedStyleSheets' in document ? html`<${InspectorResizer} aside=${aside} storage=${storage} />` : null}
   </aside>`;
 }

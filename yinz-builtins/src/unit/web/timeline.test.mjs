@@ -706,6 +706,10 @@ test('a payload cut at any character still shows its readable part', () => {
   // A command's own JSON is not a tool's result, so none of it is left out.
   const printed = { content: 'Release notes', id: 7, items: [1, 2] };
   assert.equal(shown(printed, 45), JSON.stringify(printed).slice(0, 45));
+  const whole = (value) => toolRecords([toolEvent(1, { name: 'T', output: payload(value) })])[0].output;
+  assert.deepEqual(JSON.parse(whole(printed)), printed);
+  assert.equal(whole({ content: body }), body);
+  assert.equal(whole({ type: 'create', filePath: '/w/a.rs', content: body }), body);
   // Text that only looks like JSON stays as it is.
   for (const text of ['[1/3] Building\n[2/3] Linking', '{ not json', '[warn] no newline']) {
     assert.equal(toolRecords([toolEvent(1, { name: 'T', output: payload(text, { truncated: true }) })])[0].output, text);

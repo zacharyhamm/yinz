@@ -501,7 +501,8 @@ function outputText(payload) {
   const value = parsed(payload);
   if (value === undefined) return payload.text;
   if (typeof value === 'string') return value;
-  // A command can print JSON itself. Of cut text, read only the shapes that tools return.
+  // A command can print JSON itself. Read only the shapes that tools return, and show
+  // any other value whole: a cut one as it came.
   const cut = payload.format !== 'json';
   if (typeof value?.stdout === 'string' || typeof value?.stderr === 'string') {
     return [value.stdout, value.stderr].filter((text) => typeof text === 'string' && text).join('\n');
@@ -509,7 +510,8 @@ function outputText(payload) {
   if (typeof value?.file?.content === 'string') return value.file.content;
   const parts = Array.isArray(value) ? value : value?.content;
   // Claude's Grep and Write results name their mode or file beside the content.
-  if (typeof parts === 'string' && (!cut || typeof value.mode === 'string' || typeof value.filePath === 'string')) return parts;
+  if (typeof parts === 'string' && (typeof value.mode === 'string' || typeof value.filePath === 'string'
+      || (!cut && Object.keys(value).length === 1))) return parts;
   if (Array.isArray(parts) && parts.length && parts.every((part) => typeof part?.text === 'string')) {
     return parts.map((part) => part.text).join('\n');
   }

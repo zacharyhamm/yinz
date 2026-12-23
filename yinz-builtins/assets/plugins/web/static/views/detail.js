@@ -1509,10 +1509,12 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     setLoadingEarlier(true);
     const ticket = store.ticket('earlier');
     const r = await env.api.read(request, tz, { signal: controller.signal });
-    if (visit.signal.aborted) return;
-    if (earlierController.current === controller) earlierController.current = null;
-    setLoadingEarlier(false);
-    if (controller.signal.aborted || env.api.stale(r)) return;
+    // This view can outlive the visit, so its button must become usable again.
+    if (earlierController.current === controller) {
+      earlierController.current = null;
+      setLoadingEarlier(false);
+    }
+    if (visit.signal.aborted || controller.signal.aborted || env.api.stale(r)) return;
     if (r.ok) {
       if (applyHistory(ticket, r.data).applied) bump();
     } else if (r.status !== 401) env.toast(`Could not load earlier messages: ${describeError(r)}`, FAILED);
@@ -1587,7 +1589,10 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     const next = submitted ? { ...sending, phase: 'submitted', answers: [] }
       : { ...sending, phase: result.code === 'invalid' ? 'editing' : 'checking', error: result.ok ? null : describeError(result), told };
     if (visit.signal.aborted) {
-      if (questionDrafts.get(draft.key) === sending) keepQuestionDraft(next);
+      // The page that sent it is gone, so a message has to say that it was not taken.
+      const lost = !submitted && result.status !== 401 && !env.api.stale(result);
+      if (questionDrafts.get(draft.key) === sending) keepQuestionDraft({ ...next, told: told || lost });
+      if (lost) env.toast(`${title}: ${result.ok ? 'This prompt has closed.' : describeError(result)}`, FAILED);
       return;
     }
     setQuestionDraft(current => current === sending ? next : current);

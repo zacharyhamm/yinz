@@ -12413,6 +12413,19 @@ async function everydayFailedAnswer(open) {
   await until('the following question has the focus', async () => await page.locator('.question-custom input').inputValue().catch(() => null) === ''
     && await page.evaluate(() => document.activeElement.matches('.question-form')), 15000);
   check(fx.count('/api/agent/question/answer') === 6, 'an answer was sent twice');
+
+  // An answer that fails after its page was left is a message that names the agent.
+  await page.locator('.question-custom input').fill('mauve');
+  await page.getByRole('checkbox', { name: 'Light' }).check();
+  fx.fail.set('/api/agent/question/answer', failure('unavailable', 'Not from here.'));
+  await holdResponse(page, '/api/agent/question/answer');
+  const asked = await textOf(page, '#detail-header h1');
+  await page.getByRole('button', { name: 'Submit answers' }).press('Enter');
+  await waitForHeldResponse(page);
+  await page.evaluate(() => { location.hash = '#/'; });
+  await until('the list replaces the question', async () => !await exists(page, '.question-form'));
+  await releaseResponse(page);
+  await textUntil(page, '#toast.toast-error', `${asked}: Not from here.`, 'a failure after leaving');
 }
 
 async function everydayUndecidedTab(open) {

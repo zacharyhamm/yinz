@@ -495,6 +495,9 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   padding: 8px calc(12px + var(--safe-right)) 0 calc(12px + var(--safe-left));
 }
 .screen-scroll {
+  /* The terminal's scale follows this width and its height follows the scale, so a
+     scrollbar that came and went with the height would resize it without end. */
+  scrollbar-gutter: stable;
   flex: 1; min-height: var(--screen-output-min); overflow-y: auto; overscroll-behavior: contain;
   padding: 8px calc(12px + var(--safe-right)) 8px calc(12px + var(--safe-left));
 }
