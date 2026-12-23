@@ -371,6 +371,32 @@ fn a_word_joined_to_other_text_is_not_taken_for_a_shorter_one() {
     window.draws_nothing();
 }
 
+/// The typed word began right behind other text and broke before its first `b`. The row shows
+/// the final text, but one more `b` would look the same.
+#[test]
+fn a_doubled_letter_where_a_joined_word_breaks_draws_nothing() {
+    let mut window = Window::at(12, "$ xxxxxxx");
+    window.type_text("aedbb");
+    window.erase(1);
+    window.line("$ xxxxxxxa", Some(1));
+    for _ in 0..2 {
+        window.screen(&["$ xxxxxxxaed", "  b"], (1, 3), Some(4));
+        window.draws_nothing();
+    }
+    window.screen(&["$ xxxxxxxaed", "  b"], (1, 3), Some(6));
+    window.draws_nothing();
+}
+
+/// Only the end of a word joined to other text stands on the new row.
+#[test]
+fn a_joined_word_that_breaks_continues_on_the_next_row() {
+    let mut window = Window::at(12, "$ xxxxxxx");
+    window.type_text("abcde");
+    window.line("$ xxxxxxxa", Some(1));
+    window.screen(&["$ xxxxxxxabc", "  d"], (1, 3), Some(4));
+    window.draws(0, "e");
+}
+
 /// The first `a` was handled before its echo, so the known text lacks it.
 #[test]
 fn text_without_its_start_is_not_matched_as_a_whole_word() {
@@ -839,6 +865,89 @@ fn the_mouse_ends_the_run_without_taking_a_number() {
             window.draws_nothing();
         }
     }
+}
+
+/// One frame echoes a character from each side of a break. Both look like the text after it.
+#[test]
+fn an_echo_from_both_sides_of_a_break_proves_nothing() {
+    let motion = MouseEvent::new_buttonless_motion(Position::new(1, 1));
+    let breaks: [fn(&mut Window, MouseEvent); 2] = [
+        |window, event| {
+            window.send(ClientToServerMsg::Action {
+                action: Action::MouseEvent { event },
+                terminal_id: None,
+                client_id: None,
+                is_cli_client: false,
+            });
+        },
+        |window, _| window.key(BareKey::End),
+    ];
+    for input in breaks {
+        // Everything typed is on the screen once the last dash is erased.
+        let mut window = Window::at(40, "$ ");
+        window.press('-');
+        input(&mut window, motion);
+        window.type_text("--");
+        let handled = Some(window.sent - 1);
+        window.line("$ --", handled);
+        window.erase(1);
+        window.draws_nothing();
+        window.line("$ --", handled);
+        window.draws_nothing();
+
+        // The third dot belongs where the next text would be drawn.
+        let mut window = Window::echoed(40, "wait");
+        window.press('.');
+        input(&mut window, motion);
+        window.type_text("..");
+        let handled = window.sent - 1;
+        window.line("$ wait..", Some(handled));
+        window.type_text(" ok");
+        window.draws_nothing();
+        window.line("$ wait...", Some(handled + 1));
+        window.draws_nothing();
+        window.line("$ wait... o", Some(handled + 3));
+        window.draws(0, "k");
+    }
+}
+
+/// Neither old run alone explains the echo, but the two together do.
+#[test]
+fn an_echo_of_text_around_an_older_break_proves_nothing() {
+    let mut window = Window::at(40, "$ ");
+    for typed in ['a', 'b'] {
+        window.press(typed);
+        window.key(BareKey::End);
+    }
+    window.type_text("abx");
+    window.line("$ ab", Some(4));
+    window.draws_nothing();
+    window.line("$ ababx", Some(window.sent));
+    window.draws_nothing();
+}
+
+/// The word wraps with a letter that was on the screen before, so the echo includes that `b`.
+/// The first `a` after it was counted before its echo.
+#[test]
+fn a_shown_word_that_wraps_is_not_taken_for_new_text() {
+    let mut window = Window::echoed(12, "abcdefg b");
+    window.press('a');
+    window.line("$ abcdefg b", Some(10));
+    window.screen(&["$ abcdefg", "  "], (1, 2), Some(10));
+    window.type_text("aa");
+    window.screen(&["$ abcdefg", "  baa"], (1, 5), Some(11));
+    window.erase(1);
+    window.draws_nothing();
+}
+
+/// A character echoed before the break cannot arrive again, so it does not cause doubt.
+#[test]
+fn an_echo_settled_before_a_break_does_not_hide_the_same_text_after_it() {
+    let mut window = Window::echoed(40, "-");
+    window.key(BareKey::End);
+    window.type_text("--x");
+    window.line("$ ---", Some(4));
+    window.draws(0, "x");
 }
 
 // The right edge and other limits.

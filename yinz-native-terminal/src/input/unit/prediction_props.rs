@@ -269,14 +269,19 @@ fn silent_and_masked_prompts_never_yield_a_prediction(tc: hegel::TestCase) {
 }
 
 /// Once a frame shows the result of everything typed, nothing is left, whether or not the
-/// server's count has caught up.
+/// server's count has caught up. Breaks can fall between any two keys.
 #[hegel::test(test_cases = 500)]
 fn nothing_is_left_once_everything_is_shown(tc: hegel::TestCase) {
     let layout = draw_layout(&tc);
     let mut session = Session::new(12, layout, Echo::Plain, "$ ");
     for _ in 0..draw_steps(&tc, 40) {
-        let key = draw_key(&tc, "abcde ");
-        session.key(key);
+        // One key in eight ends the run without changing the text.
+        if tc.draw(generators::integers::<u8>().max_value(7)) == 7 {
+            session.key(BareKey::End);
+        } else {
+            let key = draw_key(&tc, "abcde ");
+            session.key(key);
+        }
         session.advance(&tc);
         if tc.draw(generators::booleans()) {
             session.top = tc.draw(generators::integers::<usize>().max_value(2));

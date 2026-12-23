@@ -21,7 +21,8 @@
 //! hidden prompt. Frames do not tell the window that echo was turned off.
 //!
 //! An echo can also belong to text typed before the break. `stale` keeps such text, and an echo
-//! that it explains proves nothing. Repeated letters can still, rarely, defeat this check.
+//! that it explains, alone or together with the text typed after it, proves nothing. Repeated
+//! letters can still, rarely, defeat this check.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -68,8 +69,6 @@ pub struct Predictor {
     handled: u64,
     /// The typed text the program is known to show.
     base: Vec<char>,
-    /// What `base` would be if no edit had been forgotten. The echo of such edits may be late.
-    unforgotten: Vec<char>,
     /// Edits after `base`, oldest first.
     pending: VecDeque<Edit>,
     /// Edits already in `base` whose echo may still be confused with later text. Those newer
@@ -80,7 +79,12 @@ pub struct Predictor {
     echoed: u64,
     /// `base` began right behind other text, so where its first word starts is unknown.
     joined: bool,
-    stale: Stale,
+    /// Edits from before the current run, or given up in it, whose echo may still arrive, oldest
+    /// first. A break does not separate them: one frame can show the text on both sides of it.
+    stale: Vec<Change>,
+    /// The text from before `stale` and `unsettled`. It was echoed, but a word of it that wraps
+    /// is printed again.
+    settled: Vec<char>,
     /// The program has echoed text typed since the last break.
     proven: bool,
     /// The echo pushes text to the right, so the user types in the middle of a line.
@@ -146,23 +150,18 @@ impl Predictor {
                         });
                         self.restart_after_empty();
                     },
-                    None => self.start_over(),
+                    None => self.forget_run(),
                 }
             },
             ClientToServerMsg::Text(text) | ClientToServerMsg::Paste(text) => {
                 self.sent += 1;
-                self.apply_unforgotten(self.pending.len());
-                let mut line = std::mem::take(&mut self.unforgotten);
                 self.forget_run();
-                line.extend(text.chars().map(fold));
-                self.unforgotten = line;
-                // Their echo continues the line, so the text typed next joins the same run.
                 self.stale
                     .extend(text.chars().map(|typed| Change::Type(fold(typed))));
             },
             // These can move the focus or the program's cursor. Even plain motion can, with
             // `focus_follows_mouse`.
-            ClientToServerMsg::PaneMouse(_) | ClientToServerMsg::Action { .. } => self.start_over(),
+            ClientToServerMsg::PaneMouse(_) | ClientToServerMsg::Action { .. } => self.forget_run(),
             _ => {},
         }
     }
@@ -248,12 +247,7 @@ impl Predictor {
         })
     }
 
-    /// End the run at a key or click whose effect is unknown.
-    fn start_over(&mut self) {
-        self.forget_run();
-        self.stale.end_run();
-    }
-
+    /// Start over. The echo of the text typed so far may still arrive.
     fn forget_run(&mut self) {
         let edits = self.unsettled.drain(..).chain(self.pending.drain(..));
         self.stale.extend(edits.map(|edit| edit.change));
@@ -262,7 +256,6 @@ impl Predictor {
 
     fn reset_run(&mut self) {
         self.base.clear();
-        self.unforgotten.clear();
         self.proven = false;
         self.middle = false;
         self.anchor = None;
@@ -286,12 +279,7 @@ impl Predictor {
         }
         if let Some(index) = emptied {
             let rest = self.pending.split_off(index + 1);
-            self.apply_unforgotten(index + 1);
-            let line = std::mem::take(&mut self.unforgotten);
-            // The program can still show forgotten text here, and its late echo then runs on
-            // into the text typed next. So this does not end the run in `stale`.
             self.forget_run();
-            self.unforgotten = line;
             self.pending = rest;
         }
     }
@@ -314,7 +302,6 @@ impl Predictor {
         if self.proven {
             self.settle();
         }
-        self.apply_unforgotten(handled);
         let edits = self
             .unsettled
             .drain(..)
@@ -328,7 +315,6 @@ impl Predictor {
 
     /// The program shows `text`, which includes the first `edits` pending edits.
     fn show(&mut self, text: Vec<char>, edits: usize) {
-        self.apply_unforgotten(edits);
         self.unsettled.extend(self.pending.drain(..edits));
         // Only the edits up to the first that gives `text` must have been echoed.
         if self.base != text {
@@ -352,14 +338,13 @@ impl Predictor {
     /// Drop the edits that the server has handled and the program has echoed.
     fn settle(&mut self) {
         let settled = self.handled.min(self.echoed);
-        self.unsettled.retain(|edit| edit.number > settled);
-    }
-
-    /// Follow the first `edits` pending edits, which are about to leave the queue.
-    fn apply_unforgotten(&mut self, edits: usize) {
-        for edit in self.pending.iter().take(edits) {
-            edit.change.apply(&mut self.unforgotten);
-        }
+        self.unsettled.retain(|edit| {
+            let keep = edit.number > settled;
+            if !keep {
+                edit.change.apply(&mut self.settled);
+            }
+            keep
+        });
     }
 
     fn measure(&mut self, edits: usize, now: Instant) {
@@ -389,7 +374,6 @@ impl Predictor {
                 if let Found::State(state) = earlier {
                     let ignored = handled - state.edits;
                     self.show(state.text, state.edits);
-                    self.apply_unforgotten(ignored);
                     self.settle();
                     let edits = self
                         .unsettled
@@ -427,6 +411,20 @@ impl Predictor {
             self.arrived.clear();
         }
         self.arrived.extend(&echo);
+        // The end of the line if the program still echoes everything in `stale`.
+        let opens_row = view.cells[..before.column]
+            .iter()
+            .all(|cell| cell.is_blank());
+        let mut line = if opens_row {
+            self.settled.clone()
+        } else {
+            Vec::new()
+        };
+        let mut explained = false;
+        for change in &self.stale {
+            change.apply(&mut line);
+            explained |= line.ends_with(&self.arrived);
+        }
         // How many edits lead to the first text that ends with the echo.
         let mut edits = None;
         // A text that can be the current one, and whether another can be instead.
@@ -434,19 +432,18 @@ impl Predictor {
         let mut several = false;
         if cells.iter().all(|cell| cell.plain) {
             let mut text = self.base.clone();
-            let mut unforgotten = self.unforgotten.clone();
             let mut consider = |text: &Vec<char>| match &current {
                 None => current = Some(text.clone()),
                 Some(other) => several |= other != text,
             };
             for (index, edit) in self.pending.iter().enumerate() {
                 edit.change.apply(&mut text);
-                edit.change.apply(&mut unforgotten);
+                edit.change.apply(&mut line);
                 let typed = edit.change != Change::Erase && text.ends_with(&echo);
                 if typed {
                     edits.get_or_insert(index + 1);
                 }
-                if typed || unforgotten.ends_with(&echo) {
+                if typed || line.ends_with(&echo) {
                     consider(&text);
                 }
             }
@@ -465,10 +462,7 @@ impl Predictor {
             .iter()
             .zip(&before.cells[before.column..view.column])
             .any(|(now, then)| now != then && !now.is_blank() && now.character != '*');
-        if !new {
-            return;
-        }
-        if self.stale.explains(&self.arrived) {
+        if !new || explained {
             return;
         }
         // The start of the typed text is not known yet, so the frame may show all of it.
@@ -481,9 +475,9 @@ impl Predictor {
         let standing = view.standing(&text);
         // `edits` are the fewest that explain the echo, and programs echo in order.
         let newest = self.pending[edits - 1].number;
+        self.settled.clone_from(&self.base);
         self.show(text[text.len() - standing..].to_vec(), edits);
         self.echoed = newest;
-        self.unforgotten.clone_from(&self.base);
         self.joined = !view.starts_word(view.column - standing);
         self.anchor = Some(Anchor {
             column: view.column - standing,
@@ -753,7 +747,8 @@ impl View {
     /// The wrap rule: the last word of `text`, with the spaces after it, stands left of the
     /// cursor, or as much of it as fits back to the left edge. Returns that length.
     ///
-    /// With `joined`, `text` begins right behind other text.
+    /// With `joined`, `text` begins right behind other text, so its first word is longer than
+    /// what was typed.
     /// `at_edge` is for a full row, where a false fit only hides. It also accepts a row filled
     /// by the spaces after the word, and a word whose start is no longer known.
     fn fits_wrap(&self, text: &[char], joined: bool, at_edge: bool) -> Option<usize> {
@@ -773,10 +768,8 @@ impl View {
         let length = blanks + word;
         let standing = self.standing(text);
         // The start of the first word is on the screen only if nothing stood before it.
-        if joined && length >= text.len() && !at_edge {
-            return None;
-        }
-        if word > 0 && standing >= length {
+        let start_unknown = joined && length >= text.len() && !at_edge;
+        if word > 0 && standing >= length && !start_unknown {
             let start = self.column - length;
             if at_edge || self.starts_word(start) {
                 return Some(length);
@@ -790,7 +783,8 @@ impl View {
         if part == 0 {
             return (at_edge && self.column > 0 && standing >= self.column).then_some(self.column);
         }
-        (part < length && standing >= part).then_some(part)
+        let continues = part < length || (start_unknown && part == length);
+        (continues && standing >= part).then_some(part)
     }
 
     /// Whether the text right of the old cursor moved along with the cursor.
@@ -875,50 +869,6 @@ impl Fit {
             },
             text: self.text,
             edits: self.edits,
-        })
-    }
-}
-
-/// Text from before the current run, or given up in it, whose echo may still arrive.
-#[derive(Debug, Default)]
-struct Stale {
-    runs: Vec<Vec<Change>>,
-    /// The last run can still grow.
-    open: bool,
-}
-
-impl Stale {
-    fn extend(&mut self, changes: impl Iterator<Item = Change>) {
-        let mut changes = changes.peekable();
-        if changes.peek().is_none() {
-            return;
-        }
-        if !self.open {
-            self.runs.push(Vec::new());
-            self.open = true;
-        }
-        if let Some(run) = self.runs.last_mut() {
-            run.extend(changes);
-        }
-    }
-
-    fn end_run(&mut self) {
-        self.open = false;
-    }
-
-    fn clear(&mut self) {
-        self.runs.clear();
-        self.open = false;
-    }
-
-    /// Whether `echo` could be the end of what an older run showed at some point.
-    fn explains(&self, echo: &[char]) -> bool {
-        self.runs.iter().any(|run| {
-            let mut text = Vec::new();
-            run.iter().any(|change| {
-                change.apply(&mut text);
-                text.ends_with(echo)
-            })
         })
     }
 }
