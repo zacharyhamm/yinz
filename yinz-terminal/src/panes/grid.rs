@@ -687,6 +687,28 @@ macro_rules! dump_screen_with_ansi {
     }};
 }
 
+/// How the cursor came to the row it is in, which tells whether text printed at the start of the
+/// row goes on from the row above or replaces what did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowEntry {
+    /// The application has printed in the row since, or it did not matter.
+    Settled,
+    /// The terminal wrapped the text of the row above.
+    Wrapped,
+    /// Straight from the printed right edge of the row above to the start of this one.
+    FromEdge {
+        line_feed: bool,
+        /// Whether text was printed since. So far, it was what the row already showed.
+        repainting: bool,
+    },
+    /// With an absolute cursor position.
+    Positioned,
+    /// With any other movement. Shells use these to edit a line that the terminal wrapped.
+    Moved,
+    /// The rows around the cursor moved.
+    Shifted,
+}
+
 /// What [`Grid::scroll_up_rows`] or [`Grid::scroll_down_rows`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowsScrolled {
@@ -760,6 +782,7 @@ pub struct UnrenderedChanges {
     should_render: bool,
     repaint_completed_text: bool,
     locked: bool,
+    link_refreshes: u64,
 }
 
 pub struct Grid {
@@ -823,6 +846,10 @@ pub struct Grid {
     link_handler: Rc<RefCell<LinkHandler>>,
     /// The entries of `link_handler` for the URLs detected in this grid.
     detected_links: DetectedLinks,
+    /// How often links were detected, and the rows whose links the last time changed.
+    link_refreshes: u64,
+    relinked_rows: Vec<usize>,
+    row_entry: RowEntry,
     /// The row whose right edge the last carriage return left.
     returned_from_edge_of: Option<usize>,
     /// Whether a row of the viewport may have `is_cut` set.
@@ -1233,6 +1260,9 @@ impl Grid {
             is_scrolled: false,
             link_handler,
             detected_links: Default::default(),
+            link_refreshes: 0,
+            relinked_rows: vec![],
+            row_entry: RowEntry::Settled,
             returned_from_edge_of: None,
             has_cut_rows: false,
             ring_bell: false,
@@ -1341,6 +1371,7 @@ impl Grid {
             should_render: self.should_render,
             repaint_completed_text: self.repaint_completed_text,
             locked: self.render_lock_deadline.is_some(),
+            link_refreshes: self.link_refreshes,
         }
     }
     /// Owe every viewer `changes` again, with no output in between. Returns true if a
@@ -1358,6 +1389,13 @@ impl Grid {
         self.painted_over_text = changes.painted_over_text;
         self.should_render = changes.should_render;
         self.repaint_completed_text = changes.repaint_completed_text;
+        if self.link_refreshes != changes.link_refreshes && !self.relinked_rows.is_empty() {
+            // The cells have their new links already, so the next render would not find these.
+            for row in &self.relinked_rows {
+                self.output_buffer.update_line(*row);
+            }
+            self.should_render = true;
+        }
         false
     }
     /// How far the viewport is scrolled back into the scrollback, and the epoch that offset
@@ -1460,6 +1498,7 @@ impl Grid {
     fn restore_cursor_position(&mut self) {
         if let Some(saved_cursor_position) = &self.saved_cursor_position {
             self.cursor = saved_cursor_position.clone();
+            self.enter_row(RowEntry::Positioned);
         }
     }
     fn configure_charset(&mut self, charset: StandardCharset, index: CharsetIndex) {
@@ -2725,6 +2764,9 @@ impl Grid {
             self.mark_logical_line_dirty(region_bottom);
         }
         self.kitty_region_scroll(at, region_bottom, -1, before, false);
+        self.end_urls_above(at + 1);
+        self.end_urls_above(region_bottom + 1);
+        self.row_entry = RowEntry::Shifted;
     }
     fn scroll_region_content_up(
         &mut self,
@@ -2778,6 +2820,12 @@ impl Grid {
             self.mark_logical_line_dirty(region_bottom);
         }
         self.kitty_region_scroll(at, region_bottom, 1, before, into_scrollback);
+        // A row that is first on the screen can go on from the scrollback.
+        if at > 0 {
+            self.end_urls_above(at);
+        }
+        self.end_urls_above(region_bottom + 1);
+        self.row_entry = RowEntry::Shifted;
     }
     fn scroll_region_up_at_bottom(&mut self, new_row: Row) {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
@@ -2814,15 +2862,19 @@ impl Grid {
     /// Add a line feed and report whether it scrolled the grid.
     pub fn add_canonical_line(&mut self) -> bool {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
-        if self.alternate_screen_state.is_some()
-            && (self.cursor.x >= self.width
-                || (self.cursor.x == 0 && self.returned_from_edge_of == Some(self.cursor.y)))
-            && let Some(row) = self.viewport.get_mut(self.cursor.y)
-            && !std::mem::replace(&mut row.ends_with_line_feed, true)
-        {
-            // Its links may have been joined with the next row's text.
-            self.output_buffer.update_line(self.cursor.y);
-        }
+        let entry = if self.is_at_printed_edge() || self.returned_from_printed_edge() {
+            RowEntry::FromEdge {
+                line_feed: true,
+                repainting: false,
+            }
+        } else {
+            RowEntry::Moved
+        };
+        let scrolled = self.feed_line(scroll_region_top, scroll_region_bottom);
+        self.enter_row(entry);
+        scrolled
+    }
+    fn feed_line(&mut self, scroll_region_top: usize, scroll_region_bottom: usize) -> bool {
         if self.cursor.y == scroll_region_bottom {
             if scroll_region_top >= self.viewport.len() {
                 return false;
@@ -2855,9 +2907,95 @@ impl Grid {
     pub fn move_cursor_to_beginning_of_line(&mut self) {
         // A terminal driver can send more than one carriage return before a line feed.
         if self.cursor.x > 0 {
-            self.returned_from_edge_of = (self.cursor.x >= self.width).then_some(self.cursor.y);
+            self.returned_from_edge_of = self.is_at_printed_edge().then_some(self.cursor.y);
+            self.row_entry = match self.row_entry {
+                RowEntry::Wrapped if self.cursor.x == 1 => RowEntry::Wrapped,
+                RowEntry::Positioned => RowEntry::Positioned,
+                // The line feed came first.
+                entry @ RowEntry::FromEdge {
+                    repainting: false, ..
+                } => entry,
+                _ => RowEntry::Moved,
+            };
         }
         self.cursor.x = 0;
+    }
+    fn enter_row(&mut self, entry: RowEntry) {
+        self.row_entry = entry;
+        self.returned_from_edge_of = None;
+    }
+    /// Whether the cursor is where printing at the right edge of its row left it.
+    fn is_at_printed_edge(&self) -> bool {
+        self.cursor.x >= self.width
+            && !matches!(self.row_entry, RowEntry::Moved | RowEntry::Shifted)
+    }
+    /// Whether only a carriage return followed the text at the right edge of the cursor's row.
+    fn returned_from_printed_edge(&self) -> bool {
+        self.cursor.x == 0
+            && self.returned_from_edge_of == Some(self.cursor.y)
+            && self.row_entry != RowEntry::Shifted
+    }
+    /// Text was printed at column `x` of a row the cursor has just come to. `changed` tells
+    /// whether the cell showed something else before.
+    #[cold]
+    fn row_printed_after_entry(&mut self, x: usize, changed: bool) {
+        self.returned_from_edge_of = None;
+        let is_alternate = self.alternate_screen_state.is_some();
+        let y = self.cursor.y;
+        let entry = std::mem::replace(&mut self.row_entry, RowEntry::Settled);
+        match entry {
+            // Applications also repaint the rows of a line the terminal wrapped with line feeds.
+            // The same text says nothing new about where its lines end.
+            RowEntry::FromEdge {
+                line_feed,
+                repainting,
+            } if (x == 0 || repainting) && !changed => {
+                self.row_entry = RowEntry::FromEdge {
+                    line_feed,
+                    repainting: true,
+                };
+            },
+            RowEntry::FromEdge {
+                line_feed,
+                repainting,
+            } if x == 0 || repainting => {
+                if line_feed || !is_alternate {
+                    self.start_line_at(y);
+                } else if let Some(row) = self.viewport.get_mut(y) {
+                    row.continues_url = Some(true);
+                }
+            },
+            RowEntry::Positioned if x == 0 && changed => self.start_line_at(y),
+            // On the primary screen this can be a shell that edits a wrapped line.
+            RowEntry::Moved if x == 0 && changed && is_alternate => self.start_line_at(y),
+            _ => {},
+        }
+    }
+    /// The viewport row `y` came to be below another one than before.
+    fn end_urls_above(&mut self, y: usize) {
+        if let Some(row) = self.viewport.get_mut(y)
+            && (!row.is_canonical || row.continues_url.is_some())
+        {
+            row.continues_url = Some(false);
+        }
+    }
+    /// The viewport row `y` starts a line of its own.
+    fn start_line_at(&mut self, y: usize) {
+        if self
+            .viewport
+            .get(y)
+            .is_none_or(|row| row.is_canonical && row.continues_url.is_none())
+        {
+            return;
+        }
+        if !self.plugin_highlights.is_empty() {
+            self.mark_logical_line_dirty(y);
+        }
+        let row = &mut self.viewport[y];
+        row.is_canonical = true;
+        row.continues_url = None;
+        self.output_buffer.update_line(y);
+        self.kitty_invalidate_anchors();
     }
     pub fn add_character_at_cursor_position(
         &mut self,
@@ -2925,7 +3063,18 @@ impl Grid {
             }
             self.line_wrap();
         }
-        self.add_character_at_cursor_position(terminal_character, false);
+        if matches!(self.row_entry, RowEntry::Settled | RowEntry::Wrapped) {
+            self.add_character_at_cursor_position(terminal_character, false);
+        } else {
+            let (x, y) = (self.cursor.x, self.cursor.y);
+            let shown = self.viewport.get_mut(y).and_then(|row| {
+                let index = row.cell_index_at_column(x)?;
+                Some(row.columns[index].character)
+            });
+            let changed = shown.unwrap_or(' ') != terminal_character.character;
+            self.add_character_at_cursor_position(terminal_character, false);
+            self.row_printed_after_entry(x, changed);
+        }
         self.move_cursor_forward_until_edge(character_width);
         if self.has_cut_rows && self.cursor.x >= self.width {
             self.edge_printed();
@@ -3033,12 +3182,16 @@ impl Grid {
         for row in self.viewport.range_mut(
             first_row.min(rows)..last_row.saturating_add(1).clamp(first_row.min(rows), rows),
         ) {
-            row.ends_with_line_feed = false;
             row.is_cut = false;
         }
         let start = first_row.saturating_add(1);
         let end = last_row.saturating_add(2).min(self.viewport.len());
-        if start >= end || self.viewport.range(start..end).all(|row| row.is_canonical) {
+        if start >= end
+            || self
+                .viewport
+                .range(start..end)
+                .all(|row| row.is_canonical && row.continues_url.is_none())
+        {
             return;
         }
         if !self.plugin_highlights.is_empty() {
@@ -3048,6 +3201,7 @@ impl Grid {
         }
         for row in self.viewport.range_mut(start..end) {
             row.is_canonical = true;
+            row.continues_url = None;
         }
         self.kitty_invalidate_anchors();
     }
@@ -3178,13 +3332,16 @@ impl Grid {
                 .with_bg_color(self.cursor.pending_styles.background)
                 .with_agent_theme(Some(self.agent_theme.active.clone()));
             self.scroll_region_up_at_bottom(wrapped_row);
+            self.enter_row(RowEntry::Wrapped);
         } else if self.cursor.y == self.height.saturating_sub(1) {
             // the cursor is on the last line of the screen but below the scroll region's
             // bottom margin: there is nowhere to scroll to, so we wrap onto the same line
             // (mirroring what add_canonical_line does in this situation)
             self.output_buffer.update_line(self.cursor.y);
+            self.enter_row(RowEntry::Moved);
         } else {
             self.cursor.y += 1;
+            self.enter_row(RowEntry::Wrapped);
             if self.viewport.len() <= self.cursor.y {
                 // A wrap that does not scroll paints nothing but the wrapped character, so
                 // the row it lands on takes no background (see `add_canonical_line`).
@@ -3194,6 +3351,7 @@ impl Grid {
             } else if let Some(current_line) = self.viewport.get_mut(self.cursor.y) {
                 current_line.writing(&self.agent_theme.active);
                 current_line.is_canonical = false;
+                current_line.continues_url = None;
             }
         }
     }
@@ -3246,6 +3404,8 @@ impl Grid {
     }
     pub fn move_cursor_to(&mut self, x: usize, y: usize, pad_character: TerminalCharacter) {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
+        let from = (self.cursor.x, self.cursor.y);
+        let from_edge = self.is_at_printed_edge();
         self.cursor.x = std::cmp::min(self.width.saturating_sub(1), x);
         let y_offset = if self.erasure_mode {
             scroll_region_top
@@ -3257,11 +3417,21 @@ impl Grid {
         } else {
             self.cursor.y = std::cmp::min(self.height.saturating_sub(1), y + y_offset);
         }
+        self.enter_row(match (self.cursor.x, self.cursor.y) {
+            (0, y) if from_edge && y == from.1 + 1 => RowEntry::FromEdge {
+                line_feed: false,
+                repainting: false,
+            },
+            // vim makes the terminal wrap with one character, which it then prints over.
+            (0, y) if from == (1, y) && self.row_entry == RowEntry::Wrapped => RowEntry::Wrapped,
+            _ => RowEntry::Positioned,
+        });
         self.pad_lines_until(self.cursor.y, pad_character.clone());
         self.pad_current_line_until(self.cursor.x, pad_character);
     }
     pub fn move_cursor_up(&mut self, count: usize) {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
+        self.enter_row(RowEntry::Moved);
         if self.cursor.y >= scroll_region_top && self.cursor.y <= scroll_region_bottom {
             self.cursor.y = std::cmp::max(self.cursor.y.saturating_sub(count), scroll_region_top);
             return;
@@ -3294,11 +3464,21 @@ impl Grid {
         pad_character: TerminalCharacter,
     ) {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
+        let from = self.cursor.y;
+        let from_edge = self.returned_from_printed_edge();
         if self.cursor.y >= scroll_region_top && self.cursor.y <= scroll_region_bottom {
             self.cursor.y = std::cmp::min(self.cursor.y + count, scroll_region_bottom);
         } else {
             self.cursor.y = std::cmp::min(self.cursor.y + count, self.height.saturating_sub(1));
         }
+        self.enter_row(if from_edge && self.cursor.y == from + 1 {
+            RowEntry::FromEdge {
+                line_feed: false,
+                repainting: false,
+            }
+        } else {
+            RowEntry::Moved
+        });
         self.pad_lines_until(self.cursor.y, pad_character);
     }
     pub fn move_cursor_back(&mut self, count: usize) {
@@ -3391,6 +3571,7 @@ impl Grid {
     }
     pub fn move_cursor_to_line(&mut self, line: usize, pad_character: TerminalCharacter) {
         self.cursor.y = std::cmp::min(self.height.saturating_sub(1), line);
+        self.enter_row(RowEntry::Positioned);
         self.pad_lines_until(self.cursor.y, pad_character);
         let pad_character = EMPTY_TERMINAL_CHARACTER;
         self.pad_current_line_until(self.cursor.x, pad_character);
@@ -3583,6 +3764,7 @@ impl Grid {
         self.cursor_key_mode = false;
         self.clear_viewport_before_rendering = true;
         self.cursor = Cursor::new(0, 0, self.styled_underlines);
+        self.enter_row(RowEntry::Settled);
         self.saved_cursor_position = None;
         self.active_charset = Default::default();
         self.erasure_mode = false;

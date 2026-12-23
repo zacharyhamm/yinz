@@ -174,8 +174,8 @@ struct RowState {
     columns: Vec<CharacterRun>,
     canonical: bool,
     // Older servers ignore these and send rows without them.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    ends_with_line_feed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continues_url: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     is_cut: bool,
     bg_color: Option<AnsiCode>,
@@ -222,7 +222,7 @@ impl RowState {
         Self {
             columns: character_runs(&row.columns),
             canonical: row.is_canonical,
-            ends_with_line_feed: row.ends_with_line_feed,
+            continues_url: row.continues_url,
             is_cut: row.is_cut,
             bg_color: row.bg_color,
             markers: row.osc133_markers.clone(),
@@ -262,7 +262,7 @@ impl RowState {
         let mut row = Row::new();
         row.columns = columns;
         row.is_canonical = self.canonical;
-        row.ends_with_line_feed = self.ends_with_line_feed;
+        row.continues_url = self.continues_url;
         row.is_cut = self.is_cut;
         row.bg_color = self.bg_color;
         row.osc133_markers = self.markers;

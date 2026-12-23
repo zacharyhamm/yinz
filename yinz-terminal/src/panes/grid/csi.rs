@@ -1,6 +1,6 @@
 //! CSI terminal modes, cursor controls, and device reports.
 
-use super::{AlternateScreenState, Grid, MouseMode, MouseTracking, Row};
+use super::{AlternateScreenState, Grid, MouseMode, MouseTracking, Row, RowEntry};
 use crate::panes::terminal_character::Cursor;
 use crate::panes::terminal_character::CursorShape;
 use crate::panes::terminal_character::EMPTY_TERMINAL_CHARACTER;
@@ -220,14 +220,14 @@ impl Grid {
                 // Moves cursor to beginning of the line n (default 1) lines down.
                 let count = next_param_or(&mut params_iter, 1);
                 let pad_character = EMPTY_TERMINAL_CHARACTER;
-                self.move_cursor_down_until_edge_of_screen(count, pad_character);
                 self.move_cursor_to_beginning_of_line();
+                self.move_cursor_down_until_edge_of_screen(count, pad_character);
             },
             'F' => {
                 // Moves cursor to beginning of the line n (default 1) lines up.
                 let count = next_param_or(&mut params_iter, 1);
-                self.move_cursor_up(count);
                 self.move_cursor_to_beginning_of_line();
+                self.move_cursor_up(count);
             },
             'I' => {
                 for _ in 0..next_param_or(&mut params_iter, 1) {
@@ -370,6 +370,7 @@ impl Grid {
                         }
                         self.alternate_screen_state = None;
                         self.invalidate_scroll_offset();
+                        self.enter_row(RowEntry::Settled);
                         self.clear_viewport_before_rendering = true;
                         self.force_change_size(self.height, self.width); // the alternative_viewport might have been of a different size...
                         self.mark_for_rerender();
@@ -477,6 +478,7 @@ impl Grid {
                             std::mem::replace(&mut self.kitty.grid, new_kitty_grid);
                         alternate_kittygrid.hide_images();
                         self.invalidate_scroll_offset();
+                        self.enter_row(RowEntry::Settled);
                         self.alternate_screen_state = Some(AlternateScreenState::new(
                             current_lines_above,
                             current_viewport,

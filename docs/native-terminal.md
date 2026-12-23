@@ -1149,11 +1149,16 @@ text also when a program repaints only a part of it. It recognizes `http`,
 `https`, `ftp` and `mailto` URLs.
 
 A URL on several rows is one link if the terminal wrapped it. It is also one link
-if a full-screen program broke it at the pane's right edge and placed the rest at
-the start of the next row with a cursor movement; after a line feed, the next row
-is a new line. When a program breaks a URL in any other way, such as on the main
-screen, inside a margin or panel, or with a line feed, only its first row is
-linked, and that link opens an incomplete URL. Copy the whole URL instead.
+if a full-screen program broke it at the pane's right edge, moved the cursor
+straight to the start of the next row and printed the rest there. Other text
+printed later at the start of that row begins a new line, and so does text that
+follows a line feed at the edge.
+
+When a program breaks a URL in any other way, such as on the main screen, inside a
+margin or panel, or with a line feed, only its first row is linked, and that link
+opens an incomplete URL. The same happens when an editor prints only the second row
+of a wrapped URL and its first character changed, because that looks like a new
+line. Copy the whole URL instead, or have the editor draw the screen again.
 
 The copy shortcut copies that local selection to the regular
 clipboard. A pane's OSC 52 write keeps its selection: `p` writes PRIMARY and any

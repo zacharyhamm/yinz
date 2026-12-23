@@ -123,6 +123,8 @@ impl Grid {
     /// link the application set with OSC 8 is left alone.
     pub(super) fn refresh_detected_links(&mut self) {
         self.detected_links.start_render();
+        self.link_refreshes = self.link_refreshes.wrapping_add(1);
+        self.relinked_rows.clear();
         let mut changed = self.output_buffer.changed_rows(self.viewport.len());
         if self.output_buffer.shifted_up() > 0
             && let Some(first) = changed.first_mut()
@@ -148,21 +150,17 @@ impl Grid {
     /// Whether the viewport row `y` continues the text of the row above it.
     fn url_may_continue_into(&self, y: usize) -> bool {
         let (above, row) = (&self.viewport[y - 1], &self.viewport[y]);
-        if above.is_cut {
+        if above.is_cut || row.continues_url == Some(false) {
             return false;
         }
         if !row.is_canonical {
             return true;
         }
-        // Full-screen applications wrap text themselves and place each row with the cursor. Only
-        // a URL that reaches the pane's edge shows that it goes on. A line feed there ends the
-        // line: pagers and editors write one after a line that just fits.
+        // Full-screen applications also wrap text themselves. Two rows that are full only show
+        // that they belong together by how they were printed.
         let is_url_cell =
             |cell: Option<&TerminalCharacter>| cell.is_some_and(|cell| !ends_url(cell.character));
-        if self.alternate_screen_state.is_none()
-            || above.ends_with_line_feed
-            || !is_url_cell(row.columns.front())
-        {
+        if row.continues_url.is_none() || !is_url_cell(row.columns.front()) {
             return false;
         }
         let (cells, width) = above.cells_within(self.width);
@@ -182,7 +180,10 @@ impl Grid {
         let above = self
             .lines_above
             .back()
-            .filter(|_| rows.start == 0 && !self.viewport[0].is_canonical)
+            .filter(|_| {
+                let first = &self.viewport[0];
+                rows.start == 0 && !first.is_canonical && first.continues_url != Some(false)
+            })
             .map(|row| {
                 let skipped = row.columns.len().saturating_sub(MAX_URL_CELLS);
                 row.columns.range(skipped..)
@@ -289,6 +290,7 @@ impl Grid {
             }
             if changed {
                 self.output_buffer.update_line(y);
+                self.relinked_rows.push(y);
             }
         }
     }

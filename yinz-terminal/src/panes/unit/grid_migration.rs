@@ -521,6 +521,15 @@ fn snapshots_keep_where_lines_of_the_alternate_screen_end() {
         .restore_migration_state(original.migration_state().unwrap())
         .unwrap();
     assert_eq!(shown_uris(&mut replacement), linked(&url, &url));
+
+    // The application wrapped the URL itself.
+    let original = grid(format!("\x1b[?1049h{url}\x1b[2;1Hnext").as_bytes());
+    let mut replacement = grid(b"");
+    replacement
+        .restore_migration_state(original.migration_state().unwrap())
+        .unwrap();
+    let whole = format!("{url}next");
+    assert_eq!(shown_uris(&mut replacement), linked(&whole, &whole));
 }
 
 #[test]

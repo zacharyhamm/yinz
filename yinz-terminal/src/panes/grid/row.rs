@@ -19,9 +19,10 @@ pub struct Row {
     pub(super) write_palette: Option<Rc<crate::agent_theme::SourcePalette>>,
     pub columns: VecDeque<TerminalCharacter>,
     pub is_canonical: bool,
-    /// A line feed followed the text at the row's right edge, so the next row is not a part of
-    /// it. Only kept on the alternate screen, where applications also wrap text themselves.
-    pub(super) ends_with_line_feed: bool,
+    /// Whether a URL goes on here from the row above, where `is_canonical` does not tell. It does
+    /// if a full-screen application went from the right edge of that row straight to the start of
+    /// this one and printed there. It does not if only one of the two rows was moved since.
+    pub(super) continues_url: Option<bool>,
     /// The pane became narrower than the row, and the text now at its right edge has not been
     /// printed since. The next row does not go on where that text is cut.
     pub(super) is_cut: bool,
@@ -79,7 +80,7 @@ impl Row {
             write_palette: None,
             columns: VecDeque::new(),
             is_canonical: false,
-            ends_with_line_feed: false,
+            continues_url: None,
             is_cut: false,
             width: None,
             all_single_width: None,
@@ -94,7 +95,7 @@ impl Row {
             write_palette: None,
             columns,
             is_canonical: false,
-            ends_with_line_feed: false,
+            continues_url: None,
             is_cut: false,
             width: None,
             all_single_width: None,

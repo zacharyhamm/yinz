@@ -301,8 +301,9 @@ fn a_line_feed_at_the_edge_of_the_alternate_screen_ends_the_line() {
             "{text:?}"
         );
     }
-    // The line can end after a render that joined it with older text below.
+    // Older text below does not belong to it, before the line feed either.
     let steps = ["\x1b[?1049h\x1b[2;1HNext\x1b[1;1H", url, "\r\n"];
+    assert_eq!(links_after(4, width, &steps[..2]), [link(url, url)]);
     assert_eq!(links_after(4, width, &steps), [link(url, url)]);
     // Erasing the edge forgets the line feed.
     let steps = [
@@ -331,6 +332,163 @@ fn a_wrap_by_the_terminal_joins_rows_on_the_alternate_screen() {
         // The last row is full as well, but Next is on a line of its own.
         assert_eq!(links_after(4, 10, &[&text]), wrapped, "{text:?}");
     }
+}
+
+#[test]
+fn text_that_replaces_a_wrapped_row_does_not_continue_the_url_above() {
+    let url = "https://a.com/end";
+    let width = url.len();
+    let wrapped = format!("{url}/more\r\nlast");
+    for screen in ["", "\x1b[?1049h"] {
+        for repaint in [
+            format!("\x1b[1;1H{url}\r\nNext line"),
+            format!("\x1b[1;1H{url}\r\r\nNext line"),
+            // The rows can begin with the same character.
+            format!("\x1b[1;1H{url}\r\n/usr/bin"),
+            "\x1b[2;1HNext line".to_owned(),
+            format!("\x1b[2;1HNext line\x1b[1;1H{url}"),
+        ] {
+            assert_eq!(
+                links_after(4, width, &[screen, &wrapped, &repaint]),
+                [link(url, url)],
+                "{repaint:?} on {screen:?}"
+            );
+        }
+    }
+    // nvim after `:set nowrap`. It does not print the row above, which stays the same.
+    let steps = ["\x1b[?1049h", &wrapped, "\x1b[4;1H\x1b[2ANext line"];
+    assert_eq!(links_after(4, width, &steps), [link(url, url)]);
+}
+
+#[test]
+fn a_url_that_replaces_other_lines_is_joined_again() {
+    let url = "https://a.com/end";
+    let whole = format!("{url}/more");
+    let joined = [link(url, &whole), link("/more", &whole)];
+    for older in ["Next", "/usr"] {
+        let lines = format!("\x1b[?1049h{url}\r\n{older}");
+        for next in ["\x1b[2;1H", "\r\x1b[B", "\x1b[E", ""] {
+            let repaint = format!("\x1b[1;1H{url}{next}/more");
+            assert_eq!(
+                links_after(4, url.len(), &[&lines, &repaint]),
+                joined,
+                "{next:?} over {older:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rows_printed_one_at_a_time_on_the_alternate_screen_are_not_joined() {
+    // As nvim scrolls: it deletes the top line of the text and prints the new last one.
+    let url = "https://a.com/end";
+    let width = url.len();
+    let scroll = "\x1b[1;3r\x1b[H\x1b[M\x1b[r\x1b[3;1H";
+    let status = "\x1b[4;1Hd.txt\x1b[4;12H1,1\x1b[H";
+    let steps = [
+        format!("\x1b[?1049h{status}"),
+        format!("{scroll}{url}\x1b[4;12H2\x1b[H"),
+        format!("{scroll}After\x1b[K\x1b[4;12H3\x1b[H"),
+        format!("{scroll}x\x1b[K\x1b[4;12H4\x1b[H"),
+    ];
+    for shown in 2..=steps.len() {
+        let steps: Vec<_> = steps[..shown].iter().map(String::as_str).collect();
+        assert_eq!(links_after(4, width, &steps), [link(url, url)], "{shown}");
+    }
+    // The rows moved between the two prints, or the cursor rested elsewhere.
+    for between in ["\x1b[S\x1b[2;1H", "\x1b[1;1H\x1b[2;1H", "\r\x1b[2;1H"] {
+        let text = format!("\x1b[?1049h\x1b[1;1H{url}{between}Next");
+        let links = links_after(4, width, &[&text]);
+        assert!(
+            links.iter().all(|link| link.0 == url && link.1 == url),
+            "{between:?}: {links:?}"
+        );
+    }
+}
+
+#[test]
+fn a_wrapped_row_does_not_continue_a_url_that_came_to_be_above_it() {
+    let url = "https://a.com/end";
+    let width = url.len();
+    let long = "z".repeat(width);
+    for screen in ["", "\x1b[?1049h"] {
+        // The first row of the line below is deleted.
+        let text = format!("{screen}{url}\r\n{long}/more");
+        let steps = [text.as_str(), "\x1b[2;1H\x1b[M"];
+        assert_eq!(links_after(4, width, &steps), [link(url, url)]);
+        // A line is inserted above what is left of another.
+        let text = format!("{screen}one\r\n{long}/more");
+        let insert = format!("\x1b[2;1H\x1b[M\x1b[L{url}");
+        assert_eq!(links_after(4, width, &[&text, &insert]), [link(url, url)]);
+        // The rows above the end of a scroll region move, and those below it do not.
+        let text = format!("{screen}\x1b[2;1H{long}/more\x1b[1;1H{url}");
+        let steps = [text.as_str(), "\x1b[1;2r\x1b[1;1H\x1bM"];
+        assert_eq!(links_after(4, width, &steps), [link(url, url)]);
+    }
+}
+
+#[test]
+fn an_edited_wrapped_url_stays_one_link() {
+    let first = "https://a.com/end";
+    let joined = |rest: &str| {
+        let url = format!("{first}{rest}");
+        [link(first, &url), link(rest, &url)]
+    };
+    let wrapped = format!("\x1b[?1049h{first}/more/url");
+    for (edit, rest) in [
+        // nvim prints a changed second row from its start.
+        ("\x1b[4;1H\x1b[2A/moreurl ", "/moreurl"),
+        ("\x1b[2;1H/more/url/x", "/more/url/x"),
+        ("\x1b[2;6H-", "/more-url"),
+    ] {
+        let steps = [wrapped.as_str(), edit];
+        assert_eq!(
+            links_after(4, first.len(), &steps),
+            joined(rest),
+            "{edit:?}"
+        );
+    }
+    // vim wraps with the character at the edge and then prints the row over it.
+    let text = format!("\x1b[?1049h{first}d\x1b[2;1H/more\r\nNext");
+    assert_eq!(links_after(4, first.len(), &[&text]), joined("/more"));
+}
+
+#[test]
+fn a_shell_that_edits_a_wrapped_line_keeps_it_one_line() {
+    let first = "https://a.com/end";
+    let mut grid = create_grid_with_size_and_raw(4, first.len(), first.as_bytes());
+    // readline inserts a character at the start of the second row.
+    feed_bytes(&mut grid, b"/more\r\x1b[A\n\rx/more\x08\x08\x08\x08\x08");
+    assert!(!grid.viewport[1].is_canonical);
+    let url = format!("{first}x/more");
+    assert_eq!(
+        shown_links(&mut grid),
+        [link(first, &url), link("x/more", &url)]
+    );
+}
+
+#[test]
+fn a_render_for_one_client_leaves_changed_links_for_the_others() {
+    let mut grid = create_grid_with_size_and_raw(4, 10, b"https://a.com/foobar\r\nlast");
+    grid.read_changes(0, 0);
+    feed_bytes(&mut grid, b"\x1b[2;8HXYZ");
+    let owed = grid.unrendered_changes();
+    grid.render_full_viewport();
+    assert_eq!(grid.read_changes(0, 0).0.len(), 4);
+    grid.restore_unrendered_changes(owed);
+
+    let chunks = grid.read_changes(0, 0).0;
+    let rows: Vec<_> = chunks.iter().map(|chunk| chunk.y).collect();
+    assert_eq!(rows, [0, 1]);
+    let url = "https://a.com/fooXYZ";
+    assert_serialized_link(&grid, chunks, url, url);
+
+    // Links that did not change are not owed again.
+    let owed = grid.unrendered_changes();
+    grid.render_full_viewport();
+    grid.read_changes(0, 0);
+    grid.restore_unrendered_changes(owed);
+    assert!(grid.read_changes(0, 0).0.is_empty());
 }
 
 #[test]
@@ -623,6 +781,9 @@ fn incremental_renders_link_the_text_on_screen(tc: hegel::TestCase) {
             "https://a.b/cdefghijklmnop",
             "\r\n",
             "\n",
+            "\r",
+            "\x1b[A",
+            "\x1b[B",
             "\x1b[K",
             "\x1b[1K",
             "\x1b[J",
@@ -651,6 +812,13 @@ fn incremental_renders_link_the_text_on_screen(tc: hegel::TestCase) {
             cols = tc.draw(generators::integers::<usize>().min_value(6).max_value(16));
             grid.change_size(rows, cols);
             client.resize(rows, vec![]);
+        }
+        if tc.draw(generators::integers::<usize>().max_value(4)) == 0 {
+            // Another client is sent everything, and this one is still owed its changes.
+            let owed = grid.unrendered_changes();
+            grid.render_full_viewport();
+            grid.read_changes(0, 0);
+            grid.restore_unrendered_changes(owed);
         }
         if tc.draw(generators::booleans()) {
             render(&mut grid, &mut client);
