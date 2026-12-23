@@ -154,8 +154,39 @@ function answered(answer) {
   return !!answer.choices.length || !!answer.text?.trim();
 }
 
-function QuestionForm({ group, draft, changeDraft, submit, stale }) {
+/**
+ * Whether a click on an answer card's buttons was aimed at them. Consecutive requests put
+ * their buttons in the same place, and a card mounts anew for each, so a click just after it
+ * appears was aimed at what was there before. The keyboard still answers at once: focus never
+ * moves onto these buttons by itself. A press on Latest or Needs your answer, which `moves`
+ * counts, also brings the buttons under the pointer.
+ */
+function useSettledAnswer(moves) {
+  const [settledMoves, setSettledMoves] = useState(null);
+  const settled = settledMoves === moves;
+  const [early, setEarly] = useState(false);
+  const note = useRef(null);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettledMoves(moves), SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [moves]);
+  useLayoutEffect(() => { if (early) note.current?.scrollIntoView({ block: 'nearest' }); }, [early]);
+  return {
+    settled,
+    /** Whether this click came too early. If so, the note says why nothing happened. */
+    drops(event) {
+      const dropped = !settled && event.detail > 0;
+      setEarly(dropped);
+      return dropped;
+    },
+    note: html`<span class="permission-early" role="status" ref=${note}>${early ? 'This request just appeared. Read it, then press again.' : null}</span>`,
+  };
+}
+
+function QuestionForm({ group, draft, changeDraft, submit, stale, moves }) {
   const { answers, phase } = draft;
+  // Answers kept from an earlier visit leave Submit ready as soon as the form returns.
+  const { settled, drops, note } = useSettledAnswer(moves);
   const busy = phase === 'sending';
   const done = phase === 'submitted';
   stale ||= phase === 'checking';
@@ -201,9 +232,13 @@ function QuestionForm({ group, draft, changeDraft, submit, stale }) {
     ${draft.error ? html`<p class="error-text" role="alert">${draft.error}</p>` : null}
     ${stale ? html`<p role="status">Checking whether this question is still open…</p>` : null}
     ${hint ? html`<p class="hint question-missing" id="question-missing">Still to answer: ${missing.map((q) => q.header || q.question).join(', ')}</p>` : null}
-    <button class="button button-primary" type="submit" disabled=${busy || stale || missing.length > 0}
-      aria-describedby=${hint ? 'question-missing' : null}>
-      ${busy ? 'Submitting…' : 'Submit answers'}</button>
+    <div class="question-actions">
+      <button class="button button-primary" type="submit" disabled=${busy || stale || missing.length > 0}
+        aria-disabled=${settled ? null : 'true'} aria-describedby=${hint ? 'question-missing' : null}
+        onClick=${(event) => { if (drops(event)) event.preventDefault(); }}>
+        ${busy ? 'Submitting…' : 'Submit answers'}</button>
+      ${note}
+    </div>
   </form>`;
 }
 
@@ -227,24 +262,8 @@ function PermissionCard({ permission, draft, submit, stale, moves }) {
   const command = plan ? null : permissionCommand(permission);
   const busy = draft.phase === 'sending';
   stale ||= draft.phase === 'checking';
-  // Consecutive requests put their buttons in the same place, and this card mounts anew for
-  // each, so a click just after it appears was aimed at the request before it. The keyboard
-  // still answers at once: focus never moves onto these buttons by itself. A press on Latest
-  // or Needs your answer, which `moves` counts, also brings the buttons under the pointer.
-  const [settledMoves, setSettledMoves] = useState(null);
-  const settled = settledMoves === moves;
-  const [early, setEarly] = useState(false);
-  const note = useRef(null);
-  useEffect(() => {
-    const timer = setTimeout(() => setSettledMoves(moves), SETTLE_MS);
-    return () => clearTimeout(timer);
-  }, [moves]);
-  useLayoutEffect(() => { if (early) note.current?.scrollIntoView({ block: 'nearest' }); }, [early]);
-  const decide = (event, decision) => {
-    const dropped = !settled && event.detail > 0;
-    setEarly(dropped);
-    if (!dropped) submit(draft, decision);
-  };
+  const { settled, drops, note } = useSettledAnswer(moves);
+  const decide = (event, decision) => { if (!drops(event)) submit(draft, decision); };
   if (draft.phase === 'submitted') return html`<p role="status" tabindex="-1" data-answer-card>Decision submitted.</p>`;
   return html`<section class="permission-card timeline-item" aria-labelledby="permission-heading" tabindex="-1" data-answer-card>
     <h3 id="permission-heading">${plan ? 'Review Claude’s plan' : `Allow Claude to use ${escapeBidiControls(permission.name)}?`}</h3>
@@ -257,7 +276,7 @@ function PermissionCard({ permission, draft, submit, stale, moves }) {
       <button type="button" class="button button-primary" disabled=${busy || stale} aria-disabled=${settled ? null : 'true'}
         onClick=${(event) => decide(event, 'allow')}>${plan ? 'Approve plan in Manual mode' : 'Allow once'}</button>
       ${stale || busy ? html`<p role="status">${busy ? 'Submitting…' : 'Checking whether this request is still open…'}</p>` : null}
-      <span class="permission-early" role="status" ref=${note}>${early ? 'This request just appeared. Read it, then press again.' : null}</span>
+      ${note}
     </div>
   </section>`;
 }
@@ -303,11 +322,11 @@ function TimelineItem({ item, onTools, onEvent, active = false, blocked = false,
 // Enough to recognize a sent message. The record in submission.js keeps all of it.
 const OUTGOING_CHARS = 2000;
 
-/** The user's message until the agent has it: on its way, or queued while the agent works. */
+/** The user's message until the timeline has it: on its way, queued while the agent works, or taken by the agent. */
 function OutgoingItem({ message }) {
-  const { text, queued } = message;
-  return html`<article class="timeline-item event kind-prompt outgoing" data-outgoing=${queued ? 'queued' : 'sending'}>
-    <div class="event-meta"><span class="event-kind">You</span> · ${queued ? 'Queued' : 'Sending…'}</div>
+  const { text, queued, taken } = message;
+  return html`<article class="timeline-item event kind-prompt outgoing" data-outgoing=${taken ? 'sent' : queued ? 'queued' : 'sending'}>
+    <div class="event-meta"><span class="event-kind">You</span> · ${taken ? 'Sent' : queued ? 'Queued' : 'Sending…'}</div>
     <p class="outgoing-text">${text.length > OUTGOING_CHARS ? `${text.slice(0, OUTGOING_CHARS)}…` : text}</p>
     ${queued ? html`<p class="hint" role="status">${STEERED_TEXT}</p>` : null}
   </article>`;
@@ -374,14 +393,14 @@ function Timeline({ items: events, full = null, live, draft, changeDraft, submit
   }, [items]);
   // The draft mounts the answer card one render after its prompt arrives, so its
   // key, not the prompt's token, tells a pinned timeline that it grew.
-  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}|${!!onRespondInTerminal}|${draft?.key || ''}|${outgoing.map((message) => `${message.submission_id}${message.queued}`)}`, beforeResize);
+  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}|${!!onRespondInTerminal}|${draft?.key || ''}|${outgoing.map((message) => `${message.submission_id}${message.queued}${message.taken}`)}`, beforeResize);
   // Replace the matching tail preview while the provider request owns the form.
   const preview = group?.questions.map(q => [q.header !== q.question && q.header, q.question,
     ...q.options.map(option => '- ' + option.label)].filter(Boolean).join('\n')).join('\n\n');
   const tail = items.at(-1);
-  const form = group && draft ? html`<${QuestionForm} key=${draft.key} group=${group} draft=${draft}
-    changeDraft=${changeDraft} submit=${submit} stale=${stale || live.question_unavailable} />` : null;
   const [moves, setMoves] = useState(0);
+  const form = group && draft ? html`<${QuestionForm} key=${draft.key} group=${group} draft=${draft}
+    changeDraft=${changeDraft} submit=${submit} stale=${stale || live.question_unavailable} moves=${moves} />` : null;
   const toBottom = () => {
     const el = ref.current;
     if (!el) return;
@@ -1224,6 +1243,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     else observePeerActivity(row);
   }
 
+  // When the last read that this store took in began.
+  const lastRead = useRef(null);
   const [tail, refreshTail] = usePoller({
     key: identity,
     enabled: !!store,
@@ -1233,6 +1254,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       for (;;) {
         // Only a read that starts after the last answer settled can tell its effect.
         const confirmation = questionDraft?.phase === 'checking' && !answersInFlight.has(questionDraft.key) ? questionDraft : null;
+        const startedAt = performance.now();
         const ticket = store.ticket(store.loaded ? 'received' : 'latest');
         let r = await env.api.read(store.refreshRequest(), tz, { signal });
         if (signal.aborted || visit.signal.aborted) return r;
@@ -1246,6 +1268,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
               bump();
               continue; // Read the recreated archive from its initial page now.
             }
+            lastRead.current = { store, startedAt };
             if (confirmation && !row?.question_unavailable && promptIdentity(row) === confirmation.key) {
               setQuestionDraft(current => current === confirmation ? { ...current, phase: 'editing' } : current);
             }
@@ -1901,8 +1924,14 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   // A first read after the confirmation tells a finished agent from one still shown as idle.
   const settled = !stale && live?.state === 'idle' && awaitingStatus?.scope !== scope;
   const stillQueued = (message) => !settled && message.seen?.run === (store?.run ?? null) && message.seen.prompt >= lastPrompt;
-  useEffect(() => { if (!queued.every(stillQueued)) env.submissions.settleQueued(scope.target, stillQueued); });
-  const outgoing = queued.filter(stillQueued).map((message) => ({ ...message, queued: true }));
+  // A message that the agent has taken stays until the timeline is read again. The first one
+  // starts the run, so its timeline can only come with that run.
+  const readSince = (message) => lastRead.current?.store === store && lastRead.current.startedAt > message.at;
+  const stillUnread = (message) => (store ? !readSince(message) : !settled) && !!message.seen
+    && (message.seen.run === null || message.seen.run === store?.run) && message.seen.prompt >= lastPrompt;
+  const stillOut = (message) => message.taken ? stillUnread(message) : stillQueued(message);
+  useEffect(() => { if (!queued.every(stillOut)) env.submissions.settleQueued(scope.target, stillOut); });
+  const outgoing = queued.filter(stillOut).map((message) => ({ ...message, queued: !message.taken }));
   const pendingSend = scope && env.submissions.get(scope.target).pending;
   if (pendingSend?.state === 'sending') outgoing.push(pendingSend);
   const waitingForAgent = actions && ((scope !== null && sending === scope)
@@ -2215,7 +2244,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
           activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked}
           answerFocus=${answerFocus} outgoing=${outgoing} />` : null}
         ${termShown ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
-          target=${currentRef} resumed=${!!document.activeElement?.matches('.xterm-helper-textarea')} onTargetGone=${onTargetGone} desktop=${tier === 'desktop'} onAllKeys=${inspector ? () => openInspectorTab('keys') : null}
+          target=${currentRef} resumed=${!!document.activeElement?.matches('.xterm-helper-textarea')} onTargetGone=${onTargetGone} desktop=${tier === 'desktop'} wide=${tier !== 'phone'} onAllKeys=${inspector ? () => openInspectorTab('keys') : null}
           allKeysShown=${keysShown} allKeysBlocked=${tabsBlocked} />`
           : stale ? html`<p class="empty" id="term-pending">Could not load this agent.</p>`
             : html`<${Loading} class="loading-area" id="term-pending" label="Looking for the live agent…" />`) : null}

@@ -273,8 +273,8 @@ conversation, is held first, is split by it, or stays behind; writing to a previ
 Enter; the send key; and the size and look of the box and Send. The Timeline: long
 messages opened in place, line breaks in prompts, the reading column, day dividers,
 clicks on a request that just appeared or came into view, and Enter and Shift+Enter in question forms. The
-list: outcomes named for an agent that is not on screen, **Draft**, **Not sent** and
-**Finished** marks, a launch that becomes ready while the user types, and a double-click
+list: outcomes named for an agent that is not on screen, **Draft**, **Not sent**,
+**Check message** and **Finished** marks, a launch that becomes ready while the user types, and a double-click
 on a card's key. Term: keys typed while it reconnects, the planned rollover, its status
 line, copying, clicked quick keys, the way in and out, the focus after `/clear`, and
 24-bit colors. At 1100px and

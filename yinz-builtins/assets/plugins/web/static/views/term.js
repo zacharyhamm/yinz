@@ -1,7 +1,7 @@
 import { useNativeCharacterWidths } from './character-width.mjs';
 import { Terminal } from '../vendor/xterm.mjs';
 import { QUICK_KEYS, describeError } from '../api.js';
-import { html, useLayoutEffect, useRef, useState, usePoller, Banner, QuickKeys, cx, responseText } from './ui.js';
+import { APPLE, html, useLayoutEffect, useRef, useState, usePoller, Banner, QuickKeys, cx, responseText } from './ui.js';
 
 // xterm updates these sheets when its font metrics or palette change. Constructed
 // stylesheets let the document retain its external-only content security policy.
@@ -97,9 +97,9 @@ function negotiatedKey(event) {
 }
 
 const plainChord = (event, key) => event.type === 'keydown' && event.key.toLowerCase() === key && !event.altKey && !event.shiftKey;
-/** Ctrl+C, which interrupts unless there is a selection to copy. */
+/** Ctrl+C, which interrupts unless it copies a selection. On Apple devices Cmd+C copies, so it always interrupts. */
 const isInterrupt = (event) => plainChord(event, 'c') && event.ctrlKey && !event.metaKey;
-/** F6 alone leaves the terminal on the desktop. With a modifier it goes to the pane. */
+/** F6 alone leaves the terminal. With a modifier it goes to the pane. */
 const isLeave = (event) => plainChord(event, 'f6') && !event.ctrlKey && !event.metaKey;
 
 /** Moves focus out of the terminal: to the prompt box, or else to the selected view's tab. */
@@ -141,11 +141,14 @@ export function createTypingGate({ gapMs = burstGapMs, onChange, setTimeout: set
     extend() {
       if (burst !== null) lose();
     },
-    /** Whether a key may be sent now. `urgent` keys (Esc, Ctrl+C) do not wait for the burst to end. */
+    /**
+     * Whether a key may be sent now. `urgent` keys (Esc, Ctrl+C) do not wait for the burst
+     * to end, but they do not end it: the ordinary keys after them are still its tail.
+     */
     admits(accepting, urgent = false) {
-      if (!accepting || (burst !== null && !urgent)) {
+      if (!accepting || burst !== null) {
         lose();
-        return false;
+        return accepting && urgent;
       }
       reset();
       return true;
@@ -156,9 +159,10 @@ export function createTypingGate({ gapMs = burstGapMs, onChange, setTimeout: set
 /**
  * The one status line of the terminal: `{ text, hint, busy, wayIn }`. `trouble` means
  * that a banner says why the terminal takes no input. `wayIn` labels the control that
- * moves the focus into the terminal, which only the desktop needs.
+ * moves the focus into the terminal, which only the desktop needs. `wide` (720 px and
+ * wider) has room to name the way out.
  */
-export function terminalStatus({ phase, trouble = false, lost = null, copied = false, typing = false, desktop = false }) {
+export function terminalStatus({ phase, trouble = false, lost = null, copied = false, typing = false, desktop = false, wide = desktop }) {
   const line = (text, more) => ({ text, hint: null, busy: false, wayIn: null, ...more });
   if (copied) return line('Copied.');
   const live = phase === 'live';
@@ -175,7 +179,8 @@ export function terminalStatus({ phase, trouble = false, lost = null, copied = f
     if (!desktop || phase === 'holding') return line(doing, { busy });
     return line(phase === 'connecting' ? 'Connecting to the terminal…' : 'Reconnecting… typing is paused.', { busy });
   }
-  if (!desktop) return line(null);
+  // Short enough to stay beside the controls at 720 px, so it moves nothing.
+  if (!desktop) return line(null, wide && live && typing ? { hint: 'F6 leaves Term.' } : null);
   if (!live) return line('Typing is paused.');
   return outside ? line(null, { wayIn: 'Type in terminal' }) : line('Typing goes to this agent.', { hint: 'F6 leaves the terminal.' });
 }
@@ -199,11 +204,12 @@ let before = null;
  * it unavailable while a busy inspector task holds the column; `allKeysShown` is its
  * aria-expanded state. Keys go through /api/agent/keys, not this socket.
  * `desktop` takes the terminal out of the tab order: Tab belongs to the pane once it is
- * inside, so a control in the status row is the way in and F6 the way out.
+ * inside, so a control in the status row is the way in. F6 is the way out at every width,
+ * and `wide` names it.
  * `resumed`: it replaces a terminal that had the focus. It takes the focus over if both
  * are the same agent's, as after /clear.
  */
-export function TermPanel({ env, target, onTargetGone, desktop = false, onAllKeys = null, allKeysShown = false, allKeysBlocked = false, resumed = false }) {
+export function TermPanel({ env, target, onTargetGone, desktop = false, wide = desktop, onAllKeys = null, allKeysShown = false, allKeysBlocked = false, resumed = false }) {
   const host = useRef(null);
   const stage = useRef(null);
   const session = useRef(null);
@@ -225,8 +231,6 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, onAllKey
   const [readable, setReadable] = useState(() => readableChoice ?? !window.matchMedia('(min-width: 720px)').matches);
   const readableRef = useRef(readable);
   readableRef.current = readable;
-  const desktopRef = useRef(desktop);
-  desktopRef.current = desktop;
   const feedback = useRef(null);
   const keyArea = useRef(null);
   // The stream carries frames and input outside component state. Polling takes over
@@ -386,20 +390,29 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, onAllKey
     function hold() {
       active.holding = true;
       setPhase('holding');
+      // The server still writes input that crosses a planned close.
+      streamedAt = -Infinity;
       holdTimer = setTimeout(dropUnsent, maxHoldMs);
     }
     // The stream did not carry on. What it had not sent may no longer fit the screen.
-    function dropUnsent() {
+    // `cut`: it ended without a plan, so keys it took just before may not have arrived.
+    function dropUnsent({ cut = false } = {}) {
       clearTimeout(holdTimer);
       active.holding = false;
       pause();
-      if (active.queue.some((item) => !item.mouse)) gate.lose();
+      if (unsent() || (cut && elapsedMs() - streamedAt < maxFlightMs)) gate.lose();
       active.queue.length = 0;
     }
+    const unsent = () => active.queue.some((item) => !item.mouse);
+    // When the stream last took typed keys.
+    let streamedAt = -Infinity;
+    // When typed keys last left by either route, and whether an input request still has some.
+    let typedAt = -Infinity;
+    let posting = false;
     // Whether typed keys have not reached this conversation, or may have crossed its end.
     // Keys up to an Enter are not in doubt: that Enter is what ends one, as in /clear.
-    let typedAt = -Infinity;
-    const keysInDoubt = () => active.queue.some((item) => !item.mouse) || elapsedMs() - typedAt < maxFlightMs;
+    const keysInDoubt = () => unsent() || posting || elapsedMs() - typedAt < maxFlightMs;
+    const endsLine = (item) => item.key === 'enter' || !!item.bytes?.endsWith('\r');
     active.targetGone = () => {
       if (keysInDoubt()) gate.lose();
       active.uncertain = true;
@@ -562,7 +575,7 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, onAllKey
           // next stream has caught up. Any other close, also of that next stream, pauses
           // input until a frame arrives.
           if (code === 1001 && active.accepting && !active.holding) hold();
-          else dropUnsent();
+          else dropUnsent({ cut: code !== 1001 && code !== 4409 }); // targetGone() judges the latter.
           if (firstFrameAt !== null && elapsedMs() - firstFrameAt >= stableStreamMs) retries = 0;
           if (code === 4409) active.targetGone();
           else if (code === 4401) opened.unauthenticated();
@@ -635,7 +648,10 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, onAllKey
         }
         lastStreamSend = elapsedMs();
         const item = active.queue.shift();
-        if (!item.mouse) typedAt = item.bytes?.endsWith('\r') ? -Infinity : lastStreamSend;
+        if (!item.mouse) {
+          streamedAt = lastStreamSend;
+          typedAt = endsLine(item) ? -Infinity : lastStreamSend;
+        }
         stream.ws.send(JSON.stringify({ type: 'input', data: encode(item) }));
       }
       if (active.sending || timer || !active.queue.length) return;
@@ -647,6 +663,10 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, onAllKey
       active.sending = true;
       lastWrite = elapsedMs();
       const item = active.queue.shift();
+      if (!item.mouse) {
+        posting = !endsLine(item);
+        typedAt = posting ? lastWrite : -Infinity;
+      }
       const key = item.key !== undefined;
       const body = key ? { keys: [item.key] } : { data: encode(item) };
       try {
@@ -662,6 +682,7 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, onAllKey
         }
       } finally {
         active.sending = false;
+        posting = false;
         if (!controller.signal.aborted) scheduleWrite();
       }
     }
@@ -717,13 +738,13 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, onAllKey
           return false;
         }
         heldOver = false;
-        if (desktopRef.current && isLeave(event)) {
+        if (isLeave(event)) {
           event.preventDefault();
           leaveTerminal();
           return false;
         }
-        // The browser copies xterm's selection.
-        if (isInterrupt(event) && term.hasSelection()) return false;
+        // The browser copies xterm's selection, except on Apple devices, whose copy key is Cmd+C.
+        if (!APPLE && isInterrupt(event) && term.hasSelection()) return false;
       }
       const terminalKey = negotiatedKey(event);
       if (!terminalKey) return true;
@@ -784,7 +805,7 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, onAllKey
     setWarning('');
     active.reconnect();
   }
-  const status = terminalStatus({ phase, trouble: !!trouble, lost, copied, typing, desktop });
+  const status = terminalStatus({ phase, trouble: !!trouble, lost, copied, typing, desktop, wide });
   // The way in leaves the page while the terminal takes no input. Its focus stays beside it
   // and returns with it.
   const wayInHadFocus = document.activeElement?.id === 'term-type';
@@ -821,9 +842,9 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, onAllKey
     <div class="screen-feedback" role="region" aria-label="Terminal status" tabindex="0" ref=${feedback}>
       <div class="screen-status">
         <div class=${cx('screen-state', lost && 'screen-lost')}>
-          <span id="term-state" role="status">${status.text ? html`<span key=${status.busy ? 'busy' : 'said'} class=${status.busy ? 'screen-busy' : null}>
+          <span id="term-state" role="status">${status.text || status.hint ? html`<span key=${status.busy ? 'busy' : 'said'} class=${status.busy ? 'screen-busy' : null}>
             ${status.busy && desktop ? html`<span class="spinner" aria-hidden="true"></span>` : null}${status.text}${status.hint
-              ? html` <span class="screen-hint">${status.hint}</span>` : null}</span>` : null}</span>
+              ? html`${status.text ? ' ' : null}<span class="screen-hint">${status.hint}</span>` : null}</span>` : null}</span>
           ${status.wayIn ? html`<button class="button" type="button" id="term-type" title="F6 leaves the terminal"
             onClick=${() => session.current?.term.focus()}>${status.wayIn}</button>` : null}
         </div>

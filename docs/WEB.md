@@ -426,10 +426,10 @@ plugin configuration or secrets.
   live controls. Quick keys that an update has just moved or added ignore presses for
   0.4 seconds and say so, so that a tap aimed at one agent does not answer another.
   A double-click on a quick key sends it once.
-  A card says **Not sent** when a message to its agent failed or its outcome is not
-  known, and **Draft** when you left unsent text with an agent that is not open. The
-  rows of **Needs you in other groups** say so too. Both marks survive a reload in the
-  same tab. **Draft** clears once you send or delete the text, and **Not sent** once you
+  A card says **Not sent** when a message to its agent failed, **Check message** when its
+  outcome is not known, so it may have arrived, and **Draft** when you left unsent text
+  with an agent that is not open. The rows of **Needs you in other groups** say so too.
+  The marks survive a reload in the same tab. **Draft** clears once you send or delete the text, and the other two once you
   send, discard or dismiss the message on the agent's page.
   Task titles use the theme's accent color, or a bright neutral at 1100 CSS pixels
   and wider, where solid accent marks only primary commands. Replies use the
@@ -465,7 +465,8 @@ plugin configuration or secrets.
   and hook setup described above. For the first 0.4 seconds after a request appears,
   or **Latest** or **Needs your answer** brings it into view, its buttons ignore clicks
   and taps and say so, so that a click aimed at something else does not answer it. The
-  keyboard works at once.
+  keyboard works at once. **Submit answers** does the same, also when a form with kept
+  answers comes back.
 - A permission for a shell command shows the command
   above the complete arguments. If a permission, plan or question is scrolled out
   of view, Timeline shows a **Needs your answer** button that reveals it. While one
@@ -594,7 +595,8 @@ plugin configuration or secrets.
   provider to report a conversation. It checks the launch receipt and live agent
   identity before opening the conversation. If you are typing in a form, a prompt box or
   the terminal at that moment, the page stays and a banner says that the new agent, named
-  by its pane, is ready, with **Open** and **Dismiss**. This also applies to **Dupe** and **Fork**. At
+  by its pane, is ready, with **Open** and **Dismiss**. If the Agents list is scrolled away
+  from its banner, a message tells you about the wait and the new agent. This also applies to **Dupe** and **Fork**. At
   1100 CSS pixels and wider, the new agent opens with its prompt box focused as soon as
   it accepts messages, unless you press anything first or something else has the focus.
   Choose **Dismiss** or leave the page to stop waiting.
@@ -703,9 +705,10 @@ plugin configuration or secrets.
   - **Timeline** keeps the newest message at the bottom unless you scroll up,
     in which case a **Latest** button appears, or **New messages** once there are
     some. Sending a message also moves to the end and shows it there as
-    **You · Sending…** until Yinz reports the outcome. A message delivered to a
-    working agent then stays as **You · Queued** until the timeline has a later
-    prompt, the run changes or the agent is idle. These two entries belong to the page and
+    **You · Sending…** until Yinz reports the outcome. A delivered message stays as
+    **You · Sent** until the timeline has been read again. A message delivered to a
+    working agent instead stays as **You · Queued** until the timeline has a later
+    prompt, the run changes or the agent is idle. These entries belong to the page and
     are not part of the agent's record; a reload removes them. In wide windows, messages
     and the prompt box keep to a centered column. At 1100px and wider, replies fill
     that column, with lines of prose up to 88 characters wide, and your prompts are
@@ -745,14 +748,17 @@ plugin configuration or secrets.
     blank rows below it. Scroll up to keep an earlier row in view, also while an agent
     redraws the pane. Return to the bottom, or type, to follow the prompt.
     Colors follow the pane, including 24-bit color. With text selected, **Ctrl+C**
-    (**Cmd+C** on a Mac) copies it and clears the selection. Without a selection,
-    Ctrl+C goes to the pane. After a mouse click on a quick key, the focus returns to
+    copies it and clears the selection. Without a selection, Ctrl+C goes to the pane.
+    On a Mac, **Cmd+C** copies and Ctrl+C always goes to the pane.
+    After a mouse click on a quick key, the focus returns to
     the terminal if it came from there, so **Enter** does not press the key again.
     At 1100px and wider, one line above the terminal says where typing goes. **Type in
     terminal**, or a click anywhere in the terminal's area, moves the focus into it.
     Selecting Term does not. Inside, every key goes to the pane, including **Tab** and
     **Escape**, except **F6**, which moves the focus to the prompt box, or to the
     selected tab when prompting is disabled. From outside, Tab passes the terminal by.
+    In narrower windows Tab enters the terminal, and **F6** leaves it the same way. From
+    720px a line says so while the terminal has the focus.
     **Respond in terminal** opens Term with the focus in the terminal.
     Opening an older `tab=screen` bookmark also selects Term. Scrolling up in
     the desktop pane pauses Term and its input until the pane returns to the
@@ -769,13 +775,15 @@ plugin configuration or secrets.
     at most every 40 ms, and reads the echo right after each write.
     Across the connection's lifetime rollover, Term keeps what you type for up to five
     seconds and sends it once the next stream has caught up. If that stream fails, Term
-    drops it. Any other close drops what was not sent yet.
+    drops it. Any other close drops what was not sent yet. Keys sent in the half second
+    before such a close may not have arrived, so Term treats them as not sent.
     A failed poll pauses queued input until the terminal has caught up.
     Keys typed while the terminal takes no input are not sent, and neither is the rest
     of that burst, until you pause for a second. The end of a sentence alone could
     say something else. Term never sends them later, and says that some keys were not
     sent until the next key that is. **Escape** and **Ctrl+C** go through as soon as the
-    terminal takes input again. They and **Refresh** end the wait at once. When the same
+    terminal takes input again, but the keys after them still wait for the pause.
+    **Refresh** ends the wait at once. When the same
     agent starts a new conversation, as after `/clear`, the focus stays in the terminal.
     A longer reconnect dims the terminal at 1100px and wider.
     If a write fails, check the terminal for
@@ -996,8 +1004,8 @@ the same choices. Text that is already in the prompt box stays, below the text y
 
 A draft that was never sent follows a local agent to its new conversation while the
 prompt box has the focus. The text, the caret and the focus do not change. If the last
-message from this page was a slash command, such as `/clear`, the draft is sent as
-usual. Otherwise the first **Enter** or **Send** only shows "This agent started a new
+message from this page was a slash command, such as `/clear`, sent within the last minute,
+the draft is sent as usual. Otherwise the first **Enter** or **Send** only shows "This agent started a new
 conversation." and the next one sends; a double press does not count as both. If the draft
 cannot follow while you type, the rest of the sentence is held the same way. The hold survives a reload
 and ends when you empty the box. A draft without the focus stays with the earlier conversation in the

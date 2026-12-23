@@ -5099,7 +5099,9 @@ async function answerQuestion(open) {
     'unavailable question lost the draft');
   await form.evaluate(el => el.requestSubmit());
   await resolveLookup(group);
-  check(await submit.isEnabled() && await note.isEnabled() && await red.isChecked() && await blue.isChecked()
+  check(await mounted.evaluate(el => el.isConnected), 'question form unmounted during lookup recovery');
+  await until('Submit takes clicks once the form has settled', () => submit.isEnabled());
+  check(await note.isEnabled() && await red.isChecked() && await blue.isChecked()
     && await note.inputValue() === 'fixture answer', 'same-token recovery lost the draft');
   check(fx.count('/api/agent/question/answer') === 0, 'submitted while the question was unavailable');
   await noHorizontalOverflow(page, 'grouped question');
@@ -12051,10 +12053,20 @@ async function polishSentMessage(open) {
   check(await noteOf(page) === '', 'typing alone showed a refusal');
   await page.keyboard.press('Enter');
   await textUntil(page, '#composer-note', 'not sent yet', 'why Enter did not send');
+  // It stays in sight until a timeline read that starts after the delivery succeeds.
+  fx.fail.set('/api/history', { mode: 'hold', times: 1 });
   await answerPrompt(fx, 'submitted');
   await until('the delivery settles', async () => !await exists(page, '#submission-sending'));
   await until('the explanation leaves with its reason', async () => await noteOf(page) === '');
-  check(!await exists(page, '.outgoing'), 'a delivered message is still shown as on its way');
+  await until('the read after the delivery', () => fx.held.length === 1);
+  await textUntil(page, '.outgoing[data-outgoing="sent"]', 'First message', 'the delivered message before that read');
+  check((await textOf(page, '.outgoing .event-meta')).replace(/\s+/g, ' ').trim() === 'You · Sent', 'a delivered message is still shown as on its way');
+  fx.fail.set('/api/history', { mode: 'hold', times: 1 });
+  fx.releaseHeld();
+  await until('another read', () => fx.held.length === 1);
+  check(await exists(page, '.outgoing'), 'a failed read removed the delivered message');
+  fx.releaseHeld();
+  await until('a successful read replaces it', async () => !await exists(page, '.outgoing'));
   await idle(page);
   check(await draftOf(page) === 'Second message' && sentTexts(fx).length === 1, 'the delivery sent or changed the next message');
   await page.keyboard.press('Enter');
@@ -12930,8 +12942,8 @@ async function desktopPolishUndelivered(open) {
   fx.releaseHeld();
   await textUntil(page, '#toast', '[7] Fix flaky test: Outcome unknown', 'the lost reply names the agent');
   const link = page.locator('a.waiting-row');
-  await until('the waiting row says Not sent', async () => (await textOf(page, 'a.waiting-row .badge') ?? '') === 'Not sent'
-    && (await link.getAttribute('aria-label')).split(', ').includes('Not sent'));
+  await until('the waiting row says Check message', async () => (await textOf(page, 'a.waiting-row .badge') ?? '') === 'Check message'
+    && (await link.getAttribute('aria-label')).split(', ').includes('Check message'));
   for (const width of [1100, 1280, 1440, 1920]) {
     await page.setViewportSize({ width, height: 800 });
     await nextFrame(page);
@@ -13163,6 +13175,36 @@ async function desktopPolishLaunchWhileTyping(open) {
   await page.keyboard.press('Enter');
   await until('a keyboard Dismiss keeps the focus on the page', () => isFocused(page.locator('.detail-page')));
   check(fx.count('/api/agent/prompt') === 0, 'a launch sent a prompt');
+
+  // The banner is at the top of the list. Scrolled away from it, a message tells instead.
+  const many = await open({ viewport: { width: 1280, height: 800 } });
+  const rows = Array.from({ length: 15 }, (_, i) => row(many.fx, `live:dev:${20 + i}`, 'busy'));
+  many.fx.rows = rows;
+  await openList(many.page);
+  await openFromCard(many.page, rows[0]);
+  const pane = many.page.locator('.list-main').locator('..');
+  await pane.evaluate((el) => { el.scrollTop = 900; });
+  check(await pane.evaluate((el) => el.scrollTop) > 300, 'the list does not scroll');
+  // What the reader sees keeps its place. The banner above it changes scrollTop.
+  const inView = await many.page.locator('.agent-card').evaluateAll((cards) => cards.find((card) => card.getBoundingClientRect().top > 300).dataset.agentId);
+  const place = async () => (await many.page.locator(cardSelector(inView)).boundingBox()).y;
+  const still = await place();
+  await many.page.click('#start-agent');
+  await fillStart(many.page.locator('#detail-inspector'));
+  await holdResponse(many.page, '/api/agent/launch');
+  await many.page.locator('#detail-inspector').getByRole('button', { name: 'Start agent', exact: true }).click();
+  await waitForHeldResponse(many.page);
+  await many.page.click('#composer-input');
+  await releaseResponse(many.page);
+  await textUntil(many.page, '#toast', 'Waiting for codex', 'the wait outside the view');
+  await many.page.keyboard.type('Going on');
+  many.fx.rows = [...rows, row(many.fx, AGENT_ID, 'idle', { title: 'New agent' })];
+  await textUntil(many.page, '#toast', 'is ready. Open it at the top of the Agents list.', 'the ready agent outside the view');
+  check(await activeId(many.page) === 'composer-input' && await valueOf(many.page, '#composer-input') === 'Going on'
+    && Math.abs(await place() - still) <= 1, `the message took the focus from the prompt box or moved the list: ${still} -> ${await place()}`);
+  await pane.evaluate((el) => { el.scrollTop = 0; });
+  await many.page.locator('.banner').getByRole('button', { name: 'Open' }).click();
+  await until('Open at the top of the list', () => hashOf(many.page).startsWith(`#/a/${encodeURIComponent(AGENT_ID)}`));
 }
 
 async function desktopPolishLaunchFocus(open) {
@@ -13313,11 +13355,15 @@ async function openTerminal(open, { width = 1440, height = 900, tab = 'term', se
   return { page, fx };
 }
 
+// Longer than maxFlightMs in term.js: a stream that ends now has delivered what was typed.
+const keysLanded = (page) => page.waitForTimeout(600);
+
 async function polishLostKeys(open) {
   const { page, fx } = await openTerminal(open);
   await page.locator('.xterm-screen').click();
   await page.keyboard.type('please ');
   await until('typing arrives', () => termReceived(fx) === 'please ');
+  await keysLanded(page);
   // The network drops while the user types on. The terminal is back in the middle of
   // the sentence, and its tail alone would say the opposite.
   fx.termStreamHeld = true;
@@ -13337,18 +13383,28 @@ async function polishLostKeys(open) {
   await until('fresh typing arrives', () => termReceived(fx) === 'please keep it');
   await termSays(page, TERM_LIVE, 'typing again');
 
-  // Escape and Ctrl+C go through as soon as the terminal takes input, also in a burst.
+  // Escape and Ctrl+C go through as soon as the terminal takes input, also in a burst. The
+  // keys after them are still the tail of that burst.
+  await keysLanded(page);
   await fx.sockets[1].ws.close({ code: 1011, reason: 'network' });
   await termSays(page, 'Reconnecting… typing is paused.', 'a second drop');
   await page.keyboard.press('Escape');
-  await page.keyboard.type('stop');
-  await termSays(page, 'Reconnecting… some keys were not sent.', 'keys lost again');
-  (await nthSocket(fx, 3, 'the third stream')).answer();
-  await termReady(page);
+  await typeDuring(page, async () => {
+    await termSays(page, 'Reconnecting… some keys were not sent.', 'keys lost again');
+    (await nthSocket(fx, 3, 'the third stream')).answer();
+    await termReady(page);
+    await termSays(page, 'Some keys were not sent. Pause, then type again.', 'the rest of the second burst');
+  });
   await page.keyboard.press('Control+c');
   await until('Ctrl+C interrupts', () => termReceived(fx) === 'please keep it<Ctrl+c>');
   await page.keyboard.press('Escape');
+  await page.keyboard.type('dd');
   await until('Escape arrives', () => termReceived(fx).endsWith('<Ctrl+c><Esc>'));
+  await termSays(page, 'Some keys were not sent. Check the line.', 'the pause after an interrupted burst');
+  check(termReceived(fx) === 'please keep it<Ctrl+c><Esc>', `Escape let the rest of a burst through: ${termReceived(fx)}`);
+  await page.keyboard.press('Escape');
+  await termSays(page, TERM_LIVE, 'a key after the pause');
+  await keysLanded(page);
 
   // A paste is all or nothing too, and pointer reports or copying are not lost typing.
   await fx.sockets[2].ws.close({ code: 1011, reason: 'network' });
@@ -13369,7 +13425,24 @@ async function polishLostKeys(open) {
   await termReady(page);
   await page.locator('.xterm-helper-textarea').focus();
   await page.keyboard.type('z');
-  await until('typing right after Refresh', () => termReceived(fx).endsWith('<Ctrl+c><Esc>z'));
+  await until('typing right after Refresh', () => termReceived(fx).endsWith('<Ctrl+c><Esc><Esc>z'));
+
+  // Keys that the stream took just before it was cut may not have arrived, even an Enter.
+  for (const [last, count] of [['do not ', 5], ['make\n', 6]]) {
+    await page.keyboard.type(last);
+    await until('the last keys leave', () => termReceived(fx).endsWith(last.replace('\n', '\r')));
+    await fx.sockets.at(-1).ws.close({ code: 1011, reason: 'network' });
+    await termSays(page, 'Reconnecting… some keys were not sent.', 'keys on their way to a cut stream');
+    const next = await nthSocket(fx, count, 'the stream after the cut');
+    const before = termReceived(fx);
+    await typeDuring(page, async () => {
+      next.answer();
+      await termReady(page);
+      await termSays(page, 'Some keys were not sent. Pause, then type again.', 'the rest after the cut');
+    });
+    await termSays(page, 'Some keys were not sent. Check the line.', 'the pause after the cut');
+    check(termReceived(fx) === before, `the rest of a cut sentence was sent: ${JSON.stringify(termReceived(fx))}`);
+  }
 
   // Polling loses keys the same way when one read fails.
   const polled = await open({ viewport: { width: 1440, height: 900 } });
@@ -13530,9 +13603,23 @@ async function polishStatus(open) {
   await page.setViewportSize({ width: 1024, height: 768 });
   await until('no desktop controls at 1024px', async () => !await exists(page, '#term-type') && await termState(page) === '');
   check(await page.locator('.xterm-helper-textarea').getAttribute('tabindex') === '0', 'the drawer tier lost the terminal from its tab order');
+  // Tab leads in, so a key leads out at every width. From 720px a line names it, in place.
+  for (const width of [1024, 720, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await termReady(page);
+    const place = () => page.evaluate(() => ['.screen-controls > :first-child', '.screen-scroll'].map((sel) => Math.round(document.querySelector(sel).getBoundingClientRect().top)).join());
+    await nextFrame(page);
+    const still = await place();
+    await page.locator('.xterm-helper-textarea').focus();
+    await termSays(page, width >= 720 ? 'F6 leaves Term.' : '', `the way out at ${width}px`);
+    await nextFrame(page);
+    check(await place() === still, `the way out moved the terminal at ${width}px: ${still} -> ${await place()}`);
+    await page.keyboard.press('F6');
+    check(!await termFocused(page) && await activeId(page) === 'composer-input', `F6 at ${width}px went to ${await activeId(page)}`);
+  }
 }
 
-async function polishCopy(open) {
+async function polishCopy(open, mac = false) {
   const { page, fx } = await openTerminal(open);
   await page.evaluate(() => {
     window.copies = [];
@@ -13552,6 +13639,19 @@ async function polishCopy(open) {
   // Selected text stays readable: its own color is set as 24-bit color too.
   check(await page.locator('.xterm-rows span', { hasText: '? Allow edit' }).first().evaluate((el) => getComputedStyle(el).color) === 'rgb(10, 10, 10)',
     'selected text keeps the color it had on black');
+  if (mac) {
+    for (const sent of ['<Ctrl+c>', '<Ctrl+c><Ctrl+c>']) {
+      await page.keyboard.press('Control+c');
+      await until('Ctrl+C interrupts on a Mac', () => termReceived(fx) === sent);
+    }
+    check((await page.evaluate(() => window.copies)).length === 0 && await termState(page) === TERM_LIVE, 'Ctrl+C copied on a Mac');
+    // The browser's own Cmd+C ends in a copy event. The key itself goes nowhere.
+    await page.keyboard.press('Meta+c');
+    await page.locator('.xterm-helper-textarea').evaluate((el) => el.dispatchEvent(new ClipboardEvent('copy', { bubbles: true, cancelable: true, clipboardData: new DataTransfer() })));
+    await termSays(page, 'Copied.', 'the copy on a Mac');
+    check(termReceived(fx) === '<Ctrl+c><Ctrl+c>', `Cmd+C sent ${termReceived(fx)}`);
+    return;
+  }
   await page.keyboard.down('Control');
   await page.keyboard.down('c');
   await termSays(page, 'Copied.', 'the copy');
@@ -13577,6 +13677,14 @@ async function polishCopy(open) {
   await page.keyboard.press('Meta+c');
   await page.keyboard.type('k');
   await until('typing goes on', () => termReceived(fx) === '<Ctrl+c>k');
+
+  // A Mac copies with Cmd+C, so Ctrl+C interrupts there with a selection too.
+  if (mac) return;
+  await polishCopy(async (options) => {
+    const opened = await open(options);
+    await opened.context.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel' }));
+    return opened;
+  }, true);
 }
 
 async function polishQuickKeys(open) {
@@ -13671,6 +13779,25 @@ async function polishTerminalAfterClear(open) {
   await until('the other terminal', () => hashOf(page).includes('run-8'));
   await termReady(page);
   check(!await termFocused(page), "another agent's terminal took the focus");
+
+  // The same for a key in an input request, which polling and streams without the grant use.
+  const posted = await openTerminal(open, { setup: (it) => { it.termStreamInput = false; } });
+  const inputs = () => posted.fx.bodies('/api/agent/term/input').map(({ agent, data }) => `${agent.session_id}:${Buffer.from(data, 'base64')}`).join();
+  await posted.page.locator('.xterm-screen').click();
+  posted.fx.fail.set('/api/agent/term/input', { mode: 'hold', times: 1 });
+  await posted.page.keyboard.type('d');
+  await until('a key in a request', () => posted.fx.held.length === 1);
+  // Only the open request can say that the key is in doubt by now.
+  await keysLanded(posted.page);
+  posted.fx.retarget = true;
+  await until('its new conversation', () => hashOf(posted.page).includes('run-7b'));
+  await nthSocket(posted.fx, 2, 'the stream of its new conversation');
+  await termReady(posted.page);
+  await posted.page.keyboard.type('o it');
+  await termSays(posted.page, 'Some keys were not sent. Check the line.', 'the rest of a posted sentence');
+  check(inputs() === 'conv-1:d', `the rest of a posted sentence was sent: ${inputs()}`);
+  await posted.page.keyboard.type('x');
+  await until('typing after the pause', () => inputs() === 'conv-1:d,conv-2:x');
 }
 
 async function polishTerminalFocus(open) {
@@ -13883,7 +14010,7 @@ async function everydayKeptAnswers(open) {
   await textUntil(page, '.question-missing', /^Still to answer: Extras$/, 'the hint follows the answers');
   await light.check();
   await until('nothing is left to answer', async () => !await exists(page, '.question-missing'));
-  check(await form.getByRole('button', { name: 'Submit answers' }).isEnabled(), 'complete answers cannot be submitted');
+  await until('complete answers can be submitted', () => form.getByRole('button', { name: 'Submit answers' }).isEnabled());
 
   // Another tab, then another agent. Its question has its own answers.
   await page.click('#tab-term');
@@ -14896,6 +15023,36 @@ async function desktopPolishJumpToRequest(open) {
     await until('a later click answers', () => fx.count(answer) === 1);
     await context.close();
   }
+
+  // Answers kept from an earlier look leave Submit ready when the form comes back.
+  const { page, context, fx } = await open({ viewport: { width: 1280, height: 480 }, clock: true });
+  fx.live = { run: 'run-7', pending_question: { token: 'kept', questions: [
+    { id: 'suites', header: 'Suites', question: 'Which suites?', multiple: false, custom: false, options: [{ label: 'Unit' }, { label: 'Browser' }] }] } };
+  await openDetail(page);
+  const submit = page.getByRole('button', { name: 'Submit answers' });
+  await page.getByRole('radio', { name: 'Unit' }).check();
+  await until('the form is ready', async () => await submit.getAttribute('aria-disabled') === null);
+  const early = 'This request just appeared. Read it, then press again.';
+  const dropped = async (what) => {
+    const { x, y, width, height } = await submit.boundingBox();
+    await page.mouse.click(x + width / 2, y + height / 2);
+    await context.clock.runFor(100);
+    check(fx.count(answer) === 0, `a click just after ${what} submitted the answers`);
+    check(await textOf(page, '.question-actions .permission-early') === early, `a click dropped after ${what} says nothing`);
+    await desktopCheck(page, `a dropped Submit after ${what}`);
+  };
+  await page.evaluate(() => { document.getElementById('timeline').scrollTop = 0; });
+  await page.locator('#timeline-answer').waitFor();
+  await pauseClock(context, page);
+  await page.click('#timeline-answer');
+  await dropped('Needs your answer');
+  await page.click('#tab-term');
+  await page.click('#tab-timeline');
+  await submit.waitFor();
+  await dropped('the form came back');
+  // The keyboard works at once.
+  await submit.press('Enter');
+  await until('the keyboard submits', () => fx.count(answer) === 1);
 }
 
 async function desktopPolishFreshRequest(open, width) {

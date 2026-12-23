@@ -277,7 +277,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .needs-person { border-color: var(--waiting); color: var(--waiting); }
 .state-waiting .state-glyph { animation: pulse 1.6s ease-in-out infinite; }
 .badge-focused, .badge-peer, .badge-draft { color: var(--text); }
-.badge-unsent { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); font-weight: 700; }
+:is(.badge-unsent, .badge-uncertain) { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); font-weight: 700; }
 .tone-warn, .tone-waiting, .badge[data-tone="warn"], .badge[data-tone="waiting"] { color: var(--waiting); border-color: var(--waiting); }
 .tone-danger, .tone-error, .badge[data-tone="danger"], .badge[data-tone="error"] { color: var(--danger); border-color: var(--danger); }
 .tone-ok, .tone-success, .badge[data-tone="ok"], .badge[data-tone="success"] { color: var(--ok); border-color: var(--ok); }
@@ -584,6 +584,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .term-stage:has(.xterm-helper-textarea:focus-visible) { outline: 2px solid var(--focus); }
 .term-host { position: absolute; top: 0; left: 0; transform-origin: top left; }
 .screen-state { min-width: 0; overflow-wrap: anywhere; }
+.screen-hint { color: var(--muted); }
 .screen-state:not(:has(> .button, #term-state > *)) { position: absolute; }
 .screen-controls { display: contents; }
 /* As .loading: a reconnect that ends at once shows no flash. */
@@ -604,7 +605,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .desktop-workbench #term-state:not(:empty) + .button { margin-inline-start: 8px; }
 .desktop-workbench #term-state { min-width: 0; }
 .desktop-workbench .screen-state .button { flex: none; padding: 2px 10px; font-size: 14px; color: var(--text); }
-.desktop-workbench :is(.screen-busy, .screen-hint) { color: var(--muted); }
+.desktop-workbench .screen-busy { color: var(--muted); }
 .desktop-workbench :is(.screen-lost, .screen-lost .screen-busy) { color: var(--waiting); }
 /* A click anywhere in the area starts typing. */
 .desktop-workbench .screen-scroll { cursor: text; }
@@ -798,7 +799,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .permission-card h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
 .permission-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.permission-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+:is(.permission-actions, .question-actions) { display: flex; flex-wrap: wrap; gap: 8px; }
 .permission-actions > [role="status"] { align-self: center; }
 @media (max-width: 719.98px) {
   .permission-actions .button { flex: 1 1 auto; }
@@ -1278,12 +1279,12 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   background: transparent; color: var(--accent); border-color: var(--accent);
 }
 /* Nothing to act on. Not the shorthand: a pressed control keeps its moving line. An
-   answer that ignores clicks for a moment keeps its look (PermissionCard). */
-.desktop-workbench :is(.button-primary, .button-danger):is(:disabled, [aria-disabled="true"]:not(.permission-actions *)) {
+   answer that ignores clicks for a moment keeps its look (useSettledAnswer). */
+.desktop-workbench :is(.button-primary, .button-danger):is(:disabled, [aria-disabled="true"]:not(:is(.permission-actions, .question-actions) *)) {
   background-color: var(--surface-2); border-color: var(--surface-2); color: var(--muted); opacity: 1;
 }
 @media (forced-colors: active) {
-  .desktop-workbench :is(.button-primary, .button-danger):is(:disabled, [aria-disabled="true"]:not(.permission-actions *)) { border-color: GrayText; color: GrayText; }
+  .desktop-workbench :is(.button-primary, .button-danger):is(:disabled, [aria-disabled="true"]:not(:is(.permission-actions, .question-actions) *)) { border-color: GrayText; color: GrayText; }
 }
 /* Close only opens a confirmation. The confirmation's own button is solid red. */
 .desktop-workbench :is(#toolbar-close, .held-close) {

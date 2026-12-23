@@ -1,7 +1,7 @@
 // Bottom composer and submission retry UI, driven by submission.js.
 import { KEYS, describeError } from '../api.js';
 import { recordView, MOVED_TEXT, STEERED_TEXT, targetKey, UNKNOWN_TEXT } from '../submission.js';
-import { html, useState, useEffect, useLayoutEffect, useMemo, useRef, cx, Loading } from './ui.js';
+import { APPLE, html, useState, useEffect, useLayoutEffect, useMemo, useRef, cx, Loading } from './ui.js';
 import { Sheet } from './sheets.js';
 
 function useSubmissions(env) {
@@ -15,7 +15,7 @@ const DOUBLE_PRESS_MS = 500;
 // When a button last put text into the prompt box or retried, and gave the box the focus: a
 // second press then lands there. An edit resets it.
 let insertedAt = -Infinity;
-const CHORD = /^(Mac|iP)/.test(navigator.platform) ? 'Cmd+Enter' : 'Ctrl+Enter';
+const CHORD = APPLE ? 'Cmd+Enter' : 'Ctrl+Enter';
 // For a browser that does not store the choice below.
 let sendKeyChoice = null;
 

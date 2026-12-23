@@ -694,15 +694,25 @@ export function LaunchWait({ env, launched, data, onDone, setWaiting, bannerRef 
     });
   }, [data]);
 
+  const text = ready ? `The new ${launched.kind} agent in ${launched.pane_id} is ready.` : launched.kind === 'muse'
+    ? `Send Muse its first prompt in the Yinz terminal ${launched.pane_id} (session ${launched.session}).`
+    : `Waiting for ${launched.kind} in ${launched.pane_id} to report its conversation…`;
+  // The top of a scrolled list, where this banner is, can be out of view of someone who
+  // went on typing. After the list has revealed what it reveals.
+  useEffect(() => {
+    if (!bannerRef || visit.signal.aborted) return;
+    const { left, top, width, height } = bannerRef.current.getBoundingClientRect();
+    if (bannerRef.current.contains(document.elementFromPoint(left + width / 2, top + height / 2))) return;
+    env.toast(ready ? `${text} Open it at the top of the Agents list.` : text);
+  }, [ready]);
+
   // A mouse press on these buttons leaves the focus in the text being written.
   const keepFocus = (event) => event.preventDefault();
   return html`<${Banner} focusRef=${bannerRef} tone="info" actions=${html`
       ${ready ? html`<button type="button" class="button" onMouseDown=${keepFocus}
         onClick=${() => open(row ? detailHash(cardDetail(row, data.session)) : ready)}>Open</button>` : null}
       <button type="button" class="link-button" onMouseDown=${keepFocus} onClick=${dismiss}>Dismiss</button>`}>
-    ${ready ? `The new ${launched.kind} agent in ${launched.pane_id} is ready.` : launched.kind === 'muse'
-      ? `Send Muse its first prompt in the Yinz terminal ${launched.pane_id} (session ${launched.session}).`
-      : `Waiting for ${launched.kind} in ${launched.pane_id} to report its conversation…`}<//>`;
+    ${text}<//>`;
 }
 
 function named(item) {

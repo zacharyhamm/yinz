@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { FakeClock, FakeFetch, LogStorage, flush, response, staticUrl } from './fakes.mjs';
 
 const { createApi, createTokenStore, safeStorage, MemoryStorage, KEYS } = await import(staticUrl('api.js'));
-const { createSubmissions, classifyPromptResult, classifyDiscardResult, outcomeNotice, savedText, targetKey, UNKNOWN_TEXT, DISCARDED_TEXT, MOVED_TEXT, STEERED_TEXT } = await import(staticUrl('submission.js'));
+const { createSubmissions, classifyPromptResult, classifyDiscardResult, outcomeNotice, savedText, targetKey, COMMAND_FOLLOW_MS, UNKNOWN_TEXT, DISCARDED_TEXT, MOVED_TEXT, STEERED_TEXT } = await import(staticUrl('submission.js'));
 
 const A = { id: 'live:local:7', kind: 'codex', session_id: 'conv-1' };
 const A2 = { id: 'live:local:7', kind: 'codex', session_id: 'conv-2' };
@@ -838,6 +838,18 @@ test('the slash command that this page sent last lets the draft follow silently,
   }
 });
 
+test('a slash command waives the confirmation only for a short time after it', async () => {
+  for (const [wait, held] of [[COMMAND_FOLLOW_MS, false], [COMMAND_FOLLOW_MS + 1, true]]) {
+    const t = await inFlight({ text: '/compact', typed: 'next task' });
+    // A slow reply does not use up the time.
+    await t.clock.advance(1000);
+    await t.finish(ok('command_sent', 'uuid-1'));
+    await t.clock.advance(wait);
+    assert.equal(t.subs.followDraft(A, A2), true);
+    assert.equal(t.subs.get(A2).moved, held, `after ${wait} ms`);
+  }
+});
+
 test('only the last send counts, and only if it was not refused', async () => {
   const t = setup();
   for (const [text, id] of [['/clear', 'uuid-1'], ['a prompt', 'uuid-2']]) {
@@ -920,14 +932,15 @@ test('a draft that can not be saved for the new conversation stays with the old 
   assert.equal(reload(t).subs.get(A).draft, 'draft');
 });
 
-test('messages queued behind a working agent are kept for display until they are settled', async () => {
+test('delivered messages are kept for display until they are settled', async () => {
   const t = setup();
   for (const [text, id, outcome] of [['one', 'uuid-1', 'steered'], ['two', 'uuid-2', 'steered'], ['three', 'uuid-3', 'submitted'], ['/x', 'uuid-4', 'command_sent']]) {
     t.subs.setDraft(A, text);
     t.fetch.push(ok(outcome, id));
     await t.subs.send(A, { seen: { prompt: text.length } });
   }
-  assert.deepEqual(t.subs.queued(A).map(({ text, seen }) => [text, seen.prompt]), [['one', 3], ['two', 3]]);
+  assert.deepEqual(t.subs.queued(A).map(({ text, seen, taken }) => [text, seen.prompt, taken]), [['one', 3, false], ['two', 3, false], ['three', 5, true]]);
+  assert.ok(t.subs.queued(A).every(({ at }) => at <= performance.now()));
   assert.deepEqual(t.subs.queued(A2), []);
   t.subs.settleQueued(A, ({ text }) => text === 'two');
   assert.deepEqual(t.subs.queued(A).map(({ text }) => text), ['two']);
@@ -975,11 +988,33 @@ test('the list summary keeps an uncertain prompt until it is sent or discarded',
   subs.setDraft(A, 'is this delivered?');
   fetch.push(new TypeError('down'));
   await subs.send(A);
-  assert.equal(subs.summary(A), 'unsent');
-  assert.equal(setup({ storage: session }).subs.summary(A), 'unsent');
+  // It may have arrived, so the list does not call it unsent.
+  assert.equal(subs.summary(A), 'uncertain');
+  assert.equal(setup({ storage: session }).subs.summary(A), 'uncertain');
+  subs.markIncompatible(A, { replacement: A2, reason: 'changed' });
+  assert.equal(subs.summary(A2), 'uncertain');
+  subs.get(A).incompatible = null;
   fetch.push(ok('submitted', 'uuid-1'));
   await subs.retry(A);
   assert.equal(subs.summary(A), null);
+});
+
+test('the list summary tells a refused target from an unknown outcome', async () => {
+  const conflict = () => response(409, { error: { code: 'target_changed' } });
+  const { subs, session, fetch } = setup();
+  subs.setDraft(A, 'for the first conversation');
+  fetch.push(conflict());
+  await subs.send(A);
+  assert.equal(subs.summary(A), 'unsent');
+  assert.equal(setup({ storage: session }).subs.summary(A), 'unsent');
+  // A refused retry leaves the first attempt as uncertain as it was.
+  const lost = setup();
+  lost.subs.setDraft(A, 'is this delivered?');
+  lost.fetch.push(new TypeError('down'));
+  await lost.subs.send(A);
+  lost.fetch.push(conflict());
+  await lost.subs.retry(A);
+  assert.equal(lost.subs.summary(A), 'uncertain');
 });
 
 test('the list summary counts text left with an earlier conversation, except for peers', () => {

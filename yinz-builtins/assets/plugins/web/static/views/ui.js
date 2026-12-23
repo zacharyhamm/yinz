@@ -13,6 +13,9 @@ export function ServerHtml({ html: markup, class: cls = '', tag = 'div', id }) {
   return h(tag, { class: `server-html ${cls}`.trim(), id, dangerouslySetInnerHTML: { __html: typeof markup === 'string' ? markup : '' } });
 }
 
+/** A Mac, iPhone or iPad, whose shortcuts use Cmd. */
+export const APPLE = /^(Mac|iP)/.test(globalThis.navigator?.platform ?? '');
+
 export function cx(...parts) {
   return parts.filter(Boolean).join(' ');
 }
@@ -140,9 +143,10 @@ export function StateBadge({ row }) {
   </span>`;
 }
 
-const UNSENT_LABELS = { unsent: 'Not sent', draft: 'Draft' };
+const UNSENT_LABELS = { unsent: 'Not sent', uncertain: 'Check message', draft: 'Draft' };
 const UNSENT_TITLES = {
-  unsent: 'A message was not sent, or its outcome is not known. Open the agent to check it.',
+  unsent: 'A message was not sent. Open the agent to see why.',
+  uncertain: 'A message may or may not have arrived. Open the agent to check it.',
   draft: 'This agent has a draft you have not sent.',
 };
 

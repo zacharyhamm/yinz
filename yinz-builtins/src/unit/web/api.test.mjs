@@ -779,6 +779,17 @@ test('terminal typing is sent or lost a burst at a time', async () => {
   assert.equal(gate.admits(false, true), false);
   assert.equal(latest(), 'burst');
   assert.equal(gate.admits(true, true), true);
+  // They do not end the burst: "ihello", Esc and "dd" must not become Esc and "dd".
+  assert.equal(latest(), 'burst');
+  assert.equal(gate.admits(true), false);
+  await clock.advance(999);
+  assert.equal(gate.admits(true, true), true);
+  await clock.advance(999);
+  assert.equal(gate.admits(true), false);
+  await clock.advance(1000);
+  assert.equal(latest(), 'told');
+  assert.equal(gate.admits(true, true), true);
+  assert.equal(latest(), null);
   assert.equal(gate.admits(true), true);
   // An input method shows its typing before it sends anything. That is no pause.
   gate.extend();
@@ -829,6 +840,12 @@ test('the terminal has one status line', async () => {
   assert.equal(phone({ phase: 'paused' }), 'Reconnecting…');
   assert.equal(phone({ phase: 'paused', trouble: true }), null);
   assert.equal(phone({ phase: 'live', typing: true }), null);
+  // From 720px there is room to name the way out while the focus is inside.
+  const wide = (state) => { const { text, hint, wayIn } = terminalStatus({ wide: true, ...state }); return [text, hint, wayIn]; };
+  assert.deepEqual(wide({ phase: 'live', typing: true }), [null, 'F6 leaves Term.', null]);
+  assert.deepEqual(wide({ phase: 'live' }), [null, null, null]);
+  assert.deepEqual(wide({ phase: 'stopped', typing: true }), [null, null, null]);
+  assert.equal(terminalStatus({ phase: 'live', typing: true }).hint, null);
   assert.equal(terminalStatus({ phase: 'live' }).wayIn, null);
   assert.equal(phone({ phase: 'live', lost: 'burst' }), 'Some keys were not sent. Pause, then type again.');
 });

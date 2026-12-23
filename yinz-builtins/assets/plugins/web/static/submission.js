@@ -32,6 +32,8 @@ export const UNKNOWN_TEXT = 'Outcome unknown — check the timeline';
 export const STEERED_TEXT = 'Sent. The agent will pick it up at its next opportunity.';
 export const MAX_PROMPT_BYTES = 32768;
 export const DISCARDED_TEXT = 'Discarded the unconfirmed submission. Send again when ready.';
+// How long after a slash command a new conversation counts as its doing.
+export const COMMAND_FOLLOW_MS = 60000;
 export const MOVED_TEXT = 'This agent started a new conversation.';
 const DELIVERED = new Set(['submitted', 'steered', 'command_sent']);
 const RECORD_VERSION = 1;
@@ -125,6 +127,7 @@ function normalize(raw, target) {
       attempts: Number.isInteger(p.attempts) ? p.attempts : 1,
       created_ms: Number.isFinite(p.created_ms) ? p.created_ms : null,
       message: typeof p.message === 'string' ? p.message : null,
+      not_sent: p.not_sent === true,
     };
     if (p.state === 'sending') {
       rec.pending.message = 'The page reloaded before the outcome arrived.';
@@ -217,9 +220,15 @@ export function recordView(rec) {
   return { state: 'idle' };
 }
 
-/** What a record holds, whatever its conversation: a draft was never sent, so it did not fail. */
+/**
+ * What a record holds, whatever its conversation: a draft was never sent, so it did not
+ * fail, and an attempt without a clear outcome may have arrived.
+ */
 function summarize(rec) {
-  if (rec.pending) return rec.pending.state === 'sending' && !rec.incompatible ? 'sending' : 'unsent';
+  if (rec.pending) {
+    if (rec.pending.state === 'sending' && !rec.incompatible) return 'sending';
+    return rec.pending.not_sent ? 'unsent' : 'uncertain';
+  }
   if (rec.lastFailure && (!rec.lastFailure.notice || rec.lastFailure.text)) return 'unsent';
   return rec.draft.trim() ? 'draft' : null;
 }
@@ -240,9 +249,9 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
   const memory = new Map();
   const listeners = new Set();
   const persistErrors = new Map();
-  // The last text this page sent to each target, unless it was refused.
+  // The last text this page sent to each target, unless it was refused, and when: { text, at }.
   const lastSent = new Map();
-  // Messages delivered to a working agent that has not taken them up, for display only.
+  // Messages delivered but not in the timeline yet, for display only.
   const queued = new Map();
   const emit = (target, classification) => {
     for (const l of listeners) l(target, classification);
@@ -288,7 +297,7 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
   async function dispatch(target, attempt, { retry = false, seen = null } = {}) {
     const { submission_id: id, text } = attempt;
     const key = targetKey(target);
-    lastSent.set(key, text);
+    lastSent.set(key, { text, at: now() });
     const result = await api.post('/api/agent/prompt', { agent: targetOf(target), submission_id: id, text });
     const current = load(target);
     // Discarded, retried or replaced meanwhile: a late reply cannot touch another attempt.
@@ -302,7 +311,10 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
         ? { state: 'unknown', message: `${UNKNOWN_TEXT}. The retry was not sent: ${describeError(result)}` }
         : classifyPromptResult(result, id);
     if (c.state === 'failed') lastSent.delete(key);
-    if (c.state === 'steered') queued.set(key, [...(queued.get(key) ?? []), { submission_id: id, text, seen }]);
+    else if (DELIVERED.has(c.state) && lastSent.has(key)) lastSent.set(key, { text, at: now() });
+    if (c.state === 'steered' || c.state === 'submitted') {
+      queued.set(key, [...(queued.get(key) ?? []), { submission_id: id, text, seen, taken: c.state === 'submitted', at: performance.now() }]);
+    }
     const record = update(target, (rec) => {
       if (DELIVERED.has(c.state)) {
         rec.pending = null;
@@ -322,7 +334,8 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
         return rec;
       }
       rec.draft = draft;
-      rec.pending = { ...rec.pending, state: 'unknown', message: c.message };
+      // The refusal of a retry says nothing about the attempt before it.
+      rec.pending = { ...rec.pending, state: 'unknown', message: c.message, not_sent: c.state === 'incompatible' && !retry };
       if (c.state === 'incompatible') rec.incompatible = { reason: c.message, replacement: rec.incompatible?.replacement ?? null };
       return rec;
     }, current.incompatible && DELIVERED.has(c.state) ? undefined : c);
@@ -341,15 +354,15 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
       return recordView(load(target));
     },
     /**
-     * What the Agents list marks for this agent: 'unsent' when a prompt was not sent or
-     * its outcome is not known, 'sending', 'draft', or null. Records of earlier
+     * What the Agents list marks for this agent: 'uncertain' when the outcome of a prompt
+     * is not known, 'unsent' when one was not sent, 'sending', 'draft', or null. Records of earlier
      * conversations in the pane count until they are discarded or copied, because the
      * agent's page shows them. A peer's page does not.
      */
     summary(target) {
       const found = [load(target), ...(isScopedPeer(target.id) ? [] : this.staleRecords(target.id, target).filter((rec) => !rec.adopted))]
         .map(summarize);
-      return ['unsent', 'sending', 'draft'].find((state) => found.includes(state)) ?? null;
+      return ['uncertain', 'unsent', 'sending', 'draft'].find((state) => found.includes(state)) ?? null;
     },
     persistenceProblem(target) {
       return persistErrors.get(targetKey(target)) || null;
@@ -407,7 +420,7 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
       const rec = load(target);
       if (rec.pending?.state === 'unknown' && rec.incompatible?.reason === HTTP_TARGET_CHANGED &&
           !rec.incompatible.replacement) {
-        update(target, (r) => ({ ...r, incompatible: null, pending: { ...r.pending, message: UNKNOWN_TEXT } }));
+        update(target, (r) => ({ ...r, incompatible: null, pending: { ...r.pending, message: UNKNOWN_TEXT, not_sent: false } }));
       }
     },
     /**
@@ -483,8 +496,8 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
     },
     /**
      * The pane started a new conversation while the user was typing: the draft moves with
-     * it, whole. Its first send is held, unless this page's last send was the slash command
-     * that can have started the conversation. Attempts stay with the old record: text typed
+     * it, whole. Its first send is held, unless this page's last send was a slash command
+     * that is still on its way or recent enough to have started the conversation. Attempts stay with the old record: text typed
      * since a send is separate from it, but a draft beside an uncertain attempt can repeat it.
      * Subscribers are not told: the caller renders the new target next.
      */
@@ -495,7 +508,8 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
       const attempt = old.pending;
       if (!old.draft.trim() || old.incompatible || (attempt && (attempt.state !== 'sending' || attempt.attempts > 1))) return false;
       const key = targetKey(oldTarget);
-      const moved = !lastSent.get(key)?.startsWith('/');
+      const last = lastSent.get(key);
+      const moved = !last?.text.startsWith('/') || (!attempt && now() - last.at > COMMAND_FOLLOW_MS);
       const next = load(newTarget);
       if (next.draft.trim() || next.pending || next.incompatible || next.lastFailure?.text) return false;
       if (!write({ ...next, draft: old.draft, moved, lastFailure: keptFailure(old.lastFailure) })) {
@@ -514,11 +528,15 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
       const next = load(newTarget);
       if (load(oldTarget).draft.trim() && !next.draft.trim()) write({ ...next, moved: true });
     },
-    /** Messages a working agent has not taken up, as { submission_id, text, seen }, oldest first. */
+    /**
+     * Delivered messages that the timeline may not show yet, as { submission_id, text, seen,
+     * taken, at }, oldest first. `taken`: the agent has it, and a timeline read that starts
+     * after `at` (performance.now()) shows it. Otherwise a working agent has not taken it up.
+     */
     queued(target) {
       return queued.get(targetKey(target)) ?? [];
     },
-    /** Forget the queued messages `keep` rejects. */
+    /** Forget the messages of `queued` that `keep` rejects. */
     settleQueued(target, keep = () => false) {
       const rest = this.queued(target).filter(keep);
       if (rest.length) queued.set(targetKey(target), rest);
