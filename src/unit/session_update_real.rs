@@ -1186,20 +1186,11 @@ fn live_update_preserves_layout_defaults_for_new_tabs() {
         "--name",
         "after-update",
     ]);
-    let panes: serde_json::Value = serde_json::from_slice(
-        &session
-            .success(&["--session", NAME, "action", "list-panes", "--json"])
-            .stdout,
-    )
-    .unwrap();
-    assert!(
+    session.wait_for_pane_list("the new tab to use the carried default layout", |panes| {
         panes
-            .as_array()
-            .unwrap()
             .iter()
-            .any(|pane| pane["title"] == "custom-default" && pane["tab_name"] == "after-update"),
-        "{panes:#}"
-    );
+            .any(|pane| pane["title"] == "custom-default" && pane["tab_name"] == "after-update")
+    });
     source
         .sender
         .send_client_msg(ClientToServerMsg::KillSession)

@@ -107,23 +107,31 @@ impl Session {
         out
     }
     fn wait_for_panes(&self, floating_plugin: bool) {
+        let panes = self.wait_for_pane_list("all layout panes to finish loading", |panes| {
+            let floating = panes.iter().find(|pane| {
+                pane["is_plugin"] == true
+                    && pane["is_floating"] == true
+                    && pane.to_string().contains(MARKER)
+            });
+            panes.iter().any(|pane| pane["is_plugin"] == false)
+                && if floating_plugin {
+                    floating.is_some_and(|pane| self.plugin_running(&pane["id"]))
+                } else {
+                    floating.is_none()
+                }
+        });
+        eprintln!("ready panes: {panes:?}");
+    }
+    /// Poll `list-panes` until its panes satisfy `ready`, and return them. An action such as
+    /// `new-tab` waits only a second for its panes and then exits successfully without them, so
+    /// a single read after one can come too early on a busy machine.
+    fn wait_for_pane_list(
+        &self,
+        what: &str,
+        ready: impl Fn(&[serde_json::Value]) -> bool + Sync,
+    ) -> serde_json::Value {
         let state = yinz_test_support::Watched::new((serde_json::Value::Null, false));
         let timeout = Duration::from_secs(30);
-        let ready = |panes: &serde_json::Value| {
-            panes.as_array().is_some_and(|panes| {
-                let floating = panes.iter().find(|pane| {
-                    pane["is_plugin"] == true
-                        && pane["is_floating"] == true
-                        && pane.to_string().contains(MARKER)
-                });
-                panes.iter().any(|pane| pane["is_plugin"] == false)
-                    && if floating_plugin {
-                        floating.is_some_and(|pane| self.plugin_running(&pane["id"]))
-                    } else {
-                        floating.is_none()
-                    }
-            })
-        };
         std::thread::scope(|scope| {
             let state = &state;
             let ready = &ready;
@@ -131,7 +139,7 @@ impl Session {
                 let deadline = std::time::Instant::now() + timeout;
                 while std::time::Instant::now() < deadline {
                     if let Some(panes) = self.list_panes() {
-                        let complete = ready(&panes);
+                        let complete = panes.as_array().is_some_and(|panes| ready(panes));
                         *state.lock() = (panes, complete);
                         if complete {
                             return;
@@ -139,13 +147,13 @@ impl Session {
                     }
                 }
             });
-            state.wait_until(
-                "all layout panes to finish loading",
+            state.wait_until_described(
+                what,
                 timeout,
-                |(_, complete)| complete.then_some(()),
-            );
-        });
-        eprintln!("ready panes: {:?}", *state.lock());
+                |(panes, complete)| complete.then(|| panes.clone()),
+                |(panes, _)| format!("last panes: {panes:#}"),
+            )
+        })
     }
     fn plugin_running(&self, id: &serde_json::Value) -> bool {
         let out = self
