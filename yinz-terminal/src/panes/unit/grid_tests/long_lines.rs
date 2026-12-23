@@ -226,7 +226,11 @@ fn assert_long_line_intact(grid: &Grid, expected: &Expected, context: &str) {
 fn assert_width_caches_are_honest(grid: &Grid, context: &str) {
     for (index, row) in all_rows(grid).enumerate() {
         if let Some(cached) = row.width {
-            assert_eq!(cached, row.width(), "{context}: row {index} width cache");
+            assert_eq!(
+                cached as usize,
+                row.width(),
+                "{context}: row {index} width cache"
+            );
         }
         if let Some(cached) = row.all_single_width {
             assert_eq!(

@@ -26,6 +26,14 @@ fn text_of(row: &Row) -> String {
     row.columns.iter().map(|c| c.character).collect()
 }
 
+/// Every line feed moves a row to the scrollback, so a larger one slows down all output with many
+/// short lines. See the `blank_lines` workload of `cargo x bench`.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_row_stays_small() {
+    assert!(size_of::<Row>() <= 136, "{}", size_of::<Row>());
+}
+
 #[test]
 fn cross_row_word_offsets_are_terminal_columns() {
     for (text, separators, start, end) in [
@@ -430,7 +438,7 @@ impl Warmth {
         row.invalidate_width_cache();
         match self {
             Warmth::Cold => {},
-            Warmth::WidthOnly => row.width = Some(row.width()),
+            Warmth::WidthOnly => row.width = Some(row.width() as u32),
             Warmth::Warm => {
                 row.width_cached();
                 row.all_single_width();
@@ -442,7 +450,11 @@ impl Warmth {
 /// Neither populated cache may disagree with a fresh scan; a cold cache is left cold.
 fn assert_populated_caches_are_honest(row: &Row, context: &str) {
     if let Some(cached_width) = row.width {
-        assert_eq!(cached_width, row.width(), "{context}: stale width cache");
+        assert_eq!(
+            cached_width as usize,
+            row.width(),
+            "{context}: stale width cache"
+        );
     }
     if let Some(cached_all_single_width) = row.all_single_width {
         assert_eq!(
@@ -596,7 +608,7 @@ fn from_rows_matches_a_reference_built_from_measured_widths() {
     let mut merged = Row::from_rows(rows);
 
     assert_eq!(text_of(&merged), expected_text);
-    assert_eq!(merged.width, Some(expected_width));
+    assert_eq!(merged.width, Some(expected_width as u32));
     assert_eq!(merged.osc133_markers, expected_markers);
     assert_eq!(
         merged
@@ -767,7 +779,7 @@ impl RowCacheModel {
     fn caches_never_go_stale(&self, _: hegel::TestCase) {
         if let Some(cached_width) = self.row.width {
             assert_eq!(
-                cached_width,
+                cached_width as usize,
                 self.row.width(),
                 "cached width went stale: {:?}",
                 text_of(&self.row)

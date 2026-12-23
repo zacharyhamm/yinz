@@ -384,6 +384,7 @@ impl Grid {
                     },
                     1 => {
                         self.cursor_key_mode = false;
+                        self.keypad_mode_left();
                     },
                     3 => {
                         // DECCOLM - only side effects

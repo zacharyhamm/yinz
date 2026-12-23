@@ -164,7 +164,7 @@ impl Grid {
             return false;
         }
         let (cells, width) = above.cells_within(self.width);
-        above.printed_width == Some(width)
+        above.printed_width.map(|printed| printed as usize) == Some(width)
             && is_url_cell(
                 cells
                     .checked_sub(1)

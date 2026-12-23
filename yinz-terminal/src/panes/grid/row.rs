@@ -39,9 +39,10 @@ pub struct Row {
     pub(super) continues_url: Option<bool>,
     /// How wide the row was when a program on the alternate screen last printed it up to the
     /// pane's right edge or made the terminal wrap it. The next row goes on from there only.
-    pub(super) printed_width: Option<usize>,
+    pub(super) printed_width: Option<u32>,
     pub(super) edge: RowEdge,
-    pub(super) width: Option<usize>,
+    /// Like `printed_width`, this is a `u32` because scrolling moves rows.
+    pub(super) width: Option<u32>,
     /// Whether every character in the row occupies exactly one cell. When it does, a cell's
     /// column index *is* its index into `columns`, which lets the width-aware lookups skip their
     /// O(row) scans. Cached alongside `width` and invalidated with it - `None` means "unknown",
@@ -225,7 +226,7 @@ impl Row {
     }
     pub fn width_cached(&mut self) -> usize {
         if let Some(width) = self.width {
-            width
+            width as usize
         } else {
             let mut width = 0;
             let mut all_single_width = true;
@@ -234,7 +235,7 @@ impl Row {
                 width += character_width;
                 all_single_width &= character_width == 1;
             }
-            self.width = Some(width);
+            self.width = u32::try_from(width).ok();
             self.all_single_width = Some(all_single_width);
             width
         }
@@ -264,7 +265,9 @@ impl Row {
     }
     /// How many of the row's cells a pane `columns` wide shows, and how wide they are.
     pub(super) fn cells_within(&self, columns: usize) -> (usize, usize) {
-        if let Some(width) = self.width.filter(|width| *width <= columns) {
+        if let Some(width) = self.width.map(|width| width as usize)
+            && width <= columns
+        {
             return (self.columns.len(), width);
         }
         let mut shown = (0, 0);
@@ -282,6 +285,7 @@ impl Row {
         let (cells, width) = self.cells_within(columns);
         let hides_cells = cells < self.columns.len();
         self.printed_width.map_or(hides_cells, |printed| {
+            let printed = printed as usize;
             width > printed || (hides_cells && width < printed)
         })
     }
@@ -374,8 +378,7 @@ impl Row {
         self.palettes.set(start..end, self.write_palette.as_ref());
         match self.width_cached().cmp(&x) {
             Ordering::Equal => {
-                // this is unwrapped because this always happens after self.width_cached()
-                *self.width.as_mut().unwrap() += terminal_character.width();
+                self.width = u32::try_from(x + terminal_character.width()).ok();
                 if terminal_character.width() != 1 {
                     // keep the companion cache honest: the width stays accurate above, so nothing
                     // else will invalidate it and recompute this
@@ -560,6 +563,21 @@ impl Row {
         self.placeholder_marks.retain(|mark| mark.column < x);
         self.invalidate_width_cache();
     }
+    /// Remove the blank cell in the last column of a pane `columns` wide, where the text goes on in
+    /// the next row because a wide character did not fit. The blank is left from an erase and is
+    /// not a part of the text. A blank that shows more than the row's padding would is kept.
+    pub(super) fn remove_blank_at_edge(&mut self, columns: usize) {
+        let is_padding = self.columns.back().is_some_and(|cell| {
+            let background = |color: Option<AnsiCode>| color.filter(|c| *c != AnsiCode::Reset);
+            cell.is_implicit_blank()
+                && background(cell.styles.background) == background(self.bg_color)
+        });
+        if is_padding && self.width_cached() == columns {
+            // The palettes stay, because they also color the padding.
+            self.columns.pop_back();
+            self.invalidate_width_cache();
+        }
+    }
     /// Keep what a viewer cropped to `columns` sees of this row: whole wide characters and
     /// clusters, and blanks with its background where one crosses the edge. Unlike `truncate`,
     /// this counts screen columns.
@@ -652,7 +670,7 @@ impl Row {
                 mark.column += column_offset;
                 mark
             }));
-        self.width = Some(column_offset + appended_width);
+        self.width = u32::try_from(column_offset + appended_width).ok();
         self.all_single_width = all_single_width;
         // The donor's cells are gone, so its caches would otherwise keep describing them.
         to_append.invalidate_width_cache();

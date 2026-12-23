@@ -2889,11 +2889,14 @@ impl Grid {
         } else {
             RowEntry::Moved
         };
-        self.join_text_printed_over_prompt();
+        if self.prompt_row == PromptRow::Blank {
+            self.join_text_printed_over_prompt();
+        }
         let scrolled = self.feed_line(scroll_region_top, scroll_region_bottom);
         self.enter_row(entry);
         scrolled
     }
+    #[inline]
     fn feed_line(&mut self, scroll_region_top: usize, scroll_region_bottom: usize) -> bool {
         if self.cursor.y == scroll_region_bottom {
             if scroll_region_top >= self.viewport.len() {
@@ -3060,13 +3063,37 @@ impl Grid {
             self.output_buffer.update_line(y);
         }
     }
-    /// The cursor leaves its row for the next one. If a pager printed text there in place of its
-    /// prompt, that is the rest of the line above, unless that line had ended. The prompt itself
-    /// never scrolls up, so before this the text could have been another prompt.
-    fn join_text_printed_over_prompt(&mut self) {
+    /// The program left the application key modes, as less does right after it erased its prompt to
+    /// exit. The rest of the line above will not come: what is printed here next is another
+    /// program's, such as a shell's prompt.
+    pub(super) fn keypad_mode_left(&mut self) {
         let y = self.cursor.y;
         if self.prompt_row != PromptRow::Blank
-            || self.scroll_region != (0, self.height.saturating_sub(1))
+            || self.cursor.x != 0
+            || self
+                .viewport
+                .get(y)
+                .is_some_and(|row| row.columns.iter().any(|cell| cell.character != ' '))
+        {
+            return;
+        }
+        self.prompt_row = PromptRow::Other;
+        if let Some(above) = y
+            .checked_sub(1)
+            .and_then(|above| self.viewport.get_mut(above))
+        {
+            above.edge = RowEdge::Unknown;
+        }
+        self.start_line_at(y);
+    }
+    /// The cursor leaves its [`PromptRow::Blank`] row for the next one. If a pager printed text
+    /// there in place of its prompt, that is the rest of the line above, unless that line had
+    /// ended. The prompt itself never scrolls up, so before this the text could have been another
+    /// prompt.
+    #[cold]
+    fn join_text_printed_over_prompt(&mut self) {
+        let y = self.cursor.y;
+        if self.scroll_region != (0, self.height.saturating_sub(1))
             || y == 0
             || y + 1 != self.height
             || self
@@ -3212,7 +3239,7 @@ impl Grid {
         if let Some(row) = self.viewport.get_mut(self.cursor.y) {
             row.edge = edge;
             // The primary screen wraps its rows again when the width changes.
-            row.printed_width = is_alternate.then_some(self.cursor.x);
+            row.printed_width = u32::try_from(self.cursor.x).ok().filter(|_| is_alternate);
         }
     }
     /// A zero-width code point belongs to the cell before it rather than to a cell of its own.
@@ -3450,7 +3477,15 @@ impl Grid {
         self.output_buffer.update_all_lines();
     }
     fn line_wrap(&mut self) {
-        self.join_text_printed_over_prompt();
+        if self.prompt_row == PromptRow::Blank {
+            self.join_text_printed_over_prompt();
+        }
+        if self.cursor.x < self.width
+            && let Some(row) = self.viewport.get_mut(self.cursor.y)
+        {
+            // A wide character did not fit in the last column.
+            row.remove_blank_at_edge(self.width);
+        }
         self.set_row_edge(RowEdge::GoesOn);
         self.cursor.x = 0;
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;

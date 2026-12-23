@@ -226,6 +226,9 @@ impl Perform for Grid {
             (b'7', None) => {
                 self.save_cursor_position();
             },
+            (b'>', None) => {
+                self.keypad_mode_left();
+            },
             (b'Z', None) => {
                 let terminal_capabilities = "\u{1b}[?6c";
                 self.pending_messages_to_pty

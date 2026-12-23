@@ -177,7 +177,7 @@ struct RowState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continues_url: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    printed_width: Option<usize>,
+    printed_width: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     goes_on: bool,
     bg_color: Option<AnsiCode>,

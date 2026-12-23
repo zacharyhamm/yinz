@@ -1,6 +1,6 @@
 use super::{create_grid_with_size_and_raw, feed_bytes, Grid};
 use crate::output::{CharacterChunk, NativeRenderState, Output};
-use crate::panes::terminal_character::{LinkAnchor, TerminalCharacter};
+use crate::panes::terminal_character::{AnsiCode, LinkAnchor, NamedColor, TerminalCharacter};
 use crate::ClientId;
 
 #[derive(Default)]
@@ -279,6 +279,58 @@ fn wrapped_urls_are_one_link() {
 }
 
 #[test]
+fn a_url_is_one_link_if_a_wide_character_wraps_on_an_erased_row() {
+    let first = "https://a.com/56789";
+    let url = format!("{first}界/more");
+    let wrapped = [link(first, &url), link("界/more", &url)];
+    let cols = first.len() + 1;
+    for screen in ["", "\x1b[?1049h"] {
+        for erase in [
+            "",
+            "\x1b[H\x1b[2J\x1b[3J",
+            "\x1b[H\x1b[J",
+            "\x1b[2K",
+            "\x1b[K",
+            "\x1b[44m\x1b[H\x1b[2J\x1b[0m",
+        ] {
+            let erase = format!("{screen}{erase}");
+            assert_eq!(links_after(4, cols, &[&erase, &url]), wrapped, "{erase:?}");
+            // The first row is rendered before the character that wraps.
+            assert_eq!(
+                links_after(4, cols, &[&erase, first, "界/more"]),
+                wrapped,
+                "{erase:?}"
+            );
+        }
+    }
+    // Neither does the column that was left out break the URL after a resize.
+    let mut grid = create_grid_with_size_and_raw(4, cols, b"\x1b[H\x1b[2J");
+    feed_bytes(&mut grid, url.as_bytes());
+    grid.change_size(4, cols * 2);
+    assert_eq!(shown_links(&mut grid), [link(&url, &url)]);
+}
+
+#[test]
+fn a_wide_character_that_wraps_leaves_the_last_column_as_it_was() {
+    for (before, character, is_colored) in [
+        ("\x1b[H\x1b[2J", ' ', false),
+        ("\x1b[44m\x1b[H\x1b[2J\x1b[0m", ' ', true),
+        // An inserted row has blanks of another color than its padding.
+        ("\x1b[44m\x1b[H\x1b[L\x1b[0m", ' ', true),
+        ("abcdef\r", 'f', false),
+    ] {
+        let mut grid = create_grid_with_size_and_raw(3, 6, before.as_bytes());
+        feed_bytes(&mut grid, "12345界".as_bytes());
+        let chunks = grid.read_changes(0, 0).0;
+        let last = &chunks[0].terminal_characters[5];
+        assert_eq!(last.character, character, "{before:?}");
+        let is_blue = last.styles.background == Some(AnsiCode::NamedColor(NamedColor::Blue));
+        assert_eq!(is_blue, is_colored, "{before:?}");
+        assert_eq!(chunks[1].terminal_characters[0].character, '界');
+    }
+}
+
+#[test]
 fn a_line_feed_at_the_edge_of_the_alternate_screen_ends_the_line() {
     let url = "https://a.com/end";
     let width = url.len();
@@ -503,6 +555,51 @@ fn a_prompt_below_a_wrapped_row_is_not_part_of_its_url() {
     );
     assert_eq!(
         links_after(4, width, &[&page, &search, &more]),
+        [link(first, &whole), link("/more", &whole)]
+    );
+}
+
+#[test]
+fn a_shell_prompt_after_a_pager_exits_is_not_part_of_the_url_above() {
+    let first = "https://a.com/end";
+    let width = first.len();
+    let visible = [link(first, first)];
+    let page = format!("1\r\n2\r\n3\r\n:\x1b[K\r\x1b[K{first} \x08:\x1b[K");
+    let bash = "\x1b[?2004huser@h:~$ ".to_owned();
+    let zsh = format!(
+        "\x1b[7m%\x1b[27m{}\r \r\r\x1b[0m\x1b[Juser@h% \x1b[K\x1b[?2004h",
+        " ".repeat(width - 1)
+    );
+    // The shell can also draw its prompt again in the way less takes its own away.
+    let redrawn = "user@h:~$ l\r\x1b[Kuser@h:~$ ".to_owned();
+    let command = "ls\x1b[?2004l\r\r\nfile\r\n";
+    for prompt in [&bash, &zsh, &redrawn] {
+        for keypad in ["\x1b[?1l\x1b>", "\x1b[?1l", "\x1b>"] {
+            let exit = format!("\r\x1b[K{keypad}");
+            let steps = [page.as_str(), &exit, prompt, command];
+            for shown in 1..=steps.len() {
+                let steps = &steps[..shown];
+                assert_eq!(links_after(4, width, steps), visible, "{steps:?}");
+            }
+            // The prompt is a line of its own, so another width does not join it either.
+            for cols in [width - 2, width + 3, width * 3] {
+                let mut grid = create_grid_with_size_and_raw(4, width, b"");
+                for step in &steps[..3] {
+                    feed_bytes(&mut grid, step.as_bytes());
+                    shown_links(&mut grid);
+                }
+                grid.change_size(4, cols);
+                let links = shown_links(&mut grid);
+                let text: String = links.iter().map(|(text, _)| text.as_str()).collect();
+                assert_eq!(text, first, "{steps:?} at {cols}");
+                assert!(links.iter().all(|(_, uri)| uri == first), "{links:?}");
+            }
+        }
+    }
+    // The rest of the URL is still joined if it was printed before the program left the mode.
+    let whole = format!("{first}/more");
+    assert_eq!(
+        links_after(4, width, &[&page, "\r\x1b[K/more\x1b[?1l\x1b>\r\n"]),
         [link(first, &whole), link("/more", &whole)]
     );
 }
@@ -1134,6 +1231,8 @@ fn incremental_renders_link_the_text_on_screen(tc: hegel::TestCase) {
             "\x1b[X",
             "\x1bM",
             " \x08",
+            "\r\x1b[K",
+            "\x1b[?1l",
             "\x1b[2;3r",
             "\x1b[r",
             "\x1b]8;;https://set.example\x1b\\set\x1b]8;;\x1b\\",
