@@ -402,7 +402,7 @@ impl Spaces {
 enum End {
     /// The names, or the hint or indicator, as far as they fit in the strip's own text rows. Over
     /// several rows they can be `stacked` in two lines. If not, the session name is left out there,
-    /// and so is the indicator: on one line it is wider still.
+    /// and so is the indicator, even one of a single line: keys beside the layout are wider still.
     Own {
         stacked: bool,
     },
@@ -1012,10 +1012,10 @@ impl TabBar {
             };
             Some(vec![self.tab_row(0, height, cols, gap, ends)?])
         };
-        // What has only one line cannot give way.
+        // In a single row nothing gives way here, and the scroll position never does. A swap layout
+        // without keys does, although it has only one line.
         let names = height > 1 && !self.session_label().is_empty();
-        let swap = self.indicator(height, Status::Indicator);
-        let swap = swap.is_some_and(|block| block.lines.len() > 1);
+        let swap = height > 1 && self.swap_layout_name(self.scroll).is_some();
         let stacked = [(true, true), (true, false), (false, true), (false, false)]
             .into_iter()
             .filter(|stacked| (stacked.0 || names) && (stacked.1 || swap));
@@ -2153,14 +2153,7 @@ impl TabBar {
         let scroll = self.scroll.filter(|_| !steady);
         let tab = &self.tabs[self.active];
         let dim = dimmed(&self.mode);
-        let layout = tab
-            .active_swap_layout_name
-            .as_ref()
-            .filter(|_| !self.hide_swap_layout)
-            .map(|name| strip_control_characters(name).to_uppercase())
-            // The default layout does not hide the scroll position.
-            .filter(|name| scroll.is_none() || name != "BASE");
-        if let Some(name) = layout {
+        if let Some(name) = self.swap_layout_name(scroll) {
             let keys = if steady {
                 self.steady_swap_keys()
             } else {
@@ -2196,6 +2189,17 @@ impl TabBar {
             self.background(),
         );
         Some(position.into())
+    }
+
+    /// The active tab's swap layout, unless this scroll position is shown instead.
+    fn swap_layout_name(&self, scroll: Option<(usize, usize)>) -> Option<String> {
+        self.tabs[self.active]
+            .active_swap_layout_name
+            .as_ref()
+            .filter(|_| !self.hide_swap_layout)
+            .map(|name| strip_control_characters(name).to_uppercase())
+            // The default layout does not hide the scroll position.
+            .filter(|name| scroll.is_none() || name != "BASE")
     }
 
     /// The keys that change the swap layout in an input mode.

@@ -2739,35 +2739,48 @@ fn cutout_rows_leave_out_a_swap_layout_that_hides_tabs() {
     columns_of(&rows[1], "(yz)");
 }
 
-/// On one line it is wider than on two, so it must not come back there.
+/// On one line it is wider than on two, so it must not come back there. In Locked mode it has no keys
+/// and only one line, and gives way too.
 #[test]
 fn cutout_swap_layout_hides_no_tabs_that_fit_without_it() {
-    let (mut kept, mut left_out) = (0, 0);
-    for columns in 50..=120 {
-        for height in 2..=5 {
-            let gap = columns * 2 / 5;
-            let info = tall_cutout(gap, gap + 12, height);
-            let mut bar = bar_with_ends("a-hostname", "yz", "vertical", &info);
-            let mut tabs = named_tabs(&["tests", "zsh", "server", "logs"], "vertical");
-            bar.tabs(&tabs);
-            let rows = bar.render(height, columns);
-            let whole = shows_all(&bar, &rows, tabs.len());
-            let text = rows.concat();
-            let (session, layout) = (text.contains("(yz)"), text.contains("VERTICAL"));
-            tabs[0].active_swap_layout_name = None;
-            bar.tabs(&tabs);
-            let without = bar.render(height, columns);
-            let fits = shows_all(&bar, &without, tabs.len());
-            assert!(whole || !fits, "{columns}: {rows:?} {without:?}");
-            // The session name does not go in its place.
-            if fits && without.concat().contains("(yz)") {
-                assert!(session, "{columns}: {rows:?} {without:?}");
-                kept += usize::from(layout);
-                left_out += usize::from(!layout);
+    for (mode, layout_name) in [
+        (InputMode::Normal, "vertical"),
+        (InputMode::Locked, "vertical"),
+        (InputMode::Locked, "base"),
+    ] {
+        let (mut kept, mut left_out, mut hidden) = (0, 0, 0);
+        for columns in 50..=120 {
+            for height in 2..=5 {
+                let gap = columns * 2 / 5;
+                let mut info = tall_cutout(gap, gap + 12, height);
+                info.mode = mode;
+                let mut bar = bar_with_ends("a-hostname", "yz", layout_name, &info);
+                let mut tabs = named_tabs(&["tests", "zsh", "server", "logs"], layout_name);
+                bar.tabs(&tabs);
+                let rows = bar.render(height, columns);
+                let whole = shows_all(&bar, &rows, tabs.len());
+                let text = rows.concat();
+                assert!(mode == InputMode::Normal || !text.contains("Alt"));
+                let session = text.contains("(yz)");
+                let layout = text.contains(&layout_name.to_uppercase());
+                tabs[0].active_swap_layout_name = None;
+                bar.tabs(&tabs);
+                let without = bar.render(height, columns);
+                let fits = shows_all(&bar, &without, tabs.len());
+                let context = format!("{mode:?}, {columns}: {rows:?} {without:?}");
+                assert!(whole || !fits, "{context}");
+                // The session name does not go in its place.
+                if fits && without.concat().contains("(yz)") {
+                    assert!(session, "{context}");
+                    kept += usize::from(layout);
+                    left_out += usize::from(!layout);
+                }
+                // It stays if some tabs are hidden without it too.
+                hidden += usize::from(!fits && layout);
             }
         }
+        assert!(kept > 0 && left_out > 0 && hidden > 0, "{mode:?}");
     }
-    assert!(kept > 0 && left_out > 0);
 }
 
 #[test]
