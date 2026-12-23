@@ -1516,6 +1516,7 @@ placeholder. `predictive_echo` controls this too. The first letters still appear
 - for text typed before the composer appeared, or before the host confirmed the Enter that emptied it. The
   confirmation comes about 250 ms and a round trip after Enter, and later while the program's output fills a slow link;
 - shortly after the pointer moved;
+- for the first message after Codex starts, because its start screen animates the empty composer until the first key;
 - after any other key, click, drag or scroll, and after text that the program has not shown yet. The first letters
   of the next message then wait for one echo in that pane. Messages after it are drawn from the first letter
   again. Enter, Shift+Enter, Backspace and pasting are not such keys, but a paste has to show up first.
