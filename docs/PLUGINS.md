@@ -662,6 +662,10 @@ yinz plugins call yinz.host '{"GetPaneInfo":{"Terminal":1}}'
 yinz plugins call yinz.host '{"RenameTerminalPane":[1,"build"]}'
 ```
 
+Start it by the alias `host-command`, which sets `shared true`. The bare location
+`yinz:host-command` does not, so that instance cannot register `yinz.host`: the start succeeds,
+but the instance logs the reason and stops, and calls report `not_found`. Start the alias then.
+
 The payload is one `PluginCommand` as JSON, and the output is the bare JSON reply. The schema
 is the source for both shapes: print it with `yinz plugins docs schema` and look up
 `PluginCommand` for commands and `CommandReplies` for replies.
@@ -684,6 +688,7 @@ is the source for both shapes: print it with `yinz plugins docs schema` and look
 | Registrations, such as providers, default keybindings, highlights, close guards and data watches | `host-command` would own them. |
 | Commands that answer by a later event, such as `RunCommand`, `WebRequest`, `ListClients` and `CallCommand` | The call has ended by then. Use the shell or the matching `yinz` command. |
 | `RunAction` | Its result also arrives by event. `yinz action` runs actions from the CLI. |
+| `ExecCmd` | It reports success even if nothing runs. Use the shell. |
 | Commands that open a pane near or in place of the plugin | `host-command` has no pane. |
 | `GrantPluginPermissions` | The user answers permission prompts. |
 

@@ -100,6 +100,30 @@ fn refuse(message: PipeMessage) -> (Option<String>, String) {
 }
 
 #[test]
+fn host_command_stops_when_it_cannot_register() {
+    let mut test = Harness::start(HostCommand, parent()).unwrap();
+    test.expect_refused(
+        PluginCommand::SetCommands(vec![CommandInfo {
+            name: COMMAND.into(),
+            description: DESCRIPTION.into(),
+        }]),
+        "not shared",
+    )
+    .unwrap();
+    test.expect(PluginCommand::CloseSelf, TypedReply::Unit(()))
+        .unwrap();
+    let loaded = test.load(actor(), BTreeMap::new(), false).unwrap();
+    test.verify().unwrap();
+    let Port::Text(log) = loaded.diagnostics else {
+        panic!("expected diagnostic text")
+    };
+    assert_eq!(
+        log,
+        "cannot register yinz.host, so this instance stops: not shared\n"
+    );
+}
+
+#[test]
 fn host_command_returns_the_hosts_reply_unchanged() {
     // Bytes in the compact form must reach the host as they were written.
     let compact = json!({"WriteToPaneId": [{"$yinz-bytes": "aGk="}, {"Terminal": 1}]});
@@ -169,6 +193,10 @@ fn host_command_refuses_with_distinct_reasons_and_runs_nothing() {
         (
             from_cli(r#"{"RunAction":["ToggleFloatingPanes",{}]}"#),
             "does not run RunAction: its result arrives in a later event. Use `yinz action`",
+        ),
+        (
+            from_cli(r#"{"ExecCmd":["touch","file"]}"#),
+            "does not run ExecCmd: it reports success even if nothing runs. Use the shell",
         ),
         (
             message(plugin(), allowed, Some(CALL)),
@@ -262,6 +290,8 @@ fn host_command_refuses_exactly_these_commands() {
         ChangeHostFolder,
         RunAction,
         SetContextMenu,
+        // Reports success without running.
+        ExecCmd,
         // Opened near or in place of the plugin.
         OpenFileNearPlugin,
         OpenFileFloatingNearPlugin,

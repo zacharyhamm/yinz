@@ -935,6 +935,41 @@ fn host_command_runs_from_the_cli() {
     yinz.quit();
 }
 
+/// The bare location starts an unshared instance, which cannot register a command. It must stop
+/// by itself, or the documented start would select it again.
+#[test]
+fn host_command_started_by_location_stops_and_leaves_the_alias_usable() {
+    let mut yinz = bare_session("", "layout { pane; }");
+    let session = yinz.session_name().to_owned();
+    let output = plugins_cli(&session, &["start", "yinz:host-command"]);
+    assert!(output.status.success(), "{output:?}");
+    wait_for_plugins(&yinz, "the unshared instance to stop", |list| {
+        list.iter()
+            .all(|status| status.location != "yinz:host-command")
+    });
+    let log = plugins_cli(&session, &["log", "yinz:host-command"]);
+    assert!(log.status.success(), "{log:?}");
+    let log = String::from_utf8(log.stdout).unwrap();
+    assert!(
+        log.contains("cannot register yinz.host, so this instance stops: ")
+            && log.contains("require shared true"),
+        "{log}"
+    );
+
+    start_host_command(&yinz);
+    assert_eq!(
+        call_reply(&session, &["yinz.host", "\"SaveSession\""]),
+        "true\n"
+    );
+    let exec = r#"{"ExecCmd":["true"]}"#;
+    let refused = call_error(&session, &["yinz.host", exec]);
+    assert!(
+        refused.starts_with("Error: failed: yinz.host does not run ExecCmd: "),
+        "{refused}"
+    );
+    yinz.quit();
+}
+
 /// A save waits for the PTY thread, which the test holds. This cannot show that the call had
 /// reached the host when the list ran. The plugin host's
 /// `host_command_in_flight_leaves_the_list_free_and_ends_as_stopped` does.

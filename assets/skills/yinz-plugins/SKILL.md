@@ -88,10 +88,11 @@ yinz --session main plugins start host-command
 yinz --session main plugins call yinz.host '{"GetPaneInfo":{"Terminal":1}}'
 ```
 
-`yinz plugins docs schema` has the command and reply shapes. Name panes and tabs by ID, since
-other commands act for the client that last pressed a key. `null` means that the command was
-accepted, not that it took effect. Commands that need no permission, or that answer by a later
-event, are refused with the reason.
+Start it by this alias. An instance started as `yinz:host-command` is not shared, so it cannot
+register `yinz.host` and stops. `yinz plugins docs schema` has the command and reply shapes.
+Name panes and tabs by ID, since other commands act for the client that last pressed a key.
+`null` means that the command was accepted, not that it took effect. `ExecCmd`, and commands
+that need no permission or that answer by a later event, are refused with the reason.
 
 A plugin calls another plugin's command with `CallCommand`. It needs the
 `MessageAndLaunchOtherPlugins` permission and a `CustomMessage` subscription. The result

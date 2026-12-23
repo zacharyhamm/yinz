@@ -28,8 +28,17 @@ impl Plugin for HostCommand {
             name: COMMAND.into(),
             description: DESCRIPTION.into(),
         }];
-        if let Err(error) = host.command(PluginCommand::SetCommands(commands)) {
-            host.log(&error.to_string());
+        let Err(error) = host.command(PluginCommand::SetCommands(commands)) else {
+            return;
+        };
+        host.log(&format!(
+            "cannot register {COMMAND}, so this instance stops: {}",
+            error.into_user()
+        ));
+        // Started by its bare location, it is not shared and can never serve a call. If it kept
+        // running, `yinz plugins start host-command` would select it instead of the alias.
+        if let Err(error) = host.command(PluginCommand::CloseSelf) {
+            host.log(&format!("cannot stop: {error}"));
         }
     }
 
@@ -121,7 +130,8 @@ fn reply(call: String, result: Result<String, String>, host: &mut Host<'_>) {
 /// Why `kind` cannot run here, or `None` if it can.
 ///
 /// A new command that needs a permission is allowed unless it is listed below. List it if it
-/// registers something for this plugin, or answers with a later event.
+/// registers something for this plugin, answers with a later event, or can report success
+/// without running.
 fn refusal(kind: CommandType) -> Option<&'static str> {
     match command_permission(kind) {
         None => return Some("it needs no permission and concerns only the plugin that sends it"),
@@ -149,6 +159,8 @@ fn refusal(kind: CommandType) -> Option<&'static str> {
         CommandType::RunCommand | CommandType::WebRequest | CommandType::CancelWebRequest => {
             "its result arrives in a later event. Use the shell instead"
         },
+        // Without `_allow_exec_host_cmd` the host skips it and still reports success.
+        CommandType::ExecCmd => "it reports success even if nothing runs. Use the shell instead",
         CommandType::ListClients => {
             "its result arrives in a later event. Use `yinz action list-clients` instead"
         },
