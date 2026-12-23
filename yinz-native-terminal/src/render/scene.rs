@@ -231,7 +231,8 @@ pub(crate) struct RecoveryNotice {
     pub(crate) compact_progress: String,
     pub(crate) cancel_armed: bool,
     pub(crate) retry_available: bool,
-    /// Whether a [`ContactNotice`] had promised to send input that this loss dropped.
+    /// Whether this loss dropped input that a [`ContactNotice`] had promised to send, or that was
+    /// drawn as predicted text.
     pub(crate) typing_lost: bool,
 }
 

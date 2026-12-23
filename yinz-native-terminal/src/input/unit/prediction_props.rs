@@ -97,6 +97,8 @@ struct Session {
     texts: Vec<Vec<char>>,
     handled: usize,
     echoed: usize,
+    /// `echoed` at the last frame with a cursor.
+    shown: usize,
     /// What happened, printed when a test fails.
     log: Vec<String>,
 }
@@ -123,6 +125,7 @@ impl Session {
             texts: vec![Vec::new()],
             handled: 0,
             echoed: 0,
+            shown: 0,
             log: Vec::new(),
         };
         session.frame();
@@ -247,6 +250,9 @@ impl Session {
             self.handled,
             self.predictor.prediction().map(|it| (it.cover, it.text)),
         ));
+        if shown.cursor.is_some() {
+            self.shown = self.echoed;
+        }
         shown.cursor.is_some()
     }
 
@@ -416,6 +422,25 @@ fn check_drawn(session: &Session, shown: &[char]) {
         return;
     };
     let typed = session.typed();
+    let predictor = &session.predictor;
+    let covers_deleted = predictor.run_prediction().is_none()
+        && predictor
+            .kept
+            .as_ref()
+            .is_some_and(|kept| kept.run.is_deleted());
+    if covers_deleted {
+        // It waits for the program to delete the cells, also if some letters were typed again.
+        let texts = &session.texts[session.shown..];
+        let left = texts.iter().map(|text| common_prefix(shown, text)).min();
+        let deleted = shown.len() - left.expect("a text");
+        assert_eq!(prediction.text, "");
+        assert!(
+            prediction.cover <= deleted,
+            "covered {} cells where {deleted} were deleted",
+            prediction.cover
+        );
+        return;
+    }
     let kept = common_prefix(shown, typed);
     let rest: String = typed[kept..].iter().collect();
     assert_eq!(prediction.cover, shown.len() - kept);

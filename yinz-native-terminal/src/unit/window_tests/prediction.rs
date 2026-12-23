@@ -295,6 +295,107 @@ fn backspace_covers_shown_cells() {
     assert_eq!(remote.refresh(), [0]);
 }
 
+/// `sl` was meant to be `ls`.
+#[test]
+fn a_deleted_word_does_not_come_back() {
+    let mut remote = Remote::at_prompt(Some(true));
+    for (count, line) in ["$ s", "$ sl"].into_iter().enumerate() {
+        remote.key(line.chars().last().unwrap());
+        remote.line(line, count as u64 + 1);
+    }
+    remote.refresh();
+    remote.named(NamedKey::Backspace);
+    remote.draws(0, "$ s");
+    remote.named(NamedKey::Backspace);
+    remote.draws(0, "$");
+    assert_eq!(remote.refresh(), [0]);
+    let shown = remote.app.shown_preedit().unwrap();
+    let context = remote.app.drawn_context(&remote.app.state, Some(&shown));
+    assert_eq!(context.cursor_trail_state().0.col, 2);
+    // One too many, and the replacement, which waits for its echo.
+    remote.named(NamedKey::Backspace);
+    remote.draws(0, "$");
+    remote.type_text("ls");
+    remote.draws(0, "$");
+    // The program deletes the word, with the cursor behind the prompt.
+    let mut builder = remote.build();
+    builder.push_row(0, 0, &cells("$   ", |_| {}));
+    builder.set_cursor(CursorState {
+        x: 2,
+        y: 0,
+        visible: true,
+        ..Default::default()
+    });
+    remote.apply(builder, 4);
+    remote.draws(0, "$");
+    assert_eq!(remote.app.shown_preedit(), None);
+    remote.line("$ ls", 7);
+    remote.draws(0, "$ ls");
+    assert_eq!(remote.app.shown_preedit(), None);
+}
+
+/// Nothing tells an SSH window that its link went silent, so the text itself must.
+#[test]
+fn text_without_an_answer_is_underlined_and_its_loss_is_reported() {
+    for typed in ["bcdef", ""] {
+        let mut remote = Remote::new(Some(true));
+        remote.latency = MEDIUM;
+        remote.line("$ ", 0);
+        remote.key('a');
+        remote.line("$ a", 1);
+        let before = Instant::now();
+        remote.type_text(typed);
+        let after = Instant::now();
+        remote.refresh();
+        remote.app.recovery = Some(Recovery::new(
+            "host".into(),
+            Replacements::default().reattach(),
+        ));
+        if !typed.is_empty() {
+            assert_eq!(
+                drawn_cell(&remote.app, 0, 3).underline_style(),
+                UNDERLINE_NONE
+            );
+            let limit = Duration::from_secs(3);
+            let at = remote.app.prediction_overdue_at().unwrap();
+            assert!((before + limit..=after + limit).contains(&at));
+            remote.app.pacer.drawn(before);
+            // The window sleeps until then, and draws again without a frame.
+            remote
+                .app
+                .schedule_due_redraws(at - Duration::from_millis(1));
+            assert_eq!(remote.app.pacer.decide(at), Decision::Idle);
+            let recovery = remote.app.recovery.take();
+            assert_eq!(
+                remote
+                    .app
+                    .next_wake(at - Duration::from_millis(1), Decision::Idle),
+                Some(at)
+            );
+            remote.app.recovery = recovery;
+            remote.app.schedule_due_redraws(at);
+            assert_ne!(remote.app.pacer.decide(at), Decision::Idle);
+            assert_eq!(remote.app.prediction_overdue_at(), None);
+            remote.draws(0, "$ abcdef");
+            assert_eq!(remote.refresh(), [0]);
+            for column in 3..8 {
+                let drawn = drawn_cell(&remote.app, 0, column);
+                assert_eq!(drawn.underline_style(), UNDERLINE_DOTTED);
+            }
+        }
+
+        remote.app.lose_connection("lost".into(), Instant::now());
+        remote.draws(0, "$ a");
+        let notice = remote.app.recovery_overlay(Instant::now()).unwrap();
+        let text = notice.text(100, 12);
+        assert_eq!(
+            text.contains("Any unsent typing was lost."),
+            !typed.is_empty(),
+            "{text}"
+        );
+    }
+}
+
 /// How the cell at (`row`, `col`) is drawn.
 fn drawn_cell(app: &App, row: usize, col: usize) -> WireCell {
     let shown = app.shown_preedit().expect("text at the cursor");

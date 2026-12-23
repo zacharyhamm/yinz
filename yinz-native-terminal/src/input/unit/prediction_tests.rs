@@ -230,19 +230,106 @@ fn backspace_removes_a_pending_character_and_then_covers_shown_ones() {
 }
 
 #[test]
-fn deleting_everything_hides_until_the_next_echo() {
+fn deleting_everything_covers_it_until_the_program_does() {
     let mut window = Window::echoed(40, "ab");
-    window.erase(2);
-    window.draws_nothing();
+    window.erase(1);
+    window.draws(1, "");
+    window.erase(1);
+    window.draws(2, "");
+    // What is typed next waits for its own echo.
     window.type_text("cd");
-    window.draws_nothing();
+    window.draws(2, "");
+    // Another frame from before the deletion, then its first half.
+    window.line("$ ab", Some(2));
+    window.draws(2, "");
+    window.line("$ a", Some(3));
+    window.draws(1, "");
     window.line("$ ", Some(4));
     window.draws_nothing();
     window.line("$ c", Some(5));
     window.draws(0, "d");
     // One more Backspace than there is text.
     window.erase(3);
+    window.draws(1, "");
     window.press('e');
+    window.draws(1, "");
+    window.line("$", Some(window.sent - 1));
+    window.draws_nothing();
+}
+
+/// The letters were never echoed, so there is nothing to cover.
+#[test]
+fn deleting_text_that_was_never_echoed_draws_nothing() {
+    let mut window = Window::at(40, "$ ");
+    window.type_text("ab");
+    window.erase(3);
+    window.draws_nothing();
+    window.type_text("c");
+    window.draws_nothing();
+}
+
+/// The count can come after the echo, so a frame with the same letters typed again looks like one
+/// from before the deletion.
+#[test]
+fn text_typed_again_after_deleting_it_is_not_covered() {
+    let deleted = || {
+        let mut window = Window::echoed(40, "sl");
+        window.erase(2);
+        window.draws(2, "");
+        window
+    };
+    let mut window = deleted();
+    window.type_text("sl");
+    window.draws(2, "");
+    window.line("$ sl", Some(2));
+    window.draws_nothing();
+
+    // The first letter differs, but the same word stands behind it.
+    let mut window = deleted();
+    window.type_text("a sl");
+    window.draws(2, "");
+    window.line("$ a sl", Some(2));
+    window.draws_nothing();
+
+    // Backspace went on into the text before it, which was typed again too.
+    let mut window = Window::echoed(40, "xs");
+    window.key(BareKey::End);
+    window.press('l');
+    window.line("$ xsl", Some(4));
+    window.erase(1);
+    window.draws(1, "");
+    window.erase(1);
+    window.draws(1, "");
+    window.type_text("sl");
+    window.draws(1, "");
+    window.line("$ xsl", Some(4));
+    window.draws_nothing();
+}
+
+/// Backspace can go on into the text from before the break, which can look the same.
+#[test]
+fn a_word_before_the_deleted_one_is_not_covered() {
+    let mut window = Window::echoed(40, "-");
+    window.screen(&["ab "], (0, 3), Some(1));
+    window.key(BareKey::End);
+    window.type_text("ab");
+    window.line("ab ab", Some(4));
+    window.press('c');
+    window.erase(3);
+    window.draws(2, "");
+    window.erase(1);
+    window.draws(2, "");
+    window.line("ab", Some(4));
+    window.draws_nothing();
+}
+
+#[test]
+fn a_break_that_can_move_the_cursor_ends_the_cover_of_deleted_text() {
+    let mut window = Window::echoed(40, "ab");
+    window.erase(2);
+    window.key(BareKey::Enter);
+    window.draws(2, "");
+    window.key(BareKey::Left);
     window.draws_nothing();
 }
 
@@ -437,6 +524,59 @@ fn a_kept_deletion_ends_once_text_is_typed_after_it() {
         window.line("$ ab", Some(window.sent));
         window.draws_nothing();
     }
+}
+
+// Text without an answer.
+
+#[test]
+fn text_without_an_answer_is_underlined_after_a_while() {
+    let underline = |window: &Window| window.predictor.prediction().map(|it| it.underline);
+    for after_enter in [false, true] {
+        let mut window = Window::echoed(40, "a");
+        window.predictor.speed.latency = Some(Duration::from_millis(90));
+        window.predictor.speed.underline = false;
+        assert_eq!(window.predictor.overdue_at(), None);
+        window.press('b');
+        let overdue = window.now + UNANSWERED;
+        window.now += Duration::from_secs(1);
+        window.press('c');
+        if after_enter {
+            window.key(BareKey::Enter);
+        }
+        // The oldest input counts, so typing on does not put it off.
+        assert_eq!(window.predictor.overdue_at(), Some(overdue));
+        window
+            .predictor
+            .check_overdue(overdue - Duration::from_millis(1));
+        assert_eq!(underline(&window), Some(false));
+        window.predictor.check_overdue(overdue);
+        assert_eq!(underline(&window), Some(true));
+        assert_eq!(window.predictor.overdue_at(), None);
+
+        // An answer to the oldest input ends it, although the stall counts as latency once.
+        window.now = overdue - STEP;
+        window.line("$ ab", Some(2));
+        assert_eq!(underline(&window), Some(false));
+        assert_eq!(
+            window.predictor.overdue_at(),
+            Some(overdue + Duration::from_secs(1))
+        );
+    }
+}
+
+#[test]
+fn typing_on_a_silent_link_is_underlined_without_a_check() {
+    let mut window = Window::echoed(40, "a");
+    window.predictor.speed.underline = false;
+    window.press('b');
+    window.now += UNANSWERED;
+    window.press('c');
+    let prediction = window.predictor.prediction().expect("a prediction");
+    assert!(prediction.underline);
+    // What follows a break has not waited.
+    window.key(BareKey::End);
+    window.press('d');
+    assert!(!window.predictor.overdue);
 }
 
 // Matching: wraps, moving rows, ambiguity.

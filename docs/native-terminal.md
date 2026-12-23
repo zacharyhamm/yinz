@@ -1457,6 +1457,15 @@ SSH and QUIC. On links with a round trip above about 160 ms, the letters have a 
 host's echo replaces them. The session receives the same input either way, and selecting, copying and recording
 use only what the session has shown.
 
+If you delete a whole word that the session has shown, its letters stay hidden until the session deletes them
+too. What you type in its place appears at the speed of the link until the program has echoed a letter of it.
+
+Drawn text is not yet confirmed by the host, even without an underline. After 3 seconds without an
+answer, it gets the dotted underline on any link, so underlined text that stays is a sign that the connection may be
+gone. SSH takes about 60 seconds to notice that. If the connection is lost, the text drawn early disappears
+and the session may never have received it. The reconnecting overlay then says `Any unsent typing was lost.` if it
+has room. Check the line after the window reconnects.
+
 The setting is read only on the machine the window runs on. It has no effect on a local session, on
 `yinz attach`, or on a window opened with `--record` or `--duration-secs`.
 

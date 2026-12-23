@@ -30,6 +30,15 @@
 //! `kept` holds a copy of the run that ended. It follows later frames but receives no input, so
 //! nothing typed after the break is ever added to it. Input that can delete or move the text ends
 //! it at once, and every other break hides the text as well.
+//!
+//! Deleting everything typed is a break too. If echoed letters are still on the screen then, `kept`
+//! holds a copy that only covers them, so that they do not come back until the program deletes them.
+//! More text or another Backspace does not end that copy, see [`Kept`].
+//!
+//! # Text without an answer
+//!
+//! On a link that went silent, text drawn like the program's own would look accepted. Once the
+//! oldest input behind a prediction is [`UNANSWERED`] old, the text is underlined at any speed.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -55,6 +64,9 @@ const MAX_SAMPLE: Duration = Duration::from_millis(
     SMOOTHING as u64 * SHOW_ABOVE.as_millis() as u64
         - (SMOOTHING as u64 - 1) * HIDE_AT.as_millis() as u64,
 );
+/// Input this old that the program has not shown marks its prediction as unconfirmed. The window's
+/// notice about a silent tunnel takes as long.
+const UNANSWERED: Duration = Duration::from_secs(3);
 /// Programs wrap words, and swallow the space before them, within this many columns of the
 /// right edge.
 const WRAP_MARGIN: usize = 4;
@@ -112,8 +124,67 @@ pub struct Predictor {
     /// Characters that arrived through the latest uninterrupted echoes of this run.
     arrived: Vec<char>,
     speed: Speed,
-    /// The run that the last Enter or pointer message ended, while its text is still drawn.
-    kept: Option<Box<Predictor>>,
+    /// The oldest pending edit has waited for [`UNANSWERED`].
+    overdue: bool,
+    /// The run that the last Enter, pointer message or complete deletion ended, while its
+    /// prediction is still drawn.
+    kept: Option<Box<Kept>>,
+}
+
+/// A copy of a run that ended. It receives no input.
+///
+/// If everything in the run was deleted, the copy covers what the program still shows of it. The
+/// text typed next can stand in the same cells, and a frame with it must not be taken for one from
+/// before the deletion. The server's count cannot tell, because it can come after the echo. The
+/// copy therefore follows frames only on the cells where the run stood, and only while the next
+/// text begins with another letter than the run did.
+#[derive(Debug, Clone)]
+struct Kept {
+    run: Predictor,
+    /// Something was typed or deleted after the run was deleted.
+    pinned: bool,
+    /// Backspace also deleted text from before the run, so later text can start left of it.
+    deleted_before: bool,
+    /// Later text can look like the run, so the next frame ends the copy.
+    confusable: bool,
+}
+
+impl Kept {
+    /// Whether the copy stays after `change`. `starts` tells that no text was typed since the
+    /// last break.
+    fn outlasts(&mut self, change: Change, starts: bool) -> bool {
+        if !self.run.is_deleted() {
+            // Typing a letter again that the copy is about to delete makes the final text look
+            // like one that the copy takes for unfinished.
+            let deletes = |edit: &Edit| edit.change == Change::Erase;
+            return change != Change::Erase && !self.run.pending.iter().any(deletes);
+        }
+        self.pinned = true;
+        match change {
+            Change::Erase => self.deleted_before |= starts,
+            Change::Type(typed) => {
+                let same_start = starts && self.run.base.first() == Some(&typed);
+                self.confusable |= self.deleted_before || same_start;
+            },
+        }
+        true
+    }
+
+    /// Whether the copy stays after a frame.
+    fn follow(
+        &mut self,
+        screen: &ScreenBuffer,
+        columns: Range<usize>,
+        handled: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        if self.confusable {
+            return false;
+        }
+        let place = self.run.place();
+        self.run.run_frame(screen, columns, handled, now);
+        self.run.run_prediction().is_some() && (!self.pinned || self.run.place() == place)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -141,7 +212,7 @@ impl Change {
 }
 
 /// The typed text from `index` on starts at `column` of the cursor's row.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Anchor {
     column: usize,
     index: usize,
@@ -158,18 +229,16 @@ impl Predictor {
                 self.sent += 1;
                 match change(key) {
                     Some(change) => {
-                        // Typing a letter again that the copy is about to delete makes the final
-                        // text look like one that the copy takes for unfinished.
-                        let ends_kept = |kept: &Predictor| {
-                            change == Change::Erase
-                                || kept.pending.iter().any(|edit| edit.change == Change::Erase)
-                        };
-                        self.kept.take_if(|kept| ends_kept(kept));
+                        let starts = self.is_deleted();
+                        self.kept.take_if(|kept| !kept.outlasts(change, starts));
                         self.pending.push_back(Edit {
                             number: self.sent,
                             change,
                             at: now,
                         });
+                        if self.is_deleted() {
+                            self.keep_drawn();
+                        }
                         self.restart_after_empty();
                     },
                     None => {
@@ -197,6 +266,7 @@ impl Predictor {
             },
             _ => {},
         }
+        self.check_overdue(now);
     }
 
     /// Compare a frame that was just applied with the typed text.
@@ -214,23 +284,61 @@ impl Predictor {
         if self.proven || !screen.cursor_is_visible() {
             self.kept = None;
         }
-        self.kept.take_if(|kept| {
-            kept.run_frame(screen, columns, handled, now);
-            kept.run_prediction().is_none()
-        });
+        self.kept
+            .take_if(|kept| !kept.follow(screen, columns, handled, now));
+        self.check_overdue(now);
+    }
+
+    /// Note whether the text has waited too long for an answer. Input and frames do this too, so
+    /// it is only needed at [`Self::overdue_at`].
+    pub fn check_overdue(&mut self, now: Instant) {
+        let oldest = self.pending.front();
+        self.overdue =
+            oldest.is_some_and(|edit| now.saturating_duration_since(edit.at) >= UNANSWERED);
+        if let Some(kept) = &mut self.kept {
+            kept.run.check_overdue(now);
+        }
     }
 
     /// What to draw over the last frame, if anything.
     pub fn prediction(&self) -> Option<Prediction> {
         self.run_prediction()
-            .or_else(|| self.kept.as_ref()?.run_prediction())
+            .or_else(|| self.kept.as_ref()?.run.run_prediction())
     }
 
-    /// Before a break that leaves the text as it is: keep what is drawn. An older copy stays.
+    /// When the prediction becomes underlined because nothing answered it, unless it already is.
+    pub fn overdue_at(&self) -> Option<Instant> {
+        let drawn = if self.run_prediction().is_some() {
+            self
+        } else {
+            let kept = &self.kept.as_ref()?.run;
+            kept.run_prediction().map(|_| kept)?
+        };
+        let oldest = drawn.pending.front().filter(|_| !drawn.overdue)?;
+        Some(oldest.at + UNANSWERED)
+    }
+
+    /// Before a break: keep what is drawn. An older copy stays.
     fn keep_drawn(&mut self) {
         if self.kept.is_none() && self.run_prediction().is_some() {
-            self.kept = Some(Box::new(self.clone()));
+            self.kept = Some(Box::new(Kept {
+                run: self.clone(),
+                pinned: false,
+                deleted_before: false,
+                confusable: false,
+            }));
         }
+    }
+
+    /// Nothing typed since the last break is left.
+    fn is_deleted(&self) -> bool {
+        self.final_text().is_empty()
+    }
+
+    /// Where the text stands on the screen.
+    fn place(&self) -> Option<(usize, usize, Anchor)> {
+        let view = self.view.as_ref()?;
+        Some((view.row, view.left, self.anchor?))
     }
 
     /// [`Self::frame`] for the current run alone.
@@ -306,7 +414,7 @@ impl Predictor {
             cover,
             text,
             cursor_column: view.left + cursor,
-            underline: self.speed.underline,
+            underline: self.speed.underline || self.overdue,
         })
     }
 

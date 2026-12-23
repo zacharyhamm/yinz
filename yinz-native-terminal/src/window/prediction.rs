@@ -96,6 +96,38 @@ impl App {
             .frame(screen, columns, handled, received_at);
     }
 
+    /// The active connection's prediction, whether or not the window can draw it now.
+    fn with_predictor<T>(&self, with: impl FnOnce(&mut Predictor) -> Option<T>) -> Option<T> {
+        let mut active = self.prediction.borrow_mut();
+        let active = active
+            .as_mut()
+            .filter(|active| active.connection == self.connection_id)?;
+        with(&mut active.predictor)
+    }
+
+    /// When drawn text must be marked as unconfirmed. No frame announces that a link went silent.
+    pub(super) fn prediction_overdue_at(&self) -> Option<Instant> {
+        self.with_predictor(|predictor| predictor.overdue_at())
+    }
+
+    /// Mark drawn text that has had no answer for too long. Returns whether that needs a draw.
+    pub(super) fn mark_overdue_prediction(&self, now: Instant) -> bool {
+        let due = self.prediction_overdue_at().is_some_and(|at| at <= now);
+        if due {
+            self.with_predictor(|predictor| {
+                predictor.check_overdue(now);
+                Some(())
+            });
+        }
+        due
+    }
+
+    /// Whether the window has drawn input that the session has not answered. A loss drops it.
+    pub(super) fn has_prediction(&self) -> bool {
+        self.with_predictor(|predictor| predictor.prediction())
+            .is_some()
+    }
+
     /// The columns around the cursor that show the content of its pane. Empty if the cursor is on
     /// no pane's content.
     fn cursor_columns(&self) -> Range<usize> {

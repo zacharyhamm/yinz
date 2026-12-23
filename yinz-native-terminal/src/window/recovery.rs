@@ -130,7 +130,8 @@ pub(super) struct Recovery {
     suspend: SuspendDetector,
     pub(super) silence: Silence,
     /// Whether a loss since the last presented attachment ended a contact notice, which had
-    /// promised to send the input typed under it.
+    /// promised to send the input typed under it, or removed typed text that was drawn before
+    /// the session showed it.
     typing_lost: bool,
     /// From loss until the replacement has been presented, including after adoption.
     pub(super) reconnecting: Option<Reconnecting>,
@@ -529,9 +530,9 @@ impl App {
             return;
         }
         // Never cleared here: a replacement lost before it was presented keeps it.
-        let promised = self.contact_overlay(now).is_some();
+        let lost = self.contact_overlay(now).is_some() || self.has_prediction();
         if let Some(recovery) = &mut self.recovery {
-            recovery.typing_lost |= promised;
+            recovery.typing_lost |= lost;
         }
         self.requests.detach();
         self.lost.borrow_mut().take();

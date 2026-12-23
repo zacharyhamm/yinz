@@ -5504,14 +5504,16 @@ impl App {
     }
 
     /// Schedules the draws whose time has come without a frame or event behind them: the
-    /// splash's next step, a retry of a glyph atlas overflow, and a recovery overlay or contact
-    /// notice whose text has changed since the last draw.
+    /// splash's next step, a retry of a glyph atlas overflow, predicted text that got no answer,
+    /// and a recovery overlay or contact notice whose text has changed since the last draw.
     fn schedule_due_redraws(&mut self, now: Instant) {
         let splash = self.splash.as_ref().and_then(splash::Splash::wake_at);
         let recovery_stale = self.recovery_overlay(now) != self.drawn_recovery;
         let contact_stale = self.contact_overlay(now) != self.drawn_contact;
+        let prediction_overdue = self.mark_overdue_prediction(now);
         if recovery_stale
             || contact_stale
+            || prediction_overdue
             || [splash, self.cache.retry_at(), self.pane_glyphs_retry_at()]
                 .into_iter()
                 .flatten()
@@ -5539,6 +5541,7 @@ impl App {
             future(self.splash.as_ref().and_then(splash::Splash::wake_at)),
             future(self.cache.retry_at()),
             future(self.pane_glyphs_retry_at()),
+            future(self.prediction_overdue_at()),
             future(self.opening.as_ref().map(OpeningGeometry::wake_at)),
             first_frame,
             self.capture_deadline(),
