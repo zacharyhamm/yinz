@@ -3001,19 +3001,115 @@ fn cutout_names_and_swap_layout_span_the_groups_and_the_tabs() {
             bar.click_does_nothing((row, end));
         }
 
-        // A hint is beside the groups only, so the tabs get the room.
+        // A hint is beside the groups only, and the tabs do not move.
+        let tabs = tab_regions(&bar);
         bar.hint(8, "hint-one");
         let hinted = bar.render(height, 140);
         assert_eq!(columns_of(&hinted[0], "hint-one").end, 139);
         assert!(!hinted.concat().contains("Alt"), "{hinted:?}");
+        assert!(!hinted.concat().contains("BASE"), "{hinted:?}");
         columns_of(&hinted[below], "(session)");
-        assert_eq!(bar.at(Target::NewTab).1.end, 139);
+        assert_eq!(tab_regions(&bar), tabs);
         assert!(bar.timer());
         assert_eq!(bar.render(height, 140), rows);
         // One that is too wide leaves the swap layout there.
         bar.hint(130, &"h".repeat(130));
         assert_eq!(bar.render(height, 140), rows);
     }
+}
+
+/// Where the tabs and their plus button are.
+fn tab_regions(bar: &Bar) -> Vec<(Target, usize, Range<usize>)> {
+    let regions = bar.regions().iter();
+    regions
+        .filter(|region| matches!(region.target, Target::Tab(_) | Target::NewTab))
+        .map(|region| (region.target, region.row, region.columns.clone()))
+        .collect()
+}
+
+#[test]
+fn cutout_status_beside_the_groups_does_not_move_the_tabs() {
+    let bindings = |base_only: bool| {
+        let mut keybinds = swap_keybinds();
+        let mut tmux = keybinds[0].1.clone();
+        let space = "Space".parse::<KeyWithModifier>().unwrap();
+        tmux.push((space, vec![Action::NextSwapLayout]));
+        keybinds.push((InputMode::Tmux, tmux));
+        if base_only {
+            // Only the base mode has keys.
+            keybinds[0].0 = InputMode::Locked;
+        }
+        keybinds
+    };
+    let names = ["zsh", "api server", "a longer tab title", "logs", "vim"];
+    // How often the layout was on two lines, and each status was shown instead.
+    let (mut reserved, mut shown) = (0, [0; 4]);
+    for columns in (60..=220).step_by(4) {
+        for height in [2, 3, 5] {
+            for (session, base) in [
+                ("main", InputMode::Normal),
+                ("main", InputMode::Locked),
+                ("", InputMode::Normal),
+            ] {
+                let gap = columns / 2 - 8;
+                let mut info = tall_cutout(gap, gap + 16, height);
+                info.keybinds = bindings(base == InputMode::Locked);
+                info.session_name = Some(SessionName::from("main"));
+                info.style.hide_session_name = session.is_empty();
+                info.base_mode = Some(base);
+                info.mode = base;
+                let mut bar = Bar::on("fedora");
+                bar.mode(&info);
+                let mut tabs = named_tabs(&names, "base");
+                for (index, group) in ["play", "a long group name"].iter().enumerate() {
+                    let tab = tab(tabs.len(), "elsewhere", false);
+                    tabs.push(grouped(tab, index as u32 + 1, group));
+                }
+                bar.tabs(&tabs);
+                let rows = bar.render(height, columns);
+                let expected = tab_regions(&bar);
+                let two_lines = rows[1..].concat().contains("BASE");
+                reserved += usize::from(two_lines);
+                let mut check = |bar: &mut Bar, index: usize, text: &str| {
+                    let changed = bar.render(height, columns);
+                    let context = format!("{columns}, {height}, {text}: {rows:?} {changed:?}");
+                    assert_eq!(tab_regions(bar), expected, "{context}");
+                    // The names and the tabs keep their text too.
+                    let end = expected.iter().map(|(.., columns)| columns.end).max();
+                    for (row, before) in changed[1..].iter().zip(&rows[1..]) {
+                        let start = |row: &str| row.chars().take(end.unwrap()).collect::<String>();
+                        assert_eq!(start(row), start(before), "{context}");
+                    }
+                    shown[index] += usize::from(two_lines && changed[0].contains(text));
+                };
+                bar.hint(28, &"h".repeat(28));
+                check(&mut bar, 0, "hhh");
+                assert!(bar.timer());
+                for scroll in [(0, 1), (12345, 67890)] {
+                    bar.event(Event::ActivePaneScroll(Some(scroll)));
+                    check(&mut bar, 1, "SCROLL");
+                }
+                bar.event(Event::ActivePaneScroll(None));
+                // One of these has no keys, and the other wider ones.
+                info.mode = match base {
+                    InputMode::Locked => InputMode::Normal,
+                    _ => InputMode::Locked,
+                };
+                bar.mode(&info);
+                check(&mut bar, 2, "BASE");
+                info.mode = InputMode::Tmux;
+                bar.mode(&info);
+                check(&mut bar, 3, "BASE");
+                info.mode = base;
+                bar.mode(&info);
+                assert_eq!(bar.render(height, columns), rows);
+            }
+        }
+    }
+    assert!(
+        reserved > 0 && shown.iter().all(|count| *count > 0),
+        "{reserved} {shown:?}"
+    );
 }
 
 /// Without the swap layout on two lines, some of these bars would show more groups with the names on

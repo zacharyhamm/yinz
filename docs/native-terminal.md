@@ -322,8 +322,10 @@ two lines at each end span both, so groups and tabs start and end at the same
 columns. If either row is too short for that, or if it makes every tab visible,
 first the swap layout and then the names go on one line in the group row. Once
 every tab is visible, they do the same to make every group visible. Hints are
-always in the group row. In a band of one row the tab row is below it and is laid
-out as usual, with arrows.
+always in the group row, and so are the scroll position and a swap layout without
+keys, as in Locked mode. While one of them replaces the two lines of the swap
+layout, the tab row leaves those columns empty, so that the tabs do not move. In
+a band of one row the tab row is below it and is laid out as usual, with arrows.
 
 Other content in the band's rows is simply hidden behind the notch, such as a
 terminal pane that covers the tab bar or a layout without the builtin tab bar on

@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, ops::Range};
 use yinz_plugin_sdk::{
     types::{
         data::{
-            CutoutColumns, EventType, InputMode, KeybindsVec, ModeInfo, Mouse, PaletteColor,
-            PaneFrameStyle, StyledText, TabInfo,
+            CutoutColumns, EventType, InputMode, KeyWithModifier, KeybindsVec, ModeInfo, Mouse,
+            PaletteColor, PaneFrameStyle, StyledText, TabInfo,
         },
         graphemes::{clusters, strip_control_characters},
         input::actions::Action,
@@ -431,8 +431,19 @@ impl End {
 struct Ends {
     left: End,
     right: End,
-    /// Whether the right end can show the current hint.
-    hint: bool,
+    status: Status,
+}
+
+/// What a right end of its own shows.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Status {
+    /// The swap layout as it is without a scroll position and in the usual input mode. What is chosen
+    /// with it does not change with those.
+    Steady,
+    /// The current indicator.
+    Indicator,
+    /// The current hint, or else the indicator.
+    Hint,
 }
 
 /// The tabs or groups to lay out in a row.
@@ -993,26 +1004,26 @@ impl TabBar {
     /// Lays out the tabs without a group row. Over several text rows, first the swap layout and then
     /// the session name are left out if that shows every tab.
     fn only_tab_row(&self, height: usize, cols: usize, gap: Option<CutoutColumns>) -> Vec<Row> {
-        let layout = |(names, swap), hint| {
+        let layout = |(names, swap), status| {
             let ends = Ends {
                 left: End::Own { stacked: names },
                 right: End::Own { stacked: swap },
-                hint,
+                status,
             };
             Some(vec![self.tab_row(0, height, cols, gap, ends)?])
         };
         // What has only one line cannot give way.
         let names = height > 1 && !self.session_label().is_empty();
-        let swap = self.indicator(height);
+        let swap = self.indicator(height, Status::Indicator);
         let swap = swap.is_some_and(|block| block.lines.len() > 1);
         let stacked = [(true, true), (true, false), (false, true), (false, false)]
             .into_iter()
             .filter(|stacked| (stacked.0 || names) && (stacked.1 || swap));
         // The current hint does not change which ends these are, so that it does not move the names, or
         // the tabs across the cutout, and back.
-        self.most_whole(cols, stacked, |ends| layout(ends, false))
+        self.most_whole(cols, stacked, |ends| layout(ends, Status::Indicator))
             .and_then(|(ends, rows)| match self.hint {
-                Some(_) => layout(ends, true),
+                Some(_) => layout(ends, Status::Hint),
                 None => Some(rows),
             })
             .unwrap_or_default()
@@ -1049,6 +1060,9 @@ impl TabBar {
     /// layout with its keys take the ends of both. The swap layout gives way first, and then the
     /// names, if one of the two rows is too short or if that shows every tab. What gives way goes on
     /// one line beside the groups.
+    ///
+    /// A hint, the scroll position or a layout without keys has one line, which is beside the groups.
+    /// The tabs still leave the swap layout's columns free then, so that they do not move.
     fn group_and_tab_rows(
         &self,
         cutout_rows: usize,
@@ -1058,55 +1072,82 @@ impl TabBar {
         // The groups take the first of the cutout's rows, and the tabs the others.
         let height = cutout_rows.saturating_sub(1);
         let tab_gap = gap.filter(|_| height > 0);
-        let layout = |(names, swap): (Option<&Block>, Option<&Block>), hint| {
-            let ends = |rows: Range<usize>| {
-                let end = |shared: Option<&Block>| match shared {
-                    Some(block) => End::Shared(block.part(rows.clone())),
-                    None if rows.start == 0 => End::Own { stacked: false },
-                    None => End::Nothing,
-                };
-                Ends {
-                    left: end(names),
-                    right: end(swap),
-                    hint,
-                }
+        let ends = |rows: Range<usize>, names: Option<&Block>, swap: Option<&Block>, status| {
+            let end = |shared: Option<&Block>| match shared {
+                Some(block) => End::Shared(block.part(rows.clone())),
+                None if rows.start == 0 => End::Own { stacked: false },
+                None => End::Nothing,
             };
-            let groups = self.group_row(cols, gap, ends(0..1))?;
-            let tabs = self.tab_row(1, height.max(1), cols, tab_gap, ends(1..cutout_rows))?;
-            Some(vec![groups, tabs])
+            Ends {
+                left: end(names),
+                right: end(swap),
+                status,
+            }
         };
-        let shared = |block: Option<Block>| block.filter(|block| block.lines.len() > 1);
-        let (names, swap) = if height > 0 {
-            (self.names(cutout_rows), shared(self.indicator(cutout_rows)))
-        } else {
-            (None, None)
+        let groups = |names: Option<&Block>, swap: Option<&Block>, status| {
+            self.group_row(cols, gap, ends(0..1, names, swap, status))
         };
-        let (names, swap) = (names.as_ref(), swap.as_ref());
-        let neither = (None, None);
+        let tabs = |names: Option<&Block>, swap: Option<&Block>| {
+            let ends = ends(1..cutout_rows, names, swap, Status::Steady);
+            self.tab_row(1, height.max(1), cols, tab_gap, ends)
+        };
+        if height == 0 {
+            let rows = [groups(None, None, Status::Hint), tabs(None, None)];
+            return rows.into_iter().flatten().collect();
+        }
+
+        let shared = |status| {
+            let block = self.indicator(cutout_rows, status);
+            block.filter(|block| block.lines.len() > 1)
+        };
+        let names = self.names(cutout_rows);
+        let names = names.as_ref();
+        let steady = shared(Status::Steady);
         // Without a session name, the host name is beside the groups only. The swap layout also gives
         // way if that leaves more of the host name.
         let keeps_host = |rows: &[Row]| {
-            let host = |rows: &[Row]| rows.first().map_or(0, |groups| groups.names);
+            let shown = rows.first().map_or(0, |groups| groups.names);
             names.is_some()
-                || host(rows) >= self.host_label(self.host_name()).len
-                || layout(neither, false).is_none_or(|without| host(rows) >= host(&without))
+                || shown >= self.host_label(self.host_name()).len
+                || groups(None, None, Status::Steady).is_none_or(|without| shown >= without.names)
         };
-        let ends = [
-            swap.map(|swap| (names, Some(swap))),
+        let choices = [
+            steady.as_ref().map(|swap| (names, Some(swap))),
             Some((names, None)),
-            names.and(Some(neither)),
+            names.and(Some((None, None))),
         ];
-        let best = self.most_whole(cols, ends.into_iter().flatten(), |ends| {
-            layout(ends, false).filter(|rows| ends.1.is_none() || keeps_host(rows))
+        let best = self.most_whole(cols, choices.into_iter().flatten(), |(names, swap)| {
+            let rows = vec![groups(names, swap, Status::Steady)?, tabs(names, swap)?];
+            (swap.is_none() || keeps_host(&rows)).then_some(rows)
         });
-        let Some(((names, _), rows)) = best else {
+        let Some(((names, reserved), rows)) = best else {
             return vec![];
         };
-        // A hint that fits beside the groups replaces the swap layout. The names stay where they are.
-        self.hint(cols, true)
-            .and_then(|_| layout((names, None), true))
-            .filter(|rows| rows.iter().any(|row| row.hinted))
-            .unwrap_or(rows)
+        let with_status = || {
+            let one_line = groups(names, None, Status::Hint)?;
+            let Some(reserved) = reserved else {
+                return Some(vec![one_line, tabs(names, None)?]);
+            };
+            // In another input mode the keys can be wider. They are on one line then too.
+            let swap = shared(Status::Indicator)
+                .filter(|swap| !one_line.hinted && swap.room() <= reserved.room())
+                .map(|swap| {
+                    let lines = swap.lines.into_iter();
+                    let widen = |line| center(line, reserved.cols(), self.background());
+                    Block::new(lines.map(widen).collect())
+                });
+            Some(match &swap {
+                Some(swap) => vec![
+                    groups(names, Some(swap), Status::Indicator)?,
+                    tabs(names, Some(swap))?,
+                ],
+                None => {
+                    let blank = Block::new(vec![self.padding(reserved.room()); cutout_rows]);
+                    vec![one_line, tabs(names, Some(&blank))?]
+                },
+            })
+        };
+        with_status().unwrap_or(rows)
     }
 
     fn draw(&self, frame: &mut Frame, row: Row) {
@@ -1349,7 +1390,7 @@ impl TabBar {
         // Shorten the active name for the usual controls, but not for a hint, which soon goes.
         let own_status = strip.ends.right.own();
         let indicator = (own_status && (strip.height == 1 || strip.ends.right.stacked()))
-            .then(|| self.indicator(strip.height))
+            .then(|| self.indicator(strip.height, strip.ends.status))
             .flatten();
         let indicator_width = indicator.as_ref().map_or(0, Block::room);
         let beside_controls = [button_room + indicator_width, button_room]
@@ -1380,7 +1421,7 @@ impl TabBar {
         let status = spare.and_then(|spare| {
             let widest = |room| {
                 self.hint(room, true)
-                    .filter(|_| own_status && strip.ends.hint)
+                    .filter(|_| own_status && strip.ends.status == Status::Hint)
                     .map(|hint| (hint.into(), true))
                     .into_iter()
                     .chain(indicator.clone().map(|indicator| (indicator, false)))
@@ -1640,7 +1681,7 @@ impl TabBar {
         let status = spare.filter(|_| strip.ends.right.own()).and_then(|spare| {
             self.hint(spare, false)
                 .map(Block::from)
-                .or_else(|| self.indicator(strip.height))
+                .or_else(|| self.indicator(strip.height, Status::Indicator))
                 .filter(|status| status.room() <= spare)
         });
         let status_width = status.as_ref().map_or(0, Block::room);
@@ -2107,7 +2148,9 @@ impl TabBar {
 
     /// The swap layout and its keys, or the active pane's scroll position. Over several text rows, the
     /// keys are above the layout.
-    fn indicator(&self, height: usize) -> Option<Block> {
+    fn indicator(&self, height: usize, status: Status) -> Option<Block> {
+        let steady = status == Status::Steady;
+        let scroll = self.scroll.filter(|_| !steady);
         let tab = &self.tabs[self.active];
         let dim = dimmed(&self.mode);
         let layout = tab
@@ -2116,11 +2159,13 @@ impl TabBar {
             .filter(|_| !self.hide_swap_layout)
             .map(|name| strip_control_characters(name).to_uppercase())
             // The default layout does not hide the scroll position.
-            .filter(|name| self.scroll.is_none() || name != "BASE");
+            .filter(|name| scroll.is_none() || name != "BASE");
         if let Some(name) = layout {
-            let bindings = mode_bindings(&self.mode, self.mode.mode);
-            let mut keys = action_keys(&bindings, &[Action::PreviousSwapLayout]);
-            keys.extend(action_keys(&bindings, &[Action::NextSwapLayout]));
+            let keys = if steady {
+                self.steady_swap_keys()
+            } else {
+                self.swap_keys(self.mode.mode)
+            };
             let mut text = Text::new(&name);
             if dim {
                 text = text.disabled();
@@ -2144,13 +2189,33 @@ impl TabBar {
             keys.add(layout);
             return Some(keys.into());
         }
-        let (position, length) = self.scroll?;
+        let (position, length) = scroll?;
         let position = self.label(
             &format!("[ SCROLL {position}/{length} ]"),
             self.mode.style.colors.text_unselected.base,
             self.background(),
         );
         Some(position.into())
+    }
+
+    /// The keys that change the swap layout in an input mode.
+    fn swap_keys(&self, mode: InputMode) -> Vec<KeyWithModifier> {
+        let bindings = mode_bindings(&self.mode, mode);
+        let mut keys = action_keys(&bindings, &[Action::PreviousSwapLayout]);
+        keys.extend(action_keys(&bindings, &[Action::NextSwapLayout]));
+        keys
+    }
+
+    /// The swap layout's keys whatever the current input mode is: the wider ones of the normal and
+    /// the base mode, because either can have none.
+    fn steady_swap_keys(&self) -> Vec<KeyWithModifier> {
+        [Some(InputMode::Normal), self.mode.base_mode]
+            .into_iter()
+            .flatten()
+            .map(|mode| self.swap_keys(mode))
+            .filter(|keys| !keys.is_empty())
+            .max_by_key(|keys| component_keys(keys, 0, false).cols)
+            .unwrap_or_default()
     }
 
     fn background(&self) -> PaletteColor {
