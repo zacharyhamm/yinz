@@ -9,10 +9,25 @@ use yinz_types::keys::{BareKey, KeyWithModifier};
 
 use crate::{is_attached, with_session_mut, ClientId, SessionMetaData, SessionState};
 
-/// Each client's layers, oldest first, with the generation of the plugin instance that owns
-/// each one. A client without layers has no entry.
 #[derive(Debug, Default)]
-pub(crate) struct InputLayers(HashMap<ClientId, Vec<(u64, InputLayer)>>);
+pub(crate) struct InputLayers(
+    /// Each client's layers, oldest first, with the generation of the plugin instance that owns
+    /// each one. A client without layers has no entry.
+    HashMap<ClientId, Vec<(u64, InputLayer)>>,
+    /// The keys of the sequence each client is in the middle of. Only a client with layers has an
+    /// entry, and never an empty one.
+    HashMap<ClientId, Vec<KeyWithModifier>>,
+);
+
+/// What the layers make of one key.
+#[derive(Debug, Default)]
+pub(crate) struct LayerResolution {
+    /// `None` leaves the key to the ordinary keybinding lookup.
+    pub(crate) actions: Option<Vec<Action>>,
+    /// The keys to hold from now on, if they change. For
+    /// [`SessionMetaData::hold_layer_keys`], once no overlay has taken the key.
+    pub(crate) held: Option<Vec<KeyWithModifier>>,
+}
 
 impl InputLayers {
     /// Replaces the owner's layer in place, or puts a new one on top.
@@ -32,39 +47,111 @@ impl InputLayers {
             }
             !layers.is_empty()
         });
+        self.1.retain(|client, _| self.0.contains_key(client));
     }
 
     pub(crate) fn forget_client(&mut self, client_id: ClientId) {
         self.0.remove(&client_id);
+        self.end_sequence(client_id);
     }
 
-    /// The actions the client's layers give `key`. `None` leaves the key to the ordinary
-    /// keybinding lookup.
-    pub(crate) fn actions_for_key(
+    pub(crate) fn end_sequence(&mut self, client_id: ClientId) {
+        self.1.remove(&client_id);
+    }
+
+    /// The resolution of a key that is handled without layers: it ends any sequence.
+    pub(crate) fn bypassed(&self, client_id: ClientId) -> LayerResolution {
+        LayerResolution {
+            actions: None,
+            held: self.1.contains_key(&client_id).then(Vec::new),
+        }
+    }
+
+    /// Matches the client's held keys and `key` against its layers. Changes nothing, because an
+    /// overlay may yet take the key.
+    fn resolve_key(
         &self,
         client_id: ClientId,
         keybinds: &Keybinds,
         mode: &InputMode,
         key: &KeyWithModifier,
         raw_bytes: &[u8],
-    ) -> Option<Vec<Action>> {
-        let layers = self.0.get(&client_id)?;
-        if *mode != InputMode::Normal || is_bound(keybinds, key, raw_bytes) {
-            return None;
+    ) -> LayerResolution {
+        let Some(layers) = self.0.get(&client_id) else {
+            return LayerResolution::default();
+        };
+        if *mode != InputMode::Normal {
+            return self.bypassed(client_id);
         }
+        let held = self.1.get(&client_id);
+        // After a prefix the key belongs to the sequence, even if the user has bound it.
+        if held.is_none() && is_bound(keybinds, key, raw_bytes) {
+            return LayerResolution::default();
+        }
+        let mut pressed = held.cloned().unwrap_or_default();
+        pressed.push(key.clone());
+        // Running a binding or dropping a key ends the sequence.
+        let finish = |actions| LayerResolution {
+            actions: Some(actions),
+            held: held.is_some().then(Vec::new),
+        };
         for (_, layer) in layers.iter().rev() {
             if let Some(binding) = layer
                 .bindings
                 .iter()
-                .find(|binding| matches!(binding.keys.as_slice(), [bound] if bound == key))
+                .find(|binding| binding.keys.starts_with(&pressed))
             {
-                return Some(binding.actions.clone());
+                if binding.keys.len() == pressed.len() {
+                    return finish(binding.actions.clone());
+                }
+                return LayerResolution {
+                    actions: Some(vec![Action::NoOp]),
+                    held: Some(pressed),
+                };
             }
             if layer.swallow_unmatched {
-                return Some(vec![Action::NoOp]);
+                return finish(vec![Action::NoOp]);
             }
         }
-        None
+        if held.is_some() {
+            return finish(vec![Action::NoOp]);
+        }
+        LayerResolution::default()
+    }
+}
+
+impl SessionMetaData {
+    /// What the client's layers make of `key` in its current mode.
+    pub(crate) fn resolve_layer_key(
+        &self,
+        client_id: ClientId,
+        keybinds: &Keybinds,
+        mode: &InputMode,
+        key: &KeyWithModifier,
+        raw_bytes: &[u8],
+    ) -> LayerResolution {
+        // The palette is taking the keys and holds the client in Locked mode. The sequence goes
+        // on when it closes.
+        if self.command_palette_restore_modes.contains_key(&client_id) {
+            return LayerResolution::default();
+        }
+        self.input_layers
+            .resolve_key(client_id, keybinds, mode, key, raw_bytes)
+    }
+
+    /// Stores the keys of the client's sequence; none ends it. The session may have changed since
+    /// the key was resolved, so keys that could no longer continue a sequence are not kept.
+    pub(crate) fn hold_layer_keys(&mut self, client_id: ClientId, keys: Vec<KeyWithModifier>) {
+        let in_normal_mode = self.current_input_modes.get(&client_id) == Some(&InputMode::Normal);
+        if keys.is_empty()
+            || !in_normal_mode
+            || self.key_passthrough_clients.contains_key(&client_id)
+            || !self.input_layers.0.contains_key(&client_id)
+        {
+            self.input_layers.end_sequence(client_id);
+        } else {
+            self.input_layers.1.insert(client_id, keys);
+        }
     }
 }
 

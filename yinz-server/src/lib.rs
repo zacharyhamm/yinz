@@ -264,6 +264,9 @@ impl SessionMetaData {
         let input_mode = if self.command_palette_restore_modes.contains_key(&client_id) {
             InputMode::Locked
         } else {
+            if input_mode != InputMode::Normal {
+                self.input_layers.end_sequence(client_id);
+            }
             input_mode
         };
         let base_mode = self
@@ -370,6 +373,9 @@ impl SessionMetaData {
         for client_id in all_clients {
             if !self.command_palette_restore_modes.contains_key(&client_id) {
                 self.current_input_modes.insert(client_id, input_mode);
+                if input_mode != InputMode::Normal {
+                    self.input_layers.end_sequence(client_id);
+                }
             }
         }
     }
@@ -657,6 +663,7 @@ fn change_key_passthrough(
         let previous_pane = session.key_passthrough_clients.get(&client_id).copied();
 
         if should_route {
+            session.input_layers.end_sequence(client_id);
             if previous_pane != Some(new_pane_id) {
                 if previous_pane.is_some() {
                     session.remove_key_passthrough_client_with_notify(client_id, notify_guest);

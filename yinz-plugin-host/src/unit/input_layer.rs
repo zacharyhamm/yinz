@@ -105,6 +105,7 @@ fn dispatch(
 fn input_layer_reaches_the_server_and_answers_null() {
     for command in [
         command(&[&["j"], &["Ctrl d"]]),
+        command(&[&["g", "g"], &["Ctrl x", "b"], &["Ctrl x", "c", "b"], &["b"]]),
         command(&[]),
         PluginCommand::SetInputLayer { layer: None },
     ] {
@@ -146,12 +147,33 @@ fn input_layer_with_invalid_bindings_is_refused_before_the_server_hears_of_it() 
     let mut env = env();
     let (to_server, server) = channels::unbounded();
     env.senders.to_server = Some(SenderWithContext::new(to_server));
-    let cases: [(&[&[&str]], &str); 4] = [
+    let cases: [(&[&[&str]], &str); 9] = [
         (&[&["j"], &[]], "binding 1 has 0 keys"),
-        (&[&["g", "g"]], "binding 0 has 2 keys"),
         (&[&["j"], &["k"], &["j"]], "binding 2 repeats"),
+        (&[&["g", "g"], &["g", "g"]], "binding 1 repeats"),
         // Two spellings of one key.
         (&[&["A"], &["Shift a"]], "binding 1 repeats"),
+        // One binding's keys start another's.
+        (
+            &[&["g"], &["g", "g"]],
+            "binding 0 (g) start those of binding 1 (g, g)",
+        ),
+        (
+            &[&["g", "g"], &["g"]],
+            "binding 1 (g) start those of binding 0 (g, g)",
+        ),
+        (
+            &[&["a", "b", "c"], &["b"], &["a", "b"]],
+            "binding 2 (a, b) start those of binding 0 (a, b, c)",
+        ),
+        (
+            &[&["a", "b", "c"], &["a"]],
+            "binding 1 (a) start those of binding 0 (a, b, c)",
+        ),
+        (
+            &[&["A"], &["Shift a", "b"]],
+            "binding 0 (Shift a) start those of binding 1 (Shift a, b)",
+        ),
     ];
     for (bindings, reason) in cases {
         let error = run_plugin_command(&mut env, command(bindings))

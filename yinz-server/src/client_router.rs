@@ -8,7 +8,7 @@ use crate::{
     panes::PaneId,
     plugins::PluginInstruction,
     screen::{ScreenInstruction, FOCUSED_DIALOG_WANTS_KEY},
-    ServerInstruction, SessionMetaData, SessionState,
+    with_session_mut, ServerInstruction, SessionMetaData, SessionState,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1023,13 +1023,13 @@ pub(crate) fn route_thread_main(
                                                 is_kitty_keyboard_protocol,
                                             }],
                                             None,
+                                            s.input_layers.bypassed(client_id).held,
                                         ));
                                     }
                                     let (kb, im, dim) =
                                         s.get_client_keybinds_and_mode(&client_id)?;
-                                    let layer_actions = s
-                                        .input_layers
-                                        .actions_for_key(client_id, kb, im, &key, &raw_bytes);
+                                    let layers =
+                                        s.resolve_layer_key(client_id, kb, im, &key, &raw_bytes);
                                     let default_actions = kb
                                         .get_actions_for_key_in_mode_or_default_action(
                                             im,
@@ -1038,7 +1038,7 @@ pub(crate) fn route_thread_main(
                                             dim,
                                             is_kitty_keyboard_protocol,
                                         );
-                                    let (actions, without_layers) = match layer_actions {
+                                    let (actions, without_layers) = match layers.actions {
                                         Some(actions) => (actions, Some(default_actions)),
                                         None => (default_actions, None),
                                     };
@@ -1047,10 +1047,16 @@ pub(crate) fn route_thread_main(
                                         s.default_shell.clone(),
                                         actions,
                                         without_layers,
+                                        layers.held,
                                     ))
                                 });
-                            if let Some((senders, default_shell, mut actions, without_layers)) =
-                                dispatch_inputs
+                            if let Some((
+                                senders,
+                                default_shell,
+                                mut actions,
+                                without_layers,
+                                mut held_keys,
+                            )) = dispatch_inputs
                             {
                                 // Only a single write retaining the original key can go straight
                                 // to WriteCharacter. Other bindings may replace the key or run
@@ -1099,6 +1105,8 @@ pub(crate) fn route_thread_main(
                                                 == Some(FOCUSED_DIALOG_WANTS_KEY) =>
                                         {
                                             actions = default_actions;
+                                            // It is handled without layers, so it ends a sequence.
+                                            held_keys = held_keys.map(|_| vec![]);
                                         },
                                         Some(_) => reset_agent_escape(),
                                         None => {},
@@ -1110,6 +1118,14 @@ pub(crate) fn route_thread_main(
                                     }
                                 }
                                 if !overlay_handled_key {
+                                    // Before the actions run, since they can change the layers or
+                                    // the mode. The lock ends with this statement.
+                                    if let Some(keys) = held_keys {
+                                        with_session_mut(&session_data, |session| {
+                                            session.hold_layer_keys(client_id, keys)
+                                        })
+                                        .context("holding the keys of a sequence")?;
+                                    }
                                     let leaves_clipboard_message =
                                         actions_leave_clipboard_message(&actions);
                                     for action in actions {

@@ -616,16 +616,34 @@ pub(super) fn set_input_layer(env: &PluginEnv, layer: Option<InputLayer>) -> Res
 }
 
 fn validate_input_layer(layer: &InputLayer) -> Result<()> {
+    let spell = |keys: &[KeyWithModifier]| {
+        let keys: Vec<_> = keys.iter().map(ToString::to_string).collect();
+        keys.join(", ")
+    };
     let mut seen = HashMap::new();
     for (index, binding) in layer.bindings.iter().enumerate() {
-        let [key] = binding.keys.as_slice() else {
+        let keys = binding.keys.as_slice();
+        if keys.is_empty() {
+            bail!("layer binding {index} has 0 keys; it must have at least one");
+        }
+        if let Some(first) = seen.insert(keys, index) {
             bail!(
-                "layer binding {index} has {} keys; it must have exactly one",
-                binding.keys.len()
+                "layer binding {index} repeats the keys of binding {first} ({})",
+                spell(keys)
             );
-        };
-        if let Some(first) = seen.insert(key, index) {
-            bail!("layer binding {index} repeats the key {key} of binding {first}");
+        }
+    }
+    // A prefix of another binding would leave it unclear whether to run it or wait.
+    for (index, binding) in layer.bindings.iter().enumerate() {
+        for length in 1..binding.keys.len() {
+            let prefix = &binding.keys[..length];
+            if let Some(shorter) = seen.get(prefix) {
+                bail!(
+                    "the keys of layer binding {shorter} ({}) start those of binding {index} ({})",
+                    spell(prefix),
+                    spell(&binding.keys)
+                );
+            }
         }
     }
     Ok(())

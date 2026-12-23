@@ -2273,9 +2273,9 @@ pub struct InputLayer {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayerBinding {
-    /// Exactly one key for now.
+    /// One key, or a sequence of keys pressed one after the other.
     pub keys: Vec<KeyWithModifier>,
-    /// What the key does. Empty means nothing.
+    /// What the last key does. Empty means nothing.
     pub actions: Vec<Action>,
 }
 
@@ -3588,9 +3588,14 @@ pub enum PluginCommand {
     /// Layers apply in Normal mode to keys the user has not bound there, unless a plugin is
     /// intercepting the client's keys or a dialog has its focus, meaning an overlay pane, a
     /// floating plugin pane or a plugin pane that hides the pane it was opened in place of. The
-    /// newest layer is searched first, and replacing a layer keeps its position. Each binding must
-    /// hold exactly one key, and no two bindings may share one. The layer ends with this plugin
-    /// instance or when the client disconnects.
+    /// newest layer is searched first, and replacing a layer keeps its position. The layer ends
+    /// with this plugin instance or when the client disconnects.
+    ///
+    /// Each binding holds one or more keys, pressed in order. The keys before the last do not
+    /// reach the terminal, and a key that continues no binding is dropped and ends the sequence.
+    /// The user's own bindings win only for the first key. Bindings may share their first keys,
+    /// but the layer is refused if two bindings have the same keys or if all the keys of one start
+    /// another.
     ///
     /// The reply is sent once the change applies. Requires InterceptInput and RunActionsAsUser.
     SetInputLayer {

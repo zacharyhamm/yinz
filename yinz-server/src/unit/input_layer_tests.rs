@@ -7,7 +7,9 @@ use crate::route::route_thread_main;
 use crate::screen::{ScreenInstruction, FOCUSED_DIALOG_WANTS_KEY};
 use crate::session_shutdown_tests::empty_session;
 use crate::thread_bus::ThreadSenders;
-use crate::{change_client_mode, remove_client_and_flush_forwards, ServerInstruction};
+use crate::{
+    change_client_mode, change_key_passthrough, remove_client_and_flush_forwards, ServerInstruction,
+};
 use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -53,6 +55,20 @@ fn layer(bindings: &[(&str, Vec<Action>)], swallow_unmatched: bool) -> InputLaye
     }
 }
 
+/// Like `layer`, for bindings of several keys.
+fn sequences(bindings: &[(&[&str], Vec<Action>)], swallow_unmatched: bool) -> InputLayer {
+    InputLayer {
+        bindings: bindings
+            .iter()
+            .map(|(keys, actions)| LayerBinding {
+                keys: keys.iter().map(|text| key(text)).collect(),
+                actions: actions.clone(),
+            })
+            .collect(),
+        swallow_unmatched,
+    }
+}
+
 fn config(kdl: &str) -> Config {
     Config::from_kdl(kdl, None).unwrap()
 }
@@ -69,7 +85,11 @@ struct Fixture {
     dialog_focused: AtomicBool,
     /// How often the router told agents to forget an Esc.
     escape_resets: AtomicUsize,
+    /// Runs once, while the router waits for the next overlay check.
+    during_overlay_check: Mutex<Option<DuringOverlayCheck>>,
 }
+
+type DuringOverlayCheck = Box<dyn FnOnce(&Fixture) + Send>;
 
 impl Fixture {
     fn new(config: Config) -> Self {
@@ -104,6 +124,7 @@ impl Fixture {
             intercepted: Mutex::new(None),
             dialog_focused: AtomicBool::new(false),
             escape_resets: AtomicUsize::new(0),
+            during_overlay_check: Mutex::new(None),
         }
     }
 
@@ -147,6 +168,21 @@ impl Fixture {
 
     fn layers(&self) -> usize {
         self.with(|session| session.input_layers.0.values().map(Vec::len).sum())
+    }
+
+    /// The clients in the middle of a sequence, with the keys held for them.
+    fn held(&self) -> HashMap<ClientId, Vec<KeyWithModifier>> {
+        self.with(|session| session.input_layers.1.clone())
+    }
+
+    fn passthrough(&self, client: ClientId, on: bool) {
+        let pane = PaneId::Terminal(TerminalId::new(1));
+        change_key_passthrough(client, pane, on, None, false, &self.state, &self.data).unwrap();
+    }
+
+    fn disconnect(&self, client: ClientId) {
+        let mut os: Box<dyn crate::os_input_output::ServerOsApi> = Box::new(CapturingOs::default());
+        remove_client_and_flush_forwards(client, &mut os, &self.state, &self.data).unwrap();
     }
 
     fn press(&self, client: ClientId, text: &str) -> Vec<Action> {
@@ -211,6 +247,10 @@ impl Fixture {
                             intercept_as,
                             ..
                         } => {
+                            let change = self.during_overlay_check.lock().unwrap().take();
+                            if let Some(change) = change {
+                                change(self);
+                            }
                             let mut intercepted = self.intercepted.lock().unwrap();
                             let taken = match (intercepted.as_mut(), intercept_as) {
                                 (Some(keys), Some(key)) => {
@@ -648,4 +688,352 @@ fn removal_covers_every_client_but_only_one_owner() {
     let error = fixture.request(OLD, None, Some(layer(&[], true)));
     assert!(error.unwrap_err().contains("needs a client"));
     assert_eq!(fixture.layers(), 1);
+}
+
+#[test]
+fn a_sequence_runs_its_actions_once_and_writes_none_of_its_keys() {
+    let fixture = unbound();
+    let client = fixture.first;
+    let bindings: [(&[&str], _); 3] = [
+        (&["Ctrl x", "b"], ran("two")),
+        (&["Ctrl x", "c", "d"], ran("three")),
+        (&["o"], ran("one")),
+    ];
+    for swallow in [false, true] {
+        fixture.set(client, OLD, sequences(&bindings, swallow));
+        for _ in 0..2 {
+            assert_eq!(fixture.press(client, "Ctrl x"), [Action::NoOp]);
+            assert_eq!(fixture.press(client, "b"), ran("two"));
+            assert!(fixture.held().is_empty());
+
+            assert_eq!(fixture.press(client, "Ctrl x"), [Action::NoOp]);
+            assert_eq!(fixture.press(client, "c"), [Action::NoOp]);
+            assert_eq!(
+                fixture.held(),
+                HashMap::from([(client, vec![key("Ctrl x"), key("c")])])
+            );
+            assert_eq!(fixture.press(client, "d"), ran("three"));
+            assert!(fixture.held().is_empty());
+        }
+        assert_eq!(fixture.press(client, "o"), ran("one"));
+    }
+}
+
+#[test]
+fn a_wrong_key_is_dropped_and_ends_the_sequence() {
+    let fixture = unbound();
+    let client = fixture.first;
+    let bindings: [(&[&str], _); 2] =
+        [(&["x", "a", "b"], ran("sequence")), (&["o"], ran("single"))];
+    fixture.set(client, OLD, sequences(&bindings, false));
+    // `o` has its own binding and `x` starts the sequence, but after a prefix neither is looked up
+    // alone.
+    for prefix in [&["x"][..], &["x", "a"]] {
+        for wrong in ["u", "o", "x"] {
+            for text in prefix {
+                assert_eq!(fixture.press(client, text), [Action::NoOp]);
+            }
+            assert_eq!(fixture.press(client, wrong), [Action::NoOp]);
+            assert!(fixture.held().is_empty());
+            assert_eq!(fixture.press(client, "u"), write("u", b"u"));
+            assert_eq!(fixture.press(client, "o"), ran("single"));
+        }
+    }
+}
+
+#[test]
+fn two_layers_can_share_a_prefix() {
+    let fixture = unbound();
+    let client = fixture.first;
+    let old: [(&[&str], _); 3] = [
+        (&["x", "a"], ran("old a")),
+        (&["x", "s"], ran("old s")),
+        (&["y"], ran("old y")),
+    ];
+    let new: [(&[&str], _); 3] = [
+        (&["x", "b"], ran("new b")),
+        (&["x", "s"], ran("new s")),
+        (&["y", "y"], ran("new y y")),
+    ];
+    fixture.set(client, OLD, sequences(&old, false));
+    fixture.set(client, NEW, sequences(&new, false));
+    let after = |prefix: &str, text: &str| {
+        assert_eq!(fixture.press(client, prefix), [Action::NoOp]);
+        fixture.press(client, text)
+    };
+    assert_eq!(after("x", "a"), ran("old a"));
+    assert_eq!(after("x", "b"), ran("new b"));
+    assert_eq!(after("x", "s"), ran("new s"));
+    // The newest layer decides, even with only part of a sequence.
+    assert_eq!(after("y", "y"), ran("new y y"));
+
+    // A swallowing layer hides the older one in the middle of a sequence too.
+    fixture.set(client, NEW, sequences(&new, true));
+    assert_eq!(after("x", "b"), ran("new b"));
+    assert_eq!(after("x", "a"), [Action::NoOp]);
+    assert!(fixture.held().is_empty());
+}
+
+#[test]
+fn a_user_binding_wins_only_for_the_first_key_of_a_sequence() {
+    let fixture = normal_bindings("bind \"s\" { WriteChars \"user\"; }\nbind \"e\" {}\n");
+    let client = fixture.first;
+    let bindings: [(&[&str], _); 3] = [
+        (&["s", "a"], ran("never")),
+        (&["x", "s"], ran("bound second")),
+        (&["x", "e"], ran("empty second")),
+    ];
+    fixture.set(client, OLD, sequences(&bindings, false));
+    assert_eq!(fixture.press(client, "s"), ran("user"));
+    assert_eq!(fixture.press(client, "a"), write("a", b"a"));
+    for (second, name) in [("s", "bound second"), ("e", "empty second")] {
+        assert_eq!(fixture.press(client, "x"), [Action::NoOp]);
+        assert_eq!(fixture.press(client, second), ran(name));
+    }
+    assert_eq!(fixture.press(client, "s"), ran("user"));
+}
+
+#[test]
+fn ctrl_g_ends_a_sequence_and_then_locks() {
+    let mut config = Config::from_default_assets().unwrap();
+    config.options.default_mode = Some(InputMode::Normal);
+    let fixture = Fixture::new(config);
+    let client = fixture.first;
+    fixture.set(
+        client,
+        OLD,
+        sequences(&[(&["x", "b"], ran("sequence"))], true),
+    );
+    assert_eq!(fixture.press(client, "x"), [Action::NoOp]);
+    assert_eq!(fixture.press(client, "Ctrl g"), [Action::NoOp]);
+    assert_eq!(
+        fixture.press(client, "Ctrl g"),
+        [Action::SwitchToMode {
+            input_mode: InputMode::Locked
+        }]
+    );
+    assert_eq!(fixture.press(client, "b"), write("b", b"b"));
+}
+
+#[test]
+fn a_key_that_a_menu_takes_leaves_the_sequence_alone() {
+    let fixture = unbound();
+    let client = fixture.first;
+    let bindings: [(&[&str], _); 1] = [(&["Enter", "x"], ran("sequence"))];
+    fixture.set(client, OLD, sequences(&bindings, false));
+    assert_eq!(fixture.press_raw(client, "Enter", vec![13], true), []);
+    assert_eq!(fixture.press(client, "x"), write("x", b"x"));
+
+    assert_eq!(fixture.press(client, "Enter"), [Action::NoOp]);
+    // Neither a wrong key nor the one that would finish it counts.
+    for text in ["Esc", "x"] {
+        assert_eq!(fixture.press_raw(client, text, vec![0], true), []);
+    }
+    assert_eq!(fixture.press(client, "x"), ran("sequence"));
+}
+
+#[test]
+fn the_palette_leaves_the_sequence_alone() {
+    let fixture = unbound();
+    let client = fixture.first;
+    let bindings: [(&[&str], _); 1] = [(&["x", "b"], ran("sequence"))];
+    fixture.set(client, OLD, sequences(&bindings, false));
+    let palette = |open| {
+        fixture
+            .with(|session| session.set_command_palette_open(client, open))
+            .unwrap();
+    };
+    assert_eq!(fixture.press(client, "x"), [Action::NoOp]);
+    palette(true);
+    assert_eq!(fixture.press(client, "b"), write("b", b"b"));
+    fixture.with(|session| session.change_mode_for_all_clients(InputMode::Scroll));
+    palette(false);
+    assert_eq!(fixture.press(client, "b"), ran("sequence"));
+}
+
+#[test]
+fn an_intercepting_plugin_gets_the_keys_of_a_sequence_that_the_user_has_not_bound() {
+    let fixture = normal_bindings("bind \"s\" { WriteChars \"user\"; }");
+    let client = fixture.first;
+    let bindings: [(&[&str], _); 2] = [
+        (&["x", "b"], ran("sequence")),
+        (&["x", "s"], ran("bound second")),
+    ];
+    fixture.set(client, OLD, sequences(&bindings, false));
+    assert_eq!(fixture.press(client, "x"), [Action::NoOp]);
+    *fixture.intercepted.lock().unwrap() = Some(vec![]);
+    assert_eq!(fixture.press(client, "b"), []);
+    // Interception never gets the user's bindings, so this key goes on to the sequence.
+    assert_eq!(fixture.press(client, "s"), ran("bound second"));
+    assert_eq!(
+        fixture.intercepted.lock().unwrap().take(),
+        Some(vec![key("b")])
+    );
+    assert_eq!(fixture.press(client, "b"), write("b", b"b"));
+}
+
+#[test]
+fn a_key_for_a_dialog_or_a_nested_session_ends_the_sequence() {
+    let fixture = unbound();
+    let client = fixture.first;
+    let bindings: [(&[&str], _); 1] = [(&["x", "a", "b"], ran("sequence"))];
+    fixture.set(client, OLD, sequences(&bindings, false));
+    let dialog = |focused| fixture.dialog_focused.store(focused, Ordering::SeqCst);
+
+    // A dialog that also got the prefix does not start a sequence.
+    dialog(true);
+    assert_eq!(fixture.press(client, "x"), write("x", b"x"));
+    assert!(fixture.held().is_empty());
+    dialog(false);
+    assert_eq!(fixture.press(client, "x"), [Action::NoOp]);
+    dialog(true);
+    assert_eq!(fixture.press(client, "a"), write("a", b"a"));
+    dialog(false);
+    assert!(fixture.held().is_empty());
+    assert_eq!(fixture.press(client, "a"), write("a", b"a"));
+
+    assert_eq!(fixture.press(client, "x"), [Action::NoOp]);
+    fixture.passthrough(client, true);
+    assert!(fixture.held().is_empty());
+    assert_eq!(fixture.press(client, "a"), write("a", b"a"));
+    fixture.passthrough(client, false);
+    assert_eq!(fixture.press(client, "a"), write("a", b"a"));
+}
+
+#[test]
+fn two_clients_can_be_in_different_sequences() {
+    let fixture = unbound();
+    let (first, second) = (fixture.first, fixture.second);
+    let bindings: [(&[&str], _); 2] = [(&["x", "a"], ran("x a")), (&["y", "a"], ran("y a"))];
+    for client in [first, second] {
+        fixture.set(client, OLD, sequences(&bindings, false));
+    }
+    assert_eq!(fixture.press(first, "x"), [Action::NoOp]);
+    assert_eq!(fixture.press(second, "y"), [Action::NoOp]);
+    assert_eq!(fixture.press(first, "a"), ran("x a"));
+    assert_eq!(fixture.press(second, "a"), ran("y a"));
+}
+
+#[test]
+fn a_sequence_continues_against_the_layers_there_when_the_next_key_arrives() {
+    let fixture = unbound();
+    let client = fixture.first;
+    let set = |generation, second: &str| {
+        let bindings: [(&[&str], _); 1] = [(&["x", second], ran(second))];
+        fixture.set(client, generation, sequences(&bindings, false));
+    };
+    set(OLD, "a");
+    assert_eq!(fixture.press(client, "x"), [Action::NoOp]);
+    set(OLD, "b");
+    assert_eq!(fixture.press(client, "b"), ran("b"));
+
+    assert_eq!(fixture.press(client, "x"), [Action::NoOp]);
+    fixture.set(client, OLD, layer(&[("b", ran("single"))], false));
+    assert_eq!(fixture.press(client, "b"), [Action::NoOp]);
+    assert_eq!(fixture.press(client, "b"), ran("single"));
+
+    // Another layer keeps the sequence going when one is removed.
+    set(OLD, "a");
+    set(NEW, "b");
+    assert_eq!(fixture.press(client, "x"), [Action::NoOp]);
+    fixture.request(NEW, Some(client), None).unwrap();
+    assert_eq!(fixture.press(client, "a"), ran("a"));
+}
+
+#[test]
+fn a_sequence_does_not_outlive_its_layers_mode_or_client() {
+    type End = fn(&Fixture, ClientId);
+    let ends: [(&str, End); 6] = [
+        ("removed", |fixture, client| {
+            fixture.request(OLD, Some(client), None).unwrap();
+        }),
+        ("removed for every client", |fixture, _| {
+            fixture.request(OLD, None, None).unwrap();
+        }),
+        ("mode", |fixture, client| {
+            fixture.mode(client, InputMode::Scroll);
+        }),
+        ("mode of every client", |fixture, _| {
+            fixture.with(|session| session.change_mode_for_all_clients(InputMode::Locked));
+        }),
+        ("passthrough", |fixture, client| {
+            fixture.passthrough(client, true);
+        }),
+        ("disconnect", |fixture, client| fixture.disconnect(client)),
+    ];
+    let bindings: [(&[&str], _); 1] = [(&["x", "a", "b"], ran("sequence"))];
+    for (name, end) in ends {
+        // The change comes between two keys, or while the router waits for the overlay check.
+        for during_check in [false, true] {
+            let fixture = unbound();
+            let client = fixture.first;
+            fixture.set(client, OLD, sequences(&bindings, false));
+            assert_eq!(fixture.press(client, "x"), [Action::NoOp]);
+            assert_eq!(fixture.held().len(), 1);
+            if during_check {
+                *fixture.during_overlay_check.lock().unwrap() =
+                    Some(Box::new(move |fixture| end(fixture, client)));
+                assert_eq!(fixture.press(client, "a"), [Action::NoOp]);
+                assert!(fixture.during_overlay_check.lock().unwrap().is_none());
+            } else {
+                end(&fixture, client);
+            }
+            assert!(fixture.held().is_empty(), "{name}, {during_check}");
+            if name == "disconnect" {
+                continue;
+            }
+
+            // Back as it was, without a key in between.
+            fixture.mode(client, InputMode::Normal);
+            fixture.passthrough(client, false);
+            fixture.set(client, OLD, sequences(&bindings, false));
+            assert_eq!(
+                fixture.press(client, "a"),
+                write("a", b"a"),
+                "{name}, {during_check}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keys_are_held_only_for_a_client_that_can_continue_a_sequence() {
+    let fixture = unbound();
+    let client = fixture.first;
+    let hold = || {
+        fixture.with(|session| session.hold_layer_keys(client, vec![key("x")]));
+        fixture.held().len()
+    };
+    let bindings: [(&[&str], _); 1] = [(&["x", "a"], ran("sequence"))];
+    assert_eq!(hold(), 0);
+    fixture.set(client, OLD, sequences(&bindings, false));
+    assert_eq!(hold(), 1);
+    fixture.with(|session| session.hold_layer_keys(client, vec![]));
+    assert!(fixture.held().is_empty());
+    fixture.mode(client, InputMode::Scroll);
+    assert_eq!(hold(), 0);
+    fixture.mode(client, InputMode::Normal);
+    fixture.passthrough(client, true);
+    assert_eq!(hold(), 0);
+    fixture.passthrough(client, false);
+    assert_eq!(hold(), 1);
+    fixture.request(OLD, Some(client), None).unwrap();
+    assert_eq!(hold(), 0);
+}
+
+#[test]
+fn an_action_that_ends_a_sequence_can_change_the_mode() {
+    let fixture = unbound();
+    let client = fixture.first;
+    let lock = vec![Action::SwitchToMode {
+        input_mode: InputMode::Locked,
+    }];
+    fixture.set(
+        client,
+        OLD,
+        sequences(&[(&["x", "l"], lock.clone())], false),
+    );
+    assert_eq!(fixture.press(client, "x"), [Action::NoOp]);
+    assert_eq!(fixture.press(client, "l"), lock);
+    assert_eq!(fixture.press(client, "x"), write("x", b"x"));
 }

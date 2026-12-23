@@ -306,9 +306,10 @@ touching the user's configuration. It needs both `InterceptInput` and
 each client that should have the layer.
 
 An `InputLayer` holds `bindings` and `swallow_unmatched`, which is false when
-omitted. Each binding has `keys` and `actions`. For now `keys` must hold exactly
-one key. Empty `actions` make the key do nothing. This plugin switches between
-two layers when it receives a pipe message named `command` or `insert`:
+omitted. Each binding has `keys` and `actions`. `keys` holds one or more keys,
+pressed in order. Empty `actions` make the binding do nothing. This plugin switches
+between two layers when it receives a pipe message named `command` or `insert`. In
+the `command` layer, Ctrl+x and then b returns to the last focused pane:
 
 ```rust
 use yinz_plugin_sdk::{json, Capabilities, Error, Host, Json, PipeMessage, Plugin};
@@ -317,9 +318,9 @@ struct Modal;
 impl Modal {
     fn enter(&self, mode: &str, host: &mut Host<'_>) -> Result<(), Error> {
         let id = host.get_plugin_ids()?.plugin_id;
-        let bind = |key: Json, actions: Json| {
-            json!({"keys": [{"bare_key": key, "key_modifiers": []}], "actions": actions})
-        };
+        let key = |bare: Json| json!({"bare_key": bare, "key_modifiers": []});
+        let ctrl_x = json!({"bare_key": {"Char": "x"}, "key_modifiers": ["Ctrl"]});
+        let bind = |keys: &[Json], actions: Json| json!({"keys": keys, "actions": actions});
         // Sends `name` to `pipe` below for the client that pressed the key.
         let call = |name: &str| {
             json!([{"KeybindPipe": {
@@ -328,12 +329,13 @@ impl Modal {
         };
         let layer = match mode {
             "command" => json!({"swallow_unmatched": true, "bindings": [
-                bind(json!({"Char": "h"}), json!([{"MoveFocus": {"direction": "Left"}}])),
-                bind(json!({"Char": "l"}), json!([{"MoveFocus": {"direction": "Right"}}])),
-                bind(json!({"Char": "i"}), call("insert")),
-                bind(json!({"Char": "q"}), call("off")),
+                bind(&[key(json!({"Char": "h"}))], json!([{"MoveFocus": {"direction": "Left"}}])),
+                bind(&[key(json!({"Char": "l"}))], json!([{"MoveFocus": {"direction": "Right"}}])),
+                bind(&[ctrl_x, key(json!({"Char": "b"}))], json!(["FocusLastPane"])),
+                bind(&[key(json!({"Char": "i"}))], call("insert")),
+                bind(&[key(json!({"Char": "q"}))], call("off")),
             ]}),
-            "insert" => json!({"bindings": [bind(json!("Esc"), call("command"))]}),
+            "insert" => json!({"bindings": [bind(&[key(json!("Esc"))], call("command"))]}),
             _ => Json::Null,
         };
         host.raw_json(json!({"SetInputLayer": {"layer": layer}}))?;
@@ -357,7 +359,8 @@ Get the plugin's own ID from `get_plugin_ids`. A `KeybindPipe` with that
 A key resolves in this order:
 
 1. An open menu or the command palette takes it.
-2. The user's Normal-mode bindings apply, including ones the user left empty.
+2. The user's Normal-mode bindings apply, including ones the user left empty. In the
+   middle of a key sequence this step is skipped.
 3. A plugin that called `InterceptKeyPresses` for this client gets the key as
    `InterceptedKeyPress`, and no layer sees it. `yinz:multiple-select` does this
    while it is open. For these keys it also comes before an open menu, as it does
@@ -373,8 +376,29 @@ A key resolves in this order:
    key that a layer binds or swallows.
 5. Layers are searched from newest to oldest. The first match runs. Below a layer
    with `swallow_unmatched`, no older layer is searched and an unmatched key is
-   dropped.
+   dropped. In the middle of a sequence, an unmatched key is always dropped.
 6. The key does what it does without layers, usually reaching the terminal.
+
+A binding with several keys is a sequence:
+
+- The keys before the last are consumed. They never reach the terminal, even if the
+  sequence is not finished.
+- A key that does not continue any sequence is dropped and cancels the sequence. It
+  is not looked up on its own, and the key after it is handled normally.
+- There is no timeout. Yinz waits for the next key as long as it takes.
+- A user binding wins only for the first key. After a prefix, the next key belongs to
+  the sequence even if the user has bound it, so Ctrl+x and then Ctrl+s works
+  although the user has bound Ctrl+s.
+- Bindings and plugins can share a prefix. If one plugin binds Ctrl+x a and another
+  binds Ctrl+x b, both work. For the same sequence the newest layer wins. A newer
+  layer that binds Ctrl+x alone, or a newer one with `swallow_unmatched`, hides the
+  older layer's Ctrl+x sequences.
+- A key that a menu, the palette or an intercepting plugin takes does not affect the
+  sequence. Interception does not get keys the user has bound, so in the middle of a
+  sequence such a key still goes to the sequence.
+- A key handled by a focused dialog, a nested session or a mode other than Normal
+  cancels the sequence. So does removing the client's last layer. If a layer changes
+  during a sequence, the next key is compared with the layers there are then.
 
 Each plugin instance has one layer per client. Setting it again replaces it and
 keeps its position. `None` (`null`) removes it, and removing a missing layer
@@ -383,18 +407,20 @@ succeeds.
 Layers apply only in Normal mode. With `default_mode "locked"` they work only
 after the user unlocks into Normal mode. In the default configuration Ctrl+g is
 bound in Normal mode, so it wins over any layer and switches to Locked mode, where
-keys reach the terminal again. That way out depends on the user's binding. If the
-user removed it, bind a key that removes a swallowing layer.
+keys reach the terminal again. In the middle of a sequence Ctrl+g only cancels the
+sequence, so it takes a second press to leave a swallowing layer. That way out
+depends on the user's binding. If the user removed it, bind a key that removes a
+swallowing layer.
 
 Keys sent to a nested session, pasted text and text committed by an input method
 bypass layers. On a legacy keyboard Ctrl+J and Enter can be the same byte. A layer
 sees that byte as Enter, unless the user bound Ctrl+J in Normal mode, even to
 nothing.
 
-The whole command is refused, and nothing changes, if a binding has no key or more
-than one, if two bindings share a key (`A` and `Shift a` are the same key), if a
-permission is missing, or if the client is no longer attached. A timeout error
-leaves the outcome unknown.
+The whole command is refused, and nothing changes, if a binding has no key, if two
+bindings have the same keys (`A` and `Shift a` are the same key), if all the keys of
+one binding start another, such as `g` and `g g`, if a permission is missing, or if
+the client is no longer attached. A timeout error leaves the outcome unknown.
 
 The reply is `null` and arrives once the change applies. The server waits up to one
 second for a `KeybindPipe` handler before it reads the next key. A layer set inside
