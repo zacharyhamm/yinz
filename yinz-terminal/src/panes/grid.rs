@@ -707,6 +707,8 @@ enum RowEntry {
     Moved,
     /// The rows around the cursor moved.
     Shifted,
+    /// A reverse index moved the whole screen down and left this row blank at its top.
+    Reversed,
 }
 
 /// What [`Grid::scroll_up_rows`] or [`Grid::scroll_down_rows`] did.
@@ -852,6 +854,9 @@ pub struct Grid {
     row_entry: RowEntry,
     /// The row whose right edge the last carriage return left.
     returned_from_edge_of: Option<usize>,
+    /// Whether the cursor's row was blank after [`RowEntry::Reversed`] and has been printed from
+    /// its start since, without another movement.
+    is_filling_reversed_row: bool,
     /// Whether a row of the viewport may have `is_cut` set.
     has_cut_rows: bool,
     ring_bell: bool,
@@ -1264,6 +1269,7 @@ impl Grid {
             relinked_rows: vec![],
             row_entry: RowEntry::Settled,
             returned_from_edge_of: None,
+            is_filling_reversed_row: false,
             has_cut_rows: false,
             ring_bell: false,
             scrollback_buffer_lines: 0,
@@ -2905,6 +2911,7 @@ impl Grid {
         false
     }
     pub fn move_cursor_to_beginning_of_line(&mut self) {
+        self.is_filling_reversed_row = false;
         // A terminal driver can send more than one carriage return before a line feed.
         if self.cursor.x > 0 {
             self.returned_from_edge_of = self.is_at_printed_edge().then_some(self.cursor.y);
@@ -2923,17 +2930,21 @@ impl Grid {
     fn enter_row(&mut self, entry: RowEntry) {
         self.row_entry = entry;
         self.returned_from_edge_of = None;
+        self.is_filling_reversed_row = false;
     }
     /// Whether the cursor is where printing at the right edge of its row left it.
     fn is_at_printed_edge(&self) -> bool {
         self.cursor.x >= self.width
-            && !matches!(self.row_entry, RowEntry::Moved | RowEntry::Shifted)
+            && !matches!(
+                self.row_entry,
+                RowEntry::Moved | RowEntry::Shifted | RowEntry::Reversed
+            )
     }
     /// Whether only a carriage return followed the text at the right edge of the cursor's row.
     fn returned_from_printed_edge(&self) -> bool {
         self.cursor.x == 0
             && self.returned_from_edge_of == Some(self.cursor.y)
-            && self.row_entry != RowEntry::Shifted
+            && !matches!(self.row_entry, RowEntry::Shifted | RowEntry::Reversed)
     }
     /// Text was printed at column `x` of a row the cursor has just come to. `changed` tells
     /// whether the cell showed something else before.
@@ -2968,7 +2979,22 @@ impl Grid {
             RowEntry::Positioned if x == 0 && changed => self.start_line_at(y),
             // On the primary screen this can be a shell that edits a wrapped line.
             RowEntry::Moved if x == 0 && changed && is_alternate => self.start_line_at(y),
+            RowEntry::Reversed => self.is_filling_reversed_row = x == 0 && is_alternate,
             _ => {},
+        }
+    }
+    /// The cursor leaves the printed right edge of its row for another position. less scrolls
+    /// back by printing rows from the bottom up, each at the top of the screen. It ends a line
+    /// with a line feed also when the line just fits, so without one the line goes on in the row
+    /// below. Editors move only the rows of their text, and print a line from its first row on.
+    fn edge_left_without_line_feed(&mut self) {
+        if !self.is_filling_reversed_row {
+            return;
+        }
+        let below = self.cursor.y + 1;
+        if let Some(row) = self.viewport.get_mut(below) {
+            row.continues_url = Some(true);
+            self.output_buffer.update_line(below);
         }
     }
     /// The viewport row `y` came to be below another one than before.
@@ -3406,6 +3432,9 @@ impl Grid {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
         let from = (self.cursor.x, self.cursor.y);
         let from_edge = self.is_at_printed_edge();
+        if from_edge {
+            self.edge_left_without_line_feed();
+        }
         self.cursor.x = std::cmp::min(self.width.saturating_sub(1), x);
         let y_offset = if self.erasure_mode {
             scroll_region_top
@@ -3452,6 +3481,9 @@ impl Grid {
                         .canonical()
                         .with_bg_color(self.cursor.pending_styles.background),
                 );
+                if scroll_region_top == 0 && scroll_region_bottom + 1 == self.height {
+                    self.enter_row(RowEntry::Reversed);
+                }
             } else {
                 self.move_cursor_up(1);
             }

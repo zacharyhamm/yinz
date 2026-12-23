@@ -21,7 +21,8 @@ pub struct Row {
     pub is_canonical: bool,
     /// Whether a URL goes on here from the row above, where `is_canonical` does not tell. It does
     /// if a full-screen application went from the right edge of that row straight to the start of
-    /// this one and printed there. It does not if only one of the two rows was moved since.
+    /// this one and printed there, or scrolled back and printed that row above this one without
+    /// ending its line. It does not if only one of the two rows was moved since.
     pub(super) continues_url: Option<bool>,
     /// The pane became narrower than the row, and the text now at its right edge has not been
     /// printed since. The next row does not go on where that text is cut.
