@@ -869,6 +869,166 @@ fn a_shell_that_edits_a_wrapped_line_keeps_it_one_line() {
     );
 }
 
+/// less prints a page over itself, and the row after a wrapped one is then the last on the screen.
+#[test]
+fn a_url_that_wraps_into_the_last_row_stays_one_link_when_less_searches() {
+    let first = "https://a.com/end";
+    let width = first.len();
+    let whole = format!("{first}/more");
+    let joined = [link(first, &whole), link("/more", &whole)];
+    for screen in ["", "\x1b[?1049h"] {
+        let page = format!("{screen}1\r\n2\r\n{first} \x08:\x1b[K");
+        let repaint =
+            format!("\r\x1b[K/x\r\x1b[K\x1b[1;1H1\r\n\x1b[2;1H2\r\n\x1b[3;1H{first} \x08\x1b[4;1H");
+        // The page scrolls on to the match.
+        let search = format!("{repaint}/more\r\nnext\r\n:\x1b[K");
+        assert_eq!(links_after(4, width, &[&page, &search]), joined);
+        // Without a match there, the prompt comes next.
+        let search = format!("{repaint}\r\x1b[K:\x1b[K");
+        assert_eq!(
+            links_after(4, width, &[&page, &search]),
+            [link(first, first)]
+        );
+        // A row in the middle fills the last one and makes it scroll as well.
+        let middle = "/a/b/c/d/e/f/g/hi";
+        let whole = format!("{first}{middle}/more");
+        let search = format!("{repaint}{middle} \x08/more\r\n:\x1b[K");
+        assert_eq!(
+            links_after(4, width, &[&page, &search]),
+            [
+                link(first, &whole),
+                link(middle, &whole),
+                link("/more", &whole)
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_wrapped_message_in_place_of_a_prompt_is_not_part_of_the_url_above() {
+    let first = "https://a.com/end";
+    let width = first.len();
+    let message = "\r\x1b[K\x1b[7mPattern not found  (press RETURN)\x1b[27m";
+    for screen in ["", "\x1b[?1049h"] {
+        let page = format!("{screen}1\r\n2\r\n{first} \x08:\x1b[K");
+        assert_eq!(
+            links_after(4, width, &[&page, message]),
+            [link(first, first)],
+            "{screen:?}"
+        );
+        // Nor in the scrollback, which keeps the rows of a line together.
+        let mut grid = create_grid_with_size_and_raw(4, width, page.as_bytes());
+        for step in [message, "\r\n1\r\n2\r\n3\r\n4"] {
+            feed_bytes(&mut grid, step.as_bytes());
+            shown_links(&mut grid);
+        }
+        let above = grid.lines_above.iter();
+        assert!(above
+            .map(|row| row.columns.iter().map(|c| c.character).collect::<String>())
+            .all(|row| !row.contains("endPattern")),);
+    }
+}
+
+#[test]
+fn a_status_line_does_not_continue_the_url_it_replaces() {
+    let first = "https://a.com/end";
+    let width = first.len();
+    let status = format!("{first}/more");
+    let visible = [link(first, first)];
+    for screen in ["", "\x1b[?1049h"] {
+        // The status line can be in the last row, which pagers use for a prompt.
+        for above in ["", "1\r\n2\r\n3\r\n4\r\n"] {
+            let shown = format!("{screen}{above}{status}");
+            for replace in [
+                "\r\x1b[KDone",
+                "\r\x1b[2KDone",
+                "\x1b[2K\rDone",
+                "\r\x1b[JDone",
+                "\rDone      ",
+            ] {
+                let rows = if above.is_empty() { 4 } else { 3 };
+                let steps = [shown.as_str(), replace, "\r\n"];
+                for steps in [&steps[..2], &steps[..]] {
+                    assert_eq!(links_after(rows, width, steps), visible, "{steps:?}");
+                }
+            }
+        }
+    }
+    for replace in [
+        "\x1b[2K\x1b[GDone",
+        "\x1b[1G\x1b[KDone",
+        // The two texts can begin with the same characters.
+        "\r/usr/bin",
+    ] {
+        assert_eq!(
+            links_after(4, width, &[&status, replace, "\r\n"]),
+            visible,
+            "{replace:?}"
+        );
+    }
+    // The URL is only one character wider than the pane.
+    let steps = [format!("{first}x"), "\r\x1b[KDone\r\n".to_owned()];
+    assert_eq!(links_after(4, width, &[&steps[0], &steps[1]]), visible);
+    // The program goes up to erase every row but the first.
+    let middle = "/a/b/c/d/e/f/g/hi";
+    let status = format!("{first}{middle}/more");
+    let up = "\x1b[2K\x1b[1A\x1b[2K\x1b[GDone\r\n";
+    assert_eq!(links_after(4, width, &[&status, up]), visible);
+    // The rows stay apart in the scrollback and at another width.
+    let steps = [
+        format!("{first}/more"),
+        "\r\x1b[KDone\r\n1\r\n2\r\n3\r\n4\r\n5".to_owned(),
+    ];
+    for cols in [width, width - 2, width * 3] {
+        let mut grid = create_grid_with_size_and_raw(4, width, b"");
+        for step in &steps {
+            feed_bytes(&mut grid, step.as_bytes());
+            shown_links(&mut grid);
+        }
+        grid.change_size(4, cols);
+        for _ in 0..8 {
+            grid.scroll_up_one_line();
+        }
+        let links = shown_links(&mut grid);
+        let text: String = links.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(text, first, "{cols}");
+        assert!(links.iter().all(|(_, uri)| uri == first), "{links:?}");
+    }
+    // A URL that takes the place of another is one link again.
+    let next = format!("\r\x1b[K{first}/other");
+    let other = format!("{first}/other");
+    assert_eq!(
+        links_after(5, width, &[&format!("{first}/more"), &next]),
+        [
+            link(first, first),
+            link(first, &other),
+            link("/other", &other)
+        ]
+    );
+}
+
+#[test]
+fn a_shell_that_erases_a_wrapped_row_keeps_it_one_line() {
+    // Shells take away the last word and wait for the next key in the same way as a status line is
+    // replaced. They ask for bracketed paste while they edit.
+    let first = "https://a.com/end";
+    let command = format!("\x1b[?2004h{first}more");
+    let joined = |rest: &str| {
+        let url = format!("{first}{rest}");
+        [link(first, &url), link(rest, &url)]
+    };
+    let steps = [command.as_str(), "\r\x1b[K", "x", "y"];
+    assert_eq!(links_after(4, first.len(), &steps[..3]), joined("x"));
+    assert_eq!(links_after(4, first.len(), &steps), joined("xy"));
+    // The command it then runs shows a status line.
+    let steps = [
+        "\x1b[?2004h$ \x1b[?2004l\r\r\n",
+        &format!("{first}/more"),
+        "\r\x1b[KDone\r\n",
+    ];
+    assert_eq!(links_after(4, first.len(), &steps), [link(first, first)]);
+}
+
 #[test]
 fn a_render_for_one_client_leaves_changed_links_for_the_others() {
     let mut grid = create_grid_with_size_and_raw(4, 10, b"https://a.com/foobar\r\nlast");

@@ -1157,15 +1157,17 @@ the next row over its prompt when it scrolls on. On the alternate screen, which
 well. If only the first rows of a URL fit above the prompt, the link ends with them.
 When other programs scroll back and print a row above another, the two rows stay
 separate. Other text printed later at the start of a joined row begins a new line,
-and so does text that follows a line feed at the edge.
+such as a status line that replaces a longer one, and so does text that follows a line
+feed at the edge. A shell that edits a wrapped command line keeps it one line.
 
 When a program breaks a URL in any other way, such as on the main screen, inside a
 margin or panel, or with a line feed, only its first row is linked, and that link
 opens an incomplete URL. The same happens when an editor prints only the second row
 of a wrapped URL and its first character changed, because that looks like a new
 line. It also happens when `less` scrolls back on the main screen, as with
-`less -FRX`, the options Git gives `less` by default. Copy the whole URL instead, or
-have the program draw the screen again.
+`less -FRX`, the options Git gives `less` by default, and after you delete back to the
+start of a wrapped row in a shell that does not use bracketed paste, such as bash
+before 5.1. Copy the whole URL instead, or have the program draw the screen again.
 
 A link can also be too long. `nano` and other curses programs print a line that is
 exactly as wide as the pane in the same way as a URL that they broke there. If such a

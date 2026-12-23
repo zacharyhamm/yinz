@@ -22,7 +22,7 @@ pub(super) enum RowEdge {
     /// The row was printed after a reverse index, and the cursor left it without a line feed. The
     /// line goes on if the program is less. In others it may have ended.
     LeftAfterReverseIndex,
-    /// The line goes on in the next row.
+    /// The program is less, and the line goes on in the next row.
     GoesOn,
 }
 

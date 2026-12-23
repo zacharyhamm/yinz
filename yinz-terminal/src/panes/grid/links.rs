@@ -173,6 +173,35 @@ impl Grid {
             && scheme_at(row.columns.iter().map(|cell| cell.character)).is_none()
     }
 
+    /// Whether text at the start of the viewport row `y`, which the terminal wrapped, would go on
+    /// a URL that begins above it.
+    pub(super) fn url_reaches_end_of_row_above(&self, y: usize) -> bool {
+        let mut goes_on = self.viewport.get(y).is_some_and(|row| !row.is_canonical);
+        let mut text: Vec<char> = self
+            .viewport
+            .range(..y.min(self.viewport.len()))
+            .rev()
+            .chain(self.lines_above.back())
+            .take_while(|row| std::mem::replace(&mut goes_on, !row.is_canonical))
+            .flat_map(|row| row.columns.iter().rev())
+            .map(|cell| cell.character)
+            .take_while(|c| !ends_url(*c))
+            .take(MAX_URL_CELLS)
+            .collect();
+        text.reverse();
+        text.iter()
+            .enumerate()
+            .filter(|(_, c)| **c == ':')
+            .any(|(colon, _)| {
+                URL_SCHEMES.into_iter().any(|scheme| {
+                    let start = scheme.find(':').and_then(|at| colon.checked_sub(at));
+                    start.is_some_and(|start| {
+                        scheme_at(text[start..].iter().copied()) == Some(scheme)
+                    })
+                })
+            })
+    }
+
     /// Refresh the links of the viewport rows that hold one line of text.
     fn refresh_links_of_line(&mut self, rows: Range<usize>) {
         // The line can begin in the scrollback, which keeps it as one row, and go on below a

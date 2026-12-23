@@ -706,6 +706,13 @@ enum RowEntry {
     Positioned,
     /// With any other movement. Shells use these to edit a line that the terminal wrapped.
     Moved,
+    /// Back to its start after printing in it or erasing it, by a program that prints on the
+    /// primary screen and does not edit a line there. It replaces what the row shows, as a status
+    /// line does.
+    Returned {
+        /// Whether text was printed since. So far, it was what the row already showed.
+        repainting: bool,
+    },
     /// The rows around the cursor moved.
     Shifted,
     /// A reverse index moved the whole screen down and left this row blank at its top.
@@ -726,6 +733,10 @@ enum PromptRow {
     /// The row was then erased, or less made the terminal wrap into it with a space that it took
     /// back. Text may have been printed in it since.
     Blank,
+    /// Text printed over the `Blank` row filled it, and the terminal wrapped into a new last row.
+    /// The text can be the rest of the line above or a message. less makes the terminal wrap with
+    /// a space that it takes back only for the former.
+    Overflowed,
 }
 
 /// less prints this line where it leaves out text, not as a part of the line above.
@@ -2938,7 +2949,19 @@ impl Grid {
         if self.cursor.x > 0 {
             self.returned_from_edge_of = self.is_at_printed_edge().then_some(self.cursor.y);
             self.row_entry = match self.row_entry {
-                RowEntry::Wrapped if self.cursor.x == 1 => RowEntry::Wrapped,
+                // Shells make the terminal wrap with a space, which they then print over.
+                RowEntry::Wrapped
+                    if self.cursor.x == 1
+                        && (!self.may_show_status_line()
+                            || self.starts_with_space(self.cursor.y)) =>
+                {
+                    RowEntry::Wrapped
+                },
+                RowEntry::Settled | RowEntry::Wrapped | RowEntry::Returned { .. }
+                    if self.may_show_status_line() =>
+                {
+                    RowEntry::Returned { repainting: false }
+                },
                 RowEntry::Positioned => RowEntry::Positioned,
                 // The line feed came first.
                 entry @ RowEntry::FromEdge {
@@ -2948,6 +2971,22 @@ impl Grid {
             };
         }
         self.cursor.x = 0;
+    }
+    /// Whether text printed over a row can be a status line that takes the place of another.
+    /// Shells print over rows in the same way when they edit a wrapped line, and ask for
+    /// bracketed paste while they do.
+    fn may_show_status_line(&self) -> bool {
+        self.alternate_screen_state.is_none() && !self.bracketed_paste_mode
+    }
+    fn starts_with_space(&self, y: usize) -> bool {
+        let first = self.viewport.get(y).and_then(|row| row.columns.front());
+        first.is_some_and(|cell| cell.character == ' ')
+    }
+    /// The cursor's row was erased from its start on, or all of it was.
+    fn row_erased_from_start(&mut self) {
+        if self.row_entry == RowEntry::Moved && self.may_show_status_line() {
+            self.row_entry = RowEntry::Returned { repainting: false };
+        }
     }
     fn enter_row(&mut self, entry: RowEntry) {
         self.row_entry = entry;
@@ -2969,10 +3008,11 @@ impl Grid {
             && self.returned_from_edge_of == Some(self.cursor.y)
             && !matches!(self.row_entry, RowEntry::Shifted | RowEntry::Reversed)
     }
-    /// Text was printed at column `x` of a row the cursor has just come to. `changed` tells
-    /// whether the cell showed something else before.
+    /// `printed` was printed at column `x` of a row the cursor has just come to, where the pane
+    /// showed `shown` before.
     #[cold]
-    fn row_printed_after_entry(&mut self, x: usize, changed: bool) {
+    fn row_printed_after_entry(&mut self, x: usize, shown: char, printed: char) {
+        let changed = shown != printed;
         self.returned_from_edge_of = None;
         let is_alternate = self.alternate_screen_state.is_some();
         let y = self.cursor.y;
@@ -3002,6 +3042,17 @@ impl Grid {
             RowEntry::Positioned if x == 0 && changed => self.start_line_at(y),
             // On the primary screen this can be a shell that edits a wrapped line.
             RowEntry::Moved if x == 0 && changed && is_alternate => self.start_line_at(y),
+            RowEntry::Returned { repainting } if x == 0 || repainting => {
+                if !changed {
+                    self.row_entry = RowEntry::Returned { repainting: true };
+                } else if (x == 0 || shown != ' ')
+                    && !self.line_goes_on_over_prompt()
+                    && self.url_reaches_end_of_row_above(y)
+                {
+                    // Without a URL, the row stays a part of the line that was wrapped into it.
+                    self.start_line_at(y);
+                }
+            },
             RowEntry::Reversed => self.is_filling_reversed_row = x == 0 && is_alternate,
             _ => {},
         }
@@ -3045,20 +3096,17 @@ impl Grid {
     /// there belongs to the line only once [`Grid::join_text_printed_over_prompt`] tells so.
     fn wrapping_space_taken_back(&mut self) {
         let y = self.cursor.y;
-        if self.row_entry != RowEntry::Wrapped
-            || self.cursor.x != 1
-            || y + 1 != self.height
-            || self.scroll_region != (0, y)
-        {
+        if self.row_entry != RowEntry::Wrapped || self.cursor.x != 1 || !self.starts_with_space(y) {
             return;
         }
-        if let Some(row) = self.viewport.get_mut(y)
-            && row
-                .columns
-                .front()
-                .is_some_and(|cell| cell.character == ' ')
-        {
-            row.continues_url = Some(false);
+        if let Some(above) = y.checked_sub(1) {
+            if self.prompt_row == PromptRow::Overflowed {
+                self.join_to_row_above(above);
+            }
+            self.viewport[above].edge = RowEdge::GoesOn;
+        }
+        if y + 1 == self.height && self.scroll_region == (0, y) {
+            self.viewport[y].continues_url = Some(false);
             self.prompt_row = PromptRow::Blank;
             self.output_buffer.update_line(y);
         }
@@ -3086,35 +3134,63 @@ impl Grid {
         }
         self.start_line_at(y);
     }
-    /// The cursor leaves its [`PromptRow::Blank`] row for the next one. If a pager printed text
-    /// there in place of its prompt, that is the rest of the line above, unless that line had
-    /// ended. The prompt itself never scrolls up, so before this the text could have been another
-    /// prompt.
+    /// Whether the cursor is in a [`PromptRow::Blank`] row below a line that goes on, so that text
+    /// printed there can be the rest of that line.
+    fn line_goes_on_over_prompt(&self) -> bool {
+        let y = self.cursor.y;
+        self.prompt_row == PromptRow::Blank
+            && self.scroll_region == (0, self.height.saturating_sub(1))
+            && y + 1 == self.height
+            && y.checked_sub(1)
+                .and_then(|above| self.viewport.get(above))
+                .is_some_and(|above| above.edge == RowEdge::GoesOn)
+    }
+    /// A line feed takes the cursor from its [`PromptRow::Blank`] row to the next one. If a pager
+    /// printed text there in place of its prompt, that is the rest of the line above, unless that
+    /// line had ended. The prompt itself never scrolls up, so before this the text could have been
+    /// another prompt.
     #[cold]
     fn join_text_printed_over_prompt(&mut self) {
-        let y = self.cursor.y;
-        if self.scroll_region != (0, self.height.saturating_sub(1))
-            || y == 0
-            || y + 1 != self.height
-            || self
-                .viewport
-                .get(y - 1)
-                .is_none_or(|row| row.edge != RowEdge::GoesOn)
-        {
+        if !self.line_goes_on_over_prompt() {
             return;
         }
-        let Some(row) = self.viewport.get_mut(y) else {
-            return;
-        };
-        let text = row.columns.iter().map(|cell| cell.character);
-        if text
-            .take(LESS_SKIPPED_TEXT.len())
-            .eq(LESS_SKIPPED_TEXT.chars())
-        {
+        let y = self.cursor.y;
+        if self.shows_skipped_text(y) {
             self.start_line_at(y);
         } else {
+            self.join_to_row_above(y);
+        }
+    }
+    /// The terminal is about to wrap text out of its [`PromptRow::Blank`] row. Returns whether that
+    /// text can still turn out to be the rest of the line above. Until then it is a line of its own.
+    #[cold]
+    fn overflow_prompt_row(&mut self) -> bool {
+        if !self.line_goes_on_over_prompt() {
+            return false;
+        }
+        let y = self.cursor.y;
+        let can_go_on = !self.shows_skipped_text(y)
+            && (self.alternate_screen_state.is_some() || !self.viewport[y].is_canonical);
+        self.start_line_at(y);
+        can_go_on
+    }
+    fn shows_skipped_text(&self, y: usize) -> bool {
+        self.viewport.get(y).is_some_and(|row| {
+            let text = row.columns.iter().map(|cell| cell.character);
+            text.take(LESS_SKIPPED_TEXT.len())
+                .eq(LESS_SKIPPED_TEXT.chars())
+        })
+    }
+    /// The viewport row `y`, which a pager printed over its prompt, is the rest of the line above.
+    fn join_to_row_above(&mut self, y: usize) {
+        let is_alternate = self.alternate_screen_state.is_some();
+        if let Some(row) = self.viewport.get_mut(y) {
             // On the primary screen only a wrap by the terminal joins rows.
-            row.continues_url = self.alternate_screen_state.is_some().then_some(true);
+            row.continues_url = is_alternate.then_some(true);
+            if !is_alternate && self.prompt_row == PromptRow::Overflowed {
+                row.is_canonical = false;
+                self.kitty_invalidate_anchors();
+            }
             self.output_buffer.update_line(y);
         }
     }
@@ -3224,9 +3300,9 @@ impl Grid {
                 let index = row.cell_index_at_column(x)?;
                 Some(row.columns[index].character)
             });
-            let changed = shown.unwrap_or(' ') != terminal_character.character;
+            let printed = terminal_character.character;
             self.add_character_at_cursor_position(terminal_character, false);
-            self.row_printed_after_entry(x, changed);
+            self.row_printed_after_entry(x, shown.unwrap_or(' '), printed);
         }
         self.move_cursor_forward_until_edge(character_width);
         if self.cursor.x >= self.width {
@@ -3477,16 +3553,15 @@ impl Grid {
         self.output_buffer.update_all_lines();
     }
     fn line_wrap(&mut self) {
-        if self.prompt_row == PromptRow::Blank {
-            self.join_text_printed_over_prompt();
-        }
+        let overflows_prompt_row =
+            self.prompt_row == PromptRow::Blank && self.overflow_prompt_row();
         if self.cursor.x < self.width
             && let Some(row) = self.viewport.get_mut(self.cursor.y)
         {
             // A wide character did not fit in the last column.
             row.remove_blank_at_edge(self.width);
         }
-        self.set_row_edge(RowEdge::GoesOn);
+        self.set_row_edge(RowEdge::Unknown);
         self.cursor.x = 0;
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
         if self.cursor.y == scroll_region_bottom {
@@ -3498,6 +3573,9 @@ impl Grid {
                 .with_agent_theme(Some(self.agent_theme.active.clone()));
             self.scroll_region_up_at_bottom(wrapped_row);
             self.enter_row(RowEntry::Wrapped);
+            if overflows_prompt_row {
+                self.prompt_row = PromptRow::Overflowed;
+            }
         } else if self.cursor.y == self.height.saturating_sub(1) {
             // the cursor is on the last line of the screen but below the scroll region's
             // bottom margin: there is nowhere to scroll to, so we wrap onto the same line
@@ -3585,6 +3663,7 @@ impl Grid {
         } else {
             self.cursor.y = std::cmp::min(self.height.saturating_sub(1), y + y_offset);
         }
+        let prompt_row = self.prompt_row;
         self.enter_row(match (self.cursor.x, self.cursor.y) {
             (0, y) if from_edge && y == from.1 + 1 => RowEntry::FromEdge {
                 line_feed: false,
@@ -3598,7 +3677,12 @@ impl Grid {
             _ => RowEntry::Positioned,
         });
         if self.cursor.x == 0 && self.cursor.y + 1 == self.height {
-            self.prompt_row = PromptRow::Positioned;
+            // The position after the space that less took back moves nothing. The row is still the
+            // one its prompt or the rest of the line comes to.
+            self.prompt_row = match (self.row_entry, prompt_row) {
+                (RowEntry::Wrapped, PromptRow::Blank) => PromptRow::Blank,
+                _ => PromptRow::Positioned,
+            };
         }
         self.pad_lines_until(self.cursor.y, pad_character.clone());
         self.pad_current_line_until(self.cursor.x, pad_character);
@@ -3742,6 +3826,10 @@ impl Grid {
         }
     }
     pub fn move_cursor_to_column(&mut self, column: usize) {
+        if column == 0 && self.may_show_status_line() {
+            // Status lines use this in place of a carriage return.
+            self.move_cursor_to_beginning_of_line();
+        }
         self.cursor.x = column;
         let pad_character = EMPTY_TERMINAL_CHARACTER;
         self.pad_current_line_until(self.cursor.x, pad_character);
