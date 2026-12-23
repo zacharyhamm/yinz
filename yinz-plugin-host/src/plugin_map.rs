@@ -964,6 +964,24 @@ impl PluginMap {
         copies.all(|copy| copy == Some(first)).then_some(first)
     }
 
+    /// The subscriptions and host state of each live copy of `id`. Retired, cancelled and
+    /// crashed copies are left out. The caller reads the handles after releasing the map lock.
+    pub(crate) fn live_registrations(
+        &self,
+        id: PluginId,
+    ) -> Vec<(Arc<Mutex<Subscriptions>>, InstanceHost)> {
+        self.instance_hosts
+            .iter()
+            .filter_map(|(key @ (plugin, client), host)| {
+                (*plugin == id
+                    && self.contains(id, *client)
+                    && !self.availability.get(key)?.load(Ordering::Acquire))
+                .then_some(())?;
+                Some((self.plugin_assets.get(key)?.1.clone(), host.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) fn manifest_tag(&self, id: PluginId, client: ClientId) -> Option<Arc<str>> {
         self.instance_hosts.get(&(id, client))?.manifest_tag.clone()
     }

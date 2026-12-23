@@ -1,10 +1,22 @@
 //! Session lifecycle operations reuse the loader and its retained retry metadata.
 use super::*;
+use std::collections::BTreeSet;
 use yinz_types::cli::{PluginOperation, PluginRequest, PluginResponse, PluginState, PluginStatus};
+use yinz_types::input::hooks::Hooks;
 
 // A single diagnostic can exceed the entire IPC frame. Leave room for other
 // statuses even when JSON escaping costs six bytes per input byte.
 const MAX_STATUS_ERROR_BYTES: usize = 8 * 1024;
+
+/// Each bound hook point's alias or location. The configuration can hold secrets, so only the
+/// name is copied.
+pub(crate) fn hook_bindings(hooks: &Hooks) -> BTreeMap<String, String> {
+    hooks
+        .inner()
+        .iter()
+        .map(|(point, plugin)| (point.as_str().to_owned(), plugin.location_string()))
+        .collect()
+}
 
 fn status_identity(value: &str) -> String {
     const LIMIT: usize = 256;
@@ -327,7 +339,7 @@ impl PluginBridge {
 
     pub(crate) fn reconcile_background_plugins(
         &mut self,
-        declarations: std::collections::BTreeSet<RunPluginOrAlias>,
+        declarations: BTreeSet<RunPluginOrAlias>,
         client: ClientId,
     ) -> Result<()> {
         let aliases = self.plugin_aliases.lock().unwrap().clone();
@@ -354,7 +366,7 @@ impl PluginBridge {
                 }
             })
             .collect();
-        let removed: std::collections::BTreeSet<_> = self
+        let removed: BTreeSet<_> = self
             .configured_plugins
             .iter()
             .filter(|old| {
@@ -410,6 +422,30 @@ impl PluginBridge {
 
     fn stop_plugin(&mut self, id: PluginId) -> Result<()> {
         self.unload_plugin(id)
+    }
+
+    /// The sorted event and permission names registered by the live copies of a plugin.
+    /// Never waits for a guest lock, which a running plugin call can hold without limit.
+    fn registrations(&self, id: PluginId, run: &RunPlugin) -> (Vec<String>, Option<Vec<String>>) {
+        let copies = self.plugin_map.lock().unwrap().live_registrations(id);
+        let mut subscriptions = BTreeSet::new();
+        let mut permissions = BTreeSet::new();
+        for (events, host) in copies {
+            let events = events.lock().unwrap_or_else(PoisonError::into_inner);
+            subscriptions.extend(events.iter().map(ToString::to_string));
+            drop(events);
+            permissions.extend(
+                host.permissions()
+                    .into_iter()
+                    .flatten()
+                    .map(|permission| permission.to_string()),
+            );
+        }
+        let builtin = matches!(run.location, RunPluginLocation::Yinz(_));
+        (
+            subscriptions.into_iter().collect(),
+            (!builtin).then(|| permissions.into_iter().collect()),
+        )
     }
 
     fn plugin_status(&self, id: PluginId, run: &RunPlugin) -> PluginStatus {
@@ -505,6 +541,7 @@ impl PluginBridge {
             },
             (error, build) => error.or(build),
         };
+        let (subscriptions, permissions) = self.registrations(id, run);
         PluginStatus {
             runner_name,
             runner_version,
@@ -530,6 +567,8 @@ impl PluginBridge {
             latest_error,
             pane,
             commands: yinz_types::plugin_commands::commands_of(id),
+            subscriptions,
+            permissions,
         }
     }
 
@@ -545,6 +584,7 @@ impl PluginBridge {
                     .iter()
                     .map(|(id, run)| self.plugin_status(*id, run))
                     .collect(),
+                ..Default::default()
             });
         }
         let target = request
@@ -649,7 +689,7 @@ impl PluginBridge {
         } else {
             if request.operation != PluginOperation::Start {
                 if request.operation == PluginOperation::Inspect {
-                    return Ok(PluginResponse { plugins: vec![] });
+                    return Ok(PluginResponse::default());
                 }
                 anyhow::bail!("{target} not loaded; use plugins start");
             }
@@ -740,6 +780,10 @@ impl PluginBridge {
                         status.state = PluginState::Stopped;
                         status.clients.clear();
                         status.pending_permissions.clear();
+                        status.subscriptions.clear();
+                        if let Some(permissions) = &mut status.permissions {
+                            permissions.clear();
+                        }
                         statuses.push(status);
                         continue;
                     },
@@ -748,6 +792,9 @@ impl PluginBridge {
                 statuses.push(self.plugin_status(id, &run));
             }
         }
-        Ok(PluginResponse { plugins: statuses })
+        Ok(PluginResponse {
+            plugins: statuses,
+            ..Default::default()
+        })
     }
 }

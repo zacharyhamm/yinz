@@ -770,6 +770,88 @@ pub fn a_shared_context_menu_hook_is_loaded_on_the_first_request() {
     );
 }
 
+#[test]
+#[serial(plugin_tests)]
+pub fn running_list_shows_unloaded_hooks_without_their_configuration() {
+    use yinz_types::cli::{PluginOperation, PluginRequest, PluginResponse};
+    use yinz_types::input::hooks::{HookPoint, Hooks};
+    use yinz_types::input::layout::PluginAlias;
+
+    let temp_folder = tempdir().unwrap();
+    let (plugin_thread_sender, screen_receiver, teardown) =
+        owned_default(Some(temp_folder.path().to_owned()), None);
+    let _log = teardown.screen_log(screen_receiver);
+    let client_id = ClientId::new(1);
+    let mut missing = RunPlugin {
+        location: RunPluginLocation::File("/missing/policy/plugin.kdl".into()),
+        ..Default::default()
+    };
+    missing.configuration.insert("token", "hunter2-secret");
+    let _ = plugin_thread_sender.send(PluginInstruction::Reconfigure {
+        plugin_aliases: Default::default(),
+        client_id,
+        keybinds: None,
+        default_mode: None,
+        default_shell: None,
+        layout_dir: None,
+        user_plugin_dir: None,
+        site_plugin_dir: None,
+        hooks: Hooks::from_data(BTreeMap::from([
+            (HookPoint::AgentExit, RunPluginOrAlias::RunPlugin(missing)),
+            (
+                HookPoint::PaneExit,
+                RunPluginOrAlias::Alias(PluginAlias::new("my-policy", &None, None)),
+            ),
+        ])),
+        context_menu: Default::default(),
+        was_written_to_disk: false,
+    });
+    let request = |operation, target: Option<&str>| -> PluginResponse {
+        let (reply, response) = std::sync::mpsc::channel();
+        let _ = plugin_thread_sender.send(PluginInstruction::PluginRequest {
+            request: PluginRequest {
+                operation,
+                target: target.map(Into::into),
+                configuration: None,
+                fallback: None,
+                candidates: vec![],
+                caller: None,
+            },
+            client_id,
+            reply,
+        });
+        response.recv_timeout(default_timeout()).unwrap().unwrap()
+    };
+    let list = request(PluginOperation::List, None);
+    let inspect = request(PluginOperation::Inspect, Some("plugin_9000"));
+    teardown.finish();
+
+    assert_eq!(
+        list.hooks,
+        Some(BTreeMap::from([
+            (
+                "agent_exit".to_owned(),
+                "file:/missing/policy/plugin.kdl".to_owned()
+            ),
+            ("pane_exit".to_owned(), "my-policy".to_owned()),
+        ]))
+    );
+    assert!(
+        !list
+            .plugins
+            .iter()
+            .any(|plugin| plugin.location.contains("/missing/policy")),
+        "{:?}",
+        list.plugins
+    );
+    let json = serde_json::to_string(&list).unwrap();
+    assert!(
+        !json.contains("hunter2") && !json.contains("token"),
+        "{json}"
+    );
+    assert_eq!(inspect.hooks, None);
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod registry {
     use super::*;

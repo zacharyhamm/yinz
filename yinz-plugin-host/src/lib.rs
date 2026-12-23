@@ -1438,8 +1438,16 @@ pub fn plugin_thread_main(
             } => {
                 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
                 plugin_tests::runner_probe::inspect(&plugin_bridge, &hooks, notification_policy);
+                let list = request.operation == yinz_types::cli::PluginOperation::List;
                 let result = plugin_bridge
                     .plugin_request(request, client_id)
+                    .map(|mut response| {
+                        if list {
+                            response.hooks =
+                                Some(plugin_bridge::background_plugins::hook_bindings(&hooks));
+                        }
+                        response
+                    })
                     .map_err(|error| format!("{error:#}"));
                 let _ = reply.send(result);
             },

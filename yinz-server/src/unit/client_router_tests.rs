@@ -1896,6 +1896,21 @@ fn early_plugin_request() -> ClientToServerMsg {
     }
 }
 
+/// Stands for the screen thread: reports `interceptors` to the next request for them.
+fn answer_key_interceptors(
+    screen: &Receiver<(ScreenInstruction, ErrorContext)>,
+    interceptors: BTreeMap<ClientId, PluginId>,
+) {
+    loop {
+        if let ScreenInstruction::ListKeyInterceptors { reply } =
+            screen.recv_timeout(ROUTER_TEST_TIMEOUT).unwrap().0
+        {
+            reply.send(interceptors).unwrap();
+            return;
+        }
+    }
+}
+
 fn early_data_request() -> ClientToServerMsg {
     ClientToServerMsg::DataRequest {
         request_id: "data".into(),
@@ -1922,7 +1937,10 @@ fn requests_received_during_startup_run_once_after_the_session_is_published() {
             early_plugin_request(),
             ServerToClientMsg::PluginResponse {
                 request_id: "plugin".into(),
-                result: Ok(yinz_types::cli::PluginResponse { plugins: vec![] }),
+                result: Ok(yinz_types::cli::PluginResponse {
+                    key_interceptors: Some(Default::default()),
+                    ..Default::default()
+                }),
             },
         ),
         (
@@ -1939,10 +1957,14 @@ fn requests_received_during_startup_run_once_after_the_session_is_published() {
         let state = Arc::new(RwLock::new(SessionState::new()));
         let os = CapturingOs::default();
         let plugins = threads.plugin_receiver.clone();
+        let screen = threads.screen_receiver.clone();
         let worker = thread::spawn(move || match plugins.recv().unwrap().0 {
-            PluginInstruction::PluginRequest { reply, .. } => reply
-                .send(Ok(yinz_types::cli::PluginResponse { plugins: vec![] }))
-                .unwrap(),
+            PluginInstruction::PluginRequest { reply, .. } => {
+                reply
+                    .send(Ok(yinz_types::cli::PluginResponse::default()))
+                    .unwrap();
+                answer_key_interceptors(&screen, Default::default());
+            },
             PluginInstruction::DataRequest { reply, .. } => {
                 reply.send(Ok("answered".into())).unwrap()
             },
@@ -2127,6 +2149,7 @@ fn a_plugin_request_runs_after_the_initial_tabs_of_a_published_session() {
     let (session, threads, pending) = session_opening_tabs();
     let to_plugin = session.senders.to_plugin.clone().unwrap();
     let plugins = threads.plugin_receiver.clone();
+    let screen = threads.screen_receiver.clone();
     let worker = thread::spawn(move || {
         // Stands for the `NewTab` that registers the layout's plugins.
         let first = plugins.recv().unwrap().0;
@@ -2137,7 +2160,8 @@ fn a_plugin_request_runs_after_the_initial_tabs_of_a_published_session() {
         let PluginInstruction::PluginRequest { reply, .. } = plugins.recv().unwrap().0 else {
             panic!("expected the plugin request");
         };
-        reply.send(Ok(PluginResponse { plugins: vec![] })).unwrap();
+        reply.send(Ok(PluginResponse::default())).unwrap();
+        answer_key_interceptors(&screen, Default::default());
     });
     ON_SESSION_WAIT.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
@@ -2160,7 +2184,10 @@ fn a_plugin_request_runs_after_the_initial_tabs_of_a_published_session() {
         [
             ServerToClientMsg::PluginResponse {
                 request_id: "plugin".into(),
-                result: Ok(PluginResponse { plugins: vec![] }),
+                result: Ok(PluginResponse {
+                    key_interceptors: Some(Default::default()),
+                    ..Default::default()
+                }),
             },
             ServerToClientMsg::UnblockInputThread
         ]
@@ -2229,4 +2256,124 @@ fn a_data_request_does_not_wait_for_the_initial_tabs() {
             result: Ok("answered".into()),
         })
     );
+}
+
+/// Routes one plugin request whose plugin thread answers `answer`. `interceptors` is what the
+/// screen reports, or `None` for a screen that takes the instruction and never replies.
+/// Also returns whether the screen was asked.
+fn routed_plugin_request(
+    operation: yinz_types::cli::PluginOperation,
+    answer: std::result::Result<yinz_types::cli::PluginResponse, String>,
+    interceptors: Option<BTreeMap<ClientId, PluginId>>,
+) -> (
+    std::result::Result<yinz_types::cli::PluginResponse, String>,
+    bool,
+) {
+    let (session, threads) = paused_session();
+    let plugins = threads.plugin_receiver.clone();
+    let screen = threads.screen_receiver.clone();
+    let worker = thread::spawn(move || {
+        let PluginInstruction::PluginRequest { reply, .. } = plugins.recv().unwrap().0 else {
+            panic!("expected the plugin request");
+        };
+        reply.send(answer).unwrap();
+        if let Some(interceptors) = interceptors {
+            answer_key_interceptors(&screen, interceptors);
+        }
+    });
+    let mut message = early_plugin_request();
+    let ClientToServerMsg::PluginRequest { request, .. } = &mut message else {
+        unreachable!()
+    };
+    request.operation = operation;
+    let os = CapturingOs::default();
+    route_messages(
+        &Arc::new(RwLock::new(Some(session))),
+        &Arc::new(RwLock::new(SessionState::new())),
+        &os,
+        &threads.to_server,
+        CLIENT_1,
+        vec![message],
+    );
+    worker.join().unwrap();
+    let asked = threads.screen_receiver.try_iter().any(|(instruction, _)| {
+        matches!(instruction, ScreenInstruction::ListKeyInterceptors { .. })
+    });
+    let mut sent = sent_to(&os, CLIENT_1);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    let ServerToClientMsg::PluginResponse { result, .. } = sent.remove(0) else {
+        panic!("expected the plugin response, got {sent:?}");
+    };
+    (result, asked)
+}
+
+fn plugin_thread_list() -> yinz_types::cli::PluginResponse {
+    yinz_types::cli::PluginResponse {
+        hooks: Some(BTreeMap::from([("agent_exit".into(), "policy".into())])),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn running_list_is_complete_without_key_interceptors_when_the_screen_is_silent() {
+    let started = Instant::now();
+    let (result, asked) = routed_plugin_request(
+        yinz_types::cli::PluginOperation::List,
+        Ok(plugin_thread_list()),
+        None,
+    );
+    assert!(asked);
+    assert_eq!(result, Ok(plugin_thread_list()));
+    assert!(
+        started.elapsed() < PLUGIN_LIST_REPLY_BUDGET,
+        "the silent screen held up the list"
+    );
+}
+
+#[test]
+fn running_list_reports_the_screens_key_interceptors() {
+    let interceptors = BTreeMap::from([
+        (ClientId::new(1), PluginId::new(7)),
+        (ClientId::new(2), PluginId::new(9)),
+    ]);
+    let (result, _) = routed_plugin_request(
+        yinz_types::cli::PluginOperation::List,
+        Ok(plugin_thread_list()),
+        Some(interceptors.clone()),
+    );
+    assert_eq!(
+        result,
+        Ok(yinz_types::cli::PluginResponse {
+            key_interceptors: Some(interceptors),
+            ..plugin_thread_list()
+        })
+    );
+}
+
+#[test]
+fn running_list_alone_asks_the_screen_and_only_after_success() {
+    use yinz_types::cli::PluginOperation;
+    for (operation, answer) in [
+        (PluginOperation::Inspect, Ok(Default::default())),
+        (PluginOperation::List, Err("refused".to_owned())),
+    ] {
+        let (result, asked) = routed_plugin_request(operation, answer.clone(), None);
+        assert_eq!(result, answer);
+        assert!(!asked, "{operation:?} asked the screen");
+    }
+}
+
+#[test]
+fn running_list_screen_wait_stays_inside_the_reply_budget() {
+    let seconds = Duration::from_secs;
+    for (elapsed, wait) in [
+        (seconds(0), seconds(3)),
+        (seconds(22), seconds(3)),
+        (seconds(24), seconds(1)),
+        (seconds(25), Duration::ZERO),
+        // A 9-second startup wait, then a plugin thread that took 19 seconds.
+        (seconds(9 + 19), Duration::ZERO),
+    ] {
+        assert_eq!(key_interceptors_wait(elapsed), wait, "after {elapsed:?}");
+    }
 }

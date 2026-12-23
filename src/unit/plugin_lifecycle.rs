@@ -152,7 +152,10 @@ fn file_status(
             latest_error: None,
             pane: None,
             commands: vec![],
+            subscriptions: vec![],
+            permissions: Some(vec![]),
         }],
+        ..Default::default()
     }
 }
 
@@ -376,6 +379,56 @@ fn runner_status_json_is_additive_and_plain_text_escapes_controls() {
     );
     let older = serde_json::from_value::<PluginResponse>(older).unwrap();
     assert!(older.plugins[0].commands.is_empty());
+
+    // Registrations, hooks and interceptors reach only the JSON.
+    let bare = serde_json::to_value(&response).unwrap();
+    assert_eq!(bare["plugins"][0]["subscriptions"], serde_json::json!([]));
+    assert_eq!(bare["plugins"][0]["permissions"], serde_json::json!([]));
+    for key in ["hooks", "key_interceptors"] {
+        assert!(bare.get(key).is_none(), "{key} is only for List");
+    }
+    let mut full = response.clone();
+    full.plugins[0].subscriptions = vec!["PaneUpdate".into(), "AddedLater".into()];
+    full.plugins[0].permissions = Some(vec!["ReadApplicationState".into()]);
+    full.hooks = Some([("agent_exit".into(), "yinz:agent-exit".into())].into());
+    full.key_interceptors = Some(
+        [(
+            yinz_types::internal_ids::ClientId::new(3),
+            yinz_types::internal_ids::PluginId::new(7),
+        )]
+        .into(),
+    );
+    assert_eq!(super::plugin_list_row(&full.plugins[0]).unwrap(), row);
+    let value = serde_json::to_value(&full).unwrap();
+    assert_eq!(value["key_interceptors"], serde_json::json!({"3": 7}));
+    assert_eq!(
+        serde_json::from_str::<PluginResponse>(&value.to_string()).unwrap(),
+        full
+    );
+    assert_eq!(
+        serde_json::from_value::<PluginResponse>(value.clone()).unwrap(),
+        full
+    );
+    // A server that predates them sends none of the four.
+    let mut older = value;
+    for key in ["hooks", "key_interceptors"] {
+        older.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    for key in ["subscriptions", "permissions"] {
+        let plugin = older["plugins"][0].as_object_mut().unwrap();
+        plugin.remove(key).unwrap();
+    }
+    let older = serde_json::from_value::<PluginResponse>(older).unwrap();
+    assert!(older.plugins[0].subscriptions.is_empty());
+    assert_eq!(older.plugins[0].permissions, None);
+    assert_eq!((older.hooks, older.key_interceptors), (None, None));
+    // A builtin holds every permission.
+    full.plugins[0].permissions = None;
+    let builtin = serde_json::to_value(&full).unwrap();
+    assert_eq!(
+        builtin["plugins"][0].get("permissions"),
+        Some(&serde_json::Value::Null)
+    );
     #[derive(serde::Deserialize)]
     struct OldStatus {
         state: PluginState,

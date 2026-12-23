@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use tokio::sync::oneshot;
 
@@ -25,7 +25,7 @@ use crate::route::{
     actions_dismiss_context_menu, actions_leave_clipboard_message, route_action,
     wait_for_action_completion, NotificationEnd,
 };
-use crate::ClientId;
+use crate::{ClientId, PluginId};
 
 /// How many unreadable messages in a row we tolerate from one client before
 /// concluding the stream has desynchronised. Malformed frames only — a hangup
@@ -37,6 +37,11 @@ const MAX_CONSECUTIVE_MALFORMED_MESSAGES: usize = 1000;
 const MALFORMED_MESSAGE_BACKOFF: Duration = Duration::from_millis(1);
 
 const SESSION_READY_WAIT: Duration = Duration::from_secs(10);
+/// The longest a plugin list waits for the screen to report the key interceptors.
+const KEY_INTERCEPTORS_WAIT: Duration = Duration::from_secs(3);
+/// The screen wait never delays a plugin list past this long after its request arrived. The CLI
+/// gives up 30 seconds after sending the request.
+const PLUGIN_LIST_REPLY_BUDGET: Duration = Duration::from_secs(25);
 const SESSION_READY_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 fn wait_for_session_to_be_ready(session_data: &Arc<RwLock<Option<SessionMetaData>>>) -> bool {
@@ -71,6 +76,37 @@ fn wait_for_session_unless(
         }
         thread::sleep(SESSION_READY_POLL_INTERVAL);
     }
+}
+
+/// How long a plugin list may still wait for the screen, `elapsed` after its request arrived.
+fn key_interceptors_wait(elapsed: Duration) -> Duration {
+    PLUGIN_LIST_REPLY_BUDGET
+        .saturating_sub(elapsed)
+        .min(KEY_INTERCEPTORS_WAIT)
+}
+
+/// The plugin that receives each client's unbound keys, or `None` if the screen does not answer
+/// in time. The list is still complete without it.
+fn key_interceptors(
+    senders: &ThreadSenders,
+    received: Instant,
+) -> Option<BTreeMap<ClientId, PluginId>> {
+    let wait = key_interceptors_wait(received.elapsed());
+    if wait.is_zero() {
+        log::warn!("Listing plugins without key interceptors: no time left to ask the screen");
+        return None;
+    }
+    let (reply, receiver) = std::sync::mpsc::channel();
+    senders
+        .send_to_screen(ScreenInstruction::ListKeyInterceptors { reply })
+        .context("ask the screen for key interceptors")
+        .and_then(|()| {
+            receiver
+                .recv_timeout(wait)
+                .context("wait for the screen's key interceptors")
+        })
+        .to_log()
+        .ok()
 }
 
 macro_rules! send_to_screen_or_retry_queue {
@@ -557,6 +593,7 @@ pub(crate) fn route_thread_main(
                     &mut VecDeque<ClientToServerMsg>,
                 >|
                  -> Result<bool> {
+                    let received = Instant::now();
                     if os_input.native_drain(client_id).is_some() {
                         match instruction {
                             ClientToServerMsg::RenderFrameAck { seq } => to_server
@@ -803,10 +840,15 @@ pub(crate) fn route_thread_main(
                         },
                         ClientToServerMsg::PluginRequest { request_id, request } => {
                             let result = if let Some(senders) = &senders {
+                                let list = request.operation == yinz_types::cli::PluginOperation::List;
                                 let (reply, receiver) = std::sync::mpsc::channel();
                                 senders.send_to_plugin(PluginInstruction::PluginRequest { request, client_id, reply }).context("route CLI plugin request")?;
-                                receiver.recv_timeout(std::time::Duration::from_secs(30))
-                                    .unwrap_or_else(|_| Err("Plugin request outcome unknown; read before retrying a mutation".into()))
+                                let mut result = receiver.recv_timeout(std::time::Duration::from_secs(30))
+                                    .unwrap_or_else(|_| Err("Plugin request outcome unknown; read before retrying a mutation".into()));
+                                if list && let Ok(response) = &mut result {
+                                    response.key_interceptors = key_interceptors(senders, received);
+                                }
+                                result
                             } else {
                                 Err("Session is not ready for plugin requests".into())
                             };

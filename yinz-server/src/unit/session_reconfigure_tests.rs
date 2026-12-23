@@ -27,8 +27,11 @@ fn scheduled_plugins() -> PluginResponse {
                 latest_error: None,
                 pane: None,
                 commands: vec![],
+                subscriptions: vec![],
+                permissions: None,
             })
             .collect(),
+        ..Default::default()
     }
 }
 

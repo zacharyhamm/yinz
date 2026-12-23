@@ -303,6 +303,7 @@ impl ScreenInstruction {
             | Self::SetMouseSelectionSupport(..)
             | Self::InterceptKeyPresses(..)
             | Self::ClearKeyPressesIntercepts(..)
+            | Self::ListKeyInterceptors { .. }
             | Self::ReplacePaneWithExistingPane(..)
             | Self::AddWatcherClient(..)
             | Self::RemoveWatcherClient(..)

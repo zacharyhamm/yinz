@@ -369,6 +369,26 @@ Plain output prints it as `pane: yes`, `pane: no (headless)`, or `pane: pending`
 States are `loading`, `awaiting_permission`, `running`, and `failed`. A stop response reports `stopped`.
 `running` means the runtime is available. Asynchronous initialization can still be in progress.
 
+The JSON also shows what each plugin has registered. The plain text list does not.
+
+- `subscriptions`: the sorted names of the events the plugin receives, combined across its
+  client copies. A data watch adds `PluginDataChanged`.
+- `permissions`: the sorted names of its granted permissions. An empty list means none are
+  granted. `null` means a builtin, which holds all of them.
+- `hooks`: each bound hook point with its plugin's alias or location, as configured. It
+  includes hooks whose plugin is not loaded, and never shows the plugin's configuration.
+- `key_interceptors`: each attached client's ID with the ID of the plugin that receives its
+  unbound keys. It is empty when no plugin intercepts keys, and omitted when the screen did
+  not answer within a few seconds.
+
+`subscriptions` and `permissions` belong to each entry in `plugins`, and both can be empty
+while a plugin loads or reloads. `hooks` and `key_interceptors` are beside `plugins`, only in
+the running list. Yinz reads the plugin values first and the key interceptors from the screen
+afterwards, so the two can briefly disagree during a change.
+
+A session started by an older Yinz sends none of these fields. The CLI then prints an empty
+`subscriptions` and a `null` `permissions` for every plugin.
+
 If one client’s copy crashes, the plugin can show `failed` while other copies
 keep running. In that case, plain listings and log headers label the runner
 details with `surviving copies:`. The runner fields in JSON also describe

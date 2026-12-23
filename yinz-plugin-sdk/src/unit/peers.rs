@@ -549,6 +549,25 @@ impl Plugin for Subscriber {
     }
 }
 
+/// Registers a different set for the second client, and drops the event a message names.
+pub struct Registrations;
+impl Plugin for Registrations {
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        let events = if h.actor().id == 2 {
+            json!(["CustomMessage", "Timer"])
+        } else {
+            json!(["TabUpdate", "PaneUpdate", "CustomMessage"])
+        };
+        h.raw_json(json!({"Subscribe":events})).unwrap();
+    }
+    fn update(&mut self, event: yinz_plugin_sdk::Event, h: &mut Host<'_>) -> bool {
+        if let yinz_plugin_sdk::Event::CustomMessage(event, _) = event {
+            h.raw_json(json!({"Unsubscribe":[event]})).unwrap();
+        }
+        false
+    }
+}
+
 pub struct Placement<const PANE: bool>;
 fn signal(h: &mut Host<'_>, name: &str) {
     let label = format!("{} {name}", h.context().plugin.id);

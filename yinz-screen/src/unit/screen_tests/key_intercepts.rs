@@ -294,3 +294,50 @@ fn only_client_keyboard_completion_waits_for_plugin_input() {
         }));
     mock.teardown(vec![screen_thread]);
 }
+
+#[test]
+fn running_list_reports_only_the_plugin_that_receives_each_clients_keys() {
+    let size = Size { cols: 80, rows: 24 };
+    let mut mock = MockScreen::new(size);
+    let first = mock.main_client_id;
+    let second = ClientId::new(2);
+    let detached = ClientId::new(3);
+    let [old, new, other] = [7, 8, 9].map(PluginId::new);
+    let thread = mock.run(None, vec![]);
+    let listed = |steps: Vec<ScreenInstruction>| {
+        for step in steps {
+            mock.to_screen.send(step).unwrap();
+        }
+        let (reply, interceptors) = std::sync::mpsc::channel();
+        mock.to_screen
+            .send(ScreenInstruction::ListKeyInterceptors { reply })
+            .unwrap();
+        interceptors
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap()
+    };
+    assert_eq!(listed(vec![]), BTreeMap::new());
+    // The first plugin's clear arrives after the second one took over.
+    assert_eq!(
+        listed(vec![
+            ScreenInstruction::InterceptKeyPresses(old, first),
+            ScreenInstruction::InterceptKeyPresses(new, first),
+            ScreenInstruction::ClearKeyPressesIntercepts(old, Some(first)),
+        ]),
+        BTreeMap::from([(first, new)])
+    );
+    // Nothing attached the third client, as with a one-shot CLI client that started a plugin.
+    assert_eq!(
+        listed(vec![
+            ScreenInstruction::AddClient(second, size, None, None, None),
+            ScreenInstruction::InterceptKeyPresses(other, second),
+            ScreenInstruction::InterceptKeyPresses(other, detached),
+        ]),
+        BTreeMap::from([(first, new), (second, other)])
+    );
+    assert_eq!(
+        listed(vec![ScreenInstruction::PluginUnloaded(new)]),
+        BTreeMap::from([(second, other)])
+    );
+    mock.teardown(vec![thread]);
+}

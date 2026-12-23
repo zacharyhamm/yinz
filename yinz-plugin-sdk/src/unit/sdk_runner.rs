@@ -387,6 +387,7 @@ mod native {
             Some("subscriptions" | "both" | "startup-keys") => {
                 return Ok(run(super::peers::Subscriber(env::args().nth(1).unwrap()))?)
             },
+            Some("registrations") => return Ok(run(super::peers::Registrations)?),
             Some("scratch" | "poison") => return Ok(run(super::peers::Scratch::<false>)?),
             Some("blocked-close" | "scratch-pane") => {
                 return Ok(run(super::peers::Scratch::<true>)?)

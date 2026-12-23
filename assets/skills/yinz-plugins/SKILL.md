@@ -55,6 +55,8 @@ Reloading a missing target fails with `not loaded; use plugins start`.
 Start and reload report scheduling.
 Use `plugins list --running --json` to inspect loading, pending permissions, or
 failure. `plugins log` reports runtime status and labels historical log output.
+The same JSON shows event subscriptions, granted permissions, hook bindings, and which
+plugin receives each client's unbound keys.
 
 Call a command that a running plugin registered and print its reply:
 

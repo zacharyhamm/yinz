@@ -4658,7 +4658,38 @@ fn test_client_messages() {
     });
     test_server_roundtrip!(ServerToClientMsg::PluginResponse {
         request_id: "lifecycle".into(),
-        result: Ok(yinz_types::cli::PluginResponse { plugins: vec![] })
+        result: Ok(yinz_types::cli::PluginResponse::default())
+    });
+    test_server_roundtrip!(ServerToClientMsg::PluginResponse {
+        request_id: "list".into(),
+        result: Ok(yinz_types::cli::PluginResponse {
+            plugins: vec![yinz_types::cli::PluginStatus {
+                runner_name: None,
+                runner_version: None,
+                protocol_version: None,
+                id: yinz_types::internal_ids::PluginId::new(7),
+                location: "file:///plugins/keys/plugin.kdl".into(),
+                configuration: Default::default(),
+                background: true,
+                shared: false,
+                clients: vec![yinz_types::internal_ids::ClientId::new(3)],
+                state: yinz_types::cli::PluginState::Running,
+                pending_permissions: vec![],
+                latest_error: None,
+                pane: Some(false),
+                commands: vec![],
+                subscriptions: vec!["InterceptedKeyPress".into()],
+                permissions: Some(vec!["InterceptInput".into()]),
+            }],
+            hooks: Some(BTreeMap::from([(
+                "agent_exit".into(),
+                "yinz:agent-exit".into()
+            )])),
+            key_interceptors: Some(BTreeMap::from([(
+                yinz_types::internal_ids::ClientId::new(3),
+                yinz_types::internal_ids::PluginId::new(7)
+            )])),
+        })
     });
     test_server_roundtrip!(ServerToClientMsg::PluginResponse {
         request_id: "lifecycle".into(),

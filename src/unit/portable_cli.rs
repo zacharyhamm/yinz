@@ -3113,7 +3113,7 @@ fn plugin_status_pins_session_and_transport_failure() {
         );
         sender.send_server_msg(ServerToClientMsg::PluginResponse {
             request_id,
-            result: Ok(PluginResponse { plugins: vec![] }),
+            result: Ok(PluginResponse::default()),
         })?;
         anyhow::ensure!(
             receiver

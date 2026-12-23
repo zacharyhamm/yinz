@@ -981,6 +981,10 @@ pub enum ScreenInstruction {
     /// Drop only this plugin's intercepts. Guest commands name their acting client.
     /// Retirement can clear all clients, including those served by a shared instance.
     ClearKeyPressesIntercepts(PluginId, Option<ClientId>),
+    /// Report which plugin receives each attached client's unbound keys.
+    ListKeyInterceptors {
+        reply: std::sync::mpsc::Sender<BTreeMap<ClientId, PluginId>>,
+    },
     ReplacePaneWithExistingPane(PaneId, PaneId, bool, Option<NotificationEnd>), // bool -> suppress_replaced_pane
     AddWatcherClient(ClientId, Size),
     RemoveWatcherClient(ClientId),

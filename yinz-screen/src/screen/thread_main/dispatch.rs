@@ -2303,6 +2303,18 @@ pub(super) fn dispatch(
                 *owner != plugin_id || client_id.is_some_and(|target| target != *client)
             });
         },
+        ScreenInstruction::ListKeyInterceptors { reply } => {
+            // A one-shot CLI client that started a plugin can leave an entry behind. It has no
+            // keys to receive.
+            let interceptors = state
+                .keybind_intercepts
+                .iter()
+                .filter(|(client, _)| screen.is_client_attached(**client))
+                .map(|(client, plugin)| (*client, *plugin))
+                .collect();
+            // The requester stops waiting after a few seconds.
+            let _ = reply.send(interceptors);
+        },
         ScreenInstruction::ReplacePaneWithExistingPane(
             old_pane_id,
             new_pane_id,

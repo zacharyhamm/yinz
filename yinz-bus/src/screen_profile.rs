@@ -553,6 +553,7 @@ impl ScreenInstruction {
             | I::ToggleGroupMarking(..)
             | I::InterceptKeyPresses(..)
             | I::ClearKeyPressesIntercepts(..)
+            | I::ListKeyInterceptors { .. }
             | I::SetFollowedClient(..)
             | I::UpdateAvailableLayouts { .. }
             | I::ClearAllPluginHighlights(..)

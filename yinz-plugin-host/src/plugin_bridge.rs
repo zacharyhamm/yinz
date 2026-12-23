@@ -190,7 +190,7 @@ impl EventOrPipeMessage {
 }
 
 #[path = "background_plugins.rs"]
-mod background_plugins;
+pub(super) mod background_plugins;
 #[path = "permission_requests.rs"]
 mod permission_requests;
 #[path = "picker.rs"]

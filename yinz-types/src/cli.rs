@@ -1,6 +1,8 @@
 //! Typed, single-request administration through the selected session.
+use crate::internal_ids::{ClientId, PluginId};
 use crate::plugin_data::{FetchRequest, Mutation};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DataRequest {
@@ -70,9 +72,24 @@ pub struct PluginStatus {
     /// The named commands the plugin has registered.
     #[serde(default)]
     pub commands: Vec<crate::plugin_commands::CommandInfo>,
+    /// Sorted names of the events that any live client copy subscribes to. These are strings so
+    /// a CLI can decode names added by a newer server.
+    #[serde(default)]
+    pub subscriptions: Vec<String>,
+    /// Sorted names of the granted permissions; `None` for a builtin, which holds all of them.
+    #[serde(default)]
+    pub permissions: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginResponse {
     pub plugins: Vec<PluginStatus>,
+    /// Only for List: each bound hook point's plugin alias or location, loaded or not.
+    /// Never its configuration, which can hold secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<BTreeMap<String, String>>,
+    /// Only for List: the plugin that receives each attached client's unbound keys.
+    /// `None` when the screen did not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_interceptors: Option<BTreeMap<ClientId, PluginId>>,
 }

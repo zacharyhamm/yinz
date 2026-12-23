@@ -1243,6 +1243,114 @@ permissions "InterceptInput"
     session.quit();
 }
 
+/// Polls the running list until `ready` accepts it. Unloading reaches the screen asynchronously.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_for_running_list(
+    session: &yinz_integration_tests::TestSession,
+    what: &str,
+    ready: impl Fn(&yinz_types::cli::PluginResponse) -> bool,
+) -> yinz_types::cli::PluginResponse {
+    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+    loop {
+        let list = yinz_client::store_client::plugin_request(
+            &yinz_client::session_target::SessionTarget::local(
+                &yinz_integration_tests::test_env::paths(),
+                &session.session_name().into(),
+            ),
+            yinz_types::cli::PluginRequest {
+                operation: yinz_types::cli::PluginOperation::List,
+                target: None,
+                configuration: None,
+                fallback: None,
+                candidates: vec![],
+                caller: None,
+            },
+        )
+        .unwrap();
+        if ready(&list) {
+            return list;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waiting for {what}: {list:?}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn running_list_follows_registrations_through_reload_and_stop() {
+    use yinz_types::cli::{PluginOperation, PluginResponse, PluginState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::copy(
+        std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
+        root.join("peer"),
+    )
+    .unwrap();
+    let write = |mode: &str, permission: &str| {
+        fs::write(
+            root.join("plugin.kdl"),
+            format!(
+                "runner \"exec\"\ncommand \"./peer\" {mode:?} \"headless\"\npermissions {permission:?}\n"
+            ),
+        )
+        .unwrap();
+    };
+    write("manifest-key-crash", "InterceptInput");
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    let terminal = session.expect_pty_spawn();
+    terminal.output(b"READY\r\n");
+    session.wait_until("terminal ready", |s| s.contains("READY"));
+    lifecycle(&session, PluginOperation::Start, &root, None);
+    let id = wait_for_plugin_state(&session, &root, PluginState::Running).id;
+
+    // This mode exits on an intercepted key, so the test types none while it is loaded.
+    // Every mode also subscribes to a few common events.
+    let registered = |list: &PluginResponse, event: &str, permission: &str| {
+        list.plugins.iter().any(|plugin| {
+            plugin.id == id
+                && plugin.state == PluginState::Running
+                && plugin
+                    .subscriptions
+                    .iter()
+                    .filter(|name| ["Hook", "InterceptedKeyPress"].contains(&name.as_str()))
+                    .eq([event])
+                && plugin.permissions == Some(vec![permission.to_owned()])
+        })
+    };
+    let intercepts = |list: &PluginResponse| {
+        let interceptors = list.key_interceptors.as_ref();
+        interceptors.map(|clients| clients.values().any(|plugin| *plugin == id))
+    };
+    let intercepting = |list: &PluginResponse| {
+        registered(list, "InterceptedKeyPress", "InterceptInput") && intercepts(list) == Some(true)
+    };
+    let list = wait_for_running_list(&session, "the interceptor", intercepting);
+    assert_eq!(list.key_interceptors.unwrap().len(), 1);
+    assert!(list.hooks.is_some());
+
+    write("manifest-hook", "ReadApplicationState");
+    lifecycle(&session, PluginOperation::Reload, &root, None);
+    wait_for_running_list(&session, "only the new registrations", |list| {
+        registered(list, "Hook", "ReadApplicationState") && intercepts(list) == Some(false)
+    });
+
+    write("manifest-key-crash", "InterceptInput");
+    lifecycle(&session, PluginOperation::Reload, &root, None);
+    wait_for_running_list(&session, "the interceptor again", intercepting);
+    lifecycle(&session, PluginOperation::Stop, &root, None);
+    wait_for_running_list(&session, "the plugin to be gone", |list| {
+        list.plugins.iter().all(|plugin| plugin.id != id) && intercepts(list) == Some(false)
+    });
+    session.quit();
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn manifest_runner_session() {

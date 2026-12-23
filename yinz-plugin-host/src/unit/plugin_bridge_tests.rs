@@ -2825,6 +2825,7 @@ impl TestBridge {
                 "layout-import" => r#"permissions "ChangeApplicationState" "ReadApplicationState""#,
                 "owned" | "hold" | "recipient" => "permissions \"ReadCliPipes\"",
                 "reports" => "permissions \"ReadPaneContents\"",
+                "registrations" => "permissions \"RunCommands\" \"ReadApplicationState\"",
                 "pane-events" => "permissions \"ReadApplicationState\"",
                 _ => "",
             };
@@ -10182,4 +10183,143 @@ fn v1_web_capability_publication_delivery_and_pending() {
         .lock()
         .unwrap()
         .is_empty());
+}
+
+/// The running list's entry for `id`, which Inspect must agree with.
+fn listed(test: &mut TestBridge, id: PluginId) -> yinz_types::cli::PluginStatus {
+    use yinz_types::cli::PluginOperation as Op;
+    let run = test.bridge.run_plugin_of_plugin_id(id).unwrap();
+    let mut get = |operation| {
+        let mut request = lifecycle_request(operation, &run);
+        request.target = Some(format!("plugin_{id}"));
+        let response = test
+            .bridge
+            .plugin_request(request, ClientId::new(1))
+            .unwrap();
+        let mut plugins = response.plugins.into_iter();
+        plugins.find(|status| status.id == id).unwrap()
+    };
+    let status = get(Op::List);
+    assert_eq!(get(Op::Inspect), status);
+    status
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn running_list_reports_registrations_across_copies_and_through_a_busy_guest() {
+    use yinz_types::cli::PluginOperation as Op;
+    let mut test = TestBridge::new();
+    let id = PluginId::new(1);
+    let [one, two] = [1, 2].map(ClientId::new);
+    test.connect(&[one]);
+    let context = test.peer_context(1, 1, "registrations");
+    test.load(context).unwrap();
+    let permissions = Some(names(&["ReadApplicationState", "RunCommands"]));
+    let status = listed(&mut test, id);
+    assert_eq!(
+        status.subscriptions,
+        names(&["CustomMessage", "PaneUpdate", "TabUpdate"])
+    );
+    assert_eq!(status.permissions, permissions);
+
+    let instance = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(one))
+        .unwrap();
+    let busy = HeldGuest::hold(instance);
+    let while_busy = listed(&mut test, id);
+    assert!(busy.release(), "the list waited for a busy guest's lock");
+    assert_eq!(while_busy, status);
+
+    let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
+    test.bridge
+        .update_plugins(
+            vec![(
+                Some(id),
+                Some(one),
+                Event::CustomMessage("PaneUpdate".into(), String::new()),
+            )],
+            shutdown,
+        )
+        .unwrap();
+    test.settle(id);
+    assert_eq!(
+        listed(&mut test, id).subscriptions,
+        names(&["CustomMessage", "TabUpdate"])
+    );
+
+    test.bridge.add_client(two).unwrap();
+    test.finish_reload(id);
+    let both = listed(&mut test, id);
+    assert_eq!(both.clients, [one, two]);
+    assert_eq!(
+        both.subscriptions,
+        names(&["CustomMessage", "TabUpdate", "Timer"])
+    );
+    assert_eq!(both.permissions, permissions);
+
+    // A retired copy's registrations go before its replacement loads.
+    let release = test.hold_executor(id);
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    let reloading = listed(&mut test, id);
+    release.send(()).unwrap();
+    assert_eq!(reloading.subscriptions, names(&[]));
+    assert_eq!(reloading.permissions, Some(vec![]));
+    test.finish_reload(id);
+    assert_eq!(
+        listed(&mut test, id).subscriptions,
+        names(&["CustomMessage", "PaneUpdate", "TabUpdate", "Timer"])
+    );
+
+    let run = test.bridge.run_plugin_of_plugin_id(id).unwrap();
+    let mut stop = lifecycle_request(Op::Stop, &run);
+    stop.target = Some(format!("plugin_{id}"));
+    let stopped = test.bridge.plugin_request(stop, one).unwrap().plugins;
+    assert_eq!(stopped[0].subscriptions, names(&[]));
+    assert_eq!(stopped[0].permissions, Some(vec![]));
+}
+
+#[test]
+fn running_list_tells_no_grants_from_a_builtins_full_set() {
+    let mut test = TestBridge::new();
+    test.bridge.worker_image = Some(
+        crate::plugin_authoring::worker::pin_server_executable()
+            .unwrap()
+            .into_test_companion(),
+    );
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let (builtin, _) = test
+        .bridge
+        .load_plugin(
+            &Some(RunPlugin {
+                location: RunPluginLocation::Yinz(PluginTag::new("compact-bar")),
+                ..Default::default()
+            }),
+            None,
+            Size { rows: 1, cols: 120 },
+            None,
+            false,
+            Some(client),
+            shown(),
+        )
+        .unwrap();
+    test.finish_reload(builtin);
+    let status = listed(&mut test, builtin);
+    assert_eq!(status.permissions, None);
+    assert!(!status.subscriptions.is_empty());
+
+    let external = PluginId::new(50);
+    let context = test.peer_context(external.get(), 1, "idle");
+    test.load(context).unwrap();
+    assert_eq!(listed(&mut test, external).permissions, Some(vec![]));
+    for id in [builtin, external] {
+        test.bridge.unload_plugin(id).unwrap();
+    }
 }
