@@ -2,6 +2,7 @@
 use super::*;
 use crate::render::scene::{centred, row_places};
 use crate::window::compact_panes::PointerTarget;
+use yinz_types::input::native_terminal::ButtonDepth;
 use yinz_types::render_negotiation as caps;
 use yinz_types::structured_render::*;
 
@@ -1541,6 +1542,58 @@ fn pane_title_button_has_its_right_edge_where_the_title_is_cut() {
         assert_eq!(row, dark, "{zoom}");
     }
     assert!(cut > 0, "no zoom cuts the last cell");
+}
+
+/// A title's label ends where the pane does too, instead of losing a part of its last letter.
+#[test]
+fn pane_title_label_fits_where_the_title_is_cut() {
+    for depth in [None, Some(ButtonDepth::Lines(false))] {
+        let mut cut = 0;
+        for (zoom, scale) in [(1.0, 1.0), (2.1, 1.0), (2.9, 1.0), (1.4, 2.0)] {
+            let mut fixture = titled();
+            fixture.app.settings.title_font_size = Some(14.0);
+            fixture.app.settings.button_depth = depth;
+            fixture.app.change_scale(zoom, scale).unwrap();
+            fixture.app.sync_pane_surfaces();
+            fixture.measure_again();
+            fixture.end_grid();
+            let mut titles = title_rows(&fixture, 'm');
+            let cell = i32::from(titles.cell.0);
+            let end = i32::from(10 * titles.normal.0);
+            // A blank, letters up to the last whole cell, and the blank that is cut.
+            let whole = (end / cell) as usize;
+            for (col, cell) in titles.rows[0].cells.iter_mut().enumerate() {
+                if col == 0 || col >= whole {
+                    cell.ch = ' ' as u32;
+                }
+                cell.bg = WireColor::Rgb(100, 120, 140).pack();
+                cell.attrs |= ButtonCell::default().attrs();
+            }
+            cut += usize::from(i32::from(titles.rows[0].width) * cell > end);
+            fixture.titles = Some(titles);
+            fixture.frame();
+            let areas =
+                fixture
+                    .app
+                    .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+            let pass = fixture
+                .app
+                .pane_pass(&areas, (900, 600), (0, 0), None)
+                .unwrap();
+            let glyphs = &pass.layers[0].rows[0].glyphs;
+            assert_eq!(glyphs.len(), whole - 1, "{zoom} {scale}");
+            let last = glyphs.last().unwrap();
+            let right = last.x + last.entry.width as i32;
+            assert!(right <= end, "{zoom} {scale}: {right} > {end}");
+            // The letters are placed at parts of a pixel, which can add one to their width.
+            let widest = glyphs.iter().map(|glyph| glyph.entry.width).max();
+            assert!(
+                widest.unwrap() <= last.entry.width + 1,
+                "{zoom} {scale}: {glyphs:?}"
+            );
+        }
+        assert!(cut > 0, "no zoom cuts the last cell");
+    }
 }
 
 #[test]

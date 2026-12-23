@@ -154,8 +154,9 @@ fn segments(cells: &[RowCell], face: Range<usize>, lines: &[usize]) -> Vec<Segme
 }
 
 /// The x of a label this wide. It keeps the side of its own cells that has less room beside it, and
-/// is centred in them if both have the same. The label can use half of a blank cell on each side.
-fn place(segment: &Segment, cell: u32, width: f32) -> f32 {
+/// is centred in them if both have the same. The label can use half of a blank cell on each side, up
+/// to `shown_end`.
+fn place(segment: &Segment, cell: u32, width: f32, shown_end: f32) -> f32 {
     let cell = cell as f32;
     let (start, end) = (
         segment.cells.start as f32 * cell,
@@ -172,12 +173,12 @@ fn place(segment: &Segment, cell: u32, width: f32) -> f32 {
     } else {
         end - width
     };
-    let (left, right) = room(segment, cell);
+    let (left, right) = room(segment, cell, shown_end);
     x.min(right - width).max(left)
 }
 
-/// The pixels a label can use.
-fn room(segment: &Segment, cell: f32) -> (f32, f32) {
+/// The pixels a label can use, of which none are past `shown_end`.
+fn room(segment: &Segment, cell: f32, shown_end: f32) -> (f32, f32) {
     let half = |blank: usize| if blank > 0 { cell / 2.0 } else { 0.0 };
     let after = if segment.spills {
         cell
@@ -186,8 +187,15 @@ fn room(segment: &Segment, cell: f32) -> (f32, f32) {
     };
     (
         segment.cells.start as f32 * cell - half(segment.before),
-        segment.cells.end as f32 * cell + after,
+        (segment.cells.end as f32 * cell + after).min(shown_end),
     )
+}
+
+/// The x where the window stops showing a row's cells. The last cell of a pane title can be cut off.
+fn shown_end(context: &RowContext<'_>, row: usize) -> f32 {
+    let place = context.places.iter().find(|place| place.row == row);
+    let cut = place.map_or(0, |place| place.right.min(0));
+    ((context.size.cols as u32 * context.metrics.width) as i32 + cut) as f32
 }
 
 /// Splits a segment into text in the label's font and cells that it lacks, and notes in the segment
@@ -481,7 +489,8 @@ fn push_segment(
         // Nothing here is in the label's font.
         return false;
     };
-    let (left, right) = room(&segment, metrics.width as f32);
+    let shown_end = shown_end(context, row);
+    let (left, right) = room(&segment, metrics.width as f32, shown_end);
     let fixed: f32 = laid
         .iter()
         .filter(|piece| matches!(piece, Laid::Cells(_)))
@@ -514,7 +523,7 @@ fn push_segment(
         .map(|piece| width_of(piece, metrics.width, scale))
         .sum();
 
-    let mut pen = place(&segment, metrics.width, width);
+    let mut pen = place(&segment, metrics.width, width, shown_end);
     // The letters can reach into a blank cell on each side, which then must not show either.
     let own = segment.cells.start as f32 * metrics.width as f32
         ..segment.cells.end as f32 * metrics.width as f32;

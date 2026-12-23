@@ -6,11 +6,11 @@ use crate::emulation::terminal::TerminalState;
 use crate::render::retained::RetainedScene;
 use crate::render::scene::tests::cache as grid_cache;
 use crate::render::scene::{
-    build_row, centred, row_places, BlinkPhase, CursorOptions, RowScratch, SceneInputs,
+    build_row, centred, row_places, BlinkPhase, ButtonEdges, CursorOptions, RowScratch, SceneInputs,
 };
 use crate::testing::painter::Painter;
 use crate::text::font::labels_tests::{proportional, stack};
-use crate::text::font::{FontOptions, FontStack, LabelFont, DEFAULT_FONT_SIZE};
+use crate::text::font::{CellMetrics, FontOptions, FontStack, LabelFont, DEFAULT_FONT_SIZE};
 use yinz_types::structured_render::{
     ButtonCell, GeometryRecord, PaneRect, WireColor, ATTR_GROUP_CONTINUE, UNDERLINE_SHIFT,
     UNDERLINE_STRAIGHT,
@@ -58,6 +58,20 @@ fn row_in(phase: BlinkPhase, state: &TerminalState, cache: &mut GlyphCache) -> R
     context.phase = phase;
     build_row(&context, cache, 0, &mut RowScratch::default(), &mut out);
     out
+}
+
+fn refresh(scene: &mut RetainedScene, state: &TerminalState, cache: &mut GlyphCache) {
+    scene.refresh(
+        SceneInputs {
+            state,
+            phase: BlinkPhase::On,
+            paints: &Paints::default(),
+            cursor: CursorOptions::default(),
+            hovered_link: None,
+            preedit: None,
+        },
+        cache,
+    );
 }
 
 fn places(scene: &RowScene) -> Vec<(i32, i32)> {
@@ -148,6 +162,7 @@ fn a_label_keeps_its_place_between_the_blanks_around_it() {
         after,
         spills: false,
     };
+    let place = |segment: &Segment, cell, width| place(segment, cell, width, f32::INFINITY);
     // Cells 10 to 14 are pixels 100 to 140.
     assert_eq!(place(&segment(1, 1), 10, 20.0), 110.0);
     assert_eq!(place(&segment(3, 2), 10, 20.0), 110.0);
@@ -524,6 +539,47 @@ fn a_label_ends_at_the_edge_of_its_pane() {
     assert!(extent(wide).0 >= edge, "{edge} {wide:?}");
 }
 
+/// The window can cut off a part of a pane title's last cell, with or without edges on buttons.
+#[test]
+fn a_label_ends_where_its_row_is_cut() {
+    let mut cache = cache();
+    let CellMetrics { width, height, .. } = cache.metrics();
+    let (width, height) = (width as i32, height as i32);
+    for (text, whole) in [(" NOOMM ", true), (" WWWWWWWWWW ", false)] {
+        let cols = text.chars().count();
+        let state = Painter::state(1, cols, |painter| {
+            painter.styled(0, 0, text, on_button);
+            painter.hidden_cursor(0, 0);
+        });
+        for edges in [None, Some(ButtonEdges::default())] {
+            let mut drawn = |cut: i32| {
+                let mut scene = RetainedScene::new();
+                let places = row_places(0..1, 0, (height as u32, 0), 0..height, (0, -cut));
+                scene.set_buttons(edges, places);
+                refresh(&mut scene, &state, &mut cache);
+                scene.rows()[0].glyphs.clone()
+            };
+            let end = cols as i32 * width;
+            // The label uses the blank cell after it while that shows.
+            assert!(extent(&drawn(0)).1 > end - width, "{text:?}");
+            for cut in [width / 2 + 1, width - 1] {
+                let glyphs = drawn(cut);
+                assert!(extent(&glyphs).1 <= end - cut, "{text:?} {cut} {glyphs:?}");
+                // It shrinks before it loses letters.
+                assert_eq!(glyphs.len() == text.trim().len(), whole, "{text:?} {cut}");
+                // Its last glyph is whole: cutting would leave it narrower than its equals.
+                if whole {
+                    let widths = glyphs[glyphs.len() - 2..]
+                        .iter()
+                        .map(|glyph| glyph.entry.width);
+                    let last = glyphs.last().unwrap().entry.width;
+                    assert!(widths.max().unwrap() <= last + 1, "{cut} {glyphs:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn characters_the_font_lacks_keep_their_cells_within_the_label() {
     let mut cache = cache();
@@ -684,17 +740,7 @@ fn beside_a_notch(state: &TerminalState, cache: &mut GlyphCache, crop: u32) -> R
     let places = row_places(0..2, 0, (pitch, crop), 0..2 * pitch as i32, (0, 0));
     let mut scene = RetainedScene::new();
     scene.set_buttons(None, centred(places, (pitch, crop), height));
-    scene.refresh(
-        SceneInputs {
-            state,
-            phase: BlinkPhase::On,
-            paints: &Paints::default(),
-            cursor: CursorOptions::default(),
-            hovered_link: None,
-            preedit: None,
-        },
-        cache,
-    );
+    refresh(&mut scene, state, cache);
     scene
 }
 
