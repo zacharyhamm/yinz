@@ -18380,7 +18380,9 @@ fn web_agents_move_excludes_deferred_tab_closes() {
     screen
         .new_tab(pending, (vec![], vec![]), None, Some(CLIENT))
         .unwrap();
-    screen.request_close_tab(target, Some(CLIENT)).unwrap();
+    screen
+        .request_close_tab(target, Some(CLIENT), &mut None)
+        .unwrap();
     assert!(screen.core.deferred_tab_closes.contains(&target));
     assert!(!inventory(&mut screen)
         .groups

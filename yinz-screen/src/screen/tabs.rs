@@ -1531,8 +1531,13 @@ impl Screen {
         &mut self,
         tab_id: TabId,
         client_id: Option<ClientId>,
+        completion: &mut Option<NotificationEnd>,
     ) -> Result<()> {
         if !self.core.tabs.contains_key(&tab_id) {
+            return Ok(());
+        }
+        // A refusal is an answer, not an error: an error from a focused close ends the thread.
+        if self.refuse_guarded_tab_close(&[tab_id], completion) {
             return Ok(());
         }
         let client_id = client_id.or_else(|| self.get_first_client_id());
@@ -1839,7 +1844,11 @@ impl Screen {
     }
 
     // Closes the client_id's focused tab
-    pub fn close_tab(&mut self, client_id: ClientId) -> Result<()> {
+    pub fn close_tab(
+        &mut self,
+        client_id: ClientId,
+        completion: &mut Option<NotificationEnd>,
+    ) -> Result<()> {
         let err_context = || format!("failed to close tab for client {client_id:?}");
 
         let client_id = self.client_to_act_for(client_id);
@@ -1851,7 +1860,7 @@ impl Screen {
                     .active_tab_ids
                     .get(&client_id)
                     .with_context(err_context)?;
-                self.request_close_tab(active_tab_index, Some(client_id))
+                self.request_close_tab(active_tab_index, Some(client_id), completion)
                     .with_context(err_context)
             },
             None => Ok(()),

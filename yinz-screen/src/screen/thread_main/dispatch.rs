@@ -423,9 +423,13 @@ pub(super) fn dispatch(
             tab,
             mut completion,
         } => match tab {
-            TabTarget::Focused(client_id) => tabs::close_tab(screen, client_id)?,
-            TabTarget::Id(tab_id) => tabs::close_tab_with_id(state, screen, tab_id)?,
-            TabTarget::Position(tab_index) => tabs::close_tab_with_index(screen, tab_index)?,
+            TabTarget::Focused(client_id) => tabs::close_tab(screen, client_id, &mut completion)?,
+            TabTarget::Id(tab_id) => {
+                tabs::close_tab_with_id(state, screen, tab_id, &mut completion)?
+            },
+            TabTarget::Position(tab_index) => {
+                tabs::close_tab_with_index(screen, tab_index, &mut completion)?
+            },
             TabTarget::Number(_) => Screen::refuse_target("CloseTab", tab.kind(), &mut completion),
         },
         ScreenInstruction::RenameTab {

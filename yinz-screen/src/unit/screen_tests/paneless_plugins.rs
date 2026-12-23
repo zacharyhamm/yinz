@@ -2132,15 +2132,15 @@ fn a_pane_tab_child_in_a_multipane_slot_that_goes_paneless_keeps_the_container()
 }
 
 /// Answers arriving through the screen thread, each under the label of the request it ends.
-struct Answers(Watched<Vec<(String, yinz_bus::route::ActionCompletionResult)>>);
+pub(super) struct Answers(Watched<Vec<(String, yinz_bus::route::ActionCompletionResult)>>);
 
 impl Answers {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Answers(Watched::new(vec![]))
     }
 
     /// A completion whose answer is recorded under `label` once the screen gives it.
-    fn completion(&self, label: &str) -> Option<NotificationEnd> {
+    pub(super) fn completion(&self, label: &str) -> Option<NotificationEnd> {
         let (completion, rx) = completion();
         let answers = self.0.clone();
         let label = label.to_owned();
@@ -2152,7 +2152,10 @@ impl Answers {
         Some(completion)
     }
 
-    fn wait_for(&self, count: usize) -> Vec<(String, yinz_bus::route::ActionCompletionResult)> {
+    pub(super) fn wait_for(
+        &self,
+        count: usize,
+    ) -> Vec<(String, yinz_bus::route::ActionCompletionResult)> {
         self.0.wait_until(
             &format!("{count} answers"),
             yinz_test_support::default_timeout(),

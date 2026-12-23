@@ -3365,14 +3365,50 @@ impl Screen {
         mut completion_tx: Option<NotificationEnd>,
     ) -> Option<String> {
         if let Some(refusal) = self.refuse_guarded_close(id) {
-            if let Some(completion) = completion_tx.as_mut() {
-                completion.set_exit_status(1);
-                completion.set_error_message(refusal.clone());
-            }
+            Self::report_refused_close(&mut completion_tx, &refusal);
             return Some(refusal);
         }
         self.close_pane_unchecked(id, completion_tx);
         None
+    }
+
+    /// Whether a plugin's guard refuses an explicit close of `tabs`, which then close as a whole
+    /// or not at all. The refusal is reported on the completion and shown to the user.
+    ///
+    /// Every running terminal counts, hidden ones included. A tab that is still loading closes
+    /// whatever it holds.
+    pub(super) fn refuse_guarded_tab_close(
+        &mut self,
+        tabs: &[TabId],
+        completion: &mut Option<NotificationEnd>,
+    ) -> bool {
+        if self.core.pane_close_guards.is_empty() {
+            return false;
+        }
+        let closing: Vec<TerminalId> = tabs
+            .iter()
+            .filter_map(|id| self.core.tabs.get(id))
+            .filter(|tab| !tab.is_pending())
+            .flat_map(|tab| {
+                let mut panes = tab.get_all_pane_ids();
+                // Hidden panes come in no stable order, and the first guarded one is reported.
+                panes.sort_unstable();
+                running_terminals(tab, panes)
+            })
+            .collect();
+        let Some((guarded, refusal)) = self.first_close_guard(&closing) else {
+            return false;
+        };
+        self.show_refused_close(vec![guarded], &refusal);
+        Self::report_refused_close(completion, &refusal);
+        true
+    }
+
+    fn report_refused_close(completion: &mut Option<NotificationEnd>, refusal: &str) {
+        if let Some(completion) = completion.as_mut() {
+            completion.set_exit_status(1);
+            completion.set_error_message(refusal.to_owned());
+        }
     }
 
     /// Why a plugin's guard refuses an explicit close of `id`, also shown to the user.
@@ -3384,6 +3420,12 @@ impl Screen {
         if id != guarded {
             panes.push(id);
         }
+        self.show_refused_close(panes, &refusal);
+        Some(refusal)
+    }
+
+    /// Draw a refusal on the titles of `panes`, or notify of it when nobody can see one.
+    fn show_refused_close(&mut self, panes: Vec<PaneId>, refusal: &str) {
         // A title counts only in a tab that someone is viewing.
         let drawn = self
             .core
@@ -3399,7 +3441,7 @@ impl Screen {
             .send_to_background_jobs(BackgroundJob::DisplayPaneError(
                 None,
                 panes,
-                refusal.clone(),
+                refusal.to_owned(),
             ))
             .context("failed to show a refused close")
             .non_fatal();
@@ -3412,11 +3454,10 @@ impl Screen {
             .iter()
             .any(|notification| notification.text == refusal && !notification.is_dismissing());
         if !drawn && !notified {
-            self.receive_toast(refusal.clone(), None, None, None, None)
+            self.receive_toast(refusal.to_owned(), None, None, None, None)
                 .context("failed to notify of a refused close")
                 .non_fatal();
         }
-        Some(refusal)
     }
 
     /// The first guard, in plugin ID order, on a pane an explicit close of `id` would destroy.
@@ -3425,22 +3466,11 @@ impl Screen {
             return None;
         }
         let tab = self.tab_containing_pane(id)?;
-        let closing: Vec<TerminalId> = tab
-            .explicit_close_pane_ids(id)
-            .into_iter()
-            .filter_map(|pane| match pane {
-                // A held pane runs nothing that a close could stop.
-                PaneId::Terminal(terminal)
-                    if !tab
-                        .get_pane_with_id(pane)
-                        .and_then(|pane| pane.terminal())
-                        .is_some_and(|terminal| terminal.is_held()) =>
-                {
-                    Some(terminal)
-                },
-                _ => None,
-            })
-            .collect();
+        self.first_close_guard(&running_terminals(tab, tab.explicit_close_pane_ids(id)))
+    }
+
+    /// The first guard, in plugin ID order and then in the order of `closing`.
+    fn first_close_guard(&self, closing: &[TerminalId]) -> Option<(PaneId, String)> {
         self.core
             .pane_close_guards
             .iter()
@@ -5382,6 +5412,23 @@ fn get_default_editor() -> Option<PathBuf> {
 #[cfg(test)]
 fn get_default_editor() -> Option<PathBuf> {
     None
+}
+
+/// The terminals among `panes` that a close would stop. A held pane runs nothing.
+fn running_terminals(tab: &Tab, panes: Vec<PaneId>) -> Vec<TerminalId> {
+    panes
+        .into_iter()
+        .filter_map(|pane| match pane {
+            PaneId::Terminal(terminal)
+                if !tab
+                    .get_terminal(pane)
+                    .is_some_and(|terminal| terminal.is_held()) =>
+            {
+                Some(terminal)
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 fn find_already_running_panes(

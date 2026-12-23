@@ -487,6 +487,10 @@ impl Screen {
                 if !self.core.tab_groups.contains_key(&id) {
                     return Err(anyhow!("tab group no longer exists"));
                 }
+                // Checked once for the whole group, so that a refused one keeps every tab.
+                if self.refuse_guarded_tab_close(&self.group_tabs(id), completion) {
+                    return Ok(());
+                }
                 let has_destination = self.core.tabs.values().any(|tab| {
                     self.core.tab_group_ids.get(&tab.id()) != Some(&id)
                         && !tab.is_pending()

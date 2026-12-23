@@ -1016,7 +1016,7 @@ fn close_tab_notifies_subscribers() {
         .clear();
 
     let _ = screen.go_to_tab(TabNumber::new(1), crate::ClientId::new(1));
-    let _ = screen.close_tab(crate::ClientId::new(1));
+    let _ = screen.close_tab(crate::ClientId::new(1), &mut None);
 
     let msgs = messages.lock().unwrap();
     let client_msgs = msgs.get(&ClientId::new(100)).unwrap();

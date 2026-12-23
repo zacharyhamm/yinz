@@ -15,8 +15,12 @@ use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TabNumber;
 use yinz_types::internal_ids::TabPosition;
 
-pub(super) fn close_tab(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    screen.close_tab(client_id)?;
+pub(super) fn close_tab(
+    screen: &mut Screen,
+    client_id: ClientId,
+    completion: &mut Option<NotificationEnd>,
+) -> Result<()> {
+    screen.close_tab(client_id, completion)?;
     let connected_client_ids: Vec<ClientId> = screen.core.active_tab_ids.keys().copied().collect();
     for connected_client_id in connected_client_ids {
         screen.sync_scroll_mode_on_focus(connected_client_id)?;
@@ -366,6 +370,7 @@ pub(super) fn close_tab_with_id(
     state: &mut EventLoopState,
     screen: &mut Screen,
     tab_id: TabId,
+    completion: &mut Option<NotificationEnd>,
 ) -> Result<()> {
     if screen.get_tab_by_id(tab_id).is_some_and(Tab::is_pending) {
         screen.close_tab_by_id(tab_id).non_fatal();
@@ -375,7 +380,9 @@ pub(super) fn close_tab_with_id(
                 .non_fatal();
         }
     } else if screen.get_tab_by_id(tab_id).is_some() {
-        screen.request_close_tab(tab_id, None).non_fatal();
+        screen
+            .request_close_tab(tab_id, None, completion)
+            .non_fatal();
     } else {
         log::error!("Failed to find tab with ID: {}", tab_id);
     }
@@ -421,12 +428,18 @@ pub(super) fn break_panes_to_tab_with_id(
     Ok(())
 }
 
-pub(super) fn close_tab_with_index(screen: &mut Screen, tab_index: TabPosition) -> Result<()> {
+pub(super) fn close_tab_with_index(
+    screen: &mut Screen,
+    tab_index: TabPosition,
+    completion: &mut Option<NotificationEnd>,
+) -> Result<()> {
     // tab_index here means display position (0-based) per API convention
     // Resolve the display position before the shared close preflight.
 
     if let Some(tab_id) = screen.get_tab_id_at_position(tab_index) {
-        screen.request_close_tab(tab_id, None).non_fatal();
+        screen
+            .request_close_tab(tab_id, None, completion)
+            .non_fatal();
     } else {
         log::error!("Failed to find tab at position: {}", tab_index);
     }

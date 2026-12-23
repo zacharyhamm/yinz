@@ -117,7 +117,9 @@ pub fn close_tab() {
 
     new_tab(&mut screen, 1, TabId::new(1));
     new_tab(&mut screen, 2, TabId::new(2));
-    screen.close_tab(crate::ClientId::new(1)).expect("TEST");
+    screen
+        .close_tab(crate::ClientId::new(1), &mut None)
+        .expect("TEST");
 
     assert_eq!(screen.core.tabs.len(), 1, "Only one tab left");
     assert_eq!(
@@ -181,7 +183,7 @@ pub fn closing_a_tab_closes_the_pane_behind_its_scrollback_editor_and_moves_park
         .senders
         .replace_to_pty(yinz_runtime::channels::SenderWithContext::new(to_pty));
 
-    screen.close_tab(client_id).unwrap();
+    screen.close_tab(client_id, &mut None).unwrap();
 
     assert_eq!(screen.core.tabs.len(), 1);
     let remaining = screen.core.tabs.values().next().unwrap();
@@ -262,7 +264,7 @@ pub fn closing_a_tab_closes_the_pane_behind_an_in_place_replacement() {
         .senders
         .replace_to_pty(yinz_runtime::channels::SenderWithContext::new(to_pty));
 
-    screen.close_tab(client_id).unwrap();
+    screen.close_tab(client_id, &mut None).unwrap();
 
     assert_eq!(screen.core.tabs.len(), 1);
     let remaining = screen.core.tabs.values().next().unwrap();
@@ -299,7 +301,9 @@ pub fn close_the_middle_tab() {
     screen
         .switch_tab_prev(None, true, crate::ClientId::new(1))
         .expect("TEST");
-    screen.close_tab(crate::ClientId::new(1)).expect("TEST");
+    screen
+        .close_tab(crate::ClientId::new(1), &mut None)
+        .expect("TEST");
 
     assert_eq!(screen.core.tabs.len(), 2, "Two tabs left");
     assert_eq!(
@@ -926,7 +930,9 @@ pub fn toggle_to_previous_tab_delete() {
         "Active tab toggler to previous tab"
     );
 
-    screen.close_tab(crate::ClientId::new(1)).expect("TEST");
+    screen
+        .close_tab(crate::ClientId::new(1), &mut None)
+        .expect("TEST");
     assert_eq!(
         screen.core.tab_history.get(&ClientId::new(1)).unwrap(),
         &[0, 3].map(TabId::new),
@@ -1699,7 +1705,7 @@ fn tab_info_incarnation_changes_when_a_tab_id_is_reused() {
     // A constant value, so it never counts as a tab update by itself.
     assert_eq!(screen.generate_and_report_tab_state().unwrap(), reported);
 
-    screen.close_tab(client).unwrap();
+    screen.close_tab(client, &mut None).unwrap();
     let reused = screen.get_new_tab_id();
     assert_eq!(reused, TabId::new(1));
     new_tab(&mut screen, 3, reused);

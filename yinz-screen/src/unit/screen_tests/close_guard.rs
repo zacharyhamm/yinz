@@ -7,8 +7,8 @@ use super::agent_control::{
 };
 use super::overlays::{open_overlay_plugin, popup_coordinates};
 use super::paneless_plugins::{
-    answer, completion, mount_compact_tooltip, release_tooltip_tab_terminals, Completion, Harness,
-    CLIENT, PLUGIN,
+    answer, completion, mount_compact_tooltip, release_tooltip_tab_terminals, Answers, Completion,
+    Harness, CLIENT, PLUGIN,
 };
 use super::*;
 use crate::background_jobs::BackgroundJob;
@@ -16,7 +16,8 @@ use crate::screen::thread_main::{process_instruction, EventLoopState};
 use crate::PluginId;
 use std::time::{Duration, Instant};
 use yinz_types::agent::control::AgentOutcome;
-use yinz_types::internal_ids::SupervisorId;
+use yinz_types::input::actions::Action;
+use yinz_types::internal_ids::{SupervisorId, TabNumber};
 use yinz_types::multipane::{MultipaneDirection, MultipaneOperation, MultipaneSplit};
 use yinz_types::pane_tabs::{PaneTabDescriptor, PaneTabsCommand, PaneTabsLayout};
 
@@ -857,4 +858,304 @@ fn a_refusal_in_a_tab_nobody_views_is_notified() {
             assert_eq!(notified(fixture.screen()), expected, "{viewer}");
         }
     }
+}
+
+const SECOND_TAB: TabId = TabId::new(1);
+const THIRD: TerminalId = TerminalId::new(3);
+const THIRD_PANE: PaneId = PaneId::Terminal(THIRD);
+
+/// Every target a tab close can name.
+const TAB_TARGETS: [TabTarget; 3] = [
+    TabTarget::Focused(CLIENT),
+    TabTarget::Id(TAB),
+    TabTarget::Position(TabPosition::new(0)),
+];
+
+impl Fixture {
+    /// A second tab holding terminal 3, with the client back in the first.
+    fn add_second_tab(&mut self) {
+        new_tab(self.screen(), 3, SECOND_TAB);
+        self.screen().go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+        self.freed();
+        self.errors();
+    }
+
+    fn withdraw(&mut self, terminal: TerminalId) {
+        self.screen()
+            .set_pane_close_guard(GUARD, GENERATION, terminal, None);
+    }
+
+    fn close_tab(&mut self, tab: TabTarget) -> Completion {
+        let (completion, rx) = completion();
+        self.dispatch(ScreenInstruction::CloseTab {
+            tab,
+            completion: Some(completion),
+        });
+        rx
+    }
+
+    fn close_group(&mut self, action: Action) -> Completion {
+        let (completion, rx) = completion();
+        self.dispatch(ScreenInstruction::TabGroup(
+            action,
+            CLIENT,
+            Some(completion),
+        ));
+        rx
+    }
+
+    fn tabs(&self) -> Vec<TabId> {
+        self.harness.screen.core.tabs.keys().copied().collect()
+    }
+
+    /// What the screen sends itself, such as the launch of the quit confirmation.
+    fn watch_launches(&mut self) -> Receiver<(ScreenInstruction, ErrorContext)> {
+        let (to_screen, receiver) = channels::unbounded();
+        self.screen().core.bus.senders.to_screen = Some(SenderWithContext::new(to_screen));
+        receiver
+    }
+}
+
+fn quit_confirmations(receiver: &Receiver<(ScreenInstruction, ErrorContext)>) -> usize {
+    receiver
+        .try_iter()
+        .filter(|(instruction, _)| {
+            matches!(instruction, ScreenInstruction::LaunchPlugin(request)
+                if matches!(&request.run_plugin, RunPluginOrAlias::RunPlugin(RunPlugin {
+                    location: RunPluginLocation::Yinz(tag), ..
+                }) if tag.as_str() == "quit-confirmation"))
+        })
+        .count()
+}
+
+#[test]
+fn a_guard_refuses_each_tab_close_until_it_is_withdrawn() {
+    for target in TAB_TARGETS {
+        let mut fixture = guarded();
+        fixture.add_second_tab();
+
+        assert_error(fixture.close_tab(target));
+
+        fixture.assert_refused(&[GUARDED_PANE]);
+        assert!(fixture.has(OTHER_PANE), "{target:?}");
+        assert_eq!(fixture.tabs(), [TAB, SECOND_TAB], "{target:?}");
+
+        fixture.withdraw(GUARDED);
+        assert_success(fixture.close_tab(target));
+
+        assert_eq!(fixture.tabs(), [SECOND_TAB], "{target:?}");
+        assert_eq!(fixture.errors(), [], "{target:?}");
+        let mut freed = fixture.freed();
+        freed.sort_unstable();
+        assert_eq!(freed, [GUARDED_PANE, OTHER_PANE], "{target:?}");
+    }
+}
+
+/// An error from the focused close would end the screen thread.
+#[test]
+fn the_screen_thread_survives_a_refused_focused_tab_close() {
+    let mut mock = MockScreen::new(Size { cols: 80, rows: 24 });
+    let client = mock.main_client_id;
+    let screen_thread = mock.run(None, vec![]);
+    let answers = Answers::new();
+    let missing = PaneId::Terminal(TerminalId::new(99));
+    mock.to_screen
+        .send(ScreenInstruction::SetPaneCloseGuard {
+            plugin_id: GUARD,
+            generation: GENERATION,
+            pane_id: TerminalId::new(0),
+            reason: Some(REASON.into()),
+        })
+        .unwrap();
+    mock.to_screen
+        .send(ScreenInstruction::CloseTab {
+            tab: TabTarget::Focused(client),
+            completion: answers.completion("close tab"),
+        })
+        .unwrap();
+
+    let refused = answers.wait_for(1).remove(0).1;
+    assert_eq!(refused.exit_status, Some(1));
+    assert_eq!(refused.error_message.as_deref(), Some(REFUSAL));
+
+    mock.to_screen
+        .send(ScreenInstruction::CloseFocus {
+            target: PaneTarget::Pane(missing),
+            completion: answers.completion("next"),
+        })
+        .unwrap();
+    let next = answers.wait_for(2).remove(1).1;
+    mock.teardown(vec![screen_thread]);
+    assert!(
+        next.error_message
+            .as_deref()
+            .is_some_and(|error| error.contains("not found")),
+        "{next:?}"
+    );
+}
+
+#[test]
+fn a_hidden_guarded_terminal_refuses_the_tab_close() {
+    for both in [false, true] {
+        let mut fixture = guarded();
+        fixture.add_second_tab();
+        fixture.tab().suppress_pane(GUARDED_PANE, None);
+        if both {
+            // Listed before the hidden pane, but not reported before it.
+            guard(fixture.screen(), OTHER);
+        }
+
+        assert_error(fixture.close_tab(TabTarget::Id(TAB)));
+
+        fixture.assert_refused(&[GUARDED_PANE]);
+        assert_eq!(notified(fixture.screen()), [REFUSAL]);
+        assert_eq!(fixture.tabs(), [TAB, SECOND_TAB]);
+    }
+}
+
+#[test]
+fn a_group_with_one_guarded_pane_keeps_every_tab() {
+    for action in [
+        Action::CloseTabGroup { id: 0 },
+        Action::CloseCurrentTabGroup,
+    ] {
+        let mut fixture = unguarded();
+        fixture.add_second_tab();
+        let outside = TabId::new(2);
+        new_tab(fixture.screen(), 4, outside);
+        fixture.screen().restore_tab_group(
+            outside,
+            &TiledPaneLayout {
+                tab_group: Some(yinz_types::tab_bar::TabGroupInfo {
+                    id: 1,
+                    name: "Other".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        fixture
+            .screen()
+            .go_to_tab(TabNumber::new(1), CLIENT)
+            .unwrap();
+        assert_eq!(fixture.screen().group_tabs(0), [TAB, SECOND_TAB]);
+        guard(fixture.screen(), THIRD);
+        fixture.freed();
+        fixture.errors();
+
+        assert_error(fixture.close_group(action.clone()));
+
+        assert_eq!(fixture.errors(), [(vec![THIRD_PANE], REFUSAL.to_owned())]);
+        assert_eq!(fixture.freed(), []);
+        assert_eq!(fixture.tabs(), [TAB, SECOND_TAB, outside]);
+
+        fixture.withdraw(THIRD);
+        assert_success(fixture.close_group(action));
+        assert_eq!(fixture.tabs(), [outside]);
+        assert_eq!(fixture.errors(), []);
+    }
+}
+
+#[test]
+fn a_guarded_last_tab_or_group_is_refused_before_the_quit_guard_asks() {
+    for target in TAB_TARGETS.map(Some).into_iter().chain([None]) {
+        let mut fixture = guarded();
+        let launches = fixture.watch_launches();
+        fixture
+            .screen()
+            .set_quit_notice(PluginId::new(30), None, true);
+        let close = |fixture: &mut Fixture| match target {
+            Some(tab) => fixture.close_tab(tab),
+            None => fixture.close_group(Action::CloseTabGroup { id: 0 }),
+        };
+
+        assert_error(close(&mut fixture));
+
+        fixture.assert_refused(&[GUARDED_PANE]);
+        assert_eq!(quit_confirmations(&launches), 0, "{target:?}");
+
+        fixture.withdraw(GUARDED);
+        let _answer = close(&mut fixture);
+
+        assert_eq!(quit_confirmations(&launches), 1, "{target:?}");
+        assert_eq!(fixture.errors(), [], "{target:?}");
+        assert_eq!(fixture.tabs(), [TAB], "{target:?}");
+    }
+}
+
+#[test]
+fn a_tab_whose_guarded_pane_is_held_closes() {
+    for target in TAB_TARGETS.map(Some).into_iter().chain([None]) {
+        let mut fixture = guarded();
+        fixture.add_second_tab();
+        fixture
+            .tab()
+            .hold_pane(GUARDED_PANE, Some(0), false, RunCommand::default());
+
+        let left: &[TabId] = match target {
+            Some(tab) => {
+                assert_success(fixture.close_tab(tab));
+                &[SECOND_TAB]
+            },
+            None => {
+                assert_success(fixture.close_group(Action::CloseTabGroup { id: 0 }));
+                &[]
+            },
+        };
+
+        assert_eq!(fixture.tabs(), left, "{target:?}");
+        assert_eq!(fixture.errors(), [], "{target:?}");
+        assert!(fixture.screen().core.pane_close_guards.is_empty());
+    }
+}
+
+#[test]
+fn a_tab_that_is_still_loading_closes_despite_a_guard() {
+    for target in [
+        TabTarget::Id(SECOND_TAB),
+        TabTarget::Position(TabPosition::new(1)),
+    ] {
+        let mut fixture = unguarded();
+        fixture
+            .screen()
+            .new_tab(SECOND_TAB, (vec![], vec![]), None, None)
+            .unwrap();
+        add_pane_to_tab(fixture.screen(), SECOND_TAB, THIRD_PANE, false);
+        guard(fixture.screen(), THIRD);
+        assert!(fixture.screen().core.tabs[&SECOND_TAB].is_pending());
+        assert!(!fixture.screen().core.pane_close_guards.is_empty());
+
+        assert_success(fixture.close_tab(target));
+
+        assert_eq!(fixture.tabs(), [TAB], "{target:?}");
+        assert_eq!(fixture.errors(), [], "{target:?}");
+    }
+}
+
+#[test]
+fn warping_out_a_tab_ignores_and_drops_its_guards() {
+    let mut fixture = guarded();
+    fixture.add_second_tab();
+
+    let screen = fixture.screen();
+    let (tab, terminals, prepared) = screen.check_tab_can_be_warped(Some(TAB), CLIENT).unwrap();
+    let released = release_tooltip_tab_terminals(terminals);
+    screen
+        .take_released_tab_for_warp(None, tab, released, prepared)
+        .unwrap();
+
+    assert!(screen.core.pane_close_guards.is_empty());
+    assert_eq!(fixture.tabs(), [SECOND_TAB]);
+    assert_eq!(fixture.errors(), []);
+}
+
+#[test]
+fn quitting_ignores_pane_guards() {
+    let mut fixture = guarded();
+    let launches = fixture.watch_launches();
+
+    fixture.dispatch(ScreenInstruction::ConfirmQuit(CLIENT, None));
+
+    assert_eq!(quit_confirmations(&launches), 1);
+    assert_eq!(fixture.errors(), []);
+    assert!(notified(fixture.screen()).is_empty());
 }

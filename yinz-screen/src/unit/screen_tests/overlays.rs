@@ -6334,7 +6334,9 @@ fn a_dismissible_overlay_survives_its_tab_closing() {
         .expect("TEST")
         .pane_is_overlay(popup_id));
 
-    screen.close_tab(crate::ClientId::new(1)).expect("TEST");
+    screen
+        .close_tab(crate::ClientId::new(1), &mut None)
+        .expect("TEST");
 
     assert_eq!(screen.core.tabs.len(), 1, "the tab itself is gone");
     assert!(
@@ -6362,7 +6364,9 @@ fn an_overlay_that_outlives_its_tab_is_not_unloaded() {
     let (plugin_sender, plugin_receiver) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(plugin_sender));
 
-    screen.close_tab(crate::ClientId::new(1)).expect("TEST");
+    screen
+        .close_tab(crate::ClientId::new(1), &mut None)
+        .expect("TEST");
 
     let torn_down = panes_torn_down_by_pty(&pty_receiver);
     assert!(
@@ -6398,7 +6402,9 @@ fn an_overlay_follows_its_tab_s_client_when_the_tab_closes() {
         popup_coordinates(),
     );
 
-    screen.close_tab(crate::ClientId::new(1)).expect("TEST");
+    screen
+        .close_tab(crate::ClientId::new(1), &mut None)
+        .expect("TEST");
 
     let client_landed_on = *screen
         .core
@@ -6485,7 +6491,9 @@ fn both_halves_of_a_panel_land_on_the_same_tab_when_their_tab_closes() {
         popup_coordinates(),
     );
 
-    screen.close_tab(crate::ClientId::new(1)).expect("TEST");
+    screen
+        .close_tab(crate::ClientId::new(1), &mut None)
+        .expect("TEST");
 
     let surviving_tab = screen.core.tabs.get(&TabId::new(0)).expect("TEST");
     assert!(
@@ -6516,7 +6524,9 @@ fn a_modal_overlay_closes_with_its_tab_while_a_dismissible_one_survives() {
     let (pty_sender, pty_receiver) = channels::unbounded();
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(pty_sender));
 
-    screen.close_tab(crate::ClientId::new(1)).expect("TEST");
+    screen
+        .close_tab(crate::ClientId::new(1), &mut None)
+        .expect("TEST");
 
     let surviving_tab = screen.core.tabs.get(&TabId::new(0)).expect("TEST");
     assert!(
@@ -6548,7 +6558,9 @@ fn an_overlay_set_aside_stays_set_aside_when_its_tab_closes() {
         .expect("TEST")
         .hide_overlay_pane(popup_id));
 
-    screen.close_tab(crate::ClientId::new(1)).expect("TEST");
+    screen
+        .close_tab(crate::ClientId::new(1), &mut None)
+        .expect("TEST");
 
     let surviving_tab = screen.core.tabs.get(&TabId::new(0)).expect("TEST");
     assert!(surviving_tab.pane_is_overlay(popup_id));
@@ -6576,7 +6588,9 @@ fn an_overlay_does_not_keep_the_session_alive_when_the_last_tab_closes() {
     let (pty_sender, pty_receiver) = channels::unbounded();
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(pty_sender));
 
-    screen.close_tab(crate::ClientId::new(1)).expect("TEST");
+    screen
+        .close_tab(crate::ClientId::new(1), &mut None)
+        .expect("TEST");
 
     assert!(screen.core.tabs.is_empty(), "no tab is left");
     assert!(

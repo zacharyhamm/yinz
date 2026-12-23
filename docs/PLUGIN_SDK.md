@@ -269,13 +269,15 @@ A guard covers these requests, including one from the guarding plugin itself:
 - closing pane tabs
 - closing another pane that would take the guarded one with it, such as a
   multipane sibling or the scrollback editor over it
+- closing the pane's tab or tab group. Any guarded terminal in the tab counts,
+  including a hidden one. A refused group keeps every tab
 
 `CloseTerminalPane` and the other close commands reply `null` even when
 refused. Subscribe to `PaneClosed` to learn that a pane has closed.
 
 A guard does not cover:
 
-- closing the pane's tab or tab group
+- closing a tab that is still loading
 - quitting or killing the session
 - a layout override, replacing the pane in place, or moving it to another session
 - the `--max-panes` limit, which closes older panes to make room

@@ -61,6 +61,8 @@ yinz action close-tab-group-by-id "$group_id"
 Creation focuses the new group and prints only its group ID.
 IDs are unsigned 32-bit numbers, including zero.
 Closing a group closes all its tabs and uses the existing session quit guard.
+If a plugin guards a pane in any of its tabs, the close fails and the group keeps every tab.
+This check comes before the session quit guard.
 
 Use `go-to-tab-group-name NAME --create` to select a group or create it when missing.
 Name lookup matches the displayed name exactly.

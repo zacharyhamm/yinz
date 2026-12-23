@@ -1459,9 +1459,13 @@ fn explicit_last_tab_close_checks_guards_then_exits_with_hidden_work() {
             screen_with_plugin_senders_and_clients(&[TabId::new(1)], &[crate::ClientId::new(1)]);
         screen.set_quit_notice(AGENT_PLUGIN_ID, None, true);
         if focused {
-            screen.close_tab(crate::ClientId::new(1)).unwrap();
+            screen
+                .close_tab(crate::ClientId::new(1), &mut None)
+                .unwrap();
         } else {
-            screen.request_close_tab(TabId::new(1), None).unwrap();
+            screen
+                .request_close_tab(TabId::new(1), None, &mut None)
+                .unwrap();
         }
         assert_eq!(launches(&receiver), 1);
         assert!(screen.core.tabs.contains_key(&TabId::new(1)));
@@ -1474,9 +1478,13 @@ fn explicit_last_tab_close_checks_guards_then_exits_with_hidden_work() {
             .unwrap()
             .suppress_pane(id, None);
         if focused {
-            screen.close_tab(crate::ClientId::new(1)).unwrap();
+            screen
+                .close_tab(crate::ClientId::new(1), &mut None)
+                .unwrap();
         } else {
-            screen.request_close_tab(TabId::new(1), None).unwrap();
+            screen
+                .request_close_tab(TabId::new(1), None, &mut None)
+                .unwrap();
         }
         screen.settle_tabs().unwrap();
         assert!(screen.core.tabs.is_empty());
@@ -2128,7 +2136,7 @@ fn focused_last_tab_confirmation_goes_to_the_requesting_client() {
         &[crate::ClientId::new(1), CLIENT_2],
     );
     screen.set_quit_notice(AGENT_PLUGIN_ID, None, true);
-    screen.close_tab(CLIENT_2).unwrap();
+    screen.close_tab(CLIENT_2, &mut None).unwrap();
     assert!(
         matches!(launched_plugin(&receiver), Some(ScreenInstruction::LaunchPlugin(request)) if request.client_id == CLIENT_2)
     );
