@@ -416,6 +416,60 @@ fn repeated_letters_joined_at_the_left_edge_are_never_drawn_too_early(tc: hegel:
     }
 }
 
+/// A word is deleted, with up to four Backspaces too many, and another one is typed. Few letters and
+/// short rows make the two look alike and wrap. Nothing is covered once the program shows a later
+/// text, and old letters are covered in every frame that no later text looks like.
+#[hegel::test(test_cases = 1000)]
+fn a_replaced_word_is_covered_only_in_frames_from_before_its_deletion(tc: hegel::TestCase) {
+    let layout = draw_layout(&tc);
+    let prompt = tc.draw(generators::sampled_from(vec!["", "$ ", "ab"]));
+    let mut session = Session::new(12, layout, Echo::Plain, prompt);
+    let letter = |tc: &hegel::TestCase| {
+        BareKey::Char(tc.draw(generators::sampled_from(vec!['a', 'b', 'c'])))
+    };
+    let length = draw_steps(&tc, 5);
+    for _ in 0..length {
+        session.key(letter(&tc));
+        session.finish();
+        session.frame();
+    }
+    let extra = tc.draw(generators::integers::<usize>().max_value(4));
+    for _ in 0..length + extra {
+        session.key(BareKey::Backspace);
+    }
+    let deleted = session.sent() - extra;
+    let covered = session.predictor.prediction().is_some();
+    for _ in 0..draw_steps(&tc, 14) {
+        session.key(if tc.draw(generators::integers::<u8>().max_value(7)) == 7 {
+            BareKey::Backspace
+        } else {
+            letter(&tc)
+        });
+    }
+    let mut ambiguous = false;
+    for _ in 0..12 {
+        session.advance(&tc);
+        // A key that was handled long ago without an echo counts as ignored, which ends the cover.
+        session.handled = session.handled.min(session.echoed);
+        if !session.frame() {
+            return;
+        }
+        let covers = session.predictor.run_prediction().is_none()
+            && session.predictor.prediction().is_some();
+        if session.echoed >= deleted {
+            assert!(!covers, "covered text that was typed later");
+            return;
+        }
+        let old = &session.texts[session.echoed];
+        ambiguous |= session.texts[deleted..].contains(old);
+        // Behind letters, or at the edge, later text can start left of the word or wrap.
+        let longest = session.texts[deleted..].iter().map(Vec::len).max();
+        if covered && !ambiguous && prompt == "$ " && longest < Some(5) {
+            assert!(covers, "showed deleted text again");
+        }
+    }
+}
+
 #[track_caller]
 fn check_drawn(session: &Session, shown: &[char]) {
     let Some(prediction) = session.predictor.prediction() else {

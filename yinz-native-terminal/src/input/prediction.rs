@@ -33,7 +33,8 @@
 //!
 //! Deleting everything typed is a break too. If echoed letters are still on the screen then, `kept`
 //! holds a copy that only covers them, so that they do not come back until the program deletes them.
-//! More text or another Backspace does not end that copy, see [`Kept`].
+//! More text or another Backspace does not end that copy, but a frame that the later text explains
+//! as well does, see [`Kept`].
 //!
 //! # Text without an answer
 //!
@@ -136,17 +137,70 @@ pub struct Predictor {
 /// If everything in the run was deleted, the copy covers what the program still shows of it. The
 /// text typed next can stand in the same cells, and a frame with it must not be taken for one from
 /// before the deletion. The server's count cannot tell, because it can come after the echo. The
-/// copy therefore follows frames only on the cells where the run stood, and only while the next
-/// text begins with another letter than the run did.
+/// copy therefore follows frames only on the cells where the run stood, and ends at the first
+/// frame that the later text explains as well. `gti` stays covered while `git` replaces it, but a
+/// lone `g` can be the old one or the new one.
 #[derive(Debug, Clone)]
 struct Kept {
     run: Predictor,
-    /// Something was typed or deleted after the run was deleted.
-    pinned: bool,
-    /// Backspace also deleted text from before the run, so later text can start left of it.
-    deleted_before: bool,
-    /// Later text can look like the run, so the next frame ends the copy.
-    confusable: bool,
+    /// What was typed or deleted after the run was deleted, as one line for each place where the
+    /// text can start. Empty if there was no such input.
+    later: Vec<LaterText>,
+}
+
+/// Input after a deleted run, up to the present. The program can show the text after any of it.
+#[derive(Debug, Default, Clone)]
+struct LaterText {
+    changes: Vec<Change>,
+    text: Vec<char>,
+    /// How many Backspaces met no text here. They deleted text from before the run, or nothing, so
+    /// the text starts at most this many cells left of the run.
+    deleted_before: usize,
+    /// An Enter came first, so the text can start in any column.
+    anywhere: bool,
+}
+
+impl LaterText {
+    fn push(&mut self, change: Change) {
+        if change == Change::Erase && self.text.is_empty() {
+            self.deleted_before += 1;
+        }
+        change.apply(&mut self.text);
+        self.changes.push(change);
+    }
+
+    /// Whether the text, after some of its changes, can be what stands left of the cursor. `run`
+    /// is where the deleted text stood.
+    fn explains(&self, view: &View, run: Anchor) -> bool {
+        let mut text = Vec::new();
+        self.changes.iter().any(|change| {
+            change.apply(&mut text);
+            self.can_show(&text, view, run)
+        })
+    }
+
+    fn can_show(&self, text: &[char], view: &View, run: Anchor) -> bool {
+        let margin = view.cells.len().saturating_sub(WRAP_MARGIN);
+        // Whether the text can start in any column, because a new prompt or a wrap moved it.
+        let moves = self.anywhere || run.index > 0 || run.column + text.len() >= margin;
+        // Whether it can continue from the row above. Backspace can have gone back to that row.
+        let wraps = moves || self.deleted_before > run.column;
+        // At the margin the program may have taken a space without showing it.
+        let swallowed = text.iter().rev().take_while(|typed| **typed == ' ').count();
+        let hidden = if wraps { swallowed } else { 0 };
+        (0..=hidden).any(|hidden| {
+            let visible = &text[..text.len() - hidden];
+            let standing = view.standing(visible);
+            if standing == 0 {
+                return false;
+            }
+            let start = view.column - standing;
+            let leftmost = run.column.saturating_sub(self.deleted_before);
+            let whole = standing == visible.len();
+            (whole && (moves || (leftmost..=run.column).contains(&start)))
+                || (wraps && view.cells[..start].iter().all(|cell| cell.is_blank()))
+        })
+    }
 }
 
 impl Kept {
@@ -159,15 +213,32 @@ impl Kept {
             let deletes = |edit: &Edit| edit.change == Change::Erase;
             return change != Change::Erase && !self.run.pending.iter().any(deletes);
         }
-        self.pinned = true;
-        match change {
-            Change::Erase => self.deleted_before |= starts,
-            Change::Type(typed) => {
-                let same_start = starts && self.run.base.first() == Some(&typed);
-                self.confusable |= self.deleted_before || same_start;
-            },
+        // After a pointer message, or after keys that the program seems to have ignored, the
+        // text can also start afresh.
+        let afresh = match self.later.last() {
+            None => Some(LaterText::default()),
+            Some(last) => (starts && !last.text.is_empty()).then(|| LaterText {
+                deleted_before: last.deleted_before,
+                anywhere: last.anywhere,
+                ..Default::default()
+            }),
+        };
+        self.later.extend(afresh);
+        for later in &mut self.later {
+            later.push(change);
         }
         true
+    }
+
+    /// A plain Enter was sent. A new prompt can stand on the same row.
+    fn entered(&mut self) {
+        let waits = |last: &LaterText| last.anywhere && last.changes.is_empty();
+        if self.run.is_deleted() && !self.later.last().is_some_and(waits) {
+            self.later.push(LaterText {
+                anywhere: true,
+                ..Default::default()
+            });
+        }
     }
 
     /// Whether the copy stays after a frame.
@@ -178,12 +249,18 @@ impl Kept {
         handled: Option<u64>,
         now: Instant,
     ) -> bool {
-        if self.confusable {
-            return false;
-        }
         let place = self.run.place();
         self.run.run_frame(screen, columns, handled, now);
-        self.run.run_prediction().is_some() && (!self.pinned || self.run.place() == place)
+        if self.run.run_prediction().is_none() {
+            return false;
+        }
+        if self.later.is_empty() {
+            return true;
+        }
+        let (Some(view), Some(anchor)) = (&self.run.view, self.run.anchor) else {
+            return false;
+        };
+        self.run.place() == place && !self.later.iter().any(|later| later.explains(view, anchor))
     }
 }
 
@@ -244,6 +321,9 @@ impl Predictor {
                     None => {
                         if key.bare_key == BareKey::Enter && key.key_modifiers.is_empty() {
                             self.keep_drawn();
+                            if let Some(kept) = &mut self.kept {
+                                kept.entered();
+                            }
                         } else {
                             self.kept = None;
                         }
@@ -323,9 +403,7 @@ impl Predictor {
         if self.kept.is_none() && self.run_prediction().is_some() {
             self.kept = Some(Box::new(Kept {
                 run: self.clone(),
-                pinned: false,
-                deleted_before: false,
-                confusable: false,
+                later: Vec::new(),
             }));
         }
     }

@@ -334,6 +334,46 @@ fn a_deleted_word_does_not_come_back() {
     assert_eq!(remote.app.shown_preedit(), None);
 }
 
+/// Frames from before the deletion arrive while the replacement is typed.
+#[test]
+fn old_frames_do_not_bring_a_deleted_word_back() {
+    // The old word, the Backspaces, the new word, and the old letter that can be the new one.
+    for (old, erased, new, ambiguous) in [("gti", 3, "git", "g"), ("sl", 3, "ls", "")] {
+        let mut remote = Remote::at_prompt(Some(true));
+        for (at, typed) in old.char_indices() {
+            remote.key(typed);
+            remote.line(&format!("$ {}", &old[..=at]), at as u64 + 1);
+        }
+        for _ in 0..erased {
+            remote.named(NamedKey::Backspace);
+        }
+        remote.draws(0, "$");
+        remote.type_text(new);
+        remote.draws(0, "$");
+        for left in (0..=old.len()).rev() {
+            let mut builder = remote.build();
+            let line = format!("$ {:<8}", &old[..left]);
+            builder.push_row(0, 0, &cells(&line, |_| {}));
+            builder.set_cursor(CursorState {
+                x: 2 + left as u16,
+                y: 0,
+                visible: true,
+                ..Default::default()
+            });
+            remote.apply(builder, old.len() as u64);
+            let shown = if left == ambiguous.len() {
+                ambiguous
+            } else {
+                ""
+            };
+            remote.draws(0, format!("$ {shown}").trim_end());
+        }
+        remote.line(&format!("$ {new}"), (old.len() + erased + new.len()) as u64);
+        remote.draws(0, &format!("$ {new}"));
+        assert_eq!(remote.app.shown_preedit(), None);
+    }
+}
+
 /// Nothing tells an SSH window that its link went silent, so the text itself must.
 #[test]
 fn text_without_an_answer_is_underlined_and_its_loss_is_reported() {

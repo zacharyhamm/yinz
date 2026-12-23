@@ -306,6 +306,76 @@ fn text_typed_again_after_deleting_it_is_not_covered() {
     window.draws_nothing();
 }
 
+/// Frames from before the deletion stay covered while the replacement cannot look like them, also
+/// if it starts with the same letter or Backspace was pressed once too often.
+#[test]
+fn old_frames_stay_covered_while_another_word_is_typed() {
+    // The old word, the Backspaces, the new word, and how many old letters the new one explains.
+    for (old, erased, new, explained) in [
+        ("gti", 3, "git", 1),
+        ("gti", 4, "git", 1),
+        ("sl", 2, "ls", 0),
+        ("sl", 3, "ls", 0),
+        ("sl", 9, "ls", 0),
+        ("sl", 2, "a sl", 0),
+        ("aba", 3, "ba", 0),
+        ("make", 6, "mkae", 1),
+    ] {
+        let mut window = Window::echoed(40, old);
+        let shown = window.sent;
+        window.erase(erased);
+        window.type_text(new);
+        for left in (0..=old.len()).rev() {
+            window.line(&format!("$ {}", &old[..left]), Some(shown));
+            if left > explained {
+                window.draws(left, "");
+            } else {
+                window.draws_nothing();
+            }
+        }
+        window.line(&format!("$ {new}"), Some(window.sent));
+        window.draws_nothing();
+    }
+}
+
+/// At the bottom of the screen, the prompt after Enter stands where the last one stood. It can be
+/// shorter, so a frame that ends with what was typed after it proves no deletion.
+#[test]
+fn a_word_typed_after_enter_is_not_covered() {
+    for (typed, line) in [("sl", "$ sl"), ("$ sl", "$ sl"), ("l", "$ sl")] {
+        let mut window = Window::echoed(40, "sl");
+        window.erase(2);
+        window.key(BareKey::Enter);
+        window.type_text(typed);
+        window.draws(2, "");
+        window.line(line, Some(2));
+        window.draws_nothing();
+    }
+    let mut window = Window::echoed(40, "sl");
+    window.erase(2);
+    window.key(BareKey::Enter);
+    window.type_text("cd");
+    window.line("$ sl", Some(2));
+    window.draws(2, "");
+}
+
+/// A replacement that fills the row can continue where the deleted word stood.
+#[test]
+fn a_wrapped_replacement_is_not_covered() {
+    let mut window = Window::echoed(12, "a");
+    window.key(BareKey::End);
+    window.screen(&["$ a", ""], (1, 0), Some(2));
+    window.type_text("s");
+    window.screen(&["$ a", "s"], (1, 1), Some(3));
+    window.type_text("l");
+    window.screen(&["$ a", "sl"], (1, 2), Some(4));
+    window.erase(2);
+    window.draws(2, "");
+    window.type_text("abcdefghijklsl");
+    window.screen(&["abcdefghijkl", "sl"], (1, 2), Some(4));
+    window.draws_nothing();
+}
+
 /// Backspace can go on into the text from before the break, which can look the same.
 #[test]
 fn a_word_before_the_deleted_one_is_not_covered() {

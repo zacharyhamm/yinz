@@ -1458,7 +1458,11 @@ host's echo replaces them. The session receives the same input either way, and s
 use only what the session has shown.
 
 If you delete a whole word that the session has shown, its letters stay hidden until the session deletes them
-too. What you type in its place appears at the speed of the link until the program has echoed a letter of it.
+too. There is an exception: if the word you type in its place begins with the same letters, those letters of
+the old word can appear for a moment, because they look the same as the new ones. After `gti` is replaced by
+`git`, that is the `g`. If you press Enter in between, old letters can also appear when they end like the text
+typed after it. What you type in place of the word appears at the speed of the link until the program has
+echoed a letter of it.
 
 Drawn text is not yet confirmed by the host, even without an underline. After 3 seconds without an
 answer, it gets the dotted underline on any link, so underlined text that stays is a sign that the connection may be
