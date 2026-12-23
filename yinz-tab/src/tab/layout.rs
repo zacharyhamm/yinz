@@ -165,7 +165,8 @@ fn covers_exactly(viewport: &Viewport, areas: &[Viewport]) -> bool {
 
 impl Tab {
     /// Rearrange the tiled panes into `tree`, leaving the UI bars alone. Every client keeps its
-    /// focus, except that clients on different members of one stack end up sharing one.
+    /// focus, also one that is away from the tab, except that clients on different members of one
+    /// stack end up sharing one.
     ///
     /// The whole arrangement is checked and solved on detached panes first, so an error leaves
     /// the tab as it was.
@@ -182,13 +183,30 @@ impl Tab {
         for (id, geom) in geoms {
             self.tiled_panes.set_geom_for_pane_with_id(&id, geom);
         }
-        // Opens the focused member of each stack.
+        // Opens the member of each stack that a client in the tab is focused on.
         self.tiled_panes.reapply_pane_focus();
         self.swap_layouts.set_is_tiled_damaged();
         let finished = self.finish_tiled_relayout();
         // The panes have moved even if a send failed. Only now are the stack lists formed again.
+        self.move_away_clients_to_visible_members();
         self.revalidate_worker_stacks();
         finished
+    }
+
+    /// A client cannot return to a hidden member of a stack list: it would land on an unrelated
+    /// pane. Those in the tab are on visible members already.
+    fn move_away_clients_to_visible_members(&mut self) {
+        let hidden: Vec<(PaneId, PaneId)> = self
+            .tiled_stack_lists()
+            .flat_map(|(_, list)| list.members.iter().map(|member| (*member, list.visible)))
+            .filter(|(member, visible)| member != visible)
+            .collect();
+        for (member, visible) in hidden {
+            self.tiled_panes.retarget_away_clients(member, visible);
+            if self.departed_focus.tiled == Some(member) {
+                self.departed_focus.tiled = Some(visible);
+            }
+        }
     }
 
     /// Refuse a tab whose tiled region cannot be divided freely, and a set of panes other than
@@ -309,11 +327,7 @@ impl Tab {
                 geoms.push((*id, region.geom));
                 continue;
             }
-            let open = region
-                .members
-                .iter()
-                .position(|id| self.shows_content_in_grid(*id))
-                .unwrap_or(0);
+            let open = self.member_to_open(region.members);
             let members = stack_member_geoms(region.geom, stack_id, region.members.len(), open);
             geoms.extend(region.members.iter().copied().zip(members));
         }
@@ -330,6 +344,28 @@ impl Tab {
             geom.logical_position = Some(slot);
         }
         Ok(geoms)
+    }
+
+    /// The index of the member to open in a new stack of `members`, before the focus of the clients
+    /// in the tab is applied. Of the members that show their content, one that a client will return
+    /// to goes before the first listed.
+    fn member_to_open(&self, members: &[PaneId]) -> usize {
+        // Someone who joins an empty tab takes the place of the last to leave it.
+        let departed = self
+            .departed_focus
+            .tiled
+            .filter(|_| self.connected_clients.is_empty());
+        members
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| self.shows_content_in_grid(**id))
+            .min_by_key(|(_, id)| {
+                (
+                    departed != Some(**id),
+                    !self.tiled_panes.pane_id_is_focused(id),
+                )
+            })
+            .map_or(0, |(index, _)| index)
     }
 
     /// Whether a tiled pane shows more than the title row of a collapsed stack member.

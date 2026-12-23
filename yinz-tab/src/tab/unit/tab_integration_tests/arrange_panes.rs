@@ -765,6 +765,92 @@ fn clients_on_different_members_of_a_new_stack_share_one() {
     }
 }
 
+/// A client leaves the tab for another, or detaches, while the tab is arranged. It must not come
+/// back to a pane it was not on.
+#[test]
+fn a_client_that_is_away_returns_to_the_pane_it_left() {
+    for (list_mode, detach) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut tab = tab_in_mode(4, list_mode);
+        focus(&mut tab, 3);
+        tab.drain_single_client(TEST_TAB_CLIENT);
+        let mut returning = TEST_TAB_CLIENT;
+        if detach {
+            tab.remove_client_pane_state(TEST_TAB_CLIENT);
+            returning = ClientId::new(2);
+        }
+
+        // The second time, the stack exists.
+        let tree = row([(1, pane(1)), (1, stack([2, 3])), (1, pane(4))]);
+        for _ in 0..2 {
+            tab.arrange_panes(&tree).unwrap();
+            assert_stack(&tab, &[2, 3], 3);
+        }
+
+        tab.add_client(returning, None).unwrap();
+        assert_eq!(tab.get_active_pane_id(returning), Some(terminal(3)));
+        assert_stack(&tab, &[2, 3], 3);
+        assert_all_placed(&tab, 4);
+    }
+}
+
+#[test]
+fn a_client_that_is_away_shares_the_member_opened_for_one_in_the_tab() {
+    let away = ClientId::new(2);
+    for list_mode in [false, true] {
+        let mut tab = tab_in_mode(4, list_mode);
+        tab.tiled_panes.set_session_is_mirrored(false);
+        tab.add_client(away, None).unwrap();
+        focus(&mut tab, 2);
+        tab.focus_pane_with_id(terminal(3), false, false, away)
+            .unwrap();
+        tab.drain_single_client(away);
+
+        tab.arrange_panes(&row([(1, pane(1)), (1, stack([3, 2])), (1, pane(4))]))
+            .unwrap();
+        assert_stack(&tab, &[3, 2], 2);
+        assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(terminal(2)));
+
+        // A classic stack opens the pane the client left, as it does on any return.
+        tab.add_client(away, None).unwrap();
+        let shared = if list_mode { 2 } else { 3 };
+        assert_stack(&tab, &[3, 2], shared);
+        for client in [TEST_TAB_CLIENT, away] {
+            assert_eq!(tab.get_active_pane_id(client), Some(terminal(shared)));
+        }
+        assert_all_placed(&tab, 4);
+    }
+}
+
+#[test]
+fn two_clients_that_are_away_return_to_one_member() {
+    let second = ClientId::new(2);
+    for list_mode in [false, true] {
+        let mut tab = tab_in_mode(4, list_mode);
+        tab.tiled_panes.set_session_is_mirrored(false);
+        tab.add_client(second, None).unwrap();
+        focus(&mut tab, 2);
+        tab.focus_pane_with_id(terminal(3), false, false, second)
+            .unwrap();
+        tab.drain_single_client(TEST_TAB_CLIENT);
+        tab.drain_single_client(second);
+
+        // The last to leave goes first.
+        tab.arrange_panes(&row([(1, pane(1)), (1, stack([4, 2, 3]))]))
+            .unwrap();
+        assert_stack(&tab, &[4, 2, 3], 3);
+
+        for client in [TEST_TAB_CLIENT, second] {
+            tab.add_client(client, None).unwrap();
+        }
+        let (_, open, _) = stack_of(&tab, 2);
+        assert!([2, 3].contains(&open), "{open}");
+        for client in [TEST_TAB_CLIENT, second] {
+            assert_eq!(tab.get_active_pane_id(client), Some(terminal(open)));
+        }
+        assert_all_placed(&tab, 4);
+    }
+}
+
 #[test]
 fn a_stack_needs_a_row_for_each_title_beside_the_minimum_height() {
     for list_mode in [false, true] {

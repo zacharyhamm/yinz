@@ -1841,7 +1841,9 @@ as `Pane`. This stacks terminals 2 and 3 beside terminal 1:
 ```
 
 The open member is the first listed pane that showed its content before the
-command, or the first listed pane if none did. A focused member opens instead.
+command, or the first listed pane if none did. A focused member opens instead,
+also when the client focused on it is viewing another tab. A client viewing the
+tab goes before one that is not.
 The panes are stacked only as the tree says: a stack that is not repeated in the
 tree is taken apart.
 

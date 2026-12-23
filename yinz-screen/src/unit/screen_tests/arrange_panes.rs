@@ -282,6 +282,29 @@ fn clients_keep_their_own_focus() {
 }
 
 #[test]
+fn a_client_returns_from_another_tab_to_the_pane_it_left() {
+    for list_mode in [false, true] {
+        let mut screen = screen();
+        screen.core.stacked_pane_list.set(list_mode);
+        screen
+            .core
+            .tabs
+            .get_mut(&TAB)
+            .unwrap()
+            .focus_pane_with_id(terminal(2), false, false, CLIENT)
+            .unwrap();
+        screen.go_to_tab(TabNumber::new(2), CLIENT).unwrap();
+        assert_eq!(screen.get_active_pane_id(&CLIENT), Some(terminal(9)));
+
+        assert_eq!(arrange(&mut screen, stack_tree()).0.error_message, None);
+
+        screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+        assert_eq!(screen.get_active_pane_id(&CLIENT), Some(terminal(2)));
+        assert_eq!(stack_of(&screen, 2).1, terminal(2));
+    }
+}
+
+#[test]
 fn one_command_sends_one_batch_of_resizes() {
     for list_mode in [false, true] {
         // The last tree takes the stack of the one before apart.

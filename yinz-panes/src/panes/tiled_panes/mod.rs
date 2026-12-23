@@ -3404,6 +3404,10 @@ impl TiledPanes {
             self.move_clients_out_of_pane(pane_id);
         }
     }
+    /// Have the clients that are away from this tab, and were on `from`, return to `to`.
+    pub fn retarget_away_clients(&mut self, from: PaneId, to: PaneId) {
+        self.active_panes.retarget_unseen(from, to);
+    }
     fn move_clients_between_panes(&mut self, from_pane_id: PaneId, to_pane_id: PaneId) {
         let clients_in_pane: Vec<ClientId> = self
             .active_panes

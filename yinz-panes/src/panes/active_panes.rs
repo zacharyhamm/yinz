@@ -109,6 +109,15 @@ impl ActivePanes {
             .map(|(_, pane_id)| *pane_id)
             .collect()
     }
+    /// Remember `to` for every client on `from`, without telling either pane: for clients that are
+    /// not looking at the panes.
+    pub fn retarget_unseen(&mut self, from: PaneId, to: PaneId) {
+        for pane_id in self.active_panes.values_mut() {
+            if *pane_id == from {
+                *pane_id = to;
+            }
+        }
+    }
     pub fn retarget_last_pane(&mut self, from: PaneId, to: PaneId) {
         for pane_id in self.last_panes.values_mut() {
             if *pane_id == from {
