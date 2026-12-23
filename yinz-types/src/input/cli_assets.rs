@@ -23,6 +23,10 @@ pub struct CliAssets {
     /// it, which share the same client/server contract version.
     #[serde(default)]
     pub supports_session_requests: bool,
+    /// The client handles `ServerToClientMsg::OpenUrl`. An older native window would end its
+    /// attachment on that message.
+    #[serde(default)]
+    pub supports_open_url: bool,
     /// Client update requests are sent only after this independent capability is advertised.
     #[serde(default)]
     pub supports_in_place_update: bool,

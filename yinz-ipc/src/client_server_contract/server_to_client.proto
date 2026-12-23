@@ -7,6 +7,8 @@ message ServerToClientMsg {
   reserved 11, 17, 19;
   optional bytes attachment_generation = 38;
   oneof message {
+    // Sent only to clients that set CliAssets.supports_open_url.
+    string open_url = 44;
     string session_run = 43;
     string native_transition_decision_json = 42;
     string native_update_grant_json = 39;

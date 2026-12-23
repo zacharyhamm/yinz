@@ -62,6 +62,8 @@ pub enum ServerInstruction {
     },
     ClipboardUpdate(HashMap<ClientId, String>),
     DesktopNotification(HashMap<ClientId, String>),
+    /// Open a URL on this client's machine.
+    OpenUrl(ClientId, String),
     RepaintComplete(ClientId),
     UnblockInputThread,
     ClientExit(ClientId, Option<NotificationEnd>),

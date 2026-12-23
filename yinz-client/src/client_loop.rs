@@ -446,6 +446,12 @@ impl ClientLoop<'_, '_> {
                 return true;
             },
             ClientInstruction::Error(backtrace) => self.fail(backtrace),
+            ClientInstruction::OpenUrl(url) => {
+                crate::links::open(&url)
+                    .map_err(|error| anyhow!("{error}"))
+                    .context("open a URL from the context menu")
+                    .non_fatal();
+            },
             ClientInstruction::DesktopNotification(content)
             | ClientInstruction::ClipboardUpdate(content) => {
                 let mut stdout = self.os_input.get_stdout_writer();

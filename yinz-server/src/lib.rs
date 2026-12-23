@@ -906,6 +906,19 @@ fn publish_screen_output(
                 publish(client, ServerToClientMsg::ClipboardUpdate { content })?;
             }
         },
+        ServerInstruction::OpenUrl(client, url) => {
+            let supported = session_state
+                .read()
+                .to_anyhow()
+                .context("check URL support")?
+                .open_url_clients
+                .contains(&client);
+            if supported {
+                publish(client, ServerToClientMsg::OpenUrl { url })?;
+            } else {
+                log::warn!("client {client} is too old to open URLs; update it");
+            }
+        },
         ServerInstruction::RepaintComplete(client) => {
             publish(client, ServerToClientMsg::RepaintComplete)?
         },
@@ -1133,6 +1146,8 @@ pub(crate) struct SessionState {
     /// Attached clients that advertised `CliAssets::supports_session_requests`. Older clients
     /// share the contract version but cannot decode `ServerToClientMsg::SessionRequest`.
     session_request_clients: HashSet<ClientId>,
+    /// Attached clients that advertised `CliAssets::supports_open_url`.
+    open_url_clients: HashSet<ClientId>,
     session_requests: PendingSessionRequests,
     update_client_assets: HashMap<ClientId, CliAssets>,
     update_startup_assets: Option<CliAssets>,
@@ -1165,6 +1180,7 @@ impl SessionState {
             last_active_client: None,
             forwards_in_flight: HashMap::new(),
             session_request_clients: HashSet::new(),
+            open_url_clients: HashSet::new(),
             session_requests: HashMap::new(),
             update_client_assets: HashMap::new(),
             update_startup_assets: None,
@@ -1256,6 +1272,7 @@ impl SessionState {
 
     fn forget_session_requests(&mut self, client: ClientId) {
         self.session_request_clients.remove(&client);
+        self.open_url_clients.remove(&client);
         self.session_requests.retain(|(owner, _), (sender, _)| {
             if *owner == client {
                 let _ = sender.send(Err("The requesting client is no longer attached".into()));
@@ -1374,6 +1391,14 @@ impl SessionState {
             self.session_request_clients.insert(client_id);
         } else {
             self.forget_session_requests(client_id);
+        }
+    }
+    /// Record that an attached client handles `ServerToClientMsg::OpenUrl`.
+    fn set_open_url_support(&mut self, client_id: ClientId, supported: bool) {
+        if supported && self.interactive_clients.contains(&client_id) {
+            self.open_url_clients.insert(client_id);
+        } else {
+            self.open_url_clients.remove(&client_id);
         }
     }
     fn supports_session_requests(&self, client_id: &ClientId) -> bool {
@@ -1979,6 +2004,7 @@ fn run_server(
                     let host_terminal_env = cli_assets.host_terminal_env.clone();
                     let timezone = cli_assets.timezone.clone();
                     let supports_session_requests = cli_assets.supports_session_requests;
+                    let supports_open_url = cli_assets.supports_open_url;
                     // A replacement server is opened with its source's saved startup assets,
                     // which say how the source was created, not who is opening this server.
                     let creates_detached =
@@ -2161,6 +2187,11 @@ fn run_server(
                         client_id,
                         supports_session_requests,
                     )?;
+                    session_state
+                        .write()
+                        .to_anyhow()
+                        .context("record URL support of the first client")?
+                        .set_open_url_support(client_id, supports_open_url);
                     let recovery_session = if named.is_some() {
                         session_identity.current()
                     } else {
@@ -2307,6 +2338,7 @@ fn run_server(
                             .insert(client_id, cli_assets.clone());
                     }
                     let supports_session_requests = cli_assets.supports_session_requests;
+                    let supports_open_url = cli_assets.supports_open_url;
                     let runtime_config_options = if restored_update.is_some() {
                         config.options.clone()
                     } else {
@@ -2367,11 +2399,14 @@ fn run_server(
                         ))
                         .context("reserving the attaching client in the plugins")
                         .non_fatal();
-                    session_state
-                        .write()
-                        .to_anyhow()
-                        .context("access server session state")?
-                        .attach_interactive(client_id, supports_session_requests);
+                    {
+                        let mut state = session_state
+                            .write()
+                            .to_anyhow()
+                            .context("access server session state")?;
+                        state.attach_interactive(client_id, supports_session_requests);
+                        state.set_open_url_support(client_id, supports_open_url);
+                    }
 
                     log::info!(
                     "attach trace: server main client_id={client_id} waiting for session_state write lock"
@@ -2782,6 +2817,7 @@ fn run_server(
                 },
                 output @ (ServerInstruction::ClipboardUpdate(_)
                 | ServerInstruction::DesktopNotification(_)
+                | ServerInstruction::OpenUrl(..)
                 | ServerInstruction::RepaintComplete(_)
                 | ServerInstruction::Render(Some(_))) => {
                     publish_screen_output(

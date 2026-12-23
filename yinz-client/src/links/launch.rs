@@ -4,7 +4,8 @@ use std::process::{Command, Stdio};
 #[cfg_attr(not(windows), path = "launch/other.rs")]
 mod native;
 
-pub(crate) fn launch(opener: &str, uri: &str) -> Result<(), String> {
+/// Run `opener` on `uri` without waiting for it.
+pub fn launch(opener: &str, uri: &str) -> Result<(), String> {
     if let Some(opened) = native::open(opener, uri) {
         return opened;
     }

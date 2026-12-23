@@ -84,6 +84,7 @@ pub fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::RestartAgentPane
         | CommandType::RunCommandInPane
         | CommandType::SpawnAgent
+        | CommandType::OpenUrl
         | CommandType::ExecCmd => PermissionType::RunCommands,
         CommandType::WebRequest | CommandType::CancelWebRequest => PermissionType::WebAccess,
         CommandType::Write

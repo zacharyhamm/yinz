@@ -1525,6 +1525,9 @@ impl MouseHandler {
                 matched,
                 context,
             });
+        let url = content
+            .and_then(|pane| pane.terminal())
+            .and_then(|term| term.link_at(&relative_position));
         let pane_command = match pane.invoked_with() {
             Some(Run::Command(command)) => Some(command.to_string()),
             _ => None,
@@ -1560,6 +1563,7 @@ impl MouseHandler {
             word_under_cursor: text_around.word,
             line_under_cursor: text_around.line,
             link,
+            url,
             // The configured items are attached by the plugin thread, which is where the
             // configuration lives. The tab knows the pane; it does not know the menu.
             items: vec![],

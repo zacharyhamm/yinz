@@ -965,6 +965,7 @@ fn test_client_messages() {
                 .collect(),
             timezone: Some("America/Chicago".into()),
             supports_session_requests: true,
+            supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
             native_update: None,
@@ -1001,6 +1002,7 @@ fn test_client_messages() {
                 .collect(),
             timezone: Some("America/Chicago".into()),
             supports_session_requests: true,
+            supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
             native_update: None,
@@ -1111,6 +1113,7 @@ fn test_client_messages() {
                 .collect(),
             timezone: Some("America/Chicago".into()),
             supports_session_requests: true,
+            supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
             native_update: None,
@@ -5202,6 +5205,9 @@ fn test_server_messages() {
     test_server_roundtrip!(ServerToClientMsg::DesktopNotification {
         content: "\x1b]99;i=notification:p=body;done\x07".into(),
     });
+    test_server_roundtrip!(ServerToClientMsg::OpenUrl {
+        url: "https://example.com/?a=1".into(),
+    });
     test_server_roundtrip!(ServerToClientMsg::ClipboardUpdate {
         content: "\x1b]52;c;Y29weQ==\x07".into(),
     });
@@ -6485,6 +6491,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
         cli_assets: CliAssets {
             terminal_window_size: Size { rows: 24, cols: 80 },
             supports_session_requests,
+            supports_open_url: supports_session_requests,
             ..Default::default()
         },
         tab_number_to_focus: None,
@@ -6507,6 +6514,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     let decoded = WireCliAssets::decode(older.encode_to_vec().as_slice()).unwrap();
     let older = CliAssets::try_from(decoded).unwrap();
     assert!(!older.supports_session_requests);
+    assert!(!older.supports_open_url);
     assert!(!older.supports_source_update);
     assert!(older.native_update.is_none() && older.native_resume.is_none());
     let first = ProtoClientToServerMsg::try_from(ClientToServerMsg::FirstClientConnected {
@@ -6541,6 +6549,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     )
     .unwrap();
     assert!(!json.supports_session_requests);
+    assert!(!json.supports_open_url);
     assert!(!json.supports_in_place_update);
     assert!(!json.supports_source_update);
     assert!(json.native_update.is_none() && json.native_resume.is_none());

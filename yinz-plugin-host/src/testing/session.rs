@@ -448,6 +448,15 @@ impl Controller {
                     }
                     self.events.push(json!({"type":event_type, "event":serde_json::from_str::<Value>(&event_json).unwrap_or(Value::Null)}));
                 },
+                // What this client was told to do, beside the events plugins see.
+                ServerMsg::ClipboardUpdate { content } => {
+                    self.events
+                        .push(json!({"type":"ClientClipboard", "event":content}));
+                },
+                ServerMsg::OpenUrl { url } => {
+                    self.events
+                        .push(json!({"type":"ClientOpenUrl", "event":url}));
+                },
                 ServerMsg::Exit { exit_reason } => bail!("test session exited: {exit_reason}"),
                 _ => {},
             }
@@ -720,6 +729,7 @@ impl Controller {
                         )),
                         terminal_window_size: self.size,
                         cwd: Some(self.root.join("home")),
+                        supports_open_url: true,
                         ..Default::default()
                     },
                 })?;

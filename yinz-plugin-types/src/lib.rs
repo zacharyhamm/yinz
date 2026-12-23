@@ -26,6 +26,7 @@ pub mod compact_bytes;
 pub mod configuration;
 pub mod data;
 pub mod input;
+pub mod links;
 pub mod mouse;
 pub mod multiplayer;
 pub mod notifications;

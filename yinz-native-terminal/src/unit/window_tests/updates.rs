@@ -2717,3 +2717,19 @@ fn pane_grid_metrics_resend_on_stale_epoch_and_stop_on_echo() {
     }
     assert!(sent_mouse(&mut app, &mut peer).is_empty());
 }
+
+#[test]
+fn a_url_from_the_server_opens_even_if_clicks_on_links_do_not() {
+    let mut app = switch_app(Default::default());
+    let (sender, _peer) = switch_peer();
+    app.sender = Some(sender);
+    app.settings.open_links = Some(false);
+    links::launch::forget_opened();
+    for url in ["javascript:alert(1)", "https://example.com/a"] {
+        let message = ServerToClientMsg::OpenUrl { url: url.into() };
+        app.handle_message(message, || panic!()).unwrap();
+    }
+    let opened = links::launch::opened();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].1, "https://example.com/a");
+}

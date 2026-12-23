@@ -2,11 +2,15 @@ use winit::keyboard::ModifiersState;
 
 use crate::emulation::screen_buffer::ScreenBuffer;
 
-#[cfg_attr(test, path = "links/fake_launch.rs")]
+#[cfg(test)]
+#[path = "links/fake_launch.rs"]
 pub(crate) mod launch;
+#[cfg(test)]
 use launch::launch;
+#[cfg(not(test))]
+use yinz_client::links::launch;
+use yinz_types::links::{is_openable, scheme_of};
 
-const ALLOWED_SCHEMES: [&str; 6] = ["http", "https", "ftp", "ftps", "mailto", "file"];
 const DELIBERATE_SCHEMES: [&str; 3] = ["file", "ftp", "ftps"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,76 +182,8 @@ pub fn is_reachable(
         })
 }
 
-pub fn scheme_of(uri: &str) -> Option<&str> {
-    let (scheme, _) = uri.split_once(':')?;
-    if scheme.is_empty() {
-        return None;
-    }
-    Some(scheme)
-}
-
-pub fn is_openable(uri: &str) -> bool {
-    if uri.is_empty() || uri.len() > 2048 {
-        return false;
-    }
-    if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    let Some(scheme) = scheme_of(uri) else {
-        return false;
-    };
-    if !scheme
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return false;
-    }
-    ALLOWED_SCHEMES
-        .iter()
-        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
-}
-
-pub fn opener() -> Option<&'static str> {
-    if cfg!(target_os = "linux") {
-        Some("xdg-open")
-    } else if cfg!(target_os = "macos") {
-        Some("open")
-    } else if cfg!(windows) {
-        Some(SHELL_EXECUTE)
-    } else {
-        None
-    }
-}
-
-const SHELL_EXECUTE: &str = "ShellExecuteW";
-
 pub fn open(uri: &str) -> Result<(), String> {
-    if !is_openable(uri) {
-        return Err(format!("refusing to open {:?}", uri));
-    }
-    let Some(opener) = opener() else {
-        return Err("this platform has no known way to open a link".to_owned());
-    };
-    launch(opener, uri)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub struct ShellExecuteArgs {
-    pub verb: Vec<u16>,
-    pub file: Vec<u16>,
-}
-
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub fn shell_execute_args(uri: &str) -> Result<ShellExecuteArgs, String> {
-    if uri.contains('\0') {
-        return Err(format!("refusing to open {:?}: it contains a NUL", uri));
-    }
-    let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect();
-    Ok(ShellExecuteArgs {
-        verb: wide("open"),
-        file: wide(uri),
-    })
+    yinz_client::links::open_with(uri, launch)
 }
 
 #[cfg(test)]

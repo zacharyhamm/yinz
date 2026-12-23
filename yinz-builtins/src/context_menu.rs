@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
-    types::data::{ContextMenuContext, ContextMenuItem, EventType},
+    types::{
+        data::{ContextMenuContext, ContextMenuItem, EventType},
+        links::is_openable,
+    },
     Event, Host, Plugin, PluginCommand, TypedReply,
 };
 
@@ -57,6 +60,13 @@ impl Plugin for ContextMenu {
                     Some("open_link") => item_context
                         .get("url")
                         .and_then(|url| self.opener.open(url.clone())),
+                    Some("copy_url") => item_context
+                        .get("url")
+                        .map(|url| PluginCommand::CopyToClipboard(url.clone())),
+                    // Opened by the client, which can be on another machine than this plugin.
+                    Some("open_url") => item_context
+                        .get("url")
+                        .map(|url| PluginCommand::OpenUrl(url.clone())),
                     Some(action @ ("duplicate_agent" | "fork_agent")) => {
                         agent_selected(*context, action, host)
                     },
@@ -159,6 +169,19 @@ fn menu_requested(context: ContextMenuContext, host: &mut Host<'_>) -> PluginCom
             Err(error) => host.log(&error.to_string()),
             _ => {},
         }
+    }
+    if let Some(url) = context.url.filter(|url| !url.is_empty()) {
+        let mut entries = vec![("Copy URL", "copy_url")];
+        if is_openable(&url) {
+            entries.push(("Open URL", "open_url"));
+        }
+        for (label, action) in entries {
+            let mut item = ContextMenuItem::new(label, vec![]);
+            item.context.insert("action".into(), action.into());
+            item.context.insert("url".into(), url.clone());
+            items.push(item);
+        }
+        items.push(ContextMenuItem::separator());
     }
     if let Some(link) = context.link.filter(|link| !link.matched.is_empty()) {
         let label = shorten(&link.matched);

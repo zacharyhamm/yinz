@@ -491,6 +491,8 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     fn clear_plugin_highlights(&mut self, plugin_id: PluginId);
     fn set_hover_position(&mut self, position: Option<Position>) -> bool;
     fn cached_hover_tooltip(&self) -> Option<String>;
+    /// The URL the cell at `position` links to, detected in its text or set with OSC 8.
+    fn link_at(&self, position: &Position) -> Option<String>;
     fn plugin_highlight_at(
         &self,
         position: &Position,

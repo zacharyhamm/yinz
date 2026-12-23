@@ -559,6 +559,7 @@ fn assert_forwarded_opening(opening: &Client, size: Size, retains_source: bool) 
         Some(yinz_types::internal_ids::TabNumber::new(1))
     );
     let expected = CliAssets {
+        supports_open_url: true,
         terminal_window_size: size,
         host_terminal_env: yinz_runtime::host_terminal_env::host_terminal_env_with_overrides(
             &Default::default(),

@@ -1005,6 +1005,7 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
             ServerToClientMsg::ClipboardUpdate { content } => {
                 server_to_client_msg::Message::ClipboardUpdate(content)
             },
+            ServerToClientMsg::OpenUrl { url } => server_to_client_msg::Message::OpenUrl(url),
             ServerToClientMsg::DesktopNotification { content } => {
                 server_to_client_msg::Message::DesktopNotification(content)
             },
@@ -1270,6 +1271,9 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
             Some(server_to_client_msg::Message::ClipboardUpdate(content)) => {
                 Ok(ServerToClientMsg::ClipboardUpdate { content })
             },
+            Some(server_to_client_msg::Message::OpenUrl(url)) => {
+                Ok(ServerToClientMsg::OpenUrl { url })
+            },
             Some(server_to_client_msg::Message::DesktopNotification(content)) => {
                 Ok(ServerToClientMsg::DesktopNotification { content })
             },
@@ -1458,6 +1462,7 @@ impl From<yinz_types::input::cli_assets::CliAssets>
             cwd: cli_assets.cwd.map(|p| p.to_string_lossy().to_string()),
             host_terminal_env: cli_assets.host_terminal_env.into_iter().collect(),
             supports_session_requests: cli_assets.supports_session_requests,
+            supports_open_url: cli_assets.supports_open_url,
             checked_native_layout: cli_assets.checked_native_layout,
             retains_source_on_switch: cli_assets.retains_source_on_switch,
             creates_detached: cli_assets.creates_detached,
@@ -1514,6 +1519,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::CliAssets>
             cwd: cli_assets.cwd.map(PathBuf::from),
             host_terminal_env: cli_assets.host_terminal_env.into_iter().collect(),
             supports_session_requests: cli_assets.supports_session_requests,
+            supports_open_url: cli_assets.supports_open_url,
             checked_native_layout: cli_assets.checked_native_layout,
             retains_source_on_switch: cli_assets.retains_source_on_switch,
             creates_detached: cli_assets.creates_detached,

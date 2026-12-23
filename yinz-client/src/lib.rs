@@ -8,6 +8,7 @@ compile_error!("Yinz does not support Windows");
 
 pub mod cli_client;
 mod client_loop;
+pub mod links;
 pub mod session_target;
 pub mod update;
 pub use client_loop::ClientOutcome;
@@ -82,6 +83,7 @@ pub(crate) enum ClientInstruction {
     Render(String),
     ClipboardUpdate(String),
     DesktopNotification(String),
+    OpenUrl(String),
     UnblockInputThread,
     Exit(ExitReason),
     Connected {
@@ -164,6 +166,7 @@ impl From<ServerToClientMsg> for ClientInstruction {
             ServerToClientMsg::ClipboardUpdate { content } => {
                 ClientInstruction::ClipboardUpdate(content)
             },
+            ServerToClientMsg::OpenUrl { url } => ClientInstruction::OpenUrl(url),
             ServerToClientMsg::DesktopNotification { content } => {
                 ClientInstruction::DesktopNotification(content)
             },

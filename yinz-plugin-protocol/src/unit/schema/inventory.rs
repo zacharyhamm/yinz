@@ -109,7 +109,7 @@ const GROUPS: &[(&str,&str)] = &[
         GroupAndUngroupPanes:T HighlightAndUnhighlightPanes:T RevealPaneWithId:T
         CloseMultiplePanes:N FloatMultiplePanes:N EmbedMultiplePanes:N
         SetSelfMouseSelectionSupport:N InterceptKeyPresses:U ClearKeyPressesIntercepts:U
-        ReplacePaneWithExistingPane:T RunAction:T CopyToClipboard:N OverrideLayout:T SetPaneColor:T
+        ReplacePaneWithExistingPane:T RunAction:T CopyToClipboard:N OpenUrl:N OverrideLayout:T SetPaneColor:T
         SetPaneRegexHighlights:T SetContextMenu:O ClearPaneHighlights:N UpdateYinz:U
         UpdateYinzPrerelease:U UpdateYinzFromSource:U YinzUpdateStatus:U FocusHostSession:U
         ResolveNotification:O SetPaneSubtitle:O SetPaneTitlePrefix:O TestPlugin:O
@@ -158,8 +158,8 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             );
         }
     }
-    ensure!(expected.len() == 293 && models.len() == 57);
-    ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 167);
+    ensure!(expected.len() == 294 && models.len() == 57);
+    ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 168);
     ensure!(
         expected
             .values()
@@ -167,7 +167,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             .count()
             == 29
     );
-    for (form, count) in [("U", 59), ("N", 105), ("T", 56), ("O", 73)] {
+    for (form, count) in [("U", 59), ("N", 106), ("T", 56), ("O", 73)] {
         ensure!(expected.values().filter(|(_, f)| *f == form).count() == count);
     }
     let defs = &document["definitions"];
@@ -186,7 +186,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             "wrong reply {name}"
         );
     }
-    ensure!(kinds.len() == 293 && lookup.len() == 293);
+    ensure!(kinds.len() == 294 && lookup.len() == 294);
     let union = defs["GrantedSuccess"]["anyOf"].as_array().unwrap();
     ensure!(
         union.len() == 57
@@ -242,7 +242,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
         }
     }
     ensure!(
-        seen.len() == 293
+        seen.len() == 294
             && seen == rows(guide, "CommandArgs")
             && seen == rows(guide, "CommandReplies")
     );

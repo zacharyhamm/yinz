@@ -580,3 +580,67 @@ fn context_menu_link_entry_follows_agent_entries_and_opens_its_url() {
     .unwrap();
     menu.verify().unwrap();
 }
+
+#[test]
+fn context_menu_copies_and_opens_the_url_under_the_pointer() {
+    let actor = Actor {
+        id: 2,
+        generation: None,
+    };
+    let entry = |label: &str, action: &str, url: &str| {
+        let mut item = ContextMenuItem::new(label, vec![]);
+        item.context = [("action", action), ("url", url)]
+            .map(|(key, value)| (key.into(), value.into()))
+            .into();
+        item
+    };
+    let close = ContextMenuItem::new("Close pane", vec![]).with_id(ContextMenuItemId::new(2));
+    let web = "https://example.test/a?b=1";
+    let editor = "vscode://file/a";
+    for (url, openable) in [(web, true), (editor, false)] {
+        let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
+        let context = ContextMenuContext {
+            pane_ref: None,
+            url: Some(url.into()),
+            link: Some(ContextMenuLink {
+                matched: "/a".into(),
+                ..Default::default()
+            }),
+            items: vec![close.clone()],
+            ..agent_context()
+        };
+        let copy = entry("Copy URL", "copy_url", url);
+        let open = entry("Open URL", "open_url", url);
+        let mut items = vec![copy.clone()];
+        items.extend(openable.then(|| open.clone()));
+        items.extend([
+            ContextMenuItem::separator(),
+            entry("Open /a", "open_link", "/a"),
+            ContextMenuItem::separator(),
+            close.clone(),
+        ]);
+        menu.expect(
+            PluginCommand::SetContextMenu {
+                request_id: context.request_id,
+                items,
+            },
+            TypedReply::Unit(()),
+        )
+        .unwrap();
+        let requested = Event::ContextMenuRequested(Box::new(context.clone()));
+        menu.update(actor.clone(), requested).unwrap();
+        for (item, command) in [
+            (copy, PluginCommand::CopyToClipboard(url.into())),
+            (open, PluginCommand::OpenUrl(url.into())),
+        ] {
+            menu.expect(command, TypedReply::Unit(())).unwrap();
+            let selected = Event::ContextMenuItemSelected {
+                label: item.label,
+                item_context: item.context,
+                context: Box::new(context.clone()),
+            };
+            menu.update(actor.clone(), selected).unwrap();
+        }
+        menu.verify().unwrap();
+    }
+}

@@ -213,11 +213,11 @@ pub(crate) fn context_menu(data: &Path) {
     let menu = |s: &Session, y, x, label: &str| {
         s.until(label, || {
             let screen = s.screen();
-            if screen.contains("Copy") {
+            if screen.contains(label) && (label.starts_with("Copy") || !screen.contains("Copy")) {
+                return true;
+            } else if screen.contains("Copy") {
                 s.key("Esc");
                 s.gone("Copy");
-            } else if screen.contains(label) {
-                return true;
             } else {
                 s.mouse("Press", y, x, true, false)
             }
@@ -267,6 +267,34 @@ pub(crate) fn context_menu(data: &Path) {
         s.count(2);
         s.key("Esc");
         s.gone("Close")
+    });
+    case(data, &[], |s| {
+        let told = |kind: &str, content: &str| {
+            s.until(kind, || {
+                let events = s.call("events", Value::Null);
+                events.as_array().unwrap().iter().any(|event| {
+                    event["type"] == kind && event["event"].as_str().unwrap().contains(content)
+                })
+            })
+        };
+        s.start(json!({"hooks":{"context_menu":"yinz:context-menu"}}));
+        s.enter("clear; printf 'https://example.%s/a\\n' test");
+        s.wait("https://example.test/a");
+        let pane = s.focus();
+        let (y, x) = (
+            number(&pane["pane_content_y"]),
+            number(&pane["pane_content_x"]) + 3,
+        );
+        menu(s, y, x, "Copy URL");
+        s.view(&["Copy URL", "Open URL"], &[]);
+        s.keys(&["Down", "Enter"]);
+        // "https://example.test/a" in the OSC 52 write.
+        told("ClientClipboard", "aHR0cHM6Ly9leGFtcGxlLnRlc3QvYQ==");
+        s.gone("Copy URL");
+        s.mouse("Press", y, x, true, false);
+        s.wait("Open URL");
+        s.keys(&["Down", "Down", "Enter"]);
+        told("ClientOpenUrl", "https://example.test/a");
     })
 }
 

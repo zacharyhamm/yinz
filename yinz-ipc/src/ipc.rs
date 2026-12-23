@@ -448,6 +448,10 @@ pub enum ServerToClientMsg {
     ClipboardUpdate {
         content: String,
     },
+    /// Open a URL on the client's machine. Only for clients with `CliAssets::supports_open_url`.
+    OpenUrl {
+        url: String,
+    },
     DesktopNotification {
         content: String,
     },

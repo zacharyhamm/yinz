@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
+use yinz_types::position::Position;
 
 /// The longest URL that becomes a link, and the most text read on either side of the viewport for
 /// a wrapped line that continues there. Explicit OSC 8 links are not limited by it.
@@ -117,6 +118,22 @@ impl Grid {
     /// The table this grid's link anchors index.
     pub fn links(&self) -> Rc<RefCell<LinkHandler>> {
         self.link_handler.clone()
+    }
+
+    /// The URL that the cell at a viewport position links to, detected or set with OSC 8, as of the
+    /// last render.
+    pub fn link_at(&self, position: &Position) -> Option<String> {
+        let row = self
+            .viewport
+            .get(usize::try_from(position.line.get()).ok()?)?;
+        let (shown, _) = row.cells_within(self.width);
+        let mut end = 0;
+        let cell = row.columns.range(..shown).find(|cell| {
+            end += cell.width();
+            end > position.column.get()
+        })?;
+        let links = self.link_handler.borrow();
+        links.uri(cell.styles.link_anchor).map(str::to_owned)
     }
 
     /// Link every URL in the rows the next render reads, and unlink cells whose URL is gone. A

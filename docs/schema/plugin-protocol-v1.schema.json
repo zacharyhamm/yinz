@@ -6042,6 +6042,9 @@
         "OpenTerminalPaneInPlaceOfPaneId": {
           "$ref": "#/definitions/ReplyLaunchNullableTerminal"
         },
+        "OpenUrl": {
+          "$ref": "#/definitions/ReplyUnit"
+        },
         "OverrideLayout": {
           "$ref": "#/definitions/ReplyUnit"
         },
@@ -6877,6 +6880,12 @@
         "tab_position": {
           "$ref": "#/definitions/TabPosition"
         },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "word_under_cursor": {
           "type": [
             "string",
@@ -6902,6 +6911,7 @@
         "word_under_cursor",
         "line_under_cursor",
         "link",
+        "url",
         "items"
       ],
       "type": "object"
@@ -18701,6 +18711,18 @@
           },
           "required": [
             "CopyToClipboard"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "OpenUrl": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "OpenUrl"
           ],
           "type": "object"
         },

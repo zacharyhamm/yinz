@@ -4927,3 +4927,29 @@ fn peer_frame_press_defers_to_existing_floating_selection() {
     tab.handle_mouse_event(&press, client).unwrap();
     assert_eq!(tab.selecting_with_mouse_in_pane.get(&client), Some(&id));
 }
+
+#[test]
+fn a_context_menu_names_the_url_under_the_pointer() {
+    let client_id = ClientId::new(1);
+    let terminal = crate::TerminalId::new(1);
+    let mut tab = create_new_tab(Size { cols: 80, rows: 20 }, ModeInfo::default());
+    tab.update_context_menu_on_right_click(true);
+    tab.handle_pty_bytes(terminal, b"see https://example.com/a now".to_vec())
+        .unwrap();
+    tab.render(&mut Output::default(), None).unwrap();
+    let pane = tab.get_pane_with_id(PaneId::Terminal(terminal)).unwrap();
+    let (x, y) = (pane.get_content_x() as u16, pane.get_content_y() as i32);
+    let url = Some("https://example.com/a".to_owned());
+    for (line, column, expected) in [
+        (y, x + 4, url.clone()),
+        (y, x + 24, url),
+        (y, x + 1, None),
+        (y, x + 26, None),
+        (y + 3, x + 4, None),
+    ] {
+        let press = MouseEvent::new_right_press_event(Position::new(line, column));
+        let effect = tab.handle_mouse_event(&press, client_id).unwrap();
+        let menu = effect.open_context_menu.unwrap();
+        assert_eq!(menu.url, expected, "{line}:{column}");
+    }
+}

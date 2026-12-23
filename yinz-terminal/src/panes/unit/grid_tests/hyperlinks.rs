@@ -1452,3 +1452,46 @@ fn explicit_osc8_hyperlinks_preserve_their_target_and_final_glyph() {
     assert_serialized_link(&grid, chunks, text, url);
     assert_stored_link(&grid, text, url);
 }
+
+#[test]
+fn a_position_names_the_link_of_the_cell_that_covers_it() {
+    let link_at = |grid: &Grid, line, column| {
+        grid.link_at(&yinz_types::position::Position::new(line, column))
+    };
+    let detected = Some("https://a.com/bcdefg".to_owned());
+    let set = Some("https://set.example".to_owned());
+    let mut grid = create_grid_with_size_and_raw(
+        4,
+        12,
+        b"\xe7\x95\x8c https://a.com/bcdefg x\r\n\x1b]8;;https://set.example\x1b\\\xe7\x95\x8cz\x1b]8;;\x1b\\ y",
+    );
+    grid.read_changes(0, 0);
+    // The wide character before the URL covers columns 0 and 1.
+    for (line, column, expected) in [
+        (0, 1, None),
+        (0, 2, None),
+        (0, 3, detected.clone()),
+        (0, 11, detected.clone()),
+        (1, 0, detected.clone()),
+        (1, 10, detected.clone()),
+        (1, 11, None),
+        (3, 0, set.clone()),
+        (3, 1, set.clone()),
+        (3, 2, set),
+        (3, 3, None),
+        (3, 9, None),
+        (9, 0, None),
+        (-1, 0, None),
+    ] {
+        assert_eq!(link_at(&grid, line, column), expected, "{line}:{column}");
+    }
+
+    feed_bytes(&mut grid, b"\r\n1\r\n2\r\n3\r\n4");
+    grid.read_changes(0, 0);
+    assert_eq!(link_at(&grid, 0, 3), None);
+    for _ in 0..4 {
+        grid.scroll_up_one_line();
+    }
+    grid.read_changes(0, 0);
+    assert_eq!(link_at(&grid, 1, 0), detected);
+}

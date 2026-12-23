@@ -604,7 +604,7 @@ pub fn copy_to_clipboard_plugin_command() {
     teardown.finish();
 
     let copy_instruction = received_screen_instructions.lock().iter().find_map(|i| {
-        if let ScreenInstruction::CopyTextToClipboard(text, plugin_id) = i {
+        if let ScreenInstruction::CopyTextToClipboard(text, plugin_id, _) = i {
             Some((text.clone(), *plugin_id))
         } else {
             None
@@ -929,7 +929,7 @@ pub fn copy_to_clipboard_without_permission() {
     teardown.finish();
 
     let copy_instruction = received_screen_instructions.lock().iter().find_map(|i| {
-        if let ScreenInstruction::CopyTextToClipboard(text, plugin_id) = i {
+        if let ScreenInstruction::CopyTextToClipboard(text, plugin_id, _) = i {
             Some((text.clone(), *plugin_id))
         } else {
             None

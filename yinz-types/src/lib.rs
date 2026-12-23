@@ -57,9 +57,9 @@ pub use yinz_agent_types::program_status;
 // The plugin and action contracts live in `yinz-plugin-types`. These re-exports and those in
 // `input::{actions, context_menu, hooks, keybinds, options}` expose them through `yinz_types::`.
 pub use yinz_plugin_types::{
-    agent, authoring, command_palette, compact_bytes, configuration, data, mouse, multiplayer,
-    notifications, own_pane, pick, plugin_commands, plugin_data, project_config, project_provider,
-    session_destination,
+    agent, authoring, command_palette, compact_bytes, configuration, data, links, mouse,
+    multiplayer, notifications, own_pane, pick, plugin_commands, plugin_data, project_config,
+    project_provider, session_destination,
 };
 
 pub mod render_negotiation;

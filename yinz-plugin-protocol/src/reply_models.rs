@@ -478,6 +478,7 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         | ReplacePaneWithExistingPane
         | RunAction
         | CopyToClipboard
+        | OpenUrl
         | OverrideLayout
         | SetPaneColor
         | SetPaneRegexHighlights

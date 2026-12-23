@@ -817,6 +817,10 @@ pub struct ContextMenuContext {
     pub word_under_cursor: Option<String>,
     pub line_under_cursor: Option<String>,
     pub link: Option<ContextMenuLink>,
+    /// The hyperlink under the cursor: a URL in the pane's text, whole even if it wraps, or the
+    /// target a program set with OSC 8.
+    #[serde(default)]
+    pub url: Option<String>,
     /// The items the configuration declared, in the order it declared them. The plugin filters and
     /// augments this rather than building a menu from nothing.
     pub items: Vec<ContextMenuItem>,
@@ -3685,6 +3689,9 @@ pub enum PluginCommand {
     // suppress_replaced_pane)
     RunAction(Action, BTreeMap<String, String>),
     CopyToClipboard(String), // text to copy
+    /// Open a URL in the default application on the machine of the client the plugin acts for.
+    /// The client refuses anything but `http`, `https`, `ftp`, `ftps`, `mailto` and `file`.
+    OpenUrl(String),
     OverrideLayout(
         LayoutInfo,
         bool,                     // retain_existing_terminal_panes

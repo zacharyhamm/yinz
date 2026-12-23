@@ -23,7 +23,7 @@ impl Direction {
         match (self, field) {
             (Self::Client, 38 | 51) | (Self::Server, 26 | 29) => Some(WireType::Varint),
             (Self::Client, 1..=13 | 16..=20 | 22..=25 | 27..=45 | 47..=50 | 52..=54)
-            | (Self::Server, 1..=10 | 12..=16 | 18 | 20..=37 | 39..=43) => {
+            | (Self::Server, 1..=10 | 12..=16 | 18 | 20..=37 | 39..=44) => {
                 Some(WireType::LengthDelimited)
             },
             _ => None,

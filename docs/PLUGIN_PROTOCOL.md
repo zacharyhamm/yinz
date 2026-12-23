@@ -461,6 +461,7 @@ interface CommandArgs {
   OpenTerminalInPlaceOfPlugin: [Wire<"FileToOpen">, boolean];
   OpenTerminalNearPlugin: Wire<"FileToOpen">;
   OpenTerminalPaneInPlaceOfPaneId: [Wire<"PaneId">, Wire<"FileToOpen">, boolean];
+  OpenUrl: string;
   OverrideLayout: [Wire<"LayoutInfo">, boolean, boolean, boolean, Record<string, string>];
   PageScrollDown: undefined;
   PageScrollDownInPaneId: Wire<"PaneId">;
@@ -759,6 +760,7 @@ interface CommandReplies {
   OpenTerminalInPlaceOfPlugin: { Terminal: Integer } | null;
   OpenTerminalNearPlugin: { Terminal: Integer } | null;
   OpenTerminalPaneInPlaceOfPaneId: { Terminal: Integer } | null;
+  OpenUrl: null;
   OverrideLayout: null;
   PageScrollDown: null;
   PageScrollDownInPaneId: null;
@@ -1110,7 +1112,7 @@ interface ContextMenuContext {
   request_id: Integer; client_id: number; pane_id: PaneId; tab_position: number; click: [Integer, Integer]; click_in_pane: [Integer, Integer];
   on_frame: boolean; pane_title: string; pane_command: string | null; pane_exited: boolean; pane_exit_status: number | null; pane_is_held: boolean; pane_is_floating: boolean;
   selected_text: string | null; word_under_cursor: string | null; line_under_cursor: string | null;
-  link: {plugin_id: number; pattern: string; matched: string; context: StringMap} | null; items: ContextMenuItem[];
+  link: {plugin_id: number; pattern: string; matched: string; context: StringMap} | null; url: string | null; items: ContextMenuItem[];
 }
 
 type AgentState = 'Busy' | 'Waiting' | 'Idle' | 'Exited';

@@ -320,6 +320,7 @@ impl App {
             ),
             timezone: yinz_runtime::client_time::capture_timezone(),
             retains_source_on_switch: true,
+            supports_open_url: true,
             ..Default::default()
         }
     }

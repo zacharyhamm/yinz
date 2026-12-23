@@ -99,6 +99,7 @@ fn stalled_clipboard_helper_does_not_block_screen_rendering() {
             .send(ScreenInstruction::CopyTextToClipboard(
                 text.clone(),
                 PluginId::new(1),
+                ClientId::new(1),
             ))
             .unwrap();
         ready.wait_until("clipboard helper ready", default_timeout(), |ready| {
@@ -159,4 +160,31 @@ fn stalled_clipboard_helper_does_not_block_screen_rendering() {
     assert_eq!(records[0].destination, CopyDestination::Command);
     let contents = std::fs::read_to_string(&received).unwrap();
     assert_eq!(contents, text);
+}
+
+#[test]
+fn a_plugin_without_a_pane_copies_in_the_tab_of_its_client() {
+    let mut mock_screen = MockScreen::new(Size { cols: 80, rows: 24 });
+    let screen_thread = mock_screen.run(None, vec![]);
+    let server_log = Watched::new(vec![]);
+    let server_receiver = mock_screen.server_receiver.take().unwrap();
+    let server_thread =
+        log_actions_in_thread!(server_log, ServerInstruction::KillSession, server_receiver);
+    // No tab holds a pane of this plugin.
+    mock_screen
+        .to_screen
+        .send(ScreenInstruction::CopyTextToClipboard(
+            "copy".into(),
+            PluginId::new(99),
+            ClientId::new(1),
+        ))
+        .unwrap();
+    let copied = server_log.wait_until("clipboard update", default_timeout(), |sent| {
+        sent.iter().find_map(|instruction| match instruction {
+            ServerInstruction::ClipboardUpdate(clients) => clients.get(&ClientId::new(1)).cloned(),
+            _ => None,
+        })
+    });
+    assert!(copied.contains("Y29weQ=="), "{copied:?}");
+    mock_screen.teardown(vec![screen_thread, server_thread]);
 }

@@ -428,6 +428,7 @@ impl Recovery {
             let assets = CliAssets {
                 terminal_window_size: os.get_terminal_size(),
                 supports_session_requests: true,
+                supports_open_url: true,
                 supports_in_place_update: true,
                 supports_source_update: true,
                 update_resume: self.update_resume.clone(),

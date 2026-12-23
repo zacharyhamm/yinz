@@ -2160,8 +2160,8 @@ pub(super) fn dispatch(
             pane_id,
             _completion,
         )?,
-        ScreenInstruction::CopyTextToClipboard(text, plugin_id) => {
-            input::copy_text_to_clipboard(screen, text, plugin_id)?
+        ScreenInstruction::CopyTextToClipboard(text, plugin_id, client_id) => {
+            input::copy_text_to_clipboard(screen, text, plugin_id, client_id)?
         },
         ScreenInstruction::BreakPanesToNewTab {
             pane_ids,

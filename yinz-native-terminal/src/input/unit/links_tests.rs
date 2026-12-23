@@ -1,6 +1,7 @@
 use super::launch::{forget_opened, opened};
 use super::*;
 use crate::testing::painter;
+use yinz_client::links::opener;
 
 fn buffer(rows: usize, cols: usize, frames: &[Vec<u8>]) -> ScreenBuffer {
     let mut buffer = ScreenBuffer::new(rows, cols);
@@ -402,44 +403,4 @@ fn a_link_is_reachable_only_when_this_click_would_really_open_it() {
         !is_reachable(Opening::OFF, false, NONE, Some(&allowed)),
         "with opening switched off nothing is reachable"
     );
-}
-
-#[test]
-fn the_opener_is_named_for_this_platform() {
-    if cfg!(target_os = "linux") {
-        assert_eq!(opener(), Some("xdg-open"));
-    } else if cfg!(target_os = "macos") {
-        assert_eq!(opener(), Some("open"));
-    } else if cfg!(windows) {
-        assert_eq!(opener(), Some("ShellExecuteW"));
-    } else {
-        assert_eq!(opener(), None);
-    }
-}
-
-fn narrow(wide: &[u16]) -> String {
-    assert_eq!(wide.last(), Some(&0), "a wide string must end in NUL");
-    String::from_utf16(&wide[..wide.len() - 1]).unwrap()
-}
-
-#[test]
-fn the_windows_opener_passes_the_link_whole_to_the_open_verb() {
-    let uri = "https://example.com/a b?q=\"x\"&y=%20|dir";
-    let args = shell_execute_args(uri).unwrap();
-    assert_eq!(narrow(&args.verb), "open");
-    assert_eq!(narrow(&args.file), uri);
-    assert_eq!(args.file.iter().filter(|unit| **unit == 0).count(), 1);
-}
-
-#[test]
-fn the_windows_opener_keeps_characters_outside_the_basic_plane() {
-    let uri = "https://example.com/\u{1f600}/\u{4f60}";
-    let args = shell_execute_args(uri).unwrap();
-    assert_eq!(narrow(&args.file), uri);
-    assert!(args.file.len() > uri.chars().count() + 1);
-}
-
-#[test]
-fn the_windows_opener_refuses_a_link_with_an_embedded_nul() {
-    assert!(shell_execute_args("https://example.com/\0calc.exe").is_err());
 }

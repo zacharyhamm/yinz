@@ -925,7 +925,8 @@ pub enum ScreenInstruction {
         PaneId,
         Option<NotificationEnd>,
     ),
-    CopyTextToClipboard(String, PluginId), // String - text to copy, u32 - plugin_id
+    /// Text to copy, the plugin that asked, and the client it acts for.
+    CopyTextToClipboard(String, PluginId, ClientId),
     BreakPanesToNewTab {
         pane_ids: Vec<PaneId>,
         default_shell: Option<TerminalAction>,

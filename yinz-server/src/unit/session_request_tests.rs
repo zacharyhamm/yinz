@@ -106,3 +106,43 @@ fn attachment_generation_pending_requests_finish_on_owner_loss_and_refusal() {
     assert!(route(sealed, &mut os).try_recv().unwrap().is_err());
     assert!(state.read().unwrap().session_requests.is_empty());
 }
+
+#[test]
+fn a_url_opens_only_on_the_named_client_and_only_if_it_advertised_support() {
+    let state = Arc::new(RwLock::new(SessionState::new()));
+    let (older, current, sibling) = {
+        let mut state = state.write().unwrap();
+        let clients = [false, true, true].map(|supported| {
+            let client = state.new_client().unwrap();
+            state.attach_interactive(client, true);
+            state.set_open_url_support(client, supported);
+            client
+        });
+        clients.into()
+    };
+    let data = Arc::new(RwLock::new(None));
+    let capture = CapturingOs::default();
+    let mut os: Box<dyn ServerOsApi> = Box::new(capture.clone());
+    let url = "https://example.com/a";
+    let mut open = |client| {
+        publish_screen_output(
+            ServerInstruction::OpenUrl(client, url.into()),
+            &mut os,
+            &state,
+            &data,
+            &mut HashMap::new(),
+        )
+        .unwrap()
+    };
+    open(older);
+    open(current);
+    state.write().unwrap().convert_client_to_watcher(sibling);
+    open(sibling);
+    assert_eq!(
+        *capture.server_to_client_messages.lock(),
+        HashMap::from([(
+            current,
+            vec![ServerToClientMsg::OpenUrl { url: url.into() }]
+        )])
+    );
+}

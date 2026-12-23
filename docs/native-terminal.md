@@ -1149,6 +1149,11 @@ Yinz reads URLs from the text on screen at every render, so a link follows the
 text also when a program repaints only a part of it. It recognizes `http`,
 `https`, `ftp` and `mailto` URLs.
 
+Right-click a hyperlink for **Copy URL** and **Open URL** in the default context menu, also
+in a terminal client. Open URL starts the browser on the machine the client runs on, not
+on the session's host, even with `open_links false`. It is offered for `http`, `https`,
+`ftp`, `ftps`, `mailto` and `file` URLs. A client older than this feature ignores it.
+
 A URL on several rows is one link if the terminal wrapped it. It is also one link
 if a full-screen program broke it at the pane's right edge, moved the cursor
 straight to the start of the next row and printed the rest there. `less` prints

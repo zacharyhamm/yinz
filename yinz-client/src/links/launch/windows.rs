@@ -1,4 +1,4 @@
-use crate::input::links::{shell_execute_args, SHELL_EXECUTE};
+use crate::links::{shell_execute_args, SHELL_EXECUTE};
 
 pub fn open(opener: &str, uri: &str) -> Option<Result<(), String>> {
     (opener == SHELL_EXECUTE).then(|| shell_execute(uri))

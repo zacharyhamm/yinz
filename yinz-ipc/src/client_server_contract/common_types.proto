@@ -1000,6 +1000,8 @@ message CliAssets {
   bool native_remote_participant = 29;
   // The client creates the session and exits without attaching. Older clients omit it.
   bool creates_detached = 30;
+  // The client handles ServerToClientMsg.open_url. Older clients omit it.
+  bool supports_open_url = 31;
 }
 
 message LayoutInfo {

@@ -220,8 +220,18 @@ pub(super) fn write_chars(env: &PluginEnv, chars_to_write: String) {
 
 pub(super) fn copy_to_clipboard(env: &PluginEnv, text: String) -> Result<()> {
     env.senders
-        .send_to_screen(ScreenInstruction::CopyTextToClipboard(text, env.plugin_id))
+        .send_to_screen(ScreenInstruction::CopyTextToClipboard(
+            text,
+            env.plugin_id,
+            env.client_id,
+        ))
         .with_context(|| format!("failed to copy to clipboard in plugin {}", env.name()))
+}
+
+pub(super) fn open_url(env: &PluginEnv, url: String) -> Result<()> {
+    env.senders
+        .send_to_server(yinz_bus::ServerInstruction::OpenUrl(env.client_id, url))
+        .with_context(|| format!("failed to open a URL from plugin {}", env.name()))
 }
 
 pub(super) fn toggle_tab(env: &PluginEnv) {

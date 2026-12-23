@@ -4049,6 +4049,8 @@ impl App {
                     self.write_clipboard(target, text);
                 }
             },
+            // Chosen from a menu, so `open_links`, which is about clicks on the link, does not apply.
+            ServerToClientMsg::OpenUrl { url } => open_link(&url),
             ServerToClientMsg::ConfigFileUpdated => self.reload()?,
             ServerToClientMsg::SetMouseMode { enabled } => {
                 self.mouse_mode = enabled;

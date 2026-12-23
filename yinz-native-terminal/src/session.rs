@@ -667,6 +667,7 @@ pub(crate) fn forwarded(
             ),
             timezone: yinz_runtime::client_time::capture_timezone(),
             retains_source_on_switch: !args.headless,
+            supports_open_url: true,
             native_participant: participant
                 .then_some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION),
             supports_source_update: participant,

@@ -416,6 +416,7 @@ impl<'a> Sessions<'a> {
                 } else {
                     CliAssets {
                         supports_session_requests: true,
+                        supports_open_url: true,
                         supports_in_place_update: true,
                         supports_source_update: true,
                         ..Default::default()

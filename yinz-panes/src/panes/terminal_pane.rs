@@ -1510,6 +1510,9 @@ impl TerminalPaneOps for TerminalPane {
     fn cached_hover_tooltip(&self) -> Option<String> {
         self.grid.cached_hover_tooltip().map(str::to_owned)
     }
+    fn link_at(&self, position: &Position) -> Option<String> {
+        self.grid.link_at(position)
+    }
     fn plugin_highlight_at(
         &self,
         position: &Position,

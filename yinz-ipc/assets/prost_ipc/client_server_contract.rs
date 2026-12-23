@@ -1632,6 +1632,9 @@ pub struct CliAssets {
     /// The client creates the session and exits without attaching. Older clients omit it.
     #[prost(bool, tag="30")]
     pub creates_detached: bool,
+    /// The client handles ServerToClientMsg.open_url. Older clients omit it.
+    #[prost(bool, tag="31")]
+    pub supports_open_url: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -4392,7 +4395,7 @@ impl PaneTextSizeChoice {
 pub struct ServerToClientMsg {
     #[prost(bytes="vec", optional, tag="38")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="server_to_client_msg::Message", tags="43, 42, 39, 40, 41, 36, 35, 34, 32, 33, 31, 30, 29, 28, 23, 24, 25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 26, 14, 15, 16, 18, 20, 21, 22, 27, 37")]
+    #[prost(oneof="server_to_client_msg::Message", tags="44, 43, 42, 39, 40, 41, 36, 35, 34, 32, 33, 31, 30, 29, 28, 23, 24, 25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 26, 14, 15, 16, 18, 20, 21, 22, 27, 37")]
     pub message: ::core::option::Option<server_to_client_msg::Message>,
 }
 /// Nested message and enum types in `ServerToClientMsg`.
@@ -4400,6 +4403,9 @@ pub mod server_to_client_msg {
     #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Message {
+        /// Sent only to clients that set CliAssets.supports_open_url.
+        #[prost(string, tag="44")]
+        OpenUrl(::prost::alloc::string::String),
         #[prost(string, tag="43")]
         SessionRun(::prost::alloc::string::String),
         #[prost(string, tag="42")]

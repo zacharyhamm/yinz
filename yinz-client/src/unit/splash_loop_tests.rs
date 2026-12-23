@@ -418,3 +418,26 @@ fn screensaver_drains_background_frames_and_restores_on_wake() {
     budget.reserve(100).unwrap();
     budget.release(100).unwrap();
 }
+
+#[test]
+fn a_url_from_the_server_opens_here_without_ending_the_client() {
+    let os = FakeClientOsApi::new().capturing_stdout();
+    let budget = Arc::new(RenderBudget::new(100));
+    let (tx, rx) = channels::unbounded();
+    let tx = SenderWithContext::new(tx);
+    let (input_tx, _input_rx) = crate::input_handler::input_control_channel();
+    crate::links::tests::take_opened();
+    for url in ["javascript:alert(1)", "https://example.com/a"] {
+        tx.send(ClientInstruction::from(
+            yinz_ipc::ipc::ServerToClientMsg::OpenUrl { url: url.into() },
+        ))
+        .unwrap();
+    }
+    tx.send(ClientInstruction::Exit(ExitReason::Normal))
+        .unwrap();
+    let outcome = run_with_saver(&os, &budget, None, &rx, input_tx, None);
+    assert_eq!(outcome.exit_status, 0);
+    let opened = crate::links::tests::take_opened();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].1, "https://example.com/a");
+}

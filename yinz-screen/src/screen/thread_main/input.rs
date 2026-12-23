@@ -739,9 +739,19 @@ pub(super) fn copy_text_to_clipboard(
     screen: &mut Screen,
     text: String,
     plugin_id: PluginId,
+    client_id: ClientId,
 ) -> Result<()> {
     let plugin_pane_id = PaneId::Plugin(plugin_id);
-    if let Some(tab) = screen.tab_containing_pane_mut(plugin_pane_id) {
+    // A headless plugin has no pane, so it copies in the tab of the client it acts for.
+    let tab = match screen.tab_containing_pane(plugin_pane_id) {
+        Some(tab) => Some(tab),
+        None => screen
+            .get_active_tab(client_id)
+            .with_context(|| format!("no tab to copy text from plugin {plugin_id} in"))
+            .to_log()
+            .ok(),
+    };
+    if let Some(tab) = tab {
         tab.copy_text_to_clipboard(&text)
             .with_context(|| format!("failed to copy text to clipboard from plugin {}", plugin_id))
             .non_fatal();
