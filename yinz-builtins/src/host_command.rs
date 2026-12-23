@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 use yinz_plugin_sdk::{
     protocol::{command_permission, decode_command},
     types::{data::PipeSource, plugin_commands::CommandInfo},
@@ -37,7 +37,15 @@ impl Plugin for HostCommand {
         ));
         // Started by its bare location, it is not shared and can never serve a call. If it kept
         // running, `yinz plugins start host-command` would select it instead of the alias.
-        if let Err(error) = host.command(PluginCommand::CloseSelf) {
+        // The host interrupts a plugin that closes while it loads, which can lose the log line
+        // above. It delivers no timer until loading ends, so close from that later turn.
+        let stop = host.sleep(Duration::ZERO, |host| {
+            if let Err(error) = host.command(PluginCommand::CloseSelf) {
+                host.log(&format!("cannot stop: {error}"));
+            }
+            Ok(())
+        });
+        if let Err(error) = stop {
             host.log(&format!("cannot stop: {error}"));
         }
     }

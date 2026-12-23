@@ -5,11 +5,12 @@ use yinz_plugin_sdk::{
     json,
     testing::{parent, Harness},
     types::{
-        data::PaneId,
+        data::{EventType, PaneId},
         internal_ids::{PluginId, TerminalId},
+        units::FractionalSeconds,
     },
     v1::{Port, Value},
-    Actor, TypedReply,
+    Actor, Event, TypedReply,
 };
 
 const CALL: &str = "7";
@@ -99,8 +100,11 @@ fn refuse(message: PipeMessage) -> (Option<String>, String) {
     (reasons.into_iter().next(), log)
 }
 
+/// The host interrupts a plugin that closes while it loads and can lose its log, so the load
+/// turn must end with the reason logged and `CloseSelf` not yet sent.
 #[test]
-fn host_command_stops_when_it_cannot_register() {
+fn host_command_that_cannot_register_logs_the_reason_and_stops_in_a_later_turn() {
+    let now = FractionalSeconds::new(0.0);
     let mut test = Harness::start(HostCommand, parent()).unwrap();
     test.expect_refused(
         PluginCommand::SetCommands(vec![CommandInfo {
@@ -110,8 +114,12 @@ fn host_command_stops_when_it_cannot_register() {
         "not shared",
     )
     .unwrap();
-    test.expect(PluginCommand::CloseSelf, TypedReply::Unit(()))
-        .unwrap();
+    for command in [
+        PluginCommand::Subscribe([EventType::Timer].into()),
+        PluginCommand::SetTimeout(now),
+    ] {
+        test.expect(command, TypedReply::Unit(())).unwrap();
+    }
     let loaded = test.load(actor(), BTreeMap::new(), false).unwrap();
     test.verify().unwrap();
     let Port::Text(log) = loaded.diagnostics else {
@@ -121,6 +129,16 @@ fn host_command_stops_when_it_cannot_register() {
         log,
         "cannot register yinz.host, so this instance stops: not shared\n"
     );
+
+    for command in [
+        PluginCommand::CloseSelf,
+        PluginCommand::Unsubscribe([EventType::Timer].into()),
+    ] {
+        test.expect(command, TypedReply::Unit(())).unwrap();
+    }
+    let woken = test.update(actor(), Event::Timer(now)).unwrap();
+    test.verify().unwrap();
+    assert_eq!(woken.diagnostics, Port::default());
 }
 
 #[test]
