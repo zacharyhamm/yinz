@@ -762,6 +762,8 @@ impl Drop for ProvisionalText {
 pub struct UnrenderedChanges {
     output_buffer: OutputBuffer,
     overpainted_rows: Vec<usize>,
+    hover_painted_rows: Vec<usize>,
+    painted_over_text: bool,
     should_render: bool,
     repaint_completed_text: bool,
     locked: bool,
@@ -889,6 +891,12 @@ pub struct Grid {
     /// Rows whose last render painted over the grid's cells (fake cursors), resent by the next
     /// render even where a row shift would otherwise move them on native viewers.
     overpainted_rows: Vec<usize>,
+    /// Rows the last render painted a hover highlight on. Viewers hold that paint until those
+    /// rows are sent again, wherever the pointer or the content has moved since.
+    hover_painted_rows: Vec<usize>,
+    /// Whether the last render painted a selection, search results or highlights over the text.
+    /// Viewers hold that paint, so a row moved from there would show it after it is gone.
+    painted_over_text: bool,
     /// Bumped whenever `lines_below` lengths stop being comparable (scrollback gained or lost
     /// rows, reflow, reset, the alternate screen), so a viewing offset is only compared with
     /// one from the same epoch.
@@ -1283,6 +1291,8 @@ impl Grid {
             word_separators: DEFAULT_WORD_SEPARATORS.to_owned(),
             osc7_payload: None,
             overpainted_rows: Vec::new(),
+            hover_painted_rows: Vec::new(),
+            painted_over_text: false,
             scrollback_epoch: 0,
         }
     }
@@ -1323,6 +1333,8 @@ impl Grid {
         UnrenderedChanges {
             output_buffer: self.output_buffer.clone(),
             overpainted_rows: self.overpainted_rows.clone(),
+            hover_painted_rows: self.hover_painted_rows.clone(),
+            painted_over_text: self.painted_over_text,
             should_render: self.should_render,
             repaint_completed_text: self.repaint_completed_text,
             locked: self.render_lock_deadline.is_some(),
@@ -1339,6 +1351,8 @@ impl Grid {
         }
         self.output_buffer = changes.output_buffer;
         self.overpainted_rows = changes.overpainted_rows;
+        self.hover_painted_rows = changes.hover_painted_rows;
+        self.painted_over_text = changes.painted_over_text;
         self.should_render = changes.should_render;
         self.repaint_completed_text = changes.repaint_completed_text;
         false
@@ -2014,16 +2028,23 @@ impl Grid {
         }
         lines
     }
+    /// Whether a render paints over text wherever it is, not only under the pointer.
+    fn paints_over_text(&self) -> bool {
+        !self.search_results.selections.is_empty()
+            || !self.selection.is_empty()
+            || self.has_always_painted_highlights()
+            || self.command_output_flash.is_some()
+    }
     /// The rows a shifted render must resend whatever changed, or `None` when the grid holds
-    /// state a row shift cannot carry: images, a selection or highlights that are painted per
-    /// row, scrollback being viewed, a short viewport, or a synchronized-output frame.
+    /// state a row shift cannot carry: images, a selection, highlights that are painted wherever
+    /// they match, scrollback being viewed, a short viewport, or a synchronized-output frame.
+    /// Paint of the last render that is gone by now cannot be carried either.
+    /// Hover highlights only paint the logical line under the pointer, so they resend its rows.
     fn rows_that_must_be_resent(&self) -> Option<Vec<usize>> {
         let shiftable = self.sixel_grid.image_coordinates().next().is_none()
             && self.kitty.grid.placement_count() == 0
-            && self.search_results.selections.is_empty()
-            && self.selection.is_empty()
-            && self.plugin_highlights.is_empty()
-            && self.command_output_flash.is_none()
+            && !self.paints_over_text()
+            && !self.painted_over_text
             && self.render_lock_deadline.is_none()
             && self.viewport.len() == self.height
             && self.lines_below.is_empty();
@@ -2035,6 +2056,7 @@ impl Grid {
                 .map(|hover| hover.line().max(0) as usize)
                 .into_iter()
                 .chain(self.overpainted_rows.iter().copied())
+                .chain(self.hover_painted_rows.iter().copied())
                 .collect(),
         )
     }
@@ -2305,10 +2327,19 @@ impl Grid {
         self.kitty.grid.character_cell_size_possibly_changed();
         let raw_vte_output = String::new();
 
+        let (plugin_highlight_selections, hover_rows) = self.compute_plugin_highlight_selections();
+        // The highlight can come or go without its row changing, such as when a program starts
+        // tracking the mouse.
+        if hover_rows != self.hover_painted_rows {
+            for row in self.hover_painted_rows.iter().chain(&hover_rows) {
+                self.output_buffer.update_line(*row);
+            }
+        }
+
         let (mut character_chunks, sixel_image_chunks, kitty_image_chunks) =
             self.read_changes(content_x, content_y);
-
-        let plugin_highlight_selections = self.compute_plugin_highlight_selections();
+        self.hover_painted_rows = hover_rows;
+        self.painted_over_text = self.paints_over_text();
 
         for character_chunk in character_chunks.iter_mut() {
             // Store text and highlights relative to the pane.
@@ -2455,6 +2486,10 @@ impl Grid {
                     |row| row.split_palette_chunks(chunk.clone()),
                 );
                 self.completed_text[y] = chunks.clone();
+                // Viewers have moved their rows by then: a repaint must not do it again.
+                for completed in &mut self.completed_text[y] {
+                    completed.row_shift = None;
+                }
                 chunks
             })
             .collect();

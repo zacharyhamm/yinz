@@ -2,6 +2,7 @@
 //! row shift cannot carry leaves every row plain.
 use super::*;
 use crate::output::{CharacterChunk, RowShift};
+use yinz_types::internal_ids::PluginId;
 
 const FILLED: &[u8] = b"AAA\r\nBBB\r\nCCC\r\nDDD";
 
@@ -110,6 +111,109 @@ fn row_shift_resends_the_hover_row_and_where_it_moved() {
     );
 }
 
+/// A match of three repeated letters, underlined always or only under the pointer.
+fn highlight(grid: &mut Grid, on_hover: bool) {
+    let highlight = RegexHighlight {
+        pattern: r"[A-Z]{3}".into(),
+        style: HighlightStyle::None,
+        layer: HighlightLayer::Hint,
+        context: BTreeMap::new(),
+        on_hover,
+        bold: false,
+        italic: false,
+        underline: true,
+        tooltip_text: None,
+    };
+    grid.set_plugin_regex_highlights(PluginId::new(1), vec![highlight], &Style::default());
+    render(grid);
+}
+
+/// The rows of a shifted render that are sent again instead of moved.
+fn resent(chunks: &[CharacterChunk]) -> Vec<usize> {
+    tags(chunks)
+        .into_iter()
+        .filter_map(|(row, moved)| (!moved.expect("a shifted render")).then_some(row))
+        .collect()
+}
+
+#[test]
+fn row_shift_moves_rows_under_hover_highlights_without_a_pointer() {
+    let mut grid = rendered_grid(b"");
+    highlight(&mut grid, true);
+    feed_bytes(&mut grid, b"\r\nEEE");
+    assert_eq!(resent(&render(&mut grid)), vec![3]);
+}
+
+#[test]
+fn row_shift_resends_the_hovered_line_of_a_highlight() {
+    let mut grid = rendered_grid(b"");
+    highlight(&mut grid, true);
+    grid.set_hover_position(Some(Position::new(2, 1)));
+    render(&mut grid);
+    assert_eq!(grid.hover_painted_rows, vec![2]);
+    feed_bytes(&mut grid, b"\r\nEEE");
+    assert_eq!(resent(&render(&mut grid)), vec![1, 2, 3]);
+}
+
+#[test]
+fn row_shift_is_not_used_with_highlights_painted_wherever_they_match() {
+    let mut grid = rendered_grid(b"");
+    highlight(&mut grid, false);
+    feed_bytes(&mut grid, b"\r\nEEE");
+    assert!(plain(&render(&mut grid)));
+}
+
+#[test]
+fn row_shift_resends_hover_paint_the_pointer_left_after_the_scroll() {
+    for moved_to in [None, Some(Position::new(3, 1))] {
+        let mut grid = create_grid_with_size_and_raw(6, 10, b"");
+        feed_bytes(&mut grid, b"AAA\r\nBBB\r\nCCC\r\nDDD\r\nEEE\r\nFFF");
+        highlight(&mut grid, true);
+        grid.set_hover_position(Some(Position::new(1, 1)));
+        render(&mut grid);
+        feed_bytes(&mut grid, b"\r\nGGG");
+        grid.set_hover_position(moved_to);
+        let resent = resent(&render(&mut grid));
+        assert!(resent.contains(&0), "{moved_to:?}: {resent:?}");
+        // The paint is gone, so the next scroll may move that row again.
+        feed_bytes(&mut grid, b"\r\nHHH");
+        assert_eq!(tags(&render(&mut grid))[0], (0, Some(true)));
+    }
+}
+
+#[test]
+fn row_shift_hover_paint_is_removed_when_a_program_starts_tracking_the_mouse() {
+    for output in [&b"\x1b[?1000h"[..], b"\x1b[?1000h\r\nEEE"] {
+        let mut grid = rendered_grid(b"");
+        highlight(&mut grid, true);
+        grid.set_hover_position(Some(Position::new(1, 1)));
+        render(&mut grid);
+        feed_bytes(&mut grid, output);
+        let chunks = render(&mut grid);
+        let row = if output.ends_with(b"EEE") { 0 } else { 1 };
+        let sent = chunks.iter().find(|chunk| chunk.y == row + 5).unwrap();
+        assert!(!sent.row_shift.is_some_and(|shift| shift.moved));
+        assert!(sent.selection_and_colors().is_empty());
+        assert!(grid.hover_painted_rows.is_empty());
+    }
+}
+
+#[test]
+fn row_shift_hover_paint_survives_a_render_for_one_client() {
+    let mut grid = rendered_grid(b"");
+    highlight(&mut grid, true);
+    grid.set_hover_position(Some(Position::new(1, 1)));
+    render(&mut grid);
+    feed_bytes(&mut grid, b"\r\nEEE");
+    grid.set_hover_position(None);
+    let owed = grid.unrendered_changes();
+    grid.render_full_viewport();
+    render(&mut grid);
+    assert!(grid.hover_painted_rows.is_empty());
+    assert!(!grid.restore_unrendered_changes(owed));
+    assert!(resent(&render(&mut grid)).contains(&0));
+}
+
 #[test]
 fn row_shift_resends_an_overpainted_row_and_where_it_moved() {
     let mut grid = rendered_grid(b"");
@@ -193,6 +297,52 @@ fn row_shift_is_dropped_by_a_forced_repaint_during_synchronized_output() {
     let chunks = render(&mut grid);
     assert_eq!(chunks.len(), 4);
     assert!(plain(&chunks));
+}
+
+#[test]
+fn row_shift_is_not_repeated_by_a_forced_repaint_during_synchronized_output() {
+    let mut grid = rendered_grid(b"");
+    feed_bytes(&mut grid, b"\r\nEEE");
+    assert!(!plain(&render(&mut grid)));
+    feed_bytes(&mut grid, b"\x1b[?2026h");
+    grid.render_full_viewport();
+    let chunks = render(&mut grid);
+    assert_eq!(chunks.len(), 4);
+    assert!(plain(&chunks));
+}
+
+#[test]
+fn row_shift_is_not_used_right_after_paint_over_text_is_gone() {
+    type Step = fn(&mut Grid);
+    let steps: [(Step, Step); 3] = [
+        (
+            |grid| grid.set_search_string("CCC"),
+            |grid| grid.clear_search(),
+        ),
+        (
+            |grid| {
+                grid.start_selection(&Position::new(2, 0));
+                grid.end_selection(&Position::new(2, 2));
+            },
+            |grid| grid.reset_selection(),
+        ),
+        (
+            |grid| highlight(grid, false),
+            |grid| grid.clear_plugin_highlights(PluginId::new(1)),
+        ),
+    ];
+    for (paint, clear) in steps {
+        let mut grid = rendered_grid(b"");
+        paint(&mut grid);
+        render(&mut grid);
+        feed_bytes(&mut grid, b"\r\nEEE");
+        clear(&mut grid);
+        let chunks = render(&mut grid);
+        assert_eq!(chunks.len(), 4);
+        assert!(plain(&chunks));
+        feed_bytes(&mut grid, b"\r\nFFF");
+        assert!(!plain(&render(&mut grid)));
+    }
 }
 
 #[test]

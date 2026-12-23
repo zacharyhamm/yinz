@@ -751,6 +751,8 @@ mod shifts {
     use crate::render::scroll_animation::{ScrollAnimations, ScrollSettings};
     use std::time::{Duration, Instant};
     use yinz_terminal::output::NativePaneScroll;
+    use yinz_types::data::{HighlightLayer, HighlightStyle, RegexHighlight};
+    use yinz_types::internal_ids::PluginId;
     use yinz_types::render_negotiation::{self as caps, Offer};
     use yinz_types::structured_render::{GeometryRecord, PaneRect};
 
@@ -1072,6 +1074,123 @@ mod shifts {
             }
         }
         trip.assert_equivalent();
+    }
+
+    /// Underline `line N` and longer words under the pointer only, as the link plugin does.
+    fn hover_links(trip: &mut Shared) {
+        let highlight = RegexHighlight {
+            pattern: r"line \d+|[a-z]{8,}".into(),
+            style: HighlightStyle::None,
+            layer: HighlightLayer::Hint,
+            context: Default::default(),
+            on_hover: true,
+            bold: false,
+            italic: true,
+            underline: true,
+            tooltip_text: None,
+        };
+        trip.grid
+            .set_plugin_regex_highlights(PluginId::new(1), vec![highlight], &Style::default());
+    }
+
+    fn underlined_rows(trip: &Shared) -> Vec<usize> {
+        let screen = trip.viewer(0).state.screen();
+        (0..trip.viewer(0).size.rows)
+            .filter(|row| screen.cell(*row, 0).underline_style() != 0)
+            .collect()
+    }
+
+    #[test]
+    fn row_shift_round_trip_moves_rows_with_hover_highlights() {
+        let mut trip = one(6, 12);
+        hover_links(&mut trip);
+        trip.feed(&lines(0..8)).pass();
+        trip.feed("\r\nline 8").pass();
+        assert!(trip.viewer(0).shifted);
+        assert!(trip.viewer(0).rows < 6);
+        trip.assert_equivalent();
+        // The pointer rests on a row: the highlight stays there while the text moves.
+        trip.grid.set_hover_position(Some(Position::new(2, 1)));
+        trip.pass();
+        assert_eq!(underlined_rows(&trip), vec![2]);
+        for n in 9..12 {
+            trip.feed(&format!("\r\nline {n}")).pass();
+            assert!(trip.viewer(0).shifted);
+            assert_eq!(underlined_rows(&trip), vec![2]);
+            trip.assert_equivalent();
+        }
+    }
+
+    #[test]
+    fn row_shift_round_trip_leaves_no_hover_paint_behind() {
+        type Change = fn(&mut Shared);
+        let changes: [(Change, &[usize]); 4] = [
+            (
+                |trip| {
+                    trip.grid.set_hover_position(None);
+                },
+                &[],
+            ),
+            (
+                |trip| {
+                    trip.grid.set_hover_position(Some(Position::new(4, 1)));
+                },
+                &[4],
+            ),
+            (
+                |trip| {
+                    trip.feed("\x1b[?1000h");
+                },
+                &[],
+            ),
+            (
+                |trip| {
+                    trip.feed("\r\nline 9");
+                },
+                &[2],
+            ),
+        ];
+        for (index, (change, expected)) in changes.into_iter().enumerate() {
+            for change_first in [false, true] {
+                let mut trip = one(6, 12);
+                hover_links(&mut trip);
+                trip.feed(&lines(0..8));
+                trip.grid.set_hover_position(Some(Position::new(2, 1)));
+                trip.pass();
+                assert_eq!(underlined_rows(&trip), vec![2]);
+                if change_first {
+                    change(&mut trip);
+                }
+                trip.feed("\r\nline 8");
+                if !change_first {
+                    change(&mut trip);
+                }
+                trip.pass();
+                assert!(trip.viewer(0).shifted);
+                assert_eq!(underlined_rows(&trip), expected, "change {index}");
+                trip.assert_equivalent();
+            }
+        }
+    }
+
+    #[test]
+    fn row_shift_round_trip_scrolls_a_wrapped_hover_match() {
+        let mut trip = one(6, 12);
+        hover_links(&mut trip);
+        // One word over rows 1 to 3.
+        trip.feed("top\r\n")
+            .feed(&"w".repeat(30))
+            .feed("\r\na\r\nb");
+        trip.grid.set_hover_position(Some(Position::new(2, 1)));
+        trip.pass();
+        assert_eq!(underlined_rows(&trip), vec![1, 2, 3]);
+        // The word leaves the pointer once its last piece is above row 2.
+        for _ in 0..3 {
+            trip.feed("\r\nc").pass();
+            assert!(trip.viewer(0).shifted);
+            trip.assert_equivalent();
+        }
+        assert!(underlined_rows(&trip).is_empty());
     }
 
     #[test]

@@ -846,7 +846,7 @@ fn adjacent_capture_highlights_agree_in_lookup_tooltips_and_rendering() {
                 on_hover.then_some("file")
             );
             assert_eq!(
-                grid.compute_plugin_highlight_selections().len(),
+                grid.compute_plugin_highlight_selections().0.len(),
                 if on_hover { 1 } else { 2 }
             );
             let (chunks, _, _, _) = grid.render(0, 0, &Style::default()).unwrap().unwrap();

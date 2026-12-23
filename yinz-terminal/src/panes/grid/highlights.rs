@@ -463,14 +463,29 @@ impl Grid {
         self.cached_hover_tooltip = best_tooltip;
     }
 
+    /// Whether a highlight is painted wherever it matches, not only under the pointer.
+    pub(super) fn has_always_painted_highlights(&self) -> bool {
+        self.plugin_highlights
+            .values()
+            .flatten()
+            .any(|(_, compiled)| !compiled.on_hover && compiled.has_visual_effect())
+    }
+
     /// Pre-compute plugin highlight selections across all logical line groups in
     /// the viewport.  Hover highlights are emitted first so they take priority
     /// when the cursor overlaps a match; non-hover highlights follow.
-    pub(super) fn compute_plugin_highlight_selections(&self) -> Vec<HighlightSelection> {
-        if self.plugin_highlights.is_empty() {
-            return vec![];
-        }
+    /// Also returns the rows the hover highlights cover.
+    pub(super) fn compute_plugin_highlight_selections(
+        &self,
+    ) -> (Vec<HighlightSelection>, Vec<usize>) {
         let mut selections = Vec::new();
+        let mut hover_rows = Vec::new();
+        let can_hover = self.mouse_tracking == MouseTracking::Off && self.hover_position.is_some();
+        if self.plugin_highlights.is_empty()
+            || (!can_hover && !self.has_always_painted_highlights())
+        {
+            return (selections, hover_rows);
+        }
         let viewport_len = self.viewport.len();
         let mut ridx = 0;
         while ridx < viewport_len {
@@ -505,6 +520,7 @@ impl Grid {
                                         end_col,
                                     )
                                 {
+                                    hover_rows.extend(start_row..=end_row);
                                     selections.push(HighlightSelection {
                                         selection: sel,
                                         bg: compiled.bg,
@@ -556,6 +572,8 @@ impl Grid {
             use std::cmp::Reverse;
             Reverse(a.layer).cmp(&Reverse(b.layer))
         });
-        selections
+        hover_rows.sort_unstable();
+        hover_rows.dedup();
+        (selections, hover_rows)
     }
 }
