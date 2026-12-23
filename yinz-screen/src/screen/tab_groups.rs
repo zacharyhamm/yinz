@@ -488,7 +488,7 @@ impl Screen {
                     return Err(anyhow!("tab group no longer exists"));
                 }
                 // Checked once for the whole group, so that a refused one keeps every tab.
-                if self.refuse_guarded_tab_close(&self.group_tabs(id), completion) {
+                if self.refuse_guarded_tab_close(&self.group_tabs(id), Some(client), completion) {
                     return Ok(());
                 }
                 let has_destination = self.core.tabs.values().any(|tab| {

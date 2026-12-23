@@ -1055,6 +1055,51 @@ fn a_group_with_one_guarded_pane_keeps_every_tab() {
     }
 }
 
+/// The reason is drawn on a title in another client's view, which the requester does not see.
+#[test]
+fn a_refused_group_close_is_notified_unless_the_requester_sees_the_title() {
+    let peer = ClientId::new(2);
+    for action in [
+        Action::CloseTabGroup { id: 0 },
+        Action::CloseCurrentTabGroup,
+    ] {
+        for requester_sees_title in [false, true] {
+            let mut fixture = guarded();
+            fixture.tab().set_pane_frames(PaneFrameStyle::Titles);
+            assert!(fixture.tab().frame_title_is_visible(GUARDED_PANE));
+            fixture.screen().core.session_is_mirrored = false;
+            fixture.screen().add_client(peer).unwrap();
+            fixture.add_second_tab();
+            let (requester_tab, peer_tab) = if requester_sees_title {
+                (TAB, SECOND_TAB)
+            } else {
+                (SECOND_TAB, TAB)
+            };
+            for (client, tab) in [(CLIENT, requester_tab), (peer, peer_tab)] {
+                let number = if tab == TAB { 1 } else { 2 };
+                fixture
+                    .screen()
+                    .go_to_tab(TabNumber::new(number), client)
+                    .unwrap();
+                assert_eq!(fixture.screen().core.active_tab_ids[&client], tab);
+            }
+            let expected: &[&str] = if requester_sees_title {
+                &[]
+            } else {
+                &[REFUSAL]
+            };
+
+            // Trying again does not stack another notification.
+            for _ in 0..2 {
+                assert_error(fixture.close_group(action.clone()));
+                fixture.assert_refused(&[GUARDED_PANE]);
+                assert_eq!(notified(fixture.screen()), expected, "{action:?}");
+            }
+            assert_eq!(fixture.tabs(), [TAB, SECOND_TAB]);
+        }
+    }
+}
+
 #[test]
 fn a_guarded_last_tab_or_group_is_refused_before_the_quit_guard_asks() {
     for target in TAB_TARGETS.map(Some).into_iter().chain([None]) {

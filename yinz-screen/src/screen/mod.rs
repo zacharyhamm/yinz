@@ -3373,13 +3373,15 @@ impl Screen {
     }
 
     /// Whether a plugin's guard refuses an explicit close of `tabs`, which then close as a whole
-    /// or not at all. The refusal is reported on the completion and shown to the user.
+    /// or not at all. The refusal is reported on the completion and shown to the user, who is
+    /// `requester` when the client that asked is known.
     ///
     /// Every running terminal counts, hidden ones included. A tab that is still loading closes
     /// whatever it holds.
     pub(super) fn refuse_guarded_tab_close(
         &mut self,
         tabs: &[TabId],
+        requester: Option<ClientId>,
         completion: &mut Option<NotificationEnd>,
     ) -> bool {
         if self.core.pane_close_guards.is_empty() {
@@ -3399,7 +3401,7 @@ impl Screen {
         let Some((guarded, refusal)) = self.first_close_guard(&closing) else {
             return false;
         };
-        self.show_refused_close(vec![guarded], &refusal);
+        self.show_refused_close(vec![guarded], requester, &refusal);
         Self::report_refused_close(completion, &refusal);
         true
     }
@@ -3420,19 +3422,32 @@ impl Screen {
         if id != guarded {
             panes.push(id);
         }
-        self.show_refused_close(panes, &refusal);
+        self.show_refused_close(panes, None, &refusal);
         Some(refusal)
     }
 
-    /// Draw a refusal on the titles of `panes`, or notify of it when nobody can see one.
-    fn show_refused_close(&mut self, panes: Vec<PaneId>, refusal: &str) {
-        // A title counts only in a tab that someone is viewing.
-        let drawn = self
-            .core
-            .active_tab_ids
-            .values()
-            .copied()
-            .chain(self.watched_tab_id())
+    /// Draw a refusal on the titles of `panes`, or notify of it when `requester` cannot see one.
+    /// Without an attached requester, a title that anyone can see is enough.
+    fn show_refused_close(
+        &mut self,
+        panes: Vec<PaneId>,
+        requester: Option<ClientId>,
+        refusal: &str,
+    ) {
+        // A title counts only in a tab that is being viewed.
+        let viewed: Vec<TabId> =
+            match requester.and_then(|client| self.core.active_tab_ids.get(&client)) {
+                Some(tab_id) => vec![*tab_id],
+                None => self
+                    .core
+                    .active_tab_ids
+                    .values()
+                    .copied()
+                    .chain(self.watched_tab_id())
+                    .collect(),
+            };
+        let drawn = viewed
+            .into_iter()
             .filter_map(|tab_id| self.core.tabs.get(&tab_id))
             .any(|tab| panes.iter().any(|pane| tab.frame_title_is_visible(*pane)));
         self.core

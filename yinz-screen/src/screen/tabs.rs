@@ -1537,7 +1537,7 @@ impl Screen {
             return Ok(());
         }
         // A refusal is an answer, not an error: an error from a focused close ends the thread.
-        if self.refuse_guarded_tab_close(&[tab_id], completion) {
+        if self.refuse_guarded_tab_close(&[tab_id], client_id, completion) {
             return Ok(());
         }
         let client_id = client_id.or_else(|| self.get_first_client_id());
