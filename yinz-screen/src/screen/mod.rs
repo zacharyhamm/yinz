@@ -5259,6 +5259,7 @@ impl Screen {
                 position: tab.position(),
                 name: tab_names[&tab.id()].clone(),
                 active: self.core.active_tab_ids.values().any(|i| i == &tab.id()),
+                focus_history_rank: None,
                 panes_to_hide: tab.panes_to_hide_count(),
                 is_fullscreen_active: tab.is_fullscreen_active(),
                 is_sync_panes_active: tab.is_sync_panes_active(),

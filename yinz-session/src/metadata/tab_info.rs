@@ -107,6 +107,7 @@ pub fn decode_from_kdl(kdl_document: &KdlDocument) -> Result<TabInfo, String> {
         position,
         name,
         active,
+        focus_history_rank: None,
         panes_to_hide,
         is_fullscreen_active,
         is_sync_panes_active,

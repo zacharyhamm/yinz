@@ -6,6 +6,53 @@
 use super::*;
 use yinz_types::internal_ids::PluginId;
 use yinz_types::internal_ids::TabId;
+use yinz_types::internal_ids::TabNumber;
+
+#[test]
+fn tab_updates_rank_previous_focus_for_each_client_only() {
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+    for (pid, id) in [(1, 7), (2, 4), (3, 9)] {
+        new_tab(&mut screen, pid, TabId::new(id));
+    }
+    let first = ClientId::new(1);
+    let other = ClientId::new(2);
+    screen.add_client(other).unwrap();
+    screen.go_to_tab(TabNumber::new(1), other).unwrap();
+    let plugin = PluginId::new(99);
+    for client in [first, other] {
+        screen
+            .core
+            .background_plugin_subscriptions
+            .insert((plugin, client), HashSet::from([EventType::TabUpdate]));
+    }
+    let (sender, receiver) = channels::unbounded();
+    screen
+        .core
+        .bus
+        .senders
+        .replace_to_plugin(SenderWithContext::new(sender));
+    let session = screen.generate_and_report_tab_state().unwrap();
+    assert!(session.iter().all(|tab| tab.focus_history_rank.is_none()));
+    let (PluginInstruction::Update(updates), _) = receiver.try_recv().unwrap() else {
+        panic!("expected tab updates");
+    };
+    let ranks = |client| {
+        let tabs = updates
+            .iter()
+            .find_map(|(pid, cid, event)| match event {
+                Event::TabUpdate(tabs) if *pid == Some(plugin) && *cid == Some(client) => {
+                    Some(tabs)
+                },
+                _ => None,
+            })
+            .unwrap();
+        tabs.iter()
+            .map(|tab| tab.focus_history_rank)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ranks(first), [Some(0), Some(1), None]);
+    assert_eq!(ranks(other), [None, Some(0), Some(1)]);
+}
 
 #[test]
 fn detached_background_plugins_receive_current_panes_and_tabs() {

@@ -1027,6 +1027,9 @@ interface ProgramStatusRecord {
 interface TabGroupInfo {id: number; name: string;}
 interface TabInfo {
   group?: TabGroupInfo | null;
+  // Zero-based focus order for this client in TabUpdate, oldest first. Absent for the
+  // active tab, tabs outside the history, session metadata and older hosts.
+  focus_history_rank?: Integer | null;
   position: number; name: string; active: boolean; panes_to_hide: Integer; is_fullscreen_active: boolean; is_sync_panes_active: boolean;
   are_floating_panes_visible: boolean; other_focused_clients: number[];
   // Each other focused client's multiplayer color slot (`player_<slot>`), 1 to 10, or null past

@@ -52,6 +52,7 @@ impl Screen {
                 position: tab.position(),
                 name: plugin_tab_names[&tab.id()].clone(),
                 active: self.core.active_tab_ids.values().any(|i| i == &tab.id()),
+                focus_history_rank: None,
                 panes_to_hide: tab.panes_to_hide_count(),
                 is_fullscreen_active: tab.is_fullscreen_active(),
                 is_sync_panes_active: tab.is_sync_panes_active(),
@@ -77,6 +78,16 @@ impl Screen {
         }
         for (client_id, active_tab_index) in self.core.active_tab_ids.iter() {
             let mut plugin_tab_updates = vec![];
+            let focus_ranks: HashMap<_, _> = self
+                .core
+                .tab_history
+                .get(client_id)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, id)| *id != active_tab_index)
+                .map(|(rank, id)| (*id, rank))
+                .collect();
             for tab in self.core.tabs.values() {
                 let other_focused_clients: Vec<ClientId> = if self.core.session_is_mirrored {
                     vec![]
@@ -104,6 +115,7 @@ impl Screen {
                         .cloned()
                         .unwrap_or_else(|| tab.name().to_owned()),
                     active: *active_tab_index == tab.id(),
+                    focus_history_rank: focus_ranks.get(&tab.id()).copied(),
                     panes_to_hide: tab.panes_to_hide_count(),
                     is_fullscreen_active: tab.is_fullscreen_active(),
                     is_sync_panes_active: tab.is_sync_panes_active(),

@@ -27848,6 +27848,12 @@
             }
           ]
         },
+        "focus_history_rank": {
+          "format": "uint",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "group": {
           "additionalProperties": false,
           "properties": {

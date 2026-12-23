@@ -1672,8 +1672,11 @@ fn tall_tabs_beside_a_cutout_are_one_button() {
 fn tab_bar_replay_cap_keeps_an_ordered_name_budget() {
     for cap in [0, 7, 8] {
         let mut bar = TabBar::with_name_cap(cap);
-        bar.tabs_changed(vec![tab(0, "123456789", true)]);
-        assert!(bar.frame(false, 1, 100).output.contains("1234567…"));
+        bar.tabs_changed(viewer(&CLIENT), vec![tab(0, "123456789", true)]);
+        assert!(bar
+            .frame(&viewer(&CLIENT), false, 1, 100)
+            .output
+            .contains("1234567…"));
     }
 }
 
@@ -1706,7 +1709,11 @@ fn cutout_plus_hover_tracks_final_regions_after_expiry_and_resize() {
         assert!(bar.timer());
         assert_eq!(bar.cells(rows, 100)[0][96], plain);
         assert_eq!(bar.at(target), (0, 96..99));
-        bar.click_does_nothing((0, 86));
+        if rows == 1 {
+            bar.click((0, 86), switch(2));
+        } else {
+            bar.click_does_nothing((0, 86));
+        }
         bar.click((0, 96), command);
         assert!(bar.hover((0, 96)));
         assert_eq!(bar.cells(rows, 100)[0][96], highlighted);
@@ -1719,7 +1726,7 @@ fn cutout_plus_hover_tracks_final_regions_after_expiry_and_resize() {
 }
 
 #[test]
-fn cutout_hover_clears_when_a_title_moves_a_tab_or_a_group_moves_past_the_gap() {
+fn cutout_hover_survives_a_title_change_but_clears_when_a_group_moves() {
     let mut bar = Bar::new();
     let mut m = mode(false);
     m.top_cutout = Some(CutoutColumns {
@@ -1739,13 +1746,12 @@ fn cutout_hover_clears_when_a_title_moves_a_tab_or_a_group_moves_past_the_gap() 
     bar.tabs(&tabs);
     let (column, plain) = label(&mut bar, 1, 'C');
     assert!(bar.hover((0, column)));
-    assert_ne!(label(&mut bar, 1, 'C').1, plain);
+    let highlighted = label(&mut bar, 1, 'C');
+    assert_ne!(highlighted.1, plain);
     tabs[0].name = "Alpha".into();
     bar.tabs(&tabs);
-    let (moved, cell) = label(&mut bar, 1, 'C');
-    assert_ne!(moved, column);
-    assert_eq!(cell, plain);
-    bar.click((0, moved), switch(3));
+    assert_eq!(label(&mut bar, 1, 'C'), highlighted);
+    bar.click((0, column), switch(3));
 
     bar.tabs(&[
         grouped(tab(0, "A", true), 0, "G"),
@@ -1905,6 +1911,181 @@ fn sides_of(bar: &Bar, gap: &Range<usize>) -> [Vec<Region>; 2] {
         .cloned()
         .partition(|region| region.columns.end <= gap.start);
     [left, right]
+}
+
+#[test]
+fn cutout_allocates_buttons_before_titles_and_selection() {
+    let mut bar = Bar::new();
+    let names = [
+        "an unusually long first title that wraps",
+        "界",
+        "zsh",
+        "👩‍💻 build",
+        "e\u{301}",
+    ];
+    for height in 1..=3 {
+        let mut info = tall_cutout(43, 60, height);
+        info.session_name = None;
+        bar.mode(&info);
+        // 37 columns on each side, after the host and the new-tab button.
+        for widths in [
+            &[37][..],
+            &[37, 37],
+            &[19, 18, 37],
+            &[19, 18, 19, 18],
+            &[13, 12, 12, 19, 18],
+        ] {
+            let count = widths.len();
+            for active in 0..count {
+                let mut tabs: Vec<_> = names[..count]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| tab(i, name, i == active))
+                    .collect();
+                tabs[active].is_fullscreen_active = true;
+                tabs[active].has_bell_notification = true;
+                tabs[active].other_focused_clients = vec![ClientId::new(2)];
+                bar.tabs(&tabs);
+                let rows = bar.cells(height, 101);
+                for (line, row) in rows.iter().enumerate() {
+                    assert_eq!(row.len(), 100);
+                    assert!(row[43..60].iter().all(|cell| cell.0 == ' '));
+                    let mut start = 6;
+                    for (i, width) in widths.iter().enumerate() {
+                        if start == 43 {
+                            start = 60;
+                        }
+                        assert!(bar.regions().contains(&Region {
+                            row: line,
+                            columns: start..start + width,
+                            target: Target::Tab(i),
+                        }));
+                        start += width;
+                    }
+                }
+                assert_eq!(bar.at(Target::NewTab).1, 97..100);
+            }
+        }
+    }
+}
+
+#[test]
+fn cutout_overflow_follows_focus_across_separate_bars() {
+    let mut history = Vec::new();
+    // The first and last bars each have one marker. In the middle both sides have
+    // exactly 20 columns left after their markers.
+    for (active, start) in [
+        (0, 0),
+        (3, 0),
+        (4, 1),
+        (1, 1),
+        (6, 3),
+        (3, 3),
+        (2, 2),
+        (0, 0),
+    ] {
+        let mut bar = Bar::new();
+        bar.mode(&cutout(36, 50));
+        history.retain(|&index| index != active);
+        let mut tabs: Vec<_> = (0..7)
+            .map(|i| {
+                let mut tab = grouped(tab(i, &format!("tab{i}"), i == active), 1, "work");
+                tab.focus_history_rank = history.iter().position(|&index| index == i);
+                tab
+            })
+            .collect();
+        let mut outside = grouped(tab(7, "other", false), 2, "play");
+        outside.focus_history_rank = Some(history.len());
+        tabs.push(outside);
+        bar.tabs(&tabs);
+        let rows = bar.render(1, 80);
+        for i in start..start + 4 {
+            assert_eq!(title(&bar, &rows, i), [format!("tab{i}")], "{rows:?}");
+        }
+        let row = &rows[0];
+        assert_eq!(row.contains('←'), start > 0);
+        assert_eq!(row.contains('→'), start < 3);
+        if start > 0 {
+            assert!(row.contains(&format!("← +{start}")));
+            bar.click((0, 10), switch(start as u32));
+        }
+        if start < 3 {
+            assert!(row.contains(&format!("+{} →", 3 - start)));
+            bar.click((0, 75), switch(start as u32 + 5));
+        }
+        history.push(active);
+    }
+}
+
+#[test]
+fn cutout_shared_bar_keeps_each_viewers_overflow_range() {
+    let mut bar = Bar::new();
+    bar.mode(&cutout(36, 50));
+    let mut tabs = eight_tabs();
+    tabs[0].active = false;
+    tabs[3].active = true;
+    // Both viewers reached tab 3 from a different end of the strip.
+    tabs[0].focus_history_rank = Some(0);
+    bar.tabs(&tabs);
+    let first = bar.raw(1, 80);
+    assert!(first.contains("+4 →"));
+    tabs[0].focus_history_rank = None;
+    tabs[7].focus_history_rank = Some(0);
+    bar.0.update(OTHER, Event::TabUpdate(tabs)).unwrap();
+    let other = bar.draw_for(OTHER, 80);
+    assert!(other.contains("← +3") && other.contains("+1 →"));
+    assert_eq!(bar.raw(1, 80), first);
+    bar.click((0, 75), switch(5));
+    bar.0.expect(switch(8), TypedReply::Unit(())).unwrap();
+    bar.0
+        .update(OTHER, Event::Mouse(Mouse::LeftClick(0, 75)))
+        .unwrap();
+    bar.0.verify().unwrap();
+    bar.retire(OTHER);
+    assert!(!bar.0.plugin().focus_history.contains_key(&viewer(&OTHER)));
+}
+
+#[test]
+fn cutout_recomputes_capacity_after_resize_and_changes_in_marker_digits() {
+    let mut bar = Bar::new();
+    bar.mode(&cutout(30, 46));
+    let mut tabs = eight_tabs();
+    bar.tabs(&tabs[..4]);
+    let rows = bar.render(1, 70);
+    assert!(shows_all(&bar, &rows, 4));
+    for i in 0..4 {
+        assert_eq!(bar.at(Target::Tab(i)).1.len(), MIN_TAB_WIDTH);
+    }
+    assert!(bar.render(1, 69)[0].contains("+1 →"));
+    assert!(bar.render(1, 70)[0].contains("tab3"));
+    bar.tabs(&tabs[..5]);
+    assert!(bar.render(1, 70)[0].contains("+2 →"));
+
+    bar.mode(&cutout(36, 50));
+    tabs.extend((8..14).map(|i| tab(i, "more", false)));
+    for (count, hidden, width) in [(13, 9, 6), (14, 11, 7), (13, 9, 6)] {
+        bar.tabs(&tabs[..count]);
+        let rows = bar.render(1, 80);
+        assert!(rows[0].contains(&format!("+{hidden} →")), "{rows:?}");
+        assert_eq!(bar.at(Target::Tab(count - hidden)).1, 76 - width..76);
+    }
+    // With no history, show the earliest range containing the active tab.
+    tabs[0].active = false;
+    tabs[5].active = true;
+    bar.tabs(&tabs[..7]);
+    let rows = bar.render(1, 80);
+    assert!(
+        rows[0].contains("← +2") && rows[0].contains("+1 →"),
+        "{rows:?}"
+    );
+    tabs.swap(0, 5);
+    tabs[0].position = TabPosition::new(0);
+    tabs[5].position = TabPosition::new(5);
+    tabs[5].focus_history_rank = Some(0);
+    bar.tabs(&tabs[..7]);
+    let rows = bar.render(1, 80);
+    assert_eq!(title(&bar, &rows, 0), ["tab5"]);
+    assert!(rows[0].contains("+3 →"));
 }
 
 #[test]
@@ -2148,9 +2329,11 @@ fn cutout_shortens_a_long_first_tab_to_use_the_left_side() {
     );
     assert_eq!(bar.at(Target::Tab(0)), (0, 10..30));
     assert_eq!(bar.start(Target::Tab(1)), (0, 47));
-    // On its own it keeps its whole name on the wider side.
+    // On its own it still fills the left side.
     bar.tabs(&[tab(0, long, true)]);
-    assert!(bar.render(1, 127)[0][47..].contains(long));
+    let rows = bar.render(1, 127);
+    assert_eq!(bar.at(Target::Tab(0)), (0, 10..30));
+    assert_eq!(title(&bar, &rows, 0), [ellipsize(long, 18)]);
 }
 
 #[test]
@@ -2186,7 +2369,7 @@ fn cutout_widened_tabs_react_across_their_whole_width() {
 }
 
 #[test]
-fn cutout_shows_all_fitting_tabs_without_an_overflow_marker() {
+fn cutout_narrow_fallback_keeps_short_titles_that_fit_without_markers() {
     for (active, gap, button) in [
         (0, 14..30, true),
         (2, 16..32, true),
@@ -2274,20 +2457,19 @@ fn cutout_rows_keep_an_overflow_marker_beside_a_wrapped_name_with_flags() {
 
 /// The new tab is often the last one, after others with long titles.
 #[test]
-fn cutout_does_not_leave_the_right_side_empty_beside_a_short_last_tab() {
+fn cutout_splits_long_titles_proportionally_around_asymmetric_gaps() {
     let mut bar = Bar::new();
     let long = "n".repeat(NAME_CAP);
     let mut tabs: Vec<_> = (0..4).map(|index| tab(index, &long, false)).collect();
     tabs.push(tab(4, "zsh", true));
     bar.tabs(&tabs);
-    // The left side has room for a shortened title, or only for a marker.
-    for (columns, gap, beside) in [(127, 55..72, true), (92, 22..39, false)] {
+    for (columns, gap, on_left) in [(127, 55..72, 2), (92, 22..39, 1), (92, 59..76, 4)] {
         bar.mode(&cutout(gap.start, gap.end));
         let row = &bar.render(1, columns)[0];
         assert!(bar.at(Target::Tab(4)).1.start >= gap.end, "{row}");
-        let (_, title) = bar.at(Target::Tab(3));
-        assert_eq!(title.end == gap.start, beside, "{row}");
-        assert!(row.contains("← +3") && row.contains("nn…"), "{row}");
+        assert_eq!(bar.at(Target::Tab(on_left - 1)).1.end, gap.start, "{row}");
+        assert_eq!(bar.at(Target::Tab(on_left)).1.start, gap.end, "{row}");
+        assert!(!row.contains(['←', '→']) && row.contains("nn…"), "{row}");
     }
 }
 
@@ -2296,7 +2478,7 @@ fn cutout_drops_a_session_name_that_leaves_no_room_for_the_button() {
     let mut bar = Bar::new();
     let mut info = cutout(55, 72);
     bar.tabs(&[tab(0, "A", true)]);
-    for (length, shown) in [(40, true), (47, false)] {
+    for (length, shown) in [(36, true), (37, false), (47, false)] {
         let name = "s".repeat(length);
         info.session_name = Some(SessionName::from(name.as_str()));
         bar.mode(&info);
@@ -2420,11 +2602,11 @@ fn cutout_rows_wrap_only_the_titles_that_need_it() {
 }
 
 #[test]
-fn cutout_rows_give_free_columns_to_wrapped_titles_first() {
+fn cutout_rows_wrap_within_each_buttons_share() {
     let mut bar = Bar::new();
     bar.mode(&tall_cutout(56, 73, 2));
     let long = "a rather long title here";
-    // The left side holds two titles only if one wraps. The right one has room to spare.
+    // Each button on the left has 23 columns for its title.
     bar.tabs(&[
         tab(0, "build the native window", false),
         tab(1, "watch the test suite run", false),
@@ -2432,18 +2614,13 @@ fn cutout_rows_give_free_columns_to_wrapped_titles_first() {
     ]);
     let rows = bar.render(2, 110);
     assert_eq!(title(&bar, &rows, 2), [long, ""], "{rows:?}");
-    let lines: Vec<_> = (0..2).map(|index| title(&bar, &rows, index)).collect();
-    assert!(
-        lines.iter().any(|lines| !lines[1].is_empty()),
-        "{lines:?} {rows:?}"
-    );
+    assert_eq!(title(&bar, &rows, 0), ["build the native window", ""]);
+    assert_eq!(title(&bar, &rows, 1), ["watch the test", "suite run"]);
 }
 
 #[test]
-fn cutout_rows_do_not_shorten_a_whole_title_to_fill_free_columns() {
+fn cutout_rows_keep_the_title_readable_beside_a_long_flag() {
     let mut bar = Bar::new();
-    // Below the width of its flags, a shortened name takes more columns than the whole one does on
-    // two rows. The other titles leave a few columns free without room for one more line.
     let names = [
         "fix a",
         "bbbbb bbbbb",
@@ -2674,11 +2851,9 @@ fn cutout_rows_give_up_the_session_name_before_the_active_name() {
             whole.push(shows_all(&bar, &rows, 2));
         }
     }
-    // Where the plus button first fits beside both names, it would hide a tab, so the session name
-    // goes once more.
     let (none, host, both) = ((false, false), (true, false), (true, true));
-    assert_eq!(seen, [none, host, both, host, both]);
-    assert_eq!(whole, [false, false, true, true, true]);
+    assert_eq!(seen, [none, host, both]);
+    assert_eq!(whole, [false, false, true]);
 }
 
 /// Whether a bar has this many tabs and no marker for a hidden tab or group.
@@ -2699,7 +2874,7 @@ fn named_tabs(names: &[&str], layout: &str) -> Vec<TabInfo> {
 
 #[test]
 fn cutout_rows_leave_out_a_session_name_that_hides_tabs() {
-    let session = "s".repeat(52);
+    let session = "s".repeat(45);
     let mut bar = bar_with_ends("fedora", &session, "vertical", &tall_cutout(59, 81, 2));
     let names = [
         "database", "frontend", "worklogs", "releases", "payments", "settings", "monitors",
@@ -2731,7 +2906,7 @@ fn cutout_rows_leave_out_a_session_name_that_hides_tabs() {
 fn cutout_rows_leave_out_a_swap_layout_that_hides_tabs() {
     let mut bar = bar_with_ends("zeus", "yz", "vertical", &tall_cutout(19, 34, 2));
     bar.tabs(&named_tabs(&["payments", "zsh", "vim"], "vertical"));
-    let rows = bar.render(2, 56);
+    let rows = bar.render(2, 58);
     assert!(shows_all(&bar, &rows, 3), "{rows:?}");
     assert!(!rows.concat().contains("VERTICAL"), "{rows:?}");
     // The names are narrow enough to stay.

@@ -1245,6 +1245,11 @@ pub struct TabInfo {
     pub name: String,
     /// Whether this tab is focused
     pub active: bool,
+    /// Zero-based position in this client's tab focus history, oldest first. Only present in
+    /// TabUpdate for previously focused tabs. The active tab comes after this history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub focus_history_rank: Option<usize>,
     /// The number of suppressed panes this tab has
     pub panes_to_hide: usize,
     /// Whether there's one pane taking up the whole display area on this tab

@@ -33,6 +33,7 @@ const NAME_CAP: usize = 45;
 /// The fewest columns a name and its flags keep while the session name is shown. Long flags add to
 /// this, because the active name keeps `SHORTEST_NAME` columns beside them.
 const MIN_NAME_BUDGET: usize = 8;
+const MIN_TAB_WIDTH: usize = MIN_NAME_BUDGET + 2;
 /// The fewest columns the active name keeps, not counting its flags, until its tile is cut: a wide
 /// character and an ellipsis.
 const SHORTEST_NAME: usize = 3;
@@ -218,6 +219,11 @@ enum Shown {
     Short,
 }
 
+enum TabWidth {
+    NameBudget(usize),
+    Button(usize),
+}
+
 /// A tab, group or marker between its two arrows.
 struct Tile {
     left: Line,
@@ -353,6 +359,22 @@ struct Spaces {
 }
 
 impl Spaces {
+    fn capacity(self) -> usize {
+        self.left / MIN_TAB_WIDTH + self.right / MIN_TAB_WIDTH
+    }
+
+    /// Round to the nearest proportional split, giving ties to the left.
+    fn tabs_on_left(self, count: usize) -> usize {
+        let left = self.left / MIN_TAB_WIDTH;
+        let right = self.right / MIN_TAB_WIDTH;
+        if count == 1 || left == 0 || right == 0 {
+            return count.min(left);
+        }
+        let total = self.left + self.right;
+        let share = (count * self.left + total / 2) / total;
+        share.clamp(count.saturating_sub(right).max(1), left.min(count - 1))
+    }
+
     /// How many of these tiles go on the left, and the room taken on each side. Tiles stay in
     /// order, and the left side takes as many as fit.
     fn split(self, widths: &[usize]) -> (usize, usize, usize) {
@@ -670,6 +692,8 @@ pub struct TabBar {
     /// The highlighted target and the client that pointed at it last. Every client sees it.
     hovered: Option<Target>,
     hovered_by: Viewer,
+    /// Shared bars can receive different focus orders for the same active tab.
+    focus_history: BTreeMap<Viewer, Vec<(usize, TabPosition)>>,
     /// What each client was shown last. Clients can have bars of different widths.
     regions: BTreeMap<Viewer, Vec<Region>>,
 }
@@ -722,7 +746,7 @@ impl Plugin for TabBar {
 
     fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
         let changed = match event {
-            Event::TabUpdate(tabs) => self.tabs_changed(tabs),
+            Event::TabUpdate(tabs) => self.tabs_changed(viewer(host.actor()), tabs),
             Event::ModeUpdate(mode) => self.mode_changed(mode),
             Event::InitialKeybinds(keybinds) => {
                 if !keybinds.is_empty() {
@@ -758,7 +782,7 @@ impl Plugin for TabBar {
     fn render(&mut self, rows: usize, columns: usize, host: &mut Host<'_>) -> String {
         let viewer = viewer(host.actor());
         let group_row = self.group_row_visible(rows);
-        let mut frame = self.frame(group_row, rows, columns);
+        let mut frame = self.frame(&viewer, group_row, rows, columns);
         let shown = self.regions.get(&viewer);
         // A bar the pointer is not over can be too narrow for the target, or not drawn yet.
         // That says nothing about the bar it is over.
@@ -770,7 +794,7 @@ impl Plugin for TabBar {
                     })))
         {
             self.hovered = None;
-            frame = self.frame(group_row, rows, columns);
+            frame = self.frame(&viewer, group_row, rows, columns);
         }
         self.regions.insert(viewer, frame.regions);
         frame.output
@@ -778,6 +802,7 @@ impl Plugin for TabBar {
 
     fn retire_client(&mut self, actor: Actor) {
         let viewer = viewer(&actor);
+        self.focus_history.remove(&viewer);
         self.regions.remove(&viewer);
         if self.hovered_by == viewer {
             self.hovered = None;
@@ -805,6 +830,7 @@ impl TabBar {
             hint_timers: 0,
             hovered: None,
             hovered_by: Viewer::default(),
+            focus_history: BTreeMap::new(),
             regions: BTreeMap::new(),
         }
     }
@@ -835,12 +861,23 @@ impl TabBar {
     }
 
     /// Keeps the last valid tabs if none is active, as happens while a client changes tabs.
-    fn tabs_changed(&mut self, tabs: Vec<TabInfo>) -> bool {
-        if self.all_tabs == tabs || !tabs.iter().any(|tab| tab.active) {
+    fn tabs_changed(&mut self, viewer: Viewer, mut tabs: Vec<TabInfo>) -> bool {
+        if !tabs.iter().any(|tab| tab.active) {
             return false;
         }
+        let mut history: Vec<_> = tabs
+            .iter_mut()
+            .filter_map(|tab| Some((tab.focus_history_rank.take()?, tab.position)))
+            .collect();
+        history.sort_unstable();
+        let previous = self.focus_history.entry(viewer).or_default();
+        let moved = *previous != history && self.mode.top_cutout.is_some();
+        *previous = history;
+        if self.all_tabs == tabs {
+            return moved;
+        }
         self.all_tabs = tabs;
-        self.show_tabs()
+        self.show_tabs() || moved
     }
 
     /// Derives the groups and the tabs to show. Returns whether any of them changed.
@@ -978,7 +1015,7 @@ impl TabBar {
         }
     }
 
-    fn frame(&self, group_row: bool, rows: usize, columns: usize) -> Frame {
+    fn frame(&self, viewer: &Viewer, group_row: bool, rows: usize, columns: usize) -> Frame {
         if self.tabs.is_empty() {
             return Frame::default();
         }
@@ -988,9 +1025,9 @@ impl TabBar {
         let gap = self.mode.top_cutout.and_then(|gap| gap.within(0, cols));
         let cutout_rows = gap.map_or(0, |gap| gap.rows.min(rows));
         let rows = if group_row {
-            self.group_and_tab_rows(cutout_rows, cols, gap)
+            self.group_and_tab_rows(viewer, cutout_rows, cols, gap)
         } else {
-            self.only_tab_row(cutout_rows.max(1), cols, gap)
+            self.only_tab_row(viewer, cutout_rows.max(1), cols, gap)
         };
         for (index, row) in rows.into_iter().enumerate() {
             if index > 0 {
@@ -1003,14 +1040,20 @@ impl TabBar {
 
     /// Lays out the tabs without a group row. Over several text rows, first the swap layout and then
     /// the session name are left out if that shows every tab.
-    fn only_tab_row(&self, height: usize, cols: usize, gap: Option<CutoutColumns>) -> Vec<Row> {
+    fn only_tab_row(
+        &self,
+        viewer: &Viewer,
+        height: usize,
+        cols: usize,
+        gap: Option<CutoutColumns>,
+    ) -> Vec<Row> {
         let layout = |(names, swap), status| {
             let ends = Ends {
                 left: End::Own { stacked: names },
                 right: End::Own { stacked: swap },
                 status,
             };
-            Some(vec![self.tab_row(0, height, cols, gap, ends)?])
+            Some(vec![self.tab_row(viewer, 0, height, cols, gap, ends)?])
         };
         // In a single row nothing gives way here, and the scroll position never does. A swap layout
         // without keys does, although it has only one line.
@@ -1065,6 +1108,7 @@ impl TabBar {
     /// The tabs still leave the swap layout's columns free then, so that they do not move.
     fn group_and_tab_rows(
         &self,
+        viewer: &Viewer,
         cutout_rows: usize,
         cols: usize,
         gap: Option<CutoutColumns>,
@@ -1089,7 +1133,7 @@ impl TabBar {
         };
         let tabs = |names: Option<&Block>, swap: Option<&Block>| {
             let ends = ends(1..cutout_rows, names, swap, Status::Steady);
-            self.tab_row(1, height.max(1), cols, tab_gap, ends)
+            self.tab_row(viewer, 1, height.max(1), cols, tab_gap, ends)
         };
         if height == 0 {
             let rows = [groups(None, None, Status::Hint), tabs(None, None)];
@@ -1224,6 +1268,7 @@ impl TabBar {
 
     fn tab_row(
         &self,
+        viewer: &Viewer,
         index: usize,
         height: usize,
         cols: usize,
@@ -1241,12 +1286,156 @@ impl TabBar {
             name_cap: self.name_cap,
             slack: 4 * self.edge_width(flat) + 5,
             tile: &|tab, budget| {
-                self.tab_tile(tab, &self.tabs[tab], budget, height, flat, index > 0)
+                self.tab_tile(tab, TabWidth::NameBudget(budget), height, flat, index > 0)
             },
             target: Target::Tab,
             plus: Target::NewTab,
         };
+        if let Some(gap) = gap {
+            let row = self.notch_tabs(viewer, &strip, cols, gap);
+            // Try moving the shared ends to the group row before using the compact layout.
+            if row.is_some()
+                || strip.ends.left.shared().is_some()
+                || strip.ends.right.shared().is_some()
+            {
+                return row;
+            }
+        }
+        // Keep the compact layout when the controls and minimum tab widths cannot fit.
         self.row(&strip, cols, gap)
+    }
+
+    /// Each tab has its own bar instance. Replay this group's focus history so even a newly
+    /// activated bar knows which tabs were visible before the switch.
+    fn notch_range(
+        &self,
+        viewer: &Viewer,
+        strip: &Strip,
+        spaces: Spaces,
+    ) -> Option<(Range<usize>, Spaces)> {
+        let from = |start| {
+            let left = spaces.reserve(false, self.marker_width(strip, start, true))?;
+            let mut end = strip.count.min(start + left.capacity());
+            // A narrower range can add a digit to the right marker.
+            loop {
+                let after = self.marker_width(strip, strip.count - end, false);
+                let available = left.reserve(true, after)?;
+                let fit = start + available.capacity();
+                if end <= fit {
+                    return (end > start).then_some((start..end, available));
+                }
+                end = fit;
+            }
+        };
+        let mut shown = from(0)?;
+        if shown.0.end == strip.count {
+            return Some(shown);
+        }
+        // TabUpdate is in position order. Positions outside the current group have no match.
+        let history = self.focus_history.get(viewer).into_iter().flatten();
+        let order = history.filter_map(|(_, position)| {
+            self.tabs
+                .binary_search_by_key(position, |tab| tab.position)
+                .ok()
+        });
+        for index in order.chain([strip.active]) {
+            if index < shown.0.start {
+                shown = from(index)?;
+            } else if index >= shown.0.end {
+                // Start with the earliest possible window. Each marker costs at most one tab.
+                let first = (index + 1).saturating_sub(spaces.capacity());
+                shown = (first..=index)
+                    .filter_map(from)
+                    .find(|(range, _)| range.contains(&index))?;
+            }
+        }
+        Some(shown)
+    }
+
+    /// Reserve the ends and markers before measuring any titles.
+    fn notch_tabs(
+        &self,
+        viewer: &Viewer,
+        strip: &Strip,
+        cols: usize,
+        gap: CutoutColumns,
+    ) -> Option<Row> {
+        let mut row = Row::new(strip);
+        if let Some(names) = strip.ends.left.shared() {
+            row.push(names.clone(), None);
+        } else if strip.ends.left.own() {
+            if self.host_label(self.host_name()).room() + MIN_TAB_WIDTH > gap.start {
+                return None;
+            }
+            let names = (strip.height > 1 && strip.ends.left.stacked())
+                .then(|| self.names(strip.height))
+                .flatten();
+            self.prefix(&mut row, gap.start, true, names.as_ref(), &|_| {
+                MIN_TAB_WIDTH
+            });
+        }
+        row.names = row.len;
+        let left = gap.start.checked_sub(row.cols)?;
+        if left < MIN_TAB_WIDTH {
+            return None;
+        }
+        let right = cols.checked_sub(gap.end + self.button(strip, strip.count).cols())?;
+        let status = if strip.ends.right.own() {
+            let budget = if strip.count > 1 {
+                right.saturating_sub(MIN_TAB_WIDTH)
+            } else {
+                right
+            };
+            let hint = (strip.ends.status == Status::Hint)
+                .then(|| self.hint(budget, true))
+                .flatten()
+                .filter(|hint| hint.room() <= budget);
+            row.hinted = hint.is_some();
+            hint.map(Block::from).or_else(|| {
+                (strip.height == 1 || strip.ends.right.stacked())
+                    .then(|| self.indicator(strip.height, strip.ends.status))
+                    .flatten()
+                    .filter(|status| status.room() <= right)
+            })
+        } else {
+            strip.ends.right.shared().cloned()
+        };
+        let right = right.checked_sub(status.as_ref().map_or(0, Block::cols))?;
+        if strip.ends.right.shared().is_some() && strip.count > 1 && right < MIN_TAB_WIDTH {
+            return None;
+        }
+        let spaces = Spaces { left, right };
+        let (range, free) = self.notch_range(viewer, strip, spaces)?;
+        row.whole = range.len() == strip.count;
+        let middle = range.start + free.tabs_on_left(range.len());
+        if range.start > 0 {
+            let marker = self.marker(range.start, true, strip, range.start - 1);
+            row.target(marker.block(), Target::Tab(range.start - 1));
+        }
+        for (indices, width) in [
+            (range.start..middle, free.left),
+            (middle..range.end, free.right),
+        ] {
+            let count = indices.len();
+            for (offset, index) in indices.enumerate() {
+                let cols = width / count + usize::from(offset < width % count);
+                let mut tile =
+                    self.tab_tile(index, TabWidth::Button(cols), strip.height, true, false);
+                tile.width = cols;
+                row.target(tile.block(), Target::Tab(index));
+            }
+            row.cols = row.cols.max(gap.end);
+        }
+        if range.end < strip.count {
+            let marker = self.marker(strip.count - range.end, false, strip, range.end);
+            row.target(marker.block(), Target::Tab(range.end));
+        }
+        let place = range.end + usize::from(range.end < strip.count);
+        row.place(self.button(strip, place), Some(strip.plus), gap.end + right);
+        if let Some(status) = status {
+            row.push(status, None);
+        }
+        Some(row)
     }
 
     /// Lays a strip out, or returns nothing if its shared ends leave it too little room.
@@ -1264,7 +1453,9 @@ impl TabBar {
         let marker = sides.least_beside(active_tile(SHORTEST_NAME).room(), whole);
         if strip.ends.left.own() {
             let limit = cols.saturating_sub(marker.width);
-            self.prefix(&mut row, limit, true, None, &active_tile);
+            self.prefix(&mut row, limit, true, None, &|budget| {
+                active_tile(budget).room()
+            });
         }
         let room = cols.saturating_sub(row.room());
         let budget = room
@@ -1352,7 +1543,9 @@ impl TabBar {
                 let mut row = Row::new(strip);
                 if strip.ends.left.own() {
                     let limit = limit.saturating_sub(marker.width);
-                    self.prefix(&mut row, limit, session, names.as_ref(), &active_tile);
+                    self.prefix(&mut row, limit, session, names.as_ref(), &|budget| {
+                        active_tile(budget).room()
+                    });
                 }
                 row.flow(gap);
                 let spaces = Spaces {
@@ -1852,11 +2045,11 @@ impl TabBar {
         cols: usize,
         session: bool,
         names: Option<&Block>,
-        active_tile: &dyn Fn(usize) -> Tile,
+        active_width: &dyn Fn(usize) -> usize,
     ) {
         let hostname = self.host_name();
         let host = self.host_label(hostname);
-        let shortest = active_tile(SHORTEST_NAME).room();
+        let shortest = active_width(SHORTEST_NAME);
         if host.room() + shortest > cols {
             let name = ellipsize(hostname, cols.saturating_sub(shortest + 2));
             if !matches!(name.as_str(), "" | "…") {
@@ -1868,7 +2061,7 @@ impl TabBar {
             row.add(host);
             return;
         }
-        let room = cols.saturating_sub(active_tile(MIN_NAME_BUDGET).room());
+        let room = cols.saturating_sub(active_width(MIN_NAME_BUDGET));
         if row.height > 1 {
             match names.filter(|names| names.room() <= room) {
                 Some(names) => row.push(names.clone(), None),
@@ -1994,12 +2187,12 @@ impl TabBar {
     fn tab_tile(
         &self,
         index: usize,
-        tab: &TabInfo,
-        budget: usize,
+        width: TabWidth,
         height: usize,
         flat: bool,
         below_groups: bool,
     ) -> Tile {
+        let tab = &self.tabs[index];
         let colors = &self.mode.style.colors;
         let dim = dimmed(&self.mode);
         let palette = if tab.active && !dim {
@@ -2036,20 +2229,47 @@ impl TabBar {
         } else {
             strip_control_characters(&tab.name)
         };
-        // Flags can use up the budget by themselves, but must not hide which tab is active.
-        let shortest = if tab.active { SHORTEST_NAME } else { 0 };
         let flags = format!("{state}{bell}");
-        let (lines, shown) = wrap(&name, &flags, budget, height, shortest);
+        let mut clients = (!tab.other_focused_clients.is_empty()).then(|| client_slots(tab));
+        let (lines, shown) = match width {
+            TabWidth::NameBudget(budget) => {
+                let shortest = if tab.active { SHORTEST_NAME } else { 0 };
+                wrap(&name, &flags, budget, height, shortest)
+            },
+            TabWidth::Button(cols) => {
+                let mut budget = cols - 2;
+                let shortest = room(&name).min(SHORTEST_NAME);
+                clients = clients.filter(|slots| slots.len() + 2 + shortest <= budget);
+                if let Some(slots) = &clients {
+                    budget -= slots.len() + 2;
+                }
+                // Keep enough of the title to identify the tab even beside long flags.
+                if shortest + flags.len() <= budget {
+                    wrap(&name, &flags, budget, height, shortest)
+                } else if height > 1 {
+                    let (mut lines, shown) = wrap(&name, "", budget, height - 1, shortest);
+                    lines.push(ellipsize(flags.trim_start(), budget));
+                    (lines, shown)
+                } else {
+                    let flags = if shortest + bell.len() <= budget {
+                        bell
+                    } else {
+                        ""
+                    };
+                    wrap(&name, flags, budget, height, shortest)
+                }
+            },
+        };
         let label = |text: &str| self.label(text, foreground, background);
         let mut lines: Vec<_> = lines
             .iter()
             .map(|text| label(&format!(" {text} ")))
             .collect();
-        if !tab.other_focused_clients.is_empty()
+        if let Some(slots) = clients
             && let Some(last) = lines.last_mut()
         {
             last.add(label("["));
-            for slot in client_slots(tab) {
+            for slot in slots {
                 let (color, text) = slot.colors(colors.multiplayer_user_colors);
                 last.add(paint(" ", Some(text), color, ""));
             }

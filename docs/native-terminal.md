@@ -289,22 +289,30 @@ read "Ubersicht". With a 64-pixel notch, two rows fit up to a cell height of abo
 tells the session which columns of those rows the notch hides, and the builtin
 tab bar grows to cover them all, whatever height its layout gives it.
 
-The tab bar treats the two sides of the notch as separate spaces. Tabs fill the
-left side in order and continue on the right. With several rows, every tab
-button takes all of them. Titles stay on one line while they all fit. Otherwise
-the longest ones wrap, between words where possible, and a title is shortened
-only when it does not fit on all the rows. Free columns go to wrapped titles
-first. On each side that has tabs they then widen to fill it. Titles are centred
-in their buttons in both directions. The window moves them between rows for that, as
-with one line on two rows, and the text beside the buttons moves along. Lines
-that span groups and tabs stay in their rows, and so do the swap-layout name and
-its keys. Tabs, groups and
-the new-tab button have no arrows in the band, and alternate their background
-colours instead. With one row, a tab's name can
-be shortened so that it fits beside the notch. The new-tab button and the
-swap-layout, scroll and hint indicators stay at the right edge, and a hint too
-wide for the right side gives way to a shorter version or the indicator. Clicks
-over the notch do nothing.
+One tab fills the space left of the notch after the host and session names.
+With two or more tabs, the bar divides them in order between the two sides in
+proportion to the space available. On equal sides, an odd extra tab goes on the
+left. Buttons share each side evenly and shrink to 10 columns each, including
+two columns of padding. On very narrow screens the bar can shorten a button
+further to keep the active tab visible.
+
+When the tabs no longer fit, arrows show how many are hidden at each end.
+Click an arrow to select the nearest hidden tab. Selecting a hidden tab by
+mouse or keyboard slides the visible range just far enough to show it.
+Switching between visible tabs keeps the same buttons in place. Each client
+has its own focus history. When groups are enabled, only tabs in the current
+group count.
+
+Each button takes all the rows available for tabs. Its title wraps within the
+button, between words where possible, and is shortened if it still does not
+fit. The window centres titles in both directions, placing a single line
+between two rows when needed. The text beside the buttons moves along. Lines
+that span groups and tabs stay in their rows, and so do the swap-layout name
+and its keys. Tabs, groups and the new-tab button have no arrows in the band
+and alternate their background colours instead. The new-tab button and the
+swap-layout, scroll and hint indicators stay at the right edge. A hint too
+wide for the right side gives way to a shorter version or the indicator.
+Clicks over the notch do nothing.
 
 With several rows, the host name is centred above the session name, and the
 swap layout's keys are centred above its name. The two lines are centred in the
