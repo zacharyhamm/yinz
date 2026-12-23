@@ -808,6 +808,132 @@ keybinds {{
     }
 }
 
+/// The staged example guards a pane while its agent is busy, again after a reload, and not once
+/// it is stopped. It logs a guard only after the host queued it for the screen, so a close that
+/// follows the log line meets the guard.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn external_fixture_busy_agent_guard() {
+    use yinz_types::cli::{PluginOperation, PluginState};
+    let directory = tempfile::tempdir().unwrap();
+    let plugin =
+        yinz_integration_tests::test_env::stage_example(directory.path(), "busy-agent-guard");
+    // The third pane keeps the session open once the other two are closed.
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!(
+            r#"load_plugins clear-defaults=true {{ "file:{}" {{ shared true; }}; }}"#,
+            plugin.display()
+        ))
+        .with_layout(LayoutInfo::Stringified(
+            "layout { pane; pane; pane; }".to_owned(),
+        ))
+        .start();
+    let first = yinz.expect_pty_spawn();
+    let second = yinz.expect_pty_spawn();
+    let _survivor = yinz.expect_pty_spawn();
+    let shared = std::collections::BTreeMap::from([("shared".to_owned(), "true".to_owned())]);
+    let running = || {
+        wait_for_status(PluginState::Running, || {
+            lifecycle(
+                &yinz,
+                PluginOperation::Inspect,
+                &plugin,
+                Some(shared.clone()),
+            )
+        })
+    };
+    let id = running().id;
+    let target = format!("plugin_{id}");
+    let refusal = format!("Agent is still working ({target})");
+
+    let report = |pane: &str, state: &str| {
+        let (code, output) = yinz.run_cli_action_reporting(CliAction::AgentReport {
+            pane_id: Some(pane.to_owned()),
+            kind: Some("codex".to_owned()),
+            state: Some(state.to_owned()),
+            detail: None,
+            cwd: None,
+            hook_json: false,
+            clear: false,
+            run_id: None,
+        });
+        assert_eq!(code, 0, "{output}");
+    };
+    let close = |pane: &str| {
+        yinz.run_cli_action_reporting(CliAction::ClosePane {
+            pane_ref: None,
+            pane_id: Some(pane.to_owned()),
+        })
+    };
+    let assert_refused = |(code, output): (i32, String)| {
+        assert_eq!(code, 2, "{output}");
+        assert!(output.contains(&refusal), "{output}");
+    };
+    // The log keeps the lines of earlier generations, so wait for a number of them.
+    let wait_for_log = |line: &str, count: usize| {
+        let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+        loop {
+            let output =
+                manifest_command(&yinz, &["plugins", "log", &target, "--lines", "1000"]).stdout;
+            let log = String::from_utf8(output).unwrap();
+            // The log format ends every line with a space.
+            let logged = log.lines().filter(|l| l.trim_end().ends_with(line));
+            if logged.count() >= count {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for {count} of {line:?}: {log}"
+            );
+            std::thread::yield_now();
+        }
+    };
+
+    let pane = format!("terminal_{}", first.terminal_id());
+    report(&pane, "busy");
+    wait_for_log(&format!("Guarding {pane}"), 1);
+    assert_refused(close(&pane));
+    assert!(!first.is_exited());
+    report(&pane, "idle");
+    wait_for_log(&format!("Stopped guarding {pane}"), 1);
+    let (code, output) = close(&pane);
+    assert_eq!(code, 0, "{output}");
+    first.wait_for_exit();
+
+    let pane = format!("terminal_{}", second.terminal_id());
+    let guarding = format!("Guarding {pane}");
+    report(&pane, "busy");
+    wait_for_log(&guarding, 1);
+    manifest_cli(&yinz, "reload", &target, id);
+    // The old instance's guards are gone before its replacement can write this.
+    wait_for_log(&guarding, 2);
+    assert_eq!(running().id, id);
+    assert_refused(close(&pane));
+    assert!(!second.is_exited());
+
+    assert_eq!(
+        manifest_cli(&yinz, "stop", &target, id),
+        PluginState::Stopped
+    );
+    // The stop reply is not ordered after the screen drops the guards. A refused close changes
+    // nothing, so asking again is safe.
+    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+    loop {
+        let (code, output) = close(&pane);
+        if code == 0 {
+            break;
+        }
+        assert_refused((code, output));
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stopped plugin still guards {pane}"
+        );
+        std::thread::yield_now();
+    }
+    second.wait_for_exit();
+    yinz.quit();
+}
+
 #[path = "unit/manifest_plugins/client_timezone.rs"]
 mod client_timezone;
 

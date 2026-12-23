@@ -1,0 +1,3 @@
+runner "exec"
+command "./busy-agent-guard"
+permissions "ReadApplicationState" "ChangeApplicationState"

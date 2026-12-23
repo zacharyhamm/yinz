@@ -791,7 +791,7 @@ cargo x integration-test -E 'test(rust_clock_manifest_session)' -j 16
 
 ## Rust manifest examples
 
-The [examples package](../example-plugins/rust-plugin-examples) builds six
+The [examples package](../example-plugins/rust-plugin-examples) builds seven
 independent programs on Linux and macOS. Each uses the public SDK and the
 ordinary v1 exec runner. To try the form from the repository root, run
 
@@ -805,9 +805,35 @@ ordinary v1 exec runner. To try the form from the repository root, run
 Use a fresh stage for each name. Keep the binary beside its manifest and keep
 the custom web example's static directory intact. The clock demonstrates
 command grants. The form uses Markdown and keyboard input. Load
-`palette-table` and `marker-project` as shared background plugins. Bind
-`notification-policy` to the notification hook, `agent-waiting` to agent_waiting,
-or `custom-web` to the web plugin setting. Use the absolute staged file URL.
+`palette-table`, `marker-project` and `busy-agent-guard` as shared background
+plugins. Bind `notification-policy` to the notification hook, `agent-waiting` to
+agent_waiting, or `custom-web` to the web plugin setting. Use the absolute staged
+file URL.
+
+`busy-agent-guard` has no pane. While the agent in a terminal pane is busy, it
+refuses requests to close that pane with `Agent is still working`. It withdraws
+the guard when the agent is idle, waiting, exited or gone. It sees only agents
+whose state the session knows. Nothing loads it by default. Stage it as above with
+`name=busy-agent-guard`, but replace the last line with
+
+    yinz plugins start "file:$stage" --configuration-json '{"shared":"true"}'
+
+To load it with each session, copy the stage to a permanent directory and add
+that directory to the configuration:
+
+```kdl
+load_plugins {
+    "file:/absolute/path/busy-agent-guard" { shared true; }
+}
+```
+
+`yinz plugins log "file:$stage"` shows each guard it sets and withdraws. Stop the
+plugin to remove all its guards:
+
+    yinz plugins stop "file:$stage"
+
+[Guard a pane against closing](PLUGIN_SDK.md#guard-a-pane-against-closing) lists
+what a guard does not cover, such as quitting the session.
 
 Review the executable before running it. A native plugin can access your files
 as your user. Manifest permissions govern host calls only. Declare the pane and
