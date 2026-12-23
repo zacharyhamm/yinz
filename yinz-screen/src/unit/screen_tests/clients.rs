@@ -2069,6 +2069,10 @@ fn attachment_reports(client: ClientId) -> Vec<ScreenInstruction> {
         I::WriteCharacter(None, vec![], false, client, None),
         I::TextFromClient(String::new(), client, None),
         I::PasteFromClient(String::new(), client, None),
+        I::InputHandled {
+            client_id: client,
+            count: 1,
+        },
         I::AddRedPaneFrameColorOverride(Some(client), vec![], None),
         I::ClearPaneFrameColorOverride(Some(client), vec![]),
         I::AddClient(client, size, None, None, None),

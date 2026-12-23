@@ -28,6 +28,10 @@ pub const PANE_TEXT_SCALES: u32 = 2048;
 /// With `PANE_GRIDS`: the window draws pane titles from `structured_render::TitleRows`, in cells
 /// of the tab bar's text size.
 pub const PANE_TITLES: u32 = 4096;
+/// The server reports handled input with `structured_render::FrameView::input_ack`, so that a
+/// window which draws typed text early learns when the program ignored a key. Needs frame
+/// version 4.
+pub const INPUT_ACKS: u32 = 8192;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -38,7 +42,8 @@ pub const CHUNKED: u32 = 4;
 const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
 const PRODUCED: u32 =
     LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT | DISPLAY_CUTOUT_ROWS;
-const READABLE: u32 = PRODUCED | PANE_GRIDS | COMPACT_TAB_BAR | PANE_TEXT_SCALES | PANE_TITLES;
+const READABLE: u32 =
+    PRODUCED | PANE_GRIDS | COMPACT_TAB_BAR | PANE_TEXT_SCALES | PANE_TITLES | INPUT_ACKS;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -144,6 +149,9 @@ impl Offer {
         }
         if features & GEOMETRY == 0 || version < 4 {
             features &= !(PANE_ASSOCIATIONS | PANE_GRIDS);
+        }
+        if version < 4 {
+            features &= !INPUT_ACKS;
         }
         if features & PANE_GRIDS == 0 {
             features &= !(COMPACT_TAB_BAR | PANE_TEXT_SCALES | PANE_TITLES);

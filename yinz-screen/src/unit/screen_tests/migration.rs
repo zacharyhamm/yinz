@@ -2232,6 +2232,15 @@ mod admission {
                 false,
                 FINISHING,
             ),
+            // Behind the input it covers.
+            (
+                I::InputHandled {
+                    client_id: CLIENT,
+                    count: 1,
+                },
+                false,
+                FINISHING,
+            ),
         ]
     }
 

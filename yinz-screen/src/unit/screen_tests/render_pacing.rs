@@ -2015,6 +2015,7 @@ mod native_window {
     use yinz_types::render_negotiation::{Offer, Request};
 
     mod held_clients;
+    mod input_acks;
 
     const WINDOW_FRAMES: u64 = 4;
     const WINDOW_BYTES: usize = 32 * 1024;
@@ -2024,6 +2025,7 @@ mod native_window {
         seq: u64,
         len: usize,
         cleared: bool,
+        input_ack: Option<u64>,
     }
 
     /// A session whose viewers are rebuilt from the frames they are sent.
@@ -2038,6 +2040,8 @@ mod native_window {
         pictures: HashMap<ClientId, held_clients::Picture>,
         /// Clipboard and notification messages, with the clients each was sent to.
         messages: Vec<(&'static str, Vec<ClientId>)>,
+        /// Features each native client offers besides the usual ones.
+        offers: u32,
     }
 
     impl Session {
@@ -2051,6 +2055,7 @@ mod native_window {
                 round_trip: Duration::from_secs(10),
                 pictures: HashMap::new(),
                 messages: vec![],
+                offers: 0,
             }
         }
 
@@ -2074,9 +2079,11 @@ mod native_window {
         }
 
         fn negotiate(&mut self, client: ClientId) {
+            let mut offer = Offer::reader(None);
+            offer.features |= self.offers;
             self.instruct(ScreenInstruction::NativeRenderRequest(
                 client,
-                Request::Offer(Offer::reader(None)),
+                Request::Offer(offer),
             ));
             assert!(self
                 .paced
@@ -2154,6 +2161,9 @@ mod native_window {
                                 seq: viewer.seq,
                                 len: bytes.len(),
                                 cleared: viewer.cleared,
+                                input_ack: yinz_types::structured_render::decode(&bytes)
+                                    .unwrap()
+                                    .input_ack,
                             });
                         }
                     },
@@ -2593,15 +2603,19 @@ mod native_window {
         /// Two native clients on one tab, both caught up.
         fn pair() -> Self {
             let mut session = Session::new(true);
-            session.paced.screen.add_client(OTHER_CLIENT).unwrap();
+            session.join_other();
             session
-                .paced
+        }
+
+        /// Adds the second native client and catches both up.
+        fn join_other(&mut self) {
+            self.paced.screen.add_client(OTHER_CLIENT).unwrap();
+            self.paced
                 .screen
                 .set_client_size(OTHER_CLIENT, SIZE)
                 .unwrap();
-            session.negotiate(OTHER_CLIENT);
-            session.catch_up_all(&[CLIENT, OTHER_CLIENT]);
-            session
+            self.negotiate(OTHER_CLIENT);
+            self.catch_up_all(&[CLIENT, OTHER_CLIENT]);
         }
 
         /// Renders and acknowledges until no client in `clients` has a frame outstanding.

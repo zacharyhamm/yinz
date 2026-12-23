@@ -196,7 +196,7 @@ impl Picture {
     }
 
     #[track_caller]
-    fn assert_same(&self, other: &Picture, what: &str) {
+    pub(super) fn assert_same(&self, other: &Picture, what: &str) {
         assert_eq!(self.text(), other.text(), "{what}");
         assert_eq!(self.cursor, other.cursor, "{what}");
         assert_eq!(self.panes, other.panes, "{what}");

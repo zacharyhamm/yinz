@@ -2566,3 +2566,225 @@ fn plugin_keys_refuse_an_invalid_key() {
         assert!(error.starts_with("invalid key "), "{error}");
     }
 }
+
+/// An instruction's name, and the count it reports.
+type Seen = (&'static str, Option<(ClientId, u64)>);
+
+/// Stands for the screen thread: finishes each instruction at once, so that no input waits for
+/// its completion, and keeps its name and any count of handled input.
+struct ScreenLog(thread::JoinHandle<Vec<Seen>>);
+
+impl ScreenLog {
+    fn start(screen: Receiver<(ScreenInstruction, ErrorContext)>) -> Self {
+        ScreenLog(thread::spawn(move || {
+            let mut seen = vec![];
+            loop {
+                let instruction = screen.recv_timeout(SESSION_READY_WAIT * 3).unwrap().0;
+                let handled = match &instruction {
+                    ScreenInstruction::Exit => return seen,
+                    ScreenInstruction::InputHandled { client_id, count } => {
+                        Some((*client_id, *count))
+                    },
+                    _ => None,
+                };
+                seen.push(((&instruction).into(), handled));
+            }
+        }))
+    }
+
+    fn finish(self, session: &Arc<RwLock<Option<SessionMetaData>>>) -> Vec<Seen> {
+        let senders = session.read().unwrap().as_ref().unwrap().senders.clone();
+        senders.send_to_screen(ScreenInstruction::Exit).unwrap();
+        self.0.join().unwrap()
+    }
+}
+
+fn typed(key: &str, raw_bytes: &[u8]) -> ClientToServerMsg {
+    ClientToServerMsg::Key {
+        key: key.parse().unwrap(),
+        raw_bytes: raw_bytes.to_vec(),
+        is_kitty_keyboard_protocol: false,
+    }
+}
+
+/// Gives the first client the shipped keybindings, in `mode`.
+fn default_keys(session: &mut SessionMetaData, mode: InputMode) {
+    let config = yinz_config::config::Config::from_default_assets().unwrap();
+    session
+        .session_configuration
+        .set_client_runtime_configuration(CLIENT_1, config);
+    session.current_input_modes.insert(CLIENT_1, mode);
+}
+
+/// Routes the connections that `prepare` returns, one after the other. Returns the names of what
+/// reached the screen and the counts among them.
+fn route_inputs(
+    prepare: impl FnOnce(
+        &mut SessionMetaData,
+        &mut SessionState,
+    ) -> Vec<(ClientId, Vec<ClientToServerMsg>)>,
+) -> (Vec<&'static str>, Vec<(ClientId, u64)>, CapturingOs) {
+    let (mut session, threads) = paused_session();
+    let mut state = SessionState::new();
+    let connections = prepare(&mut session, &mut state);
+    let session = Arc::new(RwLock::new(Some(session)));
+    let state = Arc::new(RwLock::new(state));
+    let log = ScreenLog::start(threads.screen_receiver);
+    let os = CapturingOs::default();
+    for (client, messages) in connections {
+        route_messages(&session, &state, &os, &threads.to_server, client, messages);
+    }
+    let seen = log.finish(&session);
+    let names = seen.iter().map(|(name, _)| *name).collect();
+    let counts = seen.iter().filter_map(|(_, handled)| *handled).collect();
+    (names, counts, os)
+}
+
+#[test]
+fn handled_input_is_counted_after_everything_it_sent_the_screen() {
+    let messages = vec![
+        ClientToServerMsg::Text("a".into()),
+        ClientToServerMsg::RenderFrameAck { seq: 1 },
+        typed("b", b"b"),
+        ClientToServerMsg::TerminalResize {
+            new_size: yinz_types::pane_size::Size { rows: 10, cols: 10 },
+        },
+        // A bound key is offered to the menus first.
+        typed("Ctrl p", b"\x10"),
+        ClientToServerMsg::Action {
+            action: Action::ToggleCommandPalette,
+            terminal_id: None,
+            client_id: None,
+            is_cli_client: false,
+        },
+        ClientToServerMsg::Paste("c".into()),
+    ];
+    let (names, counts, _) = route_inputs(|session, _| {
+        default_keys(session, InputMode::Normal);
+        vec![(CLIENT_1, messages)]
+    });
+    assert_eq!(counts, [1, 2, 3, 4].map(|count| (CLIENT_1, count)));
+    let input = [
+        "TextFromClient",
+        "WriteCharacter",
+        "ContextMenuHandleKeyIfOpen",
+        "CloseContextMenu",
+        "PasteFromClient",
+        "InputHandled",
+    ];
+    let order: Vec<_> = names.iter().filter(|name| input.contains(name)).collect();
+    assert_eq!(
+        order,
+        [
+            &"TextFromClient",
+            &"InputHandled",
+            &"WriteCharacter",
+            &"InputHandled",
+            &"ContextMenuHandleKeyIfOpen",
+            &"CloseContextMenu",
+            &"InputHandled",
+            &"PasteFromClient",
+            &"InputHandled",
+        ],
+        "{names:?}"
+    );
+}
+
+#[test]
+fn handled_input_counts_what_the_server_consumes_or_refuses() {
+    // The locked-mode prefix stores Ctrl+g and turns the next g into an action.
+    let (names, counts, _) = route_inputs(|session, _| {
+        default_keys(session, InputMode::Locked);
+        vec![(CLIENT_1, vec![typed("Ctrl g", b"\x07"), typed("g", b"g")])]
+    });
+    assert_eq!(counts, [(CLIENT_1, 1), (CLIENT_1, 2)]);
+    let stored = names.iter().take_while(|name| **name != "InputHandled");
+    assert_eq!(stored.collect::<Vec<_>>(), [&"ResetAgentEscape"]);
+
+    let inputs = || {
+        vec![
+            typed("a", b"a"),
+            ClientToServerMsg::Text("b".into()),
+            ClientToServerMsg::Paste("c".into()),
+        ]
+    };
+    let (names, counts, os) = route_inputs(|session, _| {
+        session
+            .senders
+            .session_update_quiesced
+            .store(true, std::sync::atomic::Ordering::Release);
+        vec![(CLIENT_1, inputs())]
+    });
+    assert_eq!(counts, [1, 2, 3].map(|count| (CLIENT_1, count)));
+    assert!(!names.contains(&"TextFromClient"), "{names:?}");
+    let refusals = sent_to(&os, CLIENT_1);
+    let refusals = refusals
+        .iter()
+        .filter(|sent| matches!(sent, ServerToClientMsg::LogError { .. }));
+    assert_eq!(refusals.count(), 3);
+
+    let mut watcher = None;
+    let (names, counts, _) = route_inputs(|_, state| {
+        let client = *watcher.insert(state.new_client().unwrap());
+        state.convert_client_to_watcher(client);
+        // A watcher leaves with this; it has no other way to end the route.
+        let messages = inputs().into_iter().chain([ClientToServerMsg::SignalQuit]);
+        vec![(client, messages.collect())]
+    });
+    assert_eq!(counts, [1, 2, 3].map(|count| (watcher.unwrap(), count)));
+    assert_eq!(
+        names,
+        [
+            "InputHandled",
+            "InputHandled",
+            "InputHandled",
+            "RemoveWatcherClient"
+        ]
+    );
+}
+
+#[test]
+fn handled_input_is_counted_for_each_connection() {
+    const OTHER: ClientId = ClientId::new(2);
+    let text = || ClientToServerMsg::Text("a".into());
+    let (_, counts, _) =
+        route_inputs(|_, _| vec![(CLIENT_1, vec![text(), text()]), (OTHER, vec![text()])]);
+    assert_eq!(counts, [(CLIENT_1, 1), (CLIENT_1, 2), (OTHER, 1)]);
+}
+
+/// An input behind a message that waits for startup is parked with it, and counted when it is
+/// handled rather than once for each attempt.
+#[test]
+fn handled_input_parked_behind_a_retry_is_counted_once() {
+    let (session, threads) = paused_session();
+    let published = Arc::new(RwLock::new(None));
+    let log = ScreenLog::start(threads.screen_receiver);
+    // The first wait times out, so the key arrives while its predecessor is still parked. The
+    // second one publishes the session.
+    ON_SESSION_WAIT.with(|hook| {
+        let published = published.clone();
+        *hook.borrow_mut() = Some(Box::new(move || {
+            ON_SESSION_WAIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    *published.write().unwrap() = Some(session);
+                }));
+            });
+        }));
+    });
+    route_messages(
+        &published,
+        &Arc::new(RwLock::new(SessionState::new())),
+        &CapturingOs::default(),
+        &threads.to_server,
+        CLIENT_1,
+        vec![
+            ClientToServerMsg::SixelSupport { supported: true },
+            typed("a", b"a"),
+            typed("b", b"b"),
+        ],
+    );
+    let seen = log.finish(&published);
+    let counts: Vec<_> = seen.iter().filter_map(|(_, handled)| *handled).collect();
+    assert_eq!(counts, [(CLIENT_1, 1), (CLIENT_1, 2)]);
+    assert_eq!(seen[0].0, "SetSixelSupport");
+}

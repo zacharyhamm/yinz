@@ -303,6 +303,9 @@ impl ScreenInstruction {
             | I::SetStructuredRenderSupport {
                 client_id: client, ..
             }
+            | I::InputHandled {
+                client_id: client, ..
+            }
             | I::PasteFromClient(_, client, _)
             | I::TextFromClient(_, client, _)
             | I::WriteCharacter(_, _, _, client, _)

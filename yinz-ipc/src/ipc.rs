@@ -337,6 +337,14 @@ pub enum ClientToServerMsg {
     },
 }
 
+impl ClientToServerMsg {
+    /// Whether this is one of the inputs that a client and the server both count on a
+    /// connection, from 1, for `render_negotiation::INPUT_ACKS`.
+    pub fn is_counted_input(&self) -> bool {
+        matches!(self, Self::Key { .. } | Self::Text(_) | Self::Paste(_))
+    }
+}
+
 // Types of messages sent from the server to the client
 #[derive(
     Serialize,

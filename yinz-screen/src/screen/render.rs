@@ -117,6 +117,37 @@ impl Screen {
         Ok(())
     }
 
+    /// How long until a client's newest input is old enough to acknowledge.
+    pub(super) fn input_ack_deadline(&self) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        self.core
+            .native_render_clients
+            .values()
+            .filter_map(NativeRenderState::input_ack_deadline)
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    /// Asks for a pass if a client's newest input became old enough to acknowledge by `now`.
+    /// Nothing on screen changed, so pane subscribers are not read again.
+    pub(super) fn expire_input_acks(&mut self, now: std::time::Instant) {
+        let mut due = false;
+        for state in self.core.native_render_clients.values_mut() {
+            due |= state.expire_input_ack(now);
+        }
+        if due {
+            self.request_render_pass();
+        }
+    }
+
+    /// Whether this client's next frame carries an acknowledgement of its input.
+    fn owes_input_ack(&self, client: ClientId) -> bool {
+        self.core
+            .native_render_clients
+            .get(&client)
+            .is_some_and(NativeRenderState::owes_input_ack)
+    }
+
     /// Build and send the plugin pane render report from now on only if `wanted`.
     pub(super) fn set_plugin_pane_render_report_wanted(&mut self, wanted: bool) -> Result<()> {
         let opened = wanted && !self.core.plugin_pane_render_report_wanted;
@@ -811,6 +842,25 @@ impl Screen {
                         );
                     }
                 }
+            } else {
+                // Nothing changed, but an acknowledgement that is due does not wait for a change.
+                let acknowledged: Vec<_> = self
+                    .core
+                    .active_tab_ids
+                    .iter()
+                    .filter(|(client, tab)| {
+                        self.owes_input_ack(**client)
+                            && !self.core.watcher_clients.contains_key(client)
+                            && !withheld.contains(client)
+                            && tabs_that_rendered.contains(tab)
+                    })
+                    .map(|(client, _)| *client)
+                    .collect();
+                if !acknowledged.is_empty() {
+                    output.keep_only_clients(&acknowledged);
+                    self.send_native_frames(&mut output, &acknowledged, now)
+                        .context(err_context)?;
+                }
             }
 
             let derived_names_changed = self.update_plugin_tab_names();
@@ -1196,7 +1246,7 @@ impl Screen {
             {
                 output.set_kitty_visible_panes(client, tab.kitty_visible_pane_ids());
                 self.set_native_geometry(output, client);
-                changed = self.unforwarded_osc7(client).is_some();
+                changed = self.unforwarded_osc7(client).is_some() || self.owes_input_ack(client);
             }
             let size = self.core.client_sizes.get(&client).copied();
             let presentation = self.core.client_presentations.get(&client).map(|(_, p)| *p);

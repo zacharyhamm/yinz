@@ -2,6 +2,7 @@ mod native;
 pub use native::{
     native_clip, provisional_agreement, serialize_provisional_snapshot, NativePaneScroll,
     NativeRenderState, PaneGridInputs, PaneHit, PaneTitle, SkippedFrames, Staging, TransferImage,
+    INPUT_ACK_DELAY,
 };
 mod presentation;
 pub use presentation::Presentation;
@@ -1144,6 +1145,12 @@ impl Output {
                 .insert(*client_id, link_handler.clone());
             self.client_character_chunks.insert(*client_id, vec![]);
         }
+    }
+    /// Leave every other client out of a pass that has nothing for them. `add_clients` gives each
+    /// viewer of a rendered tab an entry, and each entry becomes a native frame.
+    pub fn keep_only_clients(&mut self, clients: &[ClientId]) {
+        self.client_character_chunks
+            .retain(|client, _| clients.contains(client));
     }
     /// The cursor is only positioned once all panes contributed to the frame, so this can be
     /// reached from more than one place - hide each client's cursor at most once per frame.

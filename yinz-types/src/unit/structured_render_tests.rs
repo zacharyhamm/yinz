@@ -2421,3 +2421,59 @@ mod title_rows {
         assert!(whole <= 3, "only the padding can be missing");
     }
 }
+
+mod input_ack {
+    use super::*;
+
+    fn frame(records: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut builder = FrameBuilder::new(4, 1, 1);
+        for (medium, payload) in records {
+            builder.push_record(RECORD_KIND_INPUT_ACK, *medium, |out| {
+                out.extend_from_slice(payload)
+            });
+        }
+        builder.finish()
+    }
+
+    #[test]
+    fn an_input_ack_round_trips_beside_other_records() {
+        for count in [1, u64::from(u32::MAX) + 1, u64::MAX] {
+            let mut builder = FrameBuilder::new(4, 1, 1);
+            builder.push_graphics(&GraphicsRecord::Clear);
+            builder.push_input_ack(count);
+            builder.push_graphics(&GraphicsRecord::TransferCancel { transfer_id: 3 });
+            let bytes = builder.finish();
+            let view = decode(&bytes).unwrap();
+            assert_eq!(view.input_ack, Some(count));
+            assert_eq!(view.graphics().len(), 2);
+        }
+        let bytes = FrameBuilder::new(4, 1, 1).finish();
+        assert_eq!(decode(&bytes).unwrap().input_ack, None);
+    }
+
+    #[test]
+    fn a_malformed_input_ack_is_rejected() {
+        const INLINE: u8 = GRAPHICS_MEDIUM_INLINE;
+        let count = 7u64.to_le_bytes();
+        let good = frame(&[(INLINE, &count)]);
+        assert_eq!(decode(&good).unwrap().input_ack, Some(7));
+        let mut old = good;
+        old[0] = 3;
+        let long = [&count[..], &[0]].concat();
+        for (what, bytes) in [
+            ("older frame", old),
+            ("two records", frame(&[(INLINE, &count), (INLINE, &count)])),
+            ("medium", frame(&[(GRAPHICS_MEDIUM_SHARED_FILE, &count)])),
+            ("empty", frame(&[(INLINE, &[])])),
+            ("short", frame(&[(INLINE, &count[..7])])),
+            ("long", frame(&[(INLINE, &long)])),
+            ("zero", frame(&[(INLINE, &[0; 8])])),
+        ] {
+            assert_eq!(
+                error_of(&bytes),
+                Some(DecodeError::BadGraphicsRecord),
+                "{what}"
+            );
+        }
+    }
+}

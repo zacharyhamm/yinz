@@ -31,6 +31,7 @@ pub use title_rows::*;
 const PANE_GRIDS: u8 = 14;
 const RECORD_KIND_TITLE_ROWS: u8 = 15;
 const RECORD_KIND_PANE_ASSOCIATIONS: u8 = 13;
+const RECORD_KIND_INPUT_ACK: u8 = 16;
 const TRANSFER_CHUNK_HEADER_LEN: usize = 24;
 
 const GEOMETRY_HEADER_LEN: usize = 8;
@@ -1603,6 +1604,14 @@ impl FrameBuilder {
         );
     }
 
+    /// Say that the server has finished with the first `count` inputs of this connection. Only
+    /// for a client that agreed to `render_negotiation::INPUT_ACKS`.
+    pub fn push_input_ack(&mut self, count: u64) {
+        self.push_record(RECORD_KIND_INPUT_ACK, GRAPHICS_MEDIUM_INLINE, |out| {
+            out.extend_from_slice(&count.to_le_bytes())
+        });
+    }
+
     pub fn push_scroll(&mut self, record: &ScrollRecord) {
         if record.is_empty() {
             return;
@@ -1672,6 +1681,9 @@ pub struct FrameView<'a> {
     has_scroll_record: bool,
     pub pane_grids: Option<PaneGrids>,
     pub title_rows: Option<TitleRows>,
+    /// How many of this connection's inputs the server had finished with when it composed the
+    /// frame. Never zero.
+    pub input_ack: Option<u64>,
     associations: Vec<PaneAssociation>,
 }
 
@@ -1760,6 +1772,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
     let mut has_scroll_record = false;
     let mut pane_grids = None;
     let mut title_rows = None;
+    let mut input_ack = None;
     let mut associations = None;
     while at < graphics_end {
         let header_end = at
@@ -1791,6 +1804,17 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
                 return Err(DecodeError::BadGraphicsRecord);
             }
             title_rows = Some(TitleRows::decode(payload).ok_or(DecodeError::BadGraphicsRecord)?);
+        } else if buffer[at] == RECORD_KIND_INPUT_ACK {
+            if version < 4 || input_ack.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
+                return Err(DecodeError::BadGraphicsRecord);
+            }
+            let count = payload.try_into().map(u64::from_le_bytes);
+            input_ack = Some(
+                count
+                    .ok()
+                    .filter(|count| *count > 0)
+                    .ok_or(DecodeError::BadGraphicsRecord)?,
+            );
         } else if buffer[at] == RECORD_KIND_PANE_ASSOCIATIONS {
             if version < 4 || associations.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
                 return Err(DecodeError::BadGraphicsRecord);
@@ -1832,6 +1856,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         has_scroll_record,
         pane_grids,
         title_rows,
+        input_ack,
         associations: associations.unwrap_or_default(),
     };
     let mut clusters: Option<ClusterRecord> = None;

@@ -310,3 +310,28 @@ fn pane_titles_need_pane_grids_on_both_sides() {
     assert_eq!(older.features & both, PANE_GRIDS);
     assert!(offer.accepts(&older, None));
 }
+
+#[test]
+fn input_acks_are_selected_only_for_a_reader_that_offers_them() {
+    let mut offer = Offer::reader(None);
+    assert_eq!(offer.features & INPUT_ACKS, 0);
+    let without = offer.select(None).unwrap();
+    assert_eq!(without.features & INPUT_ACKS, 0);
+
+    offer.features |= INPUT_ACKS;
+    let agreement = offer.select(None).unwrap();
+    assert_eq!(agreement.features, without.features | INPUT_ACKS);
+    assert!(offer.accepts(&agreement, None));
+    // An older server leaves it out.
+    let older = offer
+        .intersect(&[4], READABLE & !INPUT_ACKS, None, true)
+        .unwrap();
+    assert_eq!(older, without);
+    assert!(offer.accepts(&older, None));
+    // Older frames cannot carry it.
+    let old_frames = offer.intersect(&[3], READABLE, None, true).unwrap();
+    assert_eq!(old_frames.features & INPUT_ACKS, 0);
+    // It needs nothing else.
+    offer.features = INPUT_ACKS;
+    assert_eq!(offer.select(None).unwrap().features, INPUT_ACKS);
+}

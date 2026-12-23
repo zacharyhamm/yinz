@@ -689,6 +689,14 @@ impl Screen {
         Ok(())
     }
 
+    /// The router finished with a client's first `count` inputs.
+    pub(super) fn input_handled(&mut self, client: ClientId, count: u64) {
+        let now = self.frame_now();
+        if let Some(state) = self.core.native_render_clients.get_mut(&client) {
+            state.note_handled_input(count, now);
+        }
+    }
+
     /// Mark each still-open pane for render. Returns whether any was marked.
     pub(super) fn retry_deferred_panes(&mut self, panes: impl IntoIterator<Item = PaneId>) -> bool {
         let mut marked = false;

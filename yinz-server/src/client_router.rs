@@ -518,6 +518,26 @@ fn route_provisional(
     Ok(())
 }
 
+/// Tell the screen how many of a connection's inputs are done with. Before the session is
+/// published there is nobody to tell, and the next input's count covers this one.
+fn report_handled_input(
+    session_data: &RwLock<Option<SessionMetaData>>,
+    client_id: ClientId,
+    count: u64,
+) -> Result<()> {
+    let session = session_data
+        .read()
+        .to_anyhow()
+        .context("read session for handled input")?;
+    let Some(session) = session.as_ref() else {
+        return Ok(());
+    };
+    session
+        .senders
+        .send_to_screen(ScreenInstruction::InputHandled { client_id, count })
+        .context("report handled input")
+}
+
 pub(crate) fn route_thread_main(
     session_data: Arc<RwLock<Option<SessionMetaData>>>,
     session_state: Arc<RwLock<SessionState>>,
@@ -535,6 +555,7 @@ pub(crate) fn route_thread_main(
     let err_context = || format!("failed to handle instruction for client {client_id}");
     let mut seen_cli_pipes = HashSet::new();
     let mut consecutive_malformed_messages_received = 0;
+    let mut handled_inputs: u64 = 0;
     // Until the peer has said something the read is bounded, so that a
     // connection which is never going to speak does not hold its thread and
     // its connection slot for the life of the server. See
@@ -1695,6 +1716,7 @@ pub(crate) fn route_thread_main(
                             log::warn!("Server ready, retrying sending instruction.");
                             thread::sleep(Duration::from_millis(5));
                         }
+                        let is_counted_input = pending_instruction.is_counted_input();
                         let should_break = match handle_instruction(
                             pending_instruction,
                             Some(&mut deferred_instructions),
@@ -1716,6 +1738,14 @@ pub(crate) fn route_thread_main(
                         };
                         if should_break {
                             break 'route_loop;
+                        }
+                        // Counted here because `handle_instruction` returns early for input it
+                        // refuses or consumes. It never parks an input, so each counts once.
+                        if is_counted_input {
+                            handled_inputs += 1;
+                            report_handled_input(&session_data, client_id, handled_inputs)
+                                .with_context(err_context)
+                                .non_fatal();
                         }
                     }
                     if deferred_instructions.is_empty()

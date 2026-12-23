@@ -221,6 +221,11 @@ fn content(rect: &PaneRect, cols: usize, character: impl Fn(usize) -> char) -> V
 struct Native {
     /// A window from before pane grids does not offer them.
     offers_grids: bool,
+    /// Whether it asks for acknowledgements of its input, which today's window does not.
+    offers_input_acks: bool,
+    /// The inputs it sent with `input`, and the newest count it was told.
+    inputs: u64,
+    input_ack: u64,
     peer: Peer,
     client: ClientId,
     reports: u64,
@@ -236,6 +241,9 @@ impl Native {
         let id = identify(&mut peer);
         Native {
             offers_grids,
+            offers_input_acks: false,
+            inputs: 0,
+            input_ack: 0,
             peer,
             client: owners.resolve_client(id).unwrap(),
             reports: 0,
@@ -244,6 +252,19 @@ impl Native {
             geometry: GeometryRecord { panes: vec![] },
             grids: None,
         }
+    }
+
+    /// A window that asks for acknowledgements of its input.
+    fn attach_acknowledged(session: &Session) -> Self {
+        let mut native = Self::attach(session, true);
+        native.offers_input_acks = true;
+        native
+    }
+
+    fn input(&mut self, message: ClientToServerMsg) {
+        assert!(message.is_counted_input());
+        self.inputs += 1;
+        self.peer.send(message);
     }
 
     fn attach(session: &Session, offers_grids: bool) -> Self {
@@ -268,6 +289,9 @@ impl Native {
                     let mut offer = Offer::reader(None);
                     if self.offers_grids {
                         offer.features |= caps::PANE_GRIDS;
+                    }
+                    if self.offers_input_acks {
+                        offer.features |= caps::INPUT_ACKS;
                     }
                     self.peer
                         .send(ClientToServerMsg::NativeRenderRequest(Request::Offer(
@@ -306,6 +330,14 @@ impl Native {
         frame.apply(&mut self.cells, cols, rows);
         if let Some(geometry) = frame.geometry() {
             self.geometry = geometry;
+        }
+        if let Some(count) = frame.input_ack {
+            assert!(
+                self.offers_input_acks,
+                "an acknowledgement nobody asked for"
+            );
+            assert!(self.input_ack < count && count <= self.inputs, "{count}");
+            self.input_ack = count;
         }
         assert!(self.offers_grids || frame.pane_grids.is_none());
         let Some(mut grids) = frame.pane_grids else {
@@ -406,7 +438,18 @@ impl Native {
     }
 
     /// Press and release over a cell of the pane as the window shows it.
-    fn click(&mut self, nth: usize, (col, row): (u16, u16)) {
+    fn click(&mut self, nth: usize, cell: (u16, u16)) {
+        self.pointer(nth, cell, MouseEvent::new_left_press_event);
+        self.pointer(nth, cell, MouseEvent::new_left_release_event);
+    }
+
+    /// Send a mouse event over a cell of the pane as the window shows it.
+    fn pointer(
+        &mut self,
+        nth: usize,
+        (col, row): (u16, u16),
+        event: impl Fn(Position) -> MouseEvent,
+    ) {
         let (rect, grid) = self.pane(nth).unwrap();
         let cell = if self.compact(nth) { COMPACT } else { NORMAL };
         // The middle of the cell.
@@ -421,13 +464,9 @@ impl Native {
             token: grid.unwrap().token,
             dx: x % NORMAL.0,
             dy: y % NORMAL.1,
-            event: MouseEvent::new_left_press_event(position),
+            event: event(position),
         };
         self.peer.send(ClientToServerMsg::PaneMouse(pointer));
-        self.peer.send(ClientToServerMsg::PaneMouse(PaneMouse {
-            event: MouseEvent::new_left_release_event(position),
-            ..pointer
-        }));
     }
 
     /// Focus another pane. Its program is not told of this click.

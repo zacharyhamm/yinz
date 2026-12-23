@@ -1537,6 +1537,7 @@ fn native_popups_leave_ansi_output_unchanged() {
     assert!(without[&ansi].contains("popup"));
 }
 
+mod input_ack;
 mod popup_graphics;
 mod withheld;
 

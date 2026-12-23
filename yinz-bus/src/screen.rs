@@ -280,6 +280,12 @@ pub enum ScreenInstruction {
         client_id: ClientId,
         completion: Option<NotificationEnd>,
     },
+    /// The router has finished with the first `count` inputs of this client's connection, and
+    /// everything they sent the screen is ahead of this.
+    InputHandled {
+        client_id: ClientId,
+        count: u64,
+    },
     PasteFromClient(String, ClientId, Option<NotificationEnd>),
     TextFromClient(String, ClientId, Option<NotificationEnd>),
     WriteCharacter(

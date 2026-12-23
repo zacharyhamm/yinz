@@ -449,6 +449,12 @@ impl TerminalState {
                 "unnegotiated pane titles".into(),
             ));
         }
+        if view.input_ack.is_some() && !self.negotiated(caps::INPUT_ACKS) {
+            return Err(FrameError::Protocol(
+                h.seq,
+                "unnegotiated input acknowledgement".into(),
+            ));
+        }
         // A frame without the record keeps the titles, unless it starts over.
         let kept_titles = self
             .title_rows

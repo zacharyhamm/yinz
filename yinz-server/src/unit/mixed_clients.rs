@@ -84,12 +84,16 @@ fn start(settings: &str) -> (Session, Native, Tty) {
     (session, native, Tty(File::open(tty.trim()).unwrap()))
 }
 
-fn press(peer: &mut Peer, key: KeyWithModifier, raw_bytes: &[u8]) {
-    peer.send(ClientToServerMsg::Key {
+fn key(key: KeyWithModifier, raw_bytes: &[u8]) -> ClientToServerMsg {
+    ClientToServerMsg::Key {
         key,
         raw_bytes: raw_bytes.to_vec(),
         is_kitty_keyboard_protocol: false,
-    });
+    }
+}
+
+fn press(peer: &mut Peer, pressed: KeyWithModifier, raw_bytes: &[u8]) {
+    peer.send(key(pressed, raw_bytes));
 }
 
 fn press_char(peer: &mut Peer, key: char) {
@@ -452,5 +456,110 @@ fn unconfigured_sessions_stay_normal_and_older_windows_can_pan() {
     let whole = picture(normal[SHELL], 5, &[]);
     older.wait("the ordinary shell", |window| window.shown(SHELL) == whole);
     terminal.wait_for(&rects[SHELL], &whole);
+    session.finish();
+}
+
+impl Native {
+    fn input_char(&mut self, typed: char) {
+        let raw = typed.to_string();
+        self.input(key(
+            KeyWithModifier::new(BareKey::Char(typed)),
+            raw.as_bytes(),
+        ));
+    }
+
+    fn input_key(&mut self, pressed: BareKey, raw_bytes: &[u8]) {
+        self.input(key(KeyWithModifier::new(pressed), raw_bytes));
+    }
+
+    /// Wait until the server has answered for everything typed here, and `ready`.
+    #[track_caller]
+    fn wait_acknowledged(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
+        self.wait(what, |window| {
+            window.input_ack == window.inputs && ready(window)
+        });
+    }
+
+    fn action(&mut self, action: Action) {
+        self.peer.send(ClientToServerMsg::Action {
+            action,
+            terminal_id: None,
+            client_id: None,
+            is_cli_client: false,
+        });
+    }
+
+    fn popups(&self) -> usize {
+        self.geometry.panes.iter().filter(|r| r.popup()).count()
+    }
+
+    fn shows_text(&self, text: &str) -> bool {
+        self.frame().iter().any(|row| row.contains(text))
+    }
+}
+
+#[test]
+fn handled_input_is_acknowledged_in_a_pane_the_palette_and_a_menu() {
+    let (session, first, _tty) = start("");
+    let mut window = Native::attach_acknowledged(&session);
+    window.wait("the focused shell", |window| window.focuses(SHELL));
+    let rect = window.rect(SHELL);
+    let size = (rect.content_cols(), rect.content_rows());
+
+    // The script's terminal echoes nothing, so the letter leaves no trace.
+    window.input_char('d');
+    let before = window.shown(SHELL);
+    window.wait_acknowledged("a key that draws nothing", |_| true);
+    assert_eq!(window.shown(SHELL), before);
+    window.input(ClientToServerMsg::Text("ra".into()));
+    window.input(ClientToServerMsg::Paste("w".into()));
+    window.input_key(BareKey::Enter, b"\r");
+    window.wait_acknowledged("a word that draws", |window| {
+        window.shown(SHELL) == picture(size, 1, &[])
+    });
+
+    window.action(Action::ToggleCommandPalette);
+    window.wait("the palette", |window| window.popups() > 0);
+    assert!(!window.shows_text("zqzq"));
+    "zqzq".chars().for_each(|typed| window.input_char(typed));
+    window.wait_acknowledged("the palette's input", |window| window.shows_text("zqzq"));
+    window.input_key(BareKey::Esc, b"\x1b");
+    window.wait_acknowledged("the closed palette", |window| window.popups() == 0);
+
+    window.pointer(SHELL, (4, 4), MouseEvent::new_right_press_event);
+    window.wait("the context menu", |window| window.popups() > 0);
+    window.input_key(BareKey::Down, b"\x1b[B");
+    window.wait_acknowledged("a key in the menu", |window| window.popups() > 0);
+    window.input_key(BareKey::Esc, b"\x1b");
+    window.wait_acknowledged("the closed menu", |window| window.popups() == 0);
+    drop(first);
+    session.finish();
+}
+
+/// The window that started the session asks for nothing, and `apply` fails if it is sent a count.
+#[test]
+fn handled_input_counts_stay_with_the_window_that_typed() {
+    let (session, mut plain, _tty) = start("");
+    let mut left = Native::attach_acknowledged(&session);
+    let mut right = Native::attach_acknowledged(&session);
+    for window in [&mut left, &mut right] {
+        window.wait("the focused shell", |window| window.focuses(SHELL));
+    }
+    // More from one than from the other, so that a count that went astray is too large or late.
+    for typed in "draw".chars() {
+        left.input_char(typed);
+        left.wait_acknowledged("its own key", |_| true);
+    }
+    for _ in 0..2 {
+        right.input_key(BareKey::Enter, b"\r");
+    }
+    let rect = left.rect(SHELL);
+    let whole = picture((rect.content_cols(), rect.content_rows()), 1, &[]);
+    right.wait_acknowledged("its own keys", |window| window.shown(SHELL) == whole);
+    left.wait("the other window's drawing", |window| {
+        window.shown(SHELL) == whole
+    });
+    plain.wait("the drawing", |window| window.shown(SHELL) == whole);
+    assert_eq!((left.input_ack, right.input_ack), (4, 2));
     session.finish();
 }

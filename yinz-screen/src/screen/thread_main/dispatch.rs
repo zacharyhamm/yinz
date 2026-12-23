@@ -627,6 +627,9 @@ pub(super) fn dispatch(
         ScreenInstruction::TextFromClient(text, client_id, completion) => {
             screen.text_from_client(text, client_id, completion)?;
         },
+        ScreenInstruction::InputHandled { client_id, count } => {
+            screen.input_handled(client_id, count);
+        },
         ScreenInstruction::PasteFromClient(text, client_id, completion) => {
             screen.paste_from_client(text, client_id, completion)?;
         },

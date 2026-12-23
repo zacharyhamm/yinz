@@ -11,6 +11,9 @@ use yinz_runtime::native_media::{
 use yinz_types::render_negotiation as caps;
 use yinz_types::{data::PaletteColor, structured_render::*};
 
+use input_ack::InputAck;
+pub use input_ack::INPUT_ACK_DELAY;
+mod input_ack;
 use pane_grid::PaneLocalContent;
 pub(super) use pane_grid::PaneLocalPass;
 pub use pane_grid::{native_clip, PaneGridInputs, PaneHit, PaneTitle};
@@ -188,6 +191,7 @@ pub struct NativeRenderState {
     /// Set while frames withheld from the client leave what it shows out of date. Its next
     /// frame is one repaint that replaces them all.
     skipped: Option<SkippedFrames>,
+    input_ack: InputAck,
 }
 
 struct RetainedPaneKitty {
@@ -2053,6 +2057,9 @@ impl Output {
                 }
             }
             builder.extend_graphics(&records);
+            if let Some(count) = state.input_ack.take_due() {
+                builder.push_input_ack(count);
+            }
             let mut frame = builder.finish();
             if grids {
                 let image_panes = &mut sixel_panes;

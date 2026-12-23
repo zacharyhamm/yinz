@@ -1701,6 +1701,18 @@ images in its own medium.
 | Row shifts (16) | Move existing cells within the current grid. When a pane's whole viewport scrolls up (main or alternate screen), the writer moves the pane's rows and sends only the rows that changed. The repaint of a viewer that missed frames also moves rows; see [Full snapshots and incremental frames](#full-snapshots-and-incremental-frames). Other frames send ordinary rows instead for partial scroll regions, reverse scrolls, scrollback viewing, panes holding Sixel or Kitty images, a selection, search results, plugin highlights, a command-output flash or a synchronized-output frame, and for recipients the moved rectangle does not fit or that see a floating pane, overlay pane, translucent layer, toast, context menu, command palette or permission modal over it. |
 | Scroll metadata (32) | Signed lines for a pane indexed in the preceding applicable geometry. Requires v3 or later and geometry. The writer reports how far each pane's view moved through its scrollback since the previous frame, only when that frame carried the same geometry, the frame neither clears nor repaints fully, and the pane's scrollback was not reset, resized or swapped in between. The reader accepts the records only under this agreement and resolves each index before animating (see `smooth_scrolling`); unresolved indices are skipped. |
 | Pane associations (64) | Requires v4 and geometry. Each association identifies a terminal and its supervisor by index in this frame’s geometry. Local graphical CLI windows offer this feature when opened without a duration limit or a recording. Missing or ambiguous associations leave the selection out of a capture. |
+| Input acknowledgements (8192) | Requires v4. Record 16 tells the window how many of its inputs the server has finished with. Today's window does not ask for it. |
+
+**Input acknowledgements.** A window that draws typed text early cannot tell from a frame that a
+program ignored a key: the screen may not have changed yet. With this feature, both sides count
+the `Key`, `Text` and `Paste` messages of a connection, starting at 1 on each connection. When the
+newest input that the server has finished with is 250 ms old, the client's next frame carries its
+count, a `u64`. Newer input starts the 250 ms again, so steady typing sends no extra frames, and a
+pause sends at most one. The count covers input that a pane, an overlay or a key layer took, and
+input that the server refused. The frame with the count already has the cells of everything the
+program answered until then, or an earlier frame had them. A window whose frames were withheld
+gets the newest count with its repaint. A program that answers after more than 250 ms draws after
+its count. The reader fails a frame with a count it did not agree to.
 
 Inline (media bit 1) carries image bytes on the connection and works across a
 forward. Shared (bit 2) is an optional addition for Kitty RGBA on a proven local

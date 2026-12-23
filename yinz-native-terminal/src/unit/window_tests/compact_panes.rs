@@ -1683,3 +1683,27 @@ fn pane_titles_that_were_not_negotiated_end_the_session() {
         .apply_frame(&mut fixture.app.state, &frame);
     assert!(applied.is_err());
 }
+
+#[test]
+fn an_input_ack_needs_the_agreement_and_changes_no_cells() {
+    for negotiated in [false, true] {
+        let features = if negotiated { caps::INPUT_ACKS } else { 0 };
+        let mut fixture = Fixture::open(caps::PANE_GRIDS | features, TextScale::COMPACT);
+        let shown = |fixture: &Fixture| {
+            let screen = fixture.app.state.screen();
+            let cells = (0..6).flat_map(|row| (0..20).map(move |col| (row, col)));
+            cells
+                .map(|(row, col)| screen.cell(row, col).character())
+                .collect::<String>()
+        };
+        let before = shown(&fixture);
+        let mut builder = FrameBuilder::new(20, 6, fixture.seq + 1);
+        builder.push_input_ack(3);
+        let applied = fixture
+            .app
+            .selection
+            .apply_frame(&mut fixture.app.state, &builder.finish());
+        assert_eq!(applied.is_ok(), negotiated);
+        assert_eq!(shown(&fixture), before);
+    }
+}
