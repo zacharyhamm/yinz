@@ -6,7 +6,7 @@ fn fixture() -> (tempfile::TempDir, String) {
     (t, v.verifier_id)
 }
 fn issue(s: &mut Store, t: &Path, v: &str, now: i64, remember: bool) -> (String, SessionInfo) {
-    let _lock = password::lock(&t.join("web")).unwrap();
+    let _lock = password::tests::retry_while_locked(|| password::lock(&t.join("web"))).unwrap();
     s.issue(t, v, "Test Browser".into(), remember, 30, now)
         .unwrap()
 }

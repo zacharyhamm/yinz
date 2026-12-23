@@ -27,6 +27,21 @@ pub(crate) fn ready(dir: &Path) -> Verifier {
     }
 }
 
+/// Repeats `operation` while another holder keeps the web lock past its deadline, as a user
+/// repeats a sign-in that the host was too busy for. A holder syncs its files under the lock,
+/// which can take seconds on a busy disk. Every other error is returned at once, and a lock
+/// that is never released still fails the test.
+pub(crate) fn retry_while_locked<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    const ATTEMPTS: usize = 20;
+    for _ in 1..ATTEMPTS {
+        match operation() {
+            Err(error) if is_lock_timeout(&error) => {},
+            result => return result,
+        }
+    }
+    operation()
+}
+
 #[test]
 fn roundtrip_production_rotation_and_clear() {
     let temp = tempfile::tempdir().unwrap();

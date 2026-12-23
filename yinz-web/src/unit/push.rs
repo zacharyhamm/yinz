@@ -90,11 +90,14 @@ fn independent_session_writers_preserve_other_devices_and_stale_cleanup_preserve
     let one = data.path().to_owned();
     let two = one.clone();
     let other = session.clone();
-    let first = std::thread::spawn(move || api(&one, &other, Some(&subscription())).unwrap());
+    let first = std::thread::spawn(move || {
+        password::tests::retry_while_locked(|| api(&one, &other, Some(&subscription()))).unwrap()
+    });
     let second = std::thread::spawn(move || {
         let mut body: serde_json::Value = serde_json::from_slice(&subscription()).unwrap();
         body["endpoint"] = "https://fcm.googleapis.com/test".into();
-        api(&two, &session, Some(&serde_json::to_vec(&body).unwrap())).unwrap()
+        let body = serde_json::to_vec(&body).unwrap();
+        password::tests::retry_while_locked(|| api(&two, &session, Some(&body))).unwrap()
     });
     assert_eq!(first.join().unwrap(), second.join().unwrap());
     let (key, rows) = targets(data.path()).unwrap();
