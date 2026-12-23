@@ -1495,6 +1495,9 @@ fn watcher_signal_quit_preserves_the_live_session_and_recovery_state() {
     session.remote_layout();
     session.remote_endpoint(true);
     session.wait_for_panes(false);
+    // The frame of terminal pane 0. The id stays; the title after it is "Pane #1" only until the
+    // server's poll finds the shell and then "sh", which a client that attaches late sees first.
+    const PANE_FRAME: &str = "[0] ";
     // Watchers mirror an attached client's screen; keep one attached throughout.
     let active_stream = yinz_ipc::consts::ipc_connect(&session.socket()).unwrap();
     active_stream
@@ -1516,7 +1519,7 @@ fn watcher_signal_quit_preserves_the_live_session_and_recovery_state() {
     loop {
         match active_receiver.recv_server_msg() {
             IpcRecv::Msg(ServerToClientMsg::Render { content }, _)
-                if content.contains("Pane #1") =>
+                if content.contains(PANE_FRAME) =>
             {
                 break
             },
@@ -1550,7 +1553,7 @@ fn watcher_signal_quit_preserves_the_live_session_and_recovery_state() {
                 _,
             ) => signal_quit = supported,
             IpcRecv::Msg(ServerToClientMsg::Render { content }, _)
-                if content.contains("Pane #1") =>
+                if content.contains(PANE_FRAME) =>
             {
                 break
             },
