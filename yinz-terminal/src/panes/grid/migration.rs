@@ -176,8 +176,8 @@ struct RowState {
     // Older servers ignore these and send rows without them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continues_url: Option<bool>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    is_cut: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    printed_width: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     goes_on: bool,
     bg_color: Option<AnsiCode>,
@@ -225,7 +225,7 @@ impl RowState {
             columns: character_runs(&row.columns),
             canonical: row.is_canonical,
             continues_url: row.continues_url,
-            is_cut: row.is_cut,
+            printed_width: row.printed_width,
             goes_on: row.edge == row::RowEdge::GoesOn,
             bg_color: row.bg_color,
             markers: row.osc133_markers.clone(),
@@ -266,7 +266,7 @@ impl RowState {
         row.columns = columns;
         row.is_canonical = self.canonical;
         row.continues_url = self.continues_url;
-        row.is_cut = self.is_cut;
+        row.printed_width = self.printed_width;
         if self.goes_on {
             row.edge = row::RowEdge::GoesOn;
         }
@@ -654,7 +654,6 @@ impl Grid {
         self.xtgettcap_bytes = state.xtgettcap_bytes;
         self.lines_above = lines_above;
         self.viewport = viewport;
-        self.has_cut_rows = self.viewport.iter().any(|row| row.is_cut);
         self.lines_below = lines_below;
         self.alternate_screen_state = alternate;
         self.changed_colors = changed_colors;

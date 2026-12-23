@@ -541,6 +541,19 @@ fn snapshots_keep_where_lines_of_the_alternate_screen_end() {
         .unwrap();
     vte::Parser::new().advance(&mut replacement, b"\r\x1b[Knext\r\n:\x1b[K");
     assert_eq!(shown_uris(&mut replacement), linked(&whole, &whole));
+
+    // A narrower pane hides the end of the first row until it is wide enough again.
+    let mut original = grid(format!("\x1b[?1049h{url}next").as_bytes());
+    original.change_size(height, width - 3);
+    let mut replacement = grid(b"");
+    replacement
+        .restore_migration_state(original.migration_state().unwrap())
+        .unwrap();
+    assert!(shown_uris(&mut replacement)
+        .iter()
+        .all(|(_, uri)| *uri == url[..width - 3]));
+    replacement.change_size(height, width);
+    assert_eq!(shown_uris(&mut replacement), linked(&whole, &whole));
 }
 
 #[test]

@@ -419,6 +419,95 @@ fn less_row_below(text: &str, ends_line: bool) -> String {
 }
 
 #[test]
+fn a_wrapped_url_stays_one_link_when_less_searches() {
+    let first = "https://a.com/end";
+    let width = first.len();
+    let whole = format!("{first}/more");
+    let joined = [link(first, &whole), link("/more", &whole)];
+    let page = format!("\x1b[?1049h{first} \x08/more\r\nNext\r\n:\x1b[K");
+    // less prints the rows of the page over themselves, with the matches highlighted.
+    let repaint = format!(
+        "\r\x1b[K\x1b[1;1H{first} \x08\x1b[2;1H/more\r\n\x1b[3;1H\x1b[7mNext\x1b[27m\r\n\x1b[4;1H\r\x1b[K:\x1b[K"
+    );
+    let steps = [page.as_str(), &repaint, &repaint];
+    for shown in 1..=steps.len() {
+        assert_eq!(links_after(4, width, &steps[..shown]), joined, "{shown}");
+    }
+    // A match in the second row changes how it is printed, not where it belongs.
+    let repaint =
+        format!("\r\x1b[K\x1b[1;1H{first} \x08\x1b[2;1H/\x1b[7mmore\x1b[27m\r\n\x1b[4;1H:");
+    assert_eq!(links_after(4, width, &[&page, &repaint]), joined);
+    // The next row is still a line of its own if the program did not make the terminal wrap.
+    let repaint = format!("\x1b[1;1H{first}\r\n\x1b[2;1HNext\x1b[K");
+    assert_eq!(
+        links_after(4, width, &[&page, &repaint]),
+        [link(first, first)]
+    );
+}
+
+#[test]
+fn a_prompt_below_a_wrapped_row_is_not_part_of_its_url() {
+    let first = "https://a.com/end";
+    let width = first.len();
+    let whole = format!("{first}/more");
+    let prompt = "\x1b[7ma.txt 16%\x1b[27m\x1b[K";
+    let more = less_row_below("/more", true);
+    let next = less_row_below("Next", true);
+    for screen in ["", "\x1b[?1049h"] {
+        let open = format!("{screen}1\r\n2\r\n{first} \x08{prompt}");
+        let page = format!("{screen}1\r\n2\r\n3\r\n{prompt}");
+        let scroll = format!("\r\x1b[K{first} \x08{prompt}");
+        for steps in [vec![open.as_str()], vec![page.as_str(), &scroll]] {
+            let after = |keys: &[&str]| {
+                let steps: Vec<_> = steps.iter().chain(keys).copied().collect();
+                links_after(4, width, &steps)
+            };
+            assert_eq!(after(&[]), [link(first, first)], "{steps:?}");
+            // The rest of the URL takes the place of the prompt and scrolls up.
+            let joined = [link(first, &whole), link("/more", &whole)];
+            assert_eq!(after(&[&more]), joined, "{steps:?}");
+            assert_eq!(after(&[&more, &next]), joined, "{steps:?}");
+            // The row in the middle fills the pane and has the prompt below it as well.
+            let middle = "/a/b/c/d/e/f/g/hi";
+            let part = format!("{first}{middle}");
+            let row = format!("\r\x1b[K{middle} \x08{prompt}");
+            assert_eq!(
+                after(&[&row]),
+                [link(first, &part), link(middle, &part)],
+                "{steps:?}"
+            );
+            let whole = format!("{part}/more");
+            assert_eq!(
+                after(&[&row, &more]),
+                [
+                    link(first, &whole),
+                    link(middle, &whole),
+                    link("/more", &whole)
+                ],
+                "{steps:?}"
+            );
+        }
+        // Several rows printed for one key scroll up before the prompt comes.
+        let page = format!("{page}\r\x1b[K{first} \x08/more\r\n{prompt}");
+        assert_eq!(
+            links_after(4, width, &[&page]),
+            [link(first, &whole), link("/more", &whole)]
+        );
+    }
+    // less draws its prompt again after it repainted the row above for a search.
+    let page = format!("\x1b[?1049h1\r\n2\r\n{first} \x08{prompt}");
+    let search = format!("\r\x1b[K\x1b[3;1H{first} \x08\x1b[4;1H{prompt}");
+    assert_eq!(
+        links_after(4, width, &[&page, &search]),
+        [link(first, first)]
+    );
+    assert_eq!(
+        links_after(4, width, &[&page, &search, &more]),
+        [link(first, &whole), link("/more", &whole)]
+    );
+}
+
+#[test]
 fn a_wrapped_url_stays_one_link_when_less_scrolls_on_to_its_next_row() {
     let first = "https://a.com/end";
     let width = first.len();
@@ -755,24 +844,53 @@ fn text_beyond_the_edge_of_a_narrower_pane_is_not_linked() {
 #[test]
 fn a_row_cut_by_a_narrower_pane_does_not_go_on_in_the_next_one() {
     let url = "https://a.com/foobar";
-    for (cols, text) in [
-        (40, format!("{url}\x1b[2;1Hnext line")),
-        // A wrap at the old edge.
-        (20, format!("{url}/next")),
+    let whole = format!("{url}/next");
+    let joined = vec![link(url, &whole), link("/next", &whole)];
+    let cut = &url[..17];
+    for (cols, text, shown) in [
+        (40, format!("{url}\x1b[2;1Hnext line"), vec![link(url, url)]),
+        // A wrap at the old edge, by the terminal or by the program.
+        (20, whole.clone(), joined.clone()),
+        (20, format!("{url}\x1b[2;1H/next"), joined.clone()),
+        (20, format!("{url} \x08/next"), joined),
     ] {
         let text = format!("\x1b[?1049h{text}");
         let mut grid = create_grid_with_size_and_raw(4, cols, text.as_bytes());
-        shown_links(&mut grid);
+        assert_eq!(shown_links(&mut grid), shown, "{text:?}");
         grid.change_size(4, 17);
-        let cut = &url[..17];
         assert_eq!(shown_links(&mut grid), [link(cut, cut)], "{text:?}");
-        // The rows show their whole text again.
-        grid.change_size(4, cols);
-        let whole: String = shown_links(&mut grid)
-            .into_iter()
-            .map(|(text, _)| text)
-            .collect();
-        assert!(whole.starts_with(url), "{whole}");
+        // The rows show their whole text again, and the program printed nothing.
+        for wider in [cols, cols + 4] {
+            grid.change_size(4, wider);
+            assert_eq!(shown_links(&mut grid), shown, "{text:?} at {wider}");
+        }
+    }
+}
+
+#[test]
+fn a_size_set_again_does_not_cut_rows_printed_at_the_edge() {
+    let url = "https://a.com/foobar";
+    let whole = format!("{url}/next");
+    let joined = [link(url, &whole), link("/next", &whole)];
+    let letters = "abcdefghijklmnopqrstuvwxyzabcdefghijklmn";
+    for next in ["", "\x1b[2;1H", " \x08"] {
+        let full = format!("\x1b[?1049h{letters}\x1b[2;1H{letters}");
+        let mut grid = create_grid_with_size_and_raw(4, 40, full.as_bytes());
+        grid.change_size(4, 20);
+        feed_bytes(&mut grid, format!("\x1b[1;1H{url}{next}/next ").as_bytes());
+        let shown = shown_links(&mut grid);
+        assert_eq!(shown, joined, "{next:?}");
+        // The layout applies the size of every pane when a neighbor is split.
+        grid.force_change_size(4, 20);
+        assert_eq!(shown_links(&mut grid), joined, "{next:?}");
+        // The cells that the narrower pane hid are not what the program printed there.
+        grid.change_size(4, 40);
+        assert!(
+            shown_links(&mut grid)
+                .iter()
+                .all(|(_, uri)| !uri.contains("/next")),
+            "{next:?}"
+        );
     }
 }
 
@@ -1015,6 +1133,7 @@ fn incremental_renders_link_the_text_on_screen(tc: hegel::TestCase) {
             "\x1b[2@",
             "\x1b[X",
             "\x1bM",
+            " \x08",
             "\x1b[2;3r",
             "\x1b[r",
             "\x1b]8;;https://set.example\x1b\\set\x1b]8;;\x1b\\",

@@ -1152,7 +1152,9 @@ A URL on several rows is one link if the terminal wrapped it. It is also one lin
 if a full-screen program broke it at the pane's right edge, moved the cursor
 straight to the start of the next row and printed the rest there. `less` prints
 the rows of a line from the last to the first when it scrolls back, and can print
-the next row over its prompt when it scrolls on. These rows are joined as well.
+the next row over its prompt when it scrolls on. On the alternate screen, which
+`less` uses unless an option such as `-X` turns it off, these rows are joined as
+well. If only the first rows of a URL fit above the prompt, the link ends with them.
 When other programs scroll back and print a row above another, the two rows stay
 separate. Other text printed later at the start of a joined row begins a new line,
 and so does text that follows a line feed at the edge.
@@ -1161,7 +1163,14 @@ When a program breaks a URL in any other way, such as on the main screen, inside
 margin or panel, or with a line feed, only its first row is linked, and that link
 opens an incomplete URL. The same happens when an editor prints only the second row
 of a wrapped URL and its first character changed, because that looks like a new
-line. Copy the whole URL instead, or have the editor draw the screen again.
+line. It also happens when `less` scrolls back on the main screen, as with
+`less -FRX`, the options Git gives `less` by default. Copy the whole URL instead, or
+have the program draw the screen again.
+
+A link can also be too long. `nano` and other curses programs print a line that is
+exactly as wide as the pane in the same way as a URL that they broke there. If such a
+line ends with a URL, the word at the start of the next line becomes a part of the
+link. Copy the URL without that word instead.
 
 The copy shortcut copies that local selection to the regular
 clipboard. A pane's OSC 52 write keeps its selection: `p` writes PRIMARY and any

@@ -13,8 +13,8 @@ use std::fmt::Formatter;
 use std::rc::Rc;
 use std::str;
 
-/// What a program on the alternate screen did after it printed a row up to its right edge. Unlike
-/// `continues_url`, this stays while the prompt of a pager is below the row in place of the rest.
+/// What a program did after it printed a row up to its right edge. Unlike `continues_url`, this
+/// stays while the prompt of a pager is below the row in place of the rest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum RowEdge {
     #[default]
@@ -37,9 +37,9 @@ pub struct Row {
     /// this one and printed there, or if the `edge` of that row tells so. It does not if only one
     /// of the two rows was moved since.
     pub(super) continues_url: Option<bool>,
-    /// The pane became narrower than the row, and the text now at its right edge has not been
-    /// printed since. The next row does not go on where that text is cut.
-    pub(super) is_cut: bool,
+    /// How wide the row was when a program on the alternate screen last printed it up to the
+    /// pane's right edge or made the terminal wrap it. The next row goes on from there only.
+    pub(super) printed_width: Option<usize>,
     pub(super) edge: RowEdge,
     pub(super) width: Option<usize>,
     /// Whether every character in the row occupies exactly one cell. When it does, a cell's
@@ -96,7 +96,7 @@ impl Row {
             columns: VecDeque::new(),
             is_canonical: false,
             continues_url: None,
-            is_cut: false,
+            printed_width: None,
             edge: RowEdge::Unknown,
             width: None,
             all_single_width: None,
@@ -112,7 +112,7 @@ impl Row {
             columns,
             is_canonical: false,
             continues_url: None,
-            is_cut: false,
+            printed_width: None,
             edge: RowEdge::Unknown,
             width: None,
             all_single_width: None,
@@ -275,6 +275,15 @@ impl Row {
             shown = (shown.0 + 1, shown.1 + cell.width());
         }
         shown
+    }
+    /// Whether the text at the right edge of a pane `columns` wide is not where the program left
+    /// the row, because the pane has another width since.
+    pub(super) fn is_cut_within(&self, columns: usize) -> bool {
+        let (cells, width) = self.cells_within(columns);
+        let hides_cells = cells < self.columns.len();
+        self.printed_width.map_or(hides_cells, |printed| {
+            width > printed || (hides_cells && width < printed)
+        })
     }
     pub fn excess_width(&self) -> usize {
         let mut acc = 0;

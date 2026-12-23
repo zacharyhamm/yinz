@@ -150,11 +150,11 @@ impl Grid {
     /// Whether the viewport row `y` continues the text of the row above it.
     fn url_may_continue_into(&self, y: usize) -> bool {
         let (above, row) = (&self.viewport[y - 1], &self.viewport[y]);
-        if above.is_cut || row.continues_url == Some(false) {
+        if row.continues_url == Some(false) {
             return false;
         }
         if !row.is_canonical {
-            return true;
+            return !above.is_cut_within(self.width);
         }
         // Full-screen applications also wrap text themselves. Two rows that are full only show
         // that they belong together by how they were printed.
@@ -164,7 +164,7 @@ impl Grid {
             return false;
         }
         let (cells, width) = above.cells_within(self.width);
-        width >= self.width
+        above.printed_width == Some(width)
             && is_url_cell(
                 cells
                     .checked_sub(1)

@@ -55,6 +55,7 @@ impl Perform for Grid {
             },
             8 => {
                 // backspace
+                self.wrapping_space_taken_back();
                 self.move_cursor_back(1);
             },
             9 => {

@@ -723,8 +723,9 @@ enum PromptRow {
     /// A carriage return came next. Right after `Positioned` it moves nothing, but less sends it.
     /// curses leaves out what does not move the cursor.
     Returned { after_positioned: bool },
-    /// The row was then erased. Text may have been printed in it since.
-    Erased,
+    /// The row was then erased, or less made the terminal wrap into it with a space that it took
+    /// back. Text may have been printed in it since.
+    Blank,
 }
 
 /// less prints this line where it leaves out text, not as a part of the line above.
@@ -877,8 +878,6 @@ pub struct Grid {
     /// its start since, without another movement.
     is_filling_reversed_row: bool,
     prompt_row: PromptRow,
-    /// Whether a row of the viewport may have `is_cut` set.
-    has_cut_rows: bool,
     ring_bell: bool,
     scrollback_buffer_lines: usize,
     mouse_mode: MouseMode,
@@ -1291,7 +1290,6 @@ impl Grid {
             returned_from_edge_of: None,
             is_filling_reversed_row: false,
             prompt_row: PromptRow::Other,
-            has_cut_rows: false,
             ring_bell: false,
             scrollback_buffer_lines: 0,
             mouse_mode: MouseMode::default(),
@@ -1828,10 +1826,6 @@ impl Grid {
             // is in control now...
             self.height = new_rows;
             self.width = new_columns;
-            for row in &mut self.viewport {
-                row.is_cut |= row.width_cached() > new_columns;
-                self.has_cut_rows |= row.is_cut;
-            }
             self.set_scroll_region_to_viewport_size();
             self.output_buffer.update_all_lines();
             return;
@@ -2067,8 +2061,6 @@ impl Grid {
         self.is_scrolled = false;
         self.viewport.truncate(new_rows);
         for row in &mut self.viewport {
-            row.is_cut |= row.width_cached() > new_columns;
-            self.has_cut_rows |= row.is_cut;
             row.crop_columns(new_columns);
             row.is_canonical = true;
         }
@@ -2934,7 +2926,7 @@ impl Grid {
     }
     pub fn move_cursor_to_beginning_of_line(&mut self) {
         self.is_filling_reversed_row = false;
-        if self.cursor.y + 1 == self.height && self.prompt_row != PromptRow::Erased {
+        if self.cursor.y + 1 == self.height && self.prompt_row != PromptRow::Blank {
             self.prompt_row = PromptRow::Returned {
                 after_positioned: self.prompt_row == PromptRow::Positioned && self.cursor.x == 0,
             };
@@ -3028,7 +3020,7 @@ impl Grid {
         let PromptRow::Returned { after_positioned } = self.prompt_row else {
             return;
         };
-        self.prompt_row = PromptRow::Erased;
+        self.prompt_row = PromptRow::Blank;
         if !after_positioned {
             return;
         }
@@ -3045,12 +3037,35 @@ impl Grid {
             }
         }
     }
+    /// A backspace is about to move the cursor. less makes the terminal wrap a line that goes on
+    /// with a space that it takes back. In the last row its prompt can come next, so the text
+    /// there belongs to the line only once [`Grid::join_text_printed_over_prompt`] tells so.
+    fn wrapping_space_taken_back(&mut self) {
+        let y = self.cursor.y;
+        if self.row_entry != RowEntry::Wrapped
+            || self.cursor.x != 1
+            || y + 1 != self.height
+            || self.scroll_region != (0, y)
+        {
+            return;
+        }
+        if let Some(row) = self.viewport.get_mut(y)
+            && row
+                .columns
+                .front()
+                .is_some_and(|cell| cell.character == ' ')
+        {
+            row.continues_url = Some(false);
+            self.prompt_row = PromptRow::Blank;
+            self.output_buffer.update_line(y);
+        }
+    }
     /// The cursor leaves its row for the next one. If a pager printed text there in place of its
     /// prompt, that is the rest of the line above, unless that line had ended. The prompt itself
     /// never scrolls up, so before this the text could have been another prompt.
     fn join_text_printed_over_prompt(&mut self) {
         let y = self.cursor.y;
-        if self.prompt_row != PromptRow::Erased
+        if self.prompt_row != PromptRow::Blank
             || self.scroll_region != (0, self.height.saturating_sub(1))
             || y == 0
             || y + 1 != self.height
@@ -3071,7 +3086,8 @@ impl Grid {
         {
             self.start_line_at(y);
         } else {
-            row.continues_url = Some(true);
+            // On the primary screen only a wrap by the terminal joins rows.
+            row.continues_url = self.alternate_screen_state.is_some().then_some(true);
             self.output_buffer.update_line(y);
         }
     }
@@ -3187,23 +3203,17 @@ impl Grid {
         }
         self.move_cursor_forward_until_edge(character_width);
         if self.cursor.x >= self.width {
-            if self.alternate_screen_state.is_some()
-                && let Some(row) = self.viewport.get_mut(self.cursor.y)
-            {
-                row.edge = RowEdge::Unknown;
-            }
-            if self.has_cut_rows {
-                self.edge_printed();
-            }
+            self.set_row_edge(RowEdge::Unknown);
         }
     }
-    /// The text at the right edge of the cursor's row is what the program put there.
-    #[cold]
-    fn edge_printed(&mut self) {
+    /// The program printed the cursor's row up to the cursor, which is at the right edge.
+    fn set_row_edge(&mut self, edge: RowEdge) {
+        let is_alternate = self.alternate_screen_state.is_some();
         if let Some(row) = self.viewport.get_mut(self.cursor.y) {
-            row.is_cut = false;
+            row.edge = edge;
+            // The primary screen wraps its rows again when the width changes.
+            row.printed_width = is_alternate.then_some(self.cursor.x);
         }
-        self.has_cut_rows = self.viewport.iter().any(|row| row.is_cut);
     }
     /// A zero-width code point belongs to the cell before it rather than to a cell of its own.
     ///
@@ -3299,7 +3309,7 @@ impl Grid {
         for row in self.viewport.range_mut(
             first_row.min(rows)..last_row.saturating_add(1).clamp(first_row.min(rows), rows),
         ) {
-            row.is_cut = false;
+            row.printed_width = None;
             row.edge = RowEdge::Unknown;
         }
         let start = first_row.saturating_add(1);
@@ -3440,12 +3450,8 @@ impl Grid {
         self.output_buffer.update_all_lines();
     }
     fn line_wrap(&mut self) {
-        if self.alternate_screen_state.is_some() {
-            self.join_text_printed_over_prompt();
-            if let Some(row) = self.viewport.get_mut(self.cursor.y) {
-                row.edge = RowEdge::GoesOn;
-            }
-        }
+        self.join_text_printed_over_prompt();
+        self.set_row_edge(RowEdge::GoesOn);
         self.cursor.x = 0;
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
         if self.cursor.y == scroll_region_bottom {
@@ -3549,8 +3555,11 @@ impl Grid {
                 line_feed: false,
                 repainting: false,
             },
-            // vim makes the terminal wrap with one character, which it then prints over.
-            (0, y) if from == (1, y) && self.row_entry == RowEntry::Wrapped => RowEntry::Wrapped,
+            // vim makes the terminal wrap with one character, which it then prints over. less takes
+            // it back first when it repaints the rows of a search result.
+            (0, y) if from.0 <= 1 && from.1 == y && self.row_entry == RowEntry::Wrapped => {
+                RowEntry::Wrapped
+            },
             _ => RowEntry::Positioned,
         });
         if self.cursor.x == 0 && self.cursor.y + 1 == self.height {
