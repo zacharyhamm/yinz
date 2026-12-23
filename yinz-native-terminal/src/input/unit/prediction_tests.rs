@@ -995,6 +995,69 @@ fn a_letter_at_the_left_edge_does_not_stand_in_for_a_missing_one() {
     window.draws_nothing();
 }
 
+/// The same with several repeated letters on their way. Only longer texts than the row fit, and
+/// they must not be chosen either: `b` would be drawn, or an `a` covered, too early.
+#[test]
+fn letters_at_the_left_edge_do_not_stand_in_for_several_missing_ones() {
+    let deletion = [BareKey::Char('a'), BareKey::Char('a'), BareKey::Backspace];
+    let letters = [BareKey::Char('a'), BareKey::Char('a'), BareKey::Char('b')];
+    let more_letters = [
+        BareKey::Char('a'),
+        BareKey::Char('a'),
+        BareKey::Char('a'),
+        BareKey::Char('b'),
+    ];
+    for keys in [&deletion[..], &letters, &more_letters] {
+        for handled in 4..=3 + keys.len() as u64 {
+            let mut window = Window::at(40, "");
+            window.press('a');
+            window.line("a", Some(1));
+            window.key(BareKey::End);
+            window.press('a');
+            window.line("aa", Some(3));
+            for key in keys {
+                window.key(*key);
+            }
+            for _ in 0..2 {
+                window.line("aa", Some(handled));
+                window.draws_nothing();
+            }
+        }
+    }
+}
+
+/// The final text is longer than the row by more than one letter. Its last two look like the
+/// first two on the row, and the Backspace must not cover the second.
+#[test]
+fn a_joined_word_much_longer_than_its_row_is_not_matched_at_the_left_edge() {
+    let mut window = Window::at(40, "");
+    window.press('a');
+    window.line("a", Some(1));
+    window.key(BareKey::End);
+    window.type_text("ab");
+    window.line("aa", Some(3));
+    window.draws(0, "b");
+    window.type_text("aa");
+    window.line("aa", Some(4));
+    window.draws_nothing();
+    window.erase(1);
+    window.draws_nothing();
+}
+
+/// Without a letter that could stand in for another, the column still tells what has arrived.
+#[test]
+fn text_joined_at_the_left_edge_is_drawn_when_only_one_text_fits() {
+    let mut window = Window::at(40, "");
+    window.press('a');
+    window.line("a", Some(1));
+    window.key(BareKey::End);
+    window.type_text("bcd");
+    window.line("ab", Some(3));
+    window.draws(0, "cd");
+    window.line("abc", Some(4));
+    window.draws(0, "d");
+}
+
 /// The program can print a character from before the break again, so the same one after it causes
 /// doubt until the text differs.
 #[test]

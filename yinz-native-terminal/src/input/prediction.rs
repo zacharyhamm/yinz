@@ -495,6 +495,10 @@ impl Predictor {
         // A text of blanks alone fits the column rule. The blanks can also be an indent, with
         // the typed spaces swallowed, so this selects nothing but makes a wrap doubtful.
         let mut blanks_fit = false;
+        // Texts whose first word would continue at the left edge. Where that word starts is
+        // unknown, so a letter from before the text can stand in for a missing one. They select
+        // nothing, but make every other text doubtful.
+        let mut by_unknown_start = Best::default();
         // Texts that lack handled edits. The count can come before the echo, and `e` at the
         // left edge can end both `sle` and `slee`, so they still make a wrap doubtful.
         let mut outdated_wrap = Best::default();
@@ -507,8 +511,8 @@ impl Predictor {
                 edit.change.apply(&mut text);
             }
             if !edits.contains(&count) {
-                if let Some(length) = view.fits_wrap(&text, self.joined, false) {
-                    outdated_wrap.offer(length, &text, count);
+                if let Some(wrap) = view.fits_wrap(&text, self.joined, false) {
+                    outdated_wrap.offer(wrap.length, &text, count);
                 }
                 continue;
             }
@@ -525,8 +529,13 @@ impl Predictor {
             if let Some(length) = column {
                 by_column.offer(length, &text, count);
             }
-            if let Some(length) = wrap {
-                by_wrap.offer(length, &text, count);
+            if let Some(wrap) = &wrap {
+                let best = if wrap.start_unknown {
+                    &mut by_unknown_start
+                } else {
+                    &mut by_wrap
+                };
+                best.offer(wrap.length, &text, count);
             }
             if self.joined && view.standing(&text) == text.len() {
                 by_joined_word.offer(text.len(), &text, count);
@@ -548,21 +557,29 @@ impl Predictor {
             return Found::Unclear;
         }
         if let Some(column) = by_column.state {
-            let other = [by_wrap, by_joined_word].iter().any(|best| {
-                best.tied
-                    || best
-                        .state
-                        .as_ref()
-                        .is_some_and(|wrapped| wrapped.text != column.text)
-            });
+            let other = [by_wrap, by_unknown_start, by_joined_word]
+                .iter()
+                .any(|best| {
+                    best.tied
+                        || best
+                            .state
+                            .as_ref()
+                            .is_some_and(|wrapped| wrapped.text != column.text)
+                });
             return if other && (reached_margin || view.opens_row(&column.text)) {
                 Found::Unclear
             } else {
                 column.at(view.column)
             };
         }
+        let unknown_start = by_unknown_start.state.is_some();
+        if blanks_fit && (unknown_start || by_wrap.state.is_some()) {
+            return Found::BlanksOrWrap;
+        }
+        if unknown_start {
+            return Found::Unclear;
+        }
         match by_wrap.state {
-            Some(_) if blanks_fit => Found::BlanksOrWrap,
             Some(_) if by_wrap.tied => Found::Unclear,
             Some(wrapped)
                 if outdated_wrap.state.as_ref().is_some_and(|old| {
@@ -742,10 +759,12 @@ impl View {
     /// cursor, or as much of it as fits back to the left edge. Returns that length.
     ///
     /// With `joined`, `text` begins right behind other text, so its first word is longer than
-    /// what was typed.
+    /// what was typed. Only an indent shows that the program broke that word and that nothing
+    /// from before `text` stands on the row, so a fit without one has `start_unknown`.
+    ///
     /// `at_edge` is for a full row, where a false fit only hides. It also accepts a row filled
     /// by the spaces after the word, and a word whose start is no longer known.
-    fn fits_wrap(&self, text: &[char], joined: bool, at_edge: bool) -> Option<usize> {
+    fn fits_wrap(&self, text: &[char], joined: bool, at_edge: bool) -> Option<WrapFit> {
         let before_cursor = &self.cells[..self.column];
         // One more than fits is enough to know that a word does not fit.
         let limit = self.column + 1;
@@ -762,11 +781,14 @@ impl View {
         let length = blanks + word;
         let standing = self.standing(text);
         // The start of the first word is on the screen only if nothing stood before it.
-        let start_unknown = joined && length >= text.len() && !at_edge;
-        if word > 0 && standing >= length && !start_unknown {
+        let whole = joined && length >= text.len() && !at_edge;
+        if word > 0 && standing >= length && !whole {
             let start = self.column - length;
             if at_edge || self.starts_word(start) {
-                return Some(length);
+                return Some(WrapFit {
+                    length,
+                    start_unknown: false,
+                });
             }
         }
         let indent = before_cursor
@@ -775,12 +797,21 @@ impl View {
             .count();
         let part = self.column - indent;
         if part == 0 {
-            return (at_edge && self.column > 0 && standing >= self.column).then_some(self.column);
+            return (at_edge && self.column > 0 && standing >= self.column).then_some(WrapFit {
+                length: self.column,
+                start_unknown: false,
+            });
         }
-        // The whole text can also stand behind an indent, where a joined word broke. Without an
-        // indent, a letter from before the text can stand in for a missing one.
-        let continues = part < length || (start_unknown && part == length && indent > 0);
-        (continues && standing >= part).then_some(part)
+        // The whole text can also stand on this row, where a joined word broke.
+        let continues = part < length || (whole && part == length);
+        (continues && standing >= part).then(|| WrapFit {
+            length: part,
+            // `length` stops at `limit`, so it cannot tell whether a longer word is the first.
+            start_unknown: joined
+                && !at_edge
+                && indent == 0
+                && !text[..text.len() - blanks].contains(&' '),
+        })
     }
 
     /// Whether the text right of the old cursor moved along with the cursor.
@@ -806,6 +837,13 @@ impl View {
         let visible = run.min(moved.len());
         visible > 0 && !stayed && moved[..visible] == old[..visible]
     }
+}
+
+struct WrapFit {
+    /// How much of the text stands left of the cursor.
+    length: usize,
+    /// The row can begin with a letter from before the text, so the fit proves nothing.
+    start_unknown: bool,
 }
 
 enum Found {

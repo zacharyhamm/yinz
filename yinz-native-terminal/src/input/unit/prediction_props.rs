@@ -344,6 +344,42 @@ fn drawn_text_is_what_was_typed_next(tc: hegel::TestCase) {
     }
 }
 
+/// Two letters on a row without a prompt or an indent, so text from before a break often looks
+/// like the text after it. The server's count is never behind the echo. Every run begins right
+/// behind other letters, because Backspace removes none of the first ones.
+#[hegel::test(test_cases = 2000)]
+fn repeated_letters_joined_at_the_left_edge_are_never_drawn_too_early(tc: hegel::TestCase) {
+    let mut session = Session::new(40, Layout::Hard, Echo::Plain, "");
+    let first = draw_steps(&tc, 3);
+    for _ in 0..first {
+        session.key(BareKey::Char(
+            tc.draw(generators::sampled_from(vec!['a', 'b'])),
+        ));
+        session.finish();
+        session.frame();
+    }
+    session.key(BareKey::End);
+    let mut shown = session.visible_text();
+    for _ in 0..draw_steps(&tc, 30) {
+        // One key in eight ends the run without changing the text.
+        if tc.draw(generators::integers::<u8>().max_value(7)) == 7 {
+            session.key(BareKey::End);
+        } else {
+            let key = draw_key(&tc, "ab");
+            if key != BareKey::Backspace || session.typed().len() > first {
+                session.key(key);
+            }
+        }
+        check_drawn(&session, &shown);
+        session.advance(&tc);
+        session.handled = session.handled.max(session.echoed);
+        if tc.draw(generators::booleans()) && session.frame() {
+            shown = session.visible_text();
+        }
+        check_drawn(&session, &shown);
+    }
+}
+
 #[track_caller]
 fn check_drawn(session: &Session, shown: &[char]) {
     let Some(prediction) = session.predictor.prediction() else {
