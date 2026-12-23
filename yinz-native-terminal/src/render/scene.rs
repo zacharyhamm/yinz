@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use yinz_types::structured_render::{
-    GeometryRecord, TitleRow, WireCell, WireColor, ATTR_BOLD, ATTR_DIM, ATTR_GROUP_CONTINUE,
-    ATTR_HIDDEN, ATTR_ITALIC, ATTR_REVERSE, LINK_NONE, UNDERLINE_SHIFT, UNDERLINE_STRAIGHT,
+    GeometryRecord, TitleRow, WireCell, WireColor, ATTR_BOLD, ATTR_DIM, ATTR_FAST_BLINK,
+    ATTR_GROUP_CONTINUE, ATTR_HIDDEN, ATTR_ITALIC, ATTR_REVERSE, ATTR_SLOW_BLINK,
+    ATTR_THEME_BACKGROUND, LINK_NONE, UNDERLINE_DOTTED, UNDERLINE_NONE, UNDERLINE_SHIFT,
+    UNDERLINE_STRAIGHT,
 };
 
 use crate::emulation::color::{self, Contrast, Paints, Srgb};
@@ -13,7 +15,7 @@ use crate::emulation::kitty::Image;
 use crate::emulation::screen_buffer::{CursorShape, Occupancy, TermSize};
 use crate::emulation::selection::Selection;
 use crate::emulation::terminal::TerminalState;
-use crate::input::composition::Preedit;
+use crate::input::composition::{Preedit, PreeditStyle};
 use crate::input::links::LinkRun;
 use crate::render::atlas::{AtlasEntry, GlyphCache};
 use crate::render::cursor_trail::CursorSnapshot;
@@ -46,6 +48,15 @@ use margins::row_span;
 pub use margins::{band_rects, keep_below, padding_rects, title_lines, Margins};
 
 const OPAQUE: Srgb = [255, 255, 255];
+/// What predicted text takes from the text before it. `ATTR_HIDDEN` keeps concealed text concealed.
+const PREDICTED_ATTRS: u16 = ATTR_BOLD
+    | ATTR_DIM
+    | ATTR_ITALIC
+    | ATTR_REVERSE
+    | ATTR_HIDDEN
+    | ATTR_SLOW_BLINK
+    | ATTR_FAST_BLINK
+    | ATTR_THEME_BACKGROUND;
 const WHOLE_GRID: usize = usize::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -820,10 +831,27 @@ impl PreeditOverlay {
         if row >= size.rows || col >= size.cols {
             return None;
         }
-        let base = state.screen().cell(row, col);
+        let start = col.checked_sub(preedit.cover())?;
+        // The cell to look like, and the attributes of text and of a blank that covers a cell.
+        let (base, attrs, blank_attrs) = match preedit.style() {
+            PreeditStyle::Composition => {
+                let underline = UNDERLINE_STRAIGHT << UNDERLINE_SHIFT;
+                (state.screen().cell(row, col), underline, 0)
+            },
+            PreeditStyle::Predicted { underline } => {
+                let before = state.screen().cell(row, col.saturating_sub(1));
+                let attrs = before.attrs & PREDICTED_ATTRS;
+                let underline = if underline {
+                    UNDERLINE_DOTTED
+                } else {
+                    UNDERLINE_NONE
+                };
+                (before, attrs | underline << UNDERLINE_SHIFT, attrs)
+            },
+        };
         let mut cells: Vec<(WireCell, Occupancy, Option<Arc<str>>)> = Vec::new();
         for column in preedit.columns() {
-            if col + cells.len() + column.width > size.cols {
+            if start + cells.len() + column.width > size.cols {
                 break;
             }
             let continues = if column.continues {
@@ -834,7 +862,7 @@ impl PreeditOverlay {
             let head = WireCell {
                 ch: column.character() as u32,
                 underline_color: 0,
-                attrs: (UNDERLINE_STRAIGHT << UNDERLINE_SHIFT) | continues,
+                attrs: attrs | continues,
                 width: column.width as u8,
                 link: LINK_NONE,
                 ..base
@@ -862,15 +890,26 @@ impl PreeditOverlay {
                 cells.push((head, Occupancy::Single, cluster));
             }
         }
+        let blank = WireCell {
+            ch: ' ' as u32,
+            underline_color: 0,
+            attrs: blank_attrs,
+            width: 1,
+            link: LINK_NONE,
+            ..base
+        };
+        while cells.len() < preedit.cover() {
+            cells.push((blank, Occupancy::Single, None));
+        }
         if cells.is_empty() {
             return None;
         }
         let cursor = preedit
             .cursor_column()
-            .map(|offset| (col + offset).min(size.cols - 1));
+            .map(|offset| (start + offset).min(size.cols - 1));
         Some(Self {
             row,
-            start: col,
+            start,
             cells,
             cursor,
         })
@@ -1020,6 +1059,27 @@ impl<'a> RowContext<'a> {
             return;
         }
         self.state.screen().push_text_to(row, col, out);
+    }
+
+    /// A cell as drawn, before the cursor and the selection color it.
+    #[cfg(test)]
+    pub(crate) fn drawn_cell(&self, row: usize, col: usize) -> WireCell {
+        self.preedit
+            .as_ref()
+            .and_then(|overlay| overlay.at(row, col))
+            .map_or_else(|| self.state.screen().cell(row, col), |(cell, ..)| *cell)
+    }
+
+    /// The text of every row as drawn, with the text at the cursor over it.
+    #[cfg(any(test, feature = "attachment-test-support"))]
+    pub(crate) fn text_rows(&self) -> Vec<String> {
+        (0..self.size.rows)
+            .map(|row| {
+                let mut text = String::new();
+                (0..self.size.cols).for_each(|col| self.push_text_to(row, col, &mut text));
+                text
+            })
+            .collect()
     }
 
     fn selects(&self, row: usize, col: usize) -> bool {
@@ -1291,10 +1351,12 @@ fn collect_cells(context: &RowContext<'_>, row: usize, row_paints: &mut Vec<RowC
         let inverted_by_cursor =
             on_cursor && context.cursor_shape == CursorShape::Block && !context.cursor_hollow;
 
-        let blinked_out = context.phase == BlinkPhase::Off
-            && composed.is_none()
-            && state.blink_at(row, col).is_set()
-            && !on_cursor;
+        // Input-method text never blinks. Predicted text does if the text before it does.
+        let blinks = match composed {
+            Some((cell, ..)) => cell.has(ATTR_SLOW_BLINK | ATTR_FAST_BLINK),
+            None => state.blink_at(row, col).is_set(),
+        };
+        let blinked_out = context.phase == BlinkPhase::Off && blinks && !on_cursor;
         let mut paint = paint_of(cell, occupancy, paints, context.contrast);
         if blinked_out {
             paint.foreground = paint.background;

@@ -633,6 +633,37 @@ fn remote_transport_defaults_to_ssh_and_is_omitted_when_unset() {
 }
 
 #[test]
+fn predictive_echo_defaults_to_off_and_is_omitted_when_unset() {
+    let unset = TerminalConfig::default();
+    assert_eq!(unset.predictive_echo, None);
+    assert!(!unset.predictive_echo_enabled());
+    // An image that predates the setting refuses the key, so an unset one is not written.
+    let value = serde_json::to_value(&unset).unwrap();
+    assert!(value.get("predictive_echo").is_none());
+    assert_eq!(
+        serde_json::from_value::<TerminalConfig>(value).unwrap(),
+        unset
+    );
+    for enabled in [false, true] {
+        let config: TerminalConfig =
+            serde_json::from_value(serde_json::json!({"predictive_echo": enabled})).unwrap();
+        assert_eq!(config.predictive_echo, Some(enabled));
+        assert_eq!(config.predictive_echo_enabled(), enabled);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["predictive_echo"],
+            enabled
+        );
+    }
+    for bad in ["1", "0", "\"true\"", "[]", "{}"] {
+        assert!(
+            serde_json::from_str::<TerminalConfig>(&format!("{{\"predictive_echo\":{bad}}}"))
+                .is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn button_settings_are_left_out_when_unset() {
     let unset = serde_json::to_value(TerminalConfig::default()).unwrap();
     for name in [

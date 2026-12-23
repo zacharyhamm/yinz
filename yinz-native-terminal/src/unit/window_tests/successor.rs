@@ -558,7 +558,7 @@ fn native_successor_remote_promotes_over_its_forward_and_stays_remote() {
             ));
             assert!(app.updates.is_some() && app.recovery.is_some());
             assert_eq!(
-                session::Participation::of(&app.opening_handshake()),
+                session::Participation::of(&app.opening_handshake(&app.endpoint)),
                 session::Participation::Participant
             );
             let target = app.remote_target().unwrap().unwrap();
@@ -605,7 +605,7 @@ fn native_successor_remote_admission_failure_falls_back_to_the_recorded_host() {
             assert!(app.recovering(), "the fallback reconnects through recovery");
             assert!(app.updates.is_some());
             assert_eq!(
-                session::Participation::of(&app.opening_handshake()),
+                session::Participation::of(&app.opening_handshake(&app.endpoint)),
                 session::Participation::Participant,
                 "the fallback's reconnect is a participant"
             );

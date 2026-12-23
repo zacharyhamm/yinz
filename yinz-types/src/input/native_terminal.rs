@@ -224,6 +224,11 @@ pub struct TerminalConfig {
     /// image that predates the setting still reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_transport: Option<RemoteTransport>,
+    /// Draws typed text in native remote windows before the server answers, read on the
+    /// window's machine; unset means `false`, see [`TerminalConfig::predictive_echo_enabled`].
+    /// Skipped when unset for the same reason as `remote_transport`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predictive_echo: Option<bool>,
     /// How far a selected button stands out; unset means the opposite of `button_depth`, see
     /// [`TerminalConfig::pressed_button_relief`]. This and the settings below are skipped when
     /// unset for the same reason as `remote_transport`.
@@ -312,6 +317,11 @@ impl TerminalConfig {
     /// The effective remote transport; unset means [`RemoteTransport::Ssh`].
     pub fn remote_transport_or_default(&self) -> RemoteTransport {
         self.remote_transport.unwrap_or_default()
+    }
+
+    /// Whether remote windows draw typed text before its echo; unset means `false`.
+    pub fn predictive_echo_enabled(&self) -> bool {
+        self.predictive_echo.unwrap_or(false)
     }
 
     /// The effective blur request; unset means `false`.

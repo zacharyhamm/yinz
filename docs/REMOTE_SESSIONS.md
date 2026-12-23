@@ -569,6 +569,28 @@ cargo x remote-test --build
 cargo x remote-test --test -- --exact tests::native_pacing_ssh::sequential_ssh::typed_text_appears_while_an_image_loads
 ```
 
+Two tests type the same keys in a remote window with
+[`predictive_echo`](native-terminal.md#predictive-echo) on and off, one over SSH and one through the
+QUIC tunnel. With it on, every key after the first echoed one must be drawn before the session answers. Nothing may be
+drawn of a password typed at `read -s`, and the final screens and the input the program read must be equal.
+Because loss is random, the tests check only this order, and print the times:
+
+```sh
+cargo x remote-test --build
+cargo x remote-test --test -- --exact tests::native_terminal_remote_ssh::sequential_ssh::predicted_text_over_ssh
+cargo x remote-test --test -- --exact tests::native_terminal_remote_ssh::sequential_ssh::predicted_text_over_quic
+```
+
+One run on 2026-12-23, with 23 keys per row. The time is from the key press until the text is in the rows the
+window draws. The window had no display, so the time until the next display frame comes on top:
+
+| Transport | `predictive_echo` | Median | Range |
+|---|---|---|---|
+| SSH | `false` | 163 ms | 162 to 670 ms |
+| SSH | `true` | 0.2 ms | 0.1 to 0.3 ms |
+| QUIC | `false` | 182 ms | 180 to 349 ms |
+| QUIC | `true` | 0.2 ms | 0.1 to 0.2 ms |
+
 A test of the [QUIC relay](#quic-tunnel) starts one over SSH, connects the helper to it
 and exchanges 4 KiB payloads with a real session over one stream. It cuts the link until
 an SSH connection with Yinz's keepalive options has given up, about a minute, and brings

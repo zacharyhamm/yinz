@@ -228,6 +228,7 @@ terminal {
     middle_click_paste true
     clipboard_publisher false
     remote_transport "ssh"
+    predictive_echo false
 }
 ```
 
@@ -1448,6 +1449,41 @@ the session host's configuration file by hand and change another setting: the re
 replaces every unsaved session setting. An edit that changes only `initial_columns`,
 `initial_rows` or `plugin_runners` does not, so change some other setting, such as `theme`.
 
+### Predictive echo
+
+`predictive_echo true` draws the letters you type in a native remote window at once, before the host
+echoes them. Backspace is drawn at once too. The default is `false`. It works over
+SSH and QUIC. On links with a round trip above about 160 ms, the letters have a dotted underline until the
+host's echo replaces them. The session receives the same input either way, and selecting, copying and recording
+use only what the session has shown.
+
+The setting is read only on the machine the window runs on. It has no effect on a local session, on
+`yinz attach`, or on a window opened with `--record` or `--duration-secs`.
+
+Turning it off takes effect when an open window rereads its settings. Turning it on takes effect at the
+window's next connection: a reconnect, another session, or a new window. An open window rereads its settings
+when the session it shows reports a changed configuration file. For a remote window that is a file on the
+host, so editing only the local file does not reach an open window by itself.
+
+Typed text is drawn early only when all of these hold:
+
+- The link is slow: round trips above about 60 ms. Once shown, it continues until they fall to about 40 ms.
+- The program has echoed a letter that you typed since the last Enter or other key that is not text or
+  Backspace. The first letters on each line therefore appear at the speed of the link, and nothing is drawn
+  at a prompt that shows no letters or masks them.
+- The program shows its cursor.
+- The session runs a Yinz that reports handled input. If it does not, the client log says so once per
+  connection, and the window works as without the setting.
+
+One password case is not covered. After `ssh host` and Enter, the terminal still echoes until `ssh` turns that off
+to ask for a password. If you type the password before the prompt appears, its first letters can be echoed on
+the screen, as they are without this setting, and the letters after them can then be drawn too until the prompt arrives. Wait
+for the prompt before typing a password.
+
+A build without this setting refuses any explicit value, `false` included. If you only want the default, leave
+the line out. The value is refused in the same places as [`remote_transport`](#remote-transport), so take
+the same steps before you roll back to such a build or pin it.
+
 ### Clipboard publisher
 
 On Linux, a window's copies normally go through arboard, whose selection
@@ -1732,7 +1768,7 @@ images in its own medium.
 | Row shifts (16) | Move existing cells within the current grid. When a pane's whole viewport scrolls up (main or alternate screen), the writer moves the pane's rows and sends only the rows that changed. The repaint of a viewer that missed frames also moves rows; see [Full snapshots and incremental frames](#full-snapshots-and-incremental-frames). Other frames send ordinary rows instead for partial scroll regions, reverse scrolls, scrollback viewing, panes holding Sixel or Kitty images, a selection, search results, plugin highlights painted wherever they match (highlights shown only under the pointer, such as those of the default link plugin, resend just the hovered line), a command-output flash or a synchronized-output frame, and for recipients the moved rectangle does not fit or that see a floating pane, overlay pane, translucent layer, toast, context menu, command palette or permission modal over it. |
 | Scroll metadata (32) | Signed lines for a pane indexed in the preceding applicable geometry. Requires v3 or later and geometry. The writer reports how far each pane's view moved through its scrollback since the previous frame, only when that frame carried the same geometry, the frame neither clears nor repaints fully, and the pane's scrollback was not reset, resized or swapped in between. The reader accepts the records only under this agreement and resolves each index before animating (see `smooth_scrolling`); unresolved indices are skipped. |
 | Pane associations (64) | Requires v4 and geometry. Each association identifies a terminal and its supervisor by index in this frame’s geometry. Local graphical CLI windows offer this feature when opened without a duration limit or a recording. Missing or ambiguous associations leave the selection out of a capture. |
-| Input acknowledgements (8192) | Requires v4. Record 16 tells the window how many of its inputs the server has finished with. Today's window does not ask for it. |
+| Input acknowledgements (8192) | Requires v4. Record 16 tells the window how many of its inputs the server has finished with. Only a remote window with [`predictive_echo`](#predictive-echo) on asks for it. |
 
 **Input acknowledgements.** A window that draws typed text early cannot tell from a frame that a
 program ignored a key: the screen may not have changed yet. With this feature, both sides count

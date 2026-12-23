@@ -2054,9 +2054,9 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         macos_option_as_alt, cursor_blink, cursor_trail, cursor_unfocused_hollow,
         smooth_scrolling, scroll_animation_duration, button_depth, open_links,
         middle_click_paste,
-        clipboard_publisher, remote_transport, button_pressed_depth, button_edge, button_font,
-        button_font_weight, button_font_italic, button_font_size, title_font, title_font_weight,
-        title_font_italic, title_font_size,
+        clipboard_publisher, remote_transport, predictive_echo, button_pressed_depth, button_edge,
+        button_font, button_font_weight, button_font_italic, button_font_size, title_font,
+        title_font_weight, title_font_italic, title_font_size,
     });
     fields!(web: WebConfig {
         enabled, address, port, allow_non_loopback, plugin, allowed_hosts, allowed_origins,

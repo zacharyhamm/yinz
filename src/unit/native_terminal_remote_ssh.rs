@@ -5,8 +5,9 @@
 //!
 //! The Docker fixture is one far machine for every checkout on this host. These tests remove
 //! only the uniquely named sessions they create, and assume no concurrent remote-test run from
-//! another worktree. Graphical cases also need this host's display. The two outage tests on a slow
-//! link, `quic_window_*`, take the fixture themselves and also run through nextest.
+//! another worktree. Graphical cases also need this host's display. The tests on a slow link,
+//! `quic_window_*` and `predicted_text_over_*`, take the fixture themselves and also run through
+//! nextest.
 //!
 //! The `sequential_ssh` module name routes the tests to the root binary's remote suite.
 
@@ -281,11 +282,16 @@ exec {shim} "$@""#,
         /// Configure `transport` for the spawned binary and for in-process windows, whose
         /// options this returns. The configured environment leads the latter to the wrapper.
         fn configure(&self, transport: &str) -> yinz_cli::args::CliArgs {
+            self.configure_terminal(&format!("remote_transport {transport:?}"))
+        }
+
+        /// As [`Self::configure`], with `settings` as the contents of the `terminal` block.
+        fn configure_terminal(&self, settings: &str) -> yinz_cli::args::CliArgs {
             let config = self.root().join("config/config.kdl");
             std::fs::write(
                 &config,
                 format!(
-                    "env {{\n    PATH {:?}\n}}\nterminal {{\n    remote_transport {transport:?}\n}}\n",
+                    "env {{\n    PATH {:?}\n}}\nterminal {{\n    {settings}\n}}\n",
                     self.path_env()
                 ),
             )
@@ -1153,9 +1159,20 @@ while True:
         name: &str,
         transport: &str,
     ) -> yinz_native_terminal::ForwardedWindow {
-        let deadline = Instant::now() + TIMEOUT;
+        let settings = format!("remote_transport {transport:?}");
+        configured_window(local, name, &settings, Instant::now() + TIMEOUT)
+    }
+
+    /// As [`recovering_window`], with `settings` in the `terminal` block and a deadline.
+    fn configured_window(
+        local: &Local,
+        name: &str,
+        settings: &str,
+        deadline: Instant,
+    ) -> yinz_native_terminal::ForwardedWindow {
         loop {
-            match open_recovering_window(local, name, transport) {
+            let limit = deadline.saturating_duration_since(Instant::now());
+            match open_recovering_window(local, name, settings, limit.min(TIMEOUT)) {
                 Ok(window) => return window,
                 Err(error)
                     if missed_session(&format!("{error:#}")) && Instant::now() < deadline =>
@@ -1170,10 +1187,11 @@ while True:
     fn open_recovering_window(
         local: &Local,
         name: &str,
-        transport: &str,
+        settings: &str,
+        limit: Duration,
     ) -> anyhow::Result<yinz_native_terminal::ForwardedWindow> {
         use std::sync::{Arc, OnceLock};
-        let opts = local.configure(transport);
+        let opts = local.configure_terminal(settings);
         let paths = local.paths();
         let settings = Arc::new(OnceLock::new());
         let reattach =
@@ -1203,7 +1221,7 @@ while True:
                 Ok(prepared)
             }),
             Some(reattach),
-            TIMEOUT,
+            limit,
         )
     }
 
@@ -1956,6 +1974,139 @@ while True:
         link.set(Profile::Clean).unwrap();
         drop(window);
         tunnel_released(&local, &mirror.name);
+    }
+
+    /// Reads a line that the terminal echoes, then one that it does not, and records both.
+    const ECHO_THEN_SECRET: &str = r#"record=$1
+printf 'READY\n> '
+IFS= read -r line
+printf '%s\n' "$line" >> "$record"
+printf 'Password: '
+IFS= read -rs secret
+printf '%s\n' "$secret" >> "$record"
+printf '\nDONE\n'
+exec sleep 100000
+"#;
+
+    /// Type the same keys on a slow link with `predictive_echo` on and off. With it, each key after
+    /// the first echoed one is drawn before any answer. Nothing is ever drawn of a password.
+    ///
+    /// Loss is random, so this checks the order of events and only prints how long they took.
+    fn predicted_text_over(transport: &str) {
+        const LINE: &str = "predictedtextonaslowlink";
+        const SECRET: &str = "hunter";
+        /// Ends a slow run here, where it reports its screen and cleans up, before nextest's limit.
+        const LIMIT: Duration = Duration::from_secs(240);
+        let started = Instant::now();
+        let _lease = fixture();
+        let far = Far::new();
+        let script = far.upload("echo.sh", ECHO_THEN_SECRET);
+        let runs = [true, false].map(|setting| {
+            let name = unique("ynt-predict");
+            let record = format!("{}/record-{setting}", far.root);
+            far.create(&name, "bash", &[&script, &record]);
+            (setting, name, record, Local::new())
+        });
+        let _relays = [EndRelays(&runs[0].1), EndRelays(&runs[1].1)];
+        // After everything that cleans up over SSH, so that the link is clean again before that.
+        let mut link = LinkProfile::apply(&repo(), Profile::Rtt150).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        let left = || TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+        let has = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
+
+        let results = runs.each_ref().map(|(setting, name, record, local)| {
+            link.set(Profile::Rtt150).unwrap();
+            let settings =
+                format!("remote_transport {transport:?}\n    predictive_echo {setting}");
+            let mut window = configured_window(local, name, &settings, deadline);
+            pump(&mut window, "the prompt", left(), |w| w.shows("> "));
+            let (tunnels, forwards) = match transport {
+                "quic" => (1, 0),
+                _ => (0, 1),
+            };
+            assert_eq!(helpers(local).len(), tunnels, "tunnels over {transport}");
+            assert_eq!(local.forwards().len(), forwards, "forwards over {transport}");
+
+            let mut times = Vec::new();
+            for end in 1..=LINE.len() {
+                let typed = format!("> {}", &LINE[..end]);
+                let pressed = Instant::now();
+                window.key(&LINE[end - 1..end]).unwrap();
+                let early = has(&window.drawn_rows(), &typed);
+                let mut drawn = early.then(|| pressed.elapsed());
+                assert!(!window.shows(&typed), "{typed:?} was answered too early");
+                // The first key has to show that the terminal echoes.
+                assert_eq!(early, *setting && end > 1, "{typed:?}, setting {setting}");
+                pump(&mut window, "the echo", left(), |w| {
+                    if drawn.is_none() && has(&w.drawn_rows(), &typed) {
+                        drawn = Some(pressed.elapsed());
+                    }
+                    w.shows(&typed)
+                });
+                if end > 1 {
+                    times.push(drawn.unwrap());
+                }
+            }
+            times.sort();
+            let median = times[times.len() / 2];
+
+            window.enter().unwrap();
+            pump(&mut window, "the password prompt", left(), |w| {
+                w.shows("Password: ")
+            });
+            let hidden = |w: &yinz_native_terminal::ForwardedWindow| {
+                assert_eq!(w.drawn_rows(), w.applied_rows(), "text of a password was drawn");
+            };
+            for key in SECRET.chars() {
+                window.key(&key.to_string()).unwrap();
+                // Longer than the round trip, so that the session's answers arrive in between.
+                let typed = Instant::now();
+                pump(&mut window, "the next key's turn", left(), |w| {
+                    hidden(w);
+                    typed.elapsed() >= Duration::from_millis(200)
+                });
+            }
+            window.enter().unwrap();
+            pump(&mut window, "the end of the input", left(), |w| {
+                hidden(w);
+                w.shows("DONE")
+            });
+            let screen = window.applied_rows();
+            assert_eq!(window.recovery_attempts(), 0);
+            assert_eq!(local.forwards().len(), forwards, "forwards over {transport}");
+            // So that the close that tells a relay to end is not lost.
+            link.set(Profile::Clean).unwrap();
+            drop(window);
+            tunnel_released(local, name);
+            let recorded = far_direct(&format!("cat {record}"));
+            println!(
+                "{transport}, predictive_echo {setting}: a key was drawn after a median of {:.2} ms \
+                 ({:.2} to {:.2} ms, {} keys)",
+                median.as_secs_f64() * 1000.0,
+                times[0].as_secs_f64() * 1000.0,
+                times[times.len() - 1].as_secs_f64() * 1000.0,
+                times.len()
+            );
+            (screen, recorded)
+        });
+        assert_eq!(results[0].1, format!("{LINE}\n{SECRET}\n"));
+        assert_eq!(results[0], results[1], "the setting changed the session");
+        println!(
+            "{transport}: the whole test took {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn predicted_text_over_ssh() {
+        predicted_text_over("ssh");
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn predicted_text_over_quic() {
+        predicted_text_over("quic");
     }
 
     /// An outage past the limit of 10 minutes, which both ends keep by themselves. Nothing shortens

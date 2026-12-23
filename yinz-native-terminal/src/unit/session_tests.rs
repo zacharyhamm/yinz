@@ -1668,7 +1668,7 @@ fn native_participant_marks_local_first_and_switched_openings_only() {
         "forwarded, embedded, recording and remote openings use the plain handshake"
     );
     assert_eq!(
-        Participation::of(&Handshake::CaptureOpening),
+        Participation::of(&Handshake::CaptureOpening { input_acks: false }),
         Participation::Participant
     );
 }

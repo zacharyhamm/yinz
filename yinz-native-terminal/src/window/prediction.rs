@@ -1,0 +1,204 @@
+//! Typed text drawn in a remote window before the server answers, see
+//! [`crate::input::prediction`]. Only a window with `predictive_echo` on asks for the counts this
+//! needs, so any other window never has the state here.
+use super::*;
+use crate::emulation::pane_surface::PaneSurface;
+use crate::input::prediction::{Prediction, Predictor};
+use crate::render::scene::HeldOut;
+use std::ops::Range;
+
+/// The predictions of one connection.
+pub(super) struct ConnectionPrediction {
+    /// Ignored for any other connection, so a new one starts empty.
+    connection: u64,
+    predictor: Predictor,
+    /// The pane surface that had the cursor in the last frame, or `None` for the window's grid.
+    surface: Option<u64>,
+}
+
+/// A prediction and the pane surface it belongs to, or `None` for the window's grid.
+pub(super) type Predicted = (Option<u64>, Prediction);
+
+/// A message the predictor needs, and when its write began.
+pub(super) type Written = (ClientToServerMsg, Instant);
+
+impl App {
+    /// At a connection's first frame: predict on it if the setting is on and the server agreed to
+    /// report handled input. It is never started later, when some input would be missing from the
+    /// count.
+    pub(super) fn start_prediction(&mut self) {
+        let agreed = self
+            .state
+            .negotiated(yinz_types::render_negotiation::INPUT_ACKS);
+        let started =
+            (agreed && self.settings.predictive_echo_enabled()).then(|| ConnectionPrediction {
+                connection: self.connection_id,
+                predictor: Predictor::default(),
+                surface: None,
+            });
+        *self.prediction.borrow_mut() = started;
+    }
+
+    /// After a reload: turning the setting off ends predictions at once. Turning it on waits for
+    /// the next connection.
+    pub(super) fn sync_prediction_setting(&mut self) {
+        if !self.settings.predictive_echo_enabled() && self.prediction.take().is_some() {
+            self.pacer.schedule();
+        }
+    }
+
+    /// Copy `message` for [`Self::input_written`], if predictions need it.
+    pub(super) fn input_to_predict(&self, message: &ClientToServerMsg) -> Option<Written> {
+        let needed = matches!(
+            message,
+            ClientToServerMsg::Key { .. }
+                | ClientToServerMsg::Text(_)
+                | ClientToServerMsg::Paste(_)
+                | ClientToServerMsg::PaneMouse(_)
+                | ClientToServerMsg::Action { .. }
+        ) && self
+            .prediction
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.connection == self.connection_id);
+        needed.then(|| (message.clone(), Instant::now()))
+    }
+
+    /// Count a message, once it was written.
+    pub(super) fn input_written(&self, written: Option<Written>) {
+        if let Some((message, at)) = written
+            && let Some(active) = self.prediction.borrow_mut().as_mut()
+        {
+            active.predictor.sent(&message, at);
+        }
+    }
+
+    /// Compare the frame just applied with the typed text.
+    pub(super) fn predict_frame(&self, handled: Option<u64>, received_at: Instant) {
+        let mut active = self.prediction.borrow_mut();
+        let Some(active) = active
+            .as_mut()
+            .filter(|active| active.connection == self.connection_id)
+        else {
+            return;
+        };
+        let surface = self.cursor_surface();
+        active.surface = surface.map(PaneSurface::id);
+        let (screen, columns) = match surface {
+            Some(surface) => {
+                let state = surface.state();
+                (state.screen(), 0..state.size().cols)
+            },
+            None => (self.state.screen(), self.cursor_columns()),
+        };
+        active
+            .predictor
+            .frame(screen, columns, handled, received_at);
+    }
+
+    /// The columns around the cursor that show the content of its pane. Empty if the cursor is on
+    /// no pane's content.
+    fn cursor_columns(&self) -> Range<usize> {
+        let (row, column) = self.state.cursor_position();
+        let geometry = self.state.geometry();
+        if geometry.panes.is_empty() {
+            return 0..self.state.size().cols;
+        }
+        let topmost = u16::try_from(column)
+            .ok()
+            .zip(u16::try_from(row).ok())
+            .and_then(|(x, y)| geometry.panes.iter().rposition(|pane| pane.contains(x, y)));
+        let Some(pane) = topmost.and_then(|index| HeldOut::of(geometry, index)) else {
+            return 0..0;
+        };
+        if !pane.holds(row, column) {
+            return 0..0;
+        }
+        let end = pane.content.x + pane.content.cols;
+        let start = (pane.content.x..column)
+            .rev()
+            .take_while(|column| pane.holds(row, *column))
+            .last()
+            .unwrap_or(column);
+        let end = (column..end)
+            .find(|column| !pane.holds(row, *column))
+            .unwrap_or(end);
+        start..end
+    }
+
+    /// The prediction to draw. There is none while the window refuses input, or unless the cursor
+    /// is where the last frame had it.
+    fn predicted(&self) -> Option<Predicted> {
+        if !self.pane_ready() || self.sender.is_none() || self.lost.borrow().is_some() {
+            return None;
+        }
+        let active = self.prediction.borrow();
+        let active = active
+            .as_ref()
+            .filter(|active| active.connection == self.connection_id)?;
+        let surface = self.cursor_surface();
+        if surface.map(PaneSurface::id) != active.surface {
+            return None;
+        }
+        let state = surface.map_or(&self.state, PaneSurface::state);
+        let prediction = active.predictor.prediction()?;
+        (state.cursor_is_visible()
+            && state.cursor_position() == (prediction.row, prediction.column))
+            .then_some((active.surface, prediction))
+    }
+
+    /// The text to draw at the cursor: the input method's, or else what the user typed and the
+    /// program has not shown yet.
+    pub(super) fn shown_preedit(&self) -> Option<Preedit> {
+        self.composition.shown().or_else(|| {
+            let (_, prediction) = self.predicted()?;
+            Some(Preedit::predicted(&prediction))
+        })
+    }
+
+    /// The grid's text as the next draw shows it. A pane with its own text size is not in it.
+    #[cfg(any(test, feature = "attachment-test-support"))]
+    pub(super) fn drawn_rows(&self) -> Vec<String> {
+        let preedit = self
+            .shown_preedit()
+            .filter(|_| self.cursor_surface().is_none());
+        self.drawn_context(&self.state, preedit.as_ref())
+            .text_rows()
+    }
+
+    #[cfg(any(test, feature = "attachment-test-support"))]
+    pub(super) fn drawn_context<'a>(
+        &'a self,
+        state: &'a TerminalState,
+        preedit: Option<&'a Preedit>,
+    ) -> RowContext<'a> {
+        let inputs = SceneInputs {
+            state,
+            phase: self.blink,
+            paints: &self.paints,
+            cursor: self.cursor_options(),
+            hovered_link: None,
+            preedit,
+        };
+        RowContext::new(inputs, &self.cache)
+    }
+
+    /// Repaint the rows of the last drawn prediction and of the current one if they differ. Input,
+    /// frames, reloads, losses and an input method all change it, and only this looks for that.
+    pub(super) fn mark_prediction(&mut self) {
+        let shown = match self.composition.shown() {
+            Some(_) => None,
+            None => self.predicted(),
+        };
+        if shown == self.drawn_prediction {
+            return;
+        }
+        let drawn = std::mem::replace(&mut self.drawn_prediction, shown);
+        for (surface, prediction) in [&drawn, &self.drawn_prediction].into_iter().flatten() {
+            match surface {
+                Some(id) => self.scaled.mark_row(*id, prediction.row),
+                None => self.retained.mark_row(prediction.row),
+            }
+        }
+    }
+}

@@ -1056,6 +1056,79 @@ fn remote_transport_validates_roundtrips_and_overlays() {
 }
 
 #[test]
+fn predictive_echo_validates_roundtrips_and_overlays() {
+    let omitted = Config::from_kdl("terminal {}", None).unwrap();
+    assert_eq!(omitted.terminal.predictive_echo, None);
+    assert!(!omitted.terminal.predictive_echo_enabled());
+    assert!(!omitted
+        .to_string(false)
+        .unwrap()
+        .contains("predictive_echo"));
+    for enabled in [false, true] {
+        let config = Config::from_kdl(
+            &format!("terminal {{ predictive_echo {enabled}; padding 2; }}"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.terminal.predictive_echo, Some(enabled));
+        assert_eq!(config.terminal.predictive_echo_enabled(), enabled);
+        let text = config.to_string(false).unwrap();
+        let roundtrip = Config::from_kdl(&text, None).unwrap();
+        assert_eq!(roundtrip.terminal, config.terminal);
+        let inherited = Config::from_kdl("terminal { opacity 0.5; }", Some(config)).unwrap();
+        assert_eq!(inherited.terminal.predictive_echo, Some(enabled));
+        let overridden = Config::from_kdl(
+            &format!("terminal {{ predictive_echo {}; }}", !enabled),
+            Some(inherited),
+        )
+        .unwrap();
+        assert_eq!(overridden.terminal.predictive_echo, Some(!enabled));
+        assert_eq!(overridden.terminal.padding, Some(2.0));
+        assert_eq!(overridden.terminal.opacity, Some(0.5));
+    }
+    for bad in [
+        "predictive_echo",
+        "predictive_echo true false",
+        "predictive_echo x=true",
+        "predictive_echo true {}",
+        "(t)predictive_echo true",
+        "predictive_echo (t)true",
+        "predictive_echo 1",
+        "predictive_echo \"true\"",
+        "predictive_echo null",
+    ] {
+        let input = format!("terminal {{ padding 4; {bad}; opacity 0.5; }}");
+        let ConfigError::KdlError(error) = Config::from_kdl(&input, None).unwrap_err() else {
+            panic!("{input}: expected KdlError");
+        };
+        assert!(
+            error
+                .error_message
+                .contains("terminal predictive_echo must be a plain boolean true or false"),
+            "{input}: {error:?}"
+        );
+        let offset = error.offset.unwrap();
+        let source = &input[offset..offset + error.len.unwrap()];
+        assert!(
+            source.contains("predictive_echo")
+                && !source.contains("padding")
+                && !source.contains("opacity"),
+            "{input}: {source:?}"
+        );
+    }
+    let input = "terminal { predictive_echo true; predictive_echo false; }";
+    let ConfigError::KdlError(error) = Config::from_kdl(input, None).unwrap_err() else {
+        panic!("{input}: expected KdlError");
+    };
+    assert!(
+        error
+            .error_message
+            .contains("duplicate terminal setting predictive_echo"),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn padding_overlays_keep_sides_from_any_layer_over_shorthand() {
     use yinz_types::input::native_terminal::PaddingSides;
     // A later shorthand does not clear an earlier side.

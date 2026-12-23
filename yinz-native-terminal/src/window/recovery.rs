@@ -273,7 +273,9 @@ impl PendingSwitch {
         deadline: Instant,
         name: String,
     ) -> Result<Self> {
-        let participation = session::Participation::of(&app.opening_handshake());
+        let destination = session::Endpoint::Forwarded(Some(host.clone()));
+        let handshake = app.opening_handshake(&destination);
+        let participation = session::Participation::of(&handshake);
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
         let (tx, messages) = reader_queue();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -387,7 +389,7 @@ impl PendingSwitch {
                 .context("start native reconnect attempt")?
         };
         Ok(Self {
-            handshake: app.opening_handshake(),
+            handshake,
             id,
             deadline,
             destination: name,
@@ -952,8 +954,8 @@ impl App {
         } else {
             match pending.handshake {
                 session::Handshake::Opening
-                | session::Handshake::GraphicalOpening
-                | session::Handshake::CaptureOpening => "waiting for the session to answer",
+                | session::Handshake::GraphicalOpening { .. }
+                | session::Handshake::CaptureOpening { .. } => "waiting for the session to answer",
                 session::Handshake::Offered(..) => "negotiating native rendering",
                 session::Handshake::Selected(..) => "waiting for the first repaint",
             }

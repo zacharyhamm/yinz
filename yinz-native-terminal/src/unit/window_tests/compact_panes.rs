@@ -1704,6 +1704,10 @@ fn an_input_ack_needs_the_agreement_and_changes_no_cells() {
             .selection
             .apply_frame(&mut fixture.app.state, &builder.finish());
         assert_eq!(applied.is_ok(), negotiated);
+        assert_eq!(
+            applied.ok().and_then(|applied| applied.input_ack),
+            negotiated.then_some(3)
+        );
         assert_eq!(shown(&fixture), before);
     }
 }

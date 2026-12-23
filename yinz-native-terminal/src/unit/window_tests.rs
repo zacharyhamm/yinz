@@ -8184,20 +8184,28 @@ fn remote_preparation_errors_keep_their_text() {
 /// Error log lines emitted on the calling thread while `run` runs.
 #[cfg(unix)]
 fn errors_logged_during(run: impl FnOnce()) -> Vec<String> {
+    logged_during(log::Level::Error, run)
+}
+
+/// Log lines of exactly this level, a warning or an error, emitted on the calling thread while
+/// `run` runs.
+#[cfg(unix)]
+fn logged_during(level: log::Level, run: impl FnOnce()) -> Vec<String> {
     use std::cell::RefCell;
     thread_local! {
-        static CAPTURED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+        static CAPTURED: RefCell<Option<Vec<(log::Level, String)>>> =
+            const { RefCell::new(None) };
     }
     struct Capture;
     impl log::Log for Capture {
         fn enabled(&self, metadata: &log::Metadata) -> bool {
-            metadata.level() <= log::Level::Error
+            metadata.level() <= log::Level::Warn
         }
         fn log(&self, record: &log::Record) {
             if self.enabled(record.metadata()) {
                 CAPTURED.with_borrow_mut(|captured| {
                     if let Some(captured) = captured {
-                        captured.push(record.args().to_string());
+                        captured.push((record.level(), record.args().to_string()));
                     }
                 });
             }
@@ -8206,9 +8214,14 @@ fn errors_logged_during(run: impl FnOnce()) -> Vec<String> {
     }
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| log::set_logger(&Capture).expect("no other logger in this test binary"));
+    // Without a level the macros drop every line.
+    log::set_max_level(log::LevelFilter::Warn);
     CAPTURED.set(Some(Vec::new()));
     run();
-    CAPTURED.take().unwrap()
+    let lines = CAPTURED.take().unwrap().into_iter();
+    lines
+        .filter_map(|(at, line)| (at == level).then_some(line))
+        .collect()
 }
 
 #[cfg(unix)]
@@ -12620,6 +12633,9 @@ fn remote_recovery_retries_when_the_opener_has_yet_to_publish_at_expiry() {
 #[path = "window_tests/mixed_cell_sizes.rs"]
 mod mixed_cell_sizes;
 #[cfg(unix)]
+#[path = "window_tests/prediction.rs"]
+mod prediction;
+#[cfg(unix)]
 #[path = "window_tests/remote_restart.rs"]
 mod remote_restart;
 #[cfg(all(unix, feature = "attachment-test-support"))]
@@ -13857,10 +13873,22 @@ fn notch_band_geometry_origins_and_pointer() {
 fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
     use yinz_types::render_negotiation as caps;
     for (tagged, mut handshake, expected) in [
-        (false, session::Handshake::GraphicalOpening, false),
+        (
+            false,
+            session::Handshake::GraphicalOpening { input_acks: false },
+            false,
+        ),
         (true, session::Handshake::Opening, false),
-        (true, session::Handshake::GraphicalOpening, true),
-        (true, session::Handshake::CaptureOpening, true),
+        (
+            true,
+            session::Handshake::GraphicalOpening { input_acks: false },
+            true,
+        ),
+        (
+            true,
+            session::Handshake::CaptureOpening { input_acks: false },
+            true,
+        ),
     ] {
         let (sender, mut peer) = switch_peer();
         if tagged {

@@ -23,6 +23,13 @@
 //! An echo can also belong to text typed before the break. `stale` keeps such text, and an echo
 //! that it explains, alone or together with the text typed after it, proves nothing. Repeated
 //! letters can still, rarely, defeat this check.
+//!
+//! # What a break leaves drawn
+//!
+//! Text drawn before a plain Enter or a pointer message was proven, and neither deletes it, so
+//! `kept` holds a copy of the run that ended. It follows later frames but receives no input, so
+//! nothing typed after the break is ever added to it. Input that can delete or move the text ends
+//! it at once, and every other break hides the text as well.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -42,6 +49,12 @@ const UNDERLINE_ABOVE: Duration = Duration::from_millis(160);
 const PLAIN_AT: Duration = Duration::from_millis(100);
 /// The weight of a new latency measurement is one part in this many.
 const SMOOTHING: u32 = 8;
+/// The most that one measurement counts. A stall then cannot lift a latency at or below
+/// [`HIDE_AT`] above [`SHOW_ABOVE`], and a steadily slow link still reaches every threshold.
+const MAX_SAMPLE: Duration = Duration::from_millis(
+    SMOOTHING as u64 * SHOW_ABOVE.as_millis() as u64
+        - (SMOOTHING as u64 - 1) * HIDE_AT.as_millis() as u64,
+);
 /// Programs wrap words, and swallow the space before them, within this many columns of the
 /// right edge.
 const WRAP_MARGIN: usize = 4;
@@ -62,7 +75,7 @@ pub struct Prediction {
 }
 
 /// Decides what to draw before the server answers. Use one per connection.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Predictor {
     /// How many counted messages were sent, which is also the number of the newest.
     sent: u64,
@@ -99,6 +112,8 @@ pub struct Predictor {
     /// Characters that arrived through the latest uninterrupted echoes of this run.
     arrived: Vec<char>,
     speed: Speed,
+    /// The run that the last Enter or pointer message ended, while its text is still drawn.
+    kept: Option<Box<Predictor>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -143,6 +158,13 @@ impl Predictor {
                 self.sent += 1;
                 match change(key) {
                     Some(change) => {
+                        // Typing a letter again that the copy is about to delete makes the final
+                        // text look like one that the copy takes for unfinished.
+                        let ends_kept = |kept: &Predictor| {
+                            change == Change::Erase
+                                || kept.pending.iter().any(|edit| edit.change == Change::Erase)
+                        };
+                        self.kept.take_if(|kept| ends_kept(kept));
                         self.pending.push_back(Edit {
                             number: self.sent,
                             change,
@@ -150,18 +172,29 @@ impl Predictor {
                         });
                         self.restart_after_empty();
                     },
-                    None => self.forget_run(),
+                    None => {
+                        if key.bare_key == BareKey::Enter && key.key_modifiers.is_empty() {
+                            self.keep_drawn();
+                        } else {
+                            self.kept = None;
+                        }
+                        self.forget_run();
+                    },
                 }
             },
             ClientToServerMsg::Text(text) | ClientToServerMsg::Paste(text) => {
                 self.sent += 1;
+                self.kept = None;
                 self.forget_run();
                 self.stale
                     .extend(text.chars().map(|typed| Change::Type(fold(typed))));
             },
             // These can move the focus or the program's cursor. Even plain motion can, with
             // `focus_follows_mouse`.
-            ClientToServerMsg::PaneMouse(_) | ClientToServerMsg::Action { .. } => self.forget_run(),
+            ClientToServerMsg::PaneMouse(_) | ClientToServerMsg::Action { .. } => {
+                self.keep_drawn();
+                self.forget_run();
+            },
             _ => {},
         }
     }
@@ -171,6 +204,37 @@ impl Predictor {
     /// `columns` are the focused pane's content columns in `screen`. `handled` is the number
     /// of the newest message the server had handled, if the frame carries one.
     pub fn frame(
+        &mut self,
+        screen: &ScreenBuffer,
+        columns: Range<usize>,
+        handled: Option<u64>,
+        now: Instant,
+    ) {
+        self.run_frame(screen, columns.clone(), handled, now);
+        if self.proven || !screen.cursor_is_visible() {
+            self.kept = None;
+        }
+        self.kept.take_if(|kept| {
+            kept.run_frame(screen, columns, handled, now);
+            kept.run_prediction().is_none()
+        });
+    }
+
+    /// What to draw over the last frame, if anything.
+    pub fn prediction(&self) -> Option<Prediction> {
+        self.run_prediction()
+            .or_else(|| self.kept.as_ref()?.run_prediction())
+    }
+
+    /// Before a break that leaves the text as it is: keep what is drawn. An older copy stays.
+    fn keep_drawn(&mut self) {
+        if self.kept.is_none() && self.run_prediction().is_some() {
+            self.kept = Some(Box::new(self.clone()));
+        }
+    }
+
+    /// [`Self::frame`] for the current run alone.
+    fn run_frame(
         &mut self,
         screen: &ScreenBuffer,
         columns: Range<usize>,
@@ -211,8 +275,7 @@ impl Predictor {
         }
     }
 
-    /// What to draw over the last frame, if anything.
-    pub fn prediction(&self) -> Option<Prediction> {
+    fn run_prediction(&self) -> Option<Prediction> {
         if !self.proven || !self.matched || self.middle || self.complete_at_edge || !self.speed.show
         {
             return None;
@@ -683,7 +746,7 @@ fn read_row(screen: &ScreenBuffer, row: usize, columns: Range<usize>) -> Vec<Cel
 }
 
 /// The cursor's row within the pane's columns.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct View {
     row: usize,
     /// The cursor's column, counted from `left`.
@@ -908,7 +971,7 @@ impl Fit {
 }
 
 /// How slow the link is, and what that asks for.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Speed {
     latency: Option<Duration>,
     show: bool,
@@ -928,6 +991,7 @@ impl Default for Speed {
 
 impl Speed {
     fn record(&mut self, sample: Duration) {
+        let sample = sample.min(MAX_SAMPLE);
         let latency = match self.latency {
             Some(latency) => (latency * (SMOOTHING - 1) + sample) / SMOOTHING,
             None => sample,

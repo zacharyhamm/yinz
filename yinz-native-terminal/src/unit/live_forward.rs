@@ -243,6 +243,13 @@ impl ForwardedWindow {
         )
     }
 
+    pub fn enter(&mut self) -> Result<()> {
+        self.app.key_pressed(
+            &keyboard::Press::new(Key::Named(NamedKey::Enter), ModifiersState::empty()),
+            false,
+        )
+    }
+
     /// Put `text` on the in-memory clipboard, then paste it as the window does.
     pub fn paste(&mut self, text: &str) -> Result<()> {
         self.app.set_clipboard(text.into());
@@ -315,6 +322,19 @@ impl ForwardedWindow {
     fn line(&self, row: usize) -> String {
         (0..self.app.state.size().cols)
             .map(|col| self.app.state.screen().cell(row, col).character())
+            .collect()
+    }
+
+    /// The text of the grid's rows as the window draws them, with the text it draws before the
+    /// session shows it. Compare [`Self::applied_rows`].
+    pub fn drawn_rows(&self) -> Vec<String> {
+        self.app.drawn_rows()
+    }
+
+    /// The text of the grid's rows in the last frame.
+    pub fn applied_rows(&self) -> Vec<String> {
+        (0..self.app.state.size().rows)
+            .map(|row| self.line(row))
             .collect()
     }
 

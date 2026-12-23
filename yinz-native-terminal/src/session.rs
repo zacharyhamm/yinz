@@ -124,7 +124,7 @@ pub(crate) enum Participation {
 
 impl Participation {
     pub(crate) fn of(handshake: &Handshake) -> Self {
-        if matches!(handshake, Handshake::CaptureOpening) {
+        if matches!(handshake, Handshake::CaptureOpening { .. }) {
             Self::Participant
         } else {
             Self::Declined
@@ -761,16 +761,33 @@ pub(crate) const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) enum Handshake {
     #[default]
     Opening,
-    GraphicalOpening,
-    CaptureOpening,
+    /// `input_acks` asks the server to count the input it handled, see
+    /// [`caps::INPUT_ACKS`]. Only a remote window with `predictive_echo` on needs that.
+    GraphicalOpening {
+        input_acks: bool,
+    },
+    CaptureOpening {
+        input_acks: bool,
+    },
     Offered(caps::Offer, Option<Probe>),
     Selected(caps::Agreement, Option<Arc<MediaRoot>>),
 }
 
 impl Handshake {
+    /// Whether nothing was offered yet, and if so whether the offer asks for the counts.
+    fn opening(&self) -> Option<bool> {
+        match self {
+            Self::Opening => Some(false),
+            Self::GraphicalOpening { input_acks } | Self::CaptureOpening { input_acks } => {
+                Some(*input_acks)
+            },
+            Self::Offered(..) | Self::Selected(..) => None,
+        }
+    }
+
     pub fn timeout(&self, endpoint: &Endpoint, name: &str) -> anyhow::Error {
         match self {
-            Self::Opening | Self::GraphicalOpening | Self::CaptureOpening => anyhow!(
+            Self::Opening | Self::GraphicalOpening { .. } | Self::CaptureOpening { .. } => anyhow!(
                 "session {name:?} did not answer its native attachment within {}s; its server may \
                  be busy or wedged, or too old to advertise native negotiation; retry, or {}",
                 OPENING_TIMEOUT.as_secs(),
@@ -805,9 +822,9 @@ impl Handshake {
                 native_render_revision,
                 ..
             } => {
-                if !matches!(self, Self::Opening | Self::GraphicalOpening | Self::CaptureOpening) {
+                let Some(input_acks) = self.opening() else {
                     return Err(refused(anyhow!("duplicate Connected from {name:?}")));
-                }
+                };
                 let Some(revision) = native_render_revision else {
                     return Err(Self::incompatible(endpoint, name));
                 };
@@ -818,13 +835,16 @@ impl Handshake {
                     .then(|| Probe::create(&native_media::directory()).ok())
                     .flatten();
                 let mut offer = caps::Offer::reader(probe.as_ref().map(|p| p.offer.clone()));
-                if matches!(self, Self::CaptureOpening) && matches!(endpoint, Endpoint::Local) { offer.features |= caps::PANE_ASSOCIATIONS; }
+                if matches!(self, Self::CaptureOpening { .. }) && matches!(endpoint, Endpoint::Local) { offer.features |= caps::PANE_ASSOCIATIONS; }
                 let mut tx = sender
                     .lock()
                     .map_err(|_| anyhow!("native IPC sender lock poisoned"))?;
                 if !matches!(self, Self::Opening) && tx.tagged_viewer() {
                     offer.features |=
                         caps::PANE_GRIDS | caps::COMPACT_TAB_BAR | caps::PANE_TEXT_SCALES | caps::PANE_TITLES;
+                }
+                if input_acks {
+                    offer.features |= caps::INPUT_ACKS;
                 }
                 tx.send_client_msg_until(
                     ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer.clone())),
@@ -848,6 +868,13 @@ impl Handshake {
                     caps::Decision::Selected(agreement) => {
                         if !offer.accepts(agreement, probe.as_ref().map(|p| p.expected.as_slice())) {
                             return Err(refused(anyhow!("session {name:?} selected unoffered native capabilities or an invalid media proof")));
+                        }
+                        // The server answers the offer once for each connection.
+                        if offer.features & !agreement.features & caps::INPUT_ACKS != 0 {
+                            log::warn!(
+                                "session {name:?} does not report handled input, so typed text is \
+                                 not predicted until the session runs a newer Yinz"
+                            );
                         }
                         let root = probe
                             .take()

@@ -25,6 +25,15 @@ pub(super) struct ScaledPanes {
     selection: Option<(u64, LocalSelection)>,
 }
 
+impl ScaledPanes {
+    /// Repaint a row of the surface with this id. One without a scene is drawn whole anyway.
+    pub(super) fn mark_row(&mut self, id: u64, row: usize) {
+        if let Some((_, scene)) = self.scenes.iter_mut().find(|(at, _)| *at == id) {
+            scene.mark_row(row);
+        }
+    }
+}
+
 struct ScaledGlyphs {
     scale: TextScale,
     options: FontOptions,
@@ -192,6 +201,12 @@ impl App {
             .min()
     }
 
+    #[cfg(test)]
+    pub(super) fn pane_scene(&self, id: u64) -> Option<&RetainedScene> {
+        let mut scenes = self.scaled.scenes.iter();
+        scenes.find_map(|(at, scene)| (*at == id).then_some(scene))
+    }
+
     /// How many text sizes have glyphs.
     #[cfg(test)]
     pub(super) fn pane_glyph_sizes(&self) -> usize {
@@ -268,9 +283,7 @@ impl App {
         else {
             return false;
         };
-        if let Some((_, scene)) = self.scaled.scenes.iter_mut().find(|(at, _)| *at == id) {
-            scene.mark_row(row);
-        }
+        self.scaled.mark_row(id, row);
         true
     }
 

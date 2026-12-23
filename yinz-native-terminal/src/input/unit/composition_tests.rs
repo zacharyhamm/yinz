@@ -214,3 +214,33 @@ fn the_cursor_column_counts_display_columns_not_bytes() {
     );
     assert_eq!(Preedit::new(text, None).cursor_column(), None);
 }
+
+#[test]
+fn a_prediction_puts_the_cursor_where_its_text_says() {
+    let prediction = |cover, text: &str, cursor_column| Prediction {
+        row: 1,
+        column: 8,
+        cover,
+        text: text.into(),
+        cursor_column,
+        underline: true,
+    };
+    for (cover, text, cursor_column, cursor) in [
+        (0, "ls", 10, 2),
+        (0, "é!", 9, 1),
+        (3, "", 5, 0),
+        (3, "é", 6, 1),
+    ] {
+        let preedit = Preedit::predicted(&prediction(cover, text, cursor_column));
+        assert_eq!(preedit.text(), text);
+        assert_eq!(preedit.cover(), cover);
+        assert_eq!(preedit.cursor_column(), Some(cursor), "{text:?}");
+        assert_eq!(preedit.style(), PreeditStyle::Predicted { underline: true });
+    }
+    assert_eq!(preedit_of("ni").cover(), 0);
+    assert_eq!(preedit_of("ni").style(), PreeditStyle::Composition);
+}
+
+fn preedit_of(text: &str) -> Preedit {
+    Preedit::new(text, Some((text.len(), text.len())))
+}

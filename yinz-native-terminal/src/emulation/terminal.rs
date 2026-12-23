@@ -49,6 +49,8 @@ pub struct FrameApplied {
     pub seq: u64,
     pub cleared: bool,
     pub damage: Damage,
+    /// The newest input message the server had handled, see [`caps::INPUT_ACKS`].
+    pub input_ack: Option<u64>,
 }
 
 const MAX_PENDING_NOTIFICATIONS: usize = 64;
@@ -479,6 +481,7 @@ impl TerminalState {
                         seq: last,
                         cleared: false,
                         damage: Damage::Rows(vec![]),
+                        input_ack: None,
                     });
                 }
                 if last.checked_add(1) != Some(h.seq) {
@@ -691,6 +694,7 @@ impl TerminalState {
             seq: applied.seq,
             cleared: applied.cleared,
             damage,
+            input_ack: view.input_ack,
         })
     }
 

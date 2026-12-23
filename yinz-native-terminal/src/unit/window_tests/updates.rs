@@ -539,7 +539,7 @@ fn local_participation_is_only_the_interactive_cli_window() {
         let (app, _peer) = open(switch_app(CliArgs::default()), host, endpoint);
         assert_eq!(app.updates.is_some(), participates, "{what}");
         assert_eq!(
-            matches!(app.handshake, session::Handshake::CaptureOpening),
+            matches!(app.handshake, session::Handshake::CaptureOpening { .. }),
             participates,
             "{what}"
         );

@@ -114,11 +114,13 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
                 node
             ));
         }
-        if matches!(name, "blur" | "clipboard_publisher" | "notch_mode")
-            && (!plain_positional
-                || node.ty().is_some()
-                || node.entries()[0].ty().is_some()
-                || node.entries()[0].value().as_bool().is_none())
+        if matches!(
+            name,
+            "blur" | "clipboard_publisher" | "notch_mode" | "predictive_echo"
+        ) && (!plain_positional
+            || node.ty().is_some()
+            || node.entries()[0].ty().is_some()
+            || node.entries()[0].value().as_bool().is_none())
         {
             // A valid value is stored by the generic path, which also reports
             // a repeated node.

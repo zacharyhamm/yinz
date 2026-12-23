@@ -1016,6 +1016,124 @@ fn a_preedit_is_clipped_at_the_end_of_its_row() {
     );
 }
 
+/// Predicted `text` after covering `cover` cells of `state`, with the cursor behind it.
+fn predicted(state: &TerminalState, cover: usize, text: &str, underline: bool) -> Preedit {
+    let (row, column) = state.cursor_position();
+    Preedit::predicted(&crate::input::prediction::Prediction {
+        row,
+        column,
+        cover,
+        text: text.into(),
+        cursor_column: column - cover + text.chars().count(),
+        underline,
+    })
+}
+
+fn with_context<T>(
+    state: &TerminalState,
+    preedit: &Preedit,
+    read: impl FnOnce(&RowContext<'_>) -> T,
+) -> T {
+    let paints = Paints::default();
+    let inputs = SceneInputs {
+        state,
+        phase: BlinkPhase::On,
+        paints: &paints,
+        cursor: CursorOptions::default(),
+        hovered_link: None,
+        preedit: Some(preedit),
+    };
+    read(&RowContext::new(inputs, &cache()))
+}
+
+#[test]
+fn predicted_text_covers_cells_and_blanks_the_rest() {
+    let state = Painter::state(1, 8, |painter| {
+        painter.text(0, 0, "abcdef");
+        painter.cursor(0, 6, CursorShape::Block);
+    });
+    for (cover, text, row, cursor) in [
+        (0, "gh", "abcdefgh", 7),
+        (0, "ghi", "abcdefgh", 7),
+        (2, "", "abcd    ", 4),
+        (3, "x", "abcx    ", 4),
+        (1, "xy", "abcdexy ", 7),
+        (6, "", "        ", 0),
+    ] {
+        let preedit = predicted(&state, cover, text, false);
+        with_context(&state, &preedit, |context| {
+            assert_eq!(context.text_rows(), [row], "{cover} {text:?}");
+            assert_eq!(
+                context.cursor_trail_state().0.col,
+                cursor,
+                "{cover} {text:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn predicted_text_takes_the_look_of_the_text_before_it() {
+    use yinz_types::structured_render::UNDERLINE_SHIFT;
+    let kept = ATTR_BOLD | ATTR_REVERSE | ATTR_HIDDEN;
+    let fg = WireColor::Rgb(1, 2, 3).pack();
+    let bg = WireColor::Rgb(4, 5, 6).pack();
+    let state = Painter::state(1, 8, |painter| {
+        painter.styled(0, 0, "abc", |cell| {
+            cell.fg = fg;
+            cell.bg = bg;
+            cell.underline_color = fg;
+            cell.link = 1;
+            cell.attrs = kept | ATTR_STRIKE | UNDERLINE_CURLY << UNDERLINE_SHIFT;
+        });
+        painter.links(&[(1, "https://example.com")]);
+        painter.cursor(0, 3, CursorShape::Block);
+    });
+    for (underline, style) in [(true, UNDERLINE_DOTTED), (false, UNDERLINE_NONE)] {
+        // One letter over the last two cells, then a blank.
+        let preedit = predicted(&state, 2, "x", underline);
+        with_context(&state, &preedit, |context| {
+            for (column, character, style) in [(1, 'x', style), (2, ' ', UNDERLINE_NONE)] {
+                let cell = context.drawn_cell(0, column);
+                assert_eq!(cell.character(), character);
+                assert_eq!((cell.fg, cell.bg), (fg, bg));
+                assert_eq!(cell.attrs, kept | style << UNDERLINE_SHIFT);
+                assert_eq!((cell.link, cell.underline_color), (LINK_NONE, 0));
+            }
+            assert_eq!(context.drawn_cell(0, 0).link, 1);
+        });
+    }
+}
+
+/// Predicted text blinks with the text before it. Input-method text never does.
+#[test]
+fn predicted_text_blinks_with_the_text_before_it() {
+    let state = Painter::state(1, 4, |painter| {
+        painter.styled(0, 0, "a", |cell| cell.attrs |= ATTR_SLOW_BLINK);
+        painter.cursor(0, 1, CursorShape::Block);
+    });
+    let mut cache = cache();
+    let entry = entry_of(&mut cache, FaceStyle::Regular, 'x');
+    let mut drawn = |phase, preedit: &Preedit| {
+        let scene = build_at(
+            &state,
+            &mut cache,
+            phase,
+            &Paints::default(),
+            CursorOptions::default(),
+            None,
+            Some(preedit),
+        );
+        // A blinked-out glyph has the color of the background.
+        let mut glyphs = scene.glyphs.iter();
+        glyphs.any(|quad| quad.entry == entry && quad.color != DEFAULT_BACKGROUND)
+    };
+    let typed = predicted(&state, 0, "x", false);
+    assert!(drawn(BlinkPhase::On, &typed));
+    assert!(!drawn(BlinkPhase::Off, &typed));
+    assert!(drawn(BlinkPhase::Off, &Preedit::new("x", Some((1, 1)))));
+}
+
 #[test]
 fn underline_emits_a_stroke_at_the_underline_position() {
     let scene = scene_of(1, 2, |painter| {

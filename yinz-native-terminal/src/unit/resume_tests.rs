@@ -693,6 +693,22 @@ fn native_resume_remote_transport_is_recorded_and_defaults_to_ssh() {
     assert!(value["remote"].get("transport").is_none());
 }
 
+/// Unset, the setting leaves the record as an image without it writes and accepts it.
+#[test]
+fn native_resume_predictive_echo_is_recorded_only_when_set() {
+    let unset = serde_json::to_value(remote()).unwrap();
+    assert!(unset["settings"].get("predictive_echo").is_none());
+    for enabled in [false, true] {
+        let mut explicit = remote();
+        explicit.settings.predictive_echo = Some(enabled);
+        let value = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(value["settings"]["predictive_echo"], enabled);
+        let decoded = serde_json::from_value::<NativeResume>(value).unwrap();
+        decoded.validate().unwrap();
+        assert_eq!(decoded.settings.predictive_echo, Some(enabled));
+    }
+}
+
 #[test]
 fn native_resume_remote_target_is_refused_on_the_unleased_path() {
     use yinz_runtime::{paths::PathInputs, RuntimePaths};

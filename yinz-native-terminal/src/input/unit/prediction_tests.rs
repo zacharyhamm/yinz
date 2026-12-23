@@ -247,9 +247,8 @@ fn deleting_everything_hides_until_the_next_echo() {
 }
 
 #[test]
-fn every_other_input_is_a_break() {
-    let breaks: [fn(&mut Window); 7] = [
-        |window| window.key(BareKey::Enter),
+fn every_input_but_enter_and_the_pointer_hides_at_once() {
+    let breaks: [fn(&mut Window); 6] = [
         |window| window.key(BareKey::Left),
         |window| window.key_with(BareKey::Char('a'), &[KeyModifier::Ctrl]),
         |window| window.key_with(BareKey::Backspace, &[KeyModifier::Shift]),
@@ -264,6 +263,178 @@ fn every_other_input_is_a_break() {
         input(&mut window);
         window.draws_nothing();
         window.press('d');
+        window.draws_nothing();
+    }
+}
+
+// Text drawn before Enter or a pointer message.
+
+fn motion() -> ClientToServerMsg {
+    ClientToServerMsg::PaneMouse(PaneMouse {
+        epoch: 0,
+        revision: 0,
+        token: 0,
+        dx: 0,
+        dy: 0,
+        event: MouseEvent::new_buttonless_motion(Position::new(1, 1)),
+    })
+}
+
+/// The breaks that leave drawn text on the screen.
+const KEEPING: [fn(&mut Window); 2] = [
+    |window| window.key(BareKey::Enter),
+    |window| window.send(motion()),
+];
+
+#[test]
+fn drawn_text_stays_after_enter_or_motion_and_gets_nothing_typed_later() {
+    for input in KEEPING {
+        let mut window = Window::echoed(40, "ab");
+        window.press('c');
+        input(&mut window);
+        window.draws(0, "c");
+        window.press('d');
+        window.draws(0, "c");
+        // The next frame may still lack it.
+        window.line("$ ab", Some(2));
+        window.draws(0, "c");
+        window.press('e');
+        window.draws(0, "c");
+        window.line("$ abc", Some(3));
+        window.draws_nothing();
+    }
+}
+
+#[test]
+fn echoes_shorten_the_text_kept_after_a_break() {
+    for input in KEEPING {
+        let mut window = Window::echoed(40, "ab");
+        window.type_text("cde");
+        input(&mut window);
+        window.draws(0, "cde");
+        window.line("$ abc", Some(3));
+        window.draws(0, "de");
+        window.line("$ abcd", Some(4));
+        window.draws(0, "e");
+        window.line("$ abcde", Some(5));
+        window.draws_nothing();
+    }
+}
+
+#[test]
+fn a_frame_that_does_not_fit_ends_the_kept_text() {
+    let frames: [fn(&mut Window); 4] = [
+        |window| window.line("loading", None),
+        |window| window.screen(&["$ abc", ""], (1, 0), None),
+        |window| window.screen(&["$ abc", "$ "], (1, 2), None),
+        |window| window.hidden(&["$ ab"], None),
+    ];
+    for input in KEEPING {
+        for frame in frames {
+            let mut window = Window::echoed(40, "ab");
+            window.press('c');
+            input(&mut window);
+            window.draws(0, "c");
+            frame(&mut window);
+            window.draws_nothing();
+            // It does not come back.
+            window.line("$ ab", None);
+            window.draws_nothing();
+        }
+    }
+}
+
+#[test]
+fn motion_in_the_middle_of_a_word_erases_nothing() {
+    let mut window = Window::echoed(40, "wo");
+    window.type_text("rd");
+    window.draws(0, "rd");
+    for typed in "swxyz".chars() {
+        window.send(motion());
+        window.draws(0, "rd");
+        window.press(typed);
+        window.draws(0, "rd");
+    }
+    window.line("$ word", Some(4));
+    window.draws_nothing();
+    // The run after the last motion proves itself, and the copy of the first is gone.
+    window.line("$ wordswxyz", Some(9));
+    window.press('!');
+    window.line("$ wordswxyz!", Some(10));
+    window.press('?');
+    window.draws(0, "?");
+}
+
+#[test]
+fn a_second_break_leaves_the_kept_text_alone() {
+    for first in KEEPING {
+        for second in KEEPING {
+            let mut window = Window::echoed(40, "ab");
+            window.type_text("cd");
+            first(&mut window);
+            window.press('x');
+            second(&mut window);
+            window.draws(0, "cd");
+            window.line("$ abc", Some(3));
+            window.draws(0, "d");
+        }
+    }
+}
+
+#[test]
+fn input_that_can_move_or_delete_text_ends_the_kept_text() {
+    let inputs: [fn(&mut Window); 7] = [
+        |window| window.key(BareKey::End),
+        |window| window.key(BareKey::Left),
+        |window| window.key_with(BareKey::Char('w'), &[KeyModifier::Ctrl]),
+        |window| window.key_with(BareKey::Enter, &[KeyModifier::Shift]),
+        |window| window.send(ClientToServerMsg::Text("x".to_owned())),
+        |window| window.send(ClientToServerMsg::Paste("x".to_owned())),
+        |window| window.erase(1),
+    ];
+    for input in KEEPING {
+        for ending in inputs {
+            let mut window = Window::echoed(40, "ab");
+            window.press('c');
+            input(&mut window);
+            window.draws(0, "c");
+            ending(&mut window);
+            window.draws_nothing();
+            window.line("$ ab", None);
+            window.draws_nothing();
+        }
+    }
+}
+
+/// The frame before the echo and the one after the deletion look the same.
+#[test]
+fn a_letter_deleted_after_a_break_is_not_drawn_again() {
+    for input in KEEPING {
+        for deletion_counted in [false, true] {
+            let mut window = Window::echoed(40, "ab");
+            window.press('c');
+            input(&mut window);
+            window.erase(1);
+            window.draws_nothing();
+            let handled = if deletion_counted { window.sent } else { 2 };
+            window.line("$ ab", Some(handled));
+            window.draws_nothing();
+        }
+    }
+}
+
+/// `b` typed again makes the line end as it did before the Backspace.
+#[test]
+fn a_kept_deletion_ends_once_text_is_typed_after_it() {
+    for input in KEEPING {
+        let mut window = Window::echoed(40, "ab");
+        window.erase(1);
+        window.draws(1, "");
+        input(&mut window);
+        window.draws(1, "");
+        window.press('b');
+        window.draws_nothing();
+        window.line("$ ab", Some(window.sent));
         window.draws_nothing();
     }
 }
@@ -855,8 +1026,10 @@ fn the_mouse_ends_the_run_without_taking_a_number() {
             let mut window = Window::echoed(40, "ab");
             window.press('c');
             window.send(message);
+            window.draws(0, "c");
+            // What was drawn stays, and nothing typed later joins it.
             window.type_text("xy");
-            window.draws_nothing();
+            window.draws(0, "c");
             window.line("$ abc", Some(3));
             window.draws_nothing();
             window.line("$ abcx", Some(4));
@@ -1176,7 +1349,9 @@ fn predictions_follow_the_measured_latency() {
             painter.text(0, 0, &line);
             painter.cursor(0, line.len(), CursorShape::Block);
         });
-        let value = smoothed.map_or(latency as f64, |old| (old * 7.0 + latency as f64) / 8.0);
+        // One measurement counts for at most 200 ms.
+        let sample = latency.min(200) as f64;
+        let value = smoothed.map_or(sample, |old| (old * 7.0 + sample) / 8.0);
         smoothed = Some(value);
         shows = value > 60.0 || (shows && value > 40.0);
         underlines = value > 160.0 || (underlines && value > 100.0);
@@ -1213,15 +1388,62 @@ fn a_link_counts_as_slow_until_the_first_measurement() {
         assert_eq!((speed.show, speed.underline), (show, underline));
     }
 
-    let mut fast = Speed::default();
-    fast.record(Duration::from_millis(20));
-    // 20 -> 60 ms does not show yet, and 160 ms is not underlined yet.
-    fast.record(Duration::from_millis(340));
-    assert_eq!((fast.show, fast.underline), (false, false));
-    fast.record(Duration::from_millis(68));
-    assert_eq!((fast.show, fast.underline), (true, false));
-    fast.record(Duration::from_millis(853));
-    assert_eq!((fast.show, fast.underline), (true, false));
-    fast.record(Duration::from_millis(168));
-    assert_eq!((fast.show, fast.underline), (true, true));
+    let mut speed = Speed::default();
+    speed.record(Duration::from_millis(20));
+    assert_eq!((speed.show, speed.underline), (false, false));
+    // 42.5 ms, then exactly 60 ms, which does not show yet.
+    speed.record(Duration::from_millis(200));
+    speed.record(Duration::from_micros(182_500));
+    assert_eq!(speed.latency, Some(Duration::from_millis(60)));
+    assert_eq!((speed.show, speed.underline), (false, false));
+    speed.record(Duration::from_millis(68));
+    assert_eq!((speed.show, speed.underline), (true, false));
+    // Exactly 160 ms is not underlined yet.
+    speed.latency = Some(Duration::from_millis(155));
+    speed.record(Duration::from_millis(195));
+    assert_eq!(speed.latency, Some(Duration::from_millis(160)));
+    assert_eq!((speed.show, speed.underline), (true, false));
+    speed.record(Duration::from_millis(168));
+    assert_eq!((speed.show, speed.underline), (true, true));
+}
+
+#[test]
+fn one_stall_does_not_make_a_fast_link_slow() {
+    assert_eq!(MAX_SAMPLE, Duration::from_millis(200));
+    for latency in [20, 30, 40].map(Duration::from_millis) {
+        let mut speed = Speed::default();
+        speed.record(latency);
+        speed.record(Duration::from_secs(5));
+        assert!(!speed.show, "after a stall at {latency:?}");
+        for _ in 0..100 {
+            speed.record(latency);
+            assert!(!speed.show, "after a stall at {latency:?}");
+        }
+    }
+}
+
+/// The first measurement cannot tell a stall from a slow link, so predictions still show for a
+/// while.
+#[test]
+fn a_stall_as_the_first_measurement_wears_off() {
+    for (latency, keys) in [(20, 17), (30, 22), (39, 39)] {
+        let mut speed = Speed::default();
+        speed.record(Duration::from_secs(5));
+        let mut measured = 0;
+        while speed.show {
+            speed.record(Duration::from_millis(latency));
+            measured += 1;
+        }
+        assert_eq!(measured, keys, "at {latency} ms");
+    }
+}
+
+#[test]
+fn a_steadily_slow_link_gets_its_underline() {
+    let mut speed = Speed::default();
+    speed.record(Duration::from_millis(20));
+    for _ in 0..20 {
+        speed.record(Duration::from_secs(1));
+    }
+    assert!(speed.show && speed.underline);
 }

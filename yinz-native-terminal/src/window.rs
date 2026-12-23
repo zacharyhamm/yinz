@@ -3,6 +3,7 @@ mod closing;
 mod compact_panes;
 mod paste;
 mod picker;
+mod prediction;
 pub use picker::run_session_picker;
 pub(crate) mod restart;
 mod splash;
@@ -196,6 +197,10 @@ struct App {
     modifiers: ModifiersState,
     alt_keys: keyboard::AltKeys,
     composition: Composition,
+    /// Text typed on this connection that the program has not shown yet, see [`prediction`].
+    prediction: RefCell<Option<prediction::ConnectionPrediction>>,
+    /// The prediction in the last draw.
+    drawn_prediction: Option<prediction::Predicted>,
     clipboard: ClipboardHandle,
     /// The selection middle click pastes, see [`middle_click_target`].
     middle_click_target: ClipboardTarget,
@@ -311,6 +316,15 @@ struct App {
     write_timeout: Option<Duration>,
     /// Set when recovery ends the run, which the loop's handlers then exit.
     exit_requested: bool,
+}
+
+/// What [`App::refresh_rows`] rebuilt.
+struct RefreshedRows {
+    size: (u32, u32),
+    /// The id and area of each pane drawn from its own cells, in paint order.
+    panes: Vec<(u64, crate::render::scene::HeldOut)>,
+    /// The text drawn at the cursor.
+    preedit: Option<Preedit>,
 }
 
 /// The wake a remote run's worker and signal handler post; connection ids never reach it.
@@ -553,7 +567,8 @@ impl PendingSwitch {
         let wake_reader = app.wake_reader.clone();
         // A local switch, including the failed native restart's reconnect, keeps an
         // update-enabled window an update participant (#257).
-        let participation = session::Participation::of(&app.opening_handshake());
+        let participation =
+            session::Participation::of(&app.opening_handshake(&session::Endpoint::Local));
         std::thread::Builder::new()
             .name("native-switch-reader".into())
             .spawn(move || {
@@ -582,7 +597,7 @@ impl PendingSwitch {
             })
             .context("start native session switch")?;
         Ok(Self {
-            handshake: app.opening_handshake(),
+            handshake: app.opening_handshake(&session::Endpoint::Local),
             id,
             deadline,
             destination,
@@ -1402,6 +1417,8 @@ pub(crate) fn apply_settings(
     // The App re-derives CursorOptions after a reload and marks only the
     // cursor row when they change (App::cursor_options_changed).
     comparison.cursor_unfocused_hollow = next_settings.cursor_unfocused_hollow;
+    // The next draw compares the prediction itself and marks only its row.
+    comparison.predictive_echo = next_settings.predictive_echo;
     // Padding is recomputed every frame; a mode change only needs the redraw
     // that every reload schedules.
     comparison.padding_color = next_settings.padding_color;
@@ -2354,6 +2371,8 @@ impl App {
             modifiers: ModifiersState::empty(),
             alt_keys: keyboard::AltKeys::default(),
             composition: Composition::new(),
+            prediction: RefCell::new(None),
+            drawn_prediction: None,
             pointer: (0.0, 0.0),
             scroll: ScrollAccumulator::default(),
             buttons: (false, false, false),
@@ -2730,7 +2749,7 @@ impl App {
                 .unwrap_or(self.paths.data_dir());
             Updates::new(Some(data_dir.to_owned()))
         });
-        self.handshake = self.opening_handshake();
+        self.handshake = self.opening_handshake(&self.endpoint);
         let (tx, rx) = reader_queue();
         let sender = AttachedSender(connection.sender);
         self.requests.shutdown.install(&sender.0)?;
@@ -2773,9 +2792,11 @@ impl App {
         } else {
             self.write_timeout.map(|bound| Instant::now() + bound)
         };
-        if let Some(sender) = &self.sender
-            && let Err(error) = session::send(&sender.0, message, deadline)
-        {
+        let Some(sender) = &self.sender else {
+            return Ok(());
+        };
+        let written = self.input_to_predict(&message);
+        if let Err(error) = session::send(&sender.0, message, deadline) {
             if self.connection_geometry.received_frame {
                 return self.write_failed(error);
             }
@@ -2784,6 +2805,8 @@ impl App {
                 .retain(error, self.session_label())
                 .or_else(|error| self.write_failed(error));
         }
+        // Dropped, held and failed messages are not counted, by the server or here.
+        self.input_written(written);
         Ok(())
     }
     fn action(&self, action: Action) -> Result<()> {
@@ -3049,7 +3072,7 @@ impl App {
         if self.cache.metrics() != previous_metrics {
             self.cursor_trail.reset();
             if self.connection_geometry.received_frame {
-                self.observe_cursor_trail(Instant::now(), self.composition.shown().as_ref());
+                self.observe_cursor_trail(Instant::now(), self.shown_preedit().as_ref());
             }
         }
         self.zoom = zoom;
@@ -3218,7 +3241,11 @@ impl App {
         }
     }
 
-    fn opening_handshake(&self) -> session::Handshake {
+    /// How an attachment to `destination` opens. That endpoint is not always this window's:
+    /// a switch opens a local session, and a recovery a forwarded one.
+    fn opening_handshake(&self, destination: &session::Endpoint) -> session::Handshake {
+        let input_acks = self.settings.predictive_echo_enabled()
+            && matches!(destination, session::Endpoint::Forwarded(_));
         if self.updates.is_some()
             && self.args.record.is_none()
             && self.args.duration_secs.is_none()
@@ -3227,9 +3254,9 @@ impl App {
                 session::Endpoint::Local | session::Endpoint::Forwarded(Some(_))
             )
         {
-            session::Handshake::CaptureOpening
+            session::Handshake::CaptureOpening { input_acks }
         } else if self.args.record.is_none() && self.args.duration_secs.is_none() {
-            session::Handshake::GraphicalOpening
+            session::Handshake::GraphicalOpening { input_acks }
         } else {
             session::Handshake::Opening
         }
@@ -3889,6 +3916,7 @@ impl App {
             &mut self.settings,
             &mut self.paints,
         );
+        self.sync_prediction_setting();
         self.cursor_options_changed(previous_cursor);
         if self.cache.metrics() != previous_metrics || self.scroll_settings() != previous_scroll {
             self.cancel_scroll_animations();
@@ -3900,7 +3928,7 @@ impl App {
             }
         }
         if self.connection_geometry.received_frame && self.cursor_trail_enabled() {
-            self.observe_cursor_trail(Instant::now(), self.composition.shown().as_ref());
+            self.observe_cursor_trail(Instant::now(), self.shown_preedit().as_ref());
         }
         self.refresh_transparency_available(x11_compositing_manager);
         self.warn_if_opaque();
@@ -4114,6 +4142,10 @@ impl App {
                 self.opening_writes = Default::default();
             }
         }
+        if !had_frame {
+            self.start_prediction();
+        }
+        self.predict_frame(applied.input_ack, received_at);
         // Recording and the ACK can block. Start the sweep when the frame is ready.
         self.sync_pane_metrics()?;
         self.present_frame(applied, now());
@@ -4191,7 +4223,7 @@ impl App {
             self.cancel_selection_drag();
         }
         if self.connection_geometry.received_frame {
-            self.observe_cursor_trail(Instant::now(), self.composition.shown().as_ref());
+            self.observe_cursor_trail(Instant::now(), self.shown_preedit().as_ref());
         }
         self.send(ClientToServerMsg::HostTerminalFocusChanged { focused })?;
         self.cursor_options_changed(previous);
@@ -4238,7 +4270,7 @@ impl App {
         if applied.cleared {
             self.cursor_trail.reset();
         }
-        self.observe_cursor_trail(now, self.composition.shown().as_ref());
+        self.observe_cursor_trail(now, self.shown_preedit().as_ref());
         if let Some(title) = self.state.take_title()
             && let Some(surfaces) = &self.surfaces
         {
@@ -4478,6 +4510,9 @@ impl App {
         self.retained = RetainedScene::new();
         self.retained
             .set_contrast(self.settings.minimum_contrast_ratio());
+        self.drawn_prediction = None;
+        self.start_prediction();
+        self.predict_frame(first.applied.input_ack, now);
         self.cursor_trail.reset();
         self.scroll_animations.cancel();
         self.scroll_layer.clear();
@@ -4556,9 +4591,11 @@ impl App {
         Some(notice_scene(notice, &mut self.cache, size, origin, margins))
     }
 
-    fn draw(&mut self) -> Result<()> {
-        let geometry = self.live_geometry()?;
-        let preedit = self.composition.shown();
+    /// Rebuild the changed rows of the grid, and of the panes drawn from their own cells, for a
+    /// window of this size. `None` if it has no pixels: it draws nothing and keeps its damage.
+    fn refresh_rows(&mut self, size: Option<(u32, u32)>) -> Result<Option<RefreshedRows>> {
+        self.mark_prediction();
+        let preedit = self.shown_preedit();
         self.retained.set_selection(self.selection.range());
         // Synced every frame: a fresh RetainedScene (startup, session switch)
         // starts opaque, and set_transparency rebuilds rows only on a change.
@@ -4569,9 +4606,8 @@ impl App {
         self.retained
             .set_contrast(self.settings.minimum_contrast_ratio());
         let cursor = self.cursor_options();
-        let size = self.surfaces.as_ref().map(Surfaces::size);
         // Rows an animation or a pane surface draws in its own layer stay out of the retained
-        // scene meanwhile. A window without pixels draws nothing and keeps its damage.
+        // scene meanwhile.
         let panes = if let Some(size) = drawable_size(size) {
             let origin = self.content_origin(size);
             let band = self
@@ -4590,8 +4626,11 @@ impl App {
         } else {
             Vec::new()
         };
+        // Preparing the panes can drop the one with the cursor, and its prediction with it.
+        self.mark_prediction();
+        let preedit = self.shown_preedit();
         let base_preedit = preedit.as_ref().filter(|_| self.cursor_surface().is_none());
-        let Some(size) = refresh_drawable(
+        let size = refresh_drawable(
             size,
             &mut self.retained,
             SceneInputs {
@@ -4603,9 +4642,26 @@ impl App {
                 preedit: base_preedit,
             },
             &mut self.cache,
-        ) else {
+        );
+        Ok(size.map(|size| RefreshedRows {
+            size,
+            panes,
+            preedit,
+        }))
+    }
+
+    fn draw(&mut self) -> Result<()> {
+        let geometry = self.live_geometry()?;
+        let size = self.surfaces.as_ref().map(Surfaces::size);
+        let Some(RefreshedRows {
+            size,
+            panes,
+            preedit,
+        }) = self.refresh_rows(size)?
+        else {
             return Ok(());
         };
+        let base_preedit = preedit.as_ref().filter(|_| self.cursor_surface().is_none());
         let scrolling = self.build_scroll_layer(Instant::now(), base_preedit);
         let origin = self.content_origin(size);
         let band = self
@@ -5160,7 +5216,7 @@ impl App {
         Ok(())
     }
     fn composition_changed(&mut self, now: Instant) {
-        self.observe_cursor_trail(now, self.composition.shown().as_ref());
+        self.observe_cursor_trail(now, self.shown_preedit().as_ref());
         self.retained.mark_everything();
         self.mark_pane_scenes();
         self.pacer.schedule();

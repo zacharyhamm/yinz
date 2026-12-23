@@ -73,7 +73,10 @@ impl App {
                 && self.lost.borrow().is_none()
                 && self.sender.is_some()
                 && self.messages.is_some()
-                && matches!(self.opening_handshake(), session::Handshake::CaptureOpening)
+                && matches!(
+                    self.opening_handshake(&self.endpoint),
+                    session::Handshake::CaptureOpening { .. }
+                )
                 && self.connection_geometry.received_frame
                 && self.opening.is_none()
                 && self.pending_switch.is_none()

@@ -1,10 +1,23 @@
 use unicode_width::UnicodeWidthChar;
 use winit::event::Ime;
 
+use crate::input::prediction::Prediction;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Preedit {
     text: String,
     cursor: Option<(usize, usize)>,
+    cover: usize,
+    style: PreeditStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreeditStyle {
+    /// Text of an input method, underlined in the colors of the cell at the cursor.
+    #[default]
+    Composition,
+    /// Typed text that the program has not shown yet. It looks like the text left of the cursor.
+    Predicted { underline: bool },
 }
 
 impl Preedit {
@@ -12,7 +25,36 @@ impl Preedit {
         Self {
             text: text.into(),
             cursor,
+            ..Default::default()
         }
+    }
+
+    /// Each character of a prediction is one column wide.
+    pub fn predicted(prediction: &Prediction) -> Self {
+        let start = prediction.column - prediction.cover;
+        let end = prediction
+            .text
+            .char_indices()
+            .nth(prediction.cursor_column - start)
+            .map_or(prediction.text.len(), |(offset, _)| offset);
+        Self {
+            text: prediction.text.clone(),
+            cursor: Some((end, end)),
+            cover: prediction.cover,
+            style: PreeditStyle::Predicted {
+                underline: prediction.underline,
+            },
+        }
+    }
+
+    /// How many cells left of the cursor to cover. The text starts at the leftmost of them, and
+    /// those it does not reach become blank.
+    pub fn cover(&self) -> usize {
+        self.cover
+    }
+
+    pub fn style(&self) -> PreeditStyle {
+        self.style
     }
 
     #[cfg(test)]

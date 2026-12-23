@@ -6,6 +6,9 @@ use super::*;
 use crate::emulation::screen_buffer::CursorShape;
 use crate::emulation::terminal::TerminalState;
 use crate::testing::painter::Painter;
+use yinz_types::mouse::MouseEvent;
+use yinz_types::position::Position;
+use yinz_types::structured_render::PaneMouse;
 
 const ROWS: usize = 12;
 
@@ -149,6 +152,33 @@ impl Session {
             _ => {},
         }
         self.texts.push(text);
+    }
+
+    /// End the run without changing the text: by a key that hides what is drawn, or by an Enter or
+    /// a pointer motion, which keep it. The motion takes no message number.
+    fn end_run(&mut self, tc: &hegel::TestCase) {
+        match tc.draw(generators::sampled_from(vec![
+            Some(BareKey::End),
+            Some(BareKey::Enter),
+            None,
+        ])) {
+            Some(key) => self.key(key),
+            None => {
+                let event = MouseEvent::new_buttonless_motion(Position::new(1, 1));
+                self.predictor.sent(
+                    &ClientToServerMsg::PaneMouse(PaneMouse {
+                        epoch: 0,
+                        revision: 0,
+                        token: 0,
+                        dx: 0,
+                        dy: 0,
+                        event,
+                    }),
+                    self.now,
+                );
+                self.log.push("motion".to_owned());
+            },
+        }
     }
 
     fn sent(&self) -> usize {
@@ -297,7 +327,7 @@ fn nothing_is_left_once_everything_is_shown(tc: hegel::TestCase) {
     for _ in 0..draw_steps(&tc, 40) {
         // One key in eight ends the run without changing the text.
         if !redraws && tc.draw(generators::integers::<u8>().max_value(7)) == 7 {
-            session.key(BareKey::End);
+            session.end_run(&tc);
         } else {
             let key = draw_key(&tc, "abcde ");
             session.key(key);
@@ -363,7 +393,7 @@ fn repeated_letters_joined_at_the_left_edge_are_never_drawn_too_early(tc: hegel:
     for _ in 0..draw_steps(&tc, 30) {
         // One key in eight ends the run without changing the text.
         if tc.draw(generators::integers::<u8>().max_value(7)) == 7 {
-            session.key(BareKey::End);
+            session.end_run(&tc);
         } else {
             let key = draw_key(&tc, "ab");
             if key != BareKey::Backspace || session.typed().len() > first {
@@ -428,7 +458,7 @@ fn most_text_is_drawn_at_once_on_a_slow_link() {
 /// and its count may have arrived. The terminal does not echo the password: letters that it
 /// does echo before a program turns echo off prove the run, as the module says. Both lines can
 /// contain corrected typos. No letter is typed twice within a line, because repeated ones can
-/// rarely be confused.
+/// rarely be confused. What Enter leaves drawn is the rest of the command.
 #[hegel::test(test_cases = 500)]
 fn a_password_typed_ahead_is_never_drawn(tc: hegel::TestCase) {
     let mut session = Session::new(40, Layout::Hard, Echo::Plain, "$ ");
@@ -441,15 +471,37 @@ fn a_password_typed_ahead_is_never_drawn(tc: hegel::TestCase) {
             session.frame();
         }
     }
+    // The screen column where drawn text starts, and the text.
+    let drawn = |session: &Session| {
+        let prediction = session.predictor.prediction()?;
+        Some((prediction.column - prediction.cover, prediction.text))
+    };
+    let at_enter = drawn(&session);
     session.key(BareKey::Enter);
-    assert_eq!(session.predictor.prediction(), None);
+    assert_eq!(drawn(&session), at_enter);
+    let check = |session: &Session| {
+        let Some((start, text)) = drawn(session) else {
+            return;
+        };
+        let (first, whole) = at_enter.as_ref().expect("nothing was drawn at Enter");
+        let whole: Vec<char> = whole.chars().collect();
+        // Cells left of the text drawn at Enter were already covered or shown.
+        let rest: String = start
+            .checked_sub(*first)
+            .and_then(|skipped| whole.get(skipped..))
+            .unwrap_or_else(|| panic!("drew {text:?} at {start}, outside of {at_enter:?}"))
+            .iter()
+            .collect();
+        assert_eq!(text, rest);
+    };
     for key in &password {
         session.key(*key);
-        assert_eq!(session.predictor.prediction(), None);
+        check(&session);
         session.advance(&tc);
         if tc.draw(generators::booleans()) {
             let line = |text: &[char]| "$ ".chars().chain(text.iter().copied()).collect();
-            let shown = if session.echoed <= command.len() {
+            let prompted = session.echoed > command.len();
+            let shown = if !prompted {
                 let line: Vec<char> = line(&session.texts[session.echoed]);
                 Shown {
                     cursor: Some((0, line.len())),
@@ -463,7 +515,10 @@ fn a_password_typed_ahead_is_never_drawn(tc: hegel::TestCase) {
                 }
             };
             session.show(&shown, 0);
-            assert_eq!(session.predictor.prediction(), None);
+            check(&session);
+            if prompted {
+                assert_eq!(session.predictor.prediction(), None);
+            }
         }
     }
 }

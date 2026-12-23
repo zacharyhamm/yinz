@@ -2293,6 +2293,48 @@ overlay_tab_plugins {{ tool; }}"#
     }
 
     #[test]
+    fn plugin_runners_mixed_save_shadowed_predictive_echo() {
+        let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
+        let clients = f.state.read().unwrap().interactive_client_ids();
+        assert_eq!(clients.len(), 2);
+        let overlay = f.dir.path().join("config.d");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(
+            overlay.join("zz.kdl"),
+            r#"terminal { predictive_echo false; }"#,
+        )
+        .unwrap();
+        f.seed(A);
+        f.apply(
+            clients[0],
+            &format!("{B}\nterminal {{ predictive_echo true; }}"),
+            true,
+            true,
+        )
+        .unwrap();
+
+        let managed = std::fs::read_to_string(overlay.join("yinz-managed.kdl")).unwrap();
+        let managed = Config::from_kdl(&managed, None).unwrap();
+        assert_eq!(managed.terminal.predictive_echo, Some(true));
+        let resolved = f.dirs().observe(None).unwrap().resolved;
+        assert_eq!(resolved.plugin_runners["demo"].program, "B");
+        assert_eq!(resolved.terminal.predictive_echo, Some(false));
+        f.with(|s| {
+            let state = &s.session_configuration;
+            assert_eq!(state.saved_config.terminal.predictive_echo, Some(false));
+            assert_eq!(
+                state.application_theme_source().terminal.predictive_echo,
+                Some(false)
+            );
+        });
+        for client in clients {
+            let live = f.client_config(client);
+            assert_eq!(live.plugin_runners["demo"].program, "B");
+            assert_eq!(live.terminal.predictive_echo, Some(false), "{client:?}");
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_shadowed_mouse_preserves_shell_and_theme() {
         let f = Fixture::new(&[CLIENT]);
         let overlay = f.dir.path().join("config.d");

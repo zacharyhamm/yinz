@@ -283,7 +283,7 @@ impl Fixture {
         );
         assert!(self.app.switch_notice.is_none());
         assert_eq!(
-            session::Participation::of(&self.app.opening_handshake()),
+            session::Participation::of(&self.app.opening_handshake(&self.app.endpoint)),
             session::Participation::Participant,
             "the reconnect opening advertises native participation"
         );
