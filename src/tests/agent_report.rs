@@ -526,7 +526,7 @@ fn bypassed_codex_launches_preserve_arguments_and_socket_config_is_not_pane_iden
 
 #[test]
 fn standalone_codex_hooks_reject_reference_less_panes() {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     use std::os::unix::{net::UnixStream, process::CommandExt};
 
     const CHILD_ENV: &str = "YINZ_TEST_CODEX_PANE";
@@ -536,6 +536,11 @@ fn standalone_codex_hooks_reject_reference_less_panes() {
         peer.set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut replies = BufReader::new(peer.try_clone().unwrap());
+        // The pane's output goes with its session, so the test that owns it reports a failure here.
+        let failures = peer.try_clone().unwrap();
+        std::panic::set_hook(Box::new(move |panic| {
+            let _ = writeln!(&failures, "failed {panic}");
+        }));
         assert!(std::env::var_os("YINZ_PANE_REF").is_none());
         let pane = std::env::var("YINZ_PANE_ID").unwrap();
         for case in [
@@ -551,63 +556,64 @@ fn standalone_codex_hooks_reject_reference_less_panes() {
             "empty-remote-token",
             "detached-daemon",
         ] {
-            let mut reporter = Command::new(root.join("bin/yinz"));
-            reporter
-                .args(["agent", "codex-report"])
-                .env("YINZ_SOCKET_DIR", root.join("socket-alias"))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            match case {
-                "missing-pane" => {
-                    reporter.env_remove("YINZ_PANE_ID");
-                },
-                "invalid-pane" => {
-                    reporter.env("YINZ_PANE_ID", "invalid");
-                },
-                "missing-session" => {
-                    reporter.env_remove("YINZ_SESSION_NAME");
-                },
-                "invalid-session" => {
-                    reporter.env("YINZ_SESSION_NAME", "..");
-                },
-                "mismatched-session" => {
-                    reporter.env("YINZ_SESSION_NAME", "other-session");
-                },
-                "invalid-reference" => {
-                    reporter.env("YINZ_PANE_REF", "invalid");
-                },
-                "empty-reference" => {
-                    reporter.env("YINZ_PANE_REF", "");
-                },
-                "remote-token" => {
-                    reporter.env("YINZ_REMOTE_PANE_TOKEN", "stale-token");
-                },
-                "empty-remote-token" => {
-                    reporter.env("YINZ_REMOTE_PANE_TOKEN", "");
-                },
-                "detached-daemon" => unsafe {
-                    // Keep the live pane and its environment, but leave its Unix session.
-                    reporter.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(Into::into));
-                },
-                _ => {},
-            }
-            let mut child = reporter.spawn().unwrap();
-            write_event(
-                &mut child,
-                &serde_json::json!({
-                    "hook_event_name": "UserPromptSubmit", "session_id": case,
-                    "cwd": "/work/repo", "prompt": "private prompt"
-                })
-                .to_string(),
-            );
-            let output = child.wait_with_output().unwrap();
-            assert!(
-                output.status.success(),
-                "{case}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(output.stdout.is_empty());
+            within_deadline(|_| {
+                let mut reporter = Command::new(root.join("bin/yinz"));
+                reporter
+                    .args(["agent", "codex-report"])
+                    .env("YINZ_SOCKET_DIR", root.join("socket-alias"))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                match case {
+                    "missing-pane" => {
+                        reporter.env_remove("YINZ_PANE_ID");
+                    },
+                    "invalid-pane" => {
+                        reporter.env("YINZ_PANE_ID", "invalid");
+                    },
+                    "missing-session" => {
+                        reporter.env_remove("YINZ_SESSION_NAME");
+                    },
+                    "invalid-session" => {
+                        reporter.env("YINZ_SESSION_NAME", "..");
+                    },
+                    "mismatched-session" => {
+                        reporter.env("YINZ_SESSION_NAME", "other-session");
+                    },
+                    "invalid-reference" => {
+                        reporter.env("YINZ_PANE_REF", "invalid");
+                    },
+                    "empty-reference" => {
+                        reporter.env("YINZ_PANE_REF", "");
+                    },
+                    "remote-token" => {
+                        reporter.env("YINZ_REMOTE_PANE_TOKEN", "stale-token");
+                    },
+                    "empty-remote-token" => {
+                        reporter.env("YINZ_REMOTE_PANE_TOKEN", "");
+                    },
+                    "detached-daemon" => unsafe {
+                        // Keep the live pane and its environment, but leave its Unix session.
+                        reporter.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(Into::into));
+                    },
+                    _ => {},
+                }
+                let mut child = reporter.spawn().unwrap();
+                write_event_within_deadline(
+                    &mut child,
+                    &serde_json::json!({
+                        "hook_event_name": "UserPromptSubmit", "session_id": case,
+                        "cwd": "/work/repo", "prompt": "private prompt"
+                    })
+                    .to_string(),
+                );
+                let output = child.wait_with_output().unwrap();
+                if !output.status.success() {
+                    return Err(format!("{case}: {output:?}"));
+                }
+                assert!(output.stdout.is_empty());
+                Ok(())
+            });
             writeln!(peer, "{pane} {case}").unwrap();
             let mut ack = String::new();
             assert!(replies.read_line(&mut ack).unwrap() > 0);
@@ -740,6 +746,11 @@ fn standalone_codex_hooks_reject_reference_less_panes() {
             break;
         }
         let (pane, case) = line.trim().split_once(' ').unwrap();
+        if pane == "failed" {
+            let mut rest = String::new();
+            reports.read_to_string(&mut rest).unwrap();
+            panic!("the pane failed after {count} cases: {case}\n{rest}");
+        }
         let output = session
             .command()
             .args(["--session", "report-test", "action", "list-panes", "--json"])
