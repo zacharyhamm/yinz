@@ -23,6 +23,8 @@ struct Segment {
     cells: Range<usize>,
     before: usize,
     after: usize,
+    /// Whether an icon at its end fills the first blank cell after it too.
+    spills: bool,
 }
 
 enum Piece {
@@ -106,6 +108,7 @@ fn segments(cells: &[RowCell], face: Range<usize>) -> Vec<Segment> {
                 cells: col..col + 1,
                 before: blank,
                 after: 0,
+                spills: false,
             }),
         }
         open = true;
@@ -120,7 +123,7 @@ fn place(segment: &Segment, cell: u32, width: f32) -> f32 {
     let cell = cell as f32;
     let (start, end) = (
         segment.cells.start as f32 * cell,
-        segment.cells.end as f32 * cell,
+        (segment.cells.end + usize::from(segment.spills)) as f32 * cell,
     );
     let (before, after) = (segment.before, segment.after);
     let x = if before == 0 || after == 0 {
@@ -140,19 +143,25 @@ fn place(segment: &Segment, cell: u32, width: f32) -> f32 {
 /// The pixels a label can use.
 fn room(segment: &Segment, cell: f32) -> (f32, f32) {
     let half = |blank: usize| if blank > 0 { cell / 2.0 } else { 0.0 };
+    let after = if segment.spills {
+        cell
+    } else {
+        half(segment.after)
+    };
     (
         segment.cells.start as f32 * cell - half(segment.before),
-        segment.cells.end as f32 * cell + half(segment.after),
+        segment.cells.end as f32 * cell + after,
     )
 }
 
-/// Splits a segment into text in the label's font and cells that it lacks.
+/// Splits a segment into text in the label's font and cells that it lacks, and notes in the segment
+/// whether the last of them spills out of it.
 fn pieces(
     context: &RowContext<'_>,
     cache: &mut GlyphCache,
     cells: &[RowCell],
     row: usize,
-    segment: &Segment,
+    segment: &mut Segment,
     kind: LabelKind,
 ) -> Option<Vec<Piece>> {
     let mut pieces: Vec<Piece> = Vec::new();
@@ -197,10 +206,12 @@ fn pieces(
             continue;
         }
         // An icon can fill the blank cell after it too.
+        let last = end == segment.cells.end;
         let spills = !entry.complex
-            && end < segment.cells.end
+            && (!last || segment.after > 0)
             && spill_room(cells, context.state.geometry(), row, col) > 0
             && !cache.fills_cell(style, entry.cell.character());
+        segment.spills = last && spills;
         let end = end + usize::from(spills);
         match pieces.last_mut() {
             Some(Piece::Cells(last)) => last.end = end,
@@ -317,7 +328,8 @@ fn shift(out: &mut RowScene, (rects, glyphs, colors): (usize, usize, usize), dx:
 
 /// Draws the labels in the row `source` that have a font of their own, and marks their cells in
 /// `drawn`. The cells start at `origin_y` in the scene of the row `target`. Of another row than its
-/// own, that is only the labels that move.
+/// own, that is only the labels that move. Its rects are boxes for
+/// characters that no font has, which go over the backgrounds.
 pub(super) fn push_labels(
     out: &mut RowScene,
     context: &RowContext<'_>,
@@ -348,8 +360,9 @@ pub(super) fn push_labels(
                     continue;
                 }
                 let place = (source, origin_y + down);
-                if push_segment(out, context, cache, cells, place, &segment, kind) {
-                    drawn[segment.cells].fill(true);
+                let own = segment.cells.clone();
+                if push_segment(out, context, cache, cells, place, segment, kind) {
+                    drawn[own].fill(true);
                 }
             }
         }
@@ -363,7 +376,7 @@ fn push_segment(
     cache: &mut GlyphCache,
     cells: &[RowCell],
     (row, origin_y): (usize, i32),
-    segment: &Segment,
+    mut segment: Segment,
     kind: LabelKind,
 ) -> bool {
     // A selection, the cursor and an input method show cells, which then have to be where the
@@ -378,7 +391,7 @@ fn push_segment(
     if in_cells {
         return false;
     }
-    let Some(pieces) = pieces(context, cache, cells, row, segment, kind) else {
+    let Some(pieces) = pieces(context, cache, cells, row, &mut segment, kind) else {
         return false;
     };
     let metrics = context.metrics;
@@ -410,7 +423,7 @@ fn push_segment(
         // Nothing here is in the label's font.
         return false;
     };
-    let (left, right) = room(segment, metrics.width as f32);
+    let (left, right) = room(&segment, metrics.width as f32);
     let fixed: f32 = laid
         .iter()
         .filter(|piece| matches!(piece, Laid::Cells(_)))
@@ -443,7 +456,7 @@ fn push_segment(
 
     let height = origin_y..origin_y + metrics.height as i32;
     let limits = (left.floor() as i32, right.ceil() as i32);
-    let mut pen = place(segment, metrics.width, width);
+    let mut pen = place(&segment, metrics.width, width);
     for piece in &laid {
         match piece {
             Laid::Cells(range) => {
@@ -516,7 +529,7 @@ fn push_cells(
 ) {
     let metrics = context.metrics;
     let mut text = String::new();
-    for col in range {
+    for col in range.clone() {
         let entry = &cells[col];
         if !entry.paint.draw_glyph {
             continue;
@@ -532,7 +545,12 @@ fn push_cells(
             }
             continue;
         }
-        let spill = spill_room(cells, context.state.geometry(), row, col);
+        // Something else can be drawn right after these cells, such as an ellipsis.
+        let spill = if col + 1 < range.end {
+            spill_room(cells, context.state.geometry(), row, col)
+        } else {
+            0
+        };
         let origin = ((col as u32 * metrics.width) as i32, origin_y);
         push_glyphs(out, cache, entry, origin, metrics, spill);
     }

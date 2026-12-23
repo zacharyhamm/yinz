@@ -1186,7 +1186,8 @@ stays at the side it was aligned to. One that is too wide shrinks to as little a
 size and then ends in `…`. A font that is too tall for the row shrinks to fit it. Characters
 that the font lacks, such as emoji and icons, keep the terminal's fonts and cells. A label
 is drawn in cells of the terminal's font while part of it is selected or under the cursor,
-and always if it has right-to-left text.
+and always if it has right-to-left text. `ligatures` and `font_features` apply to labels in
+the terminal's font, and another font keeps its own ligatures.
 
 A blank `button_font` or `title_font` is the terminal's font, so `title_font ""` keeps
 titles in it when buttons have another. With `system_fonts false` no family is looked up,

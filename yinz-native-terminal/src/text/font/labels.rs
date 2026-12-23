@@ -2,12 +2,14 @@
 //! in the terminal's cells, and their shaped text. Without such a font, a label is drawn in cells like
 //! any other text.
 use crate::text::font::{
-    farthest, script_of, FaceRequest, FaceStyle, FontId, FontOptions, FontStack, Glyph,
-    GlyphBitmap, GlyphId, EMBEDDED_BOLD_THRESHOLD, MAX_FONT_SIZE, MIN_FONT_SIZE, PRIMARY_SOURCES,
+    farthest, script_of, FaceRequest, FaceStyle, FontFeature, FontId, FontOptions, FontStack,
+    Glyph, GlyphBitmap, GlyphId, EMBEDDED_BOLD_THRESHOLD, LIGATURE_FEATURES, MAX_FONT_SIZE,
+    MIN_FONT_SIZE, PRIMARY_SOURCES,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
 use swash::shape::Direction;
+use swash::tag_from_bytes;
 use swash::zeno::Vector;
 
 /// Shaped labels kept before the next miss clears them all. A screen shows far fewer.
@@ -41,6 +43,8 @@ impl LabelKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct LabelFaces {
     faces: [FontId; 4],
+    /// Whether they are the terminal's font, whose ligatures and features then apply.
+    terminal: bool,
     /// The size asked for, before it is cut to what fits a cell.
     requested: f32,
     size: f32,
@@ -96,11 +100,13 @@ impl FontStack {
                 .family
                 .as_deref()
                 .and_then(|family| self.named_faces(kind, family, label, options));
+            let terminal = named.is_none() || label.family == options.family;
             let faces = named.unwrap_or_else(|| self.terminal_faces(label, options));
             let requested =
                 (options.size * label.scale.unwrap_or(1.0)).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
             self.labels.fonts[kind as usize] = Some(LabelFaces {
                 faces,
+                terminal,
                 requested,
                 size: requested,
                 rise: 0,
@@ -262,7 +268,29 @@ impl FontStack {
             .all(|character| self.map(font, character).is_some())
     }
 
-    /// Shapes `text` with the font's own advances, kerning and ligatures.
+    /// The features set for labels in `font`: those of other text if it is the terminal's font.
+    /// Another font keeps its own ligatures.
+    fn label_features(&self, font: FontId) -> Vec<FontFeature> {
+        let mut labels = self.labels.fonts.iter().flatten();
+        if !labels.any(|label| label.terminal && label.faces.contains(&font)) {
+            return Vec::new();
+        }
+        if self.shapes {
+            return self.features.clone();
+        }
+        let off = |tag: &[u8; 4]| FontFeature {
+            tag: *tag,
+            value: 0,
+        };
+        LIGATURE_FEATURES.map(off).to_vec()
+    }
+
+    /// Forgets text shaped with other features.
+    pub(super) fn forget_shaped_labels(&mut self) {
+        self.labels.shaped.clear();
+    }
+
+    /// Shapes `text` with the font's own advances and kerning.
     pub fn shape_label(&mut self, font: FontId, size: f32, text: &str) -> Rc<ShapedLabel> {
         let key = (font, size.to_bits());
         if let Some(shaped) = self
@@ -290,12 +318,18 @@ impl FontStack {
         let Some(face) = self.faces.get(font.0).copied() else {
             return ShapedLabel::default();
         };
+        let features = self.label_features(font);
         let mut shaper = self
             .shaping
             .builder(face)
             .script(script_of(text))
             .direction(Direction::LeftToRight)
             .size(size)
+            .features(
+                features
+                    .iter()
+                    .map(|feature| (tag_from_bytes(&feature.tag), feature.value)),
+            )
             .normalized_coords(self.coords[font.0].iter())
             .build();
         shaper.add_str(text);

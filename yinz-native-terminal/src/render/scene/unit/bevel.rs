@@ -559,3 +559,24 @@ fn a_change_of_edges_rebuilds_the_scene() {
     refresh(&mut scene, &state, &mut cache);
     assert!(!scene.rebuilt_everything() && scene.rebuilt_rows().is_empty());
 }
+
+/// The first row's colours can continue into the window's padding, which makes it higher.
+#[test]
+fn deep_edges_are_as_thick_in_every_row_of_a_button() {
+    let state = Painter::state(2, 8, |painter| {
+        painter.styled(0, 1, "    ", face(RAISED));
+        painter.styled(1, 1, "    ", face(JOINED));
+    });
+    let metrics = metrics();
+    let height = metrics.height as i32;
+    let set = edges_set(depths(16, None, None), 1.0).unwrap();
+    let places = row_places(0..2, 0, (metrics.height, 0), -30..2 * height, (0, 0));
+    let edges = edges_of(&state, set, Some(places));
+    let left = metrics.width as i32;
+    let thickness = |y: i32| {
+        (left..left + 4 * metrics.width as i32)
+            .take_while(|x| pixel(&edges, *x, y).is_some())
+            .count()
+    };
+    assert_eq!(thickness(height / 2), thickness(height + height / 2));
+}

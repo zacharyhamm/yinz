@@ -185,3 +185,42 @@ fn labels_are_shaped_with_the_fonts_own_widths_and_kerning() {
     let again = shape("a b");
     assert!(Rc::ptr_eq(&label, &again), "kept");
 }
+
+#[test]
+fn labels_in_the_terminals_font_follow_its_ligatures_and_features() {
+    let build = |ligatures, features: &[&str], family: Option<&str>| {
+        let options = FontOptions {
+            ligatures,
+            features: features
+                .iter()
+                .map(|feature| crate::text::font::FontFeature::parse(feature).unwrap())
+                .collect(),
+            buttons: Some(LabelFont {
+                family: family.map(str::to_owned),
+                weight: Some(700),
+                ..LabelFont::default()
+            }),
+            ..FontOptions::default()
+        };
+        FontStack::build_with(&options, None).unwrap()
+    };
+    let glyphs = |fonts: &mut FontStack| -> Vec<GlyphId> {
+        let face = button(fonts, FaceStyle::Regular);
+        let shaped = fonts.shape_label(face.font, face.size, "->");
+        shaped.glyphs.iter().map(|glyph| glyph.glyph).collect()
+    };
+    let joined = glyphs(&mut build(true, &[], None));
+    let apart = glyphs(&mut build(false, &[], None));
+    assert_ne!(joined, apart);
+    assert_eq!(glyphs(&mut build(true, &["-calt"], None)), apart);
+    assert_eq!(glyphs(&mut build(false, &["+calt"], None)), joined);
+
+    // A reload changes them without new fonts.
+    let mut fonts = build(true, &[], None);
+    assert_eq!(glyphs(&mut fonts), joined);
+    fonts.update_shaping(&FontOptions {
+        ligatures: false,
+        ..FontOptions::default()
+    });
+    assert_eq!(glyphs(&mut fonts), apart);
+}

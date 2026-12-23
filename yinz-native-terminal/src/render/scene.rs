@@ -1170,6 +1170,7 @@ pub struct RowScratch {
     beside: Vec<RowCell>,
     run_keys: Vec<Option<RunKey>>,
     shaped: Vec<bool>,
+    boxes: Vec<Rect>,
     text: String,
     unit_text: String,
 }
@@ -1375,6 +1376,7 @@ fn push_cells(
     let RowScratch {
         run_keys,
         shaped,
+        boxes,
         text,
         unit_text,
         ..
@@ -1385,7 +1387,11 @@ fn push_cells(
     shaped.clear();
     shaped.resize(context.size.cols, false);
     let place = (source, target, origin_y);
+    let first = out.rects.len();
     labels::push_labels(out, context, cache, row_paints, place, shaped);
+    // The backgrounds of the labels' cells come first.
+    boxes.clear();
+    boxes.extend(out.rects.drain(first..));
     if context.shaping {
         run_keys.clear();
         for (col, paint) in row_paints.iter().enumerate().take(context.size.cols) {
@@ -1548,6 +1554,7 @@ fn push_cells(
             );
         }
     }
+    out.rects.append(boxes);
 }
 
 /// Draws the color of a cell that moves with its text, as far as it shows in the row `target`.

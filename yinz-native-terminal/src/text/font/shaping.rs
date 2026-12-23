@@ -41,6 +41,7 @@ impl FontStack {
         self.shapes = options.ligatures || !self.features.is_empty();
         self.shaped
             .retain(|(_, shaping), _| *shaping == Shaping::Cluster);
+        self.forget_shaped_labels();
         self.report_unprovided_features(&options.features);
     }
 

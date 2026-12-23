@@ -100,6 +100,7 @@ fn a_label_keeps_its_place_between_the_blanks_around_it() {
         cells: 10..14,
         before,
         after,
+        spills: false,
     };
     // Cells 10 to 14 are pixels 100 to 140.
     assert_eq!(place(&segment(1, 1), 10, 20.0), 110.0);
@@ -111,6 +112,13 @@ fn a_label_keeps_its_place_between_the_blanks_around_it() {
     // A wider label uses half of the blanks.
     assert_eq!(place(&segment(1, 1), 10, 50.0), 95.0);
     assert_eq!(place(&segment(1, 5), 10, 48.0), 97.0);
+    // An icon at the end has the blank cell after it.
+    let icon = Segment {
+        spills: true,
+        ..segment(1, 1)
+    };
+    assert_eq!(place(&icon, 10, 50.0), 100.0);
+    assert_eq!(place(&icon, 10, 55.0), 95.0);
 }
 
 #[test]
@@ -317,15 +325,11 @@ fn a_larger_label_stays_in_its_row() {
     }
 }
 
-/// Rows closer together than cells are drawn one by one, so each has the whole label. Whole rows are
-/// drawn together and have it once.
-#[test]
-fn a_label_moves_to_the_middle_of_its_rows_beside_a_notch() {
-    let mut cache = cache();
-    let (height, text) = (cache.metrics().height, cache.text_span());
-    let state = Painter::state(3, 24, |painter| {
-        painter.styled(0, 0, " illicit ", on_button);
-        painter.styled(1, 0, "         ", |cell| {
+/// A button of two rows with `text` in the first one.
+fn tall_button(text: &str) -> TerminalState {
+    Painter::state(3, 24, |painter| {
+        painter.styled(0, 0, text, on_button);
+        painter.styled(1, 0, &" ".repeat(text.chars().count()), |cell| {
             on_button(cell);
             cell.attrs |= ButtonCell {
                 joined: true,
@@ -334,25 +338,42 @@ fn a_label_moves_to_the_middle_of_its_rows_beside_a_notch() {
             .attrs();
         });
         painter.hidden_cursor(2, 0);
-    });
+    })
+}
+
+/// The scene with the first two rows beside a notch, each without `crop` pixels above and below.
+fn beside_a_notch(state: &TerminalState, cache: &mut GlyphCache, crop: u32) -> RetainedScene {
+    let height = cache.metrics().height;
+    let pitch = height - 2 * crop;
+    let places = row_places(0..2, 0, (pitch, crop), 0..2 * pitch as i32, (0, 0));
+    let mut scene = RetainedScene::new();
+    scene.set_buttons(None, centred(places, (pitch, crop), height));
+    scene.refresh(
+        SceneInputs {
+            state,
+            phase: BlinkPhase::On,
+            paints: &Paints::default(),
+            cursor: CursorOptions::default(),
+            hovered_link: None,
+            preedit: None,
+        },
+        cache,
+    );
+    scene
+}
+
+/// Rows closer together than cells are drawn one by one, so each has the whole label. Whole rows are
+/// drawn together and have it once.
+#[test]
+fn a_label_moves_to_the_middle_of_its_rows_beside_a_notch() {
+    let mut cache = cache();
+    let (height, text) = (cache.metrics().height, cache.text_span());
+    let state = tall_button(" illicit ");
     let still = row(&state, &mut cache, None).glyphs;
     assert!(!still.is_empty());
     for crop in [0, 2] {
         let pitch = height - 2 * crop;
-        let places = row_places(0..2, 0, (pitch, crop), 0..2 * pitch as i32, (0, 0));
-        let mut scene = RetainedScene::new();
-        scene.set_buttons(None, centred(places, (pitch, crop), height));
-        scene.refresh(
-            SceneInputs {
-                state: &state,
-                phase: BlinkPhase::On,
-                paints: &Paints::default(),
-                cursor: CursorOptions::default(),
-                hovered_link: None,
-                preedit: None,
-            },
-            &mut cache,
-        );
+        let scene = beside_a_notch(&state, &mut cache, crop);
         let above = text.top as i32 - crop as i32;
         let below = 2 * pitch as i32 - above - text.height as i32;
         let moved = |down: i32| -> Vec<GlyphQuad> {
@@ -372,5 +393,59 @@ fn a_label_moves_to_the_middle_of_its_rows_beside_a_notch() {
             _ => moved(down + (height - pitch) as i32),
         };
         assert_eq!(scene.rows()[1].glyphs, second, "{crop}");
+    }
+}
+
+#[test]
+fn a_character_no_font_has_keeps_its_box_over_the_button() {
+    let text = " a\u{10fffd}b ";
+    let shows = |scene: &RowScene| {
+        let boxes: Vec<usize> = (0..scene.rects.len())
+            .filter(|at| scene.rects[*at].color == INK)
+            .collect();
+        assert_eq!(boxes.len(), 4);
+        let covering = scene.rects.iter().rposition(|rect| rect.color == FACE);
+        assert!(covering.unwrap() < boxes[0], "{:?}", scene.rects);
+    };
+    let mut cache = cache();
+    shows(&row(&button(text), &mut cache, None));
+    for crop in [0, 2] {
+        let scene = beside_a_notch(&tall_button(text), &mut cache, crop);
+        scene.rows()[..2].iter().for_each(shows);
+    }
+}
+
+#[test]
+fn an_icon_at_the_end_of_a_label_stays_in_the_button() {
+    let mut cache = cache();
+    let width = cache.metrics().width as i32;
+    // The icon is wider than a cell, and the letters are wider than theirs.
+    for text in [" WWW\u{f013} ", " WWWWWWWW\u{f013} ", " W \u{f013} "] {
+        let cells = text.chars().count() as i32;
+        let scene = row(&button(text), &mut cache, None);
+        let (left, right) = extent(&scene.glyphs);
+        assert!(
+            left >= 0 && right <= cells * width,
+            "{text}: {left} {right}"
+        );
+    }
+}
+
+#[test]
+fn an_icon_cut_from_its_blank_does_not_cover_the_ellipsis() {
+    let mut cache = cache();
+    // An icon in one cell can reach a quarter of it beyond.
+    let overhang = cache.metrics().width as i32 / 4;
+    for before in 1..8 {
+        for after in 1..4 {
+            let text = format!("{}\u{f013} {}", "W".repeat(before), "W".repeat(after));
+            let scene = row(&button(&text), &mut cache, None);
+            let mut glyphs: Vec<_> = scene.glyphs.iter().collect();
+            glyphs.sort_by_key(|glyph| glyph.x);
+            for pair in glyphs.windows(2) {
+                let end = pair[0].x + pair[0].entry.width as i32;
+                assert!(end <= pair[1].x + overhang, "{text}: {glyphs:?}");
+            }
+        }
     }
 }

@@ -61,9 +61,11 @@ impl ButtonEdges {
                 let stroke = metrics.stroke.min(height / 4).min(metrics.width / 4).max(1);
                 (if height > 2 * stroke { stroke } else { 0 }, sunken)
             },
-            // A third of the row stays free for the label, and an edge stays in its cell.
+            // A third of the row stays free for the label, and an edge stays in its cell. Padding
+            // beside a row does not count, which the other rows of the button may not have.
             ButtonRelief::Pixels { depth, sunken } => {
-                (depth.min(height / 3).min(metrics.width), sunken)
+                let room = height.min(metrics.height) / 3;
+                (depth.min(room).min(metrics.width), sunken)
             },
         };
         let whole =
