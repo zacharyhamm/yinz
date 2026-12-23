@@ -361,15 +361,16 @@ fn most_text_is_drawn_at_once_on_a_slow_link() {
 
 /// A password typed before its prompt appears, while the command's echo is still on its way
 /// and its count may have arrived. The terminal does not echo the password: letters that it
-/// does echo before a program turns echo off prove the run, as the module says. No letter
-/// repeats within a line, because repeated ones can rarely be confused.
+/// does echo before a program turns echo off prove the run, as the module says. Both lines can
+/// contain corrected typos. No letter is typed twice within a line, because repeated ones can
+/// rarely be confused.
 #[hegel::test(test_cases = 500)]
 fn a_password_typed_ahead_is_never_drawn(tc: hegel::TestCase) {
     let mut session = Session::new(40, Layout::Hard, Echo::Plain, "$ ");
     let command = draw_line(&tc);
     let password = draw_line(&tc);
-    for typed in &command {
-        session.key(BareKey::Char(*typed));
+    for key in &command {
+        session.key(*key);
         session.advance(&tc);
         if tc.draw(generators::booleans()) {
             session.frame();
@@ -377,14 +378,14 @@ fn a_password_typed_ahead_is_never_drawn(tc: hegel::TestCase) {
     }
     session.key(BareKey::Enter);
     assert_eq!(session.predictor.prediction(), None);
-    for typed in &password {
-        session.key(BareKey::Char(*typed));
+    for key in &password {
+        session.key(*key);
         assert_eq!(session.predictor.prediction(), None);
         session.advance(&tc);
         if tc.draw(generators::booleans()) {
             let line = |text: &[char]| "$ ".chars().chain(text.iter().copied()).collect();
             let shown = if session.echoed <= command.len() {
-                let line: Vec<char> = line(&command[..session.echoed]);
+                let line: Vec<char> = line(&session.texts[session.echoed]);
                 Shown {
                     cursor: Some((0, line.len())),
                     lines: vec![line],
@@ -393,7 +394,7 @@ fn a_password_typed_ahead_is_never_drawn(tc: hegel::TestCase) {
                 let prompt: Vec<char> = "Password: ".chars().collect();
                 Shown {
                     cursor: Some((1, prompt.len())),
-                    lines: vec![line(&command), prompt],
+                    lines: vec![line(&session.texts[command.len()]), prompt],
                 }
             };
             session.show(&shown, 0);
@@ -402,11 +403,18 @@ fn a_password_typed_ahead_is_never_drawn(tc: hegel::TestCase) {
     }
 }
 
-fn draw_line(tc: &hegel::TestCase) -> Vec<char> {
-    let mut letters: Vec<char> = "abcdef ".chars().collect();
-    (0..draw_steps(tc, 6))
+/// Keys with no letter among them twice, and one Backspace in four.
+fn draw_line(tc: &hegel::TestCase) -> Vec<BareKey> {
+    let mut letters: Vec<char> = "abcdefgh ".chars().collect();
+    (0..draw_steps(tc, 8))
         .map(|_| {
-            letters.remove(tc.draw(generators::integers::<usize>().max_value(letters.len() - 1)))
+            if tc.draw(generators::integers::<u8>().max_value(3)) == 3 {
+                BareKey::Backspace
+            } else {
+                let last = letters.len() - 1;
+                let at = tc.draw(generators::integers::<usize>().max_value(last));
+                BareKey::Char(letters.remove(at))
+            }
         })
         .collect()
 }

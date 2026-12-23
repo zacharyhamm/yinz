@@ -197,12 +197,16 @@ fn a_no_break_space_shows_a_typed_space() {
     window.draws(0, "b");
 }
 
+/// The layout has applied Shift and Caps Lock to the character, and together they type `b`.
 #[test]
-fn shift_types_the_upper_case_letter() {
+fn shift_does_not_change_the_character() {
     let mut window = Window::echoed(40, "a");
     window.key_with(BareKey::Char('b'), &[KeyModifier::Shift]);
-    window.key_with(BareKey::Char('C'), &[]);
-    window.draws(0, "BC");
+    window.key_with(BareKey::Char('C'), &[KeyModifier::Shift]);
+    window.press('D');
+    window.draws(0, "bCD");
+    window.line("$ ab", Some(2));
+    window.draws(0, "CD");
 }
 
 #[test]
@@ -380,6 +384,25 @@ fn text_without_its_start_is_not_matched_as_a_whole_word() {
     window.line("$ aaa", Some(6));
     window.erase(1);
     window.line("$ aaaa", Some(6));
+    window.draws_nothing();
+}
+
+/// The frame shows the one blank that is left. The earlier `x` and that blank look like the
+/// deleted ` x ` after a wrap.
+#[test]
+fn a_blank_that_is_left_does_not_lose_to_a_deleted_word() {
+    let mut window = Window::echoed(40, "x");
+    window.key(BareKey::End);
+    window.type_text(" x ");
+    window.line("$ x x", Some(4));
+    window.line("$ x x ", Some(5));
+    window.erase(2);
+    window.draws(2, "");
+    for _ in 0..2 {
+        window.line("$ x ", None);
+        window.draws_nothing();
+    }
+    window.line("$ x ", Some(window.sent));
     window.draws_nothing();
 }
 
@@ -682,6 +705,63 @@ fn a_late_echo_after_a_deletion_is_recognized() {
     window.line("$ sudo l", Some(11));
     window.line("$ sudo ls", Some(11));
     window.draws_nothing();
+}
+
+/// The count of a typo and its deletion comes before their echo. The screen looks the same
+/// before and after both, so it does not tell that the typo can still appear.
+#[test]
+fn a_late_echo_of_a_deleted_typo_does_not_prove_a_password_typed_ahead() {
+    // The keys counted by the frame that follows the typo: both, or also an unechoed `s`.
+    for counted_after_typo in [false, true] {
+        let mut window = Window::echoed(40, "sudo l");
+        window.press('h');
+        window.erase(1);
+        window.line("$ sudo l", Some(8));
+        window.press('s');
+        if counted_after_typo {
+            window.line("$ sudo l", Some(9));
+        }
+        window.key(BareKey::Enter);
+        window.type_text("hunter2");
+        let handled = Some(if counted_after_typo { 9 } else { 8 });
+        for line in ["$ sudo lh", "$ sudo l", "$ sudo ls"] {
+            window.line(line, handled);
+            window.draws_nothing();
+        }
+    }
+}
+
+/// The letters were handled before their echo and forgotten, so the Backspace has no known
+/// text to delete. The late echo still runs from them into the space typed after it.
+#[test]
+fn a_late_echo_across_a_deletion_of_forgotten_text_proves_nothing() {
+    let mut window = Window::at(40, "$ ");
+    window.type_text("gae");
+    window.line("$ ga", Some(3));
+    window.press('c');
+    window.erase(1);
+    window.press(' ');
+    window.key(BareKey::Enter);
+    window.type_text("e hunter2");
+    window.line("$ gae ", Some(7));
+    window.draws_nothing();
+}
+
+/// Text that follows a corrected typo shows that the typo was echoed, so its letter can prove
+/// the next line.
+#[test]
+fn a_deleted_typo_is_settled_by_the_text_after_it() {
+    let mut window = Window::echoed(40, "l");
+    window.press('h');
+    window.erase(1);
+    window.line("$ l", Some(3));
+    window.press('s');
+    window.line("$ ls", Some(4));
+    window.key(BareKey::Enter);
+    window.type_text("hi");
+    window.screen(&["$ ls", "$ "], (1, 2), Some(5));
+    window.screen(&["$ ls", "$ h"], (1, 3), Some(6));
+    window.draws(0, "i");
 }
 
 /// The blank before the late `s` belongs to the prompt. It must not count as the blank typed

@@ -72,8 +72,12 @@ pub struct Predictor {
     unforgotten: Vec<char>,
     /// Edits after `base`, oldest first.
     pending: VecDeque<Edit>,
-    /// Edits already in `base` whose echo may still be confused with later text.
+    /// Edits already in `base` whose echo may still be confused with later text. Those newer
+    /// than `echoed` leave `base` as it is.
     unsettled: Vec<Edit>,
+    /// The newest edit that must have been echoed for the program to show `base`. A typed
+    /// character and the Backspace that removed it leave no trace, so their echo can be late.
+    echoed: u64,
     /// `base` began right behind other text, so where its first word starts is unknown.
     joined: bool,
     stale: Stale,
@@ -204,8 +208,7 @@ impl Predictor {
         }
         self.view = Some(view);
         if self.proven {
-            let handled = self.handled;
-            self.unsettled.retain(|edit| edit.number > handled);
+            self.settle();
         }
     }
 
@@ -285,7 +288,9 @@ impl Predictor {
             let rest = self.pending.split_off(index + 1);
             self.apply_unforgotten(index + 1);
             let line = std::mem::take(&mut self.unforgotten);
-            self.start_over();
+            // The program can still show forgotten text here, and its late echo then runs on
+            // into the text typed next. So this does not end the run in `stale`.
+            self.forget_run();
             self.unforgotten = line;
             self.pending = rest;
         }
@@ -307,8 +312,7 @@ impl Predictor {
             return;
         }
         if self.proven {
-            let handled = self.handled;
-            self.unsettled.retain(|edit| edit.number > handled);
+            self.settle();
         }
         self.apply_unforgotten(handled);
         let edits = self
@@ -325,8 +329,30 @@ impl Predictor {
     /// The program shows `text`, which includes the first `edits` pending edits.
     fn show(&mut self, text: Vec<char>, edits: usize) {
         self.apply_unforgotten(edits);
-        self.base = text;
         self.unsettled.extend(self.pending.drain(..edits));
+        // Only the edits up to the first that gives `text` must have been echoed.
+        if self.base != text {
+            let echoed = self.echoed;
+            let mut shown = std::mem::take(&mut self.base);
+            let first = self
+                .unsettled
+                .iter()
+                .filter(|edit| edit.number > echoed)
+                .find(|edit| {
+                    edit.change.apply(&mut shown);
+                    shown == text
+                });
+            if let Some(edit) = first {
+                self.echoed = edit.number;
+            }
+        }
+        self.base = text;
+    }
+
+    /// Drop the edits that the server has handled and the program has echoed.
+    fn settle(&mut self) {
+        let settled = self.handled.min(self.echoed);
+        self.unsettled.retain(|edit| edit.number > settled);
     }
 
     /// Follow the first `edits` pending edits, which are about to leave the queue.
@@ -354,6 +380,8 @@ impl Predictor {
                 self.matched = true;
             },
             Found::Unclear => self.anchor = None,
+            // Without the anchor, the next frame would no longer see that the blanks fit.
+            Found::BlanksOrWrap => {},
             Found::Nothing if handled == 0 => {},
             Found::Nothing => {
                 // The program ignored handled edits if it still shows the text before them.
@@ -362,10 +390,12 @@ impl Predictor {
                     let ignored = handled - state.edits;
                     self.show(state.text, state.edits);
                     self.apply_unforgotten(ignored);
-                    self.stale
-                        .extend(self.pending.drain(..ignored).map(|edit| edit.change));
-                    // Shown and handled, so settled.
-                    self.unsettled.clear();
+                    self.settle();
+                    let edits = self
+                        .unsettled
+                        .drain(..)
+                        .chain(self.pending.drain(..ignored));
+                    self.stale.extend(edits.map(|edit| edit.change));
                     self.proven = false;
                     self.anchor = None;
                     self.restart_after_empty();
@@ -449,7 +479,10 @@ impl Predictor {
         }
         self.measure(edits, now);
         let standing = view.standing(&text);
+        // `edits` are the fewest that explain the echo, and programs echo in order.
+        let newest = self.pending[edits - 1].number;
         self.show(text[text.len() - standing..].to_vec(), edits);
+        self.echoed = newest;
         self.unforgotten.clone_from(&self.base);
         self.joined = !view.starts_word(view.column - standing);
         self.anchor = Some(Anchor {
@@ -471,6 +504,9 @@ impl Predictor {
         let margin = view.cells.len().saturating_sub(WRAP_MARGIN);
         let mut by_column = Best::default();
         let mut by_wrap = Best::default();
+        // A text of blanks alone fits the column rule. The blanks can also be an indent, with
+        // the typed spaces swallowed, so this selects nothing but makes a wrap doubtful.
+        let mut blanks_fit = false;
         // Texts that lack handled edits. The count can come before the echo, and `e` at the
         // left edge can end both `sle` and `slee`, so they still make a wrap doubtful.
         let mut outdated_wrap = Best::default();
@@ -493,10 +529,10 @@ impl Predictor {
             {
                 reached_margin |= anchor.column + text.len() - anchor.index >= margin;
             }
-            // Blanks alone can also be an indent, with the typed spaces swallowed.
-            let column = view
-                .fits_anchor(&text, self.anchor)
+            let anchored = view.fits_anchor(&text, self.anchor);
+            let column = anchored
                 .filter(|length| text.iter().rev().take(*length).any(|typed| *typed != ' '));
+            blanks_fit |= anchored.is_some() && column.is_none();
             let wrap = view.fits_wrap(&text, self.joined, false);
             if let Some(length) = column {
                 by_column.offer(length, &text, count);
@@ -538,6 +574,7 @@ impl Predictor {
             };
         }
         match by_wrap.state {
+            Some(_) if blanks_fit => Found::BlanksOrWrap,
             Some(_) if by_wrap.tied => Found::Unclear,
             Some(wrapped)
                 if outdated_wrap.state.as_ref().is_some_and(|old| {
@@ -585,13 +622,8 @@ fn change(key: &KeyWithModifier) -> Option<Change> {
                 .iter()
                 .all(|modifier| *modifier == KeyModifier::Shift) =>
         {
-            // `KeyWithModifier` treats a letter with Shift as its upper-case form.
-            let typed = if key.key_modifiers.is_empty() {
-                character
-            } else {
-                character.to_ascii_uppercase()
-            };
-            (typed.width() == Some(1)).then(|| Change::Type(fold(typed)))
+            // The keyboard layout already applied Shift. With Caps Lock it types `a`.
+            (character.width() == Some(1)).then(|| Change::Type(fold(character)))
         },
         _ => None,
     }
@@ -790,6 +822,8 @@ enum Found {
     State(State),
     /// Several texts fit, so none can be chosen.
     Unclear,
+    /// Blanks fit where the text started, but a word also fits as if it had wrapped.
+    BlanksOrWrap,
     Nothing,
 }
 
