@@ -4521,62 +4521,89 @@ impl Tab {
     /// itself does not have to know which collection it landed in. `change_overlay_coordinates`
     /// is the direct route.
     ///
+    /// A member of a pane-tab group stands for the whole group, so the pane displayed for it is the
+    /// one that moves.
+    ///
     /// A suppressed pane is floated first. A tiled pane is floated only with `float_tiled_panes`,
-    /// and never when that would leave the tab without a selectable tiled pane.
+    /// and never when that would leave the tab without a selectable tiled pane. A pane that cannot
+    /// be floated stays where it is, and the error says why.
     pub fn change_floating_pane_coordinates(
         &mut self,
         pane_id: &PaneId,
         floating_pane_coordinates: FloatingPaneCoordinates,
         float_tiled_panes: bool,
     ) -> Result<()> {
-        // already an overlay: coordinates change, overlay-ness does not
-        if self.overlay_panes.panes_contain(pane_id) {
+        let pane_id = self.pane_owner_for_extraction(*pane_id);
+        if !self.overlay_panes.panes_contain(&pane_id)
+            && !self.floating_panes.panes_contain(&pane_id)
+        {
+            self.float_pane_to_place_it(pane_id, float_tiled_panes)?;
+        }
+        // an overlay keeps its overlay-ness and only changes coordinates. Floating a pane that is
+        // an overlay by configuration also lands it here
+        if self.overlay_panes.panes_contain(&pane_id) {
             self.overlay_panes.change_pane_coordinates(
-                *pane_id,
+                pane_id,
                 floating_pane_coordinates,
                 false,
             )?;
             self.set_force_render();
             return Ok(());
         }
-        if !self.floating_panes.panes_contain(pane_id) {
-            // a stack-list member leaves another member in its place, so floating it cannot remove
-            // the last tiled pane
-            let should_float_tiled_pane = float_tiled_panes
-                && self.tiled_panes.panes_contain(pane_id)
-                && (self.get_selectable_tiled_panes().count() > 1
-                    || self.pane_is_stack_list_member(pane_id));
-            if should_float_tiled_pane || self.suppressed_panes.contains_key(pane_id) {
-                if let Some(pane) = self.extract_pane(*pane_id, true) {
-                    self.add_floating_pane(pane, *pane_id, None, false, None)?;
-                    // the pane was on screen, so it must not vanish into a hidden layer
-                    if should_float_tiled_pane
-                        && self.floating_panes.panes_contain(pane_id)
-                        && !self.floating_panes.panes_are_shown()
-                    {
-                        self.show_floating_panes();
-                        if !self.floating_panes.has_active_panes() {
-                            self.floating_panes.focus_pane_for_all_clients(*pane_id);
-                        }
-                    }
-                }
-                // `add_floating_pane` sends an overlay-by-configuration pane straight to the
-                // overlay collection, so it may already have landed there
-                if self.overlay_panes.panes_contain(pane_id) {
-                    self.overlay_panes.change_pane_coordinates(
-                        *pane_id,
-                        floating_pane_coordinates,
-                        false,
-                    )?;
-                    self.set_force_render();
-                    return Ok(());
-                }
-            }
-        }
         self.floating_panes
-            .change_pane_coordinates(*pane_id, floating_pane_coordinates)?;
+            .change_pane_coordinates(pane_id, floating_pane_coordinates)?;
         self.set_force_render();
         self.swap_layouts.set_is_floating_damaged();
+        Ok(())
+    }
+    /// Float a tiled or suppressed pane for `change_floating_pane_coordinates`. Every refusal
+    /// comes before the pane is extracted, because `add_floating_pane` drops a pane it has no
+    /// room for.
+    fn float_pane_to_place_it(&mut self, pane_id: PaneId, float_tiled_panes: bool) -> Result<()> {
+        let is_tiled = self.tiled_panes.panes_contain(&pane_id);
+        if is_tiled {
+            if !float_tiled_panes {
+                return Err(anyhow!("pane {pane_id:?} is tiled, not floating"));
+            }
+            // a stack-list member leaves another member in its place, so floating it cannot remove
+            // the last tiled pane
+            if self.get_selectable_tiled_panes().count() <= 1
+                && !self.pane_is_stack_list_member(&pane_id)
+            {
+                return Err(anyhow!("cannot float the last tiled pane"));
+            }
+        }
+        let invoked_with = self
+            .get_pane_with_id(pane_id)
+            .with_context(|| format!("pane {pane_id:?} not found"))?
+            .invoked_with();
+        let is_overlay_by_configuration = overlay_placement_for(&None, invoked_with).is_some();
+        if !is_overlay_by_configuration && self.room_for_floating_pane().is_none() {
+            return Err(anyhow!("not enough room to float pane {pane_id:?}"));
+        }
+        // A tiled pane was on screen, so it must not vanish into a hidden layer. Raising the layer
+        // takes the keyboard from the tiled panes, and it goes to the pane being floated rather
+        // than to whichever floating pane last had it.
+        let layer_was_hidden = !self.floating_panes.panes_are_shown();
+        let takes_focus = is_tiled
+            && (layer_was_hidden
+                || self
+                    .connected_clients
+                    .to_vec()
+                    .into_iter()
+                    .any(|client_id| self.get_active_pane_id(client_id) == Some(pane_id)));
+        let pane = self
+            .extract_pane(pane_id, true)
+            .with_context(|| format!("failed to extract pane {pane_id:?} to float it"))?;
+        self.add_floating_pane(pane, pane_id, None, false, None)?;
+        if is_tiled && self.floating_panes.panes_contain(&pane_id) {
+            if layer_was_hidden {
+                self.show_floating_panes();
+            }
+            if takes_focus {
+                self.floating_panes.focus_pane_for_all_clients(pane_id);
+            }
+        }
         Ok(())
     }
     pub fn toggle_pane_borderless(&mut self, pane_id: &PaneId) -> Result<()> {

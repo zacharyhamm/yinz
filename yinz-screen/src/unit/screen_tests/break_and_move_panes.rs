@@ -1240,6 +1240,102 @@ pub fn send_cli_change_floating_pane_coordinates_action() {
     assert_snapshot!(format!("{}", snapshot_count));
 }
 
+/// The user's action floats a tiled pane, and says so when it cannot; the plugin command, which
+/// sends the same instruction without the permission, never floats one.
+#[test]
+fn only_the_routed_coordinates_action_floats_a_tiled_pane_and_refusals_are_reported() {
+    let layout = TiledPaneLayout {
+        children_split_direction: SplitDirection::Vertical,
+        children: vec![TiledPaneLayout::default(), TiledPaneLayout::default()],
+        ..Default::default()
+    };
+    let mut mock_screen = MockScreen::new(Size {
+        cols: 121,
+        rows: 40,
+    });
+    let session_metadata = mock_screen.clone_session_metadata();
+    let screen_thread = mock_screen.run(Some(layout), vec![]);
+    let terminal = |id| PaneId::Terminal(TerminalId::new(id));
+    let coordinates = || {
+        FloatingPaneCoordinates::new(
+            Some("5".to_owned()),
+            Some("4".to_owned()),
+            Some("40".to_owned()),
+            Some("10".to_owned()),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let is_floating = |id| {
+        let (response_channel, response) = crossbeam::channel::bounded(1);
+        mock_screen
+            .to_screen
+            .send(ScreenInstruction::GetPaneInfo {
+                pane_id: terminal(id),
+                response_channel,
+            })
+            .unwrap();
+        response
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap()
+            .expect("the pane must still exist")
+            .focus
+            .is_floating
+    };
+    let route = |id| {
+        route_action(
+            Action::ChangeFloatingPaneCoordinates {
+                pane_id: terminal(id),
+                coordinates: coordinates(),
+            },
+            ClientId::new(1),
+            None,
+            None,
+            session_metadata.senders.clone(),
+            None,
+            None,
+            None,
+            false,
+            true, // is_client_input
+        )
+        .unwrap()
+        .1
+        .expect("the action must be answered")
+    };
+
+    let answers = super::paneless_plugins::Answers::new();
+    mock_screen
+        .to_screen
+        .send(ScreenInstruction::ChangeFloatingPanesCoordinates(
+            vec![(terminal(1), coordinates())],
+            false,
+            answers.completion("without permission"),
+        ))
+        .unwrap();
+    let refused = &answers.wait_for(1)[0].1;
+    assert_eq!(refused.exit_status, Some(1), "{refused:?}");
+    assert!(!is_floating(1));
+
+    let floated = route(1);
+    assert_eq!(floated.exit_status, None, "{floated:?}");
+    assert_eq!(floated.error_message, None, "{floated:?}");
+    assert!(is_floating(1));
+
+    let last = route(0);
+    assert_eq!(last.exit_status, Some(1), "{last:?}");
+    assert_eq!(
+        last.error_message.as_deref(),
+        Some("cannot float the last tiled pane")
+    );
+    assert!(!is_floating(0));
+
+    let missing = route(99);
+    assert_eq!(missing.exit_status, Some(1), "{missing:?}");
+    assert!(missing.error_message.unwrap().contains("not found"));
+    mock_screen.teardown(vec![screen_thread]);
+}
+
 #[test]
 pub fn go_to_tab_by_id_verifies_screen_state() {
     let size = Size {

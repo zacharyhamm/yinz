@@ -1422,7 +1422,9 @@ fn changing_floating_coordinates_of_a_tiled_pane_floats_it() {
     // The remaining pane is the last tiled one, so it is refused.
     assert!(tab
         .change_floating_pane_coordinates(&first, floating_coordinates(), true)
-        .is_err());
+        .unwrap_err()
+        .to_string()
+        .contains("last tiled pane"));
     assert!(tab.tiled_panes.panes_contain(&first));
 }
 
@@ -1469,4 +1471,80 @@ fn changing_coordinates_without_floating_tiled_panes_moves_only_suppressed_ones(
     tab.change_floating_pane_coordinates(&second, floating_coordinates(), false)
         .unwrap();
     assert!(tab.floating_panes.panes_contain(&second));
+}
+
+#[test]
+fn changing_coordinates_without_room_to_float_keeps_the_pane_where_it_was() {
+    let second = PaneId::Terminal(TerminalId::new(2));
+    let mut tab = tab_with_two_tiled_panes(second);
+    // Half of nine rows is below the minimum height of an automatically placed pane.
+    tab.resize_whole_tab(Size { cols: 121, rows: 9 }).unwrap();
+    let refusal = |tab: &mut Tab, float_tiled_panes| {
+        tab.change_floating_pane_coordinates(&second, floating_coordinates(), float_tiled_panes)
+            .unwrap_err()
+            .to_string()
+    };
+
+    assert!(refusal(&mut tab, true).contains("not enough room"));
+    assert!(tab.tiled_panes.panes_contain(&second));
+    assert!(!tab.floating_panes.panes_are_shown());
+    assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(second));
+
+    tab.suppress_pane(second, None);
+    assert!(refusal(&mut tab, false).contains("not enough room"));
+    assert!(tab.suppressed_panes.contains_key(&second));
+}
+
+#[test]
+fn a_floated_tiled_pane_takes_the_keyboard_from_the_hidden_floating_pane() {
+    let first = PaneId::Terminal(TerminalId::new(1));
+    let second = PaneId::Terminal(TerminalId::new(2));
+    let older = PaneId::Terminal(TerminalId::new(3));
+    for focused in [second, first] {
+        let mut tab = tab_with_two_tiled_panes(second);
+        tab.new_pane(
+            older,
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::Floating(None),
+            Some(TEST_TAB_CLIENT),
+            None,
+        )
+        .unwrap();
+        assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(older));
+        tab.hide_floating_panes();
+        tab.focus_pane_with_id(focused, false, false, TEST_TAB_CLIENT)
+            .unwrap();
+        assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(focused));
+
+        tab.change_floating_pane_coordinates(&second, floating_coordinates(), true)
+            .unwrap();
+        assert!(tab.floating_panes.panes_are_shown());
+        assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(second));
+    }
+}
+
+#[test]
+fn floating_a_tiled_pane_behind_a_shown_floating_pane_leaves_the_keyboard_there() {
+    let second = PaneId::Terminal(TerminalId::new(2));
+    let older = PaneId::Terminal(TerminalId::new(3));
+    let mut tab = tab_with_two_tiled_panes(second);
+    tab.new_pane(
+        older,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::Floating(None),
+        Some(TEST_TAB_CLIENT),
+        None,
+    )
+    .unwrap();
+
+    tab.change_floating_pane_coordinates(&second, floating_coordinates(), true)
+        .unwrap();
+    assert!(tab.floating_panes.panes_contain(&second));
+    assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(older));
 }

@@ -4362,15 +4362,14 @@ impl Screen {
         }
         Ok(())
     }
+    /// Every pane is tried. The error names each one that could not be placed.
     pub fn change_floating_panes_coordinates(
         &mut self,
         pane_ids_and_coordinates: Vec<(PaneId, FloatingPaneCoordinates)>,
         float_tiled_panes: bool,
-    ) {
-        if let Err(error) = self.validate_multipane_coordinates(&pane_ids_and_coordinates) {
-            Err::<(), _>(error).non_fatal();
-            return;
-        }
+    ) -> Result<()> {
+        self.validate_multipane_coordinates(&pane_ids_and_coordinates)?;
+        let mut refused = vec![];
         let mut applied = std::collections::HashSet::new();
         for (pane_id, coordinates) in pane_ids_and_coordinates {
             if let Some(info) = self
@@ -4380,10 +4379,20 @@ impl Screen {
             {
                 continue;
             }
-            if let Some(tab) = self.tab_containing_pane_mut(pane_id) {
-                tab.change_floating_pane_coordinates(&pane_id, coordinates, float_tiled_panes)
-                    .non_fatal();
+            let result = match self.tab_containing_pane_mut(pane_id) {
+                Some(tab) => {
+                    tab.change_floating_pane_coordinates(&pane_id, coordinates, float_tiled_panes)
+                },
+                None => Err(anyhow!("Pane with id {pane_id:?} not found")),
+            };
+            if let Err(error) = result {
+                refused.push(format!("{error:#}"));
             }
+        }
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(refused.join("; ")))
         }
     }
     pub fn toggle_pane_borderless(&mut self, pane_id: PaneId) {

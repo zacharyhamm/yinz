@@ -2024,3 +2024,83 @@ fn refused_reveal_restores_parked_pane_tab_children() {
     assert_eq!(tab.take_pending_respawn(child), Some(respawn));
     assert_eq!(tab.pane_tabs_info(info.id).unwrap().pane_id, owner);
 }
+
+/// A command naming a hidden member acts on the pane displayed for its group, under the rules for
+/// that pane.
+#[test]
+fn changing_coordinates_of_a_hidden_pane_tab_follows_the_rules_for_its_displayed_pane() {
+    let (mut tab, _receiver) = create_new_tab_with_plugin_receiver(
+        Size {
+            cols: 121,
+            rows: 40,
+        },
+        ModeInfo::default(),
+    );
+    let client = ClientId::new(1);
+    let hidden = PaneId::Plugin(PluginId::new(100));
+    let sibling = PluginId::new(101);
+    let displayed = PaneId::Plugin(sibling);
+    tab.new_pane(
+        hidden,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::default(),
+        Some(client),
+        None,
+    )
+    .unwrap();
+    let info = tab.mount_pane_tabs(hidden, layout(), 0, client).unwrap();
+    let run = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+        "yinz:fixture-plugin-for-tests",
+        &None,
+        None,
+        None,
+    )
+    .unwrap();
+    tab.select_pane_tab(info.id, 1, client).unwrap();
+    tab.pane_tab_loaded(info.id, 1, 1, Ok((sibling, run)))
+        .unwrap();
+    assert!(tab.suppressed_panes.contains_key(&hidden));
+    assert!(tab.tiled_panes.panes_contain(&displayed));
+    let coordinates = |x: &str| {
+        yinz_types::geometry::FloatingPaneCoordinates::new(
+            Some(x.to_owned()),
+            Some("4".to_owned()),
+            Some("40".to_owned()),
+            Some("10".to_owned()),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+
+    assert!(tab
+        .change_floating_pane_coordinates(&hidden, coordinates("5"), false)
+        .is_err());
+    assert!(tab.tiled_panes.panes_contain(&displayed));
+    assert!(tab.suppressed_panes.contains_key(&hidden));
+    assert!(!tab.floating_panes.has_panes());
+
+    // The second placement moves the group that the first one floated.
+    for (x, float_tiled_panes) in [("5", true), ("7", false)] {
+        tab.change_floating_pane_coordinates(&hidden, coordinates(x), float_tiled_panes)
+            .unwrap();
+        assert_eq!(
+            tab.floating_panes.pane_ids().collect::<Vec<_>>(),
+            [&displayed]
+        );
+        let pane = tab.floating_panes.get_pane(displayed).unwrap();
+        assert_eq!(pane.pid(), displayed);
+        assert_eq!(pane.position_and_size().x.to_string(), x);
+        assert!(tab.suppressed_panes.contains_key(&hidden));
+        assert_eq!(tab.pane_tabs_info(info.id).unwrap().pane_id, displayed);
+    }
+
+    let first = PaneId::Terminal(TerminalId::new(1));
+    assert!(tab
+        .change_floating_pane_coordinates(&first, coordinates("5"), true)
+        .is_err());
+    assert!(tab.tiled_panes.panes_contain(&first));
+}

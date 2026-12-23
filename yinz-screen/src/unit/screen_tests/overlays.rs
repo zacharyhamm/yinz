@@ -6890,13 +6890,14 @@ fn multipane_structural_commands_and_transfers_keep_mixed_children_contained() {
             tab.move_pane_right(children[selected]);
             assert_eq!(tab.multipane_info(plugin).unwrap().x, before.x + 10);
             let before = tab.multipane_info(plugin).unwrap();
-            screen.change_floating_panes_coordinates(
+            let conflict = screen.change_floating_panes_coordinates(
                 vec![
                     (plugin, popup_coordinates()),
                     (terminal, FloatingPaneCoordinates::default()),
                 ],
                 false,
             );
+            assert!(conflict.is_err());
             assert_eq!(
                 screen.core.tabs[&TabId::new(0)]
                     .multipane_info(plugin)

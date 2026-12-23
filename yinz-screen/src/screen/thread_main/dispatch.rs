@@ -2191,11 +2191,13 @@ pub(super) fn dispatch(
         ScreenInstruction::ChangeFloatingPanesCoordinates(
             pane_ids_and_coordinates,
             float_tiled_panes,
-            _completion_tx,
-        ) => {
-            screen.change_floating_panes_coordinates(pane_ids_and_coordinates, float_tiled_panes);
-            let _ = screen.render();
-        },
+            completion_tx,
+        ) => panes::change_floating_panes_coordinates(
+            screen,
+            pane_ids_and_coordinates,
+            float_tiled_panes,
+            completion_tx,
+        ),
         ScreenInstruction::PaneTabsAction(step, client, _completion) => {
             screen.pane_tabs_action(step, client)?;
             screen.render()?;

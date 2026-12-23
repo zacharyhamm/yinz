@@ -1047,6 +1047,24 @@ pub(super) fn toggle_pane_embed_or_floating_with_pane_id(
     Ok(())
 }
 
+pub(super) fn change_floating_panes_coordinates(
+    screen: &mut Screen,
+    pane_ids_and_coordinates: Vec<(PaneId, FloatingPaneCoordinates)>,
+    float_tiled_panes: bool,
+    mut completion_tx: Option<NotificationEnd>,
+) {
+    if let Err(error) =
+        screen.change_floating_panes_coordinates(pane_ids_and_coordinates, float_tiled_panes)
+    {
+        log::error!("{error:#}");
+        if let Some(completion) = completion_tx.as_mut() {
+            completion.set_error_message(format!("{error:#}"));
+            completion.set_exit_status(1);
+        }
+    }
+    let _ = screen.render();
+}
+
 pub(super) fn rename_pane_with_pane_id(
     screen: &mut Screen,
     pane_id: PaneId,

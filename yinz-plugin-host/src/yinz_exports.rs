@@ -52,6 +52,9 @@ thread_local! {
 #[path = "unit/arrange_panes.rs"]
 mod arrange_panes_tests;
 #[cfg(test)]
+#[path = "unit/change_floating_panes_coordinates.rs"]
+mod change_floating_panes_coordinates_tests;
+#[cfg(test)]
 #[path = "unit/close_panes.rs"]
 mod close_panes_tests;
 mod execution;
