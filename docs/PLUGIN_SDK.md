@@ -361,7 +361,9 @@ A key resolves in this order:
 3. A plugin that called `InterceptKeyPresses` for this client gets the key as
    `InterceptedKeyPress`, and no layer sees it. `yinz:multiple-select` does this
    while it is open. For these keys it also comes before an open menu, as it does
-   without layers.
+   without layers. With `default_mode "locked"` this step does not apply after the
+   user unlocks into Normal mode: plugins cannot intercept unbound keys there, and
+   layers get them.
 4. Layers are searched from newest to oldest. The first match runs. Below a layer
    with `swallow_unmatched`, no older layer is searched and an unmatched key is
    dropped.
