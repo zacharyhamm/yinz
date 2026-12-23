@@ -1371,3 +1371,102 @@ fn float_embed_rejects_last_tiled_missing_and_no_room_targets() {
         .contains("not enough room"));
     assert!(tab.pane_id_is_floating(&other));
 }
+
+fn floating_coordinates() -> yinz_types::geometry::FloatingPaneCoordinates {
+    yinz_types::geometry::FloatingPaneCoordinates::new(
+        Some("5".to_owned()),
+        Some("4".to_owned()),
+        Some("40".to_owned()),
+        Some("10".to_owned()),
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+fn tab_with_two_tiled_panes(second: PaneId) -> Tab {
+    let mut tab = create_new_tab(
+        Size {
+            cols: 121,
+            rows: 40,
+        },
+        false,
+    );
+    tab.vertical_split(second, None, None, TEST_TAB_CLIENT, None, None)
+        .unwrap();
+    tab
+}
+
+#[test]
+fn changing_floating_coordinates_of_a_tiled_pane_floats_it() {
+    let first = PaneId::Terminal(TerminalId::new(1));
+    let second = PaneId::Terminal(TerminalId::new(2));
+    let mut tab = tab_with_two_tiled_panes(second);
+    assert!(!tab.floating_panes.panes_are_shown());
+
+    tab.change_floating_pane_coordinates(&second, floating_coordinates(), true)
+        .unwrap();
+
+    let geom = tab
+        .floating_panes
+        .get_pane(second)
+        .unwrap()
+        .position_and_size();
+    assert_eq!(
+        (geom.x, geom.y, geom.cols.as_usize(), geom.rows.as_usize()),
+        (5, 4, 40, 10)
+    );
+    assert!(tab.floating_panes.panes_are_shown());
+    assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(second));
+
+    // The remaining pane is the last tiled one, so it is refused.
+    assert!(tab
+        .change_floating_pane_coordinates(&first, floating_coordinates(), true)
+        .is_err());
+    assert!(tab.tiled_panes.panes_contain(&first));
+}
+
+#[test]
+fn floating_the_visible_member_of_the_only_tiled_stack_leaves_the_next_member_tiled() {
+    let first = PaneId::Terminal(TerminalId::new(1));
+    let second = PaneId::Terminal(TerminalId::new(2));
+    let mut tab = tab_with_two_tiled_panes(second);
+    let pane = tab.extract_pane(second, true).unwrap();
+    tab.stack_panes(first, vec![pane]);
+    tab.stacked_pane_list.set(true);
+    tab.sync_stacked_pane_list_mode();
+    assert_eq!(tab.get_selectable_tiled_panes_count(), 1);
+    let (visible, hidden) = if tab.tiled_panes.panes_contain(&first) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(tab.pane_is_hidden_stack_list_member(&hidden));
+
+    tab.change_floating_pane_coordinates(&visible, floating_coordinates(), true)
+        .unwrap();
+    assert!(tab.floating_panes.panes_contain(&visible));
+    assert!(tab.tiled_panes.panes_contain(&hidden));
+}
+
+#[test]
+fn changing_coordinates_without_floating_tiled_panes_moves_only_suppressed_ones() {
+    let first = PaneId::Terminal(TerminalId::new(1));
+    let second = PaneId::Terminal(TerminalId::new(2));
+    let mut tab = tab_with_two_tiled_panes(second);
+    assert!(tab
+        .change_floating_pane_coordinates(&second, floating_coordinates(), false)
+        .is_err());
+    assert!(tab.tiled_panes.panes_contain(&second));
+
+    tab.suppress_pane(second, None);
+    // The only tiled pane used to be floated here, which left the tab with none.
+    assert!(tab
+        .change_floating_pane_coordinates(&first, floating_coordinates(), false)
+        .is_err());
+    assert!(tab.tiled_panes.panes_contain(&first));
+
+    tab.change_floating_pane_coordinates(&second, floating_coordinates(), false)
+        .unwrap();
+    assert!(tab.floating_panes.panes_contain(&second));
+}

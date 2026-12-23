@@ -2067,6 +2067,7 @@ pub fn route_action_with_key_origin(
             senders
                 .send_to_screen(ScreenInstruction::ChangeFloatingPanesCoordinates(
                     vec![(pane_id, coordinates)],
+                    true,
                     Some(NotificationEnd::new(completion_tx)),
                 ))
                 .with_context(err_context)?;

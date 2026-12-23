@@ -835,6 +835,7 @@ fn changing_an_overlays_coordinates_does_not_remove_its_overlay_status() {
             y: Some(PercentOrFixed::Fixed(4)),
             ..Default::default()
         },
+        false,
     )
     .expect("TEST");
 
@@ -868,6 +869,7 @@ fn moving_an_unfocused_hidden_floating_pane_does_not_show_the_floating_layer() {
             y: Some(PercentOrFixed::Fixed(6)),
             ..Default::default()
         },
+        false,
     )
     .expect("TEST");
 
@@ -1694,6 +1696,7 @@ fn frame_of_an_overlay_with_a_pinned_and_a_plain_floating_pane() {
                 pinned: Some(true),
                 ..Default::default()
             },
+            false,
         )
         .expect("TEST");
     open_popup(&mut screen, 4, "OVERLAY");
@@ -6887,10 +6890,13 @@ fn multipane_structural_commands_and_transfers_keep_mixed_children_contained() {
             tab.move_pane_right(children[selected]);
             assert_eq!(tab.multipane_info(plugin).unwrap().x, before.x + 10);
             let before = tab.multipane_info(plugin).unwrap();
-            screen.change_floating_panes_coordinates(vec![
-                (plugin, popup_coordinates()),
-                (terminal, FloatingPaneCoordinates::default()),
-            ]);
+            screen.change_floating_panes_coordinates(
+                vec![
+                    (plugin, popup_coordinates()),
+                    (terminal, FloatingPaneCoordinates::default()),
+                ],
+                false,
+            );
             assert_eq!(
                 screen.core.tabs[&TabId::new(0)]
                     .multipane_info(plugin)

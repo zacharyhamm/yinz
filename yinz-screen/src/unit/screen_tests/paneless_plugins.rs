@@ -2483,6 +2483,7 @@ fn requests_for_a_headless_plugins_pane_say_it_runs_headless() {
         },
         ScreenInstruction::ChangeFloatingPanesCoordinates(
             vec![(headless, FloatingPaneCoordinates::default())],
+            false,
             c("coordinates"),
         ),
         ScreenInstruction::ReplacePaneWithExistingPane(terminal, headless, false, c("replace")),

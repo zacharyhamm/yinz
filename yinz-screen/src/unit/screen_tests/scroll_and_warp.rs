@@ -3524,6 +3524,7 @@ fn floating_stack_shrink_hides_headers_and_growth_restores_mouse_selection() {
                 &displayed,
                 FloatingPaneCoordinates::new(None, None, None, Some("5".to_owned()), None, None)
                     .unwrap(),
+                false,
             )
             .unwrap();
         }
@@ -3569,6 +3570,7 @@ fn floating_stack_shrink_hides_headers_and_growth_restores_mouse_selection() {
             &displayed,
             FloatingPaneCoordinates::new(None, None, None, Some("6".to_owned()), None, None)
                 .unwrap(),
+            false,
         )
         .unwrap();
         assert!(render_floating_stack(tab).contains("hidden header"));

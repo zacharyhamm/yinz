@@ -972,8 +972,11 @@ pub enum ScreenInstruction {
         bool,
         Option<NotificationEnd>,
     ),
+    /// The `bool` says whether a tiled pane may be floated to take the coordinates. The user's
+    /// own action may do that; a plugin moving panes may not.
     ChangeFloatingPanesCoordinates(
         Vec<(PaneId, FloatingPaneCoordinates)>,
+        bool,
         Option<NotificationEnd>,
     ),
     TogglePaneBorderless(PaneId, Option<NotificationEnd>),

@@ -1037,7 +1037,7 @@ fn waiting_pulse_counts_exterior_shared_boundaries_when_the_pane_is_covered() {
             .tabs
             .get_mut(&TAB)
             .unwrap()
-            .change_floating_pane_coordinates(&cover, coordinates)
+            .change_floating_pane_coordinates(&cover, coordinates, false)
             .unwrap();
         screen.render_to_clients().unwrap();
         assert_eq!(screen.animation_clock_period(start), None);
@@ -1140,7 +1140,7 @@ fn waiting_pulse_counts_only_the_hidden_stack_members_header() {
             .tabs
             .get_mut(&TAB)
             .unwrap()
-            .change_floating_pane_coordinates(&cover, coordinates.clone())
+            .change_floating_pane_coordinates(&cover, coordinates.clone(), false)
             .unwrap();
         apply_pane_agent_report(&mut screen, FOCUSED, Some(waiting())).unwrap();
         screen.render_to_clients().unwrap();
@@ -1156,7 +1156,7 @@ fn waiting_pulse_counts_only_the_hidden_stack_members_header() {
             .tabs
             .get_mut(&TAB)
             .unwrap()
-            .change_floating_pane_coordinates(&cover, coordinates)
+            .change_floating_pane_coordinates(&cover, coordinates, false)
             .unwrap();
         screen.render_to_clients().unwrap();
         assert_eq!(screen.animation_clock_period(start), Some(PERIOD));

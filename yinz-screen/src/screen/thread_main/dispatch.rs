@@ -2190,9 +2190,10 @@ pub(super) fn dispatch(
         },
         ScreenInstruction::ChangeFloatingPanesCoordinates(
             pane_ids_and_coordinates,
+            float_tiled_panes,
             _completion_tx,
         ) => {
-            screen.change_floating_panes_coordinates(pane_ids_and_coordinates);
+            screen.change_floating_panes_coordinates(pane_ids_and_coordinates, float_tiled_panes);
             let _ = screen.render();
         },
         ScreenInstruction::PaneTabsAction(step, client, _completion) => {

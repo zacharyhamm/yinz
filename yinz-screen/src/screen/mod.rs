@@ -4365,6 +4365,7 @@ impl Screen {
     pub fn change_floating_panes_coordinates(
         &mut self,
         pane_ids_and_coordinates: Vec<(PaneId, FloatingPaneCoordinates)>,
+        float_tiled_panes: bool,
     ) {
         if let Err(error) = self.validate_multipane_coordinates(&pane_ids_and_coordinates) {
             Err::<(), _>(error).non_fatal();
@@ -4380,7 +4381,7 @@ impl Screen {
                 continue;
             }
             if let Some(tab) = self.tab_containing_pane_mut(pane_id) {
-                tab.change_floating_pane_coordinates(&pane_id, coordinates)
+                tab.change_floating_pane_coordinates(&pane_id, coordinates, float_tiled_panes)
                     .non_fatal();
             }
         }

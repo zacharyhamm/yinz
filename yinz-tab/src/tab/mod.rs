@@ -4520,10 +4520,14 @@ impl Tab {
     /// An overlay asking to be moved is answered where it already is, so that a plugin resizing
     /// itself does not have to know which collection it landed in. `change_overlay_coordinates`
     /// is the direct route.
+    ///
+    /// A suppressed pane is floated first. A tiled pane is floated only with `float_tiled_panes`,
+    /// and never when that would leave the tab without a selectable tiled pane.
     pub fn change_floating_pane_coordinates(
         &mut self,
         pane_id: &PaneId,
         floating_pane_coordinates: FloatingPaneCoordinates,
+        float_tiled_panes: bool,
     ) -> Result<()> {
         // already an overlay: coordinates change, overlay-ness does not
         if self.overlay_panes.panes_contain(pane_id) {
@@ -4536,14 +4540,25 @@ impl Tab {
             return Ok(());
         }
         if !self.floating_panes.panes_contain(pane_id) {
-            // if these panes are not floating, we make them floating (assuming doing so wouldn't
-            // be removing the last selectable tiled pane in the tab, which would close it)
-            if (self.tiled_panes.panes_contain(pane_id)
-                && self.get_selectable_tiled_panes().count() <= 1)
-                || self.suppressed_panes.contains_key(pane_id)
-            {
+            // a stack-list member leaves another member in its place, so floating it cannot remove
+            // the last tiled pane
+            let should_float_tiled_pane = float_tiled_panes
+                && self.tiled_panes.panes_contain(pane_id)
+                && (self.get_selectable_tiled_panes().count() > 1
+                    || self.pane_is_stack_list_member(pane_id));
+            if should_float_tiled_pane || self.suppressed_panes.contains_key(pane_id) {
                 if let Some(pane) = self.extract_pane(*pane_id, true) {
                     self.add_floating_pane(pane, *pane_id, None, false, None)?;
+                    // the pane was on screen, so it must not vanish into a hidden layer
+                    if should_float_tiled_pane
+                        && self.floating_panes.panes_contain(pane_id)
+                        && !self.floating_panes.panes_are_shown()
+                    {
+                        self.show_floating_panes();
+                        if !self.floating_panes.has_active_panes() {
+                            self.floating_panes.focus_pane_for_all_clients(*pane_id);
+                        }
+                    }
                 }
                 // `add_floating_pane` sends an overlay-by-configuration pane straight to the
                 // overlay collection, so it may already have landed there

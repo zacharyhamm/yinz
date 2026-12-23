@@ -442,7 +442,7 @@ impl ScreenInstruction {
                 ..
             } => Profile::new(HELD).naming(any(pane_ids.iter().copied(), completion)),
             I::BreakPanesToTab { .. } => Profile::new(HELD),
-            I::ChangeFloatingPanesCoordinates(placements, completion)
+            I::ChangeFloatingPanesCoordinates(placements, _, completion)
             | I::ChangeOverlayCoordinates(placements, _, completion) => Profile::new(HELD)
                 .naming(any(placements.iter().map(|(pane, _)| *pane), completion)),
             I::FloatMultiplePanes(pane_ids, _) | I::EmbedMultiplePanes(pane_ids, _) => {
