@@ -2902,12 +2902,17 @@ impl TestBridge {
     fn wait_for_executor(&self, plugin_id: PluginId) {
         let done = yinz_test_support::Watched::new(false);
         let observed = done.clone();
-        self.bridge.plugin_executor.execute_for_plugin_tagged(
+        let accepted = self.bridge.plugin_executor.execute_for_plugin_tagged(
             plugin_id,
             "completion barrier",
             false,
             move |_, _, _| *observed.lock() = true,
         );
+        if !accepted {
+            // An unload unregisters the plugin after its last job, so nothing is left to wait for.
+            assert!(!self.bridge.plugin_executor.registered(plugin_id));
+            return;
+        }
         done.wait_until(
             "executor completion",
             rv::remaining(Duration::from_secs(30)),
