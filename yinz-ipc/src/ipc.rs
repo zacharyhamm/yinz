@@ -59,8 +59,8 @@ pub trait IpcStream: Read + Write + Send + 'static {
 
     /// Bound every read with `timeout`, or remove the bound with `None`.
     ///
-    /// A read that runs out of time fails with `WouldBlock` (Linux) or
-    /// `TimedOut` (elsewhere), which `classify_read_error` reports as
+    /// A read that runs out of time fails with `WouldBlock` (Linux and macOS) or
+    /// `TimedOut`, which `classify_read_error` reports as
     /// [`IpcRecv::Idle`]. Partial headers and payloads stay in the receiver and
     /// resume on the next read, including after the timeout is removed.
     fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()>;
@@ -87,12 +87,31 @@ impl IpcStream for LocalSocketStream {
 
     fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         use interprocess::local_socket::traits::Stream as _;
-        self.set_recv_timeout(timeout)
+        allow_closed_peer(self.set_recv_timeout(timeout))
     }
 
     fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         use interprocess::local_socket::traits::Stream as _;
-        self.set_send_timeout(timeout)
+        allow_closed_peer(self.set_send_timeout(timeout))
+    }
+}
+
+/// Accepts the refusal of a socket timeout that only means that the peer has closed.
+///
+/// macOS then answers every `SO_RCVTIMEO` and `SO_SNDTIMEO` with `EINVAL`, even while the peer's
+/// last message is still queued. Passing that on would discard the message. No bound is needed any
+/// more: a read returns what is queued and then the end, and a write fails with `EPIPE`.
+///
+/// This hides no invalid timeout. The standard library rejects a zero duration without an OS error
+/// and clamps one that is too long.
+fn allow_closed_peer(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(error)
+            if cfg!(target_vendor = "apple") && error.raw_os_error() == Some(libc::EINVAL) =>
+        {
+            Ok(())
+        },
+        set => set,
     }
 }
 
@@ -911,7 +930,8 @@ impl std::error::Error for OversizedIpcFrame {}
 /// are terminal.
 fn classify_read_error<T>(e: anyhow::Error, msg_type: &str) -> IpcRecv<T> {
     if let Some(io_err) = e.downcast_ref::<io::Error>() {
-        // Timeouts preserve partial frames: `WouldBlock` on Linux, `TimedOut` elsewhere.
+        // Timeouts preserve partial frames. Sockets report `WouldBlock`, and an expired
+        // deadline `TimedOut`.
         if matches!(
             io_err.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut

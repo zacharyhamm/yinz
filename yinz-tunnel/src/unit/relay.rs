@@ -410,7 +410,7 @@ fn bind_falls_back_to_the_wildcard_address() {
 }
 
 /// The client was told that all of its input had arrived, so a session that is merely slow must get
-/// it. The session reads only after its own write has failed, so the relay has seen the close by
+/// it. The session reads only after its own write has ended, so the relay has seen the close by
 /// then.
 #[tokio::test]
 async fn acknowledged_input_reaches_a_session_that_is_behind_when_the_client_closes() {
@@ -494,7 +494,7 @@ async fn assert_closed_by_the_stop(connection: &Connection) {
     );
 }
 
-/// The session reads only after its own write has failed, so the relay has closed by then.
+/// The session reads only after its own write has ended, so the relay has closed by then.
 #[tokio::test]
 async fn a_stopped_relay_closes_the_connection_and_still_delivers_the_input_it_has() {
     let mut relay = Relay::start();

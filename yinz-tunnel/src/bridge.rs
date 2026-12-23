@@ -12,6 +12,7 @@ use tokio::{
         unix::{ReadHalf, WriteHalf},
         UnixStream,
     },
+    sync::Notify,
 };
 
 use crate::relay::SESSION_UNAVAILABLE;
@@ -19,6 +20,10 @@ use crate::relay::SESSION_UNAVAILABLE;
 /// How much each direction holds between a read and the write that follows it. Everything else that
 /// waits is in the kernel's socket buffers or within QUIC's flow-control window.
 const BUFFER_LEN: usize = 16 * 1024;
+
+/// Whether shutting down a Unix socket's read side wakes a peer that is blocked in a write, and makes
+/// its writes fail with `EPIPE`. Linux does both. macOS does neither: a blocked write stays blocked.
+const READ_SHUTDOWN_RELEASES_WRITER: bool = !cfg!(target_vendor = "apple");
 
 /// Copies bytes between `socket` and the QUIC stream until both directions have ended.
 ///
@@ -36,18 +41,34 @@ const BUFFER_LEN: usize = 16 * 1024;
 /// - From the session: at the end of its output the stream is finished. A read error also finishes
 ///   it, because a reset would discard bytes that the client has not received yet. A session that
 ///   closes with unread input causes such an error after its last bytes.
-/// - When the client stops the stream or the connection is lost, the socket's read side is shut
-///   down. The session's writes then fail with `EPIPE`, as they do when a local client has gone. A
-///   session that is blocked in a write wakes up and can read the rest of its input.
+/// - When the client stops the stream or the connection is lost, a session that is blocked in a write
+///   is released, so that it can read the rest of its input. How depends on the system.
 ///
-/// That a read shutdown wakes a blocked writer and makes its write fail has been verified on Linux
-/// only. On a system where it does not, such a write lasts until the socket is closed, which happens
-/// when the other direction has ended too.
+/// On Linux the socket's read side is shut down. The session's writes then fail with `EPIPE`, as they
+/// do when a local client has gone.
+///
+/// On macOS a read shutdown does not do that, and only closing the socket does. Closing it at once
+/// would lose the input that has not been written yet. So the session's output is read and discarded
+/// until the other direction has ended, and then the socket is closed. Until then the session's
+/// writes succeed although nobody reads them. Input that the session has not read by the time of the
+/// close stays readable.
+///
+/// Nothing here limits how long that lasts. It ends with the client's input: when the stream is
+/// finished or reset, or the connection is lost, and what had arrived has been written. If the
+/// session does not read, the relay's drain limit ends it, but only after the connection has ended.
+/// While the connection lives, a session that keeps writing and never reads its input is drained for
+/// as long, where Linux gives it `EPIPE`. A time limit would be wrong, because a client may stop
+/// reading and go on writing.
 pub async fn bridge(mut socket: UnixStream, send: SendStream, recv: RecvStream) {
     let (from_session, to_session) = socket.split();
+    let input_ended = Notify::new();
     tokio::join!(
-        client_to_session(recv, to_session),
-        session_to_client(from_session, send)
+        async {
+            client_to_session(recv, to_session).await;
+            // Kept for `session_to_client` if it is not waiting yet.
+            input_ended.notify_one();
+        },
+        session_to_client(from_session, send, &input_ended)
     );
 }
 
@@ -64,7 +85,7 @@ async fn client_to_session(mut recv: RecvStream, mut socket: WriteHalf<'_>) {
     let _ = socket.shutdown().await;
 }
 
-async fn session_to_client(mut socket: ReadHalf<'_>, mut send: SendStream) {
+async fn session_to_client(mut socket: ReadHalf<'_>, mut send: SendStream, input_ended: &Notify) {
     let mut buffer = vec![0; BUFFER_LEN];
     // The session may be silent when the client leaves, so a failed write is not enough to notice.
     let mut client_left = pin!(send.stopped());
@@ -86,11 +107,22 @@ async fn session_to_client(mut socket: ReadHalf<'_>, mut send: SendStream) {
             },
         }
     }
-    if shut_down_reads(&socket).is_ok() {
+    // The client has left.
+    if !READ_SHUTDOWN_RELEASES_WRITER {
+        tokio::select! {
+            () = input_ended.notified() => {},
+            () = discard(&mut socket, &mut buffer) => {},
+        }
+    } else if shut_down_reads(&socket).is_ok() {
         // Closing a Unix socket that holds unread bytes gives the peer an error in place of the end
         // of its input. Nothing can be added now, so this ends without waiting for the session.
-        while matches!(socket.read(&mut buffer).await, Ok(len) if len > 0) {}
+        discard(&mut socket, &mut buffer).await;
     }
+}
+
+/// Reads until the end of the output or an error.
+async fn discard(socket: &mut ReadHalf<'_>, buffer: &mut [u8]) {
+    while matches!(socket.read(buffer).await, Ok(len) if len > 0) {}
 }
 
 /// Tokio has no call for this, but a shutdown applies to every descriptor of the socket.

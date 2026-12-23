@@ -748,6 +748,35 @@ fn a_closed_peer_reports_eof_immediately_and_keeps_reporting_it() {
     }
 }
 
+/// macOS refuses to change a socket's timeouts once the peer has closed. A session that answers a
+/// probe and closes must still count as one that answered.
+#[test]
+fn a_reply_from_a_peer_that_has_closed_is_read_within_a_deadline() {
+    use std::time::{Duration, Instant};
+
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let local = |stream| -> interprocess::local_socket::Stream {
+        interprocess::os::unix::uds_local_socket::Stream::from(stream).into()
+    };
+    let mut peer = IpcSenderWithContext::<ServerToClientMsg>::new(local(theirs));
+    peer.send_server_msg(ServerToClientMsg::UnblockInputThread)
+        .unwrap();
+    drop(peer);
+
+    let ours = local(ours);
+    for timeout in [Some(Duration::from_secs(5)), None] {
+        ours.set_read_timeout(timeout).unwrap();
+        ours.set_write_timeout(timeout).unwrap();
+    }
+    let mut receiver = IpcReceiverWithContext::<ServerToClientMsg>::new(ours);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    assert!(matches!(
+        receiver.recv_server_msg_until(deadline),
+        IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _)
+    ));
+    assert!(receiver.recv_server_msg_until(deadline).is_eof());
+}
+
 #[test]
 fn a_rejected_length_cannot_turn_its_payload_into_another_message() {
     use std::io::Write;

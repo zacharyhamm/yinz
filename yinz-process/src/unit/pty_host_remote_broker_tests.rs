@@ -747,6 +747,13 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
 
     // Input and release tool identities must reach the screen unchanged, even when
     // the raw hook's prose forces the broker's bounded broadcast path.
+    //
+    // The broker answers a report only after it has relayed it, and these are larger than a Unix
+    // socket's buffer on macOS. So the pane's channel is read meanwhile, as the server does. The
+    // reader may have to wait for every step of the report, each with a limit of its own.
+    server_side
+        .set_read_timeout(Some(10 * AGENT_REPORT_TIMEOUT))
+        .unwrap();
     for name in ["PreToolUse", "PostToolUse"] {
         let payload = serde_json::json!({
             "hook_event_name": name,
@@ -757,12 +764,13 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
             "tool_input": {"question": "x".repeat(80_000)}
         })
         .to_string();
-        report_agent_hook_to(&socket, "token", "claude", &payload, None).unwrap();
-        let BrokerToServerMsg::AgentReport { json, .. } = protocol::read_frame(&mut server_side)
-            .unwrap()
-            .unwrap()
-            .decode_control()
-            .unwrap()
+        let relayed = std::thread::scope(|scope| {
+            let relayed = scope.spawn(|| protocol::read_frame(&mut server_side));
+            report_agent_hook_to(&socket, "token", "claude", &payload, None).unwrap();
+            relayed.join().unwrap()
+        });
+        let BrokerToServerMsg::AgentReport { json, .. } =
+            relayed.unwrap().unwrap().decode_control().unwrap()
         else {
             panic!("expected worker input report")
         };

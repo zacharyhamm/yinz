@@ -300,6 +300,8 @@ pub(super) struct ShimInstall {
     /// `XDG_DATA_HOME` of every shim process, so source and successor share the default data
     /// directory, as a reopened window does.
     pub xdg: PathBuf,
+    /// The default data directory that a shim process resolves.
+    data: PathBuf,
 }
 
 impl ShimInstall {
@@ -311,16 +313,27 @@ impl ShimInstall {
         let executable = directory.join("yinz");
         yinz_test_support::copy_executable(&shim_binary(), &executable);
         let xdg = fixture.root.path().join("window-xdg");
-        yinz_runtime::builtin_generation::install(&xdg.join("yinz")).unwrap();
+        // macOS has no XDG_DATA_HOME: the default is below the HOME that all processes of the fixture
+        // share. Those of the server's installation name their own with `--data-dir`.
+        let data = if cfg!(target_os = "macos") {
+            fixture
+                .root
+                .path()
+                .join("home/Library/Application Support/org.Yinz-Contributors.Yinz")
+        } else {
+            xdg.join("yinz")
+        };
+        yinz_runtime::builtin_generation::install(&data).unwrap();
         Self {
             executable: executable.canonicalize().unwrap(),
             xdg,
+            data,
         }
     }
 
     /// The window's data directory.
     pub(super) fn data(&self) -> PathBuf {
-        self.xdg.join("yinz")
+        self.data.clone()
     }
 
     /// Install the shim and prepare `release_image` as its release for `operation`.

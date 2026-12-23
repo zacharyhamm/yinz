@@ -27,15 +27,29 @@ pub(crate) fn input(len: usize) -> Vec<u8> {
 }
 
 /// Acts as a session that is behind when its client leaves: it reads nothing until its own write has
-/// failed. Returns what it could then read before the end of its input.
+/// ended, which it does only once the bridge has released it. Returns what it could then read before
+/// the end of its input.
 pub(crate) fn read_after_the_client_left(mut session: BlockingStream) -> Vec<u8> {
     session.set_nonblocking(false).unwrap();
     session.set_read_timeout(Some(HANG)).unwrap();
     session.set_write_timeout(Some(HANG)).unwrap();
-    let error = session.write_all(&vec![7; TOO_MUCH_OUTPUT]).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::BrokenPipe, "{error}");
+    let written = session.write_all(&vec![7; TOO_MUCH_OUTPUT]);
+    if READ_SHUTDOWN_RELEASES_WRITER {
+        let error = written.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe, "{error}");
+    } else {
+        // All of it, although the client took less: the bridge has read and discarded the rest.
+        written.unwrap();
+    }
     let mut input = Vec::new();
     session.read_to_end(&mut input).unwrap();
+    // The bridge closes the socket once the input is delivered.
+    let error = loop {
+        if let Err(error) = session.write_all(&[7; 4096]) {
+            break error;
+        }
+    };
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe, "{error}");
     input
 }
 

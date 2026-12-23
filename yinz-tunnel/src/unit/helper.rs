@@ -154,8 +154,11 @@ async fn ready() -> (Endpoint, Connection, Helper) {
     (relay, connection, helper)
 }
 
-/// The same through a proxy.
+/// The same through a proxy. The clock is accurate until the helper is ready: on macOS a datagram
+/// can still be on its way over loopback when the runtime is idle, and a paused clock would then jump
+/// to the connect limit.
 async fn ready_through(shape: Shape) -> (Endpoint, Connection, Helper, Proxy) {
+    let _ticker = ticker();
     let mut pins = Pins::new();
     let relay = pins.relay();
     let proxy = Proxy::new(relay.local_addr().unwrap(), shape, 0);
@@ -317,7 +320,7 @@ async fn a_relay_that_closes_ends_the_helper_with_its_reason() {
     assert!(error.contains("session ended"), "{error}");
 }
 
-/// No ticker: nothing here is timed closely, and ten minutes of it would be slow.
+/// No ticker after the start: nothing here is timed closely, and ten minutes of it would be slow.
 #[tokio::test(start_paused = true)]
 async fn a_relay_that_falls_silent_ends_the_helper_at_the_idle_timeout() {
     let (_relay, _connection, mut helper, proxy) = ready_through(Shape::lossless(10)).await;
@@ -395,7 +398,8 @@ async fn a_client_that_writes_and_closes_at_once_loses_nothing() {
     helper.stop().await;
 }
 
-/// Linux reports this close as ECONNRESET after the input, and not as its end.
+/// Linux reports this close as ECONNRESET after the input, and not as its end. macOS reports a plain
+/// end, so the helper learns that the client has gone only when it writes more output.
 #[tokio::test(start_paused = true)]
 async fn input_survives_a_client_that_closes_with_output_unread_during_a_cut() {
     let (_relay, connection, helper, proxy) = ready_through(Shape::lossless(10)).await;
@@ -413,11 +417,19 @@ async fn input_survives_a_client_that_closes_with_output_unread_during_a_cut() {
     proxy.restore(0);
     // A reset would make this fail.
     assert!(read_all(&mut recv).await.unwrap() == input);
+    if cfg!(target_vendor = "apple") {
+        within("the output to be stopped", async {
+            while send.write_all(b"more").await.is_ok() {}
+        })
+        .await;
+    }
     let stopped = within("the output to be refused", send.stopped()).await;
     assert_eq!(stopped.unwrap(), Some(NO_CODE));
     helper.stop().await;
 }
 
+/// Linux refuses output for a client that has shut down its read side. macOS accepts it and throws it
+/// away, so there the output must not stall, and nothing is refused.
 #[tokio::test]
 async fn a_client_that_no_longer_reads_can_still_write() {
     let (_relay, connection, helper) = ready().await;
@@ -425,9 +437,19 @@ async fn a_client_that_no_longer_reads_can_still_write() {
     let local = local.into_std().unwrap();
     local.shutdown(Shutdown::Read).unwrap();
     let mut local = UnixStream::from_std(local).unwrap();
-    send.write_all(b"refused").await.unwrap();
-    let stopped = within("the output to be refused", send.stopped()).await;
-    assert_eq!(stopped.unwrap(), Some(NO_CODE));
+    if cfg!(target_vendor = "apple") {
+        // More than every buffer on the way holds.
+        within("the output", send.write_all(&bytes(4, 4 * STREAM_WINDOW)))
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        let taken = within("the output to be taken", send.stopped()).await;
+        assert_eq!(taken.unwrap(), None);
+    } else {
+        send.write_all(b"refused").await.unwrap();
+        let stopped = within("the output to be refused", send.stopped()).await;
+        assert_eq!(stopped.unwrap(), Some(NO_CODE));
+    }
     let input = bytes(3, 100_000);
     local.write_all(&input).await.unwrap();
     drop(local);

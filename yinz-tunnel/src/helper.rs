@@ -513,7 +513,8 @@ impl InputEnd {
         match read {
             Ok(0) => Ok(Some(Self::Finished)),
             Ok(_) => Ok(None),
-            // Linux returns it after all queued input.
+            // Linux returns it after all queued input. macOS reports a plain end instead, and the
+            // next write of output finds that the client has gone.
             Err(error) if error.kind() == ErrorKind::ConnectionReset => Ok(Some(Self::ClientGone)),
             Err(_) => Err(Broken),
         }
