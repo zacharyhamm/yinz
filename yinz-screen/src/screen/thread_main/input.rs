@@ -1,6 +1,7 @@
 use super::*;
 use yinz_bus::plugins::PluginId;
 use yinz_bus::route::NotificationEnd;
+use yinz_bus::screen::FOCUSED_DIALOG_WANTS_KEY;
 use yinz_bus::ClientId;
 use yinz_bus::PaneId;
 use yinz_types::data::GetFocusedPaneInfoResponse;
@@ -30,7 +31,12 @@ pub(super) fn context_menu_handle_key_if_open(
             || screen.context_menu_handles_key(&key, client_id)
     };
     if let Some(mut completion) = completion {
-        completion.set_stdout_message(handled.to_string());
+        let answer = if !handled && screen.dialog_holds_focus(client_id) {
+            FOCUSED_DIALOG_WANTS_KEY.to_owned()
+        } else {
+            handled.to_string()
+        };
+        completion.set_stdout_message(answer);
     }
     Ok(())
 }

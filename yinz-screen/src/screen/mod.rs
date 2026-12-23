@@ -3170,6 +3170,17 @@ impl Screen {
             .unwrap_or(false)
     }
 
+    /// Whether the client's focus is on an overlay pane or a floating plugin pane, the places
+    /// where dialogs and pickers open.
+    pub(super) fn dialog_holds_focus(&self, client_id: ClientId) -> bool {
+        self.get_active_tab(client_id).is_ok_and(|tab| {
+            tab.overlay_holds_focus(client_id)
+                || tab.get_active_pane_id(client_id).is_some_and(|pane| {
+                    matches!(pane, PaneId::Plugin(_)) && tab.pane_id_is_floating(&pane)
+                })
+        })
+    }
+
     pub(super) fn active_pane_id(&self, client_id: ClientId) -> Option<PaneId> {
         self.get_active_tab(client_id)
             .ok()

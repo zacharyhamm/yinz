@@ -77,6 +77,11 @@ pub struct InitialClientMode {
     pub keybinds: Keybinds,
 }
 
+/// The answer to [`ScreenInstruction::ContextMenuHandleKeyIfOpen`] when nothing took the key but
+/// an overlay pane or a floating plugin pane has the client's focus. Dialogs and pickers are such
+/// panes, and they come before the plugins' key layers.
+pub const FOCUSED_DIALOG_WANTS_KEY: &str = "focused-dialog";
+
 /// Instructions that can be sent to the [`Screen`].
 ///
 /// `IntoStaticStr` yields the variant name, which panic and error reports use as the
@@ -262,7 +267,8 @@ pub enum ScreenInstruction {
     },
     /// Give an open palette or context menu first refusal before a resolved keybinding runs.
     /// Ordinary writes are intercepted on the screen thread instead. `completion`'s
-    /// `stdout_message` carries the answer back as `"true"`/`"false"`.
+    /// `stdout_message` carries the answer back as `"true"`/`"false"`, or as
+    /// [`FOCUSED_DIALOG_WANTS_KEY`].
     ContextMenuHandleKeyIfOpen {
         key: Option<KeyWithModifier>,
         /// Set when a plugin's key layer resolved the key: what a plugin intercepting this

@@ -4,12 +4,13 @@ use crate::capturing_os::CapturingOs;
 use crate::panes::PaneId;
 use crate::plugins::PluginInstruction;
 use crate::route::route_thread_main;
-use crate::screen::ScreenInstruction;
+use crate::screen::{ScreenInstruction, FOCUSED_DIALOG_WANTS_KEY};
 use crate::session_shutdown_tests::empty_session;
 use crate::thread_bus::ThreadSenders;
 use crate::{change_client_mode, remove_client_and_flush_forwards, ServerInstruction};
 use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use yinz_config::config::Config;
@@ -64,6 +65,10 @@ struct Fixture {
     second: ClientId,
     /// The keys an intercepting plugin got from the overlay check, while there is such a plugin.
     intercepted: Mutex<Option<Vec<KeyWithModifier>>>,
+    /// Whether a dialog's pane has the client's focus.
+    dialog_focused: AtomicBool,
+    /// How often the router told agents to forget an Esc.
+    escape_resets: AtomicUsize,
 }
 
 impl Fixture {
@@ -97,6 +102,8 @@ impl Fixture {
             first,
             second,
             intercepted: Mutex::new(None),
+            dialog_focused: AtomicBool::new(false),
+            escape_resets: AtomicUsize::new(0),
         }
     }
 
@@ -198,21 +205,31 @@ impl Fixture {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 while let Ok((instruction, _)) = screen.recv() {
-                    if let ScreenInstruction::ContextMenuHandleKeyIfOpen {
-                        completion: Some(mut completion),
-                        intercept_as,
-                        ..
-                    } = instruction
-                    {
-                        let mut intercepted = self.intercepted.lock().unwrap();
-                        let taken = match (intercepted.as_mut(), intercept_as) {
-                            (Some(keys), Some(key)) => {
-                                keys.push(key);
-                                true
-                            },
-                            _ => overlay,
-                        };
-                        completion.set_stdout_message(taken.to_string());
+                    match instruction {
+                        ScreenInstruction::ContextMenuHandleKeyIfOpen {
+                            completion: Some(mut completion),
+                            intercept_as,
+                            ..
+                        } => {
+                            let mut intercepted = self.intercepted.lock().unwrap();
+                            let taken = match (intercepted.as_mut(), intercept_as) {
+                                (Some(keys), Some(key)) => {
+                                    keys.push(key);
+                                    true
+                                },
+                                _ => overlay,
+                            };
+                            let dialog_focused = self.dialog_focused.load(Ordering::SeqCst);
+                            completion.set_stdout_message(if !taken && dialog_focused {
+                                FOCUSED_DIALOG_WANTS_KEY.to_owned()
+                            } else {
+                                taken.to_string()
+                            });
+                        },
+                        ScreenInstruction::ResetAgentEscape(_) => {
+                            self.escape_resets.fetch_add(1, Ordering::SeqCst);
+                        },
+                        _ => {},
                     }
                 }
             });
@@ -482,6 +499,53 @@ fn a_plugin_intercepting_keys_gets_them_before_a_layer() {
 
     assert_eq!(fixture.press(client, "Esc"), ran("layer"));
     assert_eq!(fixture.press(client, "c"), [Action::NoOp]);
+}
+
+#[test]
+fn a_focused_dialog_gets_keys_before_a_layer() {
+    let fixture = normal_bindings("bind \"b\" { WriteChars \"user\"; }");
+    let client = fixture.first;
+    let bindings = [
+        ("Esc", ran("layer")),
+        ("e", vec![]),
+        // The layer writes other bytes under the same key.
+        ("w", write("w", b"layer")),
+    ];
+    fixture.set(client, OLD, layer(&bindings, true));
+
+    fixture.dialog_focused.store(true, Ordering::SeqCst);
+    // Bound by the layer, bound to nothing, and swallowed.
+    assert_eq!(fixture.press(client, "Esc"), write("Esc", b"\x1b"));
+    // An agent in an overlay sees a repeated Esc, as without layers.
+    assert_eq!(fixture.escape_resets.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.press(client, "e"), write("e", b"e"));
+    assert_eq!(fixture.press(client, "w"), write("w", b"w"));
+    assert_eq!(fixture.press(client, "Enter"), write("Enter", b"\r"));
+    assert_eq!(fixture.press_lf(client), write("Ctrl j", b"\n"));
+    // The user's own binding still applies, and an open menu still comes first.
+    assert_eq!(fixture.press(client, "b"), ran("user"));
+    assert_eq!(fixture.press_raw(client, "Esc", vec![27], true), []);
+
+    fixture.dialog_focused.store(false, Ordering::SeqCst);
+    fixture.escape_resets.store(0, Ordering::SeqCst);
+    assert_eq!(fixture.press(client, "Esc"), ran("layer"));
+    assert_eq!(fixture.escape_resets.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.press(client, "w"), write("w", b"layer"));
+    assert_eq!(fixture.press(client, "c"), [Action::NoOp]);
+}
+
+#[test]
+fn a_focused_dialog_gets_only_what_it_would_without_layers() {
+    let fixture = Fixture::new(config(
+        "default_mode \"locked\"\nkeybinds clear-defaults=true {}",
+    ));
+    let client = fixture.first;
+    fixture.mode(client, InputMode::Normal);
+    fixture.dialog_focused.store(true, Ordering::SeqCst);
+    let without_layers = fixture.press(client, "x");
+    fixture.set(client, OLD, layer(&[("x", ran("layer"))], true));
+    assert_eq!(fixture.press(client, "x"), without_layers);
+    assert_eq!(without_layers, [Action::NoOp]);
 }
 
 #[test]

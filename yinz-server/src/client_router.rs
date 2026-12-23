@@ -4,8 +4,11 @@ use tokio::sync::oneshot;
 
 use crate::thread_bus::ThreadSenders;
 use crate::{
-    os_input_output::ServerOsApi, panes::PaneId, plugins::PluginInstruction,
-    screen::ScreenInstruction, ServerInstruction, SessionMetaData, SessionState,
+    os_input_output::ServerOsApi,
+    panes::PaneId,
+    plugins::PluginInstruction,
+    screen::{ScreenInstruction, FOCUSED_DIALOG_WANTS_KEY},
+    ServerInstruction, SessionMetaData, SessionState,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -998,54 +1001,71 @@ pub(crate) fn route_thread_main(
                                             dim,
                                             is_kitty_keyboard_protocol,
                                         );
-                                    // A plugin intercepting keys comes before the layers, and
-                                    // gets the key that would be written without them.
-                                    let (actions, intercept_as) = match layer_actions {
-                                        Some(actions) => {
-                                            (actions, written_key(&default_actions))
-                                        },
+                                    let (actions, without_layers) = match layer_actions {
+                                        Some(actions) => (actions, Some(default_actions)),
                                         None => (default_actions, None),
                                     };
                                     Some((
                                         s.senders.clone(),
                                         s.default_shell.clone(),
                                         actions,
-                                        intercept_as,
+                                        without_layers,
                                     ))
                                 });
-                            if let Some((senders, default_shell, actions, intercept_as)) =
+                            if let Some((senders, default_shell, mut actions, without_layers)) =
                                 dispatch_inputs
                             {
                                 // Only a single write retaining the original key can go straight
                                 // to WriteCharacter. Other bindings may replace the key or run
                                 // more actions after an overlay consumes it, so ask first.
                                 let mut overlay_handled_key = false;
-                                if !matches!(actions.as_slice(), [Action::Write {
+                                let from_layer = without_layers.is_some();
+                                if from_layer || !matches!(actions.as_slice(), [Action::Write {
                                     key_with_modifier: Some(write_key), ..
                                 }] if write_key == &key_for_overlay_check) {
-                                    senders.send_to_screen(ScreenInstruction::ResetAgentEscape(client_id)).non_fatal();
+                                    let reset_agent_escape = || {
+                                        senders.send_to_screen(ScreenInstruction::ResetAgentEscape(client_id)).non_fatal();
+                                    };
+                                    // A layer's key may yet be written to a dialog's pane, whose
+                                    // agent then needs to see a repeated Esc.
+                                    if !from_layer {
+                                        reset_agent_escape();
+                                    }
                                     let (completion_tx, completion_rx) = oneshot::channel();
                                     let sent = senders.send_to_screen(
                                         ScreenInstruction::ContextMenuHandleKeyIfOpen {
                                             key: Some(key_for_overlay_check),
-                                            intercept_as,
+                                            // A plugin intercepting keys comes before the layers,
+                                            // and gets the key that would be written without them.
+                                            intercept_as: without_layers.as_deref().and_then(written_key),
                                             toggle_command_palette: actions.contains(&Action::ToggleCommandPalette),
                                             open_agents: actions.contains(&Action::OpenAgents),
                                             client_id,
                                             completion: Some(NotificationEnd::new(completion_tx)),
                                         },
                                     );
+                                    let mut answer = None;
                                     if sent.is_ok() {
-                                        overlay_handled_key = wait_for_action_completion(
+                                        answer = wait_for_action_completion(
                                             completion_rx,
                                             "ContextMenuHandleKeyIfOpen",
                                             false,
                                         )
-                                        .stdout_message
-                                        .as_deref()
-                                            == Some("true");
+                                        .stdout_message;
+                                        overlay_handled_key = answer.as_deref() == Some("true");
                                     }
                                     sent.with_context(err_context).non_fatal();
+                                    match without_layers {
+                                        // A focused dialog or picker comes before the layers too.
+                                        Some(default_actions)
+                                            if answer.as_deref()
+                                                == Some(FOCUSED_DIALOG_WANTS_KEY) =>
+                                        {
+                                            actions = default_actions;
+                                        },
+                                        Some(_) => reset_agent_escape(),
+                                        None => {},
+                                    }
                                     if !overlay_handled_key && actions_dismiss_context_menu(&actions) {
                                         senders.send_to_screen(
                                             ScreenInstruction::CloseContextMenu(client_id),

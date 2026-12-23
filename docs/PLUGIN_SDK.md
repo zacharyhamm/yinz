@@ -364,10 +364,15 @@ A key resolves in this order:
    without layers. With `default_mode "locked"` this step does not apply after the
    user unlocks into Normal mode: plugins cannot intercept unbound keys there, and
    layers get them.
-4. Layers are searched from newest to oldest. The first match runs. Below a layer
+4. A focused overlay pane or floating plugin pane gets the key as it does without
+   layers, and no layer sees it. Dialogs and pickers such as the quit confirmation,
+   the file finder and the configuration open in such panes, so the keys they show
+   keep working. A focused tiled plugin pane does not come first: it receives no key
+   that a layer binds or swallows.
+5. Layers are searched from newest to oldest. The first match runs. Below a layer
    with `swallow_unmatched`, no older layer is searched and an unmatched key is
    dropped.
-5. The key does what it does without layers, usually reaching the terminal.
+6. The key does what it does without layers, usually reaching the terminal.
 
 Each plugin instance has one layer per client. Setting it again replaces it and
 keeps its position. `None` (`null`) removes it, and removing a missing layer

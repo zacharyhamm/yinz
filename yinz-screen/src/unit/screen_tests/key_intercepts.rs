@@ -162,6 +162,81 @@ fn a_key_a_layer_resolved_goes_to_the_intercepting_plugin_first() {
     assert_eq!(intercepted_keys(&events), [(plugin, 'b')]);
 }
 
+/// Dialogs and pickers, in overlay or floating plugin panes, keep their keys while a plugin has a key layer.
+#[test]
+fn the_overlay_check_reports_a_focused_dialog() {
+    use crate::route::NotificationEnd;
+    use yinz_bus::screen::FOCUSED_DIALOG_WANTS_KEY;
+
+    let mut mock = MockScreen::new(Size { cols: 80, rows: 24 });
+    let client = mock.main_client_id;
+    let interceptor = PluginId::new(8);
+    let thread = mock.run(None, vec![]);
+    mock.new_tab_with_plugins(vec![PluginId::new(100)]);
+    let send = |instruction| mock.to_screen.send(instruction).unwrap();
+    let answer = || {
+        let key = KeyWithModifier::new(BareKey::Esc);
+        let (sender, completed) = tokio::sync::oneshot::channel();
+        send(ScreenInstruction::ContextMenuHandleKeyIfOpen {
+            key: Some(key.clone()),
+            intercept_as: Some(key),
+            toggle_command_palette: false,
+            open_agents: false,
+            client_id: client,
+            completion: Some(NotificationEnd::new(sender)),
+        });
+        completed.blocking_recv().unwrap().stdout_message.unwrap()
+    };
+    let open = |pane_id, new_pane_placement| {
+        send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+            pane_id,
+            initial_pane_title: None,
+            hold_for_command: None,
+            invoked_with: None,
+            new_pane_placement,
+            start_suppressed: false,
+            client_or_tab_index: ClientTabIndexOrPaneId::ClientId(client),
+            completion_tx: None,
+            set_blocking: false,
+        })));
+    };
+
+    assert_eq!(answer(), "false", "a tiled plugin pane");
+    open(
+        PaneId::Terminal(crate::TerminalId::new(50)),
+        NewPanePlacement::Floating(None),
+    );
+    assert_eq!(answer(), "false", "a floating terminal");
+
+    // Like the quit confirmation, the file finder and the configuration pane.
+    for (pane, placement) in [
+        (
+            PaneId::Plugin(PluginId::new(101)),
+            NewPanePlacement::Overlay(OverlayPlacement::modal(None)),
+        ),
+        (
+            PaneId::Terminal(crate::TerminalId::new(51)),
+            NewPanePlacement::Overlay(OverlayPlacement::dismissible(None)),
+        ),
+        (
+            PaneId::Plugin(PluginId::new(102)),
+            NewPanePlacement::Floating(None),
+        ),
+    ] {
+        open(pane, placement);
+        assert_eq!(answer(), FOCUSED_DIALOG_WANTS_KEY, "{pane:?}");
+        send(ScreenInstruction::InterceptKeyPresses(interceptor, client));
+        assert_eq!(answer(), "true", "an intercepting plugin comes first");
+        send(ScreenInstruction::ClearKeyPressesIntercepts(
+            interceptor,
+            None,
+        ));
+        send(ScreenInstruction::ClosePane(pane, None, None, None));
+        assert_eq!(answer(), "false", "{pane:?} closed");
+    }
+    mock.teardown(vec![thread]);
+}
+
 #[test]
 fn only_client_keyboard_completion_waits_for_plugin_input() {
     use crate::route::NotificationEnd;
