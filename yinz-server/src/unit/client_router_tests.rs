@@ -2378,3 +2378,191 @@ fn running_list_screen_wait_stays_inside_the_reply_budget() {
         assert_eq!(key_interceptors_wait(elapsed), wait, "after {elapsed:?}");
     }
 }
+
+struct PluginKeysSession {
+    session: Arc<RwLock<Option<SessionMetaData>>>,
+    state: Arc<RwLock<SessionState>>,
+    threads: PausedThreads,
+    clients: Vec<ClientId>,
+}
+
+/// A session whose plugin 7 binds `Alt d` by default, with `count` attached clients. Each has
+/// bound `Alt r` for itself, unsaved, to an action that names it.
+fn plugin_keys_session(count: u32) -> PluginKeysSession {
+    let (mut session, threads) = paused_session();
+    let configuration = &mut session.session_configuration;
+    let mut defaults = yinz_types::input::keybinds::Keybinds::default();
+    defaults
+        .0
+        .entry(InputMode::Normal)
+        .or_default()
+        .insert("Alt d".parse().unwrap(), vec![Action::Detach]);
+    configuration.register_plugin_default_keybinds(PluginId::new(7), defaults);
+    let mut state = SessionState::new();
+    let clients: Vec<_> = (0..count).map(|_| state.new_client().unwrap()).collect();
+    for client in &clients {
+        state.interactive_clients.insert(*client);
+        configuration.set_client_runtime_configuration(*client, Default::default());
+        configuration.rebind_keys(
+            client,
+            vec![(
+                InputMode::Normal,
+                "Alt r".parse().unwrap(),
+                vec![plugin_keys_mark(*client)],
+            )],
+            vec![],
+        );
+    }
+    PluginKeysSession {
+        session: Arc::new(RwLock::new(Some(session))),
+        state: Arc::new(RwLock::new(state)),
+        threads,
+        clients,
+    }
+}
+
+fn plugin_keys_mark(client: ClientId) -> Action {
+    Action::RenameSession {
+        name: format!("client-{client}").into(),
+    }
+}
+
+/// Routes one Keys request from a CLI connection. It must reach neither the plugin thread nor
+/// the screen's interceptors.
+fn plugin_keys_reply(
+    fixture: &PluginKeysSession,
+    key: Option<&str>,
+) -> std::result::Result<yinz_types::cli::KeyBindings, String> {
+    let PluginKeysSession {
+        session,
+        state,
+        threads,
+        ..
+    } = fixture;
+    let cli = state.write().unwrap().new_client().unwrap();
+    let mut message = early_plugin_request();
+    let ClientToServerMsg::PluginRequest { request, .. } = &mut message else {
+        unreachable!()
+    };
+    request.operation = yinz_types::cli::PluginOperation::Keys;
+    request.target = key.map(str::to_owned);
+    let os = CapturingOs::default();
+    route_messages(session, state, &os, &threads.to_server, cli, vec![message]);
+    assert!(!threads
+        .plugin_receiver
+        .try_iter()
+        .any(|(sent, _)| matches!(sent, PluginInstruction::PluginRequest { .. })));
+    assert!(!threads
+        .screen_receiver
+        .try_iter()
+        .any(|(sent, _)| matches!(sent, ScreenInstruction::ListKeyInterceptors { .. })));
+    let mut sent = sent_to(&os, cli);
+    let ServerToClientMsg::PluginResponse { result, .. } = sent.remove(0) else {
+        panic!("expected the plugin response, got {sent:?}");
+    };
+    result.map(|response| {
+        let bindings = response.key_bindings.clone().unwrap();
+        assert_eq!(
+            response,
+            yinz_types::cli::PluginResponse {
+                key_bindings: response.key_bindings.clone(),
+                ..Default::default()
+            }
+        );
+        bindings
+    })
+}
+
+/// The report with only `Alt d` and `Alt r` bound: `client`, and whose `Alt r` it shows.
+fn plugin_keys_bindings(
+    client: Option<ClientId>,
+    rebound_by: Option<ClientId>,
+) -> yinz_types::cli::KeyBindings {
+    let binding = |key: &str, action: Action, plugin| yinz_types::cli::KeyBinding {
+        mode: "normal".into(),
+        key: key.into(),
+        actions: vec![serde_json::to_value(action).unwrap()],
+        plugin,
+    };
+    let mut keys = vec![binding("Alt d", Action::Detach, Some(PluginId::new(7)))];
+    keys.extend(rebound_by.map(|client| binding("Alt r", plugin_keys_mark(client), None)));
+    yinz_types::cli::KeyBindings { client, keys }
+}
+
+#[test]
+fn plugin_keys_follow_the_last_active_client() {
+    let fixture = plugin_keys_session(2);
+    let reply = |key| plugin_keys_reply(&fixture, key);
+    // Nobody has pressed a key yet: the lowest ID.
+    assert_eq!(
+        reply(None),
+        Ok(plugin_keys_bindings(
+            Some(fixture.clients[0]),
+            Some(fixture.clients[0])
+        ))
+    );
+    for client in [fixture.clients[1], fixture.clients[0]] {
+        fixture
+            .state
+            .write()
+            .unwrap()
+            .set_last_active_client(client);
+        let expected = plugin_keys_bindings(Some(client), Some(client));
+        assert_eq!(reply(None), Ok(expected.clone()));
+        let filtered = reply(Some("Alt r")).unwrap();
+        assert_eq!(filtered.client, Some(client));
+        assert_eq!(filtered.keys, expected.keys[1..]);
+    }
+    assert_eq!(reply(Some("Ctrl y")).unwrap().keys, []);
+}
+
+#[test]
+fn plugin_keys_without_a_client_include_plugin_defaults() {
+    let fixture = plugin_keys_session(0);
+    assert_eq!(
+        plugin_keys_reply(&fixture, None),
+        Ok(plugin_keys_bindings(None, None))
+    );
+}
+
+/// Detaching removes the client's configuration first and the client itself later. This is the
+/// state between the two.
+#[test]
+fn plugin_keys_never_name_a_client_whose_configuration_has_gone() {
+    for count in [1, 2] {
+        let fixture = plugin_keys_session(count);
+        let departing = fixture.clients[0];
+        fixture
+            .state
+            .write()
+            .unwrap()
+            .set_last_active_client(departing);
+        fixture
+            .session
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .forget_client(departing);
+        assert!(fixture
+            .state
+            .read()
+            .unwrap()
+            .interactive_clients
+            .contains(&departing));
+        let expected = match fixture.clients.get(1) {
+            Some(next) => plugin_keys_bindings(Some(*next), Some(*next)),
+            None => plugin_keys_bindings(None, Some(departing)),
+        };
+        assert_eq!(plugin_keys_reply(&fixture, None), Ok(expected));
+    }
+}
+
+#[test]
+fn plugin_keys_refuse_an_invalid_key() {
+    let fixture = plugin_keys_session(1);
+    for key in ["Ctrl-y", "", "Hyper y"] {
+        let error = plugin_keys_reply(&fixture, Some(key)).unwrap_err();
+        assert!(error.starts_with("invalid key "), "{error}");
+    }
+}

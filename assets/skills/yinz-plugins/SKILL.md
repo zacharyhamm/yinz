@@ -68,6 +68,18 @@ yinz --session main plugins call pr.open '{}'
 reason on stderr. After `stopped` or a timeout the outcome is unknown, so check before
 calling again.
 
+Show what each key does and which plugin bound it, as JSON:
+
+```sh
+yinz --session main plugins keys
+```
+
+Use this to choose a free key for a plugin's default binding. `plugins keys 'Ctrl y'` checks one
+key in every mode, and an empty `keys` list means that no mode binds it. `plugin` is the ID of
+the plugin whose default is in effect, or `null` when the configuration bound the key. The
+bindings are those of the last active client. The command palette, key interception and key
+passthrough can still take a key first.
+
 A plugin calls another plugin's command with `CallCommand`. It needs the
 `MessageAndLaunchOtherPlugins` permission and a `CustomMessage` subscription. The result
 arrives later as a `command-result` message, and never if the provider stays silent, so set

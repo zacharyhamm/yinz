@@ -10,7 +10,7 @@ controller for live agent operations. Timeouts never trigger automatic retries.
 | Sessions and panes | [`attach --remote HOST SESSION`](REMOTE_SESSIONS.md), `list-sessions`, `action list-panes/list-tabs/new-pane/new-tab/dump-screen/pane-wait`, pane and tab actions, `pty-host` | General programs, remote placement, output, exit, and closure waits. |
 | Projects | Named project commands under `action` | Preserve domain rules and guarded configuration writes. |
 | Plugin data | `data catalog/fetch/count/apply` | Advanced fallback for records without domain commands. |
-| Plugins | `plugins start/reload/stop`, `list --running`, `call`, authoring and validation | Direct session lifecycle. Use native file tools to inspect source. |
+| Plugins | `plugins start/reload/stop`, `list --running`, `call`, `keys`, authoring and validation | Direct session lifecycle. Use native file tools to inspect source. |
 | Coding-agent skills | `skills list/show/install` | Four separate topics. Installation is explicit and does not replace customized skills without `--force`. |
 
 The Agents panel’s summaries and inferred attention indicators are UI observations.

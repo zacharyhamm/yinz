@@ -322,3 +322,507 @@ fn disconnect_targets_exclude_origin_and_watchers_but_include_pipe_clients() {
     assert_eq!(state.client_ids(), vec![origin]);
     assert_eq!(state.watcher_client_ids(), vec![ClientId::new(8)]);
 }
+
+fn plugin_keys_key(text: &str) -> KeyWithModifier {
+    KeyWithModifier::from_str(text).unwrap()
+}
+
+fn plugin_keys_bindings(bindings: &[(InputMode, &str, Vec<Action>)]) -> Keybinds {
+    let mut keybinds = Keybinds::default();
+    for (mode, key, actions) in bindings {
+        keybinds
+            .0
+            .entry(*mode)
+            .or_default()
+            .insert(plugin_keys_key(key), actions.clone());
+    }
+    keybinds
+}
+
+fn plugin_keys_config(bindings: &[(InputMode, &str, Vec<Action>)]) -> Config {
+    Config {
+        keybinds: plugin_keys_bindings(bindings),
+        ..Default::default()
+    }
+}
+
+/// The report for one key that is bound in one mode at most: its actions and its owner.
+fn plugin_keys_entry(
+    configuration: &SessionConfiguration,
+    client: Option<ClientId>,
+    key: &str,
+) -> Option<(Vec<serde_json::Value>, Option<PluginId>)> {
+    let mut keys = configuration
+        .key_bindings(client, Some(&plugin_keys_key(key)))
+        .keys;
+    assert!(keys.len() <= 1, "{keys:?}");
+    keys.pop().map(|binding| (binding.actions, binding.plugin))
+}
+
+/// Every binding of `keybinds` as the report should show it, from its own serde form.
+fn plugin_keys_expected(keybinds: &Keybinds) -> Vec<(String, String, Vec<serde_json::Value>)> {
+    let mut all: Vec<_> = keybinds
+        .0
+        .iter()
+        .flat_map(|(mode, keys)| keys.iter().map(move |(key, actions)| (mode, key, actions)))
+        .collect();
+    all.sort_by_key(|(mode, key, _)| (*mode, *key));
+    all.into_iter()
+        .map(|(mode, key, actions)| {
+            let actions = actions
+                .iter()
+                .map(|action| serde_json::to_value(action).unwrap())
+                .collect();
+            (format!("{mode:?}").to_lowercase(), key.to_string(), actions)
+        })
+        .collect()
+}
+
+fn plugin_keys_reported(report: KeyBindings) -> Vec<(String, String, Vec<serde_json::Value>)> {
+    report
+        .keys
+        .into_iter()
+        .map(|binding| (binding.mode, binding.key, binding.actions))
+        .collect()
+}
+
+#[test]
+fn plugin_keys_configuration_wins_over_a_default_until_it_is_unbound() {
+    let client = ClientId::new(1);
+    // The owner does not depend on whether the actions differ.
+    for default in [Action::NoOp, Action::Quit] {
+        let base = plugin_keys_config(&[(InputMode::Normal, "Ctrl g", vec![Action::Quit])]);
+        let mut configuration = SessionConfiguration::default();
+        configuration.set_saved_configuration(base.clone());
+        configuration.set_client_runtime_configuration(client, base);
+        configuration.register_plugin_default_keybinds(
+            PluginId::new(2),
+            plugin_keys_bindings(&[(InputMode::Normal, "Ctrl g", vec![default.clone()])]),
+        );
+        for reported in [Some(client), None] {
+            assert_eq!(
+                plugin_keys_entry(&configuration, reported, "Ctrl g"),
+                Some((vec![serde_json::json!("Quit")], None))
+            );
+        }
+        configuration.rebind_keys(
+            &client,
+            vec![],
+            vec![(InputMode::Normal, plugin_keys_key("Ctrl g"))],
+        );
+        assert_eq!(
+            plugin_keys_entry(&configuration, Some(client), "Ctrl g"),
+            Some((
+                vec![serde_json::to_value(&default).unwrap()],
+                Some(PluginId::new(2))
+            ))
+        );
+    }
+}
+
+#[test]
+fn plugin_keys_lower_plugin_id_wins_and_its_removal_promotes_the_other() {
+    let client = ClientId::new(1);
+    let mut configuration = SessionConfiguration::default();
+    configuration.set_client_runtime_configuration(client, Config::default());
+    for (plugin, action) in [(9, Action::Quit), (3, Action::NoOp)] {
+        configuration.register_plugin_default_keybinds(
+            PluginId::new(plugin),
+            plugin_keys_bindings(&[(InputMode::Normal, "Alt x", vec![action])]),
+        );
+    }
+    for reported in [Some(client), None] {
+        assert_eq!(
+            plugin_keys_entry(&configuration, reported, "Alt x"),
+            Some((vec![serde_json::json!("NoOp")], Some(PluginId::new(3))))
+        );
+    }
+    configuration.register_plugin_default_keybinds(PluginId::new(3), Keybinds::default());
+    assert_eq!(
+        plugin_keys_entry(&configuration, Some(client), "Alt x"),
+        Some((vec![serde_json::json!("Quit")], Some(PluginId::new(9))))
+    );
+    configuration.register_plugin_default_keybinds(PluginId::new(9), Keybinds::default());
+    assert_eq!(
+        plugin_keys_entry(&configuration, Some(client), "Alt x"),
+        None
+    );
+}
+
+#[test]
+fn plugin_keys_report_the_bindings_that_key_handling_uses() {
+    let client = ClientId::new(1);
+    let base = plugin_keys_config(&[
+        (InputMode::Normal, "Ctrl g", vec![Action::Quit]),
+        (
+            InputMode::Locked,
+            "Ctrl g",
+            vec![Action::Copy, Action::NoOp],
+        ),
+        // An empty list still takes the key.
+        (InputMode::Normal, "Alt e", vec![]),
+    ]);
+    let mut configuration = SessionConfiguration::default();
+    configuration.set_saved_configuration(base.clone());
+    configuration.set_client_runtime_configuration(client, base);
+    configuration.register_plugin_default_keybinds(
+        PluginId::new(4),
+        plugin_keys_bindings(&[
+            (InputMode::Normal, "Alt e", vec![Action::Detach]),
+            (InputMode::Tab, "Alt d", vec![Action::Detach]),
+        ]),
+    );
+    configuration.rebind_keys(
+        &client,
+        vec![(
+            InputMode::Normal,
+            plugin_keys_key("Alt r"),
+            vec![Action::Copy],
+        )],
+        vec![],
+    );
+    configuration.editor_overrides.push(Patch {
+        reset: false,
+        path: vec![
+            "keybinds".into(),
+            "normal".into(),
+            "bind:[\"Alt o\"]".into(),
+        ],
+        node: Some(Node {
+            name: "bind".into(),
+            arguments: vec![serde_json::json!("Alt o")],
+            properties: Default::default(),
+            children: vec![Node {
+                name: "Copy".into(),
+                arguments: vec![],
+                properties: Default::default(),
+                children: vec![],
+            }],
+        }),
+    });
+    configuration.recompute_effective_keybinds();
+
+    let report = configuration.key_bindings(Some(client), None);
+    assert_eq!(report.client, Some(client));
+    let reported = plugin_keys_reported(report);
+    assert_eq!(
+        reported,
+        plugin_keys_expected(configuration.get_client_keybinds(&client))
+    );
+    let copy = vec![serde_json::json!("Copy")];
+    for key in ["Alt r", "Alt o"] {
+        assert_eq!(
+            plugin_keys_entry(&configuration, Some(client), key),
+            Some((copy.clone(), None)),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        plugin_keys_entry(&configuration, Some(client), "Alt e"),
+        Some((vec![], None))
+    );
+
+    let detached = configuration.key_bindings(None, None);
+    assert_eq!(detached.client, None);
+    let defaults_applied = configuration
+        .with_plugin_defaults(configuration.get_client_configuration(&ClientId::NONE))
+        .keybinds;
+    assert_eq!(
+        plugin_keys_reported(detached),
+        plugin_keys_expected(&defaults_applied)
+    );
+    assert_eq!(
+        plugin_keys_entry(&configuration, None, "Alt d"),
+        Some((vec![serde_json::json!("Detach")], Some(PluginId::new(4))))
+    );
+}
+
+#[test]
+fn plugin_keys_of_a_departed_client_are_those_of_the_detached_session() {
+    let client = ClientId::new(1);
+    let mut configuration = SessionConfiguration::default();
+    configuration.set_client_runtime_configuration(client, Config::default());
+    configuration.register_plugin_default_keybinds(
+        PluginId::new(4),
+        plugin_keys_bindings(&[(InputMode::Normal, "Alt d", vec![Action::Detach])]),
+    );
+    configuration.rebind_keys(
+        &client,
+        vec![(
+            InputMode::Normal,
+            plugin_keys_key("Alt r"),
+            vec![Action::Copy],
+        )],
+        vec![],
+    );
+    assert!(configuration.has_client(&client));
+    configuration.remove_client(client);
+    assert!(!configuration.has_client(&client));
+    let report = configuration.key_bindings(Some(client), None);
+    assert_eq!(report.client, None);
+    let found = |key: &str| {
+        report
+            .keys
+            .iter()
+            .find(|binding| binding.key == key)
+            .map(|binding| binding.plugin)
+    };
+    assert_eq!(found("Alt r"), Some(None));
+    assert_eq!(found("Alt d"), Some(Some(PluginId::new(4))));
+}
+
+#[test]
+fn plugin_keys_filter_spans_modes_and_accepts_equal_spellings() {
+    let client = ClientId::new(1);
+    let mut configuration = SessionConfiguration::default();
+    configuration.set_client_runtime_configuration(
+        client,
+        plugin_keys_config(&[
+            (InputMode::Tab, "Ctrl Shift y", vec![Action::Copy]),
+            (InputMode::Normal, "Ctrl Shift y", vec![Action::Quit]),
+            (InputMode::Normal, "Ctrl y", vec![Action::NoOp]),
+        ]),
+    );
+    for spelling in ["Ctrl Shift y", "Ctrl Y", "shift ctrl y"] {
+        let report = configuration.key_bindings(Some(client), Some(&plugin_keys_key(spelling)));
+        assert_eq!(
+            report
+                .keys
+                .iter()
+                .map(|binding| binding.mode.as_str())
+                .collect::<Vec<_>>(),
+            ["normal", "tab"],
+            "{spelling}"
+        );
+    }
+    let unbound = configuration.key_bindings(Some(client), Some(&plugin_keys_key("Alt q")));
+    assert_eq!((unbound.client, unbound.keys), (Some(client), vec![]));
+}
+
+#[test]
+fn plugin_keys_are_sorted_and_every_mode_and_key_parses_back() {
+    let keys = [
+        "space",
+        "tab",
+        "esc",
+        "enter",
+        "left",
+        "right",
+        "up",
+        "down",
+        "pagedown",
+        "pageup",
+        "home",
+        "end",
+        "backspace",
+        "del",
+        "insert",
+        "F1",
+        "F12",
+        "capslock",
+        "scrolllock",
+        "numlock",
+        "printscreen",
+        "pause",
+        "menu",
+        "\"",
+        "Ctrl Alt Shift Super a",
+        "Alt Z",
+        "Ctrl b",
+        "f",
+    ];
+    let mut bindings = Vec::new();
+    for mode in [
+        InputMode::Normal,
+        InputMode::Locked,
+        InputMode::Resize,
+        InputMode::Pane,
+        InputMode::Tab,
+        InputMode::Scroll,
+        InputMode::EnterSearch,
+        InputMode::Search,
+        InputMode::RenameTab,
+        InputMode::RenamePane,
+        InputMode::Session,
+        InputMode::Move,
+        InputMode::Prompt,
+        InputMode::Tmux,
+        InputMode::Agent,
+        InputMode::Select,
+        InputMode::Notifications,
+    ] {
+        bindings.extend(keys.map(|key| (mode, key, vec![Action::NoOp])));
+    }
+    let mut configuration = SessionConfiguration::default();
+    configuration.set_saved_configuration(plugin_keys_config(&bindings));
+    let report = configuration.key_bindings(None, None);
+    assert_eq!(report, configuration.key_bindings(None, None));
+    let parsed: Vec<_> = report
+        .keys
+        .iter()
+        .map(|binding| {
+            (
+                InputMode::from_str(&binding.mode).unwrap(),
+                plugin_keys_key(&binding.key),
+            )
+        })
+        .collect();
+    assert!(parsed.is_sorted(), "{parsed:?}");
+    assert_eq!(parsed.len(), bindings.len());
+    for (mode, key, _) in bindings {
+        assert!(parsed.contains(&(mode, plugin_keys_key(key))), "{key}");
+    }
+}
+
+#[test]
+fn plugin_keys_report_bindings_that_hold_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = dir.path().join("work.kdl");
+    std::fs::write(
+        &layout,
+        r#"layout {
+    pane command="cat"
+    swap_tiled_layout name="columns" {
+        tab max_panes=3 { pane; pane; pane; }
+    }
+    swap_floating_layout name="floats" {
+        floating_panes max_panes=2 { pane; pane; }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let layout = layout.display().to_string();
+    let mut config = Config::from_kdl(
+        &format!(
+            r#"keybinds clear-defaults=true {{
+    normal {{
+        bind "Ctrl t" {{ NewTab {{ layout {layout:?}; name "work"; }}; SwitchToMode "Normal"; }}
+        bind "Ctrl d" {{ NewTab {{ name "plain"; }}; }}
+        bind "Ctrl o" {{ OverrideLayout {{ layout {layout:?}; }}; }}
+        bind "Ctrl q" {{ Quit; }}
+    }}
+}}"#
+        ),
+        None,
+    )
+    .unwrap();
+    let normal = config.keybinds.0.get_mut(&InputMode::Normal).unwrap();
+    let work = normal[&plugin_keys_key("Ctrl t")][0].clone();
+    normal.insert(
+        plugin_keys_key("Ctrl s"),
+        vec![Action::SkipConfirm {
+            action: Box::new(work),
+        }],
+    );
+    // Without this the fixture would prove nothing.
+    for key in ["Ctrl t", "Ctrl d", "Ctrl o", "Ctrl s"] {
+        let action = &normal[&plugin_keys_key(key)][0];
+        let loaded = match action {
+            Action::NewTab {
+                swap_tiled_layouts, ..
+            } => swap_tiled_layouts.is_some(),
+            Action::OverrideLayout { tabs, .. } => tabs[0].swap_tiled_layouts.is_some(),
+            Action::SkipConfirm { .. } => true,
+            other => panic!("{key}: {other:?}"),
+        };
+        assert!(loaded, "{key} holds no swap layouts");
+        assert!(serde_json::to_value(action).is_err(), "{key}");
+    }
+
+    let client = ClientId::new(1);
+    let mut configuration = SessionConfiguration::default();
+    configuration.set_client_runtime_configuration(client, config);
+    configuration.register_plugin_default_keybinds(
+        PluginId::new(4),
+        plugin_keys_bindings(&[(InputMode::Normal, "Ctrl x", vec![Action::Detach])]),
+    );
+    let report = configuration.key_bindings(Some(client), None);
+    assert_eq!(
+        report
+            .keys
+            .iter()
+            .map(|binding| (binding.key.as_str(), binding.plugin))
+            .collect::<Vec<_>>(),
+        [
+            ("Ctrl d", None),
+            ("Ctrl o", None),
+            ("Ctrl q", None),
+            ("Ctrl s", None),
+            ("Ctrl t", None),
+            ("Ctrl x", Some(PluginId::new(4))),
+        ]
+    );
+    let actions = |key: &str| {
+        plugin_keys_entry(&configuration, Some(client), key)
+            .unwrap()
+            .0
+    };
+    let without_swaps = |fields: &serde_json::Value| {
+        let fields = fields.as_object().unwrap();
+        assert!(!fields.contains_key("swap_tiled_layouts"));
+        assert!(!fields.contains_key("swap_floating_layouts"));
+        assert!(fields["tiled_layout"].is_object());
+    };
+
+    let opened = actions("Ctrl t");
+    assert_eq!(opened.len(), 2);
+    assert_eq!(
+        opened[1],
+        serde_json::json!({"SwitchToMode": {"input_mode": "Normal"}})
+    );
+    let tab = &opened[0]["NewTab"];
+    without_swaps(tab);
+    assert_eq!(tab["layout_source"], layout.as_str());
+    assert_eq!(tab["tab_name"], "work");
+    assert_eq!(
+        actions("Ctrl s"),
+        [serde_json::json!({"SkipConfirm": {"action": opened[0]}})]
+    );
+    let plain = actions("Ctrl d");
+    without_swaps(&plain[0]["NewTab"]);
+    assert_eq!(plain[0]["NewTab"]["tab_name"], "plain");
+    let replaced = actions("Ctrl o");
+    let tabs = replaced[0]["OverrideLayout"]["tabs"].as_array().unwrap();
+    assert_eq!(tabs.len(), 1);
+    without_swaps(&tabs[0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_keys_show_an_action_that_json_refuses_by_name() {
+    use std::os::unix::ffi::OsStringExt;
+    let client = ClientId::new(1);
+    let refused = Action::NewTab {
+        layout_source: None,
+        tiled_layout: None,
+        floating_layouts: vec![],
+        swap_tiled_layouts: None,
+        swap_floating_layouts: None,
+        tab_name: None,
+        should_change_focus_to_new_tab: true,
+        cwd: Some(std::ffi::OsString::from_vec(vec![b'/', 0xff]).into()),
+        initial_panes: None,
+        first_pane_unblock_condition: None,
+    };
+    let error = serde_json::to_value(&refused).unwrap_err().to_string();
+    let mut configuration = SessionConfiguration::default();
+    configuration.set_client_runtime_configuration(
+        client,
+        plugin_keys_config(&[
+            (InputMode::Normal, "Alt a", vec![refused, Action::Copy]),
+            (InputMode::Normal, "Alt b", vec![Action::Quit]),
+        ]),
+    );
+    assert_eq!(
+        plugin_keys_entry(&configuration, Some(client), "Alt a"),
+        Some((
+            vec![
+                serde_json::json!({"NewTab": {"error": error}}),
+                serde_json::json!("Copy")
+            ],
+            None
+        ))
+    );
+    assert_eq!(configuration.key_bindings(Some(client), None).keys.len(), 2);
+}

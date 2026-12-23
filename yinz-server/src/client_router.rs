@@ -20,6 +20,7 @@ use {
     yinz_ipc::ipc::IpcReceiverWithContext,
     yinz_ipc::ipc::IpcRecv,
     yinz_ipc::ipc::ServerToClientMsg,
+    yinz_types::cli::{PluginOperation, PluginResponse},
     yinz_types::data::{Event, InputMode},
     yinz_types::input::actions::Action,
 };
@@ -110,6 +111,40 @@ fn key_interceptors(
         })
         .to_log()
         .ok()
+}
+
+/// The effective keybindings of the last active client, or of the session when none is attached.
+/// `key` keeps only that key.
+fn plugin_keys(
+    session_data: &RwLock<Option<SessionMetaData>>,
+    session_state: &RwLock<SessionState>,
+    key: Option<&str>,
+) -> std::result::Result<PluginResponse, String> {
+    let key = key
+        .map(|key| {
+            key.parse::<KeyWithModifier>()
+                .map_err(|error| format!("invalid key {key:?}: {error}"))
+        })
+        .transpose()?;
+    // Lock order: `session_data`, then `session_state`, as attaching does. Never the other way.
+    // Holding the first across both reads keeps the chosen client's configuration in place.
+    let session = session_data
+        .read()
+        .map_err(|_| "Session data is unavailable".to_owned())?;
+    let configuration = &session
+        .as_ref()
+        .ok_or("Session is not ready for plugin requests")?
+        .session_configuration;
+    // Detaching removes a client's configuration before the client itself, so pick only among
+    // clients that still have one.
+    let client = session_state
+        .read()
+        .map_err(|_| "Session state is unavailable".to_owned())?
+        .pick_interactive_client(|client| configuration.has_client(client));
+    Ok(PluginResponse {
+        key_bindings: Some(configuration.key_bindings(client, key.as_ref())),
+        ..Default::default()
+    })
 }
 
 macro_rules! send_to_screen_or_retry_queue {
@@ -852,8 +887,10 @@ pub(crate) fn route_thread_main(
                             }
                         },
                         ClientToServerMsg::PluginRequest { request_id, request } => {
-                            let result = if let Some(senders) = &senders {
-                                let list = request.operation == yinz_types::cli::PluginOperation::List;
+                            let result = if senders.is_some() && request.operation == PluginOperation::Keys {
+                                plugin_keys(&session_data, &session_state, request.target.as_deref())
+                            } else if let Some(senders) = &senders {
+                                let list = request.operation == PluginOperation::List;
                                 let (reply, receiver) = std::sync::mpsc::channel();
                                 senders.send_to_plugin(PluginInstruction::PluginRequest { request, client_id, reply }).context("route CLI plugin request")?;
                                 let mut result = receiver.recv_timeout(std::time::Duration::from_secs(30))

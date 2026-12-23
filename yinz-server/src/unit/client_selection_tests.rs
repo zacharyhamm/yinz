@@ -49,6 +49,17 @@ fn host_queries_ignore_noninteractive_and_stale_last_active_clients() {
     }
     session.set_last_active_client(newer);
     assert_eq!(session.pick_forward_target(), Some(newer));
+    // A last active client that is not eligible gives way to the lowest eligible ID.
+    assert_eq!(session.pick_interactive_client(|_| true), Some(newer));
+    assert_eq!(
+        session.pick_interactive_client(|client| *client != newer),
+        Some(older)
+    );
+    assert_eq!(
+        session.pick_interactive_client(|client| *client != older),
+        Some(newer)
+    );
+    assert_eq!(session.pick_interactive_client(|_| false), None);
     session.remove_client(newer);
     assert_eq!(session.pick_forward_target(), Some(older));
     session.remove_client(older);

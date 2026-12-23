@@ -215,6 +215,7 @@ fn plugins_docs_navigation_and_skill_commands() {
             "list --running --json".to_owned(),
             format!("stop {panel}"),
             "call pr.open '{}'".to_owned(),
+            "keys".to_owned(),
         ]
     );
     let mut commands = 0;
@@ -225,7 +226,7 @@ fn plugins_docs_navigation_and_skill_commands() {
         assert!(out.status.success(), "{line}: {out:?}");
         commands += 1;
     }
-    assert_eq!(commands, 15);
+    assert_eq!(commands, 16);
 }
 
 #[test]
@@ -869,6 +870,79 @@ impl Drop for Session {
             eprintln!("server logs:\n{}", String::from_utf8_lossy(&logs));
         }
     }
+}
+
+#[test]
+fn plugin_keys_print_the_bindings_of_a_session_without_a_client() {
+    use yinz_types::{data::InputMode, keys::KeyWithModifier};
+    let session = Session::start(
+        |dir| {
+            let mut config = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("config.kdl"))
+                .unwrap();
+            writeln!(
+                config,
+                r#"keybinds {{ normal {{ bind "Ctrl Alt F9" {{ Detach; }}; bind "Ctrl Alt F10" {{ NewTab {{ name "work"; }}; }}; }}; }}"#
+            )
+            .unwrap();
+        },
+        false,
+    );
+    let keys = |args: &[&str]| session.run(&[&["plugins", "keys"], args].concat(), None);
+    let bound = keys(&["Ctrl Alt F9"]);
+    assert_eq!(
+        String::from_utf8_lossy(&bound.stdout).lines().count(),
+        1,
+        "{bound:?}"
+    );
+    assert_eq!(
+        success(bound),
+        serde_json::json!({"client": null, "keys": [
+            {"mode": "normal", "key": "Ctrl Alt F9", "actions": ["Detach"], "plugin": null},
+        ]})
+    );
+    // Its loaded default layout has swap layouts that JSON cannot represent.
+    let tab = success(keys(&["Ctrl Alt F10"]));
+    assert_eq!(tab["keys"].as_array().unwrap().len(), 1, "{tab}");
+    let action = &tab["keys"][0]["actions"][0]["NewTab"];
+    assert_eq!(action["tab_name"], "work", "{tab}");
+    assert!(action["tiled_layout"].is_object(), "{tab}");
+    assert!(action.get("swap_tiled_layouts").is_none(), "{tab}");
+    assert_eq!(
+        success(keys(&["Ctrl Alt Shift F9"])),
+        serde_json::json!({"client": null, "keys": []})
+    );
+
+    let all = success(keys(&[]));
+    assert_eq!(all["client"], Value::Null);
+    let all: Vec<(InputMode, KeyWithModifier)> = all["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|binding| {
+            (
+                binding["mode"].as_str().unwrap().parse().unwrap(),
+                binding["key"].as_str().unwrap().parse().unwrap(),
+            )
+        })
+        .collect();
+    assert!(all.is_sorted(), "{all:?}");
+    for key in ["Ctrl Alt F9", "Ctrl Alt F10"] {
+        assert!(
+            all.contains(&(InputMode::Normal, key.parse().unwrap())),
+            "{key}: {all:?}"
+        );
+    }
+
+    failure(keys(&["Ctrl-y"]), "Use spaces instead of hyphens");
+    // The session answers, so a broken local configuration does not matter.
+    std::fs::write(session.0.path().join("broken.kdl"), "keybinds {").unwrap();
+    let broken = session.run(
+        &["--config", "broken.kdl", "plugins", "keys", "Ctrl Alt F9"],
+        None,
+    );
+    assert_eq!(success(broken)["keys"][0]["key"], "Ctrl Alt F9");
 }
 
 #[test]

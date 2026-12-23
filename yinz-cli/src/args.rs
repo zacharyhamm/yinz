@@ -9,6 +9,7 @@ use yinz_types::geometry::{Direction, Resize};
 use yinz_types::input::options::Options;
 use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TabNumber;
+use yinz_types::keys::KeyWithModifier;
 use {
     yinz_runtime::consts::YINZ_CONFIG_DIR_ENV, yinz_runtime::consts::YINZ_CONFIG_FILE_ENV,
     yinz_types::input::layout::PluginUserConfiguration, yinz_types::input::options::PaneFrameStyle,
@@ -285,6 +286,15 @@ pub enum Plugins {
     Call {
         name: String,
         payload: Option<String>,
+    },
+    /// Print the session's effective keybindings as JSON, with the plugin that bound each key.
+    /// A null plugin means that the configuration bound it. The bindings are those of the last
+    /// active client. The command palette, key interception and key passthrough can still take
+    /// a key first.
+    Keys {
+        /// Show only this key, in every mode. Quote a key that has a modifier, such as "Ctrl y".
+        #[clap(value_parser = crate::actions::keys::parse_key)]
+        key: Option<KeyWithModifier>,
     },
     /// Start a plugin in the background, reusing an existing identity without changing focus.
     Start {

@@ -90,6 +90,7 @@ fn route(command: Option<&Command>) -> Route {
             | Plugins::Reload { .. }
             | Plugins::Log { .. }
             | Plugins::Call { .. }
+            | Plugins::Keys { .. }
             | Plugins::List { running: true, .. } => Route::Host,
             Plugins::Install { .. }
             | Plugins::Update { .. }

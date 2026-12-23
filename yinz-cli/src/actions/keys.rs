@@ -44,6 +44,11 @@ pub(super) fn send_keys(keys: Vec<String>, pane_id: Option<String>) -> Result<Ve
     Ok(actions)
 }
 
+/// Parse one key given as a command argument.
+pub(crate) fn parse_key(key: &str) -> Result<KeyWithModifier, String> {
+    KeyWithModifier::from_str(key).map_err(|error| format!("{error}\n{}", suggest_key_fix(key)))
+}
+
 fn suggest_key_fix(key_str: &str) -> String {
     if key_str.contains('-') {
         return "  Hint: Use spaces instead of hyphens (e.g., \"Ctrl a\" not \"Ctrl-a\")"

@@ -1375,9 +1375,20 @@ impl SessionState {
     /// Route host queries to the last-active interactive client, falling back to the
     /// lowest interactive client ID. CLI, pipe, subscription and watcher clients are excluded.
     pub fn pick_forward_target(&self) -> Option<ClientId> {
+        self.pick_interactive_client(|_| true)
+    }
+    /// The last-active interactive client if it is `eligible`, else the eligible interactive
+    /// client with the lowest ID.
+    fn pick_interactive_client(&self, eligible: impl Fn(&ClientId) -> bool) -> Option<ClientId> {
         self.last_active_client
-            .filter(|client| self.interactive_clients.contains(client))
-            .or_else(|| self.interactive_clients.iter().min().copied())
+            .filter(|client| self.interactive_clients.contains(client) && eligible(client))
+            .or_else(|| {
+                self.interactive_clients
+                    .iter()
+                    .filter(|client| eligible(client))
+                    .min()
+                    .copied()
+            })
     }
 }
 

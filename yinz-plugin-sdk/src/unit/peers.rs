@@ -240,6 +240,17 @@ impl Plugin for NamedCommand {
     }
 }
 
+/// Binds `Ctrl Alt F11` by default and does nothing else.
+pub struct DefaultKey;
+impl Plugin for DefaultKey {
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        h.command(C::RegisterDefaultKeybindings(
+            r#"keybinds { normal { bind "Ctrl Alt F11" { NoOp; }; }; }"#.into(),
+        ))
+        .unwrap();
+    }
+}
+
 #[derive(Default)]
 pub struct Owner {
     container: Json,

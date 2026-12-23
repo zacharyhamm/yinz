@@ -387,6 +387,7 @@ fn runner_status_json_is_additive_and_plain_text_escapes_controls() {
     for key in ["hooks", "key_interceptors"] {
         assert!(bare.get(key).is_none(), "{key} is only for List");
     }
+    assert!(bare.get("key_bindings").is_none(), "only for Keys");
     let mut full = response.clone();
     full.plugins[0].subscriptions = vec!["PaneUpdate".into(), "AddedLater".into()];
     full.plugins[0].permissions = Some(vec!["ReadApplicationState".into()]);
@@ -401,6 +402,7 @@ fn runner_status_json_is_additive_and_plain_text_escapes_controls() {
     assert_eq!(super::plugin_list_row(&full.plugins[0]).unwrap(), row);
     let value = serde_json::to_value(&full).unwrap();
     assert_eq!(value["key_interceptors"], serde_json::json!({"3": 7}));
+    assert!(value.get("key_bindings").is_none(), "only for Keys");
     assert_eq!(
         serde_json::from_str::<PluginResponse>(&value.to_string()).unwrap(),
         full

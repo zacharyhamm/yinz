@@ -207,3 +207,59 @@ fn a_plugin_call_returns_its_own_text_or_says_what_is_known() {
     let late = call(Duration::from_millis(100), false, |_| vec![]).unwrap_err();
     assert_eq!(late, "no reply within 0.1 seconds; the outcome is unknown");
 }
+
+/// Sends `operation` to a session that reads it and never answers, as one that cannot decode it.
+fn unanswered(operation: yinz_types::cli::PluginOperation) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cli.sock");
+    let listener = ListenerOptions::new()
+        .name(path.as_path().to_fs_name::<GenericFilePath>().unwrap())
+        .create_sync()
+        .unwrap();
+    let server = std::thread::spawn(move || {
+        let sender = IpcSenderWithContext::<ServerToClientMsg>::new(listener.accept().unwrap());
+        let mut receiver = sender.get_receiver::<ClientToServerMsg>().unwrap();
+        assert!(matches!(
+            receiver.recv_client_msg(),
+            IpcRecv::Msg(ClientToServerMsg::PluginRequest { request, .. }, _)
+                if request.operation == operation
+        ));
+        receiver
+            .set_recv_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        assert!(
+            matches!(
+                receiver.recv_client_msg(),
+                IpcRecv::Msg(ClientToServerMsg::ClientExited, _)
+            ),
+            "the request is not repeated"
+        );
+    });
+    let error = plugin_request_at(
+        &path,
+        &SessionName::new("fixture"),
+        Duration::from_millis(100),
+        yinz_types::cli::PluginRequest {
+            operation,
+            target: None,
+            configuration: None,
+            fallback: None,
+            candidates: vec![],
+            caller: None,
+        },
+    )
+    .unwrap_err();
+    server.join().unwrap();
+    format!("{error:#}")
+}
+
+#[test]
+fn plugin_keys_without_a_reply_say_that_the_session_may_be_older() {
+    use yinz_types::cli::PluginOperation;
+    assert_eq!(
+        unanswered(PluginOperation::Keys),
+        "no reply from session fixture within 0.1 seconds; the session may be older than this command and may need an update"
+    );
+    let list = unanswered(PluginOperation::List);
+    assert!(list.contains("check required background plugins"), "{list}");
+}

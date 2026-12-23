@@ -20,6 +20,8 @@ fn remote_is_global_and_routes_each_live_command_family() {
                 (vec!["watch", "work"], Route::Session),
                 (vec!["plugins", "list", "--running"], Route::Host),
                 (vec!["plugins", "log", "plugin_1"], Route::Host),
+                (vec!["plugins", "keys"], Route::Host),
+                (vec!["plugins", "keys", "Ctrl y"], Route::Host),
                 (vec!["plugins", "call", "pr.open", "{}"], Route::Host),
                 (vec!["list-sessions"], Route::Host),
                 (vec!["kill-session", "work"], Route::Host),

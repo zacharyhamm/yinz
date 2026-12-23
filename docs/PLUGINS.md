@@ -466,6 +466,47 @@ only the local copy, use an absolute path.
 yinz plugins log "$PWD/tools/plugin.kdl"
 ```
 
+### Show what a key does
+
+`plugins keys` prints the effective keybindings and who bound each one, as one JSON object.
+Give a key to see only that key, in every mode. Use the spelling from the configuration, and
+quote a key that has a modifier:
+
+```sh
+yinz plugins keys
+yinz plugins keys "Ctrl y"
+```
+
+```json
+{"client":2,"keys":[{"mode":"normal","key":"Ctrl y","actions":["Copy"],"plugin":null}]}
+```
+
+- `client`: the attached client that the bindings belong to, since clients can have different
+  ones. It is the client that last pressed a key, or the one with the lowest ID if that client
+  has left. `null` means that no client is attached. The bindings are then those of the session.
+- `keys`: the bindings, sorted by mode and key.
+- `actions`: what the key does, in order. An empty list still takes the key.
+- `plugin`: the ID of the plugin whose default binding is in effect. `null` means that the
+  configuration bound the key, including changes made in the session. The configuration wins over
+  plugin defaults. If several plugins bind a key by default, the lowest plugin ID wins.
+
+A key that no mode binds prints an empty `keys` list and exits with zero, so an agent can use the
+command to find a free key. An invalid key, or a session that does not answer, prints an error on
+stderr and exits nonzero. A session started by an older Yinz does not know this request. After
+30 seconds the error says that the session may need an update.
+
+The command shows configured bindings only. The command palette, key interception and key
+passthrough can still take a key first. `key_interceptors` in `plugins list --running --json`
+shows which plugins receive unbound keys. A plugin that is still loading may not have registered
+its default keys yet.
+
+Actions are shown as configured, with two differences. `NewTab` and `OverrideLayout` are shown
+without their swap layouts. An action that JSON cannot represent, such as one with a path that is
+not UTF-8, is shown as its name with an `error` text. Its key is still bound.
+
+Actions can include plugin configuration values from your bindings. Check the output for secrets
+before you share it.
+
 ### Recover a retired pane
 
 If an oversized render retires a pane, check `yinz plugins list --running --json`

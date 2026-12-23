@@ -1,7 +1,7 @@
 //! Translate CLI options into validated application actions.
 
 mod agents;
-mod keys;
+pub(crate) mod keys;
 mod layouts;
 mod panes;
 

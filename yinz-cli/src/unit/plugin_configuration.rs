@@ -378,3 +378,24 @@ fn session_plugin_lifecycle_commands_parse_without_an_agent() {
         Some(Command::Plugins(Plugins::Reload { headless: true, .. }))
     ));
 }
+
+#[test]
+fn plugin_keys_takes_an_optional_valid_key() {
+    use crate::args::Plugins;
+    for (words, wanted) in [
+        (&["plugins", "keys"][..], None),
+        (&["plugins", "keys", "Ctrl y"], Some("Ctrl y")),
+        (&["plugins", "keys", "f"], Some("f")),
+    ] {
+        let Some(Command::Plugins(Plugins::Keys { key })) = parse(words, &[]).unwrap().command
+        else {
+            panic!("{words:?}");
+        };
+        assert_eq!(key.map(|key| key.to_string()).as_deref(), wanted);
+    }
+    let error = parse(&["plugins", "keys", "Ctrl-y"], &[]).unwrap_err();
+    assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    assert!(error.to_string().contains("Use spaces instead of hyphens"));
+    // An unquoted key with a modifier is two arguments.
+    assert!(parse(&["plugins", "keys", "Ctrl", "y"], &[]).is_err());
+}

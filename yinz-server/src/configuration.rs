@@ -8,6 +8,7 @@ use yinz_config::config::{
 };
 use yinz_config::editor;
 use yinz_config::screen_config::ApplicationThemeConfig;
+use yinz_types::cli::{KeyBinding, KeyBindings};
 use yinz_types::configuration::{Node, Patch};
 use yinz_types::input::native_terminal::TerminalConfig;
 use yinz_types::input::plugins::PluginAliases;
@@ -967,6 +968,71 @@ impl SessionConfiguration {
         config
     }
 
+    /// Whether `client` still has its own configuration. Detaching removes it first.
+    pub(super) fn has_client(&self, client: &ClientId) -> bool {
+        self.runtime_config.contains_key(client)
+    }
+
+    /// The bindings in effect for `client`, or for the session without a client, and who bound
+    /// each one. A client whose configuration has gone counts as no client. `key` keeps only
+    /// that key, in every mode.
+    pub(super) fn key_bindings(
+        &self,
+        client: Option<ClientId>,
+        key: Option<&KeyWithModifier>,
+    ) -> KeyBindings {
+        let client = client.filter(|client| self.has_client(client));
+        let configured = self.get_client_configuration(&client.unwrap_or(ClientId::NONE));
+        // Real key handling reads the same map. Without a client that map has no plugin
+        // defaults, so add them here.
+        let detached;
+        let effective = match &client {
+            Some(client) => self.get_client_keybinds(client),
+            None => {
+                detached = self.with_plugin_defaults(configured.clone()).keybinds;
+                &detached
+            },
+        };
+        // The precedence of `with_plugin_defaults`: configuration, then the lowest plugin ID.
+        let owner = |mode: &InputMode, key: &KeyWithModifier| {
+            let binds = |keybinds: &Keybinds| {
+                keybinds
+                    .0
+                    .get(mode)
+                    .is_some_and(|bindings| bindings.contains_key(key))
+            };
+            if binds(&configured.keybinds) {
+                return None;
+            }
+            self.plugin_default_keybinds
+                .iter()
+                .find_map(|(plugin, defaults)| binds(defaults).then_some(*plugin))
+        };
+        let mut bindings: Vec<_> = effective
+            .0
+            .iter()
+            .flat_map(|(mode, bindings)| {
+                bindings
+                    .iter()
+                    .map(move |(bound, actions)| (mode, bound, actions))
+            })
+            .filter(|(_, bound, _)| key.is_none_or(|key| key == *bound))
+            .collect();
+        bindings.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        KeyBindings {
+            client,
+            keys: bindings
+                .into_iter()
+                .map(|(mode, key, actions)| KeyBinding {
+                    mode: format!("{mode:?}").to_lowercase(),
+                    key: key.to_string(),
+                    actions: actions.iter().map(action_json).collect(),
+                    plugin: owner(mode, key),
+                })
+                .collect(),
+        }
+    }
+
     fn recompute_effective_keybinds(&mut self) {
         self.editor_effective.clear();
         self.editor_effective = self
@@ -984,6 +1050,58 @@ impl SessionConfiguration {
             .map(|(id, config)| (*id, self.with_plugin_defaults(config.clone()).keybinds))
             .collect();
     }
+}
+
+/// `action` as JSON for a report. Swap layouts are left out, because their pane-count constraints
+/// cannot be JSON object keys. Any other action that JSON refuses is shown by name with the error,
+/// so that it never hides that its key is bound.
+fn action_json(action: &Action) -> serde_json::Value {
+    fn drop_swap_layouts(layout: Option<&mut serde_json::Value>) {
+        if let Some(fields) = layout.and_then(serde_json::Value::as_object_mut) {
+            fields.remove("swap_tiled_layouts");
+            fields.remove("swap_floating_layouts");
+        }
+    }
+    let name = action.to_string();
+    let mut action = action.clone();
+    match &mut action {
+        Action::SkipConfirm { action } => {
+            return serde_json::json!({ name: { "action": action_json(action) } });
+        },
+        Action::NewTab {
+            swap_tiled_layouts,
+            swap_floating_layouts,
+            ..
+        } => {
+            *swap_tiled_layouts = None;
+            *swap_floating_layouts = None;
+        },
+        Action::OverrideLayout { tabs, .. } => {
+            for tab in tabs {
+                tab.swap_tiled_layouts = None;
+                tab.swap_floating_layouts = None;
+            }
+        },
+        _ => {},
+    }
+    let mut value = match serde_json::to_value(&action) {
+        Ok(value) => value,
+        Err(error) => return serde_json::json!({ name: { "error": error.to_string() } }),
+    };
+    match &action {
+        Action::NewTab { .. } => drop_swap_layouts(value.get_mut(&name)),
+        Action::OverrideLayout { .. } => {
+            let tabs = value
+                .get_mut(&name)
+                .and_then(|fields| fields.get_mut("tabs"))
+                .and_then(serde_json::Value::as_array_mut);
+            for tab in tabs.into_iter().flatten() {
+                drop_swap_layouts(Some(tab));
+            }
+        },
+        _ => {},
+    }
+    value
 }
 
 /// Owned paths and comparison state for checking a save outside the session lock.

@@ -163,10 +163,26 @@ pub fn plugin_request(
     session: &impl SessionEndpoint,
     request: yinz_types::cli::PluginRequest,
 ) -> Result<yinz_types::cli::PluginResponse> {
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let value = exchange(
-        session,
+    plugin_request_at(
+        &session.socket(),
+        session.name(),
         Duration::from_secs(30),
+        request,
+    )
+}
+
+fn plugin_request_at(
+    path: &std::path::Path,
+    session: &SessionName,
+    timeout: Duration,
+    request: yinz_types::cli::PluginRequest,
+) -> Result<yinz_types::cli::PluginResponse> {
+    let keys = request.operation == yinz_types::cli::PluginOperation::Keys;
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let value = exchange_at(
+        path,
+        session,
+        timeout,
         ClientToServerMsg::PluginRequest {
             request_id: request_id.clone(),
             request,
@@ -184,7 +200,15 @@ pub fn plugin_request(
             ),
             _ => None,
         },
-    )?;
+    )
+    .map_err(|error| match error.downcast_ref::<ExchangeError>() {
+        // A server that predates the operation cannot decode it, and drops it without a reply.
+        Some(ExchangeError::NoReply(_)) if keys => anyhow!(
+            "no reply from session {session} within {} seconds; the session may be older than this command and may need an update",
+            timeout.as_secs_f32()
+        ),
+        _ => error,
+    })?;
     serde_json::from_value(value).context("decode plugin response")
 }
 

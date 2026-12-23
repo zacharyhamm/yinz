@@ -4656,6 +4656,39 @@ fn test_client_messages() {
             caller: Some(yinz_types::internal_ids::TerminalId::new(7)),
         }
     });
+    for target in [None, Some("Ctrl y".to_owned())] {
+        test_client_roundtrip!(ClientToServerMsg::PluginRequest {
+            request_id: "keys".into(),
+            request: yinz_types::cli::PluginRequest {
+                operation: yinz_types::cli::PluginOperation::Keys,
+                target: target.clone(),
+                configuration: None,
+                fallback: None,
+                candidates: vec![],
+                caller: None,
+            }
+        });
+    }
+    for (client, plugin) in [(None, None), (Some(3), Some(7))] {
+        test_server_roundtrip!(ServerToClientMsg::PluginResponse {
+            request_id: "keys".into(),
+            result: Ok(yinz_types::cli::PluginResponse {
+                key_bindings: Some(yinz_types::cli::KeyBindings {
+                    client: client.map(yinz_types::internal_ids::ClientId::new),
+                    keys: vec![yinz_types::cli::KeyBinding {
+                        mode: "normal".into(),
+                        key: "Ctrl y".into(),
+                        actions: vec![
+                            serde_json::json!("Quit"),
+                            serde_json::json!({"AddedLater": {"value": 1}}),
+                        ],
+                        plugin: plugin.map(yinz_types::internal_ids::PluginId::new),
+                    }],
+                }),
+                ..Default::default()
+            })
+        });
+    }
     test_server_roundtrip!(ServerToClientMsg::PluginResponse {
         request_id: "lifecycle".into(),
         result: Ok(yinz_types::cli::PluginResponse::default())
@@ -4689,6 +4722,7 @@ fn test_client_messages() {
                 yinz_types::internal_ids::ClientId::new(3),
                 yinz_types::internal_ids::PluginId::new(7)
             )])),
+            ..Default::default()
         })
     });
     test_server_roundtrip!(ServerToClientMsg::PluginResponse {

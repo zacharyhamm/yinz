@@ -1509,6 +1509,11 @@ fn run_plugins(
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     use yinz_cli::args::Plugins as PluginsCli;
+    // The session answers this, so a broken local configuration must not get in the way.
+    if let PluginsCli::Keys { key } = command {
+        println!("{}", plugin_keys(paths, opts, key)?);
+        return Ok(());
+    }
     let selection = if matches!(command, PluginsCli::Log { .. }) {
         Some(
             Config::select_named_config(
@@ -1864,7 +1869,9 @@ fn run_plugins(
         PluginsCli::Start { .. } | PluginsCli::Reload { .. } | PluginsCli::Stop { .. } => {
             unreachable!("lifecycle commands return above")
         },
-        PluginsCli::Call { .. } => unreachable!("calls return above"),
+        PluginsCli::Call { .. } | PluginsCli::Keys { .. } => {
+            unreachable!("calls and key reports return above")
+        },
         PluginsCli::Log {
             name,
             lines,
@@ -1915,6 +1922,31 @@ fn run_plugins(
             Ok(())
         },
     }
+}
+
+/// The session's effective keybindings as one line of JSON; `key` keeps only that key.
+fn plugin_keys(
+    paths: &yinz_runtime::RuntimePaths,
+    opts: &CliArgs,
+    key: Option<yinz_types::keys::KeyWithModifier>,
+) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let (session, caller) =
+        resolve_session_for_command(paths, opts.session.clone(), "show the keybindings of");
+    let bindings = yinz_client::store_client::plugin_request(
+        &yinz_client::session_target::SessionTarget::local(paths, &session),
+        yinz_types::cli::PluginRequest {
+            operation: yinz_types::cli::PluginOperation::Keys,
+            target: key.map(|key| key.to_string()),
+            configuration: None,
+            fallback: None,
+            candidates: vec![],
+            caller,
+        },
+    )?
+    .key_bindings
+    .with_context(|| format!("session {session} sent no keybindings"))?;
+    serde_json::to_string(&bindings).context("encode the keybindings")
 }
 
 /// Call the command `name` on the running plugin that registered it. A session started by an older

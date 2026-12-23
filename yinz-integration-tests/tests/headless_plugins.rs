@@ -784,6 +784,99 @@ fn named_command_call_reports_a_provider_that_exits_while_idle() {
     yinz.quit();
 }
 
+/// `yinz plugins keys KEY`: the effective bindings of the last active client.
+fn plugin_keys(yinz: &TestSession, key: &str) -> yinz_types::cli::KeyBindings {
+    yinz_client::store_client::plugin_request(
+        &yinz_client::session_target::SessionTarget::local(
+            &yinz_integration_tests::test_env::paths(),
+            &yinz.session_name().into(),
+        ),
+        yinz_types::cli::PluginRequest {
+            operation: PluginOperation::Keys,
+            target: Some(key.into()),
+            configuration: None,
+            fallback: None,
+            candidates: vec![],
+            caller: None,
+        },
+    )
+    .unwrap()
+    .key_bindings
+    .unwrap()
+}
+
+/// Registrations reach the server thread after the plugin thread, so poll for `predicate`.
+fn wait_for_plugin_keys(
+    yinz: &TestSession,
+    what: &str,
+    key: &str,
+    predicate: impl Fn(&yinz_types::cli::KeyBindings) -> bool,
+) -> yinz_types::cli::KeyBindings {
+    let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+    loop {
+        let report = plugin_keys(yinz, key);
+        if predicate(&report) {
+            return report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}: {report:?}\n{}",
+            yinz_integration_tests::test_env::log_tail(80)
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn plugin_keys_name_the_default_key_owner_until_it_stops() {
+    const KEY: &str = "Ctrl Alt F11";
+    let dir = plugin_dir();
+    let mut yinz = bare_session("", "layout { pane; }");
+    let (status, clients) = yinz.run_cli_action_reporting(CliAction::ListClients);
+    assert_eq!(status, 0, "{clients}");
+    let attached: Vec<u32> = clients
+        .lines()
+        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+        .collect();
+    assert_eq!(attached.len(), 1, "{clients}");
+    let client = Some(yinz_types::internal_ids::ClientId::new(attached[0]));
+
+    // A key the configuration binds would hide the plugin's default.
+    let before = plugin_keys(&yinz, KEY);
+    assert_eq!((before.client, before.keys), (client, vec![]));
+
+    let path = yinz_test_support::stage_sdk_peer(
+        dir.path(),
+        "default-key",
+        r#"permissions "Reconfigure""#,
+    )
+    .join("plugin.kdl");
+    plugin_request(&yinz, PluginOperation::Start, &path);
+    let bound = wait_for_plugin_keys(&yinz, "the default key", KEY, |report| {
+        !report.keys.is_empty()
+    });
+    let owner = &instances_of(&yinz, "default-key/plugin.kdl")[0];
+    assert_eq!(
+        bound,
+        yinz_types::cli::KeyBindings {
+            client,
+            keys: vec![yinz_types::cli::KeyBinding {
+                mode: "normal".into(),
+                key: KEY.into(),
+                actions: vec![serde_json::json!("NoOp")],
+                plugin: Some(owner.id),
+            }],
+        }
+    );
+
+    plugin_request(&yinz, PluginOperation::Stop, &path);
+    let after = wait_for_plugin_keys(&yinz, "the default key to go", KEY, |report| {
+        report.keys.is_empty()
+    });
+    assert_eq!(after.client, client);
+    yinz.quit();
+}
+
 /// A multipane's owner loads an undeclared plugin into one of its slots. The plugin is never
 /// run, the user is told, and the slot goes away: it must not linger as an empty or exited
 /// member beside the owner.
