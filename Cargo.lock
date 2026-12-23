@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "agent-service"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "agent-proto",
  "log",
@@ -4374,7 +4374,7 @@ dependencies = [
 
 [[package]]
 name = "project-data"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "serde",
  "serde_json",
@@ -4386,7 +4386,7 @@ dependencies = [
 
 [[package]]
 name = "project-store"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "agent-proto",
  "project-data",
@@ -7032,7 +7032,7 @@ checksum = "ac366ea532fa8ee6a992cec9dea525b1dc284e69702f36c2ab5fbebadc81ec86"
 
 [[package]]
 name = "yinz"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "agent-service",
  "anyhow",
@@ -7099,7 +7099,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-agent-control"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "log",
  "serde_json",
@@ -7117,7 +7117,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-agent-runtime"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "jiff",
  "libc",
@@ -7131,7 +7131,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-agent-types"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "schemars",
  "serde",
@@ -7146,7 +7146,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-builtins"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "chrono",
  "hegeltest",
@@ -7163,7 +7163,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-bus"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "ansi_term",
  "anyhow",
@@ -7196,7 +7196,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-cli"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "clap",
@@ -7227,7 +7227,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-client"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7266,7 +7266,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-codex"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -7289,7 +7289,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-command-palette"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "agent-proto",
  "insta",
@@ -7304,7 +7304,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-config"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "directories",
@@ -7336,7 +7336,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-core"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "colorsys",
  "hegeltest",
@@ -7351,7 +7351,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-errors"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "log",
@@ -7361,7 +7361,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-host-protocol"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "base64 0.22.1",
  "prost",
@@ -7370,7 +7370,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-integration-tests"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "agent-proto",
  "anyhow",
@@ -7411,7 +7411,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-ipc"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "hegeltest",
@@ -7434,7 +7434,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-key-codec"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "bitflags 2.11.0",
  "hegeltest",
@@ -7443,7 +7443,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-layout-types"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "form_urlencoded",
  "percent-encoding",
@@ -7458,7 +7458,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-muse"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "nix",
@@ -7475,7 +7475,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-native-terminal"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "arboard",
@@ -7527,7 +7527,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-panes"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "ansi_term",
  "base64 0.22.1",
@@ -7555,7 +7555,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-authoring"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "libc",
@@ -7572,7 +7572,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-host"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "agent-proto",
  "agent-service",
@@ -7634,7 +7634,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-location"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "log",
  "percent-encoding",
@@ -7647,7 +7647,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-protocol"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7664,7 +7664,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-sdk"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "yinz-plugin-protocol",
  "yinz-tile",
@@ -7674,7 +7674,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-types"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "base64 0.22.1",
  "schemars",
@@ -7691,7 +7691,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-process"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7727,7 +7727,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-process-api"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "async-trait",
  "serde",
@@ -7738,7 +7738,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-project-config"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "kdl",
  "libc",
@@ -7754,7 +7754,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-pty"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7777,7 +7777,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-routing"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "crossbeam",
  "interprocess",
@@ -7794,7 +7794,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-runtime"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "backtrace",
@@ -7830,7 +7830,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-screen"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7869,7 +7869,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-server"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7909,7 +7909,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-server-os"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7934,7 +7934,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-session"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "expect-test",
@@ -7956,7 +7956,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-storage"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "hegeltest",
@@ -7972,7 +7972,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-tab"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7999,7 +7999,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-terminal"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8022,7 +8022,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-terminal-graphics"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "base64 0.22.1",
  "base64-simd",
@@ -8041,7 +8041,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-test-support"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "serde",
@@ -8052,7 +8052,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-tile"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "base64 0.22.1",
  "fuzzy-matcher",
@@ -8066,7 +8066,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-tile-markdown"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "idna",
  "percent-encoding",
@@ -8077,7 +8077,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-tile-utils"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "ansi_term",
  "unicode-width 0.2.2",
@@ -8085,7 +8085,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-tunnel"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "log",
@@ -8100,7 +8100,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-types"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "base64 0.22.1",
  "hegeltest",
@@ -8122,7 +8122,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-web"
-version = "0.1.2-alpha.48"
+version = "0.1.2-alpha.49"
 dependencies = [
  "anyhow",
  "argon2",
