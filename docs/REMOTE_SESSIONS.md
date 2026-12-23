@@ -591,6 +591,33 @@ window draws. The window had no display, so the time until the next display fram
 | QUIC | `false` | 182 ms | 180 to 349 ms |
 | QUIC | `true` | 0.2 ms | 0.1 to 0.2 ms |
 
+Three ignored tests type into the installed, signed-in Claude and Codex, which no container has. They run the
+programs, a session, the relay, the helper and a native window without a display on this computer, in directories of
+their own. A proxy in the test gives the tunnel's datagrams the values of `Rtt150`. Each test submits two short prompts:
+
+```sh
+cargo x test -- -p yinz --run-ignored only -j 1 -E 'test(/composer_live::/)' --no-tests fail
+```
+
+They fail if anything is drawn that was not typed, print the figures of each case, and leave the rows in
+`target/composer-live/`. The programs keep their usual history in the home directory, and Claude can note there that
+the empty directory is trusted. One run on 2026-12-23 with Claude 2.1.357 and Codex 0.180.0, whose median round trip for
+an echo was 184 ms, had nothing wrong on the screen:
+
+| Interface | Letters drawn at the key press | Drawn text that vanished and came back |
+|---|---|---|
+| Claude, inline | 257 of 263 | never |
+| Claude, full screen | 256 of 263 | never |
+| Codex | 241 of 263 | 4 times, each at a line that wrapped |
+
+Every first letter over the placeholder was among them, except after Esc and `Ctrl+j`, after `?` in Claude, and in three
+messages typed 1.4 to 2.3 seconds after Enter. For those the server's count of the Enter was probably still behind a
+repaint of the screen: with a stand-in program, a repaint of about 35 KB took over half a second at 512 kbit/s and
+delayed the count in the same way.
+
+This differs from a real link: the delay is the same for every datagram, SSH is a stub, both ends share one computer,
+and there is no display. Claude's answer was short, so most of the text typed during output was typed into Codex.
+
 A test of the [QUIC relay](#quic-tunnel) starts one over SSH, connects the helper to it
 and exchanges 4 KiB payloads with a real session over one stream. It cuts the link until
 an SSH connection with Yinz's keepalive options has given up, about a minute, and brings

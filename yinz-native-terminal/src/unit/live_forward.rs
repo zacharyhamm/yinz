@@ -250,6 +250,33 @@ impl ForwardedWindow {
         )
     }
 
+    fn named(&mut self, key: NamedKey, modifiers: ModifiersState) -> Result<()> {
+        self.app
+            .key_pressed(&keyboard::Press::new(Key::Named(key), modifiers), false)
+    }
+
+    pub fn shift_enter(&mut self) -> Result<()> {
+        self.named(NamedKey::Enter, ModifiersState::SHIFT)
+    }
+
+    pub fn backspace(&mut self) -> Result<()> {
+        self.named(NamedKey::Backspace, ModifiersState::empty())
+    }
+
+    pub fn escape(&mut self) -> Result<()> {
+        self.named(NamedKey::Escape, ModifiersState::empty())
+    }
+
+    pub fn control(&mut self, letter: char) -> Result<()> {
+        self.app.key_pressed(
+            &keyboard::Press::new(
+                Key::Character(letter.to_string().into()),
+                ModifiersState::CONTROL,
+            ),
+            false,
+        )
+    }
+
     /// Put `text` on the in-memory clipboard, then paste it as the window does.
     pub fn paste(&mut self, text: &str) -> Result<()> {
         self.app.set_clipboard(text.into());

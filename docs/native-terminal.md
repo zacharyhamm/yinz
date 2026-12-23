@@ -1466,8 +1466,12 @@ If you delete a whole word that the session has shown, its letters stay hidden u
 too. There is an exception: if the word you type in its place begins with the same letters, those letters of
 the old word can appear for a moment, because they look the same as the new ones. After `gti` is replaced by
 `git`, that is the `g`. If you press Enter in between, old letters can also appear when they end like the text
-typed after it. What you type in place of the word appears at the speed of the link until the program has
-echoed a letter of it.
+typed after it. Near the right edge of the pane and in text that wrapped, deleted letters can also return for a
+moment. What you type in place of the word appears at the speed of the link until the program has
+echoed a letter of it, except in an empty Claude or Codex composer.
+
+Letters that were already drawn can vanish until their echo arrives when you press Tab, an arrow, Esc or another
+control key, because the window cannot know what the key does to them.
 
 Drawn text is not yet confirmed by the host, even without an underline. After 3 seconds without an
 answer, it gets the dotted underline on any link, so underlined text that stays is a sign that the connection may be
@@ -1478,17 +1482,20 @@ has room. Check the line after the window reconnects.
 The setting is read only on the machine the window runs on. It has no effect on a local session, on
 `yinz attach`, or on a window opened with `--record` or `--duration-secs`.
 
-Turning it off takes effect when an open window rereads its settings. Turning it on takes effect at the
-window's next connection: a reconnect, another session, or a new window. An open window rereads its settings
-when the session it shows reports a changed configuration file. For a remote window that is a file on the
-host, so editing only the local file does not reach an open window by itself.
+After you edit the file on the window's own machine, close the window and open it again. A reconnect keeps the
+settings the window already has. An open window rereads its settings only when the session it shows reports a
+changed configuration file, and for a remote window that is a file on the host. If a window does reread them,
+turning the setting off takes effect at once, and turning it on at the window's next connection.
 
 Typed text is drawn early only when all of these hold:
 
 - The link is slow: round trips above about 60 ms. Once shown, it continues until they fall to about 40 ms.
-- The program has echoed a letter that you typed since the last Enter or other key that is not text or
-  Backspace. The first letters on each line therefore appear at the speed of the link, and nothing is drawn
-  at a prompt that shows no letters or masks them.
+  A new connection counts as slow until it is measured. If its round trips are between these two values, letters
+  are drawn early from the start, and between about 100 and 160 ms they are underlined from the start.
+- The program has echoed a letter that you typed since the last Enter, click or other pointer input, or key that
+  is not text or Backspace. The first letters on each line therefore appear at the speed of the link, and
+  nothing is drawn at a prompt that shows no letters or masks them. Empty composers of Claude and Codex are the
+  exception, see below.
 - The program shows its cursor.
 - The session runs a Yinz that reports handled input. If it does not, the client log says so once per
   connection, and the window works as without the setting.
@@ -1497,6 +1504,26 @@ One password case is not covered. After `ssh host` and Enter, the terminal still
 to ask for a password. If you type the password before the prompt appears, its first letters can be echoed on
 the screen, as they are without this setting, and the letters after them can then be drawn too until the prompt arrives. Wait
 for the prompt before typing a password.
+
+#### Claude and Codex
+
+An empty Claude or Codex composer shows what is typed, so there letters are drawn from the first one, over the
+placeholder. `predictive_echo` controls this too. The first letters still appear at the speed of the link:
+
+- after `!` or `?`, which both programs act on when the composer is empty;
+- for text typed before the composer appeared, or before the host confirmed the Enter that emptied it. The
+  confirmation comes about 250 ms and a round trip after Enter, and later while the program's output fills a slow link;
+- shortly after the pointer moved;
+- after any other key, click, drag or scroll, and after text that the program has not shown yet. The first letters
+  of the next message then wait for one echo in that pane. Messages after it are drawn from the first letter
+  again. Enter, Shift+Enter, Backspace and pasting are not such keys, but a paste has to show up first.
+
+Letters that one of Yinz's own modes or Vim's normal mode takes are not drawn, because a key such as `Ctrl+n` or Esc
+comes before them. They can show for a moment only if the mode was already on when the window connected, or was
+changed from elsewhere.
+
+Yinz recognizes these composers by how they look. If an update changes that, only the first round trip of each
+message comes back.
 
 A build without this setting refuses any explicit value, `false` included. If you only want the default, leave
 the line out. The value is refused in the same places as [`remote_transport`](#remote-transport), so take

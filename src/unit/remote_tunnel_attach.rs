@@ -39,10 +39,10 @@ END
 }"#;
 
 /// The `ssh` calls of an attempt that ends with a tunnel.
-const TUNNELLED: [&str; 3] = ["bootstrap", "configuration", "relay"];
+pub(super) const TUNNELLED: [&str; 3] = ["bootstrap", "configuration", "relay"];
 
 /// A session, and the `ssh` that reaches it.
-struct Host {
+pub(super) struct Host {
     stub: StubHost,
     session: Session,
 }
@@ -65,7 +65,7 @@ impl Host {
     }
 
     /// The same for a session that runs already.
-    fn reaching(session: Session, address: &str) -> Self {
+    pub(super) fn reaching(session: Session, address: &str) -> Self {
         let stub = StubHost::new(&session.command(), address);
         Self { stub, session }
     }
@@ -75,7 +75,23 @@ impl Host {
         fs::write(self.root().join("relay"), function).unwrap();
     }
 
-    fn prepare(&self, cancelled: &AtomicBool) -> anyhow::Result<PreparedRemote> {
+    /// Report `port` in place of the relay's own, which goes to the file `port` in [`Self::root`]
+    /// before a helper sends anything.
+    pub(super) fn relay_behind(&self, port: u16) {
+        self.relay(&format!(
+            r#"relay() {{
+  sh -c "$command" | {{
+    read -r line
+    echo "$line" | sed 's/.*"port":\([0-9]*\).*/\1/' > "$dir/port.part"
+    mv "$dir/port.part" "$dir/port"
+    echo "$line" | sed 's/"port":[0-9]*/"port":{port}/'
+    cat
+  }}
+}}"#
+        ));
+    }
+
+    pub(super) fn prepare(&self, cancelled: &AtomicBool) -> anyhow::Result<PreparedRemote> {
         let deadline = Instant::now() + default_timeout();
         prepare_through(&self.root(), NAME, deadline, cancelled)
     }
@@ -360,18 +376,7 @@ fn a_window_delivers_input_typed_during_a_cut_once_and_in_order() {
     let host = Host::reaching(session, "127.0.0.1");
     let port = host.root().join("port");
     let path = UdpPath::new(port.clone());
-    host.relay(&format!(
-        r#"relay() {{
-  sh -c "$command" | {{
-    read -r line
-    echo "$line" | sed 's/.*"port":\([0-9]*\).*/\1/' > "$dir/port.part"
-    mv "$dir/port.part" "$dir/port"
-    echo "$line" | sed 's/"port":[0-9]*/"port":{}/'
-    cat
-  }}
-}}"#,
-        path.port()
-    ));
+    host.relay_behind(path.port());
     let prepared = host.prepare(&never()).unwrap();
     assert_eq!(host.kinds(), ["bootstrap", "configuration", "relay"]);
 
