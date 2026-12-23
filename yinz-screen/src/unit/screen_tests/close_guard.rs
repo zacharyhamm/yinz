@@ -820,3 +820,41 @@ fn a_refusal_drawn_on_a_title_is_not_notified_too() {
         assert!(notified(fixture.screen()).is_empty(), "{mode}");
     }
 }
+
+#[test]
+fn a_refusal_in_a_tab_nobody_views_is_notified() {
+    let peer = ClientId::new(2);
+    let watcher = ClientId::new(3);
+    // Who still views the guarded pane's tab once `CLIENT` has left it.
+    for viewer in ["nobody", "another client", "a watcher"] {
+        let mut fixture = guarded();
+        fixture.tab().set_pane_frames(PaneFrameStyle::Titles);
+        assert!(fixture.tab().frame_title_is_visible(GUARDED_PANE));
+        let screen = fixture.screen();
+        if viewer == "another client" {
+            screen.core.session_is_mirrored = false;
+            screen.add_client(peer).unwrap();
+        }
+        new_tab(screen, 3, TabId::new(1));
+        assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(1));
+        if viewer == "another client" {
+            assert_eq!(screen.core.active_tab_ids[&peer], TAB);
+        } else if viewer == "a watcher" {
+            // Watchers keep the tab of the client they followed after it detaches.
+            screen.add_watcher_client(watcher).unwrap();
+            screen.core.followed_client_id = Some(peer);
+            screen.core.departed_followed_tab_id = Some(TAB);
+            assert_eq!(screen.watched_tab_id(), Some(TAB));
+        }
+        fixture.errors();
+        let expected: &[&str] = if viewer == "nobody" { &[REFUSAL] } else { &[] };
+
+        // As a plugin's `CloseTerminalPane`, which cannot report the refusal itself. Trying again
+        // does not stack another notification.
+        for _ in 0..2 {
+            assert_error(request(&mut fixture, "instruction"));
+            fixture.assert_refused(&[GUARDED_PANE]);
+            assert_eq!(notified(fixture.screen()), expected, "{viewer}");
+        }
+    }
+}

@@ -720,8 +720,8 @@ impl Tab {
         self.title_row_is_visible(pane_id)
     }
 
-    /// Whether a frame on screen shows `pane_id`'s own title, which is where an error about the
-    /// pane is written.
+    /// Whether a frame in this tab shows `pane_id`'s own title, which is where an error about the
+    /// pane is written. The caller checks that someone is viewing the tab.
     ///
     /// Unlike for `agent_title_is_visible`, a stack list entry or a pane tab is not enough: those
     /// show the pane's name whatever is written in its title.

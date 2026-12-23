@@ -257,9 +257,9 @@ the session is ignored, so set the guard after `PaneUpdate` shows the pane.
 A refused request closes nothing. The pane's frame shows the reason and the
 plugin, such as `Agent is still working (plugin_7)`, and a CLI request fails
 with the same text. When no title is visible for the pane, such as in no-UI
-fullscreen or with `pane_frame_style "none"`, a corner notification shows the
-text instead. If several plugins guard a pane, each must withdraw. The message
-names the one with the lowest ID.
+fullscreen, with `pane_frame_style "none"` or in a tab that no client is viewing,
+a corner notification shows the text instead. If several plugins guard a pane,
+each must withdraw. The message names the one with the lowest ID.
 
 A guard covers these requests, including one from the guarding plugin itself:
 

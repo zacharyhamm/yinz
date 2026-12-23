@@ -3384,10 +3384,15 @@ impl Screen {
         if id != guarded {
             panes.push(id);
         }
-        let drawn = panes.iter().any(|pane| {
-            self.tab_containing_pane(*pane)
-                .is_some_and(|tab| tab.frame_title_is_visible(*pane))
-        });
+        // A title counts only in a tab that someone is viewing.
+        let drawn = self
+            .core
+            .active_tab_ids
+            .values()
+            .copied()
+            .chain(self.watched_tab_id())
+            .filter_map(|tab_id| self.core.tabs.get(&tab_id))
+            .any(|tab| panes.iter().any(|pane| tab.frame_title_is_visible(*pane)));
         self.core
             .bus
             .senders
@@ -3398,8 +3403,9 @@ impl Screen {
             ))
             .context("failed to show a refused close")
             .non_fatal();
-        // Without a title to draw it on, such as in no-UI fullscreen, a key would seem to do
-        // nothing. Trying again while the notification is up does not stack another.
+        // Without a title to draw it on, such as in no-UI fullscreen or for a pane in another
+        // tab, a key would seem to do nothing. Trying again while the notification is up does not
+        // stack another.
         let notified = self
             .notices
             .notifications
