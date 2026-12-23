@@ -316,6 +316,11 @@ impl Worker {
             .count()
     }
 
+    fn type_input(&self) {
+        let _clock = self.runtime.enter();
+        self.pacing.input_typed(tokio::time::Instant::now());
+    }
+
     fn finish_pass(&self) {
         let _clock = self.runtime.enter();
         self.pacing.pass_finished(tokio::time::Instant::now());
@@ -339,9 +344,10 @@ impl Worker {
 }
 
 #[test]
-fn an_isolated_render_request_gets_one_prompt_pass() {
+fn the_echo_of_typed_input_gets_one_prompt_pass() {
     let worker = Worker::new();
     for _ in 0..3 {
+        worker.type_input();
         worker.send(BackgroundJob::RenderToClients);
         assert_eq!(worker.render_passes(), 0);
         worker.advance(2);
@@ -353,8 +359,26 @@ fn an_isolated_render_request_gets_one_prompt_pass() {
 }
 
 #[test]
+fn a_redraw_in_two_parts_gets_one_pass() {
+    // `clear; ls` in a loop: nobody typed, and the listing follows the clear after a pause.
+    let worker = Worker::new();
+    for _ in 0..3 {
+        worker.send(BackgroundJob::RenderToClients);
+        worker.advance(6);
+        assert_eq!(worker.render_passes(), 0, "only the clear has arrived");
+        worker.send(BackgroundJob::RenderToClients);
+        worker.advance(5);
+        assert_eq!(worker.render_passes(), 1);
+        worker.finish_pass();
+        worker.advance(50);
+        assert_eq!(worker.render_passes(), 0);
+    }
+}
+
+#[test]
 fn render_requests_made_together_share_one_pass() {
     let worker = Worker::new();
+    worker.type_input();
     for _ in 0..5 {
         worker.send(BackgroundJob::RenderToClients);
     }

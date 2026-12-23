@@ -352,7 +352,8 @@ impl Tab {
                     .is_none_or(|pane| pane.should_render())
         };
         if self.is_sync_panes_active() {
-            self.sync_input_pane_ids().into_iter().any(needs_render)
+            // Only panes on screen count. Nothing draws the others, so their flags stay set.
+            self.kitty_visible_pane_ids().into_iter().any(needs_render)
         } else {
             self.get_active_pane_id(client_id).is_none_or(needs_render)
         }

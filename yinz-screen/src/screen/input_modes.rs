@@ -66,6 +66,7 @@ impl Screen {
         client_id: ClientId,
         completion: Option<NotificationEnd>,
     ) -> Result<()> {
+        self.expect_echo();
         let bytes = text.into_bytes();
         if self.command_palette_handles_input(&None, &bytes, false, client_id) {
             return Ok(());
@@ -160,6 +161,15 @@ impl Screen {
         }
     }
 
+    /// Lets the next render pass run promptly: it draws what the input being handled changes.
+    fn expect_echo(&self) {
+        self.core
+            .bus
+            .senders
+            .render_pacing
+            .input_typed(tokio::time::Instant::now());
+    }
+
     /// A key or text from a client: hands it to the plugin intercepting that client's keys, to an
     /// open context menu, to the tab or pane being renamed, to the search term, or to the active
     /// terminal(s), in that order of precedence.
@@ -176,6 +186,7 @@ impl Screen {
         keybind_intercepts: &HashMap<ClientId, PluginId>,
         completion: Option<NotificationEnd>,
     ) -> Result<bool> {
+        self.expect_echo();
         if self.command_palette_handles_input(&key_with_modifier, &raw_bytes, false, client_id) {
             return Ok(false);
         }

@@ -4,6 +4,7 @@
 use super::*;
 use crate::screen::thread_main::{process_instruction, EventLoopState};
 use std::time::Instant;
+use yinz_bus::render_pacing::{RenderTurn, REPAINT_DELAY, REPAINT_QUIET_PERIOD};
 use yinz_tab::tab::Tab;
 use yinz_types::keys::{BareKey, KeyWithModifier};
 
@@ -78,6 +79,19 @@ impl Typing {
 
     fn letter(&mut self) -> bool {
         self.key(BareKey::Char('a'), b"a")
+    }
+
+    /// Whether a render asked for by `instruction` on an idle screen waits only for the quiet
+    /// period.
+    fn next_pass_is_prompt(&mut self, instruction: ScreenInstruction) -> bool {
+        let pacing = self.screen.core.bus.senders.render_pacing.clone();
+        let now = tokio::time::Instant::now();
+        self.run(instruction);
+        pacing.pass_finished(now - REPAINT_DELAY);
+        assert!(pacing.request(now));
+        let prompt = pacing.turn(now) == RenderTurn::Wait(now + REPAINT_QUIET_PERIOD);
+        assert_eq!(pacing.turn(now + REPAINT_DELAY), RenderTurn::Send);
+        prompt
     }
 
     fn sends_a_frame(&mut self) -> bool {
@@ -192,6 +206,95 @@ fn a_key_for_synced_panes_renders_if_any_of_them_changed() {
     }
 }
 
+/// Types into synced panes of which `hidden` is not on screen, although it draws what it gets.
+fn assert_hidden_synced_pane_asks_for_no_render(typing: &mut Typing, hidden: TerminalId) {
+    if !typing.tab().is_sync_panes_active() {
+        typing.tab().toggle_sync_panes_is_active();
+    }
+    typing.settle();
+    for _ in 0..3 {
+        typing.run(ScreenInstruction::PtyBytes(hidden, b"a".to_vec()));
+        typing.settle();
+        let pane = typing
+            .tab()
+            .get_pane_with_id(PaneId::Terminal(hidden))
+            .unwrap();
+        assert!(pane.should_render(), "nothing draws a hidden pane");
+        assert!(!typing.letter());
+    }
+}
+
+#[test]
+fn a_key_for_synced_panes_ignores_a_hidden_floating_pane() {
+    let mut typing = Typing::new(5);
+    let floating = TerminalId::new(2);
+    let pane = PaneId::Terminal(floating);
+    add_pane_to_tab(&mut typing.screen, TabId::new(0), pane, true);
+    typing.tab().hide_floating_panes();
+    assert_hidden_synced_pane_asks_for_no_render(&mut typing, floating);
+    assert!(!typing.sends_a_frame(), "the key left nothing to draw");
+
+    // Back on screen, it counts again.
+    typing
+        .tab()
+        .toggle_floating_panes(Some(CLIENT), None, None)
+        .unwrap();
+    typing.settle();
+    assert!(!typing.letter());
+    let pane = typing.tab().get_pane_with_id_mut(pane).unwrap();
+    pane.start_selection(&Position::new(0, 0), CLIENT);
+    pane.end_selection(&Position::new(0, 3), CLIENT);
+    typing.settle();
+    assert!(typing.letter());
+    typing.settle();
+    assert!(!typing.letter());
+}
+
+#[test]
+fn a_key_for_synced_panes_ignores_a_hidden_floating_plugin() {
+    let mut typing = Typing::new(5);
+    let plugin = PaneId::Plugin(crate::PluginId::new(77));
+    add_pane_to_tab(&mut typing.screen, TabId::new(0), plugin, true);
+    typing
+        .tab()
+        .focus_pane_with_id(plugin, false, false, CLIENT)
+        .unwrap();
+    typing.tab().toggle_sync_panes_is_active();
+    typing.settle();
+    assert!(typing.letter(), "a plugin on screen draws what it wants");
+    typing.tab().hide_floating_panes();
+    typing.settle();
+    assert!(!typing.letter());
+}
+
+#[test]
+fn a_key_for_synced_panes_ignores_hidden_stack_members() {
+    // Collapsed to its title in a classic stack, and set aside entirely in a stack list.
+    for stack_list in [false, true] {
+        let mut typing = Typing::new(5);
+        typing.screen.core.stacked_pane_list.set(stack_list);
+        let placement = NewPanePlacement::Stacked {
+            pane_id_to_stack_under: None,
+            borderless: None,
+        };
+        typing
+            .tab()
+            .new_pane(
+                PaneId::Terminal(TerminalId::new(2)),
+                None,
+                None,
+                false,
+                true,
+                placement,
+                Some(CLIENT),
+                None,
+            )
+            .unwrap();
+        assert_eq!(typing.tab().has_stack_lists(), stack_list);
+        assert_hidden_synced_pane_asks_for_no_render(&mut typing, TERMINAL);
+    }
+}
+
 #[test]
 fn a_key_for_a_plugin_still_renders() {
     let mut typing = Typing::new(5);
@@ -208,24 +311,45 @@ fn a_key_for_a_plugin_still_renders() {
 
 #[test]
 fn a_render_pass_reports_its_end() {
-    use yinz_bus::render_pacing::{RenderTurn, REPAINT_DELAY};
     let mut typing = Typing::new(5);
     let pacing = typing.screen.core.bus.senders.render_pacing.clone();
-    let before = tokio::time::Instant::now();
-    assert_eq!(pacing.turn(before), RenderTurn::Send);
+    assert_eq!(
+        pacing.turn(tokio::time::Instant::now()),
+        RenderTurn::Send,
+        "a pass is in flight"
+    );
     typing.run(ScreenInstruction::RenderToClients);
-    let after = tokio::time::Instant::now();
-    assert!(pacing.request(before));
-    // In flight, the request would be due `REPAINT_DELAY` after `before`.
+    let later = tokio::time::Instant::now() + REPAINT_DELAY;
+    pacing.input_typed(later);
+    assert!(pacing.request(later));
+    // In flight, the request would be due `REPAINT_DELAY` after it was made.
     assert_eq!(
-        pacing.turn(before),
-        RenderTurn::Wait(before + REPAINT_DELAY)
+        pacing.turn(later),
+        RenderTurn::Wait(later + REPAINT_QUIET_PERIOD)
     );
-    assert_eq!(pacing.turn(before + REPAINT_DELAY), RenderTurn::Send);
-    pacing.pass_finished(before);
-    assert!(pacing.request(after + REPAINT_DELAY));
-    assert_eq!(
-        pacing.turn(after + REPAINT_DELAY),
-        RenderTurn::Wait(after + REPAINT_DELAY + yinz_bus::render_pacing::REPAINT_QUIET_PERIOD)
-    );
+}
+
+#[test]
+fn only_what_follows_typed_input_is_drawn_promptly() {
+    let mut typing = Typing::new(5);
+    let output = || ScreenInstruction::PtyBytes(TERMINAL, b"\x1b[2J".to_vec());
+    for typed in [
+        ScreenInstruction::WriteCharacter(
+            Some(KeyWithModifier::new(BareKey::Enter)),
+            b"\r".to_vec(),
+            false,
+            CLIENT,
+            None,
+        ),
+        ScreenInstruction::TextFromClient("a".into(), CLIENT, None),
+        ScreenInstruction::PasteFromClient("a".into(), CLIENT, None),
+    ] {
+        assert!(typing.next_pass_is_prompt(typed));
+        assert!(
+            !typing.next_pass_is_prompt(output()),
+            "the pass for the input was the one before"
+        );
+    }
+    let resize = ScreenInstruction::RecomputeTabSize(CLIENT, Size { cols: 70, rows: 18 });
+    assert!(!typing.next_pass_is_prompt(resize));
 }
