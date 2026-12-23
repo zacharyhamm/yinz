@@ -1144,10 +1144,18 @@ mixed-DPI moves and macOS were not exercised.
 Use Ctrl+Shift+C/V (Command+C/V on macOS) for copy/paste. Hold Shift while
 dragging to select locally when the session handles mouse events. Ctrl-click
 opens a hyperlink: one the program set with OSC 8, or a URL in the pane's text.
-Yinz reads URLs from the text on screen at every render, so a link always opens
-the URL shown, also when a program repaints only a part of it. It recognizes
-`http`, `https`, `ftp` and `mailto` URLs, and joins those the terminal wrapped or
-a full-screen program broke at the pane's right edge. The copy shortcut copies that local selection to the regular
+Yinz reads URLs from the text on screen at every render, so a link follows the
+text also when a program repaints only a part of it. It recognizes `http`,
+`https`, `ftp` and `mailto` URLs.
+
+A URL on several rows is one link if the terminal wrapped it. It is also one link
+if a full-screen program broke it at the pane's right edge and placed the rest at
+the start of the next row with a cursor movement; after a line feed, the next row
+is a new line. When a program breaks a URL in any other way, such as on the main
+screen, inside a margin or panel, or with a line feed, only its first row is
+linked, and that link opens an incomplete URL. Copy the whole URL instead.
+
+The copy shortcut copies that local selection to the regular
 clipboard. A pane's OSC 52 write keeps its selection: `p` writes PRIMARY and any
 other selection writes the regular clipboard, so `copy_clipboard "primary"`
 copies land in PRIMARY. macOS has no PRIMARY and uses the pasteboard for both.

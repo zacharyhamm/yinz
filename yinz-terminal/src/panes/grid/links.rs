@@ -8,6 +8,7 @@ use super::Grid;
 use crate::panes::link_handler::LinkHandler;
 use crate::panes::terminal_character::{LinkAnchor, RcCharacterStyles, TerminalCharacter};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -121,7 +122,14 @@ impl Grid {
     /// Link every URL in the rows the next render reads, and unlink cells whose URL is gone. A
     /// link the application set with OSC 8 is left alone.
     pub(super) fn refresh_detected_links(&mut self) {
-        let changed = self.output_buffer.changed_rows(self.viewport.len());
+        self.detected_links.start_render();
+        let mut changed = self.output_buffer.changed_rows(self.viewport.len());
+        if self.output_buffer.shifted_up() > 0
+            && let Some(first) = changed.first_mut()
+        {
+            // The row above it scrolled away, maybe with the start of a URL.
+            *first = true;
+        }
         let mut start = 0;
         while start < changed.len() {
             let mut end = start + 1;
@@ -140,17 +148,30 @@ impl Grid {
     /// Whether the viewport row `y` continues the text of the row above it.
     fn url_may_continue_into(&self, y: usize) -> bool {
         let (above, row) = (&self.viewport[y - 1], &self.viewport[y]);
+        if above.is_cut {
+            return false;
+        }
         if !row.is_canonical {
             return true;
         }
         // Full-screen applications wrap text themselves and place each row with the cursor. Only
-        // a URL that reaches the pane's edge shows that it goes on.
+        // a URL that reaches the pane's edge shows that it goes on. A line feed there ends the
+        // line: pagers and editors write one after a line that just fits.
         let is_url_cell =
             |cell: Option<&TerminalCharacter>| cell.is_some_and(|cell| !ends_url(cell.character));
-        self.alternate_screen_state.is_some()
-            && is_url_cell(above.columns.back())
-            && is_url_cell(row.columns.front())
-            && above.width() >= self.width
+        if self.alternate_screen_state.is_none()
+            || above.ends_with_line_feed
+            || !is_url_cell(row.columns.front())
+        {
+            return false;
+        }
+        let (cells, width) = above.cells_within(self.width);
+        width >= self.width
+            && is_url_cell(
+                cells
+                    .checked_sub(1)
+                    .and_then(|last| above.columns.get(last)),
+            )
             && scheme_at(row.columns.iter().map(|cell| cell.character)).is_none()
     }
 
@@ -173,22 +194,28 @@ impl Grid {
             .take_while(|row| !row.is_canonical)
             .flat_map(|row| &row.columns)
             .take(MAX_URL_CELLS);
-        let cells = || {
+        // A pane that became narrower keeps the cells beyond its edge, but does not show them.
+        let columns = self.width;
+        let cells = |with_hidden: bool| {
             above
                 .clone()
                 .into_iter()
                 .flatten()
-                .chain(
-                    self.viewport
-                        .range(rows.clone())
-                        .flat_map(|row| &row.columns),
-                )
+                .chain(self.viewport.range(rows.clone()).flat_map(move |row| {
+                    let end = if with_hidden {
+                        row.columns.len()
+                    } else {
+                        row.cells_within(columns).0
+                    };
+                    row.columns.range(..end)
+                }))
                 .chain(below.clone())
         };
-        // Most lines have neither a URL nor a link to remove. Cells printed with one pen share
+        // Most lines have neither a URL nor a link to remove, and finding out does not need the
+        // row's width. Cells printed with one pen share
         // their styles, so only the first of them is looked into.
         let mut pen: Option<&RcCharacterStyles> = None;
-        let has_url_or_link = cells().any(|cell| {
+        let has_url_or_link = cells(true).any(|cell| {
             if cell.character == ':' {
                 return true;
             }
@@ -208,9 +235,9 @@ impl Grid {
         let shown = self
             .viewport
             .range(rows.clone())
-            .map(|row| row.columns.len())
+            .map(|row| row.cells_within(columns).0)
             .sum::<usize>();
-        let cells: Vec<_> = cells().collect();
+        let cells: Vec<_> = cells(false).collect();
         let text: Vec<_> = cells.iter().map(|cell| cell.character).collect();
         let mut links: Vec<(Range<usize>, LinkAnchor)> = Vec::new();
         for url in find_urls(&text) {
@@ -221,14 +248,27 @@ impl Grid {
             for cell in &cells[url.clone()] {
                 cell.push_text_to(&mut uri);
             }
-            links.push((url, handler.link_to_detected_url(uri)));
+            let link = handler.link_to_url_in_pane(uri, &mut self.detected_links, || {
+                let viewport = self.viewport.iter().flat_map(|row| &row.columns);
+                viewport
+                    .filter_map(|cell| cell.styles.link_anchor)
+                    .chain(links.iter().map(|(_, link)| *link))
+                    .filter_map(|link| match link {
+                        LinkAnchor::Start(index) => Some(index),
+                        LinkAnchor::End => None,
+                    })
+                    .collect::<HashSet<_>>()
+            });
+            links.push((url, link));
         }
 
         let mut links = links.into_iter().peekable();
         let mut at = first;
         for y in rows {
             let mut changed = false;
-            for cell in &mut self.viewport[y].columns {
+            let row = &mut self.viewport[y];
+            let shown = row.cells_within(columns).0;
+            for cell in row.columns.range_mut(..shown) {
                 while links.next_if(|(url, _)| url.end <= at).is_some() {}
                 let link = links
                     .peek()

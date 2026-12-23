@@ -212,7 +212,7 @@ use crate::output::HighlightSelection;
 use crate::output::OutputBuffer;
 use crate::output::SixelImageChunk;
 use crate::panes::alacritty_functions::xparse_color;
-use crate::panes::link_handler::LinkHandler;
+use crate::panes::link_handler::{DetectedLinks, LinkHandler};
 use crate::panes::search::SearchResult;
 use crate::panes::terminal_character::attaches_to_preceding_cell;
 use crate::panes::terminal_character::AnsiCode;
@@ -821,6 +821,12 @@ pub struct Grid {
     title: Option<String>,
     pub(crate) is_scrolled: bool,
     link_handler: Rc<RefCell<LinkHandler>>,
+    /// The entries of `link_handler` for the URLs detected in this grid.
+    detected_links: DetectedLinks,
+    /// The row whose right edge the last carriage return left.
+    returned_from_edge_of: Option<usize>,
+    /// Whether a row of the viewport may have `is_cut` set.
+    has_cut_rows: bool,
     ring_bell: bool,
     scrollback_buffer_lines: usize,
     mouse_mode: MouseMode,
@@ -1226,6 +1232,9 @@ impl Grid {
             changed_colors: None,
             is_scrolled: false,
             link_handler,
+            detected_links: Default::default(),
+            returned_from_edge_of: None,
+            has_cut_rows: false,
             ring_bell: false,
             scrollback_buffer_lines: 0,
             mouse_mode: MouseMode::default(),
@@ -1753,6 +1762,10 @@ impl Grid {
             // is in control now...
             self.height = new_rows;
             self.width = new_columns;
+            for row in &mut self.viewport {
+                row.is_cut |= row.width_cached() > new_columns;
+                self.has_cut_rows |= row.is_cut;
+            }
             self.set_scroll_region_to_viewport_size();
             self.output_buffer.update_all_lines();
             return;
@@ -1988,6 +2001,8 @@ impl Grid {
         self.is_scrolled = false;
         self.viewport.truncate(new_rows);
         for row in &mut self.viewport {
+            row.is_cut |= row.width_cached() > new_columns;
+            self.has_cut_rows |= row.is_cut;
             row.crop_columns(new_columns);
             row.is_canonical = true;
         }
@@ -2799,6 +2814,15 @@ impl Grid {
     /// Add a line feed and report whether it scrolled the grid.
     pub fn add_canonical_line(&mut self) -> bool {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
+        if self.alternate_screen_state.is_some()
+            && (self.cursor.x >= self.width
+                || (self.cursor.x == 0 && self.returned_from_edge_of == Some(self.cursor.y)))
+            && let Some(row) = self.viewport.get_mut(self.cursor.y)
+            && !std::mem::replace(&mut row.ends_with_line_feed, true)
+        {
+            // Its links may have been joined with the next row's text.
+            self.output_buffer.update_line(self.cursor.y);
+        }
         if self.cursor.y == scroll_region_bottom {
             if scroll_region_top >= self.viewport.len() {
                 return false;
@@ -2829,6 +2853,10 @@ impl Grid {
         false
     }
     pub fn move_cursor_to_beginning_of_line(&mut self) {
+        // A terminal driver can send more than one carriage return before a line feed.
+        if self.cursor.x > 0 {
+            self.returned_from_edge_of = (self.cursor.x >= self.width).then_some(self.cursor.y);
+        }
         self.cursor.x = 0;
     }
     pub fn add_character_at_cursor_position(
@@ -2899,6 +2927,17 @@ impl Grid {
         }
         self.add_character_at_cursor_position(terminal_character, false);
         self.move_cursor_forward_until_edge(character_width);
+        if self.has_cut_rows && self.cursor.x >= self.width {
+            self.edge_printed();
+        }
+    }
+    /// The text at the right edge of the cursor's row is what the program put there.
+    #[cold]
+    fn edge_printed(&mut self) {
+        if let Some(row) = self.viewport.get_mut(self.cursor.y) {
+            row.is_cut = false;
+        }
+        self.has_cut_rows = self.viewport.iter().any(|row| row.is_cut);
     }
     /// A zero-width code point belongs to the cell before it rather than to a cell of its own.
     ///
@@ -2990,6 +3029,13 @@ impl Grid {
     /// Wrapping belongs to the right edge of the preceding row. Erasing
     /// that edge removes the old continuation; only a later autowrap can restore it.
     fn break_line_wraps_after(&mut self, first_row: usize, last_row: usize) {
+        let rows = self.viewport.len();
+        for row in self.viewport.range_mut(
+            first_row.min(rows)..last_row.saturating_add(1).clamp(first_row.min(rows), rows),
+        ) {
+            row.ends_with_line_feed = false;
+            row.is_cut = false;
+        }
         let start = first_row.saturating_add(1);
         let end = last_row.saturating_add(2).min(self.viewport.len());
         if start >= end || self.viewport.range(start..end).all(|row| row.is_canonical) {
@@ -3154,6 +3200,10 @@ impl Grid {
     fn clear_lines_above(&mut self) {
         self.invalidate_scroll_offset();
         self.lines_above.clear();
+        if self.viewport.front().is_some_and(|row| !row.is_canonical) {
+            // The start of its line is gone, and with it the link of a URL that began there.
+            self.output_buffer.update_line(0);
+        }
         self.scrollback_buffer_lines = self.recalculate_scrollback_buffer_count();
     }
 

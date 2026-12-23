@@ -3,6 +3,7 @@ use super::*;
 use crate::agent_theme::SourcePalette;
 use crate::panes::terminal_character::LinkAnchor;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use yinz_types::agent::theme::AgentThemeSnapshot;
 
 const FORMAT: u32 = yinz_types::data::WARP_TERMINAL_STATE_VERSION;
@@ -172,6 +173,11 @@ impl ChunkState {
 struct RowState {
     columns: Vec<CharacterRun>,
     canonical: bool,
+    // Older servers ignore these and send rows without them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ends_with_line_feed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_cut: bool,
     bg_color: Option<AnsiCode>,
     markers: Vec<row::Osc133Marker>,
     placeholders: Vec<PlaceholderState>,
@@ -216,6 +222,8 @@ impl RowState {
         Self {
             columns: character_runs(&row.columns),
             canonical: row.is_canonical,
+            ends_with_line_feed: row.ends_with_line_feed,
+            is_cut: row.is_cut,
             bg_color: row.bg_color,
             markers: row.osc133_markers.clone(),
             placeholders: row
@@ -254,6 +262,8 @@ impl RowState {
         let mut row = Row::new();
         row.columns = columns;
         row.is_canonical = self.canonical;
+        row.ends_with_line_feed = self.ends_with_line_feed;
+        row.is_cut = self.is_cut;
         row.bg_color = self.bg_color;
         row.osc133_markers = self.markers;
         row.placeholder_marks = self
@@ -306,6 +316,65 @@ fn rows(source: &VecDeque<Row>, palettes: &mut Vec<Rc<SourcePalette>>) -> Vec<Ro
         .iter()
         .map(|row| RowState::capture(row, palettes))
         .collect()
+}
+/// The rows outside the viewport. An older server shows their links without detecting them again,
+/// so they must not carry an index that has since been given to another URL.
+fn hidden_rows(
+    source: &VecDeque<Row>,
+    palettes: &mut Vec<Rc<SourcePalette>>,
+    links: &LinkHandler,
+) -> Vec<RowState> {
+    let mut rows = rows(source, palettes);
+    for run in rows.iter_mut().flat_map(|row| &mut row.columns) {
+        let styles = &mut run.template.styles;
+        if matches!(styles.link_anchor, Some(LinkAnchor::Start(index)) if links.is_reused(index)) {
+            styles.update(|styles| styles.link_anchor = Some(LinkAnchor::End));
+        }
+    }
+    rows
+}
+/// The links of a snapshot that do not say whether a program set their id.
+fn links_of_unknown_origin(snapshot: &serde_json::Value) -> Vec<usize> {
+    snapshot["links"]["links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, link)| link.get("explicit_id").is_none())
+        .map(|(index, _)| index)
+        .collect()
+}
+impl Snapshot {
+    fn restore_link_origins(&mut self, unmarked: &[usize]) {
+        if unmarked.is_empty() {
+            return;
+        }
+        let mut shown: HashMap<u32, String> = HashMap::new();
+        let alternate = self
+            .alternate
+            .iter()
+            .flat_map(|alternate| alternate.lines_above.iter().chain(&alternate.viewport));
+        let rows = self
+            .lines_above
+            .iter()
+            .chain(&self.viewport)
+            .chain(&self.lines_below)
+            .chain(alternate);
+        for run in rows.flat_map(|row| &row.columns) {
+            if let Some(LinkAnchor::Start(index)) = run.template.styles.link_anchor {
+                shown.entry(index).or_default().push_str(&run.text);
+            }
+        }
+        // A link that text printed from now on will get, which only a program can have opened.
+        let open: Vec<_> = std::iter::once(&self.cursor)
+            .chain(&self.saved_cursor_position)
+            .chain(self.alternate.iter().map(|alternate| &alternate.cursor))
+            .filter_map(|cursor| cursor.pending_styles.link_anchor)
+            .collect();
+        self.links.restore_explicit_ids(unmarked, &shown, |index| {
+            open.contains(&LinkAnchor::Start(index))
+        });
+    }
 }
 fn restore_rows(
     rows: Vec<RowState>,
@@ -391,15 +460,16 @@ impl Grid {
         self.validate_migration()?;
         let mut palettes = vec![];
         let active_palette = palette_id(&self.agent_theme.active, &mut palettes);
-        let lines_above = rows(&self.lines_above, &mut palettes);
+        let links = self.link_handler.borrow();
+        let lines_above = hidden_rows(&self.lines_above, &mut palettes, &links);
         let viewport = rows(&self.viewport, &mut palettes);
-        let lines_below = rows(&self.lines_below, &mut palettes);
+        let lines_below = hidden_rows(&self.lines_below, &mut palettes, &links);
         let alternate = self
             .alternate_screen_state
             .as_ref()
             .map(|alternate| AlternateState {
-                lines_above: rows(&alternate.lines_above, &mut palettes),
-                viewport: rows(&alternate.viewport, &mut palettes),
+                lines_above: hidden_rows(&alternate.lines_above, &mut palettes, &links),
+                viewport: hidden_rows(&alternate.viewport, &mut palettes, &links),
                 cursor: alternate.cursor.clone(),
                 supports_kitty_keyboard_protocol: alternate.supports_kitty_keyboard_protocol,
             });
@@ -432,7 +502,7 @@ impl Grid {
                 .map(|palette| palette.snapshot().map(|snapshot| snapshot.clone()))
                 .collect(),
             active_palette,
-            links: self.link_handler.borrow().clone(),
+            links: links.clone(),
             changed_colors: self.changed_colors.map(|colors| colors.to_vec()),
             horizontal_tabstops: self.horizontal_tabstops.clone(),
             cursor: self.cursor.clone(),
@@ -487,6 +557,7 @@ impl Grid {
         serde_json::to_value(snapshot).context("encode semantic terminal snapshot")
     }
     pub fn restore_migration_state(&mut self, value: serde_json::Value) -> Result<()> {
+        let unmarked = links_of_unknown_origin(&value);
         let mut state: Snapshot =
             serde_json::from_value(value).context("decode semantic terminal snapshot")?;
         anyhow::ensure!(
@@ -502,6 +573,7 @@ impl Grid {
                 && state.scroll_region.1 < state.height,
             "invalid terminal snapshot dimensions or cursor"
         );
+        state.restore_link_origins(&unmarked);
         let palettes: Vec<_> = state
             .palettes
             .into_iter()
@@ -576,6 +648,7 @@ impl Grid {
         self.xtgettcap_bytes = state.xtgettcap_bytes;
         self.lines_above = lines_above;
         self.viewport = viewport;
+        self.has_cut_rows = self.viewport.iter().any(|row| row.is_cut);
         self.lines_below = lines_below;
         self.alternate_screen_state = alternate;
         self.changed_colors = changed_colors;

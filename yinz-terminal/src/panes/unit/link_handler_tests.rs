@@ -261,6 +261,62 @@ fn repainting_the_same_links_does_not_use_up_the_table() {
 }
 
 #[test]
+fn a_full_table_still_links_urls_that_replace_others() {
+    let mut handler = LinkHandler::new();
+    let mut pane = DetectedLinks::default();
+    let mut shown = HashSet::new();
+    // Every URL replaces the last one on the screen, and together they exceed both limits.
+    let padding = "x".repeat(1000);
+    for number in 0..MAX_LINKS + 10 {
+        let url = format!("https://a.example/{number}/{padding}");
+        pane.start_render();
+        let anchor = handler.link_to_url_in_pane(url.clone(), &mut pane, || shown.clone());
+        let LinkAnchor::Start(index) = anchor else {
+            panic!("{number} is not linked");
+        };
+        assert_eq!(handler.uri(Some(anchor)), Some(url.as_str()));
+        shown = [index].into();
+    }
+    assert_eq!(handler.links().len(), 2);
+    let bytes: usize = handler
+        .links()
+        .iter()
+        .map(|link| link.uri.capacity() + link.id.as_ref().map_or(0, String::capacity))
+        .sum();
+    assert_eq!(handler.link_bytes, bytes);
+}
+
+#[test]
+fn links_of_a_program_or_another_pane_are_never_reused() {
+    let mut handler = LinkHandler::new();
+    let (mut pane, mut other) = (DetectedLinks::default(), DetectedLinks::default());
+    let detect = |handler: &mut LinkHandler, pane: &mut DetectedLinks, url: &str| {
+        pane.start_render();
+        handler.link_to_url_in_pane(url.into(), pane, HashSet::new)
+    };
+    let set = handler.dispatch_osc8(&[b"8", b"id=0", b"https://set.example"]);
+    let both = detect(&mut handler, &mut pane, "https://both.example");
+    assert_eq!(
+        detect(&mut handler, &mut other, "https://both.example"),
+        both
+    );
+    for number in 0..5 {
+        for pane in [&mut pane, &mut other] {
+            detect(&mut handler, pane, &format!("https://a.example/{number}"));
+        }
+    }
+    assert_eq!(handler.uri(set), Some("https://set.example"));
+    assert_eq!(handler.uri(Some(both)), Some("https://both.example"));
+    // Nor are those a migrated session refers to.
+    let mut merged = LinkHandler::new();
+    let mut pane = DetectedLinks::default();
+    let own = detect(&mut merged, &mut pane, "https://both.example");
+    merged.merge_migration(&handler).unwrap();
+    detect(&mut merged, &mut pane, "https://c.example");
+    assert_eq!(merged.uri(Some(own)), Some("https://both.example"));
+}
+
+#[test]
 fn an_osc8_target_keeps_its_semicolons() {
     let mut handler = LinkHandler::new();
     let anchor = handler.dispatch_osc8(&[b"8", b"", b"https://a.example/b", b"c=1", b"", b"d"]);

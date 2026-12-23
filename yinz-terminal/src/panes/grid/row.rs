@@ -19,6 +19,12 @@ pub struct Row {
     pub(super) write_palette: Option<Rc<crate::agent_theme::SourcePalette>>,
     pub columns: VecDeque<TerminalCharacter>,
     pub is_canonical: bool,
+    /// A line feed followed the text at the row's right edge, so the next row is not a part of
+    /// it. Only kept on the alternate screen, where applications also wrap text themselves.
+    pub(super) ends_with_line_feed: bool,
+    /// The pane became narrower than the row, and the text now at its right edge has not been
+    /// printed since. The next row does not go on where that text is cut.
+    pub(super) is_cut: bool,
     pub(super) width: Option<usize>,
     /// Whether every character in the row occupies exactly one cell. When it does, a cell's
     /// column index *is* its index into `columns`, which lets the width-aware lookups skip their
@@ -73,6 +79,8 @@ impl Row {
             write_palette: None,
             columns: VecDeque::new(),
             is_canonical: false,
+            ends_with_line_feed: false,
+            is_cut: false,
             width: None,
             all_single_width: None,
             bg_color: None,
@@ -86,6 +94,8 @@ impl Row {
             write_palette: None,
             columns,
             is_canonical: false,
+            ends_with_line_feed: false,
+            is_cut: false,
             width: None,
             all_single_width: None,
             bg_color: None,
@@ -233,6 +243,20 @@ impl Row {
             width += terminal_character.width();
         }
         width
+    }
+    /// How many of the row's cells a pane `columns` wide shows, and how wide they are.
+    pub(super) fn cells_within(&self, columns: usize) -> (usize, usize) {
+        if let Some(width) = self.width.filter(|width| *width <= columns) {
+            return (self.columns.len(), width);
+        }
+        let mut shown = (0, 0);
+        for cell in &self.columns {
+            if shown.1 + cell.width() > columns {
+                break;
+            }
+            shown = (shown.0 + 1, shown.1 + cell.width());
+        }
+        shown
     }
     pub fn excess_width(&self) -> usize {
         let mut acc = 0;

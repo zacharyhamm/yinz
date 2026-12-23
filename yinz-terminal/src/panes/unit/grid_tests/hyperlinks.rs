@@ -118,7 +118,10 @@ fn shown_links(grid: &mut Grid) -> Vec<(String, String)> {
     let rows: Vec<Vec<_>> = grid
         .viewport
         .iter()
-        .map(|row| row.columns.iter().cloned().collect())
+        .map(|row| {
+            let shown = row.cells_within(grid.width).0;
+            row.columns.range(..shown).cloned().collect()
+        })
         .collect();
     links_in_rows(grid, &rows).into_iter().flatten().collect()
 }
@@ -276,6 +279,198 @@ fn wrapped_urls_are_one_link() {
 }
 
 #[test]
+fn a_line_feed_at_the_edge_of_the_alternate_screen_ends_the_line() {
+    let url = "https://a.com/end";
+    let width = url.len();
+    for text in [
+        // As less and nvim write a line that just fits, and the one below it.
+        format!("{url}\r\nNext line"),
+        format!("{url}\r\r\nNext line"),
+        format!("{url}\x1b[m\r\nNext line"),
+        format!("{url}\x1bENext line"),
+        // The rows can be painted again, in part and in any order.
+        format!("{url}\r\nNext line\x1b[2;1HNext\x1b[1;{width}Hd"),
+        format!("\x1b[4;1H{url}\r\nNext line"),
+        // An earlier wrap at the same place was erased.
+        format!("{url}/more\x1b[1;1H\x1b[K{url}\r\nNext line"),
+    ] {
+        let text = format!("\x1b[?1049h{text}");
+        assert_eq!(
+            links_after(4, width, &[&text]),
+            [link(url, url)],
+            "{text:?}"
+        );
+    }
+    // The line can end after a render that joined it with older text below.
+    let steps = ["\x1b[?1049h\x1b[2;1HNext\x1b[1;1H", url, "\r\n"];
+    assert_eq!(links_after(4, width, &steps), [link(url, url)]);
+    // Erasing the edge forgets the line feed.
+    let steps = [
+        "\x1b[?1049h",
+        &format!("{url}\r\nNext line"),
+        &format!("\x1b[2J\x1b[1;1H{url}\x1b[2;1H/more"),
+    ];
+    let whole = format!("{url}/more");
+    assert_eq!(
+        links_after(4, width, &steps),
+        [link(url, &whole), link("/more", &whole)]
+    );
+}
+
+#[test]
+fn a_wrap_by_the_terminal_joins_rows_on_the_alternate_screen() {
+    let url = "https://a.com/foobar";
+    let wrapped = [link("https://a.", url), link("com/foobar", url)];
+    for text in [
+        // less makes the terminal wrap with a space it takes back.
+        "https://a. \x08com/foobar\r\nNext",
+        // nvim wraps once and then repaints the same rows with line feeds.
+        "https://a.com/foobar\r\nNext\x1b[1;1Hhttps://a.\r\ncom/foobar\r\nNext",
+    ] {
+        let text = format!("\x1b[?1049h{text}");
+        // The last row is full as well, but Next is on a line of its own.
+        assert_eq!(links_after(4, 10, &[&text]), wrapped, "{text:?}");
+    }
+}
+
+#[test]
+fn a_url_whose_start_scrolled_away_is_not_linked() {
+    let url = "https://a.b/cdefghijklmnop";
+    let rest = "\x1b[?1049h\x1b[1;1Hhttps://a.b/cdefghijklmnop\x1b[4;1Hz";
+    assert_eq!(links_after(4, 12, &[rest]).len(), 3);
+    assert_eq!(links_after(4, 12, &[rest, "\n"]), []);
+    // What is left can be a URL of its own.
+    let (outer, inner) = ("https://a.b/", "https://c.d/");
+    let nested = format!("\x1b[?1049h{outer}{inner}\x1b[4;1H");
+    assert_eq!(links_after(4, 12, &[&nested, "\n"]), [link(inner, inner)]);
+
+    // On the primary screen the scrollback keeps the start until it is erased.
+    let scrolled = format!("\r\n\r\n{url}\r\n");
+    let shown = links_after(4, 12, &[&scrolled, "\n"]);
+    assert_eq!(shown, [link("cdefghijklmn", url), link("op", url)]);
+    assert_eq!(links_after(4, 12, &[&scrolled, "\n", "\x1b[3J"]), []);
+}
+
+#[test]
+fn text_beyond_the_edge_of_a_narrower_pane_is_not_linked() {
+    let letters = "abcdefghijklmnopqrstuvwxyzabcdefghijklmn";
+    let narrowed = |cols: usize, text: &str| {
+        let full = format!("\x1b[?1049h{letters}\x1b[2;2H{}", &letters[1..]);
+        let mut grid = create_grid_with_size_and_raw(4, 40, full.as_bytes());
+        shown_links(&mut grid);
+        grid.change_size(4, cols);
+        feed_bytes(&mut grid, text.as_bytes());
+        shown_links(&mut grid)
+    };
+    let url = "https://a.com/foobar";
+    assert_eq!(narrowed(20, &format!("\x1b[1;1H{url}")), [link(url, url)]);
+    // The program wraps the URL at the new edge.
+    let wrapped = [link("https://a.", url), link("com/foobar", url)];
+    for next in ["\x1b[2;1H", ""] {
+        let text = format!("\x1b[1;1Hhttps://a.{next}com/foobar");
+        assert_eq!(narrowed(10, &text), wrapped);
+    }
+    // A wide character that crosses the edge is not shown either.
+    let short = "https://a.com/fooba";
+    let mut grid = create_grid_with_size_and_raw(4, 40, b"\x1b[?1049h");
+    feed_bytes(&mut grid, format!("{short}界\x1b[2;1Hnext").as_bytes());
+    grid.change_size(4, 20);
+    assert_eq!(shown_links(&mut grid), [link(short, short)]);
+}
+
+#[test]
+fn a_row_cut_by_a_narrower_pane_does_not_go_on_in_the_next_one() {
+    let url = "https://a.com/foobar";
+    for (cols, text) in [
+        (40, format!("{url}\x1b[2;1Hnext line")),
+        // A wrap at the old edge.
+        (20, format!("{url}/next")),
+    ] {
+        let text = format!("\x1b[?1049h{text}");
+        let mut grid = create_grid_with_size_and_raw(4, cols, text.as_bytes());
+        shown_links(&mut grid);
+        grid.change_size(4, 17);
+        let cut = &url[..17];
+        assert_eq!(shown_links(&mut grid), [link(cut, cut)], "{text:?}");
+        // The rows show their whole text again.
+        grid.change_size(4, cols);
+        let whole: String = shown_links(&mut grid)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert!(whole.starts_with(url), "{whole}");
+    }
+}
+
+#[test]
+fn urls_that_grow_do_not_fill_the_link_table() {
+    // Printed at the end, or painted again as a whole line as shells and agents do.
+    for repaints in [false, true] {
+        for screen in ["", "\x1b[?1049h"] {
+            let mut grid = create_grid_with_size_and_raw(6, 20, screen.as_bytes());
+            for number in 0..40 {
+                let url = format!("https://a.com/{number}/{}", "abcd".repeat(20));
+                for end in (4..=url.len()).step_by(4).chain([url.len()]) {
+                    let text = if repaints {
+                        format!("\x1b[1;1H\x1b[J{}", &url[..end])
+                    } else {
+                        url[end.saturating_sub(4)..end].to_owned()
+                    };
+                    if repaints || end % 4 == 0 {
+                        feed_bytes(&mut grid, text.as_bytes());
+                    }
+                    grid.read_changes(0, 0);
+                }
+                let shown = shown_links(&mut grid);
+                assert!(!shown.is_empty());
+                feed_bytes(&mut grid, b"\r\n");
+            }
+            let entries = grid.link_handler.borrow().links().len();
+            assert!(entries <= 8, "{entries} entries, repaints: {repaints}");
+        }
+    }
+}
+
+#[test]
+fn a_url_in_the_scrollback_is_linked_after_its_entry_was_reused() {
+    let mut grid = create_grid_with_size_and_raw(3, 40, b"");
+    let url = |number: usize| format!("https://a.com/{number}");
+    for number in 0..30 {
+        feed_bytes(&mut grid, format!("{}\r\n", url(number)).as_bytes());
+        shown_links(&mut grid);
+    }
+    assert!(grid.link_handler.borrow().links().len() < 10);
+    for top in (0..=28).rev() {
+        let expected: Vec<_> = (top..top + 3)
+            .filter(|number| *number < 30)
+            .map(|number| link(&url(number), &url(number)))
+            .collect();
+        assert_eq!(shown_links(&mut grid), expected);
+        grid.scroll_up_rows(1, false);
+    }
+}
+
+#[test]
+fn a_url_shown_in_two_panes_keeps_its_target_in_both() {
+    let url = "https://a.com/foo";
+    for changes_first in [false, true] {
+        let mut panes = [(); 2].map(|()| create_grid_with_size_and_raw(2, 40, url.as_bytes()));
+        panes[1].link_handler = panes[0].link_handler.clone();
+        for pane in &mut panes {
+            assert_eq!(shown_links(pane), [link(url, url)]);
+        }
+        let changed = usize::from(changes_first);
+        for number in 0..5 {
+            let other = format!("https://a.com/bar{number}");
+            feed_bytes(&mut panes[changed], format!("\x1b[1;1H{other}").as_bytes());
+            assert_eq!(shown_links(&mut panes[changed]), [link(&other, &other)]);
+            // Nothing changed in this pane, so its cells keep the index they had.
+            assert_eq!(shown_links(&mut panes[1 - changed]), [link(url, url)]);
+        }
+    }
+}
+
+#[test]
 fn a_change_in_one_row_updates_the_whole_wrapped_link() {
     for (screen, wrap) in [("", ""), ("\x1b[?1049h", "\x1b[2;1H")] {
         let text = format!("{screen}\x1b[1;1Hhttps://a.{wrap}com/foobar");
@@ -402,12 +597,18 @@ fn a_link_at_the_end_of_a_chunk_does_not_reach_the_next_one() {
 #[hegel::test]
 fn incremental_renders_link_the_text_on_screen(tc: hegel::TestCase) {
     use hegel::generators;
-    let (rows, cols) = (4, 12);
+    let (mut rows, mut cols) = (4, 12);
     let mut grid = create_grid_with_size_and_raw(rows, cols, b"");
     if tc.draw(generators::booleans()) {
         feed_bytes(&mut grid, b"\x1b[?1049h");
     }
-    let mut client: Vec<Vec<TerminalCharacter>> = vec![vec![]; rows];
+    // A client resolves the links when it is sent them.
+    let mut client: Vec<Vec<(String, String)>> = vec![vec![]; rows];
+    let render = |grid: &mut Grid, client: &mut Vec<Vec<(String, String)>>| {
+        for chunk in grid.read_changes(0, 0).0 {
+            client[chunk.y] = links_in_rows(grid, &[chunk.terminal_characters]).remove(0);
+        }
+    };
     for _ in 0..tc.draw(generators::integers::<usize>().min_value(1).max_value(25)) {
         let row = tc.draw(generators::integers::<usize>().min_value(1).max_value(rows));
         let col = tc.draw(generators::integers::<usize>().min_value(1).max_value(cols));
@@ -426,6 +627,9 @@ fn incremental_renders_link_the_text_on_screen(tc: hegel::TestCase) {
             "\x1b[1K",
             "\x1b[J",
             "\x1b[2J",
+            "\x1b[3J",
+            "\x1b[?1049h",
+            "\x1b[?1049l",
             "\x1b[L",
             "\x1b[M",
             "\x1b[S",
@@ -442,16 +646,17 @@ fn incremental_renders_link_the_text_on_screen(tc: hegel::TestCase) {
             feed_bytes(&mut grid, format!("\x1b[{row};{col}H").as_bytes());
         }
         feed_bytes(&mut grid, change.as_bytes());
+        if tc.draw(generators::integers::<usize>().max_value(9)) == 0 {
+            rows = tc.draw(generators::integers::<usize>().min_value(2).max_value(5));
+            cols = tc.draw(generators::integers::<usize>().min_value(6).max_value(16));
+            grid.change_size(rows, cols);
+            client.resize(rows, vec![]);
+        }
         if tc.draw(generators::booleans()) {
-            for chunk in grid.read_changes(0, 0).0 {
-                client[chunk.y] = chunk.terminal_characters;
-            }
+            render(&mut grid, &mut client);
         }
     }
-    for chunk in grid.read_changes(0, 0).0 {
-        client[chunk.y] = chunk.terminal_characters;
-    }
-    let sent = links_in_rows(&grid, &client);
+    render(&mut grid, &mut client);
     for row in &mut grid.viewport {
         for cell in &mut row.columns {
             if let Some(LinkAnchor::Start(index)) = cell.styles.link_anchor
@@ -469,7 +674,7 @@ fn incremental_renders_link_the_text_on_screen(tc: hegel::TestCase) {
         .into_iter()
         .map(|chunk| chunk.terminal_characters)
         .collect();
-    assert_eq!(sent, links_in_rows(&grid, &whole));
+    assert_eq!(client, links_in_rows(&grid, &whole));
 }
 
 #[test]

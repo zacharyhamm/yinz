@@ -399,6 +399,130 @@ fn snapshots_are_exchanged_with_servers_that_followed_printed_urls() {
     }
 }
 
+/// The snapshot of a server that did not record which ids a program set.
+fn without_explicit_ids(mut snapshot: serde_json::Value) -> serde_json::Value {
+    for link in snapshot["links"]["links"].as_array_mut().unwrap() {
+        link.as_object_mut().unwrap().remove("explicit_id").unwrap();
+    }
+    snapshot
+}
+
+fn shown_uris(grid: &mut Grid) -> Vec<(char, String)> {
+    grid.read_changes(0, 0);
+    let links = grid.link_handler.borrow();
+    grid.viewport
+        .iter()
+        .flat_map(|row| &row.columns)
+        .filter_map(|cell| {
+            let uri = links.uri(cell.styles.link_anchor)?;
+            Some((cell.character, uri.to_owned()))
+        })
+        .collect()
+}
+
+fn linked(text: &str, uri: &str) -> Vec<(char, String)> {
+    text.chars().map(|c| (c, uri.to_owned())).collect()
+}
+
+#[test]
+fn links_a_program_set_survive_a_snapshot_that_does_not_record_their_ids() {
+    let target = "https://set.example/label";
+    // An id can look like the number of a detected URL, and even match the index.
+    for id in ["1", "0", "link"] {
+        for text in ["label", "https://other.example"] {
+            let mut original =
+                grid(format!("\x1b]8;id={id};{target}\x1b\\{text}\x1b]8;;\x1b\\").as_bytes());
+            original.read_changes(0, 0);
+            let mut replacement = grid(b"");
+            replacement
+                .restore_migration_state(without_explicit_ids(original.migration_state().unwrap()))
+                .unwrap();
+            assert_eq!(
+                shown_uris(&mut replacement),
+                linked(text, target),
+                "{id} {text}"
+            );
+        }
+    }
+    // Text printed into a link that was still open belongs to it.
+    let original = grid(format!("\x1b]8;id=0;{target}\x1b\\").as_bytes());
+    let mut replacement = grid(b"");
+    replacement
+        .restore_migration_state(without_explicit_ids(original.migration_state().unwrap()))
+        .unwrap();
+    vte::Parser::new().advance(&mut replacement, b"label");
+    assert_eq!(shown_uris(&mut replacement), linked("label", target));
+}
+
+#[test]
+fn detected_links_in_an_older_snapshot_still_follow_the_text() {
+    for (number, printed) in [
+        ("0", ""),
+        // An update merged the table into another one.
+        ("7", ""),
+        // The end of the URL was overwritten before the snapshot.
+        ("0", "\x1b[1;17Hxyz"),
+    ] {
+        let mut original = grid(b"https://a.example/foo");
+        original.read_changes(0, 0);
+        vte::Parser::new().advance(&mut original, printed.as_bytes());
+        let mut snapshot = without_explicit_ids(original.migration_state().unwrap());
+        snapshot["links"]["links"][0]["id"] = number.into();
+        let mut replacement = grid(b"");
+        replacement.restore_migration_state(snapshot).unwrap();
+        vte::Parser::new().advance(&mut replacement, b"\x1b[1;19Hbar");
+        let uri: String = shown_uris(&mut replacement)
+            .iter()
+            .map(|(c, _)| *c)
+            .collect();
+        assert!(uri.ends_with("bar"), "{uri}");
+        assert_eq!(shown_uris(&mut replacement), linked(&uri, &uri));
+        vte::Parser::new().advance(&mut replacement, b"\x1b[1;1Hx");
+        assert_eq!(shown_uris(&mut replacement), []);
+    }
+}
+
+#[test]
+fn a_snapshot_has_no_scrollback_link_to_a_reused_entry() {
+    let mut original = grid(b"");
+    let rows = original.height;
+    for number in 0..rows * 3 {
+        let text = format!("https://a.example/{number}\r\n");
+        vte::Parser::new().advance(&mut original, text.as_bytes());
+        original.read_changes(0, 0);
+    }
+    let snapshot: Snapshot = serde_json::from_value(original.migration_state().unwrap()).unwrap();
+    assert!(!snapshot.lines_above.is_empty());
+    // An older server shows these links as they are.
+    for row in snapshot.lines_above.iter().chain(&snapshot.viewport) {
+        for run in &row.columns {
+            if let Some(uri) = snapshot.links.uri(run.template.styles.link_anchor) {
+                assert_eq!(uri, run.text);
+            }
+        }
+    }
+    assert!(snapshot
+        .viewport
+        .iter()
+        .flat_map(|row| &row.columns)
+        .any(|run| snapshot
+            .links
+            .uri(run.template.styles.link_anchor)
+            .is_some()));
+}
+
+#[test]
+fn snapshots_keep_where_lines_of_the_alternate_screen_end() {
+    let width = grid(b"").width;
+    let url = format!("https://a.example/{}", "b".repeat(width - 18));
+    let original = grid(format!("\x1b[?1049h{url}\r\nnext").as_bytes());
+    let mut replacement = grid(b"");
+    replacement
+        .restore_migration_state(original.migration_state().unwrap())
+        .unwrap();
+    assert_eq!(shown_uris(&mut replacement), linked(&url, &url));
+}
+
 #[test]
 fn colored_scrollback_snapshot_uses_compact_runs() {
     let mut original = grid(b"\x1b[31mcolored");
