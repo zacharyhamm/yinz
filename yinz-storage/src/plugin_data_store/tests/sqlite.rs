@@ -1,13 +1,14 @@
-//! The shared suite against SQLite: a fresh file in a temp dir per test.
+//! The shared suite against SQLite: a fresh file in a temp dir per test, or per case of a property.
 
 use super::*;
-use tempfile::{tempdir, TempDir};
+use tempfile::{tempdir, tempdir_in, TempDir};
 
 /// Keeps the temp dir, and so the database file, alive for the test.
 pub(super) type Guard = TempDir;
 
 fn store() -> (PluginDataStore, Guard) {
-    let dir = tempdir().unwrap();
+    // Every case of a property makes a database, which adds up to hundreds of syncs.
+    let dir = tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let store = PluginDataStore::new(dir.path());
     (store, dir)
 }

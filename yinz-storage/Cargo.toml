@@ -20,3 +20,4 @@ sha2 = { workspace = true }
 uuid = { workspace = true }
 tempfile = { workspace = true }
 hegeltest = "0.29.3"
+yinz-test-support = { path = "../yinz-test-support" }

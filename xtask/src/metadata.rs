@@ -164,7 +164,10 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-tile-markdown", &["yinz-tile"]),
     ("yinz-key-codec", &["yinz-core"]),
     ("yinz-host-protocol", &["yinz-types"]),
-    ("yinz-storage", &["yinz-types", "yinz-runtime"]),
+    (
+        "yinz-storage",
+        &["yinz-types", "yinz-runtime", "yinz-test-support"],
+    ),
     (
         "yinz-project-config",
         &[
@@ -475,6 +478,7 @@ const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
         "yinz-native-terminal",
         &["yinz-terminal", "yinz-test-support"],
     ),
+    ("yinz-storage", &["yinz-test-support"]),
     ("yinz-project-config", &["yinz-test-support"]),
     ("yinz-config", &["yinz-test-support"]),
     ("yinz-plugin-authoring", &["yinz-test-support"]),
