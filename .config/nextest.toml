@@ -53,10 +53,10 @@ filter = 'binary(nested_fullscreen) + binary(nested_sessions) + binary(nested_ha
 threads-required = 4
 
 # Playwright Firefox phone flows (yinz-builtins/src/unit/web/browser/run.mjs) drive one
-# session through the full phone, layout and keyboard matrix: about 680 seconds of scenarios
-# at load 3, which outgrew an eleven-minute kill. run_browser_checks in
-# yinz-integration-tests/tests/unit/web.rs reaps a wedged browser after 1500 seconds and
-# allows 30 more for Firefox to shut down; 26 minutes leaves that reaper, which reports the
+# session through the full phone, layout, desktop and keyboard matrix: about 1080 seconds of
+# scenarios at load 14. run_browser_checks in
+# yinz-integration-tests/tests/unit/web.rs reaps a wedged browser after 2100 seconds and
+# allows 30 more for Firefox to shut down; 36 minutes leaves that reaper, which reports the
 # scenarios that finished, to act before nextest does. The plugin-sections test shares that
 # harness and reaper. Its six scenarios take about 25 seconds at moderate load, but the
 # default one-minute kill fired mid-suite on a saturated machine, with the first scenario
@@ -65,7 +65,7 @@ threads-required = 4
 [[profile.default.overrides]]
 filter = 'binary(app) & (test(=web::web_builtin_browser_phone_flows) | test(=web::web_builtin_browser_phone_flows_plugin_sections))'
 threads-required = 4
-slow-timeout = { period = "60s", terminate-after = 26 }
+slow-timeout = { period = "60s", terminate-after = 36 }
 
 # Ordering for wall-clock time only: these took 15 seconds or more in recent gate runs, so start
 # them right after the run-alone tests instead of in binary order. Add a test here when it

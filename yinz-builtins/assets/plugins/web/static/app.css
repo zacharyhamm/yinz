@@ -169,6 +169,41 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .connecting { padding: 48px 16px; display: grid; gap: 12px; text-align: center; }
 
+/* Loading. An area shows a spinner and says what is coming; the control that was
+   pressed keeps its label and size and shows a moving line. Both wait 150 ms, so a
+   fast reply does not flash. Reduced motion turns the animations off, which leaves
+   the text and a still line in view at once. */
+.loading {
+  display: flex; align-items: center; gap: 8px; margin: 0; padding: 12px 0; color: var(--muted);
+  animation: loading-reveal 150ms step-end;
+}
+.loading-text { min-width: 0; overflow-wrap: anywhere; }
+@keyframes loading-reveal { from { opacity: 0; } }
+.spinner, .timeline-spinner {
+  flex: none; width: 1em; height: 1em; border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(1turn); } }
+:is(button, a)[aria-busy="true"] {
+  background-image: linear-gradient(currentColor, currentColor); background-repeat: no-repeat;
+  background-size: 100% 2px; background-position: 0 100%; opacity: 1; cursor: progress;
+  /* The later animation wins, so the line stays hidden for the first 150 ms. */
+  animation: busy-slide 0.9s ease-in-out infinite alternate, busy-reveal 150ms step-end;
+}
+@keyframes busy-reveal { from { background-size: 0 2px; } }
+@keyframes busy-slide {
+  from { background-size: 40% 2px; background-position: 0 100%; }
+  to { background-size: 40% 2px; background-position: 100% 100%; }
+}
+/* These colors drop the moving line. */
+@media (forced-colors: active) { :is(button, a)[aria-busy="true"] { border: 1px dashed; } }
+/* The pressed control stays bright while the ones that wait for it dim. */
+:is(.action-toolbar, .agent-form) button[aria-busy="true"] { opacity: 1; cursor: progress; }
+/* A line in the middle of an otherwise empty area. */
+.loading-area { justify-content: center; padding: 24px 16px; }
+.action-strip > .loading { padding: 0; }
+.inspector-card .loading { padding: 4px 0; }
+
 /* Agents list */
 .list-main { padding: 4px calc(12px + var(--safe-right)) calc(24px + var(--safe-bottom)) calc(12px + var(--safe-left)); max-width: 760px; margin: 0 auto; }
 .agent-section { margin-top: 8px; }
@@ -192,6 +227,12 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .group-waiting {
   display: inline-block; margin-inline-start: 6px; padding: 0 5px;
   border: 1px solid var(--waiting); background: var(--waiting-bg); color: var(--waiting); font-weight: 700;
+}
+/* Finished since the user last looked. An outline, because amber means waiting and solid
+   accent means a command. */
+.group-finished {
+  display: inline-block; margin-inline-start: 6px; padding: 0 5px;
+  border: 1px solid var(--ok); background: var(--bg); color: var(--ok); font-weight: 700;
 }
 .agent-cards { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
 .agent-card {
@@ -232,9 +273,11 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .state-waiting { background: var(--waiting-bg); color: var(--waiting); border-color: var(--waiting); font-weight: 700; }
 .state-busy { background: var(--busy-bg); color: var(--busy); border-color: var(--busy); }
 .state-idle { background: var(--idle-bg); color: var(--idle); }
+.state-finished { background: var(--bg); color: var(--ok); border-color: var(--ok); }
 .needs-person { border-color: var(--waiting); color: var(--waiting); }
 .state-waiting .state-glyph { animation: pulse 1.6s ease-in-out infinite; }
-.badge-focused, .badge-peer { color: var(--text); }
+.badge-focused, .badge-peer, .badge-draft { color: var(--text); }
+.badge-unsent { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); font-weight: 700; }
 .tone-warn, .tone-waiting, .badge[data-tone="warn"], .badge[data-tone="waiting"] { color: var(--waiting); border-color: var(--waiting); }
 .tone-danger, .tone-error, .badge[data-tone="danger"], .badge[data-tone="error"] { color: var(--danger); border-color: var(--danger); }
 .tone-ok, .tone-success, .badge[data-tone="ok"], .badge[data-tone="success"] { color: var(--ok); border-color: var(--ok); }
@@ -335,10 +378,16 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .action-note { color: var(--muted); }
 .action-toolbar [aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 /* Tab openers wait while a busy inspector task holds the column. */
-:is(.tools-group, .event-read, #term-all-keys, #composer-prompts)[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
+:is(.tools-group, .event-read, #term-all-keys, #composer-prompts, #empty-center-retry)[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 /* An unavailable Split stays focusable and explains why (detail.js). */
 .segment[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
-.action-toolbar [aria-busy="true"] { cursor: progress; }
+/* While an agent is looked up, the same controls hold their places. They dim only
+   when that takes longer than a moment, so a fast switch does not flash. */
+.toolbar-placeholder { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.toolbar-placeholder .button { padding: 4px 10px; cursor: progress; }
+.toolbar-placeholder .interrupt-slot { min-width: calc(9ch + 22px); }
+:is(.toolbar-placeholder, .composer-pending) button, .segmented-connecting .segment { animation: held-dim 150ms step-end; }
+@keyframes held-dim { from { opacity: 1; } }
 #detail-information-toggle[aria-expanded="true"], #inspector-toggle[aria-expanded="true"] { background: var(--accent); color: var(--accent-text); }
 .detail-information {
   flex: 0 1 auto; min-height: 0; max-height: min(30dvh, 240px); overflow: auto;
@@ -409,23 +458,28 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .detail-page .event { max-width: 96%; padding: 5px 8px; flex: none; }
 .detail-page .screen-scroll { overflow-anchor: none; }
 .timeline-earlier { display: flex; justify-content: center; padding: 4px 0; }
-.timeline-earlier [aria-disabled="true"] { opacity: 0.5; cursor: progress; }
 .timeline-response {
   display: flex; align-items: center; align-self: flex-start; flex: none; gap: 8px;
   color: var(--waiting); font-size: 13px;
 }
+/* Amber means that the agent needs you. A working agent has the busy color. */
+.timeline-response[role="status"] { color: var(--busy); }
 .timeline-response:empty { position: absolute; }
-.timeline-spinner {
-  width: 1em; height: 1em; border: 2px solid currentColor; border-right-color: transparent;
-  border-radius: 50%; animation: timeline-spin 0.8s linear infinite;
+/* Names the day of the messages after it, which show only their time. */
+.timeline-day {
+  flex: none; display: flex; align-items: center; gap: 12px; padding-block: 4px;
+  color: var(--muted); font-size: 13px;
 }
-@keyframes timeline-spin { to { transform: rotate(1turn); } }
+.timeline-day::before, .timeline-day::after { content: ""; flex: 1; border-top: 1px solid var(--surface-2); }
 .event {
   max-width: 92%; padding: 8px 12px;
   background: var(--surface); border: 1px solid var(--border); overflow-wrap: anywhere;
 }
 .event.kind-prompt { align-self: flex-end; background: var(--prompt-bg); }
 .event.kind-question { border-color: var(--waiting); }
+/* Not in the agent's record yet. */
+.event.outgoing { border-style: dashed; }
+.outgoing-text { white-space: pre-wrap; }
 .event-meta { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
 .event-kind { font-weight: 600; }
 .event-body { min-width: 0; }
@@ -442,7 +496,15 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .markdown th.align-left, .markdown td.align-left { text-align: left; }
 .markdown th.align-center, .markdown td.align-center { text-align: center; }
 .markdown th.align-right, .markdown td.align-right { text-align: right; }
-.event-read { margin-top: 4px; }
+:is(.event-expand, .event-read) { margin-top: 4px; }
+/* A full message opened in place: its item already names it. */
+.event-body > .reader > h2:first-child { display: none; }
+.event-body > .reader > .markdown { margin-block: 0; }
+/* People press Enter for a new line, so a prompt keeps its line breaks. Agents wrap their
+   prose at a fixed width, so theirs stay spaces. A list item that holds blocks is left out:
+   the newlines between its blocks would show as blank lines. A <br> has its own newline. */
+.kind-prompt .markdown :is(p, h1, h2, h3, h4, h5, h6, li:not(:has(> :is(p, ul, ol, pre, blockquote, .table-wrap)))) { white-space: pre-line; }
+.kind-prompt .markdown :is(p, h1, h2, h3, h4, h5, h6, li:not(:has(> :is(p, ul, ol, pre, blockquote, .table-wrap)))) br { display: none; }
 /* The item the inspector's Reader shows. */
 .timeline-item-active { outline: 2px solid var(--accent); outline-offset: -2px; }
 .tools-item { align-self: flex-start; }
@@ -487,6 +549,9 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .panel-split { flex-direction: row; }
 .panel-split > :is(.timeline-wrap, .screen-panel) { flex: 1 1 0; min-width: 0; }
 .panel-split > .screen-panel { border-inline-start: 1px solid var(--border); }
+/* Prose wraps but a terminal's columns only shrink, so Term gets more of the room. */
+.desktop-workbench .panel-split > .screen-panel { flex-grow: 1.5; }
+.desktop-workbench .panel-split > .timeline-wrap { min-width: 360px; }
 .screen-feedback {
   flex: 0 1 auto; min-height: var(--screen-feedback-min); overflow-y: auto; overscroll-behavior: contain;
 }
@@ -518,6 +583,35 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .term-stage { width: 100%; position: relative; overflow: hidden; background: var(--bg); }
 .term-stage:has(.xterm-helper-textarea:focus-visible) { outline: 2px solid var(--focus); }
 .term-host { position: absolute; top: 0; left: 0; transform-origin: top left; }
+.screen-state { min-width: 0; overflow-wrap: anywhere; }
+.screen-state:not(:has(> .button, #term-state > *)) { position: absolute; }
+.screen-controls { display: contents; }
+/* As .loading: a reconnect that ends at once shows no flash. */
+.screen-busy { animation: loading-reveal 150ms step-end; }
+/* The desktop's state line keeps its place and size whatever it says, so the controls
+   beside it and the terminal below it stay where they are. It takes a line of its own
+   where the pane is too narrow for both. */
+.desktop-workbench .screen-status { row-gap: 0; }
+.desktop-workbench .screen-state {
+  flex: 1 1 190px; display: flex; align-items: center;
+  min-height: var(--tap); line-height: 18px; color: var(--text);
+}
+.desktop-workbench .screen-state .spinner { display: inline-block; vertical-align: -2px; margin-inline-end: 8px; }
+/* The room of all three controls: 'Larger text' comes with the first frame. */
+.desktop-workbench .screen-controls {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 282px; margin-inline-start: auto;
+}
+.desktop-workbench #term-state:not(:empty) + .button { margin-inline-start: 8px; }
+.desktop-workbench #term-state { min-width: 0; }
+.desktop-workbench .screen-state .button { flex: none; padding: 2px 10px; font-size: 14px; color: var(--text); }
+.desktop-workbench :is(.screen-busy, .screen-hint) { color: var(--muted); }
+.desktop-workbench :is(.screen-lost, .screen-lost .screen-busy) { color: var(--waiting); }
+/* A click anywhere in the area starts typing. */
+.desktop-workbench .screen-scroll { cursor: text; }
+/* What a dimmed terminal shows is old, and it takes no typing. */
+.desktop-workbench .screen-dim .term-stage { opacity: 0.6; }
+.desktop-workbench .screen-dim .term-stage:has(.xterm-helper-textarea:focus-visible) { outline-color: var(--muted); }
+.desktop-workbench #term-pending { justify-content: flex-start; padding: 17px 12px; text-align: start; }
 .details-html pre.details, pre.details { margin: 0; padding: 10px; background: var(--surface-2); }
 .details-nav { display: flex; flex-wrap: wrap; gap: 8px; }
 .reader { display: grid; gap: 8px; min-width: 0; }
@@ -557,22 +651,42 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
    the dock remains scrollable for submission feedback and recovery actions. */
 @media (max-height: 600px) {
   .detail-term .composer-input { max-height: var(--tap); }
+  .detail-page.detail-term .composer-grow { --grow-max: var(--tap); }
 }
 .composer { display: grid; gap: 8px; min-width: 0; }
 .composer-row { display: flex; align-items: flex-end; gap: 6px; min-width: 0; }
+/* The dock scrolls when a panel and a long draft meet. The caret and Send stay in view. */
+.composer-dock .composer-row { position: sticky; bottom: 0; z-index: 1; background: var(--surface); }
 .composer-input {
   flex: 1; min-width: 0; min-height: var(--tap); resize: none; padding: 10px 12px;
   font: inherit; font-size: 16px; color: var(--text);
   background: var(--surface-2); border: 1px solid var(--border);
 }
+/* The box is as tall as its text, up to a limit: an invisible copy of the text, with the
+   same metrics, sizes the cell that both share. */
+.composer-grow { --grow-max: calc(8 * 1.45 * 16px + 20px); flex: 1; min-width: 0; display: grid; }
+.composer-grow > :is(.composer-input, .composer-held), .composer-grow::after { grid-area: 1 / 1; min-width: 0; max-height: var(--grow-max); }
+.composer-grow::after {
+  content: attr(data-value) ' '; visibility: hidden; overflow: hidden; box-sizing: border-box; min-height: var(--tap); padding: 9px 10px;
+  border: 1px solid transparent; font: inherit; font-size: 16px; white-space: pre-wrap; overflow-wrap: break-word;
+}
 .composer-send { flex: none; }
+/* The prompt box while its agent is looked up. */
+.composer-held {
+  flex: 1; min-width: 0; min-height: var(--tap); display: flex; align-items: center; padding: 0 10px;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.composer-held > .loading { padding: 0; }
 .composer-reason { font-size: 14px; color: var(--muted); }
+.composer-note { font-size: 14px; color: var(--waiting); overflow-wrap: anywhere; }
+.composer-note:empty { position: absolute; }
 .error-text { color: var(--danger); overflow-wrap: anywhere; }
 .submission-panel { padding: 10px 12px; border: 1px solid var(--border); background: var(--surface-2); display: grid; gap: 6px; }
 .submission-unknown, .submission-incompatible { background: var(--waiting-bg); border-color: var(--waiting); }
 .submission-failed, .submission-persistence { background: var(--danger-bg); border-color: var(--danger); }
 .submission-message { font-weight: 600; }
 .submission-text { font-family: var(--font); font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.submission-full { max-height: 8em; overflow-y: auto; white-space: pre-wrap; color: var(--text); }
 .submission-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .stale-submissions { display: grid; gap: 8px; }
 
@@ -610,7 +724,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 @media (forced-colors: active) {
   .action-toolbar [aria-disabled="true"], :is(.keys-pad, #sheet-keys) [aria-disabled="true"],
-  :is(.tools-group, .event-read, #term-all-keys, #timeline-earlier, #composer-prompts, .segment)[aria-disabled="true"] { color: GrayText; border-color: GrayText; opacity: 1; }
+  :is(.tools-group, .event-read, #term-all-keys, #timeline-earlier, #composer-prompts, #empty-center-retry, .segment)[aria-disabled="true"] { color: GrayText; border-color: GrayText; opacity: 1; }
   .login input[type="checkbox"] { appearance: auto; }
   .login input[type="checkbox"]::after { display: none; }
 }
@@ -659,12 +773,20 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .agent-form, .agent-form fieldset, .agent-form label { display: grid; gap: 8px; min-width: 0; }
 .agent-form fieldset { border: 0; margin: 0; padding: 0; gap: 14px; }
+.agent-form fieldset:disabled :is(input, select) { opacity: 0.6; }
 .agent-form input, .agent-form select {
   width: 100%; min-width: 0; min-height: var(--tap); padding: 6px 10px; font: inherit;
   color: var(--text); background: var(--surface-2); border: 1px solid var(--border);
 }
 .agent-form .form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .agent-form p { overflow-wrap: anywhere; }
+/* What a submitted form is doing, where it moves no button: beside them in a sheet,
+   below them in the inspector. */
+.form-actions > .form-status { font-size: 13px; color: var(--muted); }
+.sheet .form-status {
+  flex: 1; order: -1; min-width: 0; align-self: center; max-height: 2lh; overflow: hidden;
+}
+.sheet .form-slow { display: none; }
 
 .question-form fieldset { border: 0; margin: 0 0 1rem; padding: 0; min-width: 0; }
 .question-form legend { font-weight: 600; }
@@ -677,6 +799,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .permission-card h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
 .permission-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .permission-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.permission-actions > [role="status"] { align-self: center; }
 @media (max-width: 719.98px) {
   .permission-actions .button { flex: 1 1 auto; }
 }
@@ -721,6 +844,8 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .inspector-usage .usage ul { text-align: left; }
 .inspector-usage .usage-full { min-width: 0; padding-left: 0; border-left: 0; }
 .inspector-usage .usage-compact { display: none; }
+/* As tall as the everyday four lines, so the cards below stay put. */
+.inspector-usage .usage-loading { min-height: 5.7em; }
 .inspector-run .empty { padding: 4px 0; text-align: left; }
 .inspector-note { padding: 8px 4px; text-align: left; }
 .inspector-reader { display: grid; gap: 8px; align-content: start; min-width: 0; }
@@ -737,6 +862,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .inspector-task:focus { outline: none; }
 .inspector-task .agent-form .form-actions { flex-wrap: wrap; }
 .inspector-task .agent-form .form-actions .button { flex: 1 1 auto; }
+.inspector-task .form-status { flex: 1 0 100%; }
 .forget-confirm {
   display: grid; gap: 8px; padding: 8px 10px;
   background: var(--danger-bg); border: 1px solid var(--danger); border-left-width: 4px;
@@ -753,6 +879,8 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .keys-actions { display: flex; justify-content: flex-end; gap: 8px; }
 /* Busy, full and empty pad controls stay focusable (keys.js). */
 :is(.keys-pad, #sheet-keys) [aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
+/* The disabled look of main buttons there is enough. */
+.desktop-workbench :is(.keys-pad, #sheet-keys) .button-primary[aria-disabled="true"] { opacity: 1; }
 /* The drawer (720-1099 px) slides over the detail page, below sheets and toasts. */
 .split-view:not(.desktop-workbench) > .detail-inspector:not([hidden]) {
   position: fixed; inset-block: 0; right: 0; z-index: 12;
@@ -796,7 +924,15 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   padding: 2px 12px 6px calc(12px + var(--safe-left));
 }
-.group-panel .group-links { gap: 4px; }
+.group-panel .group-links { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+/* A count that comes or goes must not add a line, which would move every card. */
+.group-panel .section-line { display: flex; align-items: center; min-width: 0; white-space: pre; }
+.group-panel .section-line > * { flex: none; margin-block: -1px; }
+.group-panel .section-line :is(.section-name, .section-unit) { overflow: hidden; text-overflow: ellipsis; }
+.group-panel .section-line > .section-name { flex: 0 1 auto; min-width: 4ch; }
+/* The word gives way before the name does. */
+.group-panel .section-line > .section-count { display: contents; }
+.group-panel .section-line .section-unit { flex: 0 1000 auto; }
 .group-panel .group-link { padding: 3px 10px; line-height: 1.3; }
 
 /* The desktop group heading holds the label and the All | Waiting filter. */
@@ -855,6 +991,10 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   color: var(--text-strong); font-size: 14px; text-decoration: none;
   scroll-margin-top: calc(var(--list-sticky-height, 0px) + 4px);
 }
+.waiting-row-unsent { grid-template-columns: minmax(0, 1fr) auto auto auto; }
+/* The mark is about the agent, so its name keeps the room. */
+.waiting-row-unsent .waiting-row-group { max-width: 8ch; }
+.waiting-row > .badge { padding: 1px 5px; font-size: 12px; white-space: nowrap; }
 .waiting-row:focus-visible { outline-offset: -3px; }
 .waiting-row-gone { color: var(--muted); border-left-color: var(--border); }
 .waiting-row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -901,6 +1041,12 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   min-height: 0;
   overscroll-behavior: contain;
 }
+/* The center while no agent is open. It is not a .detail-page, which means an open agent. */
+.desktop-workbench > .empty-center {
+  grid-area: 2 / 2; min-width: 0; align-content: center; justify-items: center;
+  display: grid; gap: 12px; padding: 24px 16px; text-align: center;
+}
+.empty-center > p { color: var(--muted); }
 
 .workbench-bar {
   --ctrl: var(--tap);
@@ -945,10 +1091,15 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .workbench-title { flex: 1 1 18ch; font-size: 15px; line-height: 1; }
 .workbench-session { max-width: 21ch; display: block; }
 .workbench-status { max-width: 24ch; }
+/* The room of the longest everyday status, so a refresh does not slide Refresh and
+   Next under the pointer. */
 .workbench-status > .workbench-full-label {
+  min-width: 15ch;
   overflow: hidden;
   text-overflow: ellipsis;
+  text-align: start;
 }
+.workbench-status > .workbench-short-label { min-width: 5.5ch; }
 .workbench-bar .need-count { color: var(--waiting); font-size: inherit; }
 .workbench-short-label { display: none; }
 .workbench-compact-label, .workbench-icon-label { display: none; }
@@ -1126,9 +1277,21 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .desktop-workbench #inspector-toggle[aria-expanded="true"] {
   background: transparent; color: var(--accent); border-color: var(--accent);
 }
+/* Nothing to act on. Not the shorthand: a pressed control keeps its moving line. An
+   answer that ignores clicks for a moment keeps its look (PermissionCard). */
+.desktop-workbench :is(.button-primary, .button-danger):is(:disabled, [aria-disabled="true"]:not(.permission-actions *)) {
+  background-color: var(--surface-2); border-color: var(--surface-2); color: var(--muted); opacity: 1;
+}
+@media (forced-colors: active) {
+  .desktop-workbench :is(.button-primary, .button-danger):is(:disabled, [aria-disabled="true"]:not(.permission-actions *)) { border-color: GrayText; color: GrayText; }
+}
 /* Close only opens a confirmation. The confirmation's own button is solid red. */
-.desktop-workbench #toolbar-close {
+.desktop-workbench :is(#toolbar-close, .held-close) {
   background: transparent; color: var(--danger); border-color: var(--border); font-weight: 400;
+}
+.desktop-workbench :is(#toolbar-close, .held-close):is(:disabled, [aria-disabled="true"]) { opacity: 0.5; }
+@media (forced-colors: active) {
+  .desktop-workbench :is(#toolbar-close, .held-close):is(:disabled, [aria-disabled="true"]) { opacity: 1; border-color: GrayText; color: GrayText; }
 }
 .desktop-workbench #toolbar-close[aria-expanded="true"] { background: var(--danger-bg); border-color: var(--danger); }
 /* Bright titles keep agent names above their reply text. */
@@ -1175,7 +1338,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   }
   .desktop-workbench #inspector-toggle[aria-expanded="true"]:not([aria-disabled="true"]):hover { background: var(--hover); }
   .desktop-workbench #toolbar-close:not([aria-disabled="true"]):hover { background: var(--danger-bg); border-color: var(--danger); }
-  .desktop-workbench .link-button:not(:disabled, [aria-disabled="true"]):hover { color: var(--text-strong); }
+  .desktop-workbench :is(.link-button:not(:disabled, [aria-disabled="true"]), .composer-send-key):hover { color: var(--text-strong); }
   /* The left border keeps carrying the agent's state. */
   .desktop-workbench .agent-card:has(> .agent-open-area:hover), .desktop-workbench a.waiting-row:hover {
     background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--muted);
@@ -1200,9 +1363,13 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 
 /* Reading column: messages and the prompt box share one centered measure, while the
-   scrollbar stays at the pane's edge. Narrow panes, Term and Split use their full width. */
+   scrollbar stays at the pane's edge. Narrow panes, Term and Split use their full width.
+   What the agent writes fills the column, for its code and tables, with its prose held to
+   a readable line. The user's prompts stay narrower, at the right. */
 .desktop-workbench .detail-page .timeline-scroll { gap: 10px; padding-inline: max(8px, calc((100% - 110ch) / 2)); }
 .desktop-workbench .detail-page .event { padding: 8px 12px; }
+.desktop-workbench .detail-page .event:not(.kind-prompt) { max-width: 100%; }
+.desktop-workbench .event:not(.kind-prompt) .markdown > :not(pre, .table-wrap) { max-width: 88ch; }
 .desktop-workbench .detail-page:has(#panel-timeline) .composer-dock > .composer { width: 100%; max-width: 110ch; margin-inline: auto; }
 
 /* Markdown rhythm in the timeline and the readers. */
@@ -1231,6 +1398,9 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .permission-card pre { margin: 0; padding: 8px; background: var(--surface-2); }
+/* Says why a click was dropped: beside the buttons, or below them where they fill the row. */
+.permission-early { flex: 1 1 24ch; min-width: 0; align-self: center; font-size: 14px; }
+.permission-early:empty { position: absolute; }
 .question-choice { margin-top: 6px; padding: 8px 10px; border: 1px solid var(--border); }
 .question-choice:has(input:checked) { border-color: var(--accent); background: var(--surface-2); }
 .question-custom { margin-top: 8px; }
@@ -1264,10 +1434,24 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 @media (min-width: 720px) and (pointer: fine) {
   .answer-bar .button { min-height: 32px; }
 }
+.desktop-workbench .composer-grow { --grow-max: min(40dvh, 420px); }
+/* Leave a panel room to be read above a long draft. */
+:is(.detail-page, .desktop-workbench) :where(.composer:has(> .submission-panel)) .composer-grow { --grow-max: min(25dvh, 206px); }
+/* The dock scrolls, so it would clip a ring drawn outside the box. */
+.desktop-workbench .composer-input:focus-visible { outline-offset: -3px; }
+/* What sends, as a quiet caption beside Send. Pressing it switches the key. */
+.composer-send-key {
+  flex: none; display: grid; align-content: center; justify-items: start; min-width: var(--tap); min-height: var(--tap);
+  padding: 0 4px; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; line-height: 1.2; cursor: pointer;
+}
 .desktop-workbench .composer-input::placeholder {
   color: var(--muted); opacity: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .desktop-workbench .keys-pad .key-grid .quick-key { padding-inline: 4px; white-space: nowrap; }
+@media (pointer: fine) {
+  /* Room for two lines of the terminal's state. */
+  .desktop-workbench .screen-status { --tap: 36px; }
+}
 
 /* Forced colors drop fills and shadows, so selection needs an outline. */
 @media (forced-colors: active) {

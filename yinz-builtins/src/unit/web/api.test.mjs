@@ -753,6 +753,86 @@ test('view modules import without a DOM; DOM entry points parse as ES modules', 
   }
 });
 
+test('terminal typing is sent or lost a burst at a time', async () => {
+  const { createTypingGate } = await import(staticUrl('views/term.js'));
+  const clock = new FakeClock();
+  const says = [];
+  const gate = createTypingGate({ gapMs: 1000, onChange: (state) => says.push(state), setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout });
+  const latest = () => says.at(-1);
+  assert.equal(gate.admits(true), true);
+  assert.equal(latest(), null);
+  // Keys while the terminal takes no input are lost, and so is the rest of the burst.
+  assert.equal(gate.admits(false), false);
+  assert.equal(latest(), 'burst');
+  for (let i = 0; i < 5; i += 1) {
+    await clock.advance(999);
+    assert.equal(gate.admits(true), false);
+  }
+  assert.equal(latest(), 'burst');
+  // After a pause, typing is sent again. The loss is told until then.
+  await clock.advance(1000);
+  assert.equal(latest(), 'told');
+  assert.equal(gate.admits(true), true);
+  assert.equal(latest(), null);
+  assert.deepEqual(clock.pending(), []);
+  // Esc and Ctrl+C do not wait for the pause, but they need a terminal that takes input.
+  assert.equal(gate.admits(false, true), false);
+  assert.equal(latest(), 'burst');
+  assert.equal(gate.admits(true, true), true);
+  assert.equal(gate.admits(true), true);
+  // An input method shows its typing before it sends anything. That is no pause.
+  gate.extend();
+  assert.equal(latest(), null);
+  gate.lose();
+  await clock.advance(900);
+  gate.extend();
+  await clock.advance(900);
+  assert.equal(gate.admits(true), false);
+  // Refresh and Reconnect start afresh. Unmounting leaves no timer that reports.
+  gate.lose();
+  gate.reset();
+  assert.equal(latest(), null);
+  assert.equal(gate.admits(true), true);
+  gate.lose();
+  gate.stop();
+  const count = says.length;
+  await clock.advance(5000);
+  assert.equal(says.length, count);
+});
+
+test('the terminal has one status line', async () => {
+  const { terminalStatus } = await import(staticUrl('views/term.js'));
+  const desktop = (state) => terminalStatus({ desktop: true, ...state });
+  const waiting = (state) => { const { text, busy, wayIn } = desktop(state); assert.equal(wayIn, null); return [text, busy]; };
+  assert.deepEqual(waiting({ phase: 'connecting' }), ['Connecting to the terminal…', true]);
+  assert.deepEqual(waiting({ phase: 'paused' }), ['Reconnecting… typing is paused.', true]);
+  // A planned rollover keeps what is typed, so it does not call typing paused.
+  assert.deepEqual(waiting({ phase: 'holding' }), ['Reconnecting…', true]);
+  // A banner names the trouble, so the line does not promise a reconnect.
+  assert.deepEqual(waiting({ phase: 'paused', trouble: true }), ['Typing is paused.', false]);
+  assert.deepEqual(waiting({ phase: 'connecting', trouble: true }), ['Typing is paused.', false]);
+  assert.deepEqual(waiting({ phase: 'stopped' }), ['Typing is paused.', false]);
+  // Where typing goes, or the control that leads there.
+  assert.deepEqual(desktop({ phase: 'live', typing: true }), { text: 'Typing goes to this agent.', hint: 'F6 leaves the terminal.', busy: false, wayIn: null });
+  assert.deepEqual(desktop({ phase: 'live' }), { text: null, hint: null, busy: false, wayIn: 'Type in terminal' });
+  // Lost keys are told in every phase, and stay told beside the way in.
+  assert.deepEqual(waiting({ phase: 'connecting', lost: 'burst' }), ['Connecting… some keys were not sent.', true]);
+  assert.deepEqual(waiting({ phase: 'paused', lost: 'told' }), ['Reconnecting… some keys were not sent.', true]);
+  assert.deepEqual(waiting({ phase: 'paused', trouble: true, lost: 'burst' }), ['Typing is paused. Some keys were not sent.', false]);
+  assert.equal(desktop({ phase: 'live', typing: true, lost: 'burst' }).text, 'Some keys were not sent. Pause, then type again.');
+  assert.equal(desktop({ phase: 'live', typing: true, lost: 'told' }).text, 'Some keys were not sent. Check the line.');
+  assert.deepEqual(desktop({ phase: 'live', lost: 'told' }), { text: 'Some keys were not sent.', hint: null, busy: false, wayIn: 'Type again' });
+  assert.equal(desktop({ phase: 'live', typing: true, lost: 'told', copied: true }).text, 'Copied.');
+  // Narrower windows keep a short line and say nothing while all is well.
+  const phone = (state) => terminalStatus(state).text;
+  assert.equal(phone({ phase: 'connecting' }), 'Connecting…');
+  assert.equal(phone({ phase: 'paused' }), 'Reconnecting…');
+  assert.equal(phone({ phase: 'paused', trouble: true }), null);
+  assert.equal(phone({ phase: 'live', typing: true }), null);
+  assert.equal(terminalStatus({ phase: 'live' }).wayIn, null);
+  assert.equal(phone({ phase: 'live', lost: 'burst' }), 'Some keys were not sent. Pause, then type again.');
+});
+
 test('hash routes round-trip and never accept malformed ids', async () => {
   const { parseHash, detailHash } = await import(staticUrl('app-route.js'));
   const hash = detailHash({ id: 'live:dev:7', run: 'run 1', tab: 'term' });
@@ -831,6 +911,19 @@ test('splitBlocked names the first reason Split is unavailable', async () => {
   assert.equal(splitBlocked({ actions: true, splitRoom: false, inspectorOpen: true, tasksBusy: true }), narrow);
   assert.equal(splitBlocked({ actions: false, splitRoom: false, inspectorOpen: true, tasksBusy: true }), unavailable);
   assert.equal(splitBlocked({ actions: false, splitRoom: true, inspectorOpen: false, tasksBusy: false }), unavailable);
+  // Before the first read answers, nothing says that the agent is unavailable.
+  const connecting = 'Still connecting to this agent.';
+  assert.equal(splitBlocked({ actions: false, connecting: true, splitRoom: true, inspectorOpen: false, tasksBusy: false }), connecting);
+  assert.equal(splitBlocked({ actions: false, connecting: true, splitRoom: false, inspectorOpen: true, tasksBusy: true }), connecting);
+});
+
+test('freshnessText says that nothing has loaded yet instead of giving an age', () => {
+  const error = { ok: false, kind: 'network', status: 0 };
+  assert.equal(freshnessText({ status: 'offline', updatedAt: null, error }, 1000), 'Offline · not loaded yet');
+  assert.match(freshnessText({ status: 'error', updatedAt: null, error }, 1000), / · not loaded yet$/);
+  assert.match(freshnessText({ status: 'retrying', updatedAt: null, error, retryAfterAt: 5000 }, 1000), / Retrying in 4s · not loaded yet$/);
+  assert.equal(freshnessText({ status: 'idle', updatedAt: undefined }, 1000), 'not loaded yet');
+  assert.equal(freshnessText({ status: 'ok', updatedAt: 1000 }, 1000), 'updated just now');
 });
 
 test('history entry markers: first load, new entries, traversals and foreign state', async () => {
@@ -868,4 +961,29 @@ test('waiting age uses the server clock and only adds time since the response', 
   for (const at of [null, undefined, '5', NaN]) assert.equal(waitingAge({ last_hook_at_ms: at }, server, device, device), null);
   assert.equal(waitingAge({ last_hook_at_ms: server }, undefined, device, device), null);
   assert.equal(waitingAge(null, server, device, device), null);
+});
+
+test('an agent is marked as finished until it is opened, works again or leaves', async () => {
+  const { trackFinished, isFinished } = await import(staticUrl('views/list.js'));
+  const row = (id, state, session_id = 'conv-1') => ({ id, state, ref: { id, kind: 'codex', session_id } });
+  const marks = (seen, rows) => rows.filter((item) => isFinished(seen, item)).map(({ id }) => id).join();
+  // The first list only sets the baseline.
+  let rows = [row('a', 'idle'), row('b', 'busy'), row('c', 'busy'), row('d', 'waiting'), row('e', 'busy')];
+  let seen = trackFinished(null, rows, { open: rows[2] });
+  assert.equal(marks(seen, rows), '');
+  // The open agent, one that was interrupted and one that was waiting are not marked.
+  rows = [row('a', 'idle'), row('b', 'idle'), row('c', 'idle'), row('d', 'idle'), row('e', 'idle')];
+  seen = trackFinished(seen, rows, { open: rows[2], stopped: ({ id }) => id === 'e' });
+  assert.equal(marks(seen, rows), 'b');
+  // A list that changes nothing keeps the same value, so nothing renders again.
+  assert.equal(trackFinished(seen, rows, { open: rows[2] }), seen);
+  assert.equal(marks(trackFinished(seen, rows, { open: rows[1] }), rows), '');
+  assert.equal(marks(trackFinished(seen, []), rows), '');
+  const working = [row('b', 'busy')];
+  const again = trackFinished(seen, working);
+  assert.equal(marks(again, working), '');
+  assert.equal(marks(trackFinished(again, [row('b', 'idle')]), [row('b', 'idle')]), 'b');
+  // Another conversation in the pane has not finished.
+  const replaced = [row('b', 'idle', 'conv-2')];
+  assert.equal(marks(trackFinished(again, replaced), replaced), '');
 });

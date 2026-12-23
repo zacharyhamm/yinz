@@ -1,6 +1,6 @@
 // Agents pages: one session-scoped tab group at a time.
 import { describeError, freshnessText, waitingAge } from '../api.js';
-import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, paneTitle, stateLabel, QuickKeys, Banner, doneText, keyLabel, toneOf, cx, FAILED } from './ui.js';
+import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, UnsentBadge, unsentLabel, paneTitle, stateLabel, QuickKeys, Banner, Loading, doneText, keyLabel, toneOf, cx, FAILED } from './ui.js';
 import { Sheet } from './sheets.js';
 import { cardDetail, controlTarget, detailHash, groupHash, isScopedPeer, validGroupId } from '../app-route.js';
 import { LaunchWait } from './manage.js';
@@ -68,21 +68,51 @@ function groupWaiting(group) {
   return group.rows.filter((row) => row.state === 'waiting').length;
 }
 
-function GroupLabel({ group, marker, waiting = 0 }) {
+// A conversation that starts in a pane is another agent as far as finishing goes.
+const finishKey = (row) => JSON.stringify([row.id, row.ref?.session_id ?? null]);
+
+/**
+ * Which agents went from working to idle while the user looked at another one. `seen` is
+ * what this returned for the last list, or null before the first, which only sets the
+ * baseline. A mark lasts until its agent is the `open` row, stops being idle or leaves.
+ * `stopped` says whether the user has just interrupted a row's agent.
+ */
+export function trackFinished(seen, rows, { open = null, stopped = () => false } = {}) {
+  const next = new Map(rows.map((row) => {
+    const key = finishKey(row);
+    const before = seen?.get(key);
+    const finished = row.state === 'idle' && row !== open && !!before
+      && (before.finished || (before.state === 'busy' && !stopped(row)));
+    return [key, { state: row.state, finished }];
+  }));
+  const same = seen?.size === next.size && [...next].every(([key, value]) => {
+    const before = seen.get(key);
+    return before?.state === value.state && before.finished === value.finished;
+  });
+  return same ? seen : next;
+}
+
+export function isFinished(seen, row) {
+  return row.state === 'idle' && !!seen?.get(finishKey(row))?.finished;
+}
+
+function GroupLabel({ group, marker, waiting = 0, finished = 0 }) {
   const { name, session, id, showId, rows } = group;
-  return html`<span class="section-name">${name}</span>
-    <span class="section-count">${` · ${rows.length} ${rows.length === 1 ? 'agent' : 'agents'}`}</span>
+  return html`<span class="section-line"><span class="section-name">${name}</span>
+    <span class="section-count">${` · ${rows.length}`}<span class="section-unit">${rows.length === 1 ? ' agent' : ' agents'}</span></span>
     ${waiting > 0 ? html`<span class="group-waiting"><span aria-hidden="true">! ${waiting}</span><span class="visually-hidden">, ${waiting} waiting</span></span>` : null}
+    ${finished > 0 ? html`<span class="group-finished"><span aria-hidden="true">✓ ${finished}</span><span class="visually-hidden">, ${finished} finished</span></span>` : null}</span>
     <span class="section-session">${session === null ? 'Owning session unknown'
       : html`${marker ? `${marker} · ` : ''}Session <span class=${marker ? 'section-session-spelling' : null}>${session}</span>${showId ? ` · Group ${id}` : ''}`}</span>`;
 }
 
 // The phone and split picker supplies its own navigation landmark. The desktop
 // panel is already a labelled landmark, so its list is a plain container.
-function GroupLinks({ groups, markers, pageKey, onPick, landmark = true }) {
-  const links = groups.map((group) => html`<a key=${group.key} class="button group-link" href=${groupHash(group.key)}
+function GroupLinks({ groups, markers, pageKey, onPick, finished = () => false, landmark = true }) {
+  const links = groups.map((group) => html`<a key=${group.key} class="button group-link" href=${groupHash(group.key)} title=${group.name}
     aria-current=${group.key === pageKey ? 'page' : null} onClick=${onPick}>
-    <${GroupLabel} group=${group} marker=${markers.get(group.session)} waiting=${groupWaiting(group)} />
+    <${GroupLabel} group=${group} marker=${markers.get(group.session)} waiting=${groupWaiting(group)}
+      finished=${group.rows.filter(finished).length} />
   </a>`);
   return landmark ? html`<nav class="group-links" aria-label="Tab groups">${links}</nav>`
     : html`<div class="group-links">${links}</div>`;
@@ -253,12 +283,31 @@ function useSettledKeys(main, pageKey, onDrop) {
   return (event) => {
     const key = event.detail > 0 && event.target.closest('.quick-key');
     if (!key) return;
+    // The second press of a double-click could answer the agent's next request.
+    const repeated = event.detail > 1;
     settle();
-    if (!(performance.now() - movedAt.current.get(key.closest('.quick-keys')) < SETTLE_MS)) return;
+    if (!repeated && !(performance.now() - movedAt.current.get(key.closest('.quick-keys')) < SETTLE_MS)) return;
     event.preventDefault();
     event.stopPropagation();
-    onDrop();
+    if (!repeated) onDrop();
   };
+}
+
+/**
+ * What the prompt box of each target still holds (`summary` in submission.js), in the same
+ * order. Every keystroke changes a draft, so the list renders again only when a summary does.
+ */
+function useUnsent(env, targets) {
+  const read = (target) => target && env.submissions.summary(target);
+  const shown = targets.map(read);
+  const last = useRef(null);
+  last.current = { targets, shown };
+  const [, setVersion] = useState(0);
+  useLayoutEffect(() => env.submissions.subscribe(({ id }) => {
+    const { targets, shown } = last.current;
+    if (targets.some((target, index) => target?.id === id && read(target) !== shown[index])) setVersion((n) => n + 1);
+  }), []);
+  return shown;
 }
 
 function WaitingElsewhere({ agents, session, limit, onOpen, onFollow }) {
@@ -269,13 +318,13 @@ function WaitingElsewhere({ agents, session, limit, onOpen, onFollow }) {
     <h2 class="waiting-elsewhere-title" id="waiting-elsewhere-title">Needs you in other groups</h2>
     <ul class="waiting-rows">
       ${shown.map((agent) => {
-        const { row, href, identity, group, age } = agent;
+        const { row, href, identity, group, age, unsent } = agent;
         if (!row) return html`<li key=${JSON.stringify([identity, null])}><span class="waiting-row waiting-row-gone">No longer waiting</span></li>`;
         const title = paneTitle(row, row.title || row.id);
         const place = group.session === session ? group.name : `${group.name} · ${group.session ?? 'session unknown'}`;
         // Keyed by agent, not href: a new run changes the href and must not drop the focus.
-        return html`<li key=${JSON.stringify([identity, 'waiting'])}><a class="waiting-row" href=${href} data-waiting-ref=${identity}
-          aria-label=${[`Open ${title}`, ...(age ? [age.spoken] : []), place].join(', ')}
+        return html`<li key=${JSON.stringify([identity, 'waiting'])}><a class=${cx('waiting-row', unsentLabel(unsent) && 'waiting-row-unsent')} href=${href} data-waiting-ref=${identity}
+          aria-label=${[`Open ${title}`, ...(age ? [age.spoken] : []), unsentLabel(unsent), place].filter(Boolean).join(', ')}
           onClick=${(event) => {
             if (!plainClick(event)) return;
             if (!onOpen) {
@@ -286,6 +335,7 @@ function WaitingElsewhere({ agents, session, limit, onOpen, onFollow }) {
             onOpen(agent);
           }}>
           <span class="waiting-row-title" title=${title}>${title}</span>
+          <${UnsentBadge} summary=${unsent} />
           <span class="waiting-row-group" title=${place}>${place}</span>
           <span class="waiting-row-age">${age ? age.label : ''}</span>
         </a></li>`;
@@ -358,15 +408,16 @@ function useSteadyOrder({ enabled, pageKey, rows, idOf }) {
   } : null];
 }
 
-function AgentCard({ row, session, href, identity, current, desktop, env, onKeys, onNext, busy, reopenRejected, age }) {
+function AgentCard({ row, session, href, identity, current, desktop, env, onKeys, onNext, busy, reopenRejected, age, finished, unsent }) {
   const waiting = row.state === 'waiting';
   const badgeText = Array.isArray(row.badges) ? row.badges.map((badge) => badge?.text).filter(nonblank) : [];
-  const openLabel = [`Open ${paneTitle(row, row.title || row.id)}`, stateLabel(row.state), ...(age ? [age.spoken] : []), ...badgeText].join(', ');
+  const openLabel = [`Open ${paneTitle(row, row.title || row.id)}`, finished ? 'Finished' : stateLabel(row.state),
+    ...(age ? [age.spoken] : []), ...(unsentLabel(unsent) ? [unsentLabel(unsent)] : []), ...badgeText].join(', ');
   const onOpen = reopenRejected && ((event) => {
     if (plainClick(event)) reopenRejected();
   });
   const content = html`<${ServerHtml} html=${row.html} class="card-html" />
-    <${RowBadges} row=${row} peerSession=${session ?? 'unavailable'} age=${age} />
+    <${RowBadges} row=${row} peerSession=${session ?? 'unavailable'} age=${age} finished=${finished} unsent=${unsent} />
     ${!href ? html`<span class="hint">${nonblank(row.prompt_unavailable) ? row.prompt_unavailable
       : 'Live controls are unavailable. Refresh Agents to try again.'}</span>` : null}`;
   return html`<li class=${cx('agent-card', `card-${row.state || 'unknown'}`, row.wait_needs_a_person && 'card-needs-person')} data-agent-id=${row.id} data-agent-ref=${identity}>
@@ -384,8 +435,9 @@ function AgentCard({ row, session, href, identity, current, desktop, env, onKeys
 
 // AgentPages owns Start agent: `start` opens it (null while a launch wait runs
 // here or any inspector task is busy), and `launch` is this entry's launch wait.
+// `finished` says whether a row's agent finished while the user looked elsewhere.
 export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, wide, desktop, waiting, listJump, resizePosition, consumeResizePosition, peerStatus, rejectPeer, reopenPeer,
-  launch, endLaunch, start, startActive }) {
+  launch, endLaunch, start, startActive, finished = () => false }) {
   const { groupKey, navigation } = route;
   const detail = route.view === 'detail' ? route : null;
   const now = useNow(1000);
@@ -428,6 +480,10 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     if (binding) bindings.set(binding, (bindings.get(binding) || 0) + 1);
     cards.set(row, { href, target, binding, scoped: route?.bind && isScopedPeer(route.id) ? route.id : null });
   }
+  // The open agent's own prompt box shows its draft. A stored run has no prompt box.
+  const summaries = useUnsent(env, agents.map((row) => cards.get(row).target));
+  const unsent = new Map(agents.map((row, index) =>
+    [row, row === currentRow && detail?.bind !== false && summaries[index] === 'draft' ? null : summaries[index]]));
   // An agent's binding changes when its conversation starts or restarts, so it only
   // tells apart rows that share a public ID.
   const [selectedRows, holdAgents, holdHandlers] = useSteadyOrder({
@@ -445,7 +501,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const ageOf = (row) => row.state === 'waiting' ? waitingAge(row, data.now_ms, state.updatedAt, now) : null;
   const reportedAt = ({ row, age }) => age ? row.last_hook_at_ms : Infinity;
   const waitingElsewhere = holdAgents(waitingAgents.filter((agent) => agent.key !== pageKey)
-    .map((agent) => ({ ...agent, age: ageOf(agent.row) }))
+    .map((agent) => ({ ...agent, age: ageOf(agent.row), unsent: unsent.get(agent.row) }))
     .sort((a, b) => (reportedAt(a) === reportedAt(b) ? 0 : reportedAt(a) - reportedAt(b))));
   const singleSession = desktop && groups.length > 0 && markers.size === 0
     && groups.every((group) => group.session === data.session && !group.showId);
@@ -504,7 +560,8 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     };
   }, [desktop, pageKey, !!selected, showPanel]);
   useLayoutEffect(() => {
-    if (launch) focusAndReveal(launchBanner.current, chrome());
+    // Not from someone who went on typing while the start was on its way.
+    if (launch && !document.activeElement?.closest('textarea, input, select')) focusAndReveal(launchBanner.current, chrome());
   }, [launch]);
   const previousJump = useRef(null);
   const pendingJump = useRef(null);
@@ -647,6 +704,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   async function sendKey(row, key) {
     const { target, binding: identity } = cards.get(row);
     if (!identity || bindings.get(identity) !== 1 || peerStatus.has(target.id)) return;
+    if (key === 'esc') env.interrupted(target.id);
     setBusyKeys((b) => ({ ...b, [identity]: true }));
     const r = await env.api.post('/api/agent/keys', { agent: target, keys: [key] });
     setBusyKeys((b) => {
@@ -757,7 +815,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
           const occurrence = occurrences.get(cardKey) || 0;
           occurrences.set(cardKey, occurrence + 1);
           return html`<${AgentCard} key=${JSON.stringify([cardKey, occurrence])} row=${row} session=${session} href=${href}
-            identity=${identity} current=${row === currentRow} desktop=${desktop} age=${ageOf(row)} env=${env} onKeys=${sendKey} busy=${!!busyKeys[identity] || peerStatus.has(scoped)}
+            identity=${identity} current=${row === currentRow} desktop=${desktop} age=${ageOf(row)} finished=${finished(row)} unsent=${unsent.get(row)} env=${env} onKeys=${sendKey} busy=${!!busyKeys[identity] || peerStatus.has(scoped)}
             reopenRejected=${peerStatus.has(scoped) ? () => {
               // Unlike Next, opening the card itself moves the focus to the agent.
               listJump.current = null;
@@ -776,7 +834,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       aria-labelledby="tab-groups-title" ref=${panel}>
       <h2 class="group-panel-title" id="tab-groups-title">Tab Groups</h2>
       <div class="group-panel-body">
-        <${GroupLinks} groups=${groups} markers=${markers} pageKey=${pageKey} landmark=${false} />
+        <${GroupLinks} groups=${groups} markers=${markers} pageKey=${pageKey} finished=${finished} landmark=${false} />
       </div>
     </nav>` : null}
     ${!desktop ? html`<header class="app-header" id="list-header" ref=${header}>
@@ -805,7 +863,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     ${env.notice ? html`<${Banner} id="banner-notice" tone="info" actions=${html`<button type="button" class="link-button" onClick=${env.clearNotice}>Dismiss</button>`}>${env.notice}<//>` : null}
     <main class=${cx('list-main', stale && 'is-stale')} id="main" aria-label="Agent list" tabindex="-1" ref=${main} ...${holdHandlers} onClickCapture=${settledKeys}>
       ${stale && state.error ? html`<${Banner} id="list-offline" tone="warn">${freshnessText(state, now)}<//>` : null}
-      ${!data && (!state || state.loading) ? html`<p class="empty">Loading agents…</p>` : null}
+      ${!data && !stale ? html`<${Loading} class="loading-area" label="Loading agents…" />` : null}
       ${data && !selected ? html`<p class="empty" id="list-empty">${groupKey === undefined ? 'No agents are running.' : 'No agents in this group.'}</p>` : null}
       ${launch ? html`<${LaunchWait} env=${env} launched=${launch} data=${data} bannerRef=${launchBanner}
         setWaiting=${setWaitingForLaunch} onDone=${endLaunch} />` : null}

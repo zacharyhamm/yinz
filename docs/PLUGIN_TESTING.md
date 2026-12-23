@@ -215,7 +215,7 @@ The five `desktop workbench:` scenarios (`YINZ_WEB_BROWSER_FILTER='desktop
 workbench: '` with `YINZ_WEB_BROWSER_EXPECT=5`) cover Split and the closing
 desktop checks at 1280×800 and 1440×900. They check that selecting Split hides
 the inspector and keeps the Timeline node and the one TermPanel and socket; side
-by side halves with independent scrolling, pinned and anchored Timeline items
+by side panes with independent scrolling, pinned and anchored Timeline items
 and Term pinned and reading rows; that All keys, Send keys, a Reader item,
 Prompts and the inspector icon show Term in Split's place and closing the
 inspector restores Split, with the same terminal, its reading row and the
@@ -261,7 +261,23 @@ answer still on its way when its page is left and opened again; an
 agent that needs its terminal opening there, and one that returns leaving a reader's
 Timeline alone; a refused peer opening again; focus after Send and Close; a terminal
 reader's place across a redraw, what returns it to the end, and the answer button on a
-landscape phone; what Start agent remembers; and how long failures stay. At 1100px and
+landscape phone; what Start agent remembers; and how long failures stay. The
+`desktop polish:` scenarios (`YINZ_WEB_BROWSER_FILTER='desktop polish: '` with
+`YINZ_WEB_BROWSER_EXPECT=47`) check, in this order, loading and progress: the toolbar,
+tabs and prompt box keeping their places while an agent or a peer opens; saved text of
+an agent that is gone; a failed first read; the center without an agent; progress in the
+pressed control of a task, Interrupt and the other actions, with nothing else moving; and
+loading texts that name what loads. Prompts: a sent message leaving the box, undelivered
+text returning only to a blank box, queued messages, a draft that follows a new
+conversation, is held first, is split by it, or stays behind; writing to a previewed agent; a refused
+Enter; the send key; and the size and look of the box and Send. The Timeline: long
+messages opened in place, line breaks in prompts, the reading column, day dividers,
+clicks on a request that just appeared or came into view, and Enter and Shift+Enter in question forms. The
+list: outcomes named for an agent that is not on screen, **Draft**, **Not sent** and
+**Finished** marks, a launch that becomes ready while the user types, and a double-click
+on a card's key. Term: keys typed while it reconnects, the planned rollover, its status
+line, copying, clicked quick keys, the way in and out, the focus after `/clear`, and
+24-bit colors. At 1100px and
 wider the `action toolbar fits` scenarios accept 32px targets with a mouse, and 44px
 elsewhere.
 These budgets exclude actual safe-area insets and warning/submission panels.
@@ -297,7 +313,7 @@ logs, never a substitute for deterministic assertions. For a diagnostic subset,
 `YINZ_WEB_BROWSER_FILTER` selects scenario names; leave it unset for acceptance.
 A filter that matches no scenario fails. Set `YINZ_WEB_BROWSER_EXPECT=N` as well
 to require exactly N matching scenarios. The unfiltered default suite takes about
-12 minutes. Each result line shows its scenario's elapsed time, and the test
+18 minutes. Each result line shows its scenario's elapsed time, and the test
 echoes the lines as they finish, so a timed-out run shows the scenario that was
 still running. To split the long default suite into
 shorter runs, `YINZ_WEB_BROWSER_SHARD=k/n` runs every n-th scenario starting at

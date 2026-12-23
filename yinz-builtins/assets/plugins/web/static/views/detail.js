@@ -11,23 +11,23 @@
 import {
   clientTimezone, describeError, freshnessText,
 } from '../api.js';
-import { ToolsReader, toolRecords } from '../timeline.js';
+import { ToolsReader, dayStart, timelineRows, toolRecords } from '../timeline.js';
 import { Component, h } from '../vendor/preact.module.js';
-import { sameTarget, targetOf, validTarget } from '../submission.js';
+import { sameTarget, STEERED_TEXT, targetOf, validTarget } from '../submission.js';
 import {
-  SPLIT_MIN_WIDTH, centerView, controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash, splitBlocked,
-  validGroupId,
+  CONNECTING_REASON, SPLIT_MIN_WIDTH, centerView, controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash,
+  splitBlocked, validGroupId,
 } from '../app-route.js';
 import {
-  html, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, useNow,
-  ServerHtml, StateBadge, UsageColumn, Banner, paneTitle, doneText, durationLabel, toneOf, cx, FAILED,
+  html, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, useNow, usePressed,
+  ServerHtml, StateBadge, UsageColumn, Banner, Loading, paneTitle, doneText, durationLabel, toneOf, cx, FAILED,
 } from './ui.js';
 import {
   StartSheet, LaunchWait, MoveSheet, CloseSheet, launchChoices, savedLaunch, submitAgentLaunch, useChoices, useSubmitLock,
   validLaunchChoices,
 } from './manage.js';
 import { Sheet, ConfirmSheet } from './sheets.js';
-import { Composer, StaleSubmissions, PromptsPicker, appendPrompt } from './composer.js';
+import { Composer, StaleSubmissions, PromptsPicker, appendPrompt, focusPromptOnArrival, useSendKey } from './composer.js';
 import { TermPanel } from './term.js';
 import { KeysPad, KeysSheet, KEYS_IDLE, resetKeys } from './keys.js';
 import { Inspector, InspectorSkip, InspectorToggle } from './inspector.js';
@@ -37,6 +37,12 @@ const PEER_HANDOFF_MS = 10000;
 const FIND_AGENT_MS = 5000;
 // An answer card showing less than this many pixels counts as out of view.
 const ANSWER_EDGE = 48;
+// The last row of a message that opens in place, with its button.
+const FULL_ROW = 56;
+// How long a new permission card ignores clicks that were aimed at the one before it.
+const SETTLE_MS = 400;
+// How long nobody has typed before a page that must start again does so.
+const TYPING_PAUSE_MS = 1000;
 
 /** Whether the end of the answer card, with its buttons and error, can be seen. */
 function answerEndInView() {
@@ -107,6 +113,11 @@ function useScrollLayout(ref, capture, restore, content, layoutKey, beforeResize
   return measure;
 }
 
+/** The paragraphs, lists and code blocks of a message in the timeline. */
+function blocksOf(node) {
+  return [...node.querySelector('.markdown')?.children ?? []];
+}
+
 /** Where focus goes when the control that held it leaves the center. */
 function focusSelectedTab() {
   document.querySelector('.detail-header [role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
@@ -155,11 +166,20 @@ function QuestionForm({ group, draft, changeDraft, submit, stale }) {
     event.preventDefault();
     if (!busy && !done && !stale) submit(draft);
   }
+  // Enter submits a form, so in a field it could send an answer that is not finished: it
+  // ticks a checkbox instead, and with Shift, a new line in the composer, it does nothing.
+  // An Enter that ends an IME composition stays with the browser.
+  function keyDown(event) {
+    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+    const checkbox = event.target.type === 'checkbox';
+    if (checkbox || event.shiftKey || event.repeat) event.preventDefault();
+    if (checkbox && !event.repeat) event.target.click();
+  }
   if (done) return html`<p role="status" tabindex="-1" data-answer-card>Answer submitted.</p>`;
   const missing = group.questions.filter((q, i) => !answered(answers[i]));
   // One plain choice needs no reminder of what is left.
   const hint = !busy && !stale && missing.length > 0 && (group.questions.length > 1 || missing[0].multiple);
-  return html`<form class="question-form timeline-item" onSubmit=${send} tabindex="-1" data-answer-card
+  return html`<form class="question-form timeline-item" onSubmit=${send} onKeyDown=${keyDown} tabindex="-1" data-answer-card
     aria-label="Question from the agent">
     ${group.questions.map((q, i) => {
       const answer = answers[i];
@@ -201,24 +221,43 @@ function permissionCommand(permission) {
   }
 }
 
-function PermissionCard({ permission, draft, submit, stale }) {
+function PermissionCard({ permission, draft, submit, stale, moves }) {
   const plan = permission.kind === 'plan';
   // The command leads. The full arguments always follow it.
   const command = plan ? null : permissionCommand(permission);
   const busy = draft.phase === 'sending';
   stale ||= draft.phase === 'checking';
+  // Consecutive requests put their buttons in the same place, and this card mounts anew for
+  // each, so a click just after it appears was aimed at the request before it. The keyboard
+  // still answers at once: focus never moves onto these buttons by itself. A press on Latest
+  // or Needs your answer, which `moves` counts, also brings the buttons under the pointer.
+  const [settledMoves, setSettledMoves] = useState(null);
+  const settled = settledMoves === moves;
+  const [early, setEarly] = useState(false);
+  const note = useRef(null);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettledMoves(moves), SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [moves]);
+  useLayoutEffect(() => { if (early) note.current?.scrollIntoView({ block: 'nearest' }); }, [early]);
+  const decide = (event, decision) => {
+    const dropped = !settled && event.detail > 0;
+    setEarly(dropped);
+    if (!dropped) submit(draft, decision);
+  };
   if (draft.phase === 'submitted') return html`<p role="status" tabindex="-1" data-answer-card>Decision submitted.</p>`;
   return html`<section class="permission-card timeline-item" aria-labelledby="permission-heading" tabindex="-1" data-answer-card>
     <h3 id="permission-heading">${plan ? 'Review Claude’s plan' : `Allow Claude to use ${escapeBidiControls(permission.name)}?`}</h3>
     ${command ? html`<code class="permission-command">${escapeBidiControls(command)}</code>` : null}
     <pre>${escapeBidiControls(plan ? permission.plan : permission.input_preview)}</pre>
     ${draft.error ? html`<p class="error-text" role="alert">${draft.error}</p>` : null}
-    ${stale || busy ? html`<p role="status">${busy ? 'Submitting…' : 'Checking whether this request is still open…'}</p>` : null}
     <div class="permission-actions">
-      <button type="button" class="button" disabled=${busy || stale}
-        onClick=${() => submit(draft, 'deny')}>${plan ? 'Keep planning' : 'Deny'}</button>
-      <button type="button" class="button button-primary" disabled=${busy || stale}
-        onClick=${() => submit(draft, 'allow')}>${plan ? 'Approve plan in Manual mode' : 'Allow once'}</button>
+      <button type="button" class="button" disabled=${busy || stale} aria-disabled=${settled ? null : 'true'}
+        onClick=${(event) => decide(event, 'deny')}>${plan ? 'Keep planning' : 'Deny'}</button>
+      <button type="button" class="button button-primary" disabled=${busy || stale} aria-disabled=${settled ? null : 'true'}
+        onClick=${(event) => decide(event, 'allow')}>${plan ? 'Approve plan in Manual mode' : 'Allow once'}</button>
+      ${stale || busy ? html`<p role="status">${busy ? 'Submitting…' : 'Checking whether this request is still open…'}</p>` : null}
+      <span class="permission-early" role="status" ref=${note}>${early ? 'This request just appeared. Read it, then press again.' : null}</span>
     </div>
   </section>`;
 }
@@ -228,7 +267,14 @@ function readsItem(holder, item) {
   return !!holder && holder.item.key === item.key && (holder.type === 'tools') === (item.kind === 'tools');
 }
 
-function TimelineItem({ item, onTools, onEvent, active = false, blocked = false }) {
+/**
+ * A message, a group of tool calls, or the divider that names a day. `onFull` (1100 px and
+ * wider) opens a shortened message in place; `full` is what useFullMessages has for it.
+ */
+function TimelineItem({ item, onTools, onEvent, active = false, blocked = false, full = null, onFull = null }) {
+  if (item.day) return html`<div class="timeline-day">${item.day}</div>`;
+  // The day is on the divider. The full date stays one hover away.
+  const time = item.time ? html`<span class="event-time" title=${item.clock === item.time ? null : item.time}>${item.clock}</span>` : null;
   const current = active ? 'true' : null;
   // A busy inspector task keeps the Reader from replacing it.
   const unavailable = blocked ? 'true' : null;
@@ -238,16 +284,32 @@ function TimelineItem({ item, onTools, onEvent, active = false, blocked = false 
       <button type="button" class="tools-group" onClick=${() => onTools(item)} disabled=${!item.request} aria-current=${current} aria-disabled=${unavailable}
         aria-label=${`Show ${n} tool calls${item.time ? ` from ${item.time}` : ''}`}>
         <span class="tools-glyph" aria-hidden="true">⚙</span> tools ×${n}
-        ${item.time ? html`<span class="event-time">${item.time}</span>` : null}
+        ${time}
       </button>
     </div>`;
   }
   return html`<article class=${cx('timeline-item', 'event', `kind-${/^[a-z_]{1,32}$/.test(item.kind || '') ? item.kind : 'other'}`,
     active && 'timeline-item-active')} data-key=${item.key}>
-    <div class="event-meta"><span class="event-kind">${kindLabel(item.kind)}</span>${item.time ? html` <span class="event-time">${item.time}</span>` : null}</div>
-    <${ServerHtml} html=${item.html} class="event-body" />
+    <div class="event-meta"><span class="event-kind">${kindLabel(item.kind)}</span>${time ? html` ${time}` : null}</div>
+    <${ServerHtml} html=${onFull && full?.open ? full.html : item.html} class="event-body" />
+    ${onFull && full?.error ? html`<p class="error-text" role="alert">${full.error}</p>` : null}
+    ${item.truncated && onFull ? html`<button type="button" class="link-button event-expand" aria-busy=${full?.loading ? 'true' : null}
+      aria-disabled=${full?.loading ? 'true' : null} onClick=${() => onFull(item)}>${full?.open ? 'Show less' : 'Show the full message'}</button>` : null}
     ${item.truncated ? html`<button type="button" class="link-button event-read" aria-current=${current}
-      aria-disabled=${unavailable} onClick=${() => onEvent(item)}>Read the full message</button>` : null}
+      aria-disabled=${unavailable} onClick=${() => onEvent(item)}>${onFull ? 'Open in Reader' : 'Read the full message'}</button>` : null}
+  </article>`;
+}
+
+// Enough to recognize a sent message. The record in submission.js keeps all of it.
+const OUTGOING_CHARS = 2000;
+
+/** The user's message until the agent has it: on its way, or queued while the agent works. */
+function OutgoingItem({ message }) {
+  const { text, queued } = message;
+  return html`<article class="timeline-item event kind-prompt outgoing" data-outgoing=${queued ? 'queued' : 'sending'}>
+    <div class="event-meta"><span class="event-kind">You</span> · ${queued ? 'Queued' : 'Sending…'}</div>
+    <p class="outgoing-text">${text.length > OUTGOING_CHARS ? `${text.slice(0, OUTGOING_CHARS)}…` : text}</p>
+    ${queued ? html`<p class="hint" role="status">${STEERED_TEXT}</p>` : null}
   </article>`;
 }
 
@@ -257,9 +319,13 @@ function TimelineItem({ item, onTools, onEvent, active = false, blocked = false 
  * and a "New messages" control appears. More than a screen from the end, a quieter
  * "Latest" control returns there.
  */
-function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null }) {
+function Timeline({ items: events, full = null, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, failed = false, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null, outgoing = NO_ITEMS }) {
   const group = live?.pending_question;
   const permission = live?.pending_permission;
+  // Today's name changes at midnight. An opened or closed message makes a new list too, so
+  // the reading position is corrected after it as after any other change of the items.
+  const today = dayStart(Date.now());
+  const items = useMemo(() => timelineRows(events, today), [events, today, full?.version]);
   const ref = useRef(null);
   const [fresh, setFresh] = useState(false);
   const [answerHidden, setAnswerHidden] = useState(false);
@@ -277,7 +343,11 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
     memory.anchor = null;
     for (const node of el.querySelectorAll('[data-key]')) {
       if (node.offsetTop + node.offsetHeight > top) {
-        memory.anchor = { key: node.getAttribute('data-key'), offset: node.offsetTop - top };
+        // Inside a long message its paragraph is the place: a new width rewraps all of it.
+        const line = el.getBoundingClientRect().top;
+        const block = node.offsetTop < top ? blocksOf(node).findIndex((part) => part.getBoundingClientRect().bottom > line) : -1;
+        memory.anchor = { key: node.getAttribute('data-key'), offset: node.offsetTop - top,
+          block, blockOffset: block < 0 ? 0 : blocksOf(node)[block].getBoundingClientRect().top - line };
         break;
       }
     }
@@ -289,7 +359,10 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
       if (el.scrollHeight - el.scrollTop - el.clientHeight > 1) el.scrollTop = el.scrollHeight;
     } else if (memory.anchor) {
       const node = [...el.querySelectorAll('[data-key]')].find((n) => n.getAttribute('data-key') === memory.anchor.key);
-      const target = node ? Math.max(0, Math.min(el.scrollHeight - el.clientHeight, node.offsetTop - memory.anchor.offset)) : null;
+      const block = node && blocksOf(node)[memory.anchor.block];
+      const place = block ? el.scrollTop + block.getBoundingClientRect().top - el.getBoundingClientRect().top - memory.anchor.blockOffset
+        : node ? node.offsetTop - memory.anchor.offset : null;
+      const target = place === null ? null : Math.max(0, Math.min(el.scrollHeight - el.clientHeight, place));
       if (target !== null && Math.abs(el.scrollTop - target) > 1) el.scrollTop = target;
     }
   }, [memory]);
@@ -301,21 +374,47 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
   }, [items]);
   // The draft mounts the answer card one render after its prompt arrives, so its
   // key, not the prompt's token, tells a pinned timeline that it grew.
-  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}|${!!onRespondInTerminal}|${draft?.key || ''}`, beforeResize);
+  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}|${!!onRespondInTerminal}|${draft?.key || ''}|${outgoing.map((message) => `${message.submission_id}${message.queued}`)}`, beforeResize);
   // Replace the matching tail preview while the provider request owns the form.
   const preview = group?.questions.map(q => [q.header !== q.question && q.header, q.question,
     ...q.options.map(option => '- ' + option.label)].filter(Boolean).join('\n')).join('\n\n');
   const tail = items.at(-1);
   const form = group && draft ? html`<${QuestionForm} key=${draft.key} group=${group} draft=${draft}
     changeDraft=${changeDraft} submit=${submit} stale=${stale || live.question_unavailable} />` : null;
+  const [moves, setMoves] = useState(0);
   const toBottom = () => {
     const el = ref.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
+    setMoves((count) => count + 1);
     memory.atBottom = true;
     setFresh(false);
     setFar(false);
   };
+  // An opened message keeps its start in place, like any item. One that is closed from its
+  // end keeps the end, with the pressed button and what follows. A keyboard can also close
+  // it from the middle: then the button, which has the focus, must not end up above the view.
+  const closed = useRef(null);
+  const endOf = (key) => {
+    const node = ref.current?.querySelector(`.event[data-key="${key}"]`);
+    return node ? { above: node.offsetTop < ref.current.scrollTop, end: node.offsetTop + node.offsetHeight - ref.current.scrollTop } : null;
+  };
+  const toggleFull = (item) => {
+    const was = full.get(item)?.open ? endOf(item.key) : null;
+    closed.current = was?.above ? { key: item.key, end: was.end } : null;
+    full.toggle(item);
+  };
+  useLayoutEffect(() => {
+    const was = closed.current;
+    closed.current = null;
+    const now = was && endOf(was.key);
+    if (!now) return;
+    const el = ref.current;
+    const end = was.end < el.clientHeight + FULL_ROW ? was.end : Math.max(now.end, FULL_ROW);
+    if (now.end === end) return;
+    el.scrollTop += now.end - end;
+    capture(el);
+  }, [items]);
   // Bring the card into view and focus it as a whole: no answer is preselected.
   const toAnswer = () => {
     const el = ref.current;
@@ -323,6 +422,7 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
     if (!card) return;
     const bottom = card.offsetTop + card.offsetHeight + 8 - el.clientHeight;
     el.scrollTop = Math.min(card.offsetTop - 8, bottom);
+    setMoves((count) => count + 1);
     card.focus({ preventScroll: true });
   };
   // Term's Answer in Timeline lands here once this Timeline has mounted.
@@ -361,14 +461,16 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
   return html`<div class="timeline-wrap">
     <div class="timeline-scroll" ref=${ref} onScroll=${measure} id="timeline" aria-live="off">
       ${earlier ? html`<div class="timeline-earlier"><button type="button" class="button" id="timeline-earlier" aria-disabled=${loadingEarlier ? 'true' : null}
-        onClick=${onEarlier}>${loadingEarlier ? 'Loading…' : 'Load earlier'}</button></div>` : null}
-      ${loaded && !items.length && !group && !permission ? html`<p class="empty">No messages in this run yet.</p>` : null}
-      ${!loaded ? html`<p class="empty">Loading timeline…</p>` : null}
+        aria-busy=${loadingEarlier ? 'true' : null} onClick=${onEarlier}>Load earlier</button></div>` : null}
+      ${loaded && !items.length && !group && !permission && !outgoing.length ? html`<p class="empty">No messages in this run yet.</p>` : null}
+      ${loaded ? null : failed ? html`<p class="empty">Could not load this conversation.</p>`
+        : html`<${Loading} class="loading-area" label="Loading timeline…" />`}
       ${items.map((item) => form && item === tail && item.kind === 'question' && item.markdown === preview ? null : html`<${TimelineItem} key=${item.key} item=${item} onTools=${onTools} onEvent=${onEvent}
-        active=${readsItem(activeReader, item)} blocked=${readerBlocked} />`)}
+        active=${readsItem(activeReader, item)} blocked=${readerBlocked} full=${full?.get(item)} onFull=${full && toggleFull} />`)}
+      ${outgoing.map((message) => html`<${OutgoingItem} key=${`outgoing-${message.submission_id}`} message=${message} />`)}
       ${form}
       ${permission && draft ? html`<${PermissionCard} key=${draft.key} permission=${permission.permission}
-        draft=${draft} submit=${submit} stale=${stale || live.question_unavailable} />` : null}
+        draft=${draft} submit=${submit} stale=${stale || live.question_unavailable} moves=${moves} />` : null}
       ${onRespondInTerminal ? html`<div class="timeline-response">
         <button type="button" class="button" onClick=${onRespondInTerminal}>Respond in terminal</button>
       </div>` : null}
@@ -382,12 +484,12 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
   </div>`;
 }
 
-function ReaderBody({ reader, error, loading }) {
+function ReaderBody({ reader, error, loading, kind = null }) {
   if (error) return html`<p class="error-text" role="alert">${error}</p>`;
-  if (loading && !reader) return html`<p class="empty">Loading…</p>`;
+  if (loading && !reader) return html`<${Loading} label="Loading message…" />`;
   if (!reader) return null;
   return html`<div class="reader">
-    <${ServerHtml} html=${reader.html} class="reader-body" />
+    <${ServerHtml} html=${reader.html} class=${cx('reader-body', kind === 'prompt' && 'kind-prompt')} />
   </div>`;
 }
 
@@ -471,7 +573,40 @@ function EventReaderBody({ env, holder, tz }) {
     });
     return () => controller.abort();
   }, [holder]);
-  return html`<${ReaderBody} reader=${holder.result} error=${error} loading=${!holder.result && !error} />`;
+  return html`<${ReaderBody} reader=${holder.result} error=${error} loading=${!holder.result && !error} kind=${holder.item.kind} />`;
+}
+
+/**
+ * Long messages opened in place. The server shortens each message in the timeline; the full
+ * one is read on the first press and kept, by run and revision, for this generation of the
+ * store: a new run or a rebuilt archive starts without any. Leaving the visit aborts a read.
+ */
+function useFullMessages({ env, tz, store, visit, memory }) {
+  const texts = useMemo(() => new Map(), [store, store?.gen]);
+  const latest = useRef(texts);
+  latest.current = texts;
+  const [version, setVersion] = useState(0);
+  const key = ({ request }) => JSON.stringify([request?.run, request?.revision]);
+  function set(item, value) {
+    // The reader of this message stays where it is, also when the timeline was at its end.
+    if (value.html) memory.atBottom = false;
+    texts.set(key(item), value);
+    setVersion((v) => v + 1);
+  }
+  async function toggle(item) {
+    const known = texts.get(key(item));
+    if (known?.loading) return;
+    if (known?.html) {
+      set(item, { ...known, open: !known.open });
+      return;
+    }
+    set(item, { loading: true });
+    const r = await env.api.read(item.request, tz, { signal: visit.signal });
+    if (visit.signal.aborted || latest.current !== texts) return;
+    const text = r.ok && typeof r.data.html === 'string' ? r.data.html : null;
+    set(item, text ? { html: text, open: true } : { error: `Could not load the full message: ${describeError(r.ok ? { kind: 'malformed' } : r)}` });
+  }
+  return { version, toggle, get: (item) => texts.get(key(item)) };
 }
 
 /** Retained tool records, newest page first loaded; older pages on request. */
@@ -504,11 +639,11 @@ function ToolsReaderBody({ env, holder, tz }) {
   }, [reader]);
   const next = reader.nextRequest();
   return html`
-    ${next ? html`<button type="button" class="button" id="reader-more" disabled=${state.loading} onClick=${() => load(next)}>
-      ${state.loading ? 'Loading…' : 'Load older records'}</button>` : null}
+    ${next ? html`<button type="button" class="button" id="reader-more" aria-disabled=${state.loading ? 'true' : null}
+      aria-busy=${state.loading ? 'true' : null} onClick=${() => load(next)}>Load older records</button>` : null}
     <${ToolsPages} pages=${reader.pages} count=${reader.pages.length} />
     ${state.error ? html`<p class="error-text" role="alert">${state.error}</p>` : null}
-    ${state.loading && !reader.pages.length ? html`<p class="empty">Loading…</p>` : null}
+    ${state.loading && !reader.pages.length ? html`<${Loading} label="Loading tool records…" />` : null}
     ${reader.pages.length ? html`<p class="hint">Bounded previews of retained tool records, 30 per page.</p>` : null}`;
 }
 
@@ -555,7 +690,7 @@ function FilePreviewSheet({ env, run, path, line, onClose, opener, fallbackFocus
   }, [lines, line]);
   return html`<${Sheet} id="sheet-file" title=${escapeBidiControls(path) + (line === null ? '' : `:${line}`)} onClose=${onClose} wide=${true}
     opener=${opener} fallbackFocusRef=${fallbackFocusRef}>
-    ${!result ? html`<p class="empty" role="status">Loading file…</p>`
+    ${!result ? html`<${Loading} label="Loading file…" />`
       : typeof text !== 'string' ? html`<p class="error-text" role="alert">${describeError(result.ok ? { kind: 'malformed' } : result)}</p>`
       : text === '' ? html`<p class="empty">This file is empty.</p>`
       : html`${missing ? html`<p class="hint">Line ${line} is past the ${result.data.truncated ? 'part of the file shown here' : 'end of this file'}.</p>` : null}
@@ -607,22 +742,76 @@ const focusedNavigations = new WeakSet();
 
 const TOOLBAR_CONTROL = 'button[data-roving]';
 
-function ForkStrip({ env, kind, busy, tab, onChoose, onRetry, onCancel }) {
+/** `chosen` is the provider a pending fork starts with. */
+function ForkStrip({ env, kind, busy, chosen, tab, onChoose, onRetry, onCancel }) {
   const [choices, retry] = useChoices('fork', (signal) => launchChoices(env, signal), validLaunchChoices);
   const alternatives = choices?.ok ? choices.data.providers.filter((provider) => provider !== kind) : [];
   return html`<div class="action-strip" id="toolbar-fork-strip" role="group" aria-label="Fork to another provider">
-    ${!choices ? html`<span class="action-status" role="status">Loading providers…</span>`
+    ${!choices ? html`<${Loading} class="action-status" label="Loading providers…" />`
       : !choices.ok ? html`<span class="action-status error-text" role="alert">${describeError(choices)}</span>
         <button type="button" class="link-button" id="toolbar-fork-retry" data-roving tabindex=${tab('toolbar-fork-retry')}
           onClick=${() => { onRetry(); retry(); }}>Retry</button>`
       : !alternatives.length ? html`<span class="action-status">No other providers are available.</span>`
       : alternatives.map((provider, index) => html`<button type="button" class="button action-chip" key=${provider}
         id=${`toolbar-fork-choice-${index}`} data-roving tabindex=${tab(`toolbar-fork-choice-${index}`)} data-provider=${provider}
-        aria-disabled=${busy ? 'true' : null} aria-busy=${busy ? 'true' : null}
+        aria-disabled=${busy ? 'true' : null} aria-busy=${busy && chosen === provider ? 'true' : null}
         onClick=${() => { if (!busy) onChoose(provider, choices.data.server_instance); }}>${provider}</button>`)}
     <button type="button" class="button" id="toolbar-fork-cancel" data-roving tabindex=${tab('toolbar-fork-cancel')}
       onClick=${onCancel}>Cancel</button>
   </div>`;
+}
+
+/** The session a row names, or ''. */
+function rowSession(row) {
+  return typeof row?.session === 'string' ? row.session : '';
+}
+
+/** Focus names the session it switches the desktop to. */
+function focusName(row) {
+  return row?.current_session === false && rowSession(row) ? `Focus → ${rowSession(row)}` : 'Focus';
+}
+
+function PeerNote({ session }) {
+  return html`<p class="action-note">${session
+    ? `Move, Dupe, Fork and Close belong to session ${session}.`
+    : 'Move, Dupe, Fork and Close belong to the peer session.'}</p>`;
+}
+
+/**
+ * Holds the toolbar's place while an agent is looked up: the same controls, inert and
+ * hidden from assistive technology. `row` is the agent's list row, or null.
+ */
+function ToolbarPlaceholder({ row, peer }) {
+  const held = (label, cls) => html`<button type="button" class=${cx('button', cls)} disabled>${label}</button>`;
+  return html`<div class="action-bar" aria-hidden="true">
+    <div class="toolbar-placeholder">
+      <div class="action-group">
+        ${held(html`<span class="action-label">${focusName(row)}</span>`, 'action-focus')}${held('Interrupt', 'interrupt-slot')}${held('Send keys')}
+      </div>
+      ${peer ? null : html`<div class="action-group">
+        ${held('Move')}${held('Dupe')}${held(html`Fork <span>▾</span>`)}${held('Close', 'button-danger held-close')}
+      </div>`}
+    </div>
+    ${peer ? html`<${PeerNote} session=${rowSession(row)} />` : null}
+  </div>`;
+}
+
+/** Holds the prompt box's place meanwhile, and says what the page is waiting for. */
+function ComposerPlaceholder({ env, row, desktop }) {
+  const [sendKey] = useSendKey(env);
+  const target = controlTarget(row);
+  // As tall as the box will be with its draft.
+  const draft = target ? env.submissions.get(target).draft : '';
+  return html`<footer class="composer-dock composer-pending">
+    <div class="composer"><div class="composer-row">
+      <button type="button" class="icon-button" disabled aria-hidden="true">☰</button>
+      <div class="composer-grow" data-value=${draft}>
+        <div class="composer-held"><${Loading} label=${`Connecting to ${row?.pane?.trim() ? `[${row.pane}]` : 'the agent'}…`} /></div>
+      </div>
+      <button type="button" class="button button-primary composer-send" disabled aria-hidden="true">Send</button>
+      ${desktop ? html`<span class="composer-send-key" aria-hidden="true"><span>${sendKey}</span><span>sends</span></span>` : null}
+    </div></div>
+  </footer>`;
 }
 
 /**
@@ -632,8 +821,9 @@ function ForkStrip({ env, kind, busy, tab, onChoose, onRetry, onCancel }) {
  * open Fork strip never carries over. An armed Interrupt also ends when focus
  * or a pointer leaves the toolbar. Move, Close and Check launch open sheets
  * below 1100 px and inspector tasks at 1100 px and wider (`tasks`).
+ * `escPending` is an Esc on its way to this agent: Interrupt waits for its reply.
  */
-function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, openTask, tasks, stopRef, hadFocusRef, launch, startLaunch,
+function ActionToolbar({ env, live, target, manage, interrupt, escPending, onTargetGone, openTask, tasks, stopRef, hadFocusRef, launch, startLaunch,
   dismissLaunchError, onKeys, keysShown }) {
   const bar = useRef(null);
   const mounted = useRef(true);
@@ -644,9 +834,7 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, ope
   const focusLock = useRef(false);
   const sendLock = useRef(false);
   const nextFocus = useRef(null);
-  const peer = live.current_session === false;
-  const session = typeof live.session === 'string' && live.session ? live.session : '';
-  const focusLabel = peer && session ? `Focus → ${session}` : 'Focus';
+  const focusLabel = focusName(live);
   const unselectable = live.selectable === false;
   const launching = launch?.phase === 'pending';
 
@@ -709,7 +897,19 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, ope
     }
   }
 
+  // A fast reply does not flash the label.
+  const [escSlow, setEscSlow] = useState(false);
+  useEffect(() => {
+    if (!escPending) return undefined;
+    const timer = setTimeout(() => setEscSlow(true), 150);
+    return () => {
+      clearTimeout(timer);
+      setEscSlow(false);
+    };
+  }, [escPending]);
+
   function arm() {
+    if (escPending || sendLock.current) return;
     focusNext('toolbar-interrupt-cancel');
     setArmed(true);
   }
@@ -828,6 +1028,8 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, ope
   // With a saved launch, Dupe and Fork open the Check-launch recovery task, so a
   // busy task disables them like the other task openers.
   const recoveryBlocked = tasks.column && tasks.busy && !!savedLaunch(env.session);
+  // The pressed button shows a launch's progress. The line that says it is not on
+  // screen, because it would push the view tabs down.
   return html`<div class="action-bar" ref=${bar}>
     <div role="toolbar" aria-label="Agent actions" class="action-toolbar" onKeyDown=${onKeyDown} onFocusIn=${onFocusIn}
       onFocusOut=${onFocusOut} onClickCapture=${onClickCapture}>
@@ -840,7 +1042,9 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, ope
           <button type="button" class="button button-danger" ...${control('toolbar-interrupt-confirm')}
             aria-describedby="toolbar-interrupt-prompt" onClick=${confirmInterrupt}>Send Esc</button>
           <span class="visually-hidden" id="toolbar-interrupt-prompt">Send Esc to the agent? It is sent once and not retried.</span>`
-        : html`<button type="button" class="button interrupt-slot" ...${control('toolbar-interrupt')} onClick=${arm}>Interrupt</button>`}
+        : html`<button type="button" class="button interrupt-slot" ...${control('toolbar-interrupt')}
+            aria-disabled=${escPending ? 'true' : null} aria-busy=${escPending ? 'true' : null}
+            onClick=${arm}>${escPending && escSlow ? 'Sending…' : 'Interrupt'}</button>`}
         <button type="button" class="button" ...${control('toolbar-keys')} aria-controls="detail-inspector"
           aria-expanded=${String(keysShown)} aria-disabled=${tasks.column && tasks.busy ? 'true' : null}
           onClick=${onKeys}>Send keys</button>
@@ -852,20 +1056,19 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, ope
           aria-disabled=${launching || recoveryBlocked ? 'true' : null} aria-busy=${launching && launch.operation === 'dupe' ? 'true' : null}
           onClick=${dupe}>Dupe</button>
         <button type="button" class="button" ...${control('toolbar-fork')} aria-expanded=${String(strip)}
-          aria-controls=${strip ? 'toolbar-fork-strip' : null} aria-disabled=${recoveryBlocked && !strip ? 'true' : null} onClick=${fork}>Fork <span aria-hidden="true">▾</span></button>
-        ${strip ? html`<${ForkStrip} env=${env} kind=${target.kind} busy=${launching} tab=${tab}
+          aria-controls=${strip ? 'toolbar-fork-strip' : null} aria-disabled=${recoveryBlocked && !strip ? 'true' : null}
+          aria-busy=${launching && launch.operation === 'fork' && !strip ? 'true' : null} onClick=${fork}>Fork <span aria-hidden="true">▾</span></button>
+        ${strip ? html`<${ForkStrip} env=${env} kind=${target.kind} busy=${launching} chosen=${launch?.kind} tab=${tab}
           onChoose=${choose} onRetry=${() => focusNext('toolbar-fork')} onCancel=${closeStrip} />` : null}
         <button type="button" class="button button-danger" ...${control('toolbar-close')} ...${opener('close')}
           onClick=${() => openTask({ type: 'close', agent: target })}>Close</button>
       </div>` : null}
     </div>
-    ${manage && launching ? html`<p class="action-status" role="status">${launch.operation === 'fork' ? 'Starting a fork…' : 'Starting a duplicate…'}</p>` : null}
+    ${manage && launching ? html`<p class="visually-hidden" role="status">${launch.operation === 'fork' ? 'Starting a fork…' : 'Starting a duplicate…'}</p>` : null}
     ${manage && launch?.phase === 'error' ? html`<p class="action-status error-text" role="alert">${launch.message}</p>
       ${launch.saved ? html`<button type="button" class="link-button" id="toolbar-check-launch" ...${opener('dupe', 'fork')}
         onClick=${checkLaunch}>Check launch</button>` : null}` : null}
-    ${!manage ? html`<p class="action-note">${session
-      ? `Move, Dupe, Fork and Close belong to session ${session}.`
-      : 'Move, Dupe, Fork and Close belong to the peer session.'}</p>` : null}
+    ${!manage ? html`<${PeerNote} session=${rowSession(live)} />` : null}
   </div>`;
 }
 
@@ -948,6 +1151,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   // A toolbar Dupe or Fork in flight. It lives here, not in the keyed toolbar,
   // so its reply applies under the same conditions as StartSheet's.
   const [inlineLaunch, setInlineLaunch] = useState(null);
+  // The agent an Esc is on its way to. The toolbar can remount before the reply.
+  const [escTarget, setEscTarget] = useState(null);
   const launchLock = useRef(false);
   const launchContext = useRef(null);
   const entry = window.history.state?.yinzIndex;
@@ -986,6 +1191,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const [awaitingStatus, setAwaitingStatus] = useState(null);
   const [questionDraft, setQuestionDraft] = useState(null);
   const now = useNow(1000);
+  const fullMessages = useFullMessages({ env, tz, store, visit, memory });
 
   useLayoutEffect(() => () => {
     visit.abort();
@@ -1066,13 +1272,28 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const listVerified = usesList && (!recoverScoped || list?.dataRequestId > verifyAfter);
   const listRows = listVerified ? list?.data?.agents : null;
   const listRow = Array.isArray(listRows) ? detailListRow(listRows, route.id, list.data.session) : null;
+  // The page starts again once the run is recorded, which takes the prompt box away for a
+  // moment. It waits for a pause in the typing.
+  const editedAt = useRef(-Infinity);
   useEffect(() => {
-    if (!implicit && listRow?.run) env.replaceHash(detailHash({ id: route.id, run: listRow.run, tab: tab || undefined }));
-  }, [implicit, listRow?.run]);
+    if (implicit || !listRow?.run) return undefined;
+    if (document.activeElement?.id === 'composer-input') {
+      const wait = editedAt.current + TYPING_PAUSE_MS - performance.now();
+      if (wait > 0) {
+        const timer = setTimeout(bump, wait);
+        return () => clearTimeout(timer);
+      }
+      focusPromptOnArrival();
+    }
+    env.replaceHash(detailHash({ id: route.id, run: listRow.run, tab: tab || undefined }));
+    return undefined;
+  });
 
   const meta = store ? store.meta : { live: listRow, agent_gone: Array.isArray(listRows) && !listRow };
   const live = route.bind ? meta.live : null;
   liveRow.current = live;
+  // A message about this agent can come after its page, on a phone without any list read.
+  useLayoutEffect(() => { if (live?.ref?.id && live.title) env.named(live.ref.id, live, { fallback: true }); }, [live?.ref?.id, live?.title]);
   const candidate = controlTarget(live);
   const currentRef = candidate?.id === route.id ? candidate : null;
   // A read-only row can still identify its owner by scoped peer selector or local run.
@@ -1111,7 +1332,16 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const lookup = store ? tail : usesList ? list : null;
   const stale = lookup && ['offline', 'retrying', 'error'].includes(lookup.status);
   const scopedRecovery = recoverScoped && (unavailable || (!currentRef && stale));
+  // A bound agent that is neither confirmed nor ruled out keeps a Term placeholder.
+  const pending = route.bind && !actions && !unavailable;
+  // Its first read is on its way, so nothing here may say yet that it is unavailable.
+  const connecting = pending && !stale;
+  // The card just opened already names the agent. Until a read confirms it, its list row
+  // fills the header, for display only: never a target, an action or a request.
+  const listed = pending && Array.isArray(list?.data?.agents) ? detailListRow(list.data.agents, route.id, list.data.session) : null;
+  const shown = live ?? (listed && (listed.run || '') === ((store ? store.run : route.run) || '') ? listed : null);
   const refreshTarget = store ? refreshTail : refreshAgents;
+  const [retrying, retry] = usePressed(refreshTarget);
 
   function onTargetGone() {
     if (scoped) rejectPeer(route.id);
@@ -1274,7 +1504,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     const agent = currentRef;
     const launchScope = actionEntry;
     const action = operation === 'fork' ? 'Fork' : 'Dupe';
-    const record = { operation, agent, scope: launchScope, phase: 'pending', message: '', saved: false };
+    const record = { operation, agent, kind, scope: launchScope, phase: 'pending', message: '', saved: false };
     setInlineLaunch(record);
     let outcome = null;
     try {
@@ -1376,12 +1606,22 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     if (recoverScoped && actions) env.submissions.restoreVerifiedRetry(currentRef);
   }, [recoverScoped, actions, currentRef?.id, currentRef?.kind, currentRef?.session_id]);
 
+  // Text being typed follows the pane to its new conversation. It moves before the
+  // prompt box renders, so the box and its caret never change. Text that is not being
+  // typed waits in the panel: an empty box sends nothing by accident.
+  function followDraft(previous, next) {
+    if (scoped || !previous || !next || document.activeElement?.id !== 'composer-input') return;
+    if (!env.submissions.followDraft(previous, next)) env.submissions.holdNext(previous, next);
+  }
+  if (currentRef && lastRef.current && !sameTarget(lastRef.current, currentRef)) followDraft(lastRef.current, currentRef);
+
   function onRetarget(previousRef) {
     reportRetarget(store.run);
     setRetargetNotice(true);
     memory.atBottom = true;
     memory.anchor = null;
     if (!scoped && previousRef && validTarget(previousRef)) {
+      followDraft(targetOf(previousRef), controlTarget(store.meta.live));
       env.submissions.markIncompatible(targetOf(previousRef), { reason: 'The agent moved to a new run. This prompt was not sent to it.' });
     }
     if (earlierController.current) earlierController.current.abort();
@@ -1429,22 +1669,28 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const activeTab = tab || 'timeline';
   // Until then Timeline holds back its cached items, because Term may replace it.
   const undecided = !tab && !known && !stale && !unavailable;
-  // A bound agent that is neither confirmed nor ruled out keeps a Term placeholder.
-  const pending = route.bind && !actions && !unavailable;
   // The wide center has no Details tab, and Term and Split need a live agent. The
   // URL keeps the requested tab, so the view returns when the conditions do.
   const centerTab = centerView(activeTab, { tier, actions, pending, inspectorOpen: columnOpen, splitRoom });
   const splitReason = tier === 'desktop'
-    ? splitBlocked({ actions, splitRoom, inspectorOpen: !!inspector?.open, tasksBusy }) : null;
+    ? splitBlocked({ actions, connecting, splitRoom, inspectorOpen: !!inspector?.open, tasksBusy }) : null;
   // A fallback that removes the focused pane (Split to Term, Term to Timeline)
   // moves focus to the selected view's tab rather than to <body>.
   const centerPanel = useRef(null);
   const centerHadFocus = !!centerPanel.current?.contains(document.activeElement);
   const centerFocus = useRef({ tab: centerTab, had: false });
   centerFocus.current.had = centerHadFocus;
+  // Set by 'Respond in terminal' until Term has opened.
+  const terminalFocus = useRef(false);
   useLayoutEffect(() => {
     const { tab: previous, had } = centerFocus.current;
     centerFocus.current.tab = centerTab;
+    const terminal = terminalFocus.current && centerTab === 'term' ? centerPanel.current?.querySelector('.xterm-helper-textarea') : null;
+    terminalFocus.current = false;
+    if (terminal) {
+      terminal.focus();
+      return;
+    }
     if (previous === centerTab || !had) return;
     const active = document.activeElement;
     if (active && active !== document.body) return;
@@ -1470,9 +1716,14 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     const navigate = implicit ? env.pushHash : env.replaceHash;
     const push = implicit ? { from: actionScope.current.entry, to: undefined } : null;
     tabPush.current = push;
+    terminalFocus.current = false;
     navigate(detailHash({ id: route.id, run: store ? store.run : route.run, tab: next, bind: route.bind }));
     if (push) push.to = window.history.state?.yinzIndex;
   }
+
+  // Writing to a previewed agent opens it: its page then stays when the list changes.
+  const claim = implicit
+    ? () => env.replaceHash(detailHash({ id: route.id, run: store ? store.run : route.run, tab: tab || undefined, bind: route.bind })) : null;
 
   function captureNavigation() {
     const entry = window.history.state?.yinzIndex;
@@ -1626,7 +1877,12 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
 
   async function interrupt() {
     if (!actions) return;
-    const r = await env.api.post('/api/agent/keys', { agent: currentRef, keys: ['esc'] });
+    const agent = currentRef;
+    setEscTarget(agent);
+    env.interrupted(agent.id);
+    const r = await env.api.post('/api/agent/keys', { agent, keys: ['esc'] }).finally(() => {
+      if (mounted.current) setEscTarget((value) => value === agent ? null : value);
+    });
     if (r.status === 409 || r.data?.response?.outcome === 'target_changed') {
       env.toast('The agent changed or disappeared. Esc was not sent.', FAILED);
       onTargetGone();
@@ -1637,11 +1893,23 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   // A new array only after a store change: the one-second age re-render must not rerun
   // the timeline's anchoring effect.
   const items = useMemo(() => (store ? store.items() : []), [store, version]);
+  // The end of the conversation as this page read it. A prompt after it means that the
+  // agent took up what was queued by then.
+  const lastPrompt = useMemo(() => items.reduce((last, item) => item.kind === 'prompt' ? Math.max(last, item.revision) : last, 0), [items]);
+  const seen = () => ({ run: store?.run ?? null, prompt: lastPrompt });
+  const queued = scope ? env.submissions.queued(scope.target) : NO_ITEMS;
+  // A first read after the confirmation tells a finished agent from one still shown as idle.
+  const settled = !stale && live?.state === 'idle' && awaitingStatus?.scope !== scope;
+  const stillQueued = (message) => !settled && message.seen?.run === (store?.run ?? null) && message.seen.prompt >= lastPrompt;
+  useEffect(() => { if (!queued.every(stillQueued)) env.submissions.settleQueued(scope.target, stillQueued); });
+  const outgoing = queued.filter(stillQueued).map((message) => ({ ...message, queued: true }));
+  const pendingSend = scope && env.submissions.get(scope.target).pending;
+  if (pendingSend?.state === 'sending') outgoing.push(pendingSend);
   const waitingForAgent = actions && ((scope !== null && sending === scope)
     || (!stale && (live.state === 'busy' || awaitingStatus?.scope === scope)));
-  const name = live && live.title ? String(live.title) : store && store.meta.header && store.meta.header.name ? String(store.meta.header.name)
+  const name = shown && shown.title ? String(shown.title) : store && store.meta.header && store.meta.header.name ? String(store.meta.header.name)
     : scoped ? 'Peer agent' : route.id;
-  const title = paneTitle(live, name);
+  const title = paneTitle(shown, name);
   useEffect(() => {
     // The desktop window keeps its attention count while an agent is open.
     const count = tier === 'desktop' && waiting > 0 ? `(${waiting}) ` : '';
@@ -1658,29 +1926,37 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
 
   const preview = sheet?.type === 'file' && sheet.entry === entry ? sheet : null;
   const reader = preview ? preview.returnTo : sheet;
-  const usageEnabled = !!live && route.bind;
+  const usageShown = route.bind && (!!live || connecting);
   const usageColumn = () => html`<${UsageColumn} display=${usage && usage.data && usage.data.display}
+    loading=${connecting || (route.bind && !!live && !usage?.data && !usage?.error)}
     stale=${!!usage && ['retrying', 'offline', 'error'].includes(usage.status)}
     error=${usage && !usage.data && usage.error ? describeError(usage.error) : null} />`;
   const headerHtml = store && store.meta.header_html;
   const headerMarkup = () => html`<${headerKey ? LiveHeaderHtml : ServerHtml} key=${headerKey}
     html=${headerHtml} class="header-html" id="detail-header-html" />`;
   const noRecordedRun = !store && Array.isArray(listRows) && !listRow?.run;
+  // Until the first answer, an empty card says it is loading, or that the read failed.
+  const unread = store ? !store.confirmed : pending;
+  const [followingLatest, latest] = usePressed(followLatest);
   const runDetails = () => html`
-    ${store && store.meta.details_html ? html`<${ServerHtml} html=${store.meta.details_html} class="details-html" id="details" />` : html`<p class="empty">No details yet.</p>`}
+    ${store && store.meta.details_html ? html`<${ServerHtml} html=${store.meta.details_html} class="details-html" id="details" />`
+      : unread && !stale ? html`<${Loading} label="Loading run details…" />`
+      : html`<p class="empty">${unread ? 'Could not load the run details.' : 'No details yet.'}</p>`}
     <div class="details-nav">
       ${store && store.lineageRequest('previous') ? html`<button type="button" class="button" id="details-previous" onClick=${() => openLineage('previous')}>Previous run</button>` : null}
       ${store && store.lineageRequest('origin') ? html`<button type="button" class="button" id="details-origin" onClick=${() => openLineage('origin')}>Original run</button>` : null}
-      ${store ? html`<button type="button" class="button" id="details-latest" onClick=${followLatest}>Latest</button>` : null}
+      ${store?.confirmed ? html`<button type="button" class="button" id="details-latest" aria-busy=${followingLatest ? 'true' : null}
+        onClick=${latest}>Latest</button>` : null}
     </div>`;
   const infoTab = () => html`<div class="inspector-info">
-    ${usageEnabled ? html`<section class="inspector-card inspector-usage" aria-labelledby="inspector-usage-heading">
+    ${usageShown ? html`<section class="inspector-card inspector-usage" aria-labelledby="inspector-usage-heading">
       <h2 class="inspector-heading" id="inspector-usage-heading">Usage</h2>
       ${usageColumn()}
     </section>` : null}
-    ${headerHtml || noRecordedRun ? html`<section class="inspector-card inspector-agent" aria-labelledby="inspector-agent-heading">
+    ${headerHtml || noRecordedRun || connecting ? html`<section class="inspector-card inspector-agent" aria-labelledby="inspector-agent-heading">
       <h2 class="inspector-heading" id="inspector-agent-heading">Agent information</h2>
-      ${headerHtml ? headerMarkup() : html`<p class="information-empty">No recorded run.</p>`}
+      ${headerHtml ? headerMarkup() : noRecordedRun ? html`<p class="information-empty">No recorded run.</p>`
+        : html`<${Loading} label="Loading agent information…" />`}
     </section>` : null}
     <section class="inspector-card inspector-run" aria-labelledby="inspector-run-heading">
       <h2 class="inspector-heading" id="inspector-run-heading">Run details</h2>
@@ -1721,7 +1997,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const tabsShown = !!inspector?.open && !columnTask && !inspector.suspended;
   const keysShown = tabsShown && inspectorTab === 'keys';
   const promptsShown = tabsShown && inspectorTab === 'prompts';
-  const unavailableReason = 'Actions are disabled while the agent is unavailable.';
+  const unavailableReason = connecting ? CONNECTING_REASON : 'Actions are disabled while the agent is unavailable.';
   const promptable = actions && live?.can_prompt === true;
   const inspectorPrompts = inspector ? {
     shown: promptsShown,
@@ -1737,11 +2013,12 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   } : null;
   function pickPrompt(text) {
     appendPrompt(env, currentRef, text);
+    claim?.();
     document.getElementById('composer-input')?.focus();
   }
   const sheetNote = (text) => html`<p class="empty inspector-note">${text}</p>`;
   const readerTab = () => phoneReader ? sheetNote('This item is open in the reader sheet.')
-    : !inspectorReader ? sheetNote('Choose “Read the full message” or a ⚙ tools group in the timeline to read it here, beside the conversation.')
+    : !inspectorReader ? sheetNote(`Choose “${tier === 'desktop' ? 'Open in Reader' : 'Read the full message'}” or a ⚙ tools group in the timeline to read it here, beside the conversation.`)
     : html`<section class="inspector-reader" aria-labelledby="inspector-reader-heading">
       <div class="inspector-reader-head">
         <h2 class="inspector-heading" id="inspector-reader-heading">${readerTitle(inspectorReader)}</h2>
@@ -1755,6 +2032,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       onTargetGone=${onTargetGone} modes=${true} disabled=${!actions} reason=${actions ? null : unavailableReason} />`;
   const promptsTab = () => promptsSheet ? sheetNote('Past prompts are open in a sheet.')
     : promptable ? html`<${PromptsPicker} env=${env} onPick=${pickPrompt} />`
+    : connecting ? html`<${Loading} label="Loading past prompts…" />`
     : html`<p class="composer-reason" id="prompts-unavailable">${!actions ? unavailableReason
       : (typeof live?.prompt_unavailable === 'string' && live.prompt_unavailable) || 'Prompting is unavailable for this agent.'}</p>`;
   const inspectorTabs = [
@@ -1788,7 +2066,11 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   function respondInTerminal() {
     const terminal = centerTab === 'split' ? centerPanel.current?.querySelector('.xterm-helper-textarea') : null;
     if (terminal) terminal.focus();
-    else setTab('term');
+    else {
+      setTab('term');
+      // A focus would open the on-screen keyboard over a phone's terminal.
+      terminalFocus.current = tier === 'desktop';
+    }
   }
   // The web answer controls are in Timeline, so Term points to them.
   const answerFocus = useRef(false);
@@ -1808,13 +2090,19 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     setTab('timeline');
   }
   const rejectionOf = (task) => taskRejection?.task === task ? taskRejection : null;
-  const taskTitle = (task) => {
+  const nameTask = (task) => {
     if (task.type === 'move') return 'Move agent';
     if (task.type === 'close') return 'Close agent?';
     const rejected = rejectionOf(task)?.submission;
     const own = !rejected || (rejected.operation === task.type && sameTarget(rejected.body.agent, task.agent));
     if (savedLaunch(env.session) || !own) return 'Start agent';
     return task.type === 'fork' ? 'Fork agent' : 'Dupe agent';
+  };
+  // A launch is saved before its reply. The title does not call it another task meanwhile.
+  const namedTask = useRef({ task: null, title: '' });
+  const taskTitle = (task) => {
+    if (!taskLock.busy || namedTask.current.task !== task) namedTask.current = { task, title: nameTask(task) };
+    return namedTask.current.title;
   };
   const manageSheet = (host) => {
     const task = host === 'panel' ? columnTask : taskValid && !column ? manageTask : null;
@@ -1861,7 +2149,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
           aria-label=${sectionReturn ? `Back to ${sectionReturn.label}` : 'Back'} title=${sectionReturn ? `Back to ${sectionReturn.label}` : null} onClick=${back}>‹</button>`}
         <div class="header-main">
           <h1 class="header-title" title=${title}>${title}</h1>
-          ${live ? html`<${StateBadge} row=${live} />` : null}
+          ${shown ? html`<${StateBadge} row=${shown} />` : null}
         </div>
         ${inspector ? html`<${InspectorToggle} open=${inspector.open} disabled=${tasksBusy} onToggle=${toggleInspector} />
           ${columnOpen ? html`<${InspectorSkip} />` : null}`
@@ -1874,11 +2162,12 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
           ref=${overflowButton} onClick=${() => setSheet({ type: 'overflow' })}>⋯</button>` : null}
       </div>
       ${toolbarKey !== null ? html`<${ActionToolbar} key=${toolbarKey} env=${env} live=${live} target=${currentRef} manage=${manage}
-        interrupt=${interrupt} onTargetGone=${onTargetGone} openTask=${openTask}
+        interrupt=${interrupt} escPending=${!!escTarget && sameTarget(escTarget, currentRef)} onTargetGone=${onTargetGone} openTask=${openTask}
         tasks=${{ column, active: columnTask?.type ?? null, busy: tasksBusy }}
         stopRef=${toolbarStop} hadFocusRef=${toolbarHadFocus}
         launch=${inlineLaunch && sameTarget(inlineLaunch.agent, currentRef) ? inlineLaunch : null} startLaunch=${startInlineLaunch}
-        dismissLaunchError=${dismissLaunchError} onKeys=${() => openInspectorTab('keys')} keysShown=${keysShown} />` : null}
+        dismissLaunchError=${dismissLaunchError} onKeys=${() => openInspectorTab('keys')} keysShown=${keysShown} />`
+        : wide && connecting ? html`<${ToolbarPlaceholder} row=${shown} peer=${scoped} />` : null}
       ${inspector ? null : html`<section id="detail-information" class="detail-information" aria-label="Agent information" tabindex="0" hidden=${!informationOpen}>
         <div class="information-body">
           ${headerHtml ? headerMarkup()
@@ -1886,7 +2175,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
           ${usageColumn()}
         </div>
       </section>`}
-      <div class="segmented" role="tablist" aria-label="Agent views">
+      <div class=${cx('segmented', connecting && 'segmented-connecting')} role="tablist" aria-label="Agent views">
         ${centerTabs.map((t) => html`<button type="button" role="tab" id=${`tab-${t}`} aria-controls=${`panel-${t}`}
           aria-selected=${centerTab === t ? 'true' : 'false'} class=${cx('segment', centerTab === t && 'segment-active')}
           disabled=${t === 'term' && !actions}
@@ -1909,8 +2198,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
         actions=${html`<button type="button" class="link-button" onClick=${() => setRetargetNotice(false)}>Dismiss</button>`}>
         The agent moved to a new run; the timeline was reset.<//>` : null}
       ${stale ? html`<${Banner} id="banner-offline" tone="warn"
-        actions=${html`<button type="button" class="link-button" onClick=${refreshTarget}>Retry</button>`}>${freshnessText(lookup, now)}<//>` : null}
-      ${usesList && !listRow ? html`<${Banner} id="banner-no-run" tone="info">${listRows ? 'This agent is not running.' : 'Looking for this agent…'}<//>` : null}
+        actions=${html`<button type="button" class="link-button" aria-busy=${retrying ? 'true' : null} onClick=${retry}>Retry</button>`}>${freshnessText(lookup, now, !!store?.loaded)}<//>` : null}
+      ${usesList && !listRow && !(wide && connecting) ? html`<${Banner} id="banner-no-run" tone="info">${listRows ? 'This agent is not running.' : 'Looking for this agent…'}<//>` : null}
     </div>
     ${answerable ? html`<div class="answer-bar" id="answer-bar">
       <span class="answer-bar-text" role="status">${answerText}</span>
@@ -1919,16 +2208,17 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     <div class=${cx('detail-body', stale && 'is-stale')}>
       <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`}
         class=${cx('panel', centerTab === 'split' && 'panel-split')} ref=${centerPanel}>
-        ${centerTab === 'timeline' || centerTab === 'split' ? html`<${Timeline} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (!store || store.loaded || store.confirmed)} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
+        ${centerTab === 'timeline' || centerTab === 'split' ? html`<${Timeline} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (store ? store.loaded || store.confirmed : !pending)} failed=${stale} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
           earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
           onRespondInTerminal=${needsTerminal ? respondInTerminal : null}
-          onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)}
+          onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)} full=${tier === 'desktop' ? fullMessages : null}
           activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked}
-          answerFocus=${answerFocus} />` : null}
+          answerFocus=${answerFocus} outgoing=${outgoing} />` : null}
         ${termShown ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
-          target=${currentRef} onTargetGone=${onTargetGone} onAllKeys=${inspector ? () => openInspectorTab('keys') : null}
+          target=${currentRef} resumed=${!!document.activeElement?.matches('.xterm-helper-textarea')} onTargetGone=${onTargetGone} desktop=${tier === 'desktop'} onAllKeys=${inspector ? () => openInspectorTab('keys') : null}
           allKeysShown=${keysShown} allKeysBlocked=${tabsBlocked} />`
-          : html`<p class="empty" id="term-pending" role="status">Looking for the live agent…</p>`) : null}
+          : stale ? html`<p class="empty" id="term-pending">Could not load this agent.</p>`
+            : html`<${Loading} class="loading-area" id="term-pending" label="Looking for the live agent…" />`) : null}
         ${centerTab === 'details' ? html`<div class="details-panel">${runDetails()}</div>` : null}
       </div>
     </div>
@@ -1940,9 +2230,9 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       ${!scoped ? html`<${StaleSubmissions} env=${env} agentId=${route.id} current=${currentRef} canPrompt=${actions && !!live.can_prompt} />` : null}
       <${Composer} env=${env} live=${live} target=${currentRef} enabled=${actions}
         onTargetChanged=${(state) => state === 'incompatible' ? onTargetGone() : refreshTarget()}
-        onSend=${toLatest} desktop=${tier === 'desktop'} inspectorPrompts=${inspectorPrompts} onPromptsSheet=${setPromptsSheet} />
-    </footer>` : null}
-    ${((route.bind && !scoped && !live) || scopedRecovery) ? html`<${StaleSubmissions} env=${env}
+        onEdit=${() => { editedAt.current = performance.now(); claim?.(); }} onSend=${() => { claim?.(); toLatest(); }} seen=${seen} showsQueued=${centerTab === 'timeline' || centerTab === 'split'} desktop=${tier === 'desktop'} inspectorPrompts=${inspectorPrompts} onPromptsSheet=${setPromptsSheet} />
+    </footer>` : wide && connecting ? html`<${ComposerPlaceholder} env=${env} row=${shown} desktop=${tier === 'desktop'} />` : null}
+    ${((route.bind && !scoped && !live && !connecting) || scopedRecovery) ? html`<${StaleSubmissions} env=${env}
       agentId=${route.id} scoped=${recoverScoped} dock=${true} />` : null}
     ${actions && sheet?.type === 'overflow' ? html`<${OverflowSheet} env=${env} live=${live} target=${currentRef} onClose=${() => setSheet(null)}
       fallbackFocusRef=${sheetFallback}

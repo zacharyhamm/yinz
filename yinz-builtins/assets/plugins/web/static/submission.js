@@ -6,9 +6,13 @@
 //   sessionStorage and read back BEFORE any prompt fetch. If that fails, Send is
 //   blocked and the draft stays in memory for copying.
 // - A pending submission is immutable; edits change only the separate draft.
+// - Sending moves the text out of the draft in the write that records the attempt,
+//   so the next words typed are a message of their own. An attempt that was not
+//   delivered returns its text to a blank draft. Text typed meanwhile is never
+//   joined to it: a refused text is then kept beside the failure instead.
 // - Only native outcomes "submitted" (prompt hook), "steered" (text and Enter
 //   delivered to a working agent) or "command_sent" (command delivery) for the
-//   matching target and id clear the attempt and unchanged draft.
+//   matching target and id clear the attempt.
 //   HTTP 2xx, `acknowledged` and
 //   `prompt_delivery: "started"` are never success.
 // - Uncertain outcomes keep the exact identity, text and id with an explicit
@@ -16,6 +20,8 @@
 //   automatically, including after login, reload or re-entry.
 // - Target changes never redirect an attempt: the original record is disabled
 //   and only an explicit user decision starts a draft for the replacement.
+//   Text that was never sent follows the pane to its new conversation while the
+//   user is typing it (`followDraft`), and its first send is held.
 // - A refusal caused by an earlier unconfirmed submission names it; only an
 //   explicit "Discard unconfirmed submission" asks native to release that claim.
 //   Discarding never sends terminal input or resends the prompt.
@@ -26,6 +32,7 @@ export const UNKNOWN_TEXT = 'Outcome unknown — check the timeline';
 export const STEERED_TEXT = 'Sent. The agent will pick it up at its next opportunity.';
 export const MAX_PROMPT_BYTES = 32768;
 export const DISCARDED_TEXT = 'Discarded the unconfirmed submission. Send again when ready.';
+export const MOVED_TEXT = 'This agent started a new conversation.';
 const DELIVERED = new Set(['submitted', 'steered', 'command_sent']);
 const RECORD_VERSION = 1;
 const HTTP_TARGET_CHANGED = 'The agent changed or disappeared. This prompt was not sent to any replacement.';
@@ -78,14 +85,36 @@ export function promptProblem(text) {
   return null;
 }
 
+/** `moved` marks a draft that followed the pane to a conversation it was not written for. */
 function emptyRecord(target) {
-  return { v: RECORD_VERSION, target: targetOf(target), draft: '', pending: null, lastFailure: null, incompatible: null, adopted: null };
+  return { v: RECORD_VERSION, target: targetOf(target), draft: '', moved: false, pending: null, lastFailure: null, incompatible: null, adopted: null };
+}
+
+/** The draft once an undelivered attempt comes back: only a blank one takes the text. */
+function returned(text, draft) {
+  return draft.trim() ? draft : text;
+}
+
+/** Texts on their own lines, oldest first, without blanks and repeats. */
+function joined(...texts) {
+  return texts.filter((text, i) => text && text.trim() && texts.indexOf(text) === i).join('\n');
+}
+
+/** A failure that still holds a text outlives a later attempt; its named claim does not. */
+function keptFailure(failure) {
+  return failure?.text ? { ...failure, unconfirmed: null } : null;
+}
+
+/** Everything the user wrote for this record, in the order they wrote it. */
+export function savedText(rec) {
+  return joined(rec.lastFailure?.text, rec.pending?.text, rec.draft);
 }
 
 function normalize(raw, target) {
   if (!raw || typeof raw !== 'object' || raw.v !== RECORD_VERSION || !sameTarget(raw.target, target)) return null;
   const rec = emptyRecord(target);
   rec.draft = typeof raw.draft === 'string' ? raw.draft : '';
+  rec.moved = raw.moved === true && rec.draft.trim() !== '';
   const p = raw.pending;
   if (p && typeof p === 'object' && typeof p.submission_id === 'string' && typeof p.text === 'string') {
     rec.pending = {
@@ -97,7 +126,10 @@ function normalize(raw, target) {
       created_ms: Number.isFinite(p.created_ms) ? p.created_ms : null,
       message: typeof p.message === 'string' ? p.message : null,
     };
-    if (p.state === 'sending') rec.pending.message = 'The page reloaded before the outcome arrived.';
+    if (p.state === 'sending') {
+      rec.pending.message = 'The page reloaded before the outcome arrived.';
+      rec.draft = returned(p.text, rec.draft);
+    }
   }
   if (raw.lastFailure && typeof raw.lastFailure === 'object') {
     rec.lastFailure = {
@@ -105,6 +137,7 @@ function normalize(raw, target) {
       submission_id: raw.lastFailure.submission_id ?? null,
       unconfirmed: submissionId(raw.lastFailure.unconfirmed),
       notice: raw.lastFailure.notice === true,
+      text: typeof raw.lastFailure.text === 'string' ? raw.lastFailure.text : '',
     };
   }
   if (raw.incompatible && typeof raw.incompatible === 'object') {
@@ -184,10 +217,33 @@ export function recordView(rec) {
   return { state: 'idle' };
 }
 
+/** What a record holds, whatever its conversation: a draft was never sent, so it did not fail. */
+function summarize(rec) {
+  if (rec.pending) return rec.pending.state === 'sending' && !rec.incompatible ? 'sending' : 'unsent';
+  if (rec.lastFailure && (!rec.lastFailure.notice || rec.lastFailure.text)) return 'unsent';
+  return rec.draft.trim() ? 'draft' : null;
+}
+
+/**
+ * What to tell the user about a prompt to an agent that is not on screen, whose name is
+ * `name`: { text, failed }, or null when there is nothing to say.
+ */
+export function outcomeNotice(classification, name) {
+  const { state, message } = classification ?? {};
+  if (state === 'steered') return { text: `${name}: ${STEERED_TEXT}`, failed: false };
+  if (state === 'unknown') return { text: `${name}: ${message}`, failed: true };
+  if (state !== 'failed' && state !== 'incompatible') return null;
+  return { text: `${name}: not sent. ${message.replace(/^Not sent: /, '')}`, failed: true };
+}
+
 export function createSubmissions({ storage, api, uuid = () => globalThis.crypto.randomUUID(), now = () => Date.now() }) {
   const memory = new Map();
   const listeners = new Set();
   const persistErrors = new Map();
+  // The last text this page sent to each target, unless it was refused.
+  const lastSent = new Map();
+  // Messages delivered to a working agent that has not taken them up, for display only.
+  const queued = new Map();
   const emit = (target, classification) => {
     for (const l of listeners) l(target, classification);
   };
@@ -229,37 +285,47 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
     return next;
   }
 
-  async function dispatch(target, attempt, retry = false) {
+  async function dispatch(target, attempt, { retry = false, seen = null } = {}) {
     const { submission_id: id, text } = attempt;
+    const key = targetKey(target);
+    lastSent.set(key, text);
     const result = await api.post('/api/agent/prompt', { agent: targetOf(target), submission_id: id, text });
     const current = load(target);
     // Discarded, retried or replaced meanwhile: a late reply cannot touch another attempt.
     if (!current.pending || current.pending.submission_id !== id) return { record: current, result, stale: true };
-    // A snapshot miss on this retry does not resolve the earlier attempt.
+    // A snapshot miss on this retry does not resolve the earlier attempt, and neither
+    // does a retry that was refused on its way to native.
     const c = retry && isScopedPeer(target.id) && result?.kind === 'http' &&
       result.status === 409 && result.code === 'target_changed'
       ? { state: 'unknown', message: UNKNOWN_TEXT, verificationLost: true }
-      : classifyPromptResult(result, id);
+      : retry && result?.kind === 'http' && DEFINITE_HTTP.has(result.status)
+        ? { state: 'unknown', message: `${UNKNOWN_TEXT}. The retry was not sent: ${describeError(result)}` }
+        : classifyPromptResult(result, id);
+    if (c.state === 'failed') lastSent.delete(key);
+    if (c.state === 'steered') queued.set(key, [...(queued.get(key) ?? []), { submission_id: id, text, seen }]);
     const record = update(target, (rec) => {
       if (DELIVERED.has(c.state)) {
         rec.pending = null;
-        rec.lastFailure = null;
-        if (rec.draft === text) rec.draft = '';
-        if (!rec.draft.trim()) {
+        rec.lastFailure = keptFailure(rec.lastFailure);
+        if (!rec.draft.trim() && !rec.lastFailure) {
           rec.incompatible = null;
           rec.adopted = null;
         }
         return rec;
       }
+      const draft = returned(text, rec.draft);
       if (c.state === 'failed') {
         rec.pending = null;
-        rec.lastFailure = { message: c.message, submission_id: id, unconfirmed: c.unconfirmed ?? null, notice: false };
+        rec.lastFailure = { message: c.message, submission_id: id, unconfirmed: c.unconfirmed ?? null, notice: false,
+          text: joined(rec.lastFailure?.text, draft === text ? '' : text) };
+        rec.draft = draft;
         return rec;
       }
+      rec.draft = draft;
       rec.pending = { ...rec.pending, state: 'unknown', message: c.message };
       if (c.state === 'incompatible') rec.incompatible = { reason: c.message, replacement: rec.incompatible?.replacement ?? null };
       return rec;
-    }, current.incompatible ? undefined : c);
+    }, current.incompatible && DELIVERED.has(c.state) ? undefined : c);
     return { record, result, classification: c };
   }
 
@@ -274,11 +340,24 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
     view(target) {
       return recordView(load(target));
     },
+    /**
+     * What the Agents list marks for this agent: 'unsent' when a prompt was not sent or
+     * its outcome is not known, 'sending', 'draft', or null. Records of earlier
+     * conversations in the pane count until they are discarded or copied, because the
+     * agent's page shows them. A peer's page does not.
+     */
+    summary(target) {
+      const found = [load(target), ...(isScopedPeer(target.id) ? [] : this.staleRecords(target.id, target).filter((rec) => !rec.adopted))]
+        .map(summarize);
+      return ['unsent', 'sending', 'draft'].find((state) => found.includes(state)) ?? null;
+    },
     persistenceProblem(target) {
       return persistErrors.get(targetKey(target)) || null;
     },
     setDraft(target, text) {
-      const rec = update(target, (r) => ({ ...r, draft: String(text) }));
+      const draft = String(text);
+      // Emptying the box ends the hold. A sentence that goes on with a space does not.
+      const rec = update(target, (r) => ({ ...r, draft, moved: r.moved && (draft.trim() !== '' || !r.draft.trim()) }));
       return { ok: !persistErrors.has(targetKey(target)), record: rec };
     },
     /** Why Send is unavailable, or null. */
@@ -287,15 +366,20 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
       if (!canPrompt) return reason || 'Prompting is unavailable for this agent.';
       const rec = load(target);
       if (rec.incompatible) return 'This draft belongs to a previous agent identity.';
-      if (rec.pending) return rec.pending.state === 'sending' ? 'Sending…' : 'Resolve the previous submission first.';
+      if (rec.pending) return rec.pending.state === 'sending' ? 'Sending…' : 'Retry or discard the previous message first.';
       return promptProblem(rec.draft);
     },
-    async send(target, opts = {}) {
+    /**
+     * Send the draft. A `moved` draft is held until the user has been asked and sends
+     * again (`confirmed`). `seen` is what the caller's timeline showed (see `queued`).
+     */
+    async send(target, { confirmed = false, seen = null, ...opts } = {}) {
       const problem = this.sendProblem(target, opts);
       if (problem) return { ok: false, reason: problem };
       const before = load(target);
+      if (before.moved && !confirmed) return { ok: false, held: true, reason: MOVED_TEXT };
       const attempt = { submission_id: uuid(), text: before.draft, state: 'sending', attempts: 1, created_ms: now(), message: null };
-      const rec = { ...before, pending: attempt, lastFailure: null };
+      const rec = { ...before, draft: '', moved: false, pending: attempt, lastFailure: keptFailure(before.lastFailure) };
       if (!write(rec)) {
         // Never send without a durable safety record; keep the draft visible.
         memory.set(targetKey(target), before);
@@ -303,17 +387,18 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
         return { ok: false, reason: 'This browser could not save the prompt safety record, so sending is blocked. Copy your draft.', persistence: true };
       }
       emit(target);
-      const out = await dispatch(target, attempt);
+      const out = await dispatch(target, attempt, { seen });
       return { ok: true, ...out };
     },
     /** Explicit retry of an uncertain attempt: same id, same frozen text, same target. */
-    async retry(target) {
+    async retry(target, { seen = null } = {}) {
       const rec = load(target);
       if (!rec.pending || rec.pending.state !== 'unknown' || rec.incompatible) return { ok: false, reason: 'Nothing to retry.' };
       const attempt = { ...rec.pending, state: 'sending', attempts: rec.pending.attempts + 1, message: null };
-      write({ ...rec, pending: attempt }); // the id is already durable; a failed state write is harmless
+      // The id is already durable; a failed state write is harmless.
+      write({ ...rec, draft: rec.draft === attempt.text ? '' : rec.draft, pending: attempt });
       emit(target);
-      const out = await dispatch(target, attempt, true);
+      const out = await dispatch(target, attempt, { retry: true, seen });
       return { ok: true, ...out };
     },
     /** Called only after Detail verifies the exact live ref. */
@@ -326,33 +411,48 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
       }
     },
     /**
-     * Drop the attempt. The editable draft stays for the current identity; a record
-     * for a replaced identity cannot be sent anywhere, so it is removed entirely.
+     * Drop the attempt. The editable draft stays for the current identity, and takes
+     * back an attempt still on its way if it is blank. A record for a replaced identity
+     * cannot be sent anywhere, so it is removed, except for other text in the prompt box,
+     * which the panel that offers this does not show.
      */
     discard(target) {
-      return update(target, (r) => ({ ...r, draft: r.incompatible ? '' : r.draft, pending: null, lastFailure: null, incompatible: null, adopted: null }));
+      return update(target, (r) => r.incompatible ? { ...emptyRecord(target), draft: r.draft === r.pending?.text ? '' : r.draft } : {
+        ...r,
+        draft: r.pending?.state === 'sending' ? returned(r.pending.text, r.draft) : r.draft,
+        pending: null,
+        lastFailure: keptFailure(r.lastFailure),
+        adopted: null,
+      });
     },
+    /** Drop a record shown while its agent is unavailable, with every text it shows. */
+    discardSaved(target) {
+      return update(target, () => emptyRecord(target));
+    },
+    /** As above for one text of a scoped peer: 'draft', 'attempt', 'shared' (both are one text) or 'refused'. */
     discardUnavailable(target, field) {
       const rec = load(target);
+      if (field === 'refused') return update(target, (r) => ({ ...r, lastFailure: null }));
       if (field === 'draft') {
         if (rec.pending?.text === rec.draft) return rec;
-        return update(target, (r) => r.pending ? { ...r, draft: '' } : emptyRecord(target));
+        return update(target, (r) => r.pending || r.lastFailure?.text ? { ...r, draft: '', moved: false } : emptyRecord(target));
       }
       if (!rec.pending || rec.pending.state === 'sending') return rec;
       if (field === 'shared' && rec.pending.text !== rec.draft) return rec;
-      return update(target, (r) => field === 'shared' || !r.draft
+      return update(target, (r) => (field === 'shared' || !r.draft) && !r.lastFailure?.text
         ? emptyRecord(target)
-        : { ...r, pending: null, lastFailure: null });
+        : { ...r, draft: field === 'shared' ? '' : r.draft, pending: null, lastFailure: keptFailure(r.lastFailure) });
     },
     /**
      * Explicit user decision after a retarget left this identity's record disabled:
-     * keep the text as a fresh draft (a later Send generates a new id).
+     * keep every text as a fresh draft (a later Send generates a new id).
      */
     reopen(target) {
       return update(target, (r) => ({
         ...r,
-        draft: r.draft.trim() ? r.draft : r.pending ? r.pending.text : r.draft,
+        draft: savedText(r),
         pending: null,
+        lastFailure: null,
         incompatible: null,
         adopted: null,
       }));
@@ -370,16 +470,64 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
       const current = load(target);
       if (current.lastFailure?.unconfirmed !== id || current.pending || current.incompatible) return { ok: true, result, stale: true };
       const next = classifyDiscardResult(result, id);
-      const record = update(target, (r) => ({ ...r, lastFailure: { ...next, submission_id: r.lastFailure.submission_id } }));
+      const record = update(target, (r) => ({ ...r, lastFailure: { ...next, submission_id: r.lastFailure.submission_id, text: r.lastFailure.text } }));
       return { ok: true, result, record };
     },
     dismissFailure(target) {
       return update(target, (r) => ({ ...r, lastFailure: null }));
     },
+    /** Explicit user decision: a refused text goes back into the box, before anything typed since. */
+    restoreFailed(target) {
+      return update(target, (r) => r.lastFailure?.text
+        ? { ...r, draft: joined(r.lastFailure.text, r.draft), lastFailure: { ...r.lastFailure, text: '' } } : r);
+    },
+    /**
+     * The pane started a new conversation while the user was typing: the draft moves with
+     * it, whole. Its first send is held, unless this page's last send was the slash command
+     * that can have started the conversation. Attempts stay with the old record: text typed
+     * since a send is separate from it, but a draft beside an uncertain attempt can repeat it.
+     * Subscribers are not told: the caller renders the new target next.
+     */
+    followDraft(oldTarget, newTarget) {
+      if (oldTarget.id !== newTarget.id || oldTarget.kind !== newTarget.kind || isScopedPeer(oldTarget.id)
+        || sameTarget(oldTarget, newTarget)) return false;
+      const old = load(oldTarget);
+      const attempt = old.pending;
+      if (!old.draft.trim() || old.incompatible || (attempt && (attempt.state !== 'sending' || attempt.attempts > 1))) return false;
+      const key = targetKey(oldTarget);
+      const moved = !lastSent.get(key)?.startsWith('/');
+      const next = load(newTarget);
+      if (next.draft.trim() || next.pending || next.incompatible || next.lastFailure?.text) return false;
+      if (!write({ ...next, draft: old.draft, moved, lastFailure: keptFailure(old.lastFailure) })) {
+        write(next);
+        return false;
+      }
+      lastSent.delete(key);
+      write({ ...old, draft: '', moved: false, lastFailure: null });
+      return true;
+    },
+    /**
+     * The draft could not follow while it was being typed, so the rest of the sentence
+     * lands in the new conversation's blank box. Its first send is held too.
+     */
+    holdNext(oldTarget, newTarget) {
+      const next = load(newTarget);
+      if (load(oldTarget).draft.trim() && !next.draft.trim()) write({ ...next, moved: true });
+    },
+    /** Messages a working agent has not taken up, as { submission_id, text, seen }, oldest first. */
+    queued(target) {
+      return queued.get(targetKey(target)) ?? [];
+    },
+    /** Forget the queued messages `keep` rejects. */
+    settleQueued(target, keep = () => false) {
+      const rest = this.queued(target).filter(keep);
+      if (rest.length) queued.set(targetKey(target), rest);
+      else queued.delete(targetKey(target));
+    },
     /** Disable a record whose target was replaced (retarget, 409, same-pane replacement). */
     markIncompatible(target, { replacement = null, reason }) {
       const rec = load(target);
-      if (!rec.pending && !rec.draft.trim()) return rec;
+      if (!savedText(rec)) return rec;
       if (rec.incompatible) return rec;
       return update(target, (r) => ({
         ...r,
@@ -402,7 +550,7 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
         }
         if (!validTarget(target) || (current && sameTarget(target, current))) continue;
         const rec = load(target);
-        if (rec.pending || (isScopedPeer(agentId) ? rec.draft : rec.draft.trim()) || rec.incompatible) out.push(rec);
+        if (savedText(rec) || (isScopedPeer(agentId) && rec.draft) || rec.incompatible) out.push(rec);
       }
       return out;
     },
@@ -411,10 +559,8 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
      * The original record is kept (marked adopted) until the user discards it.
      */
     adopt(oldTarget, newTarget) {
-      const old = load(oldTarget);
-      const text = old.pending ? old.pending.text : old.draft;
-      const fresh = load(newTarget);
-      if (!fresh.draft.trim()) this.setDraft(newTarget, text);
+      const text = savedText(load(oldTarget));
+      this.setDraft(newTarget, joined(text, load(newTarget).draft));
       update(oldTarget, (r) => ({ ...r, adopted: targetOf(newTarget) }));
       return load(newTarget);
     },

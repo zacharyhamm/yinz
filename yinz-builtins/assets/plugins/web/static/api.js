@@ -11,6 +11,7 @@ export const KEYS = Object.freeze({
   notice: 'yinz.web.v1.notice',
   submissionPrefix: 'yinz.web.v1.submission:',
   inspectorWidth: 'yinz.web.v1.inspector-width',
+  sendKey: 'yinz.web.v1.send-key',
   lastStart: 'yinz.web.v1.last-start',
 });
 
@@ -793,9 +794,10 @@ export function waitingAge(row, serverNowMs, updatedAt, nowMs) {
   return { label: `${count}${unit}`, spoken: `waiting about ${count} ${name}${count === 1 ? '' : 's'}` };
 }
 
-export function freshnessText(state, nowMs) {
+/** `cached`: an earlier copy is on screen although this state has read nothing. */
+export function freshnessText(state, nowMs, cached = false) {
   if (!state) return '';
-  const age = `updated ${ageText(state.updatedAt, nowMs)}`;
+  const age = state.updatedAt == null ? (cached ? 'showing an earlier copy' : 'not loaded yet') : `updated ${ageText(state.updatedAt, nowMs)}`;
   if (state.status === 'offline') return `Offline · ${age}`;
   if (state.status === 'retrying') {
     const wait = state.retryAfterAt ? Math.max(0, Math.ceil((state.retryAfterAt - nowMs) / 1000)) : null;

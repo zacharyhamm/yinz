@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { FakeClock, FakeFetch, LogStorage, flush, response, staticUrl } from './fakes.mjs';
 
 const { createApi, createTokenStore, safeStorage, MemoryStorage, KEYS } = await import(staticUrl('api.js'));
-const { createSubmissions, classifyPromptResult, classifyDiscardResult, targetKey, UNKNOWN_TEXT, DISCARDED_TEXT } = await import(staticUrl('submission.js'));
+const { createSubmissions, classifyPromptResult, classifyDiscardResult, outcomeNotice, savedText, targetKey, UNKNOWN_TEXT, DISCARDED_TEXT, MOVED_TEXT, STEERED_TEXT } = await import(staticUrl('submission.js'));
 
 const A = { id: 'live:local:7', kind: 'codex', session_id: 'conv-1' };
 const A2 = { id: 'live:local:7', kind: 'codex', session_id: 'conv-2' };
@@ -487,4 +487,526 @@ test('a late discard reply cannot overwrite a newer attempt', async () => {
   held.resolve(ok('ok', 'web-earlier.1'));
   assert.equal((await discard).stale, true);
   assert.deepEqual(subs.view(A), { state: 'idle' });
+});
+
+// A sent message leaves the draft at once, so the words typed next are a message of their own.
+
+const NEW_ID = { ...A, session_id: 'conv-3' };
+const PEER = { ...A, id: `peer-detail:v1:${'d'.repeat(64)}` };
+const refusedReply = (id) => ok('rejected', id, { message: 'busy', prompt_delivery: 'not_sent' });
+
+/** A message on its way, with text typed since. `finish` settles it. */
+async function inFlight({ target = A, text = 'first', typed = 'second', ...options } = {}) {
+  const t = setup(options);
+  t.subs.setDraft(target, text);
+  const held = t.fetch.hold();
+  const sending = t.subs.send(target);
+  await flush();
+  if (typed) t.subs.setDraft(target, typed);
+  return { ...t, finish: (reply) => { if (reply instanceof Error) held.reject(reply); else held.resolve(reply); return sending; } };
+}
+const reload = (t) => setup({ storage: t.session });
+const texts = (t) => t.fetch.calls.filter((call) => call.url === '/api/agent/prompt').map((call) => call.body.text);
+
+test('one durable write records the attempt and empties the draft', async () => {
+  const t = await inFlight({ typed: '' });
+  const key = targetKey(A);
+  const writes = t.log.slice(0, t.log.findIndex(([op]) => op === 'fetch')).filter(([op, k]) => op === 'set' && k === key);
+  assert.equal(writes.length, 2, 'the typed draft, then the attempt');
+  const stored = JSON.parse(t.session.map.get(key));
+  assert.deepEqual([stored.draft, stored.pending.text, stored.pending.state], ['', 'first', 'sending']);
+  await t.finish(ok('submitted', 'uuid-1'));
+  assert.equal(t.session.map.has(key), false);
+});
+
+test('text typed while a message is on its way is sent alone, and only when asked', async () => {
+  const t = await inFlight();
+  assert.equal((await t.subs.send(A)).ok, false, 'one message at a time');
+  await t.finish(ok('submitted', 'uuid-1'));
+  assert.equal(t.subs.get(A).draft, 'second');
+  assert.deepEqual(texts(t), ['first'], 'the delivery sent nothing else');
+  t.fetch.push(ok('submitted', 'uuid-2'));
+  await t.subs.send(A);
+  assert.deepEqual(texts(t), ['first', 'second']);
+});
+
+test('typing the same text again while it is on its way keeps it as a new draft', async () => {
+  const t = await inFlight({ typed: 'first' });
+  await t.finish(ok('submitted', 'uuid-1'));
+  assert.equal(t.subs.get(A).draft, 'first');
+});
+
+test('a refused text returns to a blank box and is never joined to newer text', async () => {
+  const blank = await inFlight({ typed: ' \n' });
+  await blank.finish(refusedReply('uuid-1'));
+  assert.equal(blank.subs.get(A).draft, 'first');
+  assert.deepEqual(blank.subs.view(A), { state: 'failed', message: 'busy' });
+
+  const t = await inFlight();
+  await t.finish(refusedReply('uuid-1'));
+  assert.equal(t.subs.get(A).draft, 'second');
+  assert.equal(t.subs.get(A).lastFailure.text, 'first');
+  const again = reload(t).subs;
+  assert.deepEqual([again.get(A).draft, again.get(A).lastFailure.text], ['second', 'first'], 'both texts survive a reload');
+  again.restoreFailed(A);
+  assert.deepEqual([again.get(A).draft, again.get(A).lastFailure.text], ['first\nsecond', '']);
+  again.restoreFailed(A);
+  assert.equal(again.get(A).draft, 'first\nsecond', 'a second press adds nothing');
+  assert.equal(t.fetch.calls.length, 1);
+});
+
+test('a refused text stays until the user deals with it, whatever is sent next', async () => {
+  const t = await inFlight();
+  await t.finish(ok('rejected', 'uuid-1', { message: 'busy', unconfirmed_submission: 'web-earlier.1' }));
+  assert.equal(t.subs.get(A).lastFailure.unconfirmed, 'web-earlier.1');
+  const held = t.fetch.hold();
+  const sending = t.subs.send(A);
+  await flush();
+  assert.equal(t.subs.view(A).state, 'sending');
+  assert.deepEqual([t.subs.get(A).lastFailure.text, t.subs.get(A).lastFailure.unconfirmed], ['first', null]);
+  t.subs.setDraft(A, 'third');
+  held.resolve(refusedReply('uuid-2'));
+  await sending;
+  assert.deepEqual([t.subs.get(A).draft, t.subs.get(A).lastFailure.text], ['third', 'first\nsecond']);
+  t.fetch.push(ok('submitted', 'uuid-3'));
+  await t.subs.send(A);
+  assert.equal(t.subs.get(A).lastFailure.text, 'first\nsecond', 'a delivery dropped the refused texts');
+  t.subs.dismissFailure(A);
+  assert.equal(savedText(t.subs.get(A)), '');
+  assert.equal(t.session.map.has(targetKey(A)), false);
+});
+
+test('discarding an unconfirmed submission keeps the refused text', async () => {
+  const t = await inFlight();
+  await t.finish(ok('rejected', 'uuid-1', { message: 'busy', unconfirmed_submission: 'web-earlier.1' }));
+  t.fetch.push(ok('ok', 'web-earlier.1'));
+  await t.subs.discardUnconfirmed(A);
+  assert.equal(t.subs.view(A).state, 'notice');
+  assert.equal(t.subs.get(A).lastFailure.text, 'first');
+});
+
+test('an uncertain attempt returns its text to a blank box only, and Discard never drops newer text', async () => {
+  const blank = await inFlight({ typed: '' });
+  await blank.finish(new TypeError('down'));
+  assert.deepEqual([blank.subs.get(A).draft, blank.subs.view(A).text], ['first', 'first']);
+  blank.subs.discard(A);
+  assert.equal(blank.subs.get(A).draft, 'first');
+
+  const t = await inFlight();
+  await t.finish(new TypeError('down'));
+  assert.deepEqual([t.subs.get(A).draft, t.subs.view(A).state, t.subs.view(A).text], ['second', 'unknown', 'first']);
+  t.subs.discard(A);
+  assert.deepEqual([t.subs.get(A).draft, t.subs.view(A).state], ['second', 'idle']);
+  assert.equal(t.fetch.calls.length, 1);
+});
+
+test('a retry takes back only its own text and repeats the same submission', async () => {
+  for (const [typed, left] of [['', ''], ['second', 'second']]) {
+    const t = await inFlight({ typed });
+    await t.finish(new TypeError('down'));
+    const held = t.fetch.hold();
+    const retry = t.subs.retry(A);
+    await flush();
+    assert.equal(t.subs.get(A).draft, left, 'the box while the retry is on its way');
+    held.resolve(ok('submitted', 'uuid-1'));
+    await retry;
+    assert.equal(savedText(t.subs.get(A)), left);
+    assert.deepEqual(t.fetch.calls[1].body, t.fetch.calls[0].body);
+  }
+  // Uncertain again: the text is back in the box.
+  const again = await inFlight({ typed: '' });
+  await again.finish(new TypeError('down'));
+  again.fetch.push(new TypeError('down'));
+  await again.subs.retry(A);
+  assert.deepEqual([again.subs.get(A).draft, again.subs.view(A).state], ['first', 'unknown']);
+});
+
+test('a retry that is refused on its way to native leaves the first attempt uncertain', async () => {
+  const t = await inFlight({ typed: '' });
+  await t.finish(new TypeError('down'));
+  t.fetch.push(response(429, { error: { code: 'rate_limited' } }, { 'Retry-After': '3' }));
+  await t.subs.retry(A);
+  assert.equal(t.subs.view(A).state, 'unknown');
+  assert.match(t.subs.view(A).message, /The retry was not sent/);
+  assert.equal(t.subs.view(A).submission_id, 'uuid-1');
+  assert.equal((await t.subs.send(A)).ok, false, 'the text can not be sent again under a new ID');
+});
+
+test('a reload while sending returns the text to a blank box and keeps newer text', async () => {
+  for (const [typed, draft] of [['', 'first'], ['second', 'second']]) {
+    const again = reload(await inFlight({ typed }));
+    assert.deepEqual([again.subs.view(A).state, again.subs.view(A).text, again.subs.get(A).draft], ['unknown', 'first', draft]);
+    assert.equal(again.fetch.calls.length, 0);
+  }
+});
+
+test('discarding a message on its way returns its text to a blank box and ignores the reply', async () => {
+  for (const [typed, draft] of [['', 'first'], ['second', 'second']]) {
+    const t = await inFlight({ typed });
+    t.subs.discard(A);
+    assert.equal(t.subs.get(A).draft, draft);
+    assert.equal((await t.finish(ok('steered', 'uuid-1'))).stale, true);
+    assert.deepEqual([t.subs.get(A).draft, t.subs.view(A).state, t.subs.queued(A).length], [draft, 'idle', 0]);
+  }
+});
+
+test('a changed target keeps every text for the user to reopen', async () => {
+  const conflict = response(409, { error: { code: 'target_changed' } });
+  const t = await inFlight();
+  await t.finish(conflict);
+  assert.deepEqual([t.subs.view(A).state, t.subs.get(A).draft, t.subs.get(A).pending.text], ['incompatible', 'second', 'first']);
+  t.subs.reopen(A);
+  assert.deepEqual([t.subs.view(A).state, t.subs.get(A).draft], ['idle', 'first\nsecond']);
+  // The text that was put back is not doubled.
+  const blank = await inFlight({ typed: '' });
+  await blank.finish(conflict);
+  assert.equal(blank.subs.get(A).draft, 'first');
+  blank.subs.reopen(A);
+  assert.deepEqual([blank.subs.view(A).state, blank.subs.get(A).draft], ['idle', 'first']);
+  // Discard drops the text its panel shows, and not what was typed since.
+  for (const [typed, left] of [['second', 'second'], ['', '']]) {
+    const dropped = await inFlight({ typed });
+    await dropped.finish(conflict);
+    dropped.subs.discard(A);
+    assert.deepEqual([dropped.subs.view(A).state, dropped.subs.get(A).draft, dropped.session.map.has(targetKey(A))], ['idle', left, left !== '']);
+  }
+});
+
+test('a delivery to a replaced conversation leaves the text typed since', async () => {
+  const t = await inFlight();
+  t.subs.markIncompatible(A, { replacement: A2, reason: 'changed' });
+  await t.finish(ok('submitted', 'uuid-1'));
+  assert.deepEqual([t.subs.get(A).pending, t.subs.get(A).draft, t.subs.view(A).state], [null, 'second', 'incompatible']);
+  const refused = await inFlight();
+  refused.subs.markIncompatible(A, { replacement: A2, reason: 'changed' });
+  await refused.finish(refusedReply('uuid-1'));
+  assert.equal(savedText(refused.subs.staleRecords(A.id, A2)[0]), 'first\nsecond');
+});
+
+test('adopting keeps every old text ahead of what the new conversation has', async () => {
+  const t = await inFlight();
+  await t.finish(response(409, { error: { code: 'target_changed' } }));
+  t.subs.setDraft(A2, 'third');
+  assert.equal(t.subs.adopt(A, A2).draft, 'first\nsecond\nthird');
+  assert.deepEqual(t.subs.get(A).adopted, A2);
+  t.subs.discardSaved(A);
+  assert.equal(t.subs.get(A2).draft, 'first\nsecond\nthird');
+});
+
+test('a refused text alone is a saved record of an earlier conversation', async () => {
+  const t = await inFlight();
+  await t.finish(refusedReply('uuid-1'));
+  t.subs.setDraft(A, '');
+  t.subs.markIncompatible(A, { replacement: A2, reason: 'changed' });
+  assert.deepEqual(t.subs.staleRecords(A.id, A2).map(savedText), ['first']);
+  t.subs.discardSaved(A);
+  assert.deepEqual(t.subs.staleRecords(A.id, A2), []);
+});
+
+test('discarding saved text of an unavailable agent removes it', () => {
+  const { subs, session } = setup();
+  subs.setDraft(A, 'saved');
+  subs.discardSaved(A);
+  assert.equal(session.map.has(targetKey(A)), false);
+});
+
+test('discarding a refused text of a conversation that came back keeps the draft', async () => {
+  const t = await inFlight();
+  await t.finish(refusedReply('uuid-1'));
+  t.subs.markIncompatible(A, { replacement: A2, reason: 'changed' });
+  t.subs.discard(A);
+  assert.deepEqual([t.subs.view(A).state, t.subs.get(A).draft, t.subs.get(A).lastFailure], ['idle', 'second', null]);
+});
+
+test('a draft that could not follow holds the first send of what is typed next', async () => {
+  const t = await inFlight({ typed: 'Do not ' });
+  await t.finish(response(409, { error: { code: 'target_changed' } }));
+  assert.equal(t.subs.followDraft(A, A2), false);
+  t.subs.holdNext(A, A2);
+  // Any key can be the first one after the change.
+  for (const typed of [' ', '', '\n', ' delete the sources']) t.subs.setDraft(A2, typed);
+  const sent = t.fetch.calls.length;
+  for (const { subs } of [t, reload(t)]) assert.equal((await subs.send(A2)).held, true);
+  assert.equal(t.fetch.calls.length, sent);
+  // Nothing was being typed, or the new conversation has its own text: nothing to hold.
+  const idle = setup();
+  idle.subs.holdNext(A, A2);
+  assert.equal(idle.subs.get(A2).moved, false);
+  idle.subs.setDraft(A, 'old');
+  idle.subs.setDraft(A2, 'own');
+  idle.subs.holdNext(A, A2);
+  assert.equal(idle.subs.get(A2).moved, false);
+});
+
+test('an undelivered message to a replaced conversation still reports its outcome', async () => {
+  for (const [reply, state] of [[response(429, {}), 'failed'], [ok('submitted', 'uuid-1'), undefined]]) {
+    const t = await inFlight();
+    t.subs.markIncompatible(A, { replacement: A2, reason: 'changed' });
+    const told = [];
+    t.subs.subscribe((target, classification) => told.push(classification?.state));
+    await t.finish(reply);
+    assert.deepEqual(told, [state]);
+  }
+});
+
+test('scoped peers: an attempt shares its text with the box only once it is back there', async () => {
+  const t = await inFlight({ target: PEER, typed: '' });
+  t.subs.discardUnavailable(PEER, 'draft');
+  assert.deepEqual([t.subs.get(PEER).draft, t.subs.get(PEER).pending.text], ['', 'first']);
+  await t.finish(new TypeError('down'));
+  assert.equal(t.subs.get(PEER).draft, t.subs.get(PEER).pending.text, 'shared');
+  t.subs.discardUnavailable(PEER, 'draft');
+  assert.equal(t.subs.get(PEER).draft, 'first', 'shared text is discarded as one');
+  t.subs.discardUnavailable(PEER, 'shared');
+  assert.equal(t.session.map.has(targetKey(PEER)), false);
+});
+
+test('scoped peers: a refused text is discarded on its own', async () => {
+  for (const [field, left] of [['refused', 'second'], ['draft', 'first']]) {
+    const t = await inFlight({ target: PEER });
+    await t.finish(refusedReply('uuid-1'));
+    assert.deepEqual(t.subs.staleRecords(PEER.id).map(savedText), ['first\nsecond']);
+    t.subs.discardUnavailable(PEER, field);
+    assert.equal(savedText(reload(t).subs.get(PEER)), left);
+  }
+  // Discarding a later attempt leaves the refused text and the edit.
+  for (const [typed, field, left] of [['third', 'attempt', 'first\nthird'], ['', 'shared', 'first']]) {
+    const t = await inFlight({ target: PEER });
+    await t.finish(refusedReply('uuid-1'));
+    const lost = t.fetch.hold();
+    const sending = t.subs.send(PEER);
+    await flush();
+    t.subs.setDraft(PEER, typed);
+    lost.reject(new TypeError('down'));
+    await sending;
+    t.subs.discardUnavailable(PEER, field);
+    assert.deepEqual([t.subs.get(PEER).pending, savedText(t.subs.get(PEER))], [null, left], field);
+  }
+});
+
+// A draft follows its pane to a new conversation (/clear, /new, or a change in the terminal).
+
+test('a draft follows a conversation replaced elsewhere, and its first send is held', async () => {
+  const t = setup();
+  t.subs.setDraft(A, 'half a sentence');
+  assert.equal(t.subs.followDraft(A, A2), true);
+  assert.equal(t.session.map.has(targetKey(A)), false);
+  t.subs.setDraft(A2, 'half a sentence and the rest');
+  const again = reload(t);
+  for (const { subs, fetch } of [t, again]) {
+    assert.equal(subs.sendProblem(A2), null, 'Send stays available');
+    const held = await subs.send(A2);
+    assert.deepEqual([held.ok, held.held, held.reason], [false, true, MOVED_TEXT]);
+    assert.equal((await subs.send(A2)).held, true, 'only a confirmed send passes');
+    assert.equal(fetch.calls.length, 0);
+  }
+  again.fetch.push(refusedReply('uuid-1'));
+  await again.subs.send(A2, { confirmed: true });
+  assert.deepEqual(again.fetch.calls[0].body, { agent: A2, submission_id: 'uuid-1', text: 'half a sentence and the rest' });
+  again.fetch.push(ok('submitted', 'uuid-2'));
+  await again.subs.send(A2);
+  assert.equal(again.fetch.calls.length, 2, 'the user has decided once');
+});
+
+test('emptying the box ends the hold', async () => {
+  const t = setup();
+  t.subs.setDraft(A, 'old');
+  t.subs.followDraft(A, A2);
+  t.subs.setDraft(A2, '');
+  t.subs.setDraft(A2, 'new');
+  t.fetch.push(ok('submitted', 'uuid-1'));
+  assert.equal((await t.subs.send(A2)).ok, true);
+});
+
+test('the slash command that this page sent last lets the draft follow silently, once', async () => {
+  for (const [outcome, before] of [['command_sent', true], ['command_sent', false], ['steered', true]]) {
+    // The reply can also arrive after the new conversation does.
+    const t = await inFlight({ text: '/clear', typed: 'next task' });
+    if (before) await t.finish(ok(outcome, 'uuid-1'));
+    assert.equal(t.subs.followDraft(A, A2), true);
+    t.subs.markIncompatible(A, { reason: 'changed' });
+    if (!before) {
+      assert.equal(t.subs.get(A).pending.text, '/clear', 'the command stays with its conversation');
+      await t.finish(ok(outcome, 'uuid-1'));
+    }
+    assert.deepEqual(t.subs.staleRecords(A.id, A2), []);
+    t.fetch.push(refusedReply('uuid-2'));
+    assert.equal((await t.subs.send(A2)).ok, true);
+    assert.equal(t.fetch.calls[1].body.text, 'next task');
+    assert.equal(t.subs.followDraft(A2, NEW_ID), true);
+    assert.equal((await t.subs.send(NEW_ID)).held, true, 'the next change was not this command');
+  }
+});
+
+test('only the last send counts, and only if it was not refused', async () => {
+  const t = setup();
+  for (const [text, id] of [['/clear', 'uuid-1'], ['a prompt', 'uuid-2']]) {
+    t.subs.setDraft(A, text);
+    t.fetch.push(ok('submitted', id));
+    await t.subs.send(A);
+  }
+  t.subs.setDraft(A, 'next');
+  t.subs.followDraft(A, A2);
+  assert.equal(t.subs.get(A2).moved, true);
+  const refused = setup();
+  refused.subs.setDraft(A, '/clear');
+  refused.fetch.push(refusedReply('uuid-1'));
+  await refused.subs.send(A);
+  refused.subs.followDraft(A, A2);
+  assert.equal(refused.subs.get(A2).moved, true);
+});
+
+test('text typed while a prompt is on its way follows, and the prompt does not', async () => {
+  const t = await inFlight();
+  assert.equal(t.subs.followDraft(A, A2), true);
+  t.subs.markIncompatible(A, { replacement: A2, reason: 'changed' });
+  assert.deepEqual([t.subs.get(A2).draft, t.subs.get(A2).moved, t.subs.get(A2).pending], ['second', true, null]);
+  await t.finish(new TypeError('down'));
+  assert.deepEqual(t.subs.staleRecords(A.id, A2).map(savedText), ['first']);
+  assert.equal(t.fetch.calls.length, 1);
+});
+
+test('a refused text follows beside the draft without its unconfirmed claim', async () => {
+  const t = await inFlight();
+  await t.finish(ok('rejected', 'uuid-1', { message: 'busy', unconfirmed_submission: 'web-earlier.1' }));
+  t.subs.followDraft(A, A2);
+  const rec = t.subs.get(A2);
+  assert.deepEqual([rec.draft, rec.lastFailure.text, rec.lastFailure.unconfirmed], ['second', 'first', null]);
+  assert.deepEqual(t.subs.staleRecords(A.id, A2), []);
+});
+
+test('uncertain attempts, other kinds, scoped peers and occupied conversations are not followed', async () => {
+  const stays = (t, from, to, why) => {
+    const before = JSON.stringify([t.subs.get(from), t.subs.get(to)]);
+    assert.equal(t.subs.followDraft(from, to), false, why);
+    assert.equal(JSON.stringify([t.subs.get(from), t.subs.get(to)]), before, why);
+  };
+  for (const typed of ['', 'second']) {
+    const t = await inFlight({ typed });
+    await t.finish(new TypeError('down'));
+    stays(t, A, A2, 'an uncertain attempt');
+    const held = t.fetch.hold();
+    void t.subs.retry(A);
+    await flush();
+    t.subs.setDraft(A, 'edited');
+    stays(t, A, A2, 'a retry on its way');
+    held.resolve(ok('submitted', 'uuid-1'));
+  }
+  const t = setup();
+  stays(t, A, A2, 'nothing to move');
+  t.subs.setDraft(A, 'draft');
+  stays(t, A, A, 'the same conversation');
+  stays(t, A, { ...A2, kind: 'claude' }, 'another agent kind');
+  stays(t, A, { ...A2, id: 'live:local:8' }, 'another pane');
+  t.subs.setDraft(A2, 'has text');
+  stays(t, A, A2, 'the new conversation has a draft');
+  t.subs.markIncompatible(A, { reason: 'changed' });
+  t.subs.setDraft(A2, '');
+  stays(t, A, A2, 'a disabled record');
+  t.subs.setDraft(PEER, 'peer draft');
+  stays(t, PEER, { ...PEER, session_id: 'conv-2' }, 'a scoped peer');
+});
+
+test('a draft that can not be saved for the new conversation stays with the old one', () => {
+  const t = setup();
+  t.subs.setDraft(A, 'draft');
+  const { setItem } = t.session;
+  t.session.setItem = (key, value) => {
+    if (key === targetKey(A2)) throw new Error('quota');
+    return setItem.call(t.session, key, value);
+  };
+  assert.equal(t.subs.followDraft(A, A2), false);
+  assert.deepEqual([t.subs.get(A).draft, t.subs.get(A2).draft], ['draft', '']);
+  assert.equal(reload(t).subs.get(A).draft, 'draft');
+});
+
+test('messages queued behind a working agent are kept for display until they are settled', async () => {
+  const t = setup();
+  for (const [text, id, outcome] of [['one', 'uuid-1', 'steered'], ['two', 'uuid-2', 'steered'], ['three', 'uuid-3', 'submitted'], ['/x', 'uuid-4', 'command_sent']]) {
+    t.subs.setDraft(A, text);
+    t.fetch.push(ok(outcome, id));
+    await t.subs.send(A, { seen: { prompt: text.length } });
+  }
+  assert.deepEqual(t.subs.queued(A).map(({ text, seen }) => [text, seen.prompt]), [['one', 3], ['two', 3]]);
+  assert.deepEqual(t.subs.queued(A2), []);
+  t.subs.settleQueued(A, ({ text }) => text === 'two');
+  assert.deepEqual(t.subs.queued(A).map(({ text }) => text), ['two']);
+  t.subs.settleQueued(A);
+  assert.deepEqual(t.subs.queued(A), []);
+  assert.equal(t.fetch.calls.length, 4, 'nothing queued is sent again');
+});
+
+test('invalid stored marks are dropped', () => {
+  const s = new LogStorage([]);
+  s.map.set(targetKey(A), JSON.stringify({ v: 1, target: A, draft: '', moved: true, lastFailure: { message: 'no', text: { evil: 1 } } }));
+  s.map.set(targetKey(A2), JSON.stringify({ v: 1, target: A2, draft: 'x', moved: 'yes' }));
+  const { subs } = setup({ storage: s });
+  assert.deepEqual([subs.get(A).moved, subs.get(A).lastFailure.text, subs.get(A2).moved], [false, '', false]);
+});
+
+test('the list summary puts an undelivered prompt before one on its way and a draft', async () => {
+  const { subs, session, fetch } = setup();
+  assert.equal(subs.summary(A), null);
+  subs.setDraft(A, ' \n');
+  assert.equal(subs.summary(A), null);
+  subs.setDraft(A, 'half a thought');
+  assert.equal(subs.summary(A), 'draft');
+  assert.equal(setup({ storage: session }).subs.summary(A), 'draft');
+  const held = fetch.hold();
+  const send = subs.send(A);
+  await flush();
+  assert.equal(subs.summary(A), 'sending');
+  subs.setDraft(A, 'the next message');
+  assert.equal(subs.summary(A), 'sending');
+  held.resolve(ok('rejected', 'uuid-1', { message: 'Refused' }));
+  await send;
+  assert.equal(subs.summary(A), 'unsent');
+  // Releasing the claim that caused the refusal leaves a notice, and the text unsent.
+  for (const [text, mark] of [['refused text', 'unsent'], ['', 'draft']]) {
+    subs.get(A).lastFailure = { ...subs.get(A).lastFailure, notice: true, text };
+    assert.equal(subs.summary(A), mark);
+  }
+  subs.dismissFailure(A);
+  assert.equal(subs.summary(A), 'draft');
+});
+
+test('the list summary keeps an uncertain prompt until it is sent or discarded', async () => {
+  const { subs, session, fetch } = setup();
+  subs.setDraft(A, 'is this delivered?');
+  fetch.push(new TypeError('down'));
+  await subs.send(A);
+  assert.equal(subs.summary(A), 'unsent');
+  assert.equal(setup({ storage: session }).subs.summary(A), 'unsent');
+  fetch.push(ok('submitted', 'uuid-1'));
+  await subs.retry(A);
+  assert.equal(subs.summary(A), null);
+});
+
+test('the list summary counts text left with an earlier conversation, except for peers', () => {
+  const { subs } = setup();
+  subs.setDraft(A, 'for the first conversation');
+  assert.equal(subs.summary(A2), 'draft');
+  // Opening the agent marks the record. The text was still never sent.
+  subs.markIncompatible(A, { replacement: A2, reason: 'changed' });
+  assert.equal(subs.summary(A2), 'draft');
+  subs.adopt(A, A2);
+  subs.setDraft(A2, '');
+  assert.equal(subs.summary(A2), null);
+  const peer = { ...A, id: `peer-detail:v1:${'a'.repeat(64)}` };
+  subs.setDraft(peer, 'for the peer');
+  assert.equal(subs.summary(peer), 'draft');
+  assert.equal(subs.summary({ ...peer, session_id: 'conv-2' }), null);
+});
+
+test('an outcome names an agent that is not on screen, and only a failure looks like one', () => {
+  const failed = { state: 'failed', message: 'Refused' };
+  const unknown = { state: 'unknown', message: UNKNOWN_TEXT };
+  assert.deepEqual(outcomeNotice(failed, '[7] Tests'), { text: '[7] Tests: not sent. Refused', failed: true });
+  assert.deepEqual(outcomeNotice({ state: 'failed', message: 'Not sent: busy' }, '[7] Tests'), { text: '[7] Tests: not sent. busy', failed: true });
+  assert.deepEqual(outcomeNotice({ state: 'incompatible', message: 'Gone.' }, '[7] Tests'), { text: '[7] Tests: not sent. Gone.', failed: true });
+  assert.deepEqual(outcomeNotice(unknown, '[7] Tests'), { text: `[7] Tests: ${UNKNOWN_TEXT}`, failed: true });
+  assert.deepEqual(outcomeNotice({ state: 'steered' }, '[7] Tests'), { text: `[7] Tests: ${STEERED_TEXT}`, failed: false });
+  for (const classification of [undefined, { state: 'submitted' }, { state: 'command_sent' }]) {
+    assert.equal(outcomeNotice(classification, '[7] Tests'), null);
+  }
 });

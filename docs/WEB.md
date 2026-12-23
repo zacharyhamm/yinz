@@ -425,6 +425,12 @@ plugin configuration or secrets.
   phones), then **Show more**. Select one to open it. The list omits agents without
   live controls. Quick keys that an update has just moved or added ignore presses for
   0.4 seconds and say so, so that a tap aimed at one agent does not answer another.
+  A double-click on a quick key sends it once.
+  A card says **Not sent** when a message to its agent failed or its outcome is not
+  known, and **Draft** when you left unsent text with an agent that is not open. The
+  rows of **Needs you in other groups** say so too. Both marks survive a reload in the
+  same tab. **Draft** clears once you send or delete the text, and **Not sent** once you
+  send, discard or dismiss the message on the agent's page.
   Task titles use the theme's accent color, or a bright neutral at 1100 CSS pixels
   and wider, where solid accent marks only primary commands. Replies use the
   main text color. Default reply previews retain up to 160 Unicode
@@ -438,7 +444,8 @@ plugin configuration or secrets.
   **Log out** and **Log out everywhere**, which asks for confirmation.
 - When a tracked Codex or Claude Code pane asks a multiple-choice question,
   open **Timeline**, select the answers, and choose **Submit answers**. The form
-  lists what is **Still to answer**. The terminal
+  lists what is **Still to answer**. In the form, Enter ticks or clears a checkbox and
+  submits from a text answer. Shift+Enter never submits. The terminal
   picker stays available. Answering in either place closes the form on the next
   refresh. If Yinz temporarily loses contact with the question owner, the form
   keeps your selections and text in memory. You can submit again once the owner
@@ -455,7 +462,10 @@ plugin configuration or secrets.
   with **Allow once** and **Deny**. When Claude asks to exit plan mode, Timeline shows
   the proposed plan with **Approve plan in Manual mode** and **Keep planning**.
   The terminal picker stays available. These controls use the same local pane
-  and hook setup described above.
+  and hook setup described above. For the first 0.4 seconds after a request appears,
+  or **Latest** or **Needs your answer** brings it into view, its buttons ignore clicks
+  and taps and say so, so that a click aimed at something else does not answer it. The
+  keyboard works at once.
 - A permission for a shell command shows the command
   above the complete arguments. If a permission, plan or question is scrolled out
   of view, Timeline shows a **Needs your answer** button that reveals it. While one
@@ -477,7 +487,8 @@ plugin configuration or secrets.
   drawer over the detail: it starts closed and closes with Escape, its ✕, a
   click outside it, or when focus or typing moves outside it. A group initially
   shows the first card with an Open link. The panes scroll independently.
-  Opening a card or choosing a tab gives that detail its own URL. On a narrower
+  Opening a card, choosing a tab, or writing in the prompt box gives that detail
+  its own URL, so the page stays on that agent when the list changes. On a narrower
   screen, a group URL shows the list and a detail URL shows the selected tab.
   Use **Back** in the phone detail header to return to Agents.
 - At 1100 CSS pixels and wider, the Right Inspector is a third column beside
@@ -503,7 +514,8 @@ plugin configuration or secrets.
   column. Start with no agent shown uses the inspector column alone. Escape,
   **Cancel** or **← Info** returns to Info, including after Start opened over
   Reader, Keys or Prompts. Nothing in a task can be dismissed, and other tasks
-  and tabs cannot replace it, while its request is in flight; focus stays in
+  and tabs cannot replace it, while its request is in flight; a line under the
+  buttons says what the task is doing. Focus stays in
   the task panel, and returns to its last control if the request fails. The
   task openers, including Dupe and Fork while they open **Check launch**, and
   the tab openers (**Send keys**, the Timeline's Reader links, Term's **All
@@ -516,7 +528,10 @@ plugin configuration or secrets.
 - At 1100 CSS pixels and wider, the command bar stays in view as you scroll
   either pane. It shows the configured title, serving Yinz session and Agents
   freshness. The status changes to **Refreshing…** only for a refresh you ask for,
-  not for the regular updates. Select the Agents status to read the full title, serving session
+  not for the regular updates, and the commands beside it stay in place. While no
+  agent is open, the middle of the page says that the agents are still loading, that
+  they could not be loaded (with **Retry now**) or that no agent is open.
+  Select the Agents status to read the full title, serving session
   and connection details when the bar is compact. When there is room, the status,
   **Refresh**, **Next** and **+ Start agent** sit at the left, above the agents,
   and Push, Siri and the log-out commands at the right. **Next** opens the next
@@ -531,7 +546,15 @@ plugin configuration or secrets.
   with the cards. The group heading has an **All | Waiting** filter for the
   current group's cards. It survives refreshes and group changes until reload,
   and it never changes the preview, the page title, the attention count or
-  **Next** or **Needs you in other groups**. Cards are more compact, with smaller
+  **Next** or **Needs you in other groups**. An agent that stops working while you look
+  at another one shows **✓ Finished** in place of **Idle**, and its group shows a
+  **✓ N** count. The mark clears when you open the agent, when it works or waits again,
+  and when it leaves the list. The page compares one list with the next, so it does not
+  mark an agent that was already idle in its first list, one that worked and stopped
+  between two updates, one that a new conversation replaced, or one that stopped
+  after **Interrupt** or a card's **Esc**, unless it still worked 10 seconds later. It cannot tell why an
+  agent stopped: one interrupted in the terminal is marked too. A reload clears the
+  marks. Cards are more compact, with smaller
   quick keys for mouse pointers. While the mouse is over the list, the rows of
   **Needs you in other groups** also stay in place: an agent that stops waiting
   shows **No longer waiting**, and new ones join when the pointer leaves.
@@ -569,8 +592,14 @@ plugin configuration or secrets.
   shows another session’s group or has no identified group, the new tab opens in the
   serving session’s active group. The Agents page waits up to 60 seconds for the
   provider to report a conversation. It checks the launch receipt and live agent
-  identity before opening the conversation. Choose **Dismiss** or leave the page to
-  stop waiting.
+  identity before opening the conversation. If you are typing in a form, a prompt box or
+  the terminal at that moment, the page stays and a banner says that the new agent, named
+  by its pane, is ready, with **Open** and **Dismiss**. This also applies to **Dupe** and **Fork**. At
+  1100 CSS pixels and wider, the new agent opens with its prompt box focused as soon as
+  it accepts messages, unless you press anything first or something else has the focus.
+  Choose **Dismiss** or leave the page to stop waiting.
+  While the start is on its way, the form keeps your choices, which cannot be changed
+  then, and says **Starting the agent…**.
   If the response is lost, the wait expires, or the server or worker changes,
   reopen **Start agent** in the same browser tab. **Check launch** uses the
   saved submission to recover the outcome and can start another 60-second wait.
@@ -665,12 +694,28 @@ plugin configuration or secrets.
   shows Timeline even for a `tab=term` or `tab=split` link, with Term
   unavailable. The URL keeps the requested tab, so Term or Split returns if the
   agent does. While a live link is still looking for its agent, Term shows
-  "Looking for the live agent…".
+  "Looking for the live agent…". At 720px and wider, an agent you open keeps the
+  toolbar and the prompt box in place, dimmed and without effect, until its first
+  read arrives. The title and state come from its card if the card shows the same run,
+  and the prompt box says **Connecting to [8]…** when that takes longer than a moment.
+  Nothing calls the agent unavailable before that read. If it fails, the page says
+  that it could not load the conversation, and offers **Retry** and your saved text.
   - **Timeline** keeps the newest message at the bottom unless you scroll up,
     in which case a **Latest** button appears, or **New messages** once there are
-    some. Sending a message also moves to the end. In wide windows, messages
-    and the prompt box keep to a centered column of readable width. **Load earlier** follows
-    the native `earlier` navigation. Tapping a message opens its reader; tool
+    some. Sending a message also moves to the end and shows it there as
+    **You · Sending…** until Yinz reports the outcome. A message delivered to a
+    working agent then stays as **You · Queued** until the timeline has a later
+    prompt, the run changes or the agent is idle. These two entries belong to the page and
+    are not part of the agent's record; a reload removes them. In wide windows, messages
+    and the prompt box keep to a centered column. At 1100px and wider, replies fill
+    that column, with lines of prose up to 88 characters wide, and your prompts are
+    narrower, at the right. Prompts keep their line breaks. A divider names each day
+    (**Today**, **Yesterday** or the date) and messages show only their time; hover
+    over it for the full date. **Load earlier** follows
+    the native `earlier` navigation. Long messages are shortened. At 1100px and wider,
+    **Show the full message** opens one in place, **Show less** closes it, and
+    **Open in Reader** opens it in the reader. Opened messages close when you switch
+    agents or runs. In narrower windows **Read the full message** opens the reader. Tool
     groups open the tools reader, which pages through older records. Each record
     joins a call with its result: the tool, its state and duration, the command or
     file, and the output or error. Its remaining arguments are folded. Below
@@ -699,13 +744,22 @@ plugin configuration or secrets.
     When the output is taller than the panel, Term opens at its end, without the
     blank rows below it. Scroll up to keep an earlier row in view, also while an agent
     redraws the pane. Return to the bottom, or type, to follow the prompt.
+    Colors follow the pane, including 24-bit color. With text selected, **Ctrl+C**
+    (**Cmd+C** on a Mac) copies it and clears the selection. Without a selection,
+    Ctrl+C goes to the pane. After a mouse click on a quick key, the focus returns to
+    the terminal if it came from there, so **Enter** does not press the key again.
+    At 1100px and wider, one line above the terminal says where typing goes. **Type in
+    terminal**, or a click anywhere in the terminal's area, moves the focus into it.
+    Selecting Term does not. Inside, every key goes to the pane, including **Tab** and
+    **Escape**, except **F6**, which moves the focus to the prompt box, or to the
+    selected tab when prompting is disabled. From outside, Tab passes the terminal by.
+    **Respond in terminal** opens Term with the focus in the terminal.
     Opening an older `tab=screen` bookmark also selects Term. Scrolling up in
     the desktop pane pauses Term and its input until the pane returns to the
     bottom and processes its buffered output. Large snapshots load in parts.
     Typing and quick keys become available after the final part has rendered.
     Term streams output and typing over the [terminal socket](#terminal-socket).
-    It resumes from its cursor when the socket closes, keeping what you type
-    across the connection's lifetime rollover, and polls instead when the socket
+    It resumes from its cursor when the socket closes, and polls instead when the socket
     or the web plugin refuses the stream, or when about thirty seconds of resumes
     keep failing. A hidden page releases its stream and resumes it on return.
     The stream sends input at most
@@ -713,12 +767,23 @@ plugin configuration or secrets.
     read the owning screen rejects, such as one paused by desktop scrollback,
     retries every second. Polling writes input at once,
     at most every 40 ms, and reads the echo right after each write.
-    A failed read pauses queued input until the terminal has caught up.
+    Across the connection's lifetime rollover, Term keeps what you type for up to five
+    seconds and sends it once the next stream has caught up. If that stream fails, Term
+    drops it. Any other close drops what was not sent yet.
+    A failed poll pauses queued input until the terminal has caught up.
+    Keys typed while the terminal takes no input are not sent, and neither is the rest
+    of that burst, until you pause for a second. The end of a sentence alone could
+    say something else. Term never sends them later, and says that some keys were not
+    sent until the next key that is. **Escape** and **Ctrl+C** go through as soon as the
+    terminal takes input again. They and **Refresh** end the wait at once. When the same
+    agent starts a new conversation, as after `/clear`, the focus stays in the terminal.
+    A longer reconnect dims the terminal at 1100px and wider.
     If a write fails, check the terminal for
     partial input and use **Reconnect** to resume typing.
   - **Split** (1100px and wider) shows the Timeline on the left and the live
     Term on the right, so you can read messages and answer questions while
-    watching the terminal and using its quick keys. Each pane scrolls on its
+    watching the terminal and using its quick keys. Term gets three fifths of the
+    width, and the Timeline at least 360 CSS pixels. Each pane scrolls on its
     own, and Term rescales to its pane. Split needs a live agent and a center
     of at least 800 CSS pixels with the Right Inspector hidden, so selecting
     Split hides the Inspector. Opening the Inspector from Split (**All 19
@@ -734,7 +799,7 @@ plugin configuration or secrets.
     and states its reason. From 720 to 1099px a `tab=split` link shows Term.
     On phones a `tab=split` link, or a window narrowed below 720px, shows
     Timeline, with Timeline selected; widening again reconnects Term. In
-    Split, **Respond in terminal** moves focus to the terminal.
+    Split, **Respond in terminal** moves focus to the terminal beside it.
   - **Details** (phones; the Inspector's Info tab wider) shows run details with
     **Previous run**, **Original run** and
     **Latest**. Previous and original runs open as stored runs, marked by
@@ -743,15 +808,25 @@ plugin configuration or secrets.
 - The **Composer** has a prompt box and **Past prompts** (☰). Below 720px ☰
   opens the Past prompts sheet. At 720px and wider it shows or hides the
   Inspector's **Prompts** tab. Both have a live filter. Choosing a prompt adds it
-  to the end of the draft on its own line and moves focus to the prompt box.
+  to the end of the draft on its own line and moves focus to the prompt box. A double
+  press of Enter on a prompt adds it without sending it.
   The column stays open for further choices; the drawer closes. Press **Enter**
   to send the draft or **Shift+Enter** to insert a newline. At 1100 CSS pixels and
   wider, the empty prompt box names the agent's pane. **Ctrl+Enter** or
-  **Cmd+Enter** also sends, with the same checks; in Term they go to the pane. Prompting is hidden
+  **Cmd+Enter** also sends, with the same checks; in Term they go to the pane.
+  At 1100 CSS pixels and wider, the caption beside **Send** names the key that sends.
+  Click it to send only with Ctrl+Enter (Cmd+Enter on a Mac), so that Enter inserts a
+  newline; click it again to go back. This browser keeps the choice and
+  applies it at every width. The prompt box grows with its text, up to 40% of the
+  window's height or 420 pixels in wide windows and eight lines in narrower ones, then scrolls.
+  The box is empty as soon as a message is on its way, and you can write the next one. The next
+  one is sent only when you press the key again after the first is delivered.
+  When the key cannot send, a line above the box says why until the draft or the
+  reason changes. Prompting is hidden
   when no live agent is bound and disabled with the native reason when
   `can_prompt` is false. You can send to a working agent: the message goes to its
   prompt editor and the page confirms "Sent. The agent will pick it up at its next
-  opportunity." It appears in the timeline once the agent takes it up. An open
+  opportunity.", on the queued message in the Timeline or as a notice in Term. An open
   dialog replaces the editor, so answer it first. A
   refusal caused by an unconfirmed earlier submission offers **Discard
   unconfirmed submission** (see [Prompt safety](#prompt-safety)).
@@ -759,7 +834,9 @@ plugin configuration or secrets.
   saved text for copying or discarding, including after reload when the first
   History or Agents request fails. A separate edit and a frozen attempt can be
   discarded independently. If an explicit retry cannot verify the peer, reopen
-  the exact link once the peer returns to retry with the original submission ID. Drafts
+  the exact link once the peer returns to retry with the original submission ID.
+  For an agent of the serving session that is gone, the page shows its saved text with
+  **Discard**. A prompt that is still being sent shows **Sending…** there instead. Drafts
   saved before peer identity was recorded stay in browser storage without
   transferring to a peer composer.
 - **Actions sheet** (phones, below 720px): **Focus on desktop** (labeled with the
@@ -773,15 +850,19 @@ plugin configuration or secrets.
   it into **Cancel** and **Send Esc**. Only Send Esc sends a single `Esc`.
   Cancel, Escape inside the toolbar, a change of agent, moving focus out of
   the toolbar or clicking anywhere outside it cancels it. Switching the
-  Timeline, Term or Split tab therefore cancels it too. For
+  Timeline, Term or Split tab therefore cancels it too. While the `Esc` is on its
+  way the button reads **Sending…** and cannot be pressed again. For
   agents in the serving session it also shows **Move**, **Dupe**, **Fork ▾**
-  (an inline provider choice with **Cancel**) and **Close**. Move and Close
+  (an inline provider choice with **Cancel**) and **Close**. A moving line under a
+  pressed control shows that it is running; the other controls stay in place. Move and Close
   open their sheets. **Send keys** opens the Inspector's **Keys** tab with all
   19 allowlisted keys. **Sequence** (the default) builds up to eight keys with
   a preview, **Clear** and **Send**, exactly as the phone sheet does.
   **Instant** sends each key as one request when you press it; keys refuse
   presses until its reply arrives, and nothing is retried. Pressed keys and
-  Send keep keyboard focus while they wait, so the drawer stays open. If the agent
+  Send keep keyboard focus while they wait, so the drawer stays open. After a
+  mouse click on an Instant key, the focus stays in the pad but leaves the key, so
+  **Enter** does not send it again. If the agent
   changed or disappeared, the keys are not sent, the view refreshes and a
   scoped peer is rejected. The pad is disabled and cleared while actions are
   unavailable, and switching agents clears it. Narrowing below 720px moves an
@@ -844,6 +925,7 @@ for unknown-command errors, argument validation,
 mode changes or dialogs; use the key controls to answer dialogs. Commands such
 as `/new`, `/clear` or conversation selectors may replace the conversation; the
 app refreshes the target and never redirects a saved submission to a replacement.
+Text that you are typing follows (see [Target changes](#target-changes)).
 A command does not wait for a normal prompt-completion hook. An uncertain retry
 uses the same submission ID and inspects its retained receipt without executing
 it again; nothing retries automatically.
@@ -855,13 +937,19 @@ Drafts and submissions are kept per agent identity (`id`, `kind`,
 `/login` in the same tab, but not closing the tab, and they are not shared
 between tabs. Every edit saves the draft. Before a prompt is sent, the app
 stores the target, the frozen text and a new submission ID, then reads the
-record back. If that write fails, **Send** is blocked and the draft stays on
-screen for copying.
+record back. The same write empties the draft. If it fails, **Send** is blocked and
+the draft stays on screen for copying.
+
+A message that was not delivered, or whose outcome is unknown, returns to the prompt
+box if the box is blank. The same applies to a reload while it is being sent. Text that you typed meanwhile stays as it is and is never joined to the message.
+The panel then shows the whole message: a refused one offers **Put the text back**, which adds
+it above your text, and **Discard**; an uncertain one offers the choices below. A refused
+message stays in the panel until you choose, also after a later send or a reload.
 
 Only native `submitted` (prompt acceptance), `steered` (text and Enter delivered
 to a working agent, not yet acknowledged) or `command_sent` (command delivery)
 for the same target and submission ID
-clears the attempt, and the draft if it was not edited meanwhile. An HTTP `200`
+clears the attempt. An HTTP `200`
 is not success on its own: native outcomes such as `timed_out` or
 `status_unavailable` arrive inside a `200`. Definite failures, such as
 `rejected`, `prompt_delivery: "not_sent"` or a native policy rejection
@@ -869,8 +957,12 @@ is not success on its own: native outcomes such as `timed_out` or
 outcomes (timeouts, network errors, other HTTP errors including `401` while
 sending, unreadable replies, or a reload during sending) show "Outcome unknown — check the timeline" with
 **Retry same submission**, which reuses the same ID and text, and **Discard**.
+A retry that a native policy rejects stays uncertain, because the first attempt
+may have been delivered.
 Nothing is resent automatically, including after sign-in, reload or reopening
-the agent.
+the agent. If you have opened another agent by the time a message fails or its
+outcome is unknown, a notice names the agent it was for, and its card says **Not
+sent**.
 
 A message sent while an earlier prompt to the same agent is still being delivered
 is held, shows "Sending…", and follows it. The earlier prompt may come from another
@@ -899,7 +991,20 @@ change of the pane's agent kind or conversation disables the affected record.
 The prompt is never redirected to the replacement. You choose **Use the text as
 a new draft**, which sends with a new submission ID, or **Discard**. Records
 from an earlier conversation of the same pane appear above the composer with
-the same choices. Keys and interrupts that get a `409` report that nothing was
+the same choices. Text that is already in the prompt box stays, below the text you bring back.
+**Discard** drops the message, and leaves other text in the box.
+
+A draft that was never sent follows a local agent to its new conversation while the
+prompt box has the focus. The text, the caret and the focus do not change. If the last
+message from this page was a slash command, such as `/clear`, the draft is sent as
+usual. Otherwise the first **Enter** or **Send** only shows "This agent started a new
+conversation." and the next one sends; a double press does not count as both. If the draft
+cannot follow while you type, the rest of the sentence is held the same way. The hold survives a reload
+and ends when you empty the box. A draft without the focus stays with the earlier conversation in the
+panel above the composer, so the empty box cannot send it. So does a draft beside an uncertain
+message, a draft for another kind of agent, and a draft for a scoped peer.
+
+Keys and interrupts that get a `409` report that nothing was
 sent and refresh the view; focus does the same for `target_changed`.
 
 ### Polling, staleness and Retry-After
@@ -910,7 +1015,8 @@ Network errors, timeouts, unreadable replies and `429`/`502`/`503`/`504` back
 off from 2 to 30 seconds, or follow `Retry-After` (at least one second, at
 most ten minutes). Manual refresh waits out a pending `Retry-After`. Other
 errors retry after 30 seconds. While a read is failing, the last data stays on
-screen, dimmed, with a banner such as "Offline · updated 2m ago". Actions
+screen, dimmed, with a banner such as "Offline · updated 2m ago", or "Offline · not
+loaded yet" before the first answer ("showing an earlier copy" if this tab has one). Actions
 (prompt, keys, focus) never retry automatically.
 
 App routes return `503` with `Retry-After: 5` when native agent views are

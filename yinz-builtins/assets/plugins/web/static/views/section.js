@@ -2,7 +2,7 @@
 // Below the desktop tier the page has a header with Back and the shared Menu;
 // at desktop width it keeps the workbench command bar in section mode.
 import { createSectionContext, createSectionHost, restoreScroll } from '../section-host.js';
-import { Banner, cx, html, useEffect, useLayoutEffect, useRef, useState } from './ui.js';
+import { Banner, Loading, cx, html, useEffect, useLayoutEffect, useRef, useState } from './ui.js';
 import { ShellMenu } from './shell.js';
 import { WorkbenchBar } from './topbar.js';
 
@@ -156,7 +156,7 @@ export function SectionPage({ env, route, section, tiers }) {
         </div>
       </header>`}
     <main key="main" class="section-main" id="section-main" tabindex="-1" aria-label=${section.label} ref=${main}>
-      ${hostState.status === 'loading' ? html`<p class="empty" id="section-loading" role="status">Loading…</p>` : null}
+      ${hostState.status === 'loading' ? html`<${Loading} class="loading-area" id="section-loading" label=${`Loading ${section.label}…`} />` : null}
       ${error ? html`<${Banner} id="section-error" tone="error" actions=${html`
           <button type="button" class="button" id="section-error-agents" onClick=${() => env.pushHash('#/')}>Back to Agents</button>
           <button type="button" class="button" id="section-error-reload" onClick=${() => window.location.reload()}>Reload</button>`}>

@@ -1,7 +1,7 @@
 // Bottom composer and submission retry UI, driven by submission.js.
-import { describeError } from '../api.js';
-import { recordView, STEERED_TEXT, UNKNOWN_TEXT } from '../submission.js';
-import { html, useState, useEffect, useLayoutEffect, useMemo, useRef, cx } from './ui.js';
+import { KEYS, describeError } from '../api.js';
+import { recordView, MOVED_TEXT, STEERED_TEXT, targetKey, UNKNOWN_TEXT } from '../submission.js';
+import { html, useState, useEffect, useLayoutEffect, useMemo, useRef, cx, Loading } from './ui.js';
 import { Sheet } from './sheets.js';
 
 function useSubmissions(env) {
@@ -9,6 +9,35 @@ function useSubmissions(env) {
   useEffect(() => env.submissions.subscribe(() => setVersion((v) => v + 1)), []);
 }
 
+const SENDING_TEXT = 'Sending… waiting for delivery or prompt confirmation.';
+// Two presses closer than this are one press, which must not also confirm or send.
+const DOUBLE_PRESS_MS = 500;
+// When a button last put text into the prompt box or retried, and gave the box the focus: a
+// second press then lands there. An edit resets it.
+let insertedAt = -Infinity;
+const CHORD = /^(Mac|iP)/.test(navigator.platform) ? 'Cmd+Enter' : 'Ctrl+Enter';
+// For a browser that does not store the choice below.
+let sendKeyChoice = null;
+
+/** Whether Enter or a chord sends: one choice for this browser. Enter is the default. */
+export function useSendKey(env) {
+  const read = () => (env.local.get(KEYS.sendKey).value ?? sendKeyChoice) === 'chord' ? CHORD : 'Enter';
+  const [key, setKey] = useState(read);
+  useEffect(() => {
+    // Another tab changed it.
+    const changed = (event) => { if (event.key === KEYS.sendKey || event.key === null) setKey(read()); };
+    window.addEventListener('storage', changed);
+    return () => window.removeEventListener('storage', changed);
+  }, []);
+  function toggle() {
+    sendKeyChoice = key === 'Enter' ? 'chord' : 'enter';
+    env.local.set(KEYS.sendKey, sendKeyChoice);
+    setKey(key === 'Enter' ? CHORD : 'Enter');
+  }
+  return [key, toggle];
+}
+
+// The rows of a read-only recovery box. The prompt box follows its own text (.composer-grow).
 function rowsFor(text) {
   const lines = (text.match(/\n/g) || []).length + 1;
   const wrapped = Math.ceil(text.length / 40);
@@ -18,6 +47,11 @@ function rowsFor(text) {
 function preview(text) {
   const t = String(text || '').replace(/\s+/g, ' ').trim();
   return t.length > 140 ? `${t.slice(0, 140)}…` : t;
+}
+
+/** All of a text that is in no box, so it can be read before it is discarded. */
+function FullText({ text }) {
+  return html`<p class="submission-text submission-full" tabindex="0">${text}</p>`;
 }
 
 /**
@@ -46,7 +80,7 @@ export function PromptsPicker({ env, onPick }) {
       <input type="search" id="prompts-filter" class="input" value=${filter} autocomplete="off" data-autofocus
         onInput=${(e) => setFilter(e.currentTarget.value)} />
     </label>
-    ${state.loading ? html`<p class="empty">Loading…</p>` : null}
+    ${state.loading ? html`<${Loading} label="Loading past prompts…" />` : null}
     ${state.error ? html`<p class="error-text" role="alert">${state.error}</p>` : null}
     ${!state.loading && !state.error && !shown.length ? html`<p class="empty">No matching prompts.</p>` : null}
     <ul class="prompt-list">
@@ -69,35 +103,58 @@ function PromptsSheet({ env, onPick, onClose }) {
 /** Append a past prompt to the target's draft on its own line. */
 export function appendPrompt(env, target, text) {
   if (!target) return;
+  insertedAt = performance.now();
   const rec = env.submissions.get(target);
   const draft = rec ? rec.draft : '';
   env.submissions.setDraft(target, draft.trim() ? `${draft}\n${text}` : text);
 }
 
-/** Records written for an earlier identity of this pane: explicit adopt or discard. */
+/**
+ * Records written for an earlier identity of this pane, or for an agent that is gone:
+ * explicit adopt or discard. A prompt still on its way offers neither, because its
+ * text would look unsent.
+ */
 export function StaleSubmissions({ env, agentId, current, canPrompt, scoped = false, dock = false }) {
   useSubmissions(env);
+  const box = useRef(null);
+  const hadFocus = !!box.current?.contains(document.activeElement);
+  // Discarding can remove its own button. The selected view's tab takes the focus, not
+  // another Discard that a held key would press.
+  useLayoutEffect(() => {
+    if (hadFocus && document.activeElement === document.body) {
+      document.querySelector('.detail-header [role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+    }
+  });
   const records = env.submissions.staleRecords(agentId, current);
   if (!records.length) return null;
-  return html`<div class=${cx('stale-submissions', dock && 'composer-dock')}>
+  return html`<div class=${cx('stale-submissions', dock && 'composer-dock')} ref=${box}>
     ${records.map((rec) => {
       const text = rec.pending ? rec.pending.text : rec.draft;
       const adopted = rec.adopted && current && rec.adopted.session_id === current.session_id && rec.adopted.kind === current.kind;
       const shared = rec.pending && rec.draft === text;
       const edited = rec.pending && rec.draft && !shared;
-      return html`<div class="submission-panel submission-incompatible" role="alert" key=${`${rec.target.kind}|${rec.target.session_id}`}>
+      const sending = rec.pending?.state === 'sending';
+      // Refused while the box held newer text (submission.js).
+      const refused = rec.lastFailure?.text;
+      return html`<div class="submission-panel submission-incompatible" role=${sending ? 'status' : 'alert'} key=${`${rec.target.kind}|${rec.target.session_id}`}>
         <p class="submission-message">${rec.incompatible ? rec.incompatible.reason
+          : sending ? SENDING_TEXT
           : rec.pending ? `${UNKNOWN_TEXT}. The agent is unavailable, so it cannot be retried now.`
             : 'Draft saved for this agent while it is unavailable.'}
-          ${rec.incompatible && rec.pending && rec.pending.state === 'unknown' ? ` ${UNKNOWN_TEXT}.` : ''}</p>
-        ${scoped ? html`<label>${rec.pending ? 'Attempted prompt' : 'Saved draft'}
+          ${rec.incompatible && rec.pending && rec.pending.state === 'unknown' ? ` ${UNKNOWN_TEXT}.` : ''}
+          ${rec.incompatible && sending ? ' It is still being sent to the earlier conversation…' : ''}</p>
+        ${scoped ? html`${text ? html`<label>${rec.pending ? 'Attempted prompt' : 'Saved draft'}
           <textarea class="composer-input" readonly rows=${rowsFor(text)} value=${text}></textarea>
-        </label>
+        </label>` : null}
         ${edited ? html`<label>Edited draft
           <textarea class="composer-input" readonly rows=${rowsFor(rec.draft)} value=${rec.draft}></textarea>
-        </label>` : null}` : html`<p class="submission-text">${preview(text)}</p>`}
+        </label>` : null}
+        ${refused ? html`<label>Refused prompt
+          <textarea class="composer-input" readonly rows=${rowsFor(refused)} value=${refused}></textarea>
+        </label>` : null}`
+        : [refused, text, edited && rec.draft].filter(Boolean).map((part) => html`<${FullText} text=${part} />`)}
         <div class="submission-actions">
-          ${current && canPrompt && !adopted ? html`<button type="button" class="button submission-adopt"
+          ${current && canPrompt && !adopted && !sending ? html`<button type="button" class="button submission-adopt"
             onClick=${() => env.submissions.adopt(rec.target, current)}>Use as a new draft for the current conversation</button>` : null}
           ${adopted ? html`<span class="hint">Copied into the current draft.</span>` : null}
           ${scoped ? html`
@@ -106,23 +163,45 @@ export function StaleSubmissions({ env, agentId, current, canPrompt, scoped = fa
               ${shared ? 'Discard shared saved text' : 'Discard attempted prompt'}</button>` : null}
             ${!shared && rec.draft ? html`<button type="button" class="button"
               onClick=${() => env.submissions.discardUnavailable(rec.target, 'draft')}>
-              ${edited ? 'Discard edited draft' : 'Discard saved draft'}</button>` : null}`
-            : html`<button type="button" class="button submission-discard-stale"
-              onClick=${() => env.submissions.discard(rec.target)}>Discard</button>`}
+              ${edited ? 'Discard edited draft' : 'Discard saved draft'}</button>` : null}
+            ${refused ? html`<button type="button" class="button"
+              onClick=${() => env.submissions.discardUnavailable(rec.target, 'refused')}>Discard refused prompt</button>` : null}`
+            : sending ? null : html`<button type="button" class="button submission-discard-stale"
+              onClick=${() => env.submissions.discardSaved(rec.target)}>Discard</button>`}
         </div>
       </div>`;
     })}
   </div>`;
 }
 
+// The history entry whose prompt box takes the focus when it can first be used.
+let arrival = null;
+
+/**
+ * Focus the prompt box of the agent this history entry has just opened, once, unless
+ * something else has the focus or the user presses anything first: keys typed before then
+ * are lost, and the rest alone could say something else. Desktop only.
+ */
+export function focusPromptOnArrival() {
+  arrival?.drop();
+  const presses = ['keydown', 'pointerdown'];
+  const drop = () => {
+    arrival = null;
+    for (const type of presses) document.removeEventListener(type, drop, true);
+  };
+  arrival = { entry: window.history.state?.yinzIndex, drop };
+  for (const type of presses) document.addEventListener(type, drop, true);
+}
+
 /**
  * `inspectorPrompts` ({ shown, blocked, toggle }) is set at 720 px and wider: ☰ then
  * toggles the inspector's Prompts tab instead of opening the phone sheet;
  * `blocked` shows it unavailable while a busy inspector task holds the column.
- * `onPromptsSheet` reports whether the phone sheet is mounted. `onSend` runs as a
- * prompt goes out.
+ * `onPromptsSheet` reports whether the phone sheet is mounted. `onEdit` runs as the
+ * user writes, `onSend` as a prompt goes out. `seen` returns what the timeline shows,
+ * which a queued message is compared with, and `showsQueued` whether it shows that message.
  */
-export function Composer({ env, live, target, enabled, onTargetChanged, desktop = false, inspectorPrompts = null, onPromptsSheet, onSend }) {
+export function Composer({ env, live, target, enabled, onTargetChanged, desktop = false, inspectorPrompts = null, onPromptsSheet, onEdit, onSend, seen, showsQueued = false }) {
   useSubmissions(env);
   const [prompts, setPrompts] = useState(false);
   // The drawer closes on an outside pointerdown, before ☰'s click runs. A
@@ -131,6 +210,10 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
   const promptsPress = useRef(null);
   const [problem, setProblem] = useState(null);
   const [discarding, setDiscarding] = useState(false);
+  const [sendKey, toggleSendKey] = useSendKey(env);
+  // Why the last press did not send: { key, draft, reason }, or { key, held, at } for a
+  // draft that the next press sends.
+  const [refusal, setRefusal] = useState(null);
   const canPrompt = !!live && live.can_prompt === true && !!target;
   const reason = !live ? null
     : !enabled ? 'Actions are disabled while the agent is unavailable.'
@@ -142,8 +225,11 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
   const draft = rec ? rec.draft : '';
 
   function settled(state) {
-    if (state === 'steered') env.toast(STEERED_TEXT);
-    else if (state === 'incompatible' || state === 'command_sent') onTargetChanged(state);
+    if (state === 'steered') {
+      // The queued message shows it in the timeline. The app itself tells about an agent
+      // that has left the screen, by name.
+      if (!showsQueued && env.onScreen(target.id)) env.toast(STEERED_TEXT);
+    } else if (state === 'incompatible' || state === 'command_sent') onTargetChanged(state);
   }
   // Send and Retry turn off or leave once used, which would drop the focus and the
   // next words typed. After a tap, that would open the on-screen keyboard.
@@ -155,15 +241,26 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
   }
   async function send(event) {
     setProblem(null);
+    const confirmed = !!note && !!refusal.held;
+    if (rec?.moved && !sendDisabled) {
+      const at = performance.now();
+      if (!confirmed) {
+        setRefusal({ key: targetKey(target), held: event ? 'Send' : sendKey, at });
+        return;
+      }
+      if (event?.detail > 1 || at - refusal.at < DOUBLE_PRESS_MS) return;
+    }
+    setRefusal(null);
     if (!sendDisabled) sent(event);
-    const r = await env.submissions.send(target, { canPrompt: canPrompt && enabled, reason });
+    const r = await env.submissions.send(target, { canPrompt: canPrompt && enabled, reason, confirmed, seen: seen?.() });
     if (!r.ok) setProblem(r.reason);
     else settled(r.classification?.state);
   }
   async function retry(event) {
     setProblem(null);
+    insertedAt = performance.now();
     sent(event);
-    const r = await env.submissions.retry(target);
+    const r = await env.submissions.retry(target, { seen: seen?.() });
     if (r.classification?.verificationLost) onTargetChanged('incompatible');
     else settled(r.classification?.state);
   }
@@ -177,9 +274,22 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
       setDiscarding(false);
     }
   }
+  function edit(event) {
+    if (!target) return;
+    insertedAt = -Infinity;
+    env.submissions.setDraft(target, event.currentTarget.value);
+    onEdit?.();
+  }
   function pick(text) {
     setPrompts(false);
     appendPrompt(env, target, text);
+    onEdit?.();
+  }
+  function putBack() {
+    insertedAt = performance.now();
+    env.submissions.restoreFailed(target);
+    onEdit?.();
+    document.getElementById('composer-input')?.focus({ preventScroll: true });
   }
   function openPrompts(event) {
     const press = promptsPress.current;
@@ -191,23 +301,51 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
   const sendProblem = target ? env.submissions.sendProblem(target, { canPrompt: canPrompt && enabled, reason }) : 'No live agent.';
   const sendDisabled = blocked || !!sendProblem;
   const promptsSheet = prompts && !blocked;
+  // After every render, because the prompt box can become usable long after the page opens.
+  useLayoutEffect(() => {
+    if (!arrival || !desktop || blocked || arrival.entry !== window.history.state?.yinzIndex) return;
+    // The page that is about to be replaced can still render, with the focus in its box.
+    if (document.activeElement?.id === 'composer-input') return;
+    if (document.activeElement === document.body) document.getElementById('composer-input').focus({ preventScroll: true });
+    arrival.drop();
+  });
   // Name the recipient where a prompt could be typed for the wrong agent.
   const guidance = desktop && !blocked
-    ? `Message ${live?.pane?.trim() ? `[${live.pane}]` : 'this agent'} · Enter sends` : null;
+    ? `Message ${live?.pane?.trim() ? `[${live.pane}]` : 'this agent'} · ${sendKey} sends` : null;
+  // The line lasts until the draft, or what stands in its way, changes.
+  const note = !refusal || !target || refusal.key !== targetKey(target) || !draft.trim() ? null
+    : refusal.held ? rec.moved && !sendDisabled ? `${MOVED_TEXT} Press ${refusal.held} again to send your draft there.` : null
+      : refusal.draft !== draft || refusal.reason !== sendProblem ? null
+        : sending ? `This message is not sent yet. Press ${sendKey} again when the last one is delivered.`
+          : `Not sent. ${sendProblem}`;
+  // A failed attempt's own text returns to a blank box. Beside newer text it stays here.
+  const failure = view.state === 'incompatible' || (rec?.pending && !rec.lastFailure?.text) ? null : rec?.lastFailure;
+  const refused = failure?.text ? html`<p class="hint">This message was not sent. It is kept here because the prompt box has newer text.</p>
+    <${FullText} text=${failure.text} />` : null;
+  const failureActions = !failure ? null : html`
+    ${refused ? html`<button type="button" class="button" id="submission-put-back" disabled=${blocked} onClick=${putBack}>Put the text back</button>` : null}
+    <button type="button" class="link-button" onClick=${() => env.submissions.dismissFailure(target)}>${refused ? 'Discard' : 'Dismiss'}</button>`;
+  const otherKey = sendKey === 'Enter' ? CHORD : 'Enter';
+  const newlineKey = sendKey === 'Enter' ? 'Shift+Enter' : 'Enter';
   useLayoutEffect(() => {
     if (!promptsSheet) return undefined;
     onPromptsSheet?.(true);
     return () => onPromptsSheet?.(false);
   }, [promptsSheet]);
 
-  // Enter sends and Shift+Enter inserts a newline. Ctrl+Enter and Cmd+Enter also
-  // send, through the same guards; other modifier combinations keep the default.
+  // Enter sends, unless the user chose the chord, and Shift+Enter inserts a newline.
+  // Ctrl+Enter and Cmd+Enter always send, through the same guards; other modifier
+  // combinations keep the default.
   function onKeyDown(event) {
     if (event.key !== 'Enter' || event.shiftKey || event.altKey || (event.ctrlKey && event.metaKey)) return;
     // Some IMEs report keyCode 229 while committing text even after compositionend.
     if (event.isComposing || event.keyCode === 229) return;
+    if (sendKey !== 'Enter' && !event.ctrlKey && !event.metaKey) return;
     event.preventDefault();
-    if (!event.repeat && !sendDisabled) void send();
+    // The second Enter of a double press on a past prompt, or on Retry, lands here.
+    if (event.repeat || performance.now() - insertedAt < DOUBLE_PRESS_MS) return;
+    if (!sendDisabled) void send();
+    else if (target) setRefusal({ key: targetKey(target), draft, reason: sendProblem });
   }
 
   return html`<div class="composer" id="composer">
@@ -215,7 +353,7 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
       This browser is not saving drafts (${persistence}). Your text is kept on this page only, and sending is blocked if the prompt safety record cannot be saved.</p>` : null}
     ${view.state === 'unknown' && !rec.incompatible ? html`<div class="submission-panel submission-unknown" id="submission-unknown" role="alert">
       <p class="submission-message">${view.message || UNKNOWN_TEXT}</p>
-      <p class="submission-text">${preview(view.text)}</p>
+      ${draft === view.text ? html`<p class="submission-text">${preview(view.text)}</p>` : html`<${FullText} text=${view.text} />`}
       <div class="submission-actions">
         <button type="button" class="button button-primary" id="submission-retry" disabled=${!enabled} onClick=${retry}>Retry same submission</button>
         <button type="button" class="button" id="submission-discard" onClick=${() => env.submissions.discard(target)}>Discard</button>
@@ -223,27 +361,31 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
     </div>` : null}
     ${view.state === 'incompatible' && target ? html`<div class="submission-panel submission-incompatible" id="submission-incompatible" role="alert">
       <p class="submission-message">${view.message}</p>
+      ${[rec.lastFailure?.text, rec.pending?.text].filter((text) => text && text !== draft).map((text) => html`<${FullText} text=${text} />`)}
       <div class="submission-actions">
-        <button type="button" class="button" id="submission-reopen" disabled=${!enabled || !canPrompt} onClick=${() => env.submissions.reopen(target)}>Use the text as a new draft</button>
-        <button type="button" class="button" id="submission-discard" onClick=${() => env.submissions.discard(target)}>Discard</button>
+        <button type="button" class="button" id="submission-reopen" disabled=${!enabled || !canPrompt || rec.pending?.state === 'sending'} onClick=${() => env.submissions.reopen(target)}>Use the text as a new draft</button>
+        ${rec.pending || rec.lastFailure || !draft ? html`<button type="button" class="button" id="submission-discard" onClick=${() => env.submissions.discard(target)}>Discard</button>` : null}
       </div>
     </div>` : null}
-    ${view.state === 'failed' ? html`<div class="submission-panel submission-failed" id="submission-failed" role="alert">
-      <p class="submission-message">${view.message}</p>
-      ${view.unconfirmed ? html`<p class="hint">If the agent runs it later, that turn appears in the timeline without a submission.</p>` : null}
+    ${failure && !failure.notice ? html`<div class="submission-panel submission-failed" id="submission-failed" role="alert">
+      <p class="submission-message">${failure.message}</p>
+      ${refused}
+      ${failure.unconfirmed ? html`<p class="hint">If the agent runs it later, that turn appears in the timeline without a submission.</p>` : null}
       <div class="submission-actions">
-        ${view.unconfirmed ? html`<button type="button" class="button" id="submission-discard-unconfirmed" disabled=${!enabled || discarding}
+        ${failure.unconfirmed ? html`<button type="button" class="button" id="submission-discard-unconfirmed" disabled=${!enabled || discarding}
           onClick=${discardUnconfirmed}>Discard unconfirmed submission</button>` : null}
-        <button type="button" class="link-button" onClick=${() => env.submissions.dismissFailure(target)}>Dismiss</button>
+        ${failureActions}
       </div>
     </div>` : null}
-    ${view.state === 'notice' ? html`<div class="submission-panel submission-notice" id="submission-notice" role="status">
-      <p class="submission-message">${view.message}</p>
-      <div class="submission-actions"><button type="button" class="link-button" onClick=${() => env.submissions.dismissFailure(target)}>Dismiss</button></div>
+    ${failure?.notice ? html`<div class="submission-panel submission-notice" id="submission-notice" role="status">
+      <p class="submission-message">${failure.message}</p>
+      ${refused}
+      <div class="submission-actions">${failureActions}</div>
     </div>` : null}
-    ${sending ? html`<p class="submission-panel submission-sending" id="submission-sending" role="status">Sending… waiting for delivery or prompt confirmation.</p>` : null}
+    ${sending ? html`<p class=${desktop ? 'visually-hidden' : 'submission-panel submission-sending'} id="submission-sending" role="status">${SENDING_TEXT}</p>` : null}
     ${reason ? html`<p class="composer-reason" id="composer-reason">${reason}</p>` : null}
     ${problem && problem !== sendProblem ? html`<p class="composer-reason error-text" role="alert">${problem}</p>` : null}
+    <p class="composer-note" id="composer-note" role="status">${note}</p>
     <div class="composer-row">
       <button type="button" class="icon-button" id="composer-prompts" aria-label="Past prompts"
         aria-haspopup=${inspectorPrompts ? null : 'dialog'} aria-controls=${inspectorPrompts ? 'detail-inspector' : null}
@@ -252,14 +394,23 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
         onPointerDown=${() => { promptsPress.current = inspectorPrompts ? inspectorPrompts.shown : null; }}
         onClick=${openPrompts}>☰</button>
       <label class="visually-hidden" for="composer-input">Prompt</label>
-      <textarea id="composer-input" class="composer-input" rows=${rowsFor(draft)} value=${draft} disabled=${blocked}
-        autocomplete="off" autocapitalize="sentences" spellcheck="true"
-        placeholder=${guidance} aria-describedby=${guidance ? 'composer-keys' : null}
-        onKeyDown=${onKeyDown} onInput=${(e) => target && env.submissions.setDraft(target, e.currentTarget.value)}></textarea>
+      <div class="composer-grow" data-value=${draft}>
+        <textarea id="composer-input" class="composer-input" rows="1" value=${draft} disabled=${blocked}
+          autocomplete="off" autocapitalize="sentences" spellcheck="true"
+          placeholder=${guidance} aria-describedby=${guidance ? 'composer-keys' : null}
+          onKeyDown=${onKeyDown} onInput=${edit}></textarea>
+      </div>
       <button type="button" class=${cx('button', 'button-primary', 'composer-send')} id="composer-send"
-        disabled=${sendDisabled} title=${sendProblem || (desktop ? 'Send (Enter)' : 'Send')} onClick=${send}>Send</button>
+        disabled=${sendDisabled} aria-busy=${sending ? 'true' : null}
+        title=${sending ? SENDING_TEXT : sendProblem || (desktop || sendKey !== 'Enter' ? `Send (${sendKey})` : 'Send')}
+        onKeyDown=${(event) => { if (event.repeat && event.key === 'Enter') event.preventDefault(); }} onClick=${send}>Send</button>
+      ${desktop ? html`<button type="button" class="composer-send-key" id="composer-send-key" onClick=${toggleSendKey}
+        onMouseDown=${(event) => event.preventDefault() /* The next Enter belongs to the text. */}
+        aria-label=${`${sendKey} sends. Use ${otherKey} instead.`}
+        title=${`${sendKey} sends and ${newlineKey} adds a line. Click to send with ${otherKey} instead.`}>
+        <span>${sendKey}</span><span>sends</span></button>` : null}
     </div>
-    ${guidance ? html`<span class="visually-hidden" id="composer-keys">Enter sends. Shift+Enter adds a line.</span>` : null}
+    ${guidance ? html`<span class="visually-hidden" id="composer-keys">${sendKey} sends. ${newlineKey} adds a line.</span>` : null}
     ${promptsSheet ? html`<${PromptsSheet} env=${env} onPick=${pick} onClose=${() => setPrompts(false)} />` : null}
   </div>`;
 }

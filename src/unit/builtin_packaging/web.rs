@@ -614,7 +614,7 @@ const SINK_TOKENS: &[&str] = &[
 /// the VENDOR.md digest check, so changing any vendor file requires re-auditing
 /// it and updating both records.
 const VENDOR_SINKS: &[(&str, &[(&str, usize)])] = &[
-    ("vendor/xterm.mjs", &[("setAttribute", 22), (".style", 120)]),
+    ("vendor/xterm.mjs", &[("setAttribute", 21), (".style", 121)]),
     ("vendor/hooks.module.js", &[]),
     ("vendor/htm.module.js", &[]),
     (

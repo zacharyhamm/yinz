@@ -3,10 +3,10 @@ import {
   KEYS, readBootstrapConfig, safeStorage, createTokenStore, createApi, describeError,
   saveReturn, setNotice, takeNotice, logoutNotice, createPoller,
 } from './api.js';
-import { createSubmissions } from './submission.js';
-import { cardDetail, detailCardRow, detailHash, peerRow, parseHash, entryState, groupHash, validSectionPath } from './app-route.js';
-import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, cx } from './views/ui.js';
-import { groupAgents, visibleListCardControl, visibleListPosition, waitingAfter, ListView } from './views/list.js';
+import { createSubmissions, outcomeNotice } from './submission.js';
+import { cardDetail, controlTarget, detailCardRow, detailHash, peerRow, parseHash, entryState, groupHash, validSectionPath } from './app-route.js';
+import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useNow, usePoller, usePressed, Loading, paneTitle, cx, FAILED } from './views/ui.js';
+import { groupAgents, isFinished, trackFinished, visibleListCardControl, visibleListPosition, waitingAfter, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
 import { Inspector } from './views/inspector.js';
 import { StartSheet, takeLeftStart, useSubmitLock } from './views/manage.js';
@@ -74,6 +74,17 @@ function entryPosition(entry, route) {
   const saved = listScroll.get(entry);
   return saved?.section === undefined || route.view === 'section' ? saved : undefined;
 }
+// The agent whose prompt box is on screen, and the last name of each one. A title can be
+// a whole first prompt, which would bury what a message says about the agent.
+let openAgent = null;
+const agentNames = new Map();
+const NAME_LENGTH = 60;
+// Which agents have finished (see trackFinished) and when the user interrupted one. A
+// section page replaces the Agents pages, which find both here when they return.
+let seenAgents = null;
+const interruptions = new Map();
+// An agent that still works this long after Esc went on, so a later end is its own.
+const INTERRUPTED_MS = 10000;
 const documentId = crypto.getRandomValues(new Uint32Array(4)).join('-');
 let lastEntry = null;
 let lastHash = window.location.hash;
@@ -142,6 +153,24 @@ function useDetailVisit(detail, entry, implicit, rejected) {
     retarget: (nextRun) => { visit.run = nextRun; },
     reopen: () => { last.current = null; },
   };
+}
+
+/** The desktop center while no agent is open: the agents are loading, failed or absent. */
+function EmptyCenter({ state, loaded, group, refresh }) {
+  const [retrying, retry] = usePressed(refresh);
+  const failed = !loaded && ['offline', 'retrying', 'error'].includes(state?.status);
+  const now = useNow();
+  // The server can ask for a pause, which a manual retry respects too.
+  const wait = failed && state.retryAfterAt ? Math.max(0, Math.ceil((state.retryAfterAt - now) / 1000)) : 0;
+  // The list beside it says the same, and is the one that is announced.
+  return html`<div class="empty-center" id="empty-center" aria-hidden=${!loaded && !failed ? 'true' : null}>
+    ${failed ? html`<p>Could not load the agents. Yinz ${wait > 0 ? `tries again in ${wait} s` : 'keeps trying'}.</p>
+        <button type="button" class="button" id="empty-center-retry" aria-disabled=${wait > 0 ? 'true' : null}
+          aria-busy=${retrying ? 'true' : null} onClick=${wait > 0 ? null : retry}>Retry now</button>`
+      : !loaded ? html`<${Loading} label="Loading agents…" />`
+      : group ? html`<p>The agents in this group cannot be opened here.</p>`
+      : html`<p>No agent is open. Choose + Start agent above to start one.</p>`}
+  </div>`;
 }
 
 function AgentPages({ route, env }) {
@@ -368,6 +397,29 @@ function AgentPages({ route, env }) {
       return next;
     });
   }
+  useLayoutEffect(() => {
+    openAgent = detail?.bind ? detail.id : null;
+  }, [detail?.id, detail?.bind]);
+  useLayoutEffect(() => () => { openAgent = null; }, []);
+  useLayoutEffect(() => {
+    for (const row of agents) {
+      const target = controlTarget(row, session);
+      if (target) env.named(target.id, row);
+    }
+  }, [agents]);
+  const [hidden, setHidden] = useState(env.visibility.isHidden);
+  useLayoutEffect(() => env.visibility.subscribe(() => setHidden(env.visibility.isHidden())), []);
+  const [seen, setSeen] = useState(seenAgents);
+  // Before paint, so an agent that finished never shows Idle first.
+  useLayoutEffect(() => {
+    if (!data) return;
+    for (const row of agents) {
+      const id = row.ref?.id;
+      if (row.state === 'busy' && listState.updatedAt - interruptions.get(id) >= INTERRUPTED_MS) interruptions.delete(id);
+    }
+    seenAgents = trackFinished(seenAgents, agents, { open: hidden ? null : currentRow, stopped: (row) => interruptions.has(row.ref?.id) });
+    setSeen(seenAgents);
+  }, [agents, currentRow, hidden]);
   // An implicit preview picks the first openable card, even for duplicate public IDs.
   const storedRow = detail && !detail.bind && (explicit ? currentRow : detailCardRow(agents, detail, session));
   const storedSource = storedRow && peerRow(storedRow, session) && detail.id === storedRow.id
@@ -399,7 +451,8 @@ function AgentPages({ route, env }) {
     (region?.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])') ?? region)?.focus({ preventScroll: true });
   };
   const launchWait = launcher?.launch && launcher.entry === entry ? launcher.launch : null;
-  const start = !launchWait && !anyBusy ? () => {
+  // A launch that is ready to open no longer waits, so another can start.
+  const start = (!launchWait || !listWait) && !anyBusy ? () => {
     if (startForm) {
       focusStartTask();
       return;
@@ -488,7 +541,7 @@ function AgentPages({ route, env }) {
       wide=${wide} desktop=${desktop} waiting=${waiting} listJump=${listJump} resizePosition=${position?.route === route ? position : null} consumeResizePosition=${consumeResizePosition}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer}
       launch=${launchWait} endLaunch=${() => setLauncher((value) => value?.launch === launchWait ? null : value)}
-      start=${start} startActive=${startPanel} />`}
+      start=${start} startActive=${startPanel} finished=${desktop ? (row) => isFinished(seen, row) : undefined} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
       showBack=${!wide} wide=${wide} sectionReturn=${explicit ? route.sectionReturn : null}
       groupKey=${wide ? selected?.key : detailGroupKey}
@@ -496,6 +549,7 @@ function AgentPages({ route, env }) {
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
       refreshAgents=${refresh} agentsRequestId=${agentsRequestId} inspector=${inspectorProps} waiting=${waiting} listJump=${listJump}
       reportBusy=${setDetailBusy} onEditStart=${editStart} others=${nextProps} />`}
+    ${desktop && !detail && html`<${EmptyCenter} state=${listState} loaded=${!!data} group=${selected} refresh=${refresh} />`}
     ${startSheet}
   </div>`;
 }
@@ -590,6 +644,16 @@ function App({ initialNotice }) {
     session,
     timelines,
     submissions,
+    /** Whether this agent's prompt box is on screen. */
+    onScreen: (id) => openAgent === id,
+    /** Records that the user has just sent Esc to this agent. */
+    interrupted: (id) => interruptions.set(id, Date.now()),
+    /** `fallback`: only for an agent that no list has named. */
+    named(id, row, { fallback = false } = {}) {
+      if (fallback && agentNames.has(id)) return;
+      const title = Array.from(row.title || row.id);
+      agentNames.set(id, paneTitle(row, title.length > NAME_LENGTH ? `${title.slice(0, NAME_LENGTH - 1).join('')}…` : title.join('')));
+    },
     visibility,
     notice,
     clearNotice: () => setNoticeText(''),
@@ -636,6 +700,13 @@ function App({ initialNotice }) {
       toLogin(logoutNotice({ ...r, all }));
     },
   };
+  // A reply can arrive after the user has moved on to another agent, whose page does not
+  // show it. The way to the sign-in page tells its own reason.
+  useEffect(() => submissions.subscribe((target, classification) => {
+    if (leaving || loggingOut || env.onScreen(target.id)) return;
+    const notice = outcomeNotice(classification, agentNames.get(target.id) ?? 'An agent');
+    if (notice) env.toast(notice.text, notice.failed ? FAILED : undefined);
+  }), []);
   const section = route.view === 'section' ? sectionById(route.id) : null;
   // Each toast message is a new node, so repeating one shows and announces it again.
   return html`<div class="app">
@@ -677,7 +748,8 @@ function Connecting({ onReady }) {
   const failed = state && state.error && state.status !== 'unauthenticated';
   return html`<main class="connecting" id="connecting">
     <h1 class="header-title">${config.title}</h1>
-    <p role="status" aria-live="polite">${failed ? `${describeError(state.error)} Retrying…` : 'Connecting…'}</p>
+    ${failed ? html`<p role="alert">${describeError(state.error)} Retrying…</p>`
+      : html`<${Loading} class="loading-area" label="Connecting…" />`}
   </main>`;
 }
 

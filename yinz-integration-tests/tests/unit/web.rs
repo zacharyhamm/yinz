@@ -2603,12 +2603,12 @@ fn run_browser_checks(
         let _ = done.send(child.wait_with_output());
     });
     // run.mjs bounds every wait itself; this deadline only reaps a wedged browser, so it sits
-    // well above the default suite's runtime: 152 scenarios took about 680 seconds of scenario
-    // time at load 3, no single one over 25 seconds. Split it with YINZ_WEB_BROWSER_SHARD=k/n.
+    // well above the default suite's runtime: 283 scenarios take about 1080 seconds of scenario
+    // time at load 14, no single one over 25 seconds. Split it with YINZ_WEB_BROWSER_SHARD=k/n.
     // SIGTERM lets it close Firefox before exiting. The nextest override for this test in
     // .config/nextest.toml must stay above this deadline plus the SIGTERM grace.
     let output = finished
-        .recv_timeout(Duration::from_secs(1500))
+        .recv_timeout(Duration::from_secs(2100))
         .unwrap_or_else(|_| {
             let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
             finished

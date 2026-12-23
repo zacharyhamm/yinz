@@ -11,7 +11,7 @@ import { staticUrl } from './fakes.mjs';
 
 const {
   compareCursor, rangeOverlaps, rangeContains, mergeEvents, displayItems, sortEvents,
-  TimelineCache, TimelineStore, ToolsReader, toolRecords,
+  TimelineCache, TimelineStore, ToolsReader, toolRecords, clockText, dayStart, dayLabel, timelineRows,
 } = await import(staticUrl('timeline.js'));
 const { requestUrl } = await import(staticUrl('api.js'));
 
@@ -726,4 +726,54 @@ test('a result cut shorter than its call keeps the arguments of the call', () =>
   assert.deepEqual([record.main, JSON.parse(record.rest).content.length, record.status], ['/w/new.rs', 50, 'completed']);
   const [search] = toolRecords([toolEvent(1, { name: 'Grep', arguments: payload({ pattern: 'fn drain', path: '/w/src' }) })]);
   assert.deepEqual([search.main, JSON.parse(search.rest).path], ['fn drain', '/w/src']);
+});
+
+test('a server time loses its date, and any other text stays whole', () => {
+  // The texts of ClientTimeZone::timestamp (yinz-runtime/src/unit/client_time.rs).
+  for (const [time, clock] of [
+    ['Dec. 21st, 2026, 4:12pm', '4:12pm'], ['May 2nd, 2026, 12am', '12am'], ['Sept. 13th, 1999, 11:05am', '11:05am'], ['June 3rd, 2026, 9pm', '9pm'],
+    ['Time unavailable', 'Time unavailable'], ['12:44', '12:44'], ['2026-12-21, 4:12pm', '2026-12-21, 4:12pm'], ['', ''], [undefined, undefined],
+  ]) assert.equal(clockText(time), clock);
+});
+
+test('days are named relative to today, also where the clocks change', (t) => {
+  const zone = process.env.TZ;
+  t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
+  process.env.TZ = 'America/New_York';
+  const day = (...parts) => dayStart(new Date(...parts).getTime());
+  const today = day(2026, 11, 23, 9, 30);
+  assert.equal(today, new Date(2026, 11, 23).getTime());
+  assert.equal(dayLabel(today, today), 'Today');
+  assert.equal(dayLabel(day(2026, 11, 22, 23, 59), today), 'Yesterday');
+  assert.equal(dayLabel(day(2026, 11, 21), today), 'Mon, Dec 21');
+  assert.equal(dayLabel(day(2025, 11, 31), today), 'Wed, Dec 31, 2025');
+  assert.equal(dayLabel(day(2026, 11, 24), today), 'Thu, Dec 24');
+  // The day before each of these has 23 or 25 hours.
+  assert.equal(dayLabel(day(2026, 2, 8), day(2026, 2, 9)), 'Yesterday');
+  assert.equal(dayLabel(day(2026, 10, 1), day(2026, 10, 2)), 'Yesterday');
+  for (const ms of [null, undefined, NaN, 9e15]) assert.equal(dayStart(ms), null);
+});
+
+test('each day has one divider, before its first dated item, with a key that older items keep', () => {
+  const at = (days, minutes) => new Date(2026, 11, 20 + days, 10, minutes).getTime();
+  const today = dayStart(at(3, 0));
+  const item = (revision, created_at_ms, time = 'Dec. 21st, 2026, 4:12pm') => ({ key: `e${revision}`, created_at_ms, time });
+  const shown = [item(4, at(1, 0)), item(5, at(2, 0)), item(6, at(2, 5)), item(7, at(3, 0))];
+  const rows = timelineRows(shown, today);
+  assert.deepEqual(rows.map((row) => row.day ?? row.key), ['Mon, Dec 21', 'e4', 'Yesterday', 'e5', 'e6', 'Today', 'e7']);
+  assert.equal(new Set(rows.map((row) => row.key)).size, rows.length);
+  assert.deepEqual([rows[1].time, rows[1].clock], ['Dec. 21st, 2026, 4:12pm', '4:12pm']);
+
+  // Items without a time sort first and get no divider. Older ones of the same day go under its divider.
+  const older = timelineRows([item(1, null, 'Time unavailable'), item(2, at(0, 0)), item(3, at(1, -30)), ...shown], today);
+  assert.deepEqual(older.map((row) => row.day ?? row.key),
+    ['e1', 'Sun, Dec 20', 'e2', 'Mon, Dec 21', 'e3', 'e4', 'Yesterday', 'e5', 'e6', 'Today', 'e7']);
+  assert.equal(older[0].clock, 'Time unavailable');
+  assert.equal(older.find((row) => row.day === 'Mon, Dec 21').key, rows[0].key);
+
+  // At midnight the same dividers get other names.
+  const tomorrow = timelineRows(shown, dayStart(at(4, 0)));
+  assert.deepEqual(tomorrow.map((row) => row.key), rows.map((row) => row.key));
+  assert.deepEqual(tomorrow.filter((row) => row.day).map((row) => row.day), ['Mon, Dec 21', 'Tue, Dec 22', 'Yesterday']);
+  assert.deepEqual(timelineRows([], today), []);
 });

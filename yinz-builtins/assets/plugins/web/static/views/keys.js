@@ -8,7 +8,7 @@
 // unlock a second one. KeysSheet (below 720 px) and the inspector's Keys tab
 // share KeysPad and the same request and target_changed handling.
 import { QUICK_KEYS, describeError } from '../api.js';
-import { html, keyLabel, keyName, doneText, cx, FAILED } from './ui.js';
+import { html, useRef, keyLabel, keyName, doneText, cx, FAILED } from './ui.js';
 import { Sheet } from './sheets.js';
 
 export const KEYS_IDLE = Object.freeze({ mode: 'sequence', keys: [], busy: false, result: null });
@@ -77,6 +77,13 @@ export function KeysPad({ env, target, state, setState, lock, onTargetGone, mode
   const instant = modes && state.mode === 'instant';
   const actions = keysActions({ env, target, state, setState, lock, onTargetGone, instant });
   const full = !instant && state.keys.length >= MAX_SEQUENCE;
+  const grid = useRef(null);
+  function press(k, event) {
+    actions.press(k);
+    // After a mouse press, Enter or Space must not send the key again. The focus stays in
+    // the pad, so the drawer stays open.
+    if (instant && event.detail && window.matchMedia('(pointer: fine)').matches) grid.current.focus({ preventScroll: true });
+  }
   const setMode = (mode) => setState((s) => (s.busy || s.mode === mode ? s : { ...s, mode, keys: [] }));
   return html`<div class="keys-pad">
     ${modes ? html`<div class="segmented keys-modes" role="group" aria-label="Send mode">
@@ -89,9 +96,9 @@ export function KeysPad({ env, target, state, setState, lock, onTargetGone, mode
     ${reason ? html`<p class="composer-reason" id="keys-unavailable">${reason}</p>` : null}
     ${instant ? html`<p class="hint" id="keys-instant-hint">Each key is sent once, as soon as you press it.</p>`
       : html`<p class="keys-sequence" id="keys-sequence" aria-live="polite">${state.keys.length ? state.keys.map(keyLabel).join(' ') : 'No keys selected'}</p>`}
-    <div class="key-grid" role="group" aria-label="Keys">
+    <div class="key-grid" role="group" aria-label="Keys" tabindex=${instant ? -1 : null} ref=${grid}>
       ${QUICK_KEYS.map((k) => html`<button type="button" class="quick-key" data-key=${k} aria-label=${keyName(k)}
-        disabled=${disabled} aria-disabled=${held(disabled, full || state.busy)} onClick=${() => actions.press(k)}>${keyLabel(k)}</button>`)}
+        disabled=${disabled} aria-disabled=${held(disabled, full || state.busy)} onClick=${(event) => press(k, event)}>${keyLabel(k)}</button>`)}
     </div>
     ${modes && !instant ? html`<div class="keys-actions"><${SequenceButtons} state=${state} actions=${actions} disabled=${disabled} /></div>` : null}
     ${state.result && !disabled ? html`<p class="keys-result" id="keys-result" role="status">${state.result}</p>` : null}

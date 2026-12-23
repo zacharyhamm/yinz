@@ -38,8 +38,12 @@ export function centerView(requested, { tier, actions = false, pending = false, 
   return 'timeline';
 }
 
+/** Why a control waits while its agent is looked up. Nothing says yet that it is unavailable. */
+export const CONNECTING_REASON = 'Still connecting to this agent.';
+
 /** Why the desktop Split segment is unavailable, or null when selecting it works. */
-export function splitBlocked({ actions = false, splitRoom = false, inspectorOpen = false, tasksBusy = false } = {}) {
+export function splitBlocked({ actions = false, connecting = false, splitRoom = false, inspectorOpen = false, tasksBusy = false } = {}) {
+  if (connecting) return CONNECTING_REASON;
   if (!actions) return 'Actions are disabled while the agent is unavailable.';
   if (!splitRoom) return 'Split needs a wider window.';
   if (inspectorOpen && tasksBusy) return 'Split is available when the current task finishes.';

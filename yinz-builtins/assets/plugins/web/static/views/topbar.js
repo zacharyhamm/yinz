@@ -1,7 +1,7 @@
 import { ageText, describeError, freshnessText } from '../api.js';
 import { SectionNav } from './shell.js';
 import { SiriContent } from './siri.js';
-import { cx, html, useLayoutEffect, useRef, useState } from './ui.js';
+import { cx, html, useLayoutEffect, usePressed, useRef, useState } from './ui.js';
 import { Fragment } from '../vendor/preact.module.js';
 
 // `requested` is a read the user asked for. Background polls run every few seconds,
@@ -67,13 +67,7 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
   const progress = useRef(null);
   const returnFocus = useRef(null);
   // A Refresh press shows its progress until that read, or the one it joined, settles.
-  const [requested, setRequested] = useState(false);
-  const mounted = useRef(true);
-  useLayoutEffect(() => () => { mounted.current = false; }, []);
-  function requestRefresh() {
-    setRequested(true);
-    Promise.resolve(refresh()).finally(() => { if (mounted.current) setRequested(false); });
-  }
+  const [requested, requestRefresh] = usePressed(refresh);
   const active = document.activeElement;
   const pushOpener = support ? pushButton : pushErrorButton;
   const panels = { metadata, siri, push: pushPanel };
@@ -161,7 +155,7 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
 
   const session = state?.data?.session;
   const [status, shortStatus] = statusLabels(state, now, requested);
-  const age = state?.updatedAt == null ? 'Never updated' : `Last updated ${ageText(state.updatedAt, now)}`;
+  const age = state?.updatedAt == null ? 'Not loaded yet' : `Last updated ${ageText(state.updatedAt, now)}`;
   const reason = state?.error && describeError(state.error).replace(/ Try again in \d+ s\.$/, '');
   const pushLabel = support ? 'Push unavailable' : busy ? 'Push…'
     : needsCheck ? 'Retry Push' : enabled ? 'Push: On' : 'Push: Off';
@@ -191,7 +185,8 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
       ${waiting > 0 ? html`<p>${waiting} need you</p>` : null}
       ${reason ? html`<p>${reason}</p>` : null}
     </section>` : null}
-    <button type="button" class="button workbench-refresh" id="list-refresh" ref=${refreshButton} aria-label="Refresh" title="Refresh" onClick=${requestRefresh}>
+    <button type="button" class="button workbench-refresh" id="list-refresh" ref=${refreshButton} aria-label="Refresh" title="Refresh"
+      aria-busy=${requested ? 'true' : null} onClick=${requestRefresh}>
       <span class="workbench-full-label">Refresh</span><span class="workbench-short-label workbench-tight-label" aria-hidden="true">↻</span>
       <${CommandIcon} path=${refreshIcon} />
     </button>

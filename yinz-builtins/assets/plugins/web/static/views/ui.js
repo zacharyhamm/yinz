@@ -94,6 +94,25 @@ export function Banner({ id, tone = 'info', children, actions, focusRef }) {
   </div>`;
 }
 
+/** An area that is still loading. `label` names what is coming, such as "Loading
+ * timeline…". It appears after a short delay, so a fast reply shows no flash.
+ * A pressed control shows its own progress with aria-busy instead (app.css). */
+export function Loading({ label, id, class: cls = '' }) {
+  return html`<p class=${cx('loading', cls)} id=${id} role="status">
+    <span class="spinner" aria-hidden="true"></span><span class="loading-text">${label}</span></p>`;
+}
+
+/** [busy, press]: `press` runs `action`, and `busy` lasts until what it returned settles. */
+export function usePressed(action) {
+  const [busy, setBusy] = useState(false);
+  const mounted = useRef(true);
+  useLayoutEffect(() => () => { mounted.current = false; }, []);
+  return [busy, () => {
+    setBusy(true);
+    return Promise.resolve(action()).finally(() => { if (mounted.current) setBusy(false); });
+  }];
+}
+
 export function Freshness({ state, now, id }) {
   if (!state) return null;
   const stale = state.status === 'offline' || state.status === 'retrying' || state.status === 'error';
@@ -121,14 +140,35 @@ export function StateBadge({ row }) {
   </span>`;
 }
 
+const UNSENT_LABELS = { unsent: 'Not sent', draft: 'Draft' };
+const UNSENT_TITLES = {
+  unsent: 'A message was not sent, or its outcome is not known. Open the agent to check it.',
+  draft: 'This agent has a draft you have not sent.',
+};
+
+/** The words for a submission summary, or null when the list does not mark it. */
+export function unsentLabel(summary) {
+  return UNSENT_LABELS[summary] ?? null;
+}
+
+export function UnsentBadge({ summary }) {
+  const label = unsentLabel(summary);
+  return label ? html`<span class=${`badge badge-${summary}`} title=${UNSENT_TITLES[summary]}>${label}</span>` : null;
+}
+
 /** Labelled indicators; colour is never the only signal. Hook-supplied
  * `row.badges` are rendered server-side by the `agent-row` hook into row.html.
- * `age` is a waitingAge(); the card link's name carries its spoken form. */
-export function RowBadges({ row, showState = true, peerSession = row?.session, age = null }) {
+ * `age` is a waitingAge(); the card link's name carries its spoken form. `finished`
+ * replaces Idle, and `unsent` is what the agent's prompt box still holds. */
+export function RowBadges({ row, showState = true, peerSession = row?.session, age = null, finished = false, unsent = null }) {
   if (!row || (!showState && !row.focused && row.current_session !== false && !row.host && !row.bubblewrap)) return null;
   return html`<span class="badges">
-    ${showState ? html`<${StateBadge} row=${row} />` : null}
+    ${!showState ? null : finished ? html`<span class="badge state-badge state-finished">
+      <span class="state-glyph" aria-hidden="true">✓</span>
+      <span class="state-text">Finished</span>
+    </span>` : html`<${StateBadge} row=${row} />`}
     ${age ? html`<span class="badge badge-age" title="Time since the agent last reported">${age.label}</span>` : null}
+    <${UnsentBadge} summary=${unsent} />
     ${row.focused ? html`<span class="badge badge-focused" title="Focused on the desktop"><span aria-hidden="true">⌖</span> focused</span>` : null}
     ${row.current_session === false ? html`<span class="badge badge-peer">session ${String(peerSession || '')}</span>` : null}
     ${row.host ? html`<span class="badge badge-host">@${String(row.host)}</span>` : null}
@@ -149,8 +189,10 @@ function text(value) {
 /** The command palette's usage column (`agent_header`), from the server's
  * quota display: remaining weekly share, the 5-hour window, other windows, reset.
  * `stale` marks a retained reply whose refresh failed: the server computed its
- * labels when it answered, so they would otherwise stay fresh indefinitely. */
-export function UsageColumn({ display, error, stale = false }) {
+ * labels when it answered, so they would otherwise stay fresh indefinitely.
+ * `loading` is a first read that has not answered. */
+export function UsageColumn({ display, error, stale = false, loading = false }) {
+  if (loading) return html`<div class="usage usage-loading" id="usage"><${Loading} label="Loading usage…" /></div>`;
   const rows = [];
   let value = null;
   if (display && typeof display === 'object') {
@@ -191,10 +233,11 @@ export function keyName(k) {
   return KEY_NAMES[k] || `Key ${k}`;
 }
 
+/** `onKey(key, event)` runs once per press. */
 export function QuickKeys({ keys, disabled, onKey, label = 'Quick keys' }) {
   return html`<div class="quick-keys" role="group" aria-label=${label}>
     ${keys.map((k) => html`<button type="button" class="quick-key" data-key=${k} disabled=${disabled}
-      aria-label=${keyName(k)} onClick=${() => onKey(k)}>${keyLabel(k)}</button>`)}
+      aria-label=${keyName(k)} onClick=${(event) => onKey(k, event)}>${keyLabel(k)}</button>`)}
   </div>`;
 }
 

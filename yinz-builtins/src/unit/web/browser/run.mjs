@@ -130,6 +130,8 @@ class Fixture {
     this.termStream = false;
     // Whether an admitted stream grants input, as the SDK's own input route does.
     this.termStreamInput = true;
+    // New sockets send nothing until the scenario calls their answer().
+    this.termStreamHeld = false;
     this.sockets = [];
   }
   count(pathname, method) {
@@ -192,9 +194,16 @@ function agents(fx) {
   };
 }
 
-function time(rev) {
-  return `12:${String(rev % 60).padStart(2, '0')}`;
+/** The text of ClientTimeZone::timestamp (yinz-runtime/src/client_time.rs) for these pages, which are in UTC. */
+function serverTime(ms) {
+  const at = new Date(ms);
+  const day = at.getUTCDate();
+  const ordinal = (day < 11 || day > 13) && { 1: 'st', 2: 'nd', 3: 'rd' }[day % 10] || 'th';
+  const month = ['Jan.', 'Feb.', 'Mar.', 'Apr.', 'May', 'June', 'July', 'Aug.', 'Sept.', 'Oct.', 'Nov.', 'Dec.'][at.getUTCMonth()];
+  const minutes = at.getUTCMinutes() ? `:${String(at.getUTCMinutes()).padStart(2, '0')}` : '';
+  return `${month} ${day}${ordinal}, ${at.getUTCFullYear()}, ${at.getUTCHours() % 12 || 12}${minutes}${at.getUTCHours() < 12 ? 'am' : 'pm'}`;
 }
+const time = (rev) => serverTime(rev * 60000);
 
 function ev(run, rev, kind, text, extra = {}) {
   return {
@@ -313,6 +322,11 @@ function history(fx, q) {
  * box-drawn agent panel and permission prompt, then the question at the bottom.
  */
 const SCREEN_LAST = '  2. No';
+// 24-bit colors, as agents write them. Every terminal scenario renders them under the
+// page's policy, which allows no style attributes.
+const SCREEN_RED = [248, 113, 113];
+const SCREEN_GREEN = [20, 60, 30];
+const SCREEN_COLORS = `\x1b[38;2;${SCREEN_RED.join(';')};48;2;${SCREEN_GREEN.join(';')}m$ cargo test\x1b[0;32m`;
 const WIDE_PATH = '/home/dev/projects/yinz/yinz-builtins/assets/plugins/web/static/views/detail-screen-panel.js';
 const WIDE_OPTION = "2. Yes, and don't ask again this session for edits under /home/dev/projects/yinz/yinz-builtins (shift+tab)";
 const SCREEN_COLUMNS = 124;
@@ -327,7 +341,7 @@ function screenOutput(tick) {
   const older = Array.from({ length: 76 }, (_, i) => (i === 0 ? `output line 0 (read ${tick})`
     : i === 40 ? `output line 40 ${'wide-'.repeat(30)}end`
       : i >= WIDE_START && i < WIDE_START + WIDE_BLOCK.length ? WIDE_BLOCK[i - WIDE_START] : `output line ${i}`));
-  return [...older, '$ cargo test', '? Allow edit', '  1. Yes', SCREEN_LAST].join('\n');
+  return [...older, SCREEN_COLORS, '? Allow edit', '  1. Yes', SCREEN_LAST].join('\n');
 }
 
 function exactKeys(value, keys) {
@@ -502,8 +516,11 @@ function termSocket(fx, ws) {
       return;
     }
     // After a snapshot the listener sends the read that settles it, even when empty.
-    const first = frame(message.after, true);
-    if (first.snapshot) frame(first.cursor);
+    socket.answer = () => {
+      const first = frame(message.after, true);
+      if (first.snapshot) frame(first.cursor);
+    };
+    if (!fx.termStreamHeld) socket.answer();
   });
 }
 
@@ -517,7 +534,7 @@ function fixtureReply(fx, entry) {
     case '/api/history': return [200, history(fx, q)];
     case '/api/event':
       return [200, {
-        header: 'Agent · 12:44', markdown: fx.fullReply || 'full', tool: '',
+        header: 'message', markdown: fx.fullReply || 'full', tool: '',
         html: fx.readerHtml ?? `<p>${esc(fx.fullReply || 'The complete message text for revision 44.')}</p>`,
       }];
     case '/api/tools':
@@ -1356,6 +1373,8 @@ async function iphoneScreenKeys(open, customKeys) {
   await noClippedControls(page, '393px Screen');
   fs.mkdirSync(RESULTS_DIR, { recursive: true });
   await page.screenshot({ path: path.join(RESULTS_DIR, `screen-393-${keys.length}-keys.png`), mask: [page.locator('#composer-input')] });
+  // Term says that typing was lost, and takes keys again after a pause.
+  await textUntil(page, '#term-state', 'Some keys were not sent. Check the line.', 'the typing lost during catch-up');
   await page.click('.screen-keys [data-key="enter"]');
   await until('Screen Enter delivered', () => fx.count('/api/agent/keys') === 1);
   check(fx.count('/api/agent/term/input') === 0, 'keyboard input leaked during catch-up');
@@ -2175,6 +2194,8 @@ async function detailSafety(open, width, scheme) {
   await reachable(['#composer-input', '#composer-prompts']);
   await page.evaluate(() => { Storage.prototype.setItem = window.__yinzOriginalSetItem; });
   await page.fill('#composer-input', 'Recovered persistent draft');
+  // A draft that is not being typed does not follow the agent to its new conversation.
+  await page.locator('#composer-input').blur();
   fx.retarget = true;
   await fixturePoll(page, fx);
   await textUntil(page, '#banner-retargeted', 'new run', 'retarget feedback');
@@ -3263,7 +3284,7 @@ async function narrowCloseWithPendingDestination(open, reload) {
     await until('Back restores Review', () => hashOf(page) === groupRoute('browser-check', groupId));
     await page.locator(cardSelector(agent.id)).waitFor();
     await page.goForward();
-    await page.getByText('Loading agents…', { exact: true }).waitFor();
+    await page.locator('.list-main').getByText('Loading agents…', { exact: true }).waitFor();
     check(hashOf(page) === '#/', 'Forward resolved using the pre-close Agents response');
     check(!await exists(page, cardSelector(agent.id)), 'Forward restored the closed agent');
     await releaseResponse(page);
@@ -3860,6 +3881,8 @@ async function scopedPeerDetails(open) {
   await switchGroup(page, 'old-peer', 0);
   await openCard('Replacement', 'old-peer');
   await textUntil(page, '#detail-header .header-title', replacement.title, 'replacement title');
+  // The title comes from the list row. The prompt box waits for the first read.
+  await until('replacement prompt box', () => exists(page, '#composer-input'));
   check(await valueOf(page, '#composer-input') === '', 'replacement inherited the original draft');
   check(!(await exists(page, '#submission-retry, .stale-submissions')), 'replacement inherited the original attempt');
   await page.locator('#composer-input').fill('Replacement draft');
@@ -5234,7 +5257,7 @@ async function timelineResponseSpinner(open) {
   check(await page.locator(spinner).isVisible(), 'missing spinner while sending');
   check(await page.locator(spinner).evaluate((el) => getComputedStyle(el).animationName) === 'none', 'spinner animates with reduced motion');
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  check(await page.locator(spinner).evaluate((el) => getComputedStyle(el).animationName) === 'timeline-spin', 'spinner does not animate');
+  check(await page.locator(spinner).evaluate((el) => getComputedStyle(el).animationName) === 'spin', 'spinner does not animate');
 
   fx.fail.set(historyPath, { mode: 'hold', times: 1 });
   await until('held pre-confirmation history request', () => fx.held.length === 2);
@@ -11023,8 +11046,8 @@ async function desktopSplit(open) {
   await terminalFits(page);
   await until('Split pinned the Timeline', async () => (await scrollState(page)).atBottom);
   const halves = await paneWidths(page);
-  check(halves.panel >= 840 && Math.abs(halves.timeline - halves.term) <= 2 && halves.timeline + halves.term <= halves.panel + 1,
-    `Split panes are not side by side halves: ${JSON.stringify(halves)}`);
+  check(halves.panel >= 840 && Math.abs(halves.timeline * 1.5 - halves.term) <= 2 && halves.timeline >= 360
+    && halves.timeline + halves.term <= halves.panel + 1, `Split does not give Term three fifths of the center: ${JSON.stringify(halves)}`);
   check(fx.sockets.length === 1, `Split opened ${fx.sockets.length} terminal sockets`);
   await markPanes(page);
   await desktopCheck(page, 'desktop Split');
@@ -11811,10 +11834,11 @@ async function desktopUxHeader(open) {
   const column = await page.evaluate(() => {
     const rect = (sel) => document.querySelector(sel).getBoundingClientRect();
     return { widest: Math.max(...[...document.querySelectorAll('#timeline .event')].map((el) => el.getBoundingClientRect().width)),
+      composer: rect('#composer').width,
       scroll: rect('#timeline').right, pane: rect('.detail-page').right,
       left: rect('#timeline .event.kind-message').left - rect('#composer').left };
   });
-  check(column.widest <= 760 && Math.abs(column.scroll - column.pane) < 1 && Math.abs(column.left) < 12, `reading column: ${JSON.stringify(column)}`);
+  check(column.widest <= 900 && Math.abs(column.widest - column.composer) < 12 && Math.abs(column.scroll - column.pane) < 1 && Math.abs(column.left) < 12, `reading column: ${JSON.stringify(column)}`);
   await page.setViewportSize({ width: 1024, height: 768 });
   await nextFrame(page);
   await toolbarFit(page, 'split keeps full-size controls');
@@ -11960,6 +11984,1780 @@ async function desktopUxComposer(open) {
   check(heights.length === 19 && new Set(heights).size === 1, `a key label wrapped: ${heights}`);
   await page.setViewportSize({ width: 390, height: 844 });
   await until('phones keep an empty prompt box', async () => !await placeholder());
+}
+
+// Composer: what is typed, what is on its way and what was refused never mix.
+
+const PROMPT_PATH = '/api/agent/prompt';
+const sentTexts = (fx) => fx.bodies(PROMPT_PATH).map((body) => body.text);
+const draftOf = (page) => valueOf(page, '#composer-input');
+const noteOf = (page) => textOf(page, '#composer-note');
+
+async function openComposer(open, { hash = detailHash(), viewport = { width: 1280, height: 800 }, setup } = {}) {
+  const { page, fx, context } = await open({ viewport });
+  setup?.(fx);
+  await openApp(page, hash);
+  await until('enabled composer', () => page.locator('#composer-input').isEnabled());
+  await page.focus('#composer-input');
+  return { page, fx, context };
+}
+
+async function holdPrompt(page, fx, press) {
+  fx.fail.set(PROMPT_PATH, { mode: 'hold', times: 1 });
+  await press();
+  await until('the prompt request on its way', () => fx.held.length === 1);
+}
+
+function answerPrompt(fx, outcome, extra = {}) {
+  const { submission_id } = fx.bodies(PROMPT_PATH).at(-1);
+  return fx.held.shift().fulfill({ status: 200, json: { response: { outcome, submission_id, acknowledged: outcome === 'submitted',
+    prompt_delivery: outcome === 'rejected' ? 'not_sent' : 'started', ...extra } } });
+}
+
+/**
+ * A double press of Enter on `sel`, or in the prompt box without one. The page renders in between,
+ * and its clock stands still so that a busy machine can not turn it into two presses.
+ */
+const doubleEnter = (page, sel = null) => page.evaluate(async (s) => {
+  const now = performance.now();
+  performance.now = () => now;
+  const enter = () => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  if (s) document.querySelector(s).click();
+  else enter();
+  await new Promise((done) => requestAnimationFrame(() => setTimeout(done)));
+  enter();
+  delete performance.now;
+}, sel);
+
+async function polishSentMessage(open) {
+  const { page, fx } = await openComposer(open);
+  await until('timeline pinned at the bottom', async () => (await scrollState(page)).atBottom);
+  const layout = () => page.evaluate(() => ['.composer-dock', '#composer-input', '#composer-send'].map((sel) => {
+    const { x, y, width, height } = document.querySelector(sel).getBoundingClientRect();
+    return [x, y, width, height].map(Math.round);
+  }).join(' | '));
+  await page.keyboard.type('First message');
+  const before = await layout();
+  await holdPrompt(page, fx, () => page.keyboard.press('Enter'));
+  await textUntil(page, '.outgoing[data-outgoing="sending"]', 'First message', 'the message on its way in the Timeline');
+  check(await draftOf(page) === '' && await activeId(page) === 'composer-input', 'the sent text stayed in the box or the focus left it');
+  check(await page.getAttribute('#composer-send', 'aria-busy') === 'true' && (await textOf(page, '#composer-send')) === 'Send', 'Send does not show that it works');
+  check((await textOf(page, '#submission-sending')).includes('Sending'), 'the sending status is not announced');
+  check(await layout() === before, `sending moved the prompt row: ${before} -> ${await layout()}`);
+  await until('the Timeline shows the message', async () => (await scrollState(page)).atBottom);
+
+  // The next words are a message of their own, which only another press sends.
+  await page.keyboard.type('Second message');
+  check(await noteOf(page) === '', 'typing alone showed a refusal');
+  await page.keyboard.press('Enter');
+  await textUntil(page, '#composer-note', 'not sent yet', 'why Enter did not send');
+  await answerPrompt(fx, 'submitted');
+  await until('the delivery settles', async () => !await exists(page, '#submission-sending'));
+  await until('the explanation leaves with its reason', async () => await noteOf(page) === '');
+  check(!await exists(page, '.outgoing'), 'a delivered message is still shown as on its way');
+  await idle(page);
+  check(await draftOf(page) === 'Second message' && sentTexts(fx).length === 1, 'the delivery sent or changed the next message');
+  await page.keyboard.press('Enter');
+  await until('the next message is sent on request', () => sentTexts(fx).length === 2);
+  check(sentTexts(fx).join() === 'First message,Second message', `sent texts: ${sentTexts(fx)}`);
+}
+
+async function polishUndelivered(open) {
+  const { page, fx } = await openComposer(open);
+  await page.keyboard.type('Refused message');
+  await holdPrompt(page, fx, () => page.keyboard.press('Enter'));
+  await page.keyboard.type('Newer message');
+  await answerPrompt(fx, 'rejected', { message: `Refused ${XSS(5)}` });
+  await textUntil(page, '#submission-failed .submission-full', 'Refused message', 'the refused text beside newer text');
+  check(await draftOf(page) === 'Newer message', 'the refused text changed the newer one');
+  await page.reload();
+  await until('the restored draft', async () => await draftOf(page) === 'Newer message', NAVIGATION_TIMEOUT);
+  await until('actions after the reload', () => page.locator('#submission-put-back').isEnabled());
+  await doubleEnter(page, '#submission-put-back');
+  await until('both texts in order', async () => await draftOf(page) === 'Refused message\nNewer message');
+  check(await activeId(page) === 'composer-input' && !await exists(page, '#submission-put-back'), 'the text can be put back twice');
+  await idle(page);
+  check(sentTexts(fx).length === 1, 'a double press on the button sent the text');
+
+  // Uncertain, with newer text in the box: the panel holds all of the attempted text.
+  const long = Array.from({ length: 12 }, (_, i) => `Uncertain line ${i + 1}`).join('\n');
+  await page.fill('#composer-input', long);
+  await holdPrompt(page, fx, () => page.keyboard.press('Enter'));
+  await page.keyboard.type('Typed since');
+  await fx.held.shift().abort();
+  await until('all of the uncertain text', async () => await textOf(page, '#submission-unknown .submission-full') === long);
+  await page.keyboard.press('Enter');
+  await textUntil(page, '#composer-note', 'Retry or discard the previous message first', 'why the newer text waits');
+  // A long draft under the panel keeps its end and Send in view.
+  await page.keyboard.type(Array.from({ length: 30 }, () => 'more').join(' and more words '));
+  for (const height of [800, 560]) {
+    await page.setViewportSize({ width: 1280, height });
+    await nextFrame(page);
+    check(await page.evaluate(() => {
+      const dock = document.querySelector('.composer-dock').getBoundingClientRect();
+      return ['composer-send', 'composer-input'].every((id) => {
+        const { top, bottom } = document.getElementById(id).getBoundingClientRect();
+        return bottom <= dock.bottom + 1 && (id !== 'composer-send' || top >= dock.top);
+      });
+    }), `Send is out of view at ${height}px`);
+  }
+  // A phone on its side: the panel's buttons can still be scrolled into view.
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.focus('#submission-retry');
+  await until('Retry can be reached in a low window', () => page.locator('#submission-retry').evaluate((el) => {
+    el.scrollIntoView({ block: 'start' });
+    const { left, top, width, height } = el.getBoundingClientRect();
+    return document.elementFromPoint(left + width / 2, top + height / 2) === el;
+  }));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.fill('#composer-input', 'Typed since');
+  await page.click('#submission-discard');
+  await until('discarded', async () => !await exists(page, '#submission-unknown'));
+  check(await draftOf(page) === 'Typed since', 'Discard changed the newer text');
+  await page.focus('#composer-input');
+
+  // A reload in the middle of a send returns the text and sends nothing.
+  await holdPrompt(page, fx, () => page.keyboard.press('Enter'));
+  await until('the box empties', async () => await draftOf(page) === '');
+  await page.reload();
+  await until('the uncertain attempt after a reload', () => exists(page, '#submission-unknown'), NAVIGATION_TIMEOUT);
+  check(await draftOf(page) === 'Typed since', 'the reload lost the text');
+  await idle(page);
+  check(sentTexts(fx).length === 3, 'something was sent again');
+}
+
+async function polishQueuedMessage(open) {
+  const { page, fx } = await openComposer(open, { setup: (f) => { f.live = { state: 'busy' }; f.prompt = 'steered'; } });
+  await page.keyboard.type(`Queued ${XSS(6)}`);
+  await page.keyboard.press('Enter');
+  await textUntil(page, '.outgoing[data-outgoing="queued"]', 'pick it up at its next opportunity', 'the queued message');
+  check((await textOf(page, '.outgoing')).includes(XSS(6)), 'the queued text is not shown as text');
+  const reads = fx.count('/api/history');
+  await until('two later reads', () => fx.count('/api/history') >= reads + 2);
+  check(await exists(page, '.outgoing'), 'the queued message left before the agent took it up');
+  fx.latest += 5;
+  await until('a later prompt settles the queue', async () => !await exists(page, '.outgoing'));
+  await page.keyboard.type('Second in the queue');
+  await page.keyboard.press('Enter');
+  await textUntil(page, '.outgoing', 'Second in the queue', 'another queued message');
+  fx.live = { state: 'idle' };
+  await until('an idle agent settles the queue', async () => !await exists(page, '.outgoing'));
+  check(sentTexts(fx).length === 2, 'the queue was sent again');
+}
+
+async function polishDraftAfterClear(open) {
+  const { page, fx } = await openComposer(open, { setup: (f) => { f.prompt = 'command_sent'; } });
+  await page.keyboard.type('/clear');
+  await page.keyboard.press('Enter');
+  await until('the command is delivered', async () => sentTexts(fx).length === 1 && !await exists(page, '#submission-sending'));
+  await page.keyboard.type('Start on the parser');
+  for (let i = 0; i < 'parser'.length; i += 1) await page.keyboard.press('ArrowLeft');
+  await page.evaluate(() => { window.__box = document.getElementById('composer-input'); });
+  fx.prompt = 'submitted';
+  fx.retarget = true;
+  await until('the new conversation', () => hashOf(page).includes('run-7b'));
+  await page.keyboard.type('new ');
+  check(await draftOf(page) === 'Start on the new parser', `the caret moved: ${await draftOf(page)}`);
+  check(await page.evaluate(() => window.__box === document.activeElement), 'the box lost the focus');
+  check(!await exists(page, '.stale-submissions') && await noteOf(page) === '', 'a new conversation after /clear asked for a decision');
+  await page.keyboard.press('Enter');
+  await until('the next message', () => sentTexts(fx).length === 2);
+  check(fx.bodies(PROMPT_PATH)[1].agent.session_id === 'conv-2', 'the message went to the old conversation');
+}
+
+async function polishHeldDraft(open) {
+  const { page, fx } = await openComposer(open);
+  await page.keyboard.type('Written for the old conversation');
+  fx.retarget = true;
+  await until('the new conversation', () => hashOf(page).includes('run-7b'));
+  check(await draftOf(page) === 'Written for the old conversation' && await activeId(page) === 'composer-input', 'the draft did not follow');
+  await page.reload();
+  await until('the draft after a reload', async () => await draftOf(page) === 'Written for the old conversation', NAVIGATION_TIMEOUT);
+  await until('enabled composer', () => page.locator('#composer-send').isEnabled());
+  await page.focus('#composer-input');
+  await doubleEnter(page);
+  await textUntil(page, '#composer-note', 'Press Enter again to send your draft there', 'the held draft');
+  await idle(page);
+  check(sentTexts(fx).length === 0, 'a held draft was sent');
+  // The answer is the first press after the double-press limit.
+  await until('a deliberate second press sends', async () => { await page.keyboard.press('Enter'); return sentTexts(fx).length === 1; });
+  check(fx.bodies(PROMPT_PATH)[0].agent.session_id === 'conv-2', 'the message went to the old conversation');
+  await until('delivered', async () => !await exists(page, '#submission-sending'));
+  await page.keyboard.type('Next');
+  await page.keyboard.press('Enter');
+  await until('later messages are not held', () => sentTexts(fx).length === 2);
+}
+
+async function polishRestOfSentence(open) {
+  const { page, fx } = await openComposer(open);
+  await page.keyboard.type('Message without an answer');
+  await holdPrompt(page, fx, () => page.keyboard.press('Enter'));
+  await page.keyboard.type('Do not');
+  await fx.held.shift().abort();
+  await until('the uncertain message', () => exists(page, '#submission-unknown'));
+  // That message keeps the draft where it is, so the sentence is split in two.
+  fx.retarget = true;
+  await until('the new conversation', () => hashOf(page).includes('run-7b'));
+  await until('its empty prompt box', async () => await activeId(page) === 'composer-input' && await draftOf(page) === '');
+  await page.keyboard.type(' delete the sources');
+  await doubleEnter(page);
+  await textUntil(page, '#composer-note', 'Press Enter again to send your draft there', 'the held rest');
+  await idle(page);
+  check(sentTexts(fx).length === 1, 'the rest of a sentence was sent');
+  check((await textOf(page, '.stale-submissions')).includes('Do not'), 'the start of the sentence is gone');
+
+  // Discard drops what the panel shows, and not what is in the box.
+  await page.locator('.stale-submissions').getByRole('button', { name: 'Discard' }).click();
+  await until('the panel is gone', async () => !await exists(page, '.stale-submissions'));
+  check(await draftOf(page) === ' delete the sources', 'Discard changed the new draft');
+}
+
+async function polishDraftLeftBehind(open) {
+  const { page, fx } = await openComposer(open);
+  await page.keyboard.type('Not being typed');
+  await page.focus('#tab-timeline');
+  fx.retarget = true;
+  await textUntil(page, '.stale-submissions', 'Not being typed', 'the draft in the panel');
+  check(await draftOf(page) === '', 'a draft that is not being typed followed the agent');
+  await page.click('.submission-adopt');
+  await until('the draft on request', async () => await draftOf(page) === 'Not being typed');
+  check(sentTexts(fx).length === 0, 'something was sent');
+}
+
+async function polishPreviewClaim(open) {
+  const { page, fx } = await openComposer(open, { hash: '#/', setup: (f) => {
+    f.rows = ['live:dev:21', 'live:dev:22'].map((id) => row(f, id, 'idle'));
+  } });
+  const own = `#/a/${encodeURIComponent('live:dev:21')}`;
+  check(hashOf(page).startsWith('#/g/'), 'the list does not start with a preview');
+  const entries = await page.evaluate(() => window.history.length);
+  await page.keyboard.type('Rename the module');
+  await until('the agent has its own URL', () => hashOf(page).startsWith(own));
+  check(await page.evaluate(() => window.history.length) === entries, 'typing added a history entry');
+  const reads = fx.count('/api/agents');
+  fx.rows = fx.rows.slice(1);
+  await until('the list without the agent', async () => fx.count('/api/agents') >= reads + 2 && !await exists(page, cardSelector('live:dev:21')));
+  check(await draftOf(page) === 'Rename the module' && await activeId(page) === 'composer-input' && hashOf(page).startsWith(own),
+    'the prompt box changed to another agent');
+  await page.keyboard.press('Enter');
+  await until('sent', () => sentTexts(fx).length === 1);
+  check(fx.bodies(PROMPT_PATH)[0].agent.id === 'live:dev:21', 'the message went to another agent');
+}
+
+async function polishPreviewPastPrompt(open) {
+  const { page, fx } = await openComposer(open, { hash: '#/' });
+  await page.click('#composer-prompts');
+  await until('past prompts', () => exists(page, '.prompt-item'));
+  check(hashOf(page).startsWith('#/g/'), 'opening the prompts opened the agent');
+  await doubleEnter(page, '.prompt-item');
+  await until('the agent has its own URL', () => hashOf(page).startsWith(`#/a/${encodeURIComponent(AGENT_ID)}`));
+  check(await draftOf(page) !== '' && await activeId(page) === 'composer-input', 'the prompt was not added');
+  await idle(page);
+  check(sentTexts(fx).length === 0, 'a double press on a past prompt sent it');
+}
+
+async function polishRefusedEnter(open) {
+  const { page, fx } = await openComposer(open);
+  await page.evaluate(() => {
+    const box = document.getElementById('composer-input');
+    box.setRangeText(`${String.fromCharCode(27)}[31mfailed`, 0, 0, 'end');
+    box.dispatchEvent(new InputEvent('input', { bubbles: true }));
+  });
+  check(await noteOf(page) === '', 'the reason is shown before Enter');
+  await page.keyboard.press('Enter');
+  await textUntil(page, '#composer-note', 'Not sent. The prompt contains control characters.', 'why Enter did not send');
+  check(await page.getAttribute('#composer-note', 'role') === 'status' && await activeId(page) === 'composer-input', 'the reason is not announced or moved the focus');
+  await desktopCheck(page, 'a refused Enter');
+  await page.keyboard.type('x');
+  await until('an edit ends the reason', async () => await noteOf(page) === '');
+  await page.fill('#composer-input', '   ');
+  await page.keyboard.press('Enter');
+  await nextFrame(page);
+  check(await noteOf(page) === '' && sentTexts(fx).length === 0, 'a blank box asked for attention or sent');
+}
+
+async function polishSendKey(open) {
+  const { page, fx, context } = await openComposer(open);
+  const hint = () => page.getAttribute('#composer-input', 'placeholder');
+  check(await hint() === 'Message [7] · Enter sends' && (await textOf(page, '#composer-send-key')) === 'Entersends', `the default key: ${await hint()}`);
+  await page.click('#composer-send-key');
+  await until('the chord is named', async () => /^Message \[7\] · (Ctrl|Cmd)\+Enter sends$/.test(await hint()));
+  await page.focus('#composer-input');
+  await page.keyboard.type('One');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('Two');
+  check(await draftOf(page) === 'One\nTwo' && sentTexts(fx).length === 0, 'Enter sent although the chord was chosen');
+  await page.locator('#composer-input').dispatchEvent('keydown', { key: 'Enter', ctrlKey: true, isComposing: true });
+  await nextFrame(page);
+  check(sentTexts(fx).length === 0, 'an IME commit sent the draft');
+  await page.keyboard.press('Control+Enter');
+  await until('the chord sends', () => sentTexts(fx)[0] === 'One\nTwo');
+  await desktopCheck(page, 'the chord caption');
+
+  // The choice belongs to the browser: it outlives a reload and reaches its other tabs.
+  await page.reload();
+  await until('the choice after a reload', async () => /\+Enter sends$/.test(await hint() || ''), NAVIGATION_TIMEOUT);
+  const other = await context.newPage();
+  await openApp(other, detailHash());
+  await until('the choice in another tab', async () => /\+Enter sends$/.test(await other.getAttribute('#composer-input', 'placeholder') || ''));
+  await other.click('#composer-send-key');
+  await until('the change reaches the first tab', async () => await hint() === 'Message [7] · Enter sends');
+  await other.close();
+}
+
+async function polishFittingBox(open) {
+  const { page } = await openComposer(open);
+  const size = () => page.locator('#composer-input').evaluate((el) => ({ height: el.clientHeight, content: el.scrollHeight, top: el.scrollTop }));
+  const empty = await size();
+  await page.keyboard.type('word '.repeat(9).trim());
+  check((await size()).height === empty.height, `one line grew the box: ${JSON.stringify([empty, await size()])}`);
+  let last = empty.height;
+  for (const lines of [2, 3, 6]) {
+    await page.fill('#composer-input', Array.from({ length: lines }, (_, i) => `Line ${i + 1}`).join('\n'));
+    const now = await size();
+    check(now.height > last && now.content <= now.height, `${lines} lines do not fit exactly: ${JSON.stringify(now)}`);
+    last = now.height;
+  }
+  // Wrapped text and words longer than the box count as the lines they take.
+  for (const text of ['wrapped words '.repeat(20), 'x'.repeat(300), 'Ends with a new line\n']) {
+    await page.fill('#composer-input', text);
+    const now = await size();
+    check(now.content <= now.height && now.height > empty.height, `${JSON.stringify(text.slice(0, 14))} does not fit: ${JSON.stringify(now)}`);
+  }
+  await page.fill('#composer-input', Array.from({ length: 80 }, (_, i) => `Line ${i + 1}`).join('\n'));
+  const full = await size();
+  check(full.content > full.height && full.height <= 0.4 * 800 + 1, `the box has no limit: ${JSON.stringify(full)}`);
+  await desktopCheck(page, 'a full prompt box');
+  await page.fill('#composer-input', '');
+  check((await size()).height === empty.height, 'the box stayed tall');
+}
+
+async function polishSendLook(open) {
+  const { page } = await openComposer(open);
+  const look = () => page.locator('#composer-send').evaluate((el) => {
+    const { backgroundColor, color, opacity } = getComputedStyle(el);
+    return { background: backgroundColor, color, opacity };
+  });
+  const off = await look();
+  const ring = await page.locator('#composer-input').evaluate((el) => {
+    const style = getComputedStyle(el);
+    return { width: parseFloat(style.outlineWidth), offset: parseFloat(style.outlineOffset), kind: style.outlineStyle };
+  });
+  check(ring.kind !== 'none' && ring.width + ring.offset <= 0, `the dock clips the focus ring: ${JSON.stringify(ring)}`);
+  await page.keyboard.type('Ready');
+  await until('an enabled Send', () => page.locator('#composer-send').isEnabled());
+  const on = await look();
+  check(off.background !== on.background && off.color !== on.color && off.opacity === '1', `Send looks the same when it can not send: ${JSON.stringify({ off, on })}`);
+}
+
+// ---------------------------------------------------------------------------------------
+// Desktop polish: loading and progress
+
+const rectsOf = (page, selectors) => page.evaluate((list) => Object.fromEntries(list.map((sel) => {
+  const box = document.querySelector(sel)?.getBoundingClientRect();
+  return [sel, box ? [box.left, box.top, box.width, box.height].map((n) => Math.round(n)).join(' ') : null];
+})), selectors);
+const sameRects = (before, after, what) => {
+  const moved = Object.keys(before).filter((key) => before[key] !== after[key]);
+  check(!moved.length, `${what}: ${moved.map((key) => `${key} moved from ${before[key]} to ${after[key]}`).join('; ')}`);
+};
+const loadingTexts = (page, scope) => page.locator(`${scope} .loading`).allTextContents();
+const heldRead = async (fx, pathname, what) => until(what, () => fx.held.length === 1 && fx.log.some((e) => e.path === pathname));
+const answerHeld = (fx, pathname) => {
+  const [status, json] = fixtureReply(fx, fx.log.findLast((e) => e.path === pathname));
+  return fx.held.shift().fulfill({ status, json });
+};
+const CONNECTING = 'Still connecting to this agent.';
+const agentPosts = (fx) => fx.log.filter((e) => e.method === 'POST' && e.path.startsWith('/api/agent/')).length;
+
+async function polishSwitch(open) {
+  for (const viewport of [{ width: 1100, height: 760 }, { width: 1440, height: 900 }]) {
+    const { page, context, fx } = await open({ viewport });
+    const second = row(fx, 'live:dev:8', 'busy', { title: 'Refactor parser' });
+    fx.live = { state: 'busy', title: 'Refactor parser' };
+    fx.rows = [row(fx, AGENT_ID, 'busy'), second];
+    await openDetail(page, detailHash('run-8', 'timeline', second.id));
+    await until('the second agent is ready', () => page.locator('#composer-input').isEnabled());
+    await page.locator('#composer-input').fill('Draft for the second agent');
+    await cardLink(page, AGENT_ID).click();
+    await textUntil(page, '#timeline', `Message ${fx.latest}.`, 'the first agent');
+    await page.reload(); // The second agent has no timeline in memory any more.
+    await until('the first agent is ready', () => page.locator('#composer-input').isEnabled());
+    if (viewport.width < 1280) await page.click('#inspector-toggle');
+
+    fx.fail.set('/api/history', { mode: 'hold', times: 1, matches: (e) => e.query.get('agent') === second.id });
+    await cardLink(page, second.id).click();
+    await until('the first read of the second agent', () => fx.held.length === 1);
+    await textUntil(page, '.composer-dock', 'Connecting to [8]…', 'the page says what it waits for');
+    check(await textOf(page, '#detail-header .header-title') === '[8] Refactor parser', 'the clicked card did not fill the header');
+    check((await textOf(page, '.detail-summary .state-badge')).includes('Working'), 'the clicked card did not fill the state');
+    const center = await textOf(page, '.detail-page');
+    check(!/unavailable|Discard|Draft|Looking for/.test(center), `a page that only loads says otherwise: ${center}`);
+    check(!await exists(page, '#composer-input, .action-toolbar, .stale-submissions'), 'a control works before the first read');
+    check(await page.getAttribute('#tab-split', 'title') === CONNECTING, 'Split gives a reason that nobody knows yet');
+    check((await loadingTexts(page, '#timeline')).join() === 'Loading timeline…', 'the timeline does not say that it loads');
+    const inspector = '#detail-inspector';
+    check((await loadingTexts(page, inspector)).join() === 'Loading usage…,Loading agent information…,Loading run details…', 'Info states a result before the answer');
+    check(!await exists(page, '#details-latest'), 'Latest is offered before there are details');
+    await page.click('#inspector-tab-keys');
+    await textUntil(page, inspector, CONNECTING, 'Keys wait for the first read');
+    await page.click('#inspector-tab-prompts');
+    check((await loadingTexts(page, inspector)).join() === 'Loading past prompts…' && !await exists(page, '#prompts-unavailable'), 'Prompts call the agent unavailable');
+    await page.click('#inspector-tab-info');
+
+    // The held places look like the controls that take them, but none of them works.
+    const held = page.locator('.toolbar-placeholder button, .composer-pending button');
+    check(await held.count() === 9 && !(await held.evaluateAll((all) => all.filter((b) => !b.disabled)))
+      .length, 'a held place can be pressed');
+    for (const name of ['Interrupt', 'Close', 'Send']) {
+      const box = await held.filter({ hasText: name }).first().boundingBox();
+      await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+    }
+    const posts = agentPosts(fx);
+    check(posts === 0, 'pressing a held place sent something');
+    check((await styleOf(page, '.held-close', 'opacity'))[0] === '0.5', 'Close looks ready');
+    await page.focus('#inspector-toggle');
+    await page.keyboard.press('Tab');
+    check(!await page.evaluate(() => !!document.activeElement.closest('.action-bar, .composer-dock')), 'a held place takes the focus');
+
+    const places = ['#tab-timeline', '#tab-term', '#tab-split', '.detail-body', '.composer-dock', '.composer-dock .composer-send', '.action-bar',
+      '.action-bar .interrupt-slot', '.action-bar .button-danger'];
+    const before = await rectsOf(page, places);
+    check(Object.values(before).every(Boolean), `a place is not held: ${JSON.stringify(before)}`);
+    await desktopCheck(page, 'connecting');
+    await answerHeld(fx, '/api/history');
+    await until('the second agent is ready', () => page.locator('#composer-input').isEnabled());
+    check(await valueOf(page, '#composer-input') === 'Draft for the second agent', 'the draft was lost on the way');
+    check(!await exists(page, '.toolbar-placeholder, .composer-pending, .stale-submissions'), 'a held place stayed');
+    sameRects(before, await rectsOf(page, places), `connecting at ${viewport.width}px`);
+    check(await page.getAttribute('#tab-split', 'title') !== CONNECTING, 'the Split reason outlived the first read');
+
+    // A card that shows another run does not speak for this one.
+    fx.fail.set('/api/history', { mode: 'hold', times: 1, matches: (e) => e.query.get('run') === 'run-old' });
+    await page.goto(`${ORIGIN}/${detailHash('run-old', 'timeline', second.id)}`);
+    await until('the first read of the older run', () => fx.held.length === 1);
+    await textUntil(page, '.composer-dock', 'Connecting to the agent…', 'an unknown agent');
+    check(await textOf(page, '#detail-header .header-title') === second.id, 'a card for another run filled the header');
+    check(!await exists(page, '.detail-summary .state-badge'), 'a card for another run filled the state');
+    await answerHeld(fx, '/api/history');
+    await context.close();
+  }
+
+  // A phone has no toolbar and no prompt box to hold a place for.
+  const { page, fx } = await open();
+  const second = row(fx, 'live:dev:8', 'busy', { title: 'Refactor parser' });
+  fx.rows = [second];
+  await openDetail(page, detailHash('run-8', 'timeline', second.id));
+  await page.locator('#composer-input').fill('Draft on a phone');
+  await openList(page);
+  fx.fail.set('/api/history', { mode: 'hold', times: 1 });
+  await page.reload();
+  await cardLink(page, second.id).click();
+  await until('the first read on a phone', () => fx.held.length === 1);
+  await textUntil(page, '#detail-header .header-title', '[8] Refactor parser', 'the phone header');
+  check(!await exists(page, '.composer-dock, .action-bar') && !/Discard|unavailable/.test(await textOf(page, '.detail-page')),
+    'a phone calls a loading agent unavailable');
+  await answerHeld(fx, '/api/history');
+  await until('the phone draft', async () => await valueOf(page, '#composer-input') === 'Draft on a phone');
+}
+
+async function polishPeerSwitch(open) {
+  const { page, fx } = await open({ viewport: { width: 1440, height: 900 } });
+  const peer = row(fx, 'live:peer:9', 'idle', { current_session: false, session: 'peer', host: 'box', title: 'Peer agent', detail_id: peerSelector('9') });
+  fx.rows = [row(fx, AGENT_ID, 'waiting'), peer];
+  await openDetail(page);
+  await until('the first agent is ready', () => page.locator('#composer-input').isEnabled());
+  fx.fail.set('/api/history', { mode: 'hold', times: 1, matches: (e) => e.query.get('agent') === peer.detail_id });
+  await page.locator('#tab-groups-panel a').filter({ hasText: 'peer' }).click();
+  await until('the first read of the peer', () => fx.held.length === 1);
+  await textUntil(page, '.composer-dock', 'Connecting to [9]…', 'the peer connects');
+  check(await textOf(page, '#detail-header .header-title') === '[9] Peer agent', 'the peer card did not fill the header');
+  const places = ['.action-bar', '.action-bar .action-focus', '.action-bar .interrupt-slot', '.action-note', '#tab-timeline', '.detail-body', '.composer-dock'];
+  const before = await rectsOf(page, places);
+  const note = await textOf(page, '.action-note');
+  check(note.includes('belong to session peer') && await textOf(page, '.action-bar .action-focus') === 'Focus → peer', 'the held places are not those of a peer');
+  await answerHeld(fx, '/api/history');
+  await until('the peer is ready', () => page.locator('#composer-input').isEnabled());
+  sameRects(before, await rectsOf(page, places), 'connecting to a peer');
+}
+
+async function polishSavedText(open) {
+  const { page, fx } = await open({ viewport: { width: 1440, height: 900 } });
+  const second = row(fx, 'live:dev:8', 'idle');
+  fx.rows = [row(fx, AGENT_ID, 'idle'), second];
+  fx.live.state = 'idle';
+  await openDetail(page);
+  const dock = '.stale-submissions';
+  const discard = page.locator(`${dock} .submission-discard-stale`);
+
+  // A prompt on its way to an agent that goes away is neither uncertain nor lost yet.
+  fx.fail.set('/api/agent/prompt', { mode: 'hold', times: 1 });
+  await page.locator('#composer-input').fill('A prompt on its way');
+  await page.click('#composer-send');
+  await until('the prompt is on its way', () => fx.held.length === 1);
+  fx.gone = true;
+  await textUntil(page, dock, 'Sending…', 'the prompt is still on its way');
+  check((await textOf(page, dock)).includes('A prompt on its way') && await page.locator(`${dock} button`).count() === 0,
+    'a prompt that is still being sent looks unsent');
+  fx.releaseHeld();
+  await textUntil(page, dock, 'cannot be retried now', 'the lost prompt');
+  await discard.focus();
+  await page.keyboard.press('Enter');
+  await until('the attempt is discarded', async () => !await exists(page, dock));
+  check(await activeId(page) === 'tab-timeline', 'Discard dropped the focus');
+  check(fx.count('/api/agent/prompt') === 1, 'the prompt was sent again');
+
+  // A draft alone can be discarded too.
+  fx.gone = false;
+  await until('the agent is back', () => page.locator('#composer-input').isEnabled(), 40000);
+  await page.locator('#composer-input').fill('A draft alone');
+  fx.gone = true;
+  await textUntil(page, dock, 'A draft alone', 'the draft of an agent that is gone', 40000);
+  await discard.click();
+  await until('the draft is discarded', async () => !await exists(page, dock));
+  await page.reload();
+  await until('the agent is still gone', () => exists(page, '#banner-agent-gone'));
+  check(!await exists(page, dock), 'the discarded draft came back');
+  check(fx.count('/api/agent/prompt') === 1, 'a discarded draft was sent');
+}
+
+async function polishFailedRead(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await openDetail(page);
+  await page.locator('#composer-input').fill('Text that must stay in reach');
+  await idle(page);
+  const down = { mode: 'reply', times: Infinity, status: 503, body: { error: { code: 'busy', message: 'Service is starting.' } } };
+  fx.fail.set('/api/history', down);
+  await page.reload();
+  await textUntil(page, '#timeline', 'Could not load this conversation.', 'the failed first read');
+  const failed = await textOf(page, '.detail-page');
+  check(!failed.includes('Loading timeline') && failed.includes('not loaded yet') && !failed.includes('never'), `the failure still says loading: ${failed}`);
+  check((await textOf(page, '#detail-inspector')).includes('Could not load the run details.'), 'the run details do not say that the read failed');
+  check((await textOf(page, '.stale-submissions')).includes('Text that must stay in reach'), 'the saved text is out of reach');
+  await until('the header keeps the name from the card', async () => (await textOf(page, '#detail-header .header-title')).startsWith('[7] Fix flaky test'));
+
+  await page.goto(`${ORIGIN}/${detailHash('run-7', 'term')}`);
+  await textUntil(page, '#term-pending', 'Could not load this agent.', 'Term after a failed read');
+  check(!await exists(page, '#term-pending .spinner'), 'Term still says that it loads');
+  await page.goto(`${ORIGIN}/${detailHash()}`);
+  await textUntil(page, '#timeline', 'Could not load this conversation.', 'the Timeline again');
+
+  const retry = page.locator('#banner-offline').getByRole('button', { name: 'Retry' });
+  fx.fail.set('/api/history', { mode: 'hold', times: 1 });
+  await retry.click();
+  await until('Retry is on its way', () => fx.held.length === 1);
+  check(await retry.getAttribute('aria-busy') === 'true' && await textOf(page, '#timeline') === 'Could not load this conversation.', 'Retry shows no progress');
+  await answerHeld(fx, '/api/history');
+  await until('the retry brings the prompt box back', () => page.locator('#composer-input').isEnabled());
+  check(await valueOf(page, '#composer-input') === 'Text that must stay in reach' && !await exists(page, '.stale-submissions'), 'the draft was lost with the failure');
+  check(fx.count('/api/agent/prompt') === 0, 'a draft was sent');
+}
+
+async function polishEmptyCenter(open) {
+  const { page, fx } = await open({ viewport: { width: 1440, height: 900 } });
+  const center = '#empty-center';
+  fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
+  await openApp(page, '#/');
+  await textUntil(page, center, 'Loading agents…', 'the center while the agents load');
+  check(await page.locator('.list-main .loading').isVisible(), 'the list does not say that it loads');
+  await desktopCheck(page, 'loading agents');
+  fx.fail.set('/api/agents', { mode: 'reply', times: Infinity, status: 503, body: { error: { code: 'busy', message: 'Service is starting.' } } });
+  fx.releaseHeld();
+  await textUntil(page, center, 'Could not load the agents. Yinz keeps trying.', 'the center after a failure');
+  check(!/Loading/.test(await textOf(page, '#app')), 'the page still says that it loads');
+  check((await textOf(page, '#list-offline')).includes('not loaded yet'), 'the list banner names an age that does not exist');
+
+  const retry = page.locator('#empty-center-retry');
+  fx.fail.delete('/api/agents');
+  fx.rows = [];
+  await holdResponse(page, '/api/agents');
+  await retry.focus();
+  await page.keyboard.press('Enter');
+  await waitForHeldResponse(page);
+  check(await retry.getAttribute('aria-busy') === 'true', 'Retry now shows no progress');
+  await releaseResponse(page);
+  await textUntil(page, center, 'No agent is open. Choose + Start agent above to start one.', 'the center without agents');
+  check(await page.getByRole('button', { name: 'Start agent' }).count() === 1, 'the center repeats a command');
+  await page.click('#start-agent');
+  await page.locator('#task-start').waitFor();
+  await desktopCheck(page, 'Start beside an empty center');
+  fx.rows = [row(fx, 'live:dev:8', 'busy')];
+  await until('the first agent takes the center', () => exists(page, '#timeline .event'));
+  check(!await exists(page, center), 'the empty center stayed');
+
+  // Below the desktop tier the list alone says it.
+  await page.setViewportSize({ width: 1000, height: 800 });
+  fx.rows = [];
+  await until('the split tier without agents', () => exists(page, '#list-empty'));
+  check(!await exists(page, center), 'the split tier got a second message');
+}
+
+async function polishTaskProgress(open) {
+  const { page, fx } = await open({ viewport: { width: 1440, height: 900 } });
+  await openDetail(page);
+  const task = page.locator('#task-start');
+  const status = '#task-start .form-status';
+  const submit = task.locator('button[type="submit"]');
+  await holdResponse(page, '/api/agent/launch-choices');
+  await page.click('#start-agent');
+  await waitForHeldResponse(page);
+  check((await loadingTexts(page, '#task-start')).join() === 'Loading choices…', 'the form does not say that its choices load');
+  check(await task.getByLabel('Provider').locator('option').first().textContent() === 'Loading providers…', 'the provider list looks empty');
+  await releaseResponse(page);
+  await fillStart(task, 'new');
+  await task.getByLabel('Branch name').fill('topic');
+  await until('the form is complete', () => submit.isEnabled());
+  const parts = ['#task-start button[type="submit"]', '#task-start .form-actions .button', '#task-start [name="branch"]'];
+  const before = await rectsOf(page, parts);
+
+  // Saved and locked before the request, as always: only what the form shows differs.
+  fx.fail.set('/api/agent/launch', { mode: 'hold', times: 1 });
+  await submit.dblclick();
+  await until('the launch is on its way', () => fx.held.length === 1);
+  await textUntil(page, status, 'Starting the agent… Creating the worktree can take a while.', 'the start says that it is starting');
+  check(await submit.textContent() === 'Start agent' && await submit.getAttribute('aria-busy') === 'true' && await submit.isDisabled(),
+    'Start agent does not show that it runs');
+  check((await styleOf(page, parts[0], 'opacity'))[0] === '1', 'the running button is dimmed');
+  check(await valueOf(page, '#task-start [name="branch"]') === 'topic' && await task.getByLabel('Branch name').isDisabled(), 'the sent fields left or can change');
+  check(!/Check launch|Forget launch/.test(await task.textContent()), 'a start on its way looks like a failed one');
+  sameRects(before, await rectsOf(page, parts), 'submitting Start');
+  const saved = await page.evaluate((key) => sessionStorage.getItem(key), PENDING_LAUNCH);
+  check(saved && JSON.parse(saved).body.checkout.branch === 'topic', 'the launch was not saved before it was sent');
+  check(fx.count('/api/agent/launch') === 1, 'a double click sent two launches');
+
+  // An unclear reply is what turns the form into the recovery.
+  fx.releaseHeld();
+  const checkLaunch = task.getByRole('button', { name: 'Check launch' });
+  await checkLaunch.waitFor();
+  await textUntil(page, '#task-start [role="alert"]', 'Cannot reach', 'the unclear launch');
+  check(await textOf(page, status) === '', 'the status outlived the request');
+  await task.getByRole('button', { name: 'Forget launch' }).waitFor();
+  fx.fail.set('/api/agent/launch', { mode: 'hold', times: 1 });
+  await checkLaunch.click();
+  await textUntil(page, status, 'Checking the launch…', 'the check says what it does');
+  check(await checkLaunch.getAttribute('aria-busy') === 'true' && await task.getByRole('button', { name: 'Forget launch' }).isDisabled(), 'the check shows no progress');
+  fx.releaseHeld();
+  await textUntil(page, '#task-start [role="alert"]', 'Cannot reach', 'the check failed too');
+  const bodies = fx.bodies('/api/agent/launch');
+  check(bodies.length === 2 && JSON.stringify(bodies[0]) === JSON.stringify(bodies[1]), 'the check was not the same launch');
+  await forgetPendingLaunch(page);
+  await task.getByRole('button', { name: 'Cancel' }).click();
+
+  for (const { button, id, path, text, fill } of [
+    { button: '#toolbar-move', id: 'task-move', path: '/api/agent/move', text: 'Moving the agent…',
+      fill: async (form) => { await form.getByLabel('Group').selectOption('4'); await form.getByLabel('Tab', { exact: true }).selectOption('other'); } },
+    { button: '#toolbar-close', id: 'task-close-agent', path: '/api/agent/close', text: 'Closing the agent…', fill: async () => {} },
+  ]) {
+    await page.click(button);
+    const form = page.locator(`#${id}`);
+    await form.waitFor();
+    await fill(form);
+    const press = form.locator('button[type="submit"]');
+    await until('the form is complete', () => press.isEnabled());
+    const label = await press.textContent();
+    const at = await rectsOf(page, [`#${id} button[type="submit"]`]);
+    fx.fail.set(path, { mode: 'hold', times: 1 });
+    await press.click();
+    await textUntil(page, `#${id} .form-status`, text, text);
+    check(await press.textContent() === label && await press.getAttribute('aria-busy') === 'true', `${label} shows no progress`);
+    sameRects(at, await rectsOf(page, Object.keys(at)), label);
+    await until('the request is on its way', () => fx.held.length === 1);
+    fx.releaseHeld();
+    await form.getByRole('alert').waitFor();
+    check(fx.count(path) === 1 && await textOf(page, `#${id} .form-status`) === '', `${label} was sent again`);
+    await form.getByRole('button', { name: 'Cancel' }).click();
+  }
+
+  // The phone sheet says it beside its buttons, which stay where the thumb is.
+  const phone = await open();
+  await openList(phone.page);
+  await phone.page.click('#start-agent');
+  await fillStart(phone.page.locator('#sheet-start'));
+  const press = phone.page.locator('#sheet-start button[type="submit"]');
+  await until('the phone form is complete', () => press.isEnabled());
+  const sheet = ['#sheet-start', '#sheet-start button[type="submit"]', '#sheet-start .form-actions .button'];
+  const sheetBefore = await rectsOf(phone.page, sheet);
+  phone.fx.fail.set('/api/agent/launch', { mode: 'hold', times: 1 });
+  await press.click();
+  await textUntil(phone.page, '#sheet-start .form-status', 'Starting the agent…', 'the phone start');
+  sameRects(sheetBefore, await rectsOf(phone.page, sheet), 'submitting Start on a phone');
+  await noHorizontalOverflow(phone.page, 'a phone start');
+}
+
+async function polishInterrupt(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await openDetail(page);
+  const button = page.locator('#toolbar-interrupt');
+  const box = await rectsOf(page, ['#toolbar-keys', '#toolbar-move', '#tab-timeline']);
+  const confirm = async () => {
+    await button.click();
+    await page.locator('#toolbar-interrupt-confirm').click();
+  };
+  fx.fail.set('/api/agent/keys', { mode: 'hold', times: 1 });
+  await confirm();
+  await until('Esc is on its way', () => fx.held.length === 1);
+  await until('Interrupt says so', async () => await button.textContent() === 'Sending…');
+  check(await button.getAttribute('aria-busy') === 'true' && await button.getAttribute('aria-disabled') === 'true', 'Interrupt shows no progress');
+  check(await activeId(page) === 'toolbar-interrupt', 'the focus left Interrupt');
+  check((await styleOf(page, '#toolbar-interrupt', 'opacity'))[0] === '1', 'the running Interrupt is dimmed');
+  sameRects(box, await rectsOf(page, Object.keys(box)), 'sending Esc');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Space');
+  const spot = await button.boundingBox();
+  await page.mouse.dblclick(spot.x + spot.width / 2, spot.y + spot.height / 2);
+  await page.keyboard.press('Escape');
+  check(!await exists(page, '#toolbar-interrupt-confirm') && fx.count('/api/agent/keys') === 1, 'Interrupt was armed again while Esc was on its way');
+  await answerHeld(fx, '/api/agent/keys');
+  await until('Interrupt is ready again', async () => await button.textContent() === 'Interrupt' && !await button.getAttribute('aria-busy'));
+  await confirm();
+  await until('a new confirmation sends a new Esc', () => fx.count('/api/agent/keys') === 2);
+  await until('Interrupt settles', async () => !await button.getAttribute('aria-disabled'));
+
+  // A lost reply frees it too, and sends nothing by itself.
+  fx.fail.set('/api/agent/keys', { mode: 'abort', times: 1 });
+  await confirm();
+  await until('the lost Esc', () => fx.count('/api/agent/keys') === 3);
+  await until('Interrupt is ready after a lost reply', async () => await button.textContent() === 'Interrupt' && !await button.getAttribute('aria-disabled'));
+  await idle(page);
+  check(fx.count('/api/agent/keys') === 3, 'a lost Esc was sent again');
+}
+
+async function polishSteadyControls(open) {
+  for (const width of [1100, 1440]) {
+    const { page, fx, context } = await open({ viewport: { width, height: 900 } });
+    const rows = [row(fx, 'live:dev:8', 'busy'), row(fx, 'live:dev:11', 'waiting', { title: 'The next one' })];
+    fx.rows = rows;
+    await openDetail(page, detailHash('run-8', 'timeline', 'live:dev:8'));
+    await textUntil(page, '#workbench-connection', 'updated', 'the first read');
+    const commands = ['#list-refresh', '#list-next-waiting', '#start-agent'];
+    const before = await rectsOf(page, commands);
+    const hash = await hashOf(page);
+    await holdResponse(page, '/api/agents');
+    // The second click of a double click used to land on Next.
+    const point = await page.locator('#list-refresh').boundingBox();
+    await page.mouse.click(point.x + point.width - 2, point.y + point.height / 2);
+    await textUntil(page, '#workbench-connection', 'Refreshing…', 'the refresh says so');
+    sameRects(before, await rectsOf(page, commands), `refreshing at ${width}px`);
+    check(await page.getAttribute('#list-refresh', 'aria-busy') === 'true', 'Refresh shows no progress');
+    await page.mouse.click(point.x + point.width - 2, point.y + point.height / 2);
+    check(await hashOf(page) === hash, 'the second press on Refresh opened another agent');
+    await waitForHeldResponse(page);
+    await releaseResponse(page);
+    await textUntil(page, '#workbench-connection', 'updated', 'the finished refresh');
+    await until('Refresh settles', async () => !await page.getAttribute('#list-refresh', 'aria-busy'));
+    sameRects(before, await rectsOf(page, commands), `refreshed at ${width}px`);
+    await context.close();
+  }
+
+  const { page, fx } = await open({ viewport: { width: 1440, height: 900 } });
+  await openDetail(page);
+  const around = ['#toolbar-focus', '#toolbar-interrupt', '#toolbar-move', '#toolbar-dupe', '#toolbar-close', '#tab-timeline', '#tab-split', '.detail-body'];
+  const idleRects = await rectsOf(page, around);
+  fx.fail.set('/api/agent/dupe', { mode: 'hold', times: 1 });
+  await page.click('#toolbar-dupe');
+  await until('the duplicate is on its way', () => fx.held.length === 1);
+  await textUntil(page, '.action-bar [role="status"]', 'Starting a duplicate…', 'the duplicate says so');
+  check(await page.getAttribute('#toolbar-dupe', 'aria-busy') === 'true' && (await styleOf(page, '#toolbar-dupe', 'opacity'))[0] === '1', 'Dupe shows no progress');
+  sameRects(idleRects, await rectsOf(page, around), 'starting a duplicate');
+  fx.fail.set('/api/agent/dupe', launchReplyOnce(409, 'launch_rejected', 'No'));
+  fx.releaseHeld();
+  await page.locator('.action-bar [role="alert"]').waitFor();
+  await forgetPendingLaunch(page);
+  await page.reload();
+  await page.locator('#toolbar-fork').click();
+  const chip = page.locator('.action-chip').first();
+  await chip.waitFor();
+  const strip = [...around, '#toolbar-fork', '#toolbar-fork-choice-0', '#toolbar-fork-choice-1', '#toolbar-fork-cancel'];
+  const forkRects = await rectsOf(page, strip);
+  fx.fail.set('/api/agent/fork', { mode: 'hold', times: 1 });
+  await chip.click();
+  await until('the fork is on its way', () => fx.held.length === 1);
+  check((await page.locator('.action-chip').evaluateAll((all) => all.map((el) => el.getAttribute('aria-busy')))).join() === 'true,',
+    'the pressed provider is not the one that shows progress');
+  sameRects(forkRects, await rectsOf(page, strip), 'starting a fork');
+  fx.releaseHeld();
+  await page.locator('.action-bar [role="alert"]').waitFor();
+  await forgetPendingLaunch(page);
+
+  // The answer's progress follows its buttons.
+  fx.live = { run: 'run-7', ref: { ...REF7, kind: 'claude' }, state: 'waiting', pending_permission: permissionPrompt('one', '{"command":"ls"}') };
+  await fixturePoll(page, fx);
+  const allow = page.locator('.permission-card').getByRole('button', { name: 'Allow once' });
+  await allow.waitFor();
+  // Playwright scrolls the page while it waits for a button that still ignores clicks.
+  await until('the request is ready', async () => await allow.getAttribute('aria-disabled') === null);
+  await idle(page);
+  const card = ['.permission-card', '.permission-card .button'];
+  const cardRects = await rectsOf(page, card);
+  const allowBox = await allow.boundingBox();
+  await holdResponse(page, '/api/agent/question/answer');
+  await allow.click();
+  await waitForHeldResponse(page);
+  await textUntil(page, '.permission-card [role="status"]', 'Submitting…', 'the decision is on its way');
+  sameRects(cardRects, await rectsOf(page, card), 'submitting a decision');
+  const allowNow = await allow.boundingBox();
+  check(Math.abs(allowNow.x - allowBox.x) < 1 && Math.abs(allowNow.y - allowBox.y) < 1, 'the pressed answer moved');
+  await releaseResponse(page);
+  await until('the decision is submitted', () => fx.count('/api/agent/question/answer') === 1);
+}
+
+async function polishLoadingTexts(open) {
+  const { page, fx } = await open({ viewport: { width: 1440, height: 900 } });
+  await openDetail(page);
+  const inspector = '#detail-inspector';
+  const loadsAs = async (pathname, press, scope, text) => {
+    await idle(page);
+    await holdResponse(page, pathname);
+    await press();
+    await waitForHeldResponse(page);
+    check((await loadingTexts(page, scope)).join() === text, `${pathname} loads as ${JSON.stringify(await loadingTexts(page, scope))}, not ${text}`);
+    await releaseResponse(page);
+    await until(`${text} ends`, async () => !(await loadingTexts(page, scope)).length);
+  };
+  await loadsAs('/api/event', () => page.locator('.event-read').first().click(), inspector, 'Loading message…');
+  await loadsAs('/api/tools', () => page.locator('.tools-group').first().click(), inspector, 'Loading tool records…');
+  // Later pages show progress in the pressed button, which keeps its place in the tab order.
+  const more = page.locator('#reader-more');
+  await holdResponse(page, '/api/tools');
+  await more.focus();
+  await page.keyboard.press('Enter');
+  await waitForHeldResponse(page);
+  await page.keyboard.press('Enter');
+  check(await more.getAttribute('aria-busy') === 'true' && await more.textContent() === 'Load older records' && await activeId(page) === 'reader-more',
+    'loading older records changed or lost its button');
+  await releaseResponse(page);
+  await textUntil(page, inspector, 'older tool record', 'the older records');
+  check(fx.count('/api/tools') === 2, 'a second press asked again');
+
+  await loadsAs('/api/prompts', () => page.click('#inspector-tab-prompts'), inspector, 'Loading past prompts…');
+  await page.click('#inspector-tab-info');
+  await loadsAs('/api/agent/launch-choices', () => page.click('#toolbar-fork'), '.action-bar', 'Loading providers…');
+  await page.click('#toolbar-fork-cancel');
+  await loadsAs('/api/agent/destinations', () => page.click('#toolbar-move'), '#task-move', 'Loading choices…');
+  await page.locator('#task-move').getByRole('button', { name: 'Cancel' }).click();
+
+  await page.evaluate(() => { document.getElementById('timeline').scrollTop = 0; });
+  const earlier = page.locator('#timeline-earlier');
+  await earlier.waitFor();
+  await holdResponse(page, '/api/history');
+  await earlier.click();
+  await waitForHeldResponse(page);
+  check(await earlier.getAttribute('aria-busy') === 'true' && await earlier.textContent() === 'Load earlier', 'Load earlier changed its label');
+  await releaseResponse(page);
+  await until('earlier messages', () => exists(page, '#timeline [data-key="e1"]'));
+
+  // Waiting for a working agent is not the amber that asks for the person.
+  fx.live.state = 'busy';
+  await fixturePoll(page, fx);
+  await textUntil(page, '.timeline-response[role="status"]', 'Waiting for agent…', 'the waiting line');
+  check((await styleOf(page, '.timeline-response', 'color'))[0] !== WAITING, 'a working agent has the attention color');
+}
+
+/** Every text that the message at the bottom of the page shows from now on, in order. */
+async function recordToasts(page) {
+  const texts = [];
+  await page.exposeFunction('__yinzToast', (text) => { texts.push(text); });
+  await page.evaluate(() => new MutationObserver(() => {
+    const { textContent } = document.getElementById('toast');
+    if (textContent) window.__yinzToast(textContent);
+  }).observe(document.getElementById('toast'), { childList: true, subtree: true, characterData: true }));
+  return texts;
+}
+
+/** Open an agent from its card and wait for its own prompt box. */
+async function openFromCard(page, agent) {
+  await cardLink(page, agent.id).click();
+  await until(`the prompt box of ${agent.id}`, async () => await exists(page, '#composer-input:not(:disabled)')
+    && await page.getAttribute('#composer-input', 'placeholder') === `Message [${agent.pane}] · Enter sends`);
+}
+
+/** Send a prompt to `agent` and open `next` before the reply arrives. */
+async function sendAndLeave(page, agent, next, text) {
+  await openFromCard(page, agent);
+  await page.locator('#composer-input').fill(text);
+  await holdResponse(page, '/api/agent/prompt');
+  await page.keyboard.press('Enter');
+  await waitForHeldResponse(page);
+  await openFromCard(page, next);
+}
+
+/** Whether a card shows a badge and its link's accessible name has the same words. */
+async function cardMarked(page, id, badge) {
+  const badges = await page.locator(`${cardSelector(id)} .card-main > .badges > .badge`).evaluateAll((nodes) =>
+    nodes.map((node) => node.textContent.replace(/[^\w\s]/g, '').trim()));
+  const named = (await cardLink(page, id).getAttribute('aria-label')).split(', ').includes(badge);
+  check(badges.includes(badge) === named, `card ${id} shows ${badges} but is named ${await cardLink(page, id).getAttribute('aria-label')}`);
+  return named;
+}
+
+async function desktopPolishUndelivered(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const home = { tab_group: { id: 0, name: 'Home' } };
+  const first = row(fx, AGENT_ID, 'idle', { ...home, title: `Fix flaky test ${XSS(1)}` });
+  const second = row(fx, 'live:dev:8', 'busy', home);
+  fx.rows = [first, second];
+  await openList(page);
+  fx.prompt = 'rejected';
+  await sendAndLeave(page, first, second, 'Please rebase on main');
+  check(!await cardMarked(page, first.id, 'Draft') && !await cardMarked(page, first.id, 'Not sent'), 'a prompt on its way was marked');
+  await releaseResponse(page);
+  await textUntil(page, '#toast', `[7] Fix flaky test ${XSS(1)}: not sent. Refused ${XSS(5)}`, 'the refusal names the agent');
+  check(await page.locator('#toast.toast-error').count() === 1, 'the refusal looks like a success');
+  await until('the card says Not sent', () => cardMarked(page, first.id, 'Not sent'));
+  check(!await exists(page, '#submission-failed'), 'the refusal appeared on another agent');
+  await noInjection(page);
+  await page.reload();
+  await until('the mark survives a reload', async () => await exists(page, cardSelector(first.id))
+    && await cardMarked(page, first.id, 'Not sent'), NAVIGATION_TIMEOUT);
+  check(fx.count('/api/agent/prompt') === 1, 'the refused prompt was sent again');
+
+  // Its own page shows the reason and clears the mark.
+  await openFromCard(page, first);
+  await textUntil(page, '#submission-failed', 'Refused', 'the reason on its own page');
+  await page.locator('#submission-failed').getByRole('button', { name: 'Dismiss' }).click();
+  await until('Dismiss clears the mark', async () => !await cardMarked(page, first.id, 'Not sent'));
+
+  // A lost reply leaves the outcome open, and a card in another group says so too.
+  const waiting = row(fx, first.id, 'waiting', { ...home, title: 'Fix flaky test' });
+  const elsewhere = row(fx, 'live:dev:20', 'idle', { tab_group: { id: 1, name: 'Elsewhere' } });
+  fx.rows = [waiting, second, elsewhere];
+  await refreshFixture(page, fx, '/api/agents');
+  await page.locator('#composer-input').fill('Is this delivered?');
+  fx.fail.set('/api/agent/prompt', { mode: 'hold', times: 1 });
+  await page.keyboard.press('Enter');
+  await until('the prompt is on its way', () => fx.held.length === 1);
+  await switchGroup(page, 'browser-check', 1);
+  fx.releaseHeld();
+  await textUntil(page, '#toast', '[7] Fix flaky test: Outcome unknown', 'the lost reply names the agent');
+  const link = page.locator('a.waiting-row');
+  await until('the waiting row says Not sent', async () => (await textOf(page, 'a.waiting-row .badge') ?? '') === 'Not sent'
+    && (await link.getAttribute('aria-label')).split(', ').includes('Not sent'));
+  for (const width of [1100, 1280, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 800 });
+    await nextFrame(page);
+    await desktopCheck(page, `a marked waiting row at ${width}px`);
+    check(await link.locator('.waiting-row-title').evaluate((node) => node.clientWidth >= 60), `the badge squeezed out the agent's name at ${width}px`);
+  }
+  check(fx.count('/api/agent/prompt') === 2, 'an uncertain prompt was sent again');
+}
+
+async function desktopPolishOutcomeMessages(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const first = row(fx, AGENT_ID, 'busy');
+  const second = row(fx, 'live:dev:8', 'busy');
+  fx.rows = [first, second];
+  await openList(page);
+  const toasts = await recordToasts(page);
+  const steered = 'Sent. The agent will pick it up at its next opportunity.';
+  fx.prompt = 'steered';
+  await sendAndLeave(page, first, second, 'When you get to it');
+  await releaseResponse(page);
+  await textUntil(page, '#toast', `[7] Agent 7: ${steered}`, 'a message for another agent names it');
+  await until('the reply settled', () => idle(page));
+  check(JSON.stringify([...new Set(toasts)]) === JSON.stringify([`[7] Agent 7: ${steered}`]), `messages: ${toasts}`);
+
+  // The agent on screen needs no name, and its own page shows a failure.
+  await page.click('#tab-term');
+  toasts.length = 0;
+  await page.locator('#composer-input').fill('For the agent on screen');
+  await page.keyboard.press('Enter');
+  await textUntil(page, '#toast', /^Sent\. /, 'a message for the agent on screen');
+  fx.prompt = 'rejected';
+  await page.locator('#composer-input').fill('Refused on screen');
+  await page.keyboard.press('Enter');
+  await textUntil(page, '#submission-failed', 'Refused', 'the refusal beside the prompt box');
+  await nextFrame(page);
+  check(JSON.stringify([...new Set(toasts)]) === JSON.stringify([steered]), `messages for the agent on screen: ${toasts}`);
+  await page.locator('#submission-failed').getByRole('button', { name: 'Dismiss' }).click();
+
+  // A prompt that meets a replaced agent, told on a page without a prompt box for it.
+  toasts.length = 0;
+  fx.rows = [{ ...first, title: `Agent ${'x'.repeat(100)}` }, second];
+  fx.fail.set('/api/agent/prompt', { mode: 'reply', times: 1, status: 409, body: { error: { code: 'target_changed', message: 'Changed' } } });
+  await refreshFixture(page, fx, '/api/agents');
+  await sendAndLeave(page, first, second, 'For the earlier conversation');
+  fx.rows = [{ ...first, ref: { ...first.ref, session_id: 'conv-2' } }, second];
+  await releaseResponse(page);
+  await textUntil(page, '#toast', `[7] Agent ${'x'.repeat(53)}…: not sent. The agent changed or disappeared.`, 'a replaced agent with a long title');
+  await refreshFixture(page, fx, '/api/agents');
+  await until('the mark stays with the pane that replaced it', () => cardMarked(page, first.id, 'Not sent'));
+
+  // An ended sign-in explains itself on the sign-in page.
+  toasts.length = 0;
+  fx.fail.set('/api/agent/prompt', { mode: 'reply', times: 1, status: 401, body: { error: { code: 'unauthenticated' } } });
+  await sendAndLeave(page, second, first, 'Sent as the sign-in ends');
+  await page.evaluate(() => { window.__yinzReleaseResponse(); });
+  await until('the sign-in page', () => pathOf(page) === '/login', NAVIGATION_TIMEOUT);
+  check(!toasts.length, `messages on the way to the sign-in page: ${toasts}`);
+}
+
+async function desktopPolishDrafts(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const rows = [AGENT_ID, 'live:dev:8', 'live:dev:9'].map((id) => row(fx, id, 'waiting'));
+  const [first, second, third] = rows;
+  fx.rows = rows;
+  await openList(page);
+  await openFromCard(page, second);
+  await page.click('#composer-input');
+  await page.keyboard.type('A half-written thought');
+  await nextFrame(page);
+  check(!await cardMarked(page, second.id, 'Draft'), 'the open agent is marked while its draft is in view');
+  const tops = () => page.locator('.agent-card .quick-keys').evaluateAll((keys) => keys.map((node) => Math.round(node.getBoundingClientRect().top)));
+  const before = await tops();
+  await openFromCard(page, first);
+  await until('the draft left behind is marked', () => cardMarked(page, second.id, 'Draft'));
+  check(JSON.stringify(await tops()) === JSON.stringify(before), 'the badge moved the quick keys');
+  check(!await cardMarked(page, first.id, 'Draft') && !await cardMarked(page, third.id, 'Draft'), 'an agent without a draft is marked');
+  await page.reload();
+  await until('the mark survives a reload', async () => await exists(page, cardSelector(second.id))
+    && await cardMarked(page, second.id, 'Draft'), NAVIGATION_TIMEOUT);
+  await openFromCard(page, second);
+  check(await valueOf(page, '#composer-input') === 'A half-written thought', 'the draft was lost');
+  check(!await cardMarked(page, second.id, 'Draft'), 'opening the agent kept its mark');
+  await page.locator('#composer-input').fill('  \n');
+  await openFromCard(page, first);
+  check(!await cardMarked(page, second.id, 'Draft'), 'a blank draft was marked');
+  check(fx.count('/api/agent/prompt') === 0, 'a draft was sent');
+}
+
+async function desktopPolishFinished(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const home = { tab_group: { id: 0, name: 'Home' } };
+  const other = { tab_group: { id: 1, name: 'Other agents that review the parser' } };
+  const busy = (n, group) => row(fx, `live:dev:${n}`, 'busy', group);
+  const idleNow = (agent) => ({ ...agent, state: 'idle', status: 'idle' });
+  const [open7, near, interrupted, far, resting] = [busy(7, home), busy(8, home), busy(9, home), busy(21, other), row(fx, 'live:dev:20', 'idle', other)];
+  // The group page previews its first agent, which counts as looking at it.
+  fx.rows = [open7, near, interrupted, resting, far];
+  await openList(page);
+  await openFromCard(page, open7);
+  const group = async (id) => (await textOf(page, `#tab-groups-panel a[href="${groupRoute('browser-check', id)}"]`)).replace(/\s+/g, ' ');
+  const finished = (id) => cardMarked(page, id, 'Finished');
+  check(!(await group(0)).includes('finished') && !(await group(1)).includes('finished'), 'the first list marked an agent');
+  const title = await page.title();
+  const links = () => page.locator('#tab-groups-panel .group-link').evaluateAll((all) => all.map((el) => el.getBoundingClientRect().height).join());
+  const heights = await links();
+
+  fx.rows = [idleNow(open7), idleNow(near), interrupted, resting, idleNow(far)];
+  await refreshFixture(page, fx, '/api/agents');
+  await until('an agent beside the open one finished', () => finished(near.id));
+  check(!await finished(open7.id) && await cardMarked(page, open7.id, 'Idle'), 'the open agent was marked as finished elsewhere');
+  check(!await cardMarked(page, near.id, 'Idle'), 'a finished agent also says Idle');
+  check((await group(0)).includes('✓ 1, 1 finished') && (await group(1)).includes('✓ 1, 1 finished'), `group links: ${await group(0)} | ${await group(1)}`);
+  check(await links() === heights, `a mark changed the height of a group: ${heights} to ${await links()}`);
+  check(await page.title() === title, 'a finished agent changed the attention count');
+  const colors = await page.locator('.state-finished').evaluate((node) => [getComputedStyle(node).color, getComputedStyle(document.documentElement).getPropertyValue('--waiting')]);
+  check(colors[0] !== 'rgb(251, 191, 36)', `finished looks like needs you: ${colors}`);
+  for (const width of [1100, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 800 });
+    await nextFrame(page);
+    await desktopCheck(page, `finished agents at ${width}px`);
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  // The marks last until the agent is opened, or works again.
+  await refreshFixture(page, fx, '/api/agents');
+  check(await finished(near.id), 'the next list cleared the mark');
+  await openFromCard(page, near);
+  await until('opening the agent clears its mark', async () => !await finished(near.id) && !(await group(0)).includes('finished'));
+  fx.rows = [idleNow(open7), idleNow(near), interrupted, resting, far];
+  await refreshFixture(page, fx, '/api/agents');
+  await until('an agent that works again is not finished', async () => !(await group(1)).includes('finished'));
+
+  // An agent stopped from this page has not finished, even once another is open.
+  await openFromCard(page, interrupted);
+  await page.click('#toolbar-interrupt');
+  await page.click('#toolbar-interrupt-confirm');
+  await until('Esc was sent', () => fx.count('/api/agent/keys') === 1);
+  await openFromCard(page, near);
+  fx.rows = [idleNow(open7), idleNow(near), idleNow(interrupted), resting, idleNow(far)];
+  await refreshFixture(page, fx, '/api/agents');
+  await until('the other agent finished', async () => (await group(1)).includes('✓ 1, 1 finished'));
+  check(!await finished(interrupted.id) && !(await group(0)).includes('finished'), 'an interrupted agent was marked as finished');
+
+  // Below 1100 px the cards stay as they were, and a reload marks nothing.
+  await switchGroup(page, 'browser-check', 1);
+  await openFromCard(page, resting);
+  check(await finished(far.id), 'the mark did not survive a group change');
+  await page.setViewportSize({ width: 1024, height: 800 });
+  await until('no mark at 1024px', () => cardMarked(page, far.id, 'Idle'));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await until('the mark is back at 1280px', () => finished(far.id));
+  await page.reload();
+  await until('the reloaded list', () => exists(page, cardSelector(far.id)), NAVIGATION_TIMEOUT);
+  check(!await finished(far.id), 'a reload marked an agent as finished');
+}
+
+async function desktopPolishLaunchWhileTyping(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const own = row(fx, 'live:dev:8', 'busy');
+  fx.rows = [own];
+  await openList(page);
+  await openFromCard(page, own);
+  const box = page.locator('#composer-input');
+  const banner = page.locator('.banner');
+  const here = hashOf(page);
+  await page.click('#start-agent');
+  const form = page.locator('#detail-inspector');
+  await fillStart(form);
+  // The start itself can take a while, and its answer does not take the focus.
+  await holdResponse(page, '/api/agent/launch');
+  await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await waitForHeldResponse(page);
+  await box.click();
+  await page.keyboard.type('Please also ');
+  await releaseResponse(page);
+  await textUntil(page, '.banner', 'Waiting for codex', 'the launch wait');
+  check(await activeId(page) === 'composer-input', 'the start took the focus from the prompt box');
+  await page.keyboard.type('check the ');
+  const started = row(fx, AGENT_ID, 'idle', { title: 'New agent' });
+  fx.rows = [own, started];
+  await page.keyboard.type('socket backlog ');
+  await textUntil(page, '.banner', `The new codex agent in ${started.pane_id} is ready.`, 'the banner while typing');
+  await page.keyboard.type('retry');
+  check(await valueOf(page, '#composer-input') === 'Please also check the socket backlog retry' && hashOf(page) === here
+    && await activeId(page) === 'composer-input', `the new agent interrupted the typing at ${hashOf(page)}`);
+  check(await savedPendingLaunch(page) === null, 'a verified launch kept its receipt');
+  await until('another agent can be started', () => page.locator('#start-agent').isEnabled());
+  // A later list does not end the offer.
+  await refreshFixture(page, fx, '/api/agents');
+  await banner.getByRole('button', { name: 'Dismiss' }).click();
+  await until('Dismiss ends the offer', async () => await banner.count() === 0);
+  await page.keyboard.type('.');
+  check(await valueOf(page, '#composer-input') === 'Please also check the socket backlog retry.' && hashOf(page) === here,
+    'Dismiss took the focus from the prompt box');
+
+  // Dupe waits too, and Open goes to the run the agent has by then.
+  const child = row(fx, 'live:dev:9', 'idle', { pane_id: 'terminal_9', run: null });
+  await page.click('#toolbar-dupe');
+  await textUntil(page, '.banners', 'Waiting for codex', 'the Dupe wait');
+  await box.click();
+  await page.keyboard.press('End');
+  fx.rows = [own, child];
+  await page.keyboard.type(' Then stop');
+  await textUntil(page, '.banners', 'The new codex agent in terminal_9 is ready.', 'the Dupe banner while typing');
+  fx.rows = [own, { ...child, run: 'run-9' }];
+  await refreshFixture(page, fx, '/api/agents');
+  await banner.getByRole('button', { name: 'Open' }).click();
+  await until('Open shows the new agent and its prompt box', async () =>
+    hashOf(page).startsWith(`#/a/${encodeURIComponent(child.id)}?run=run-9`) && await activeId(page) === 'composer-input'
+    && await page.getAttribute('#composer-input', 'placeholder') === 'Message [9] · Enter sends');
+  check(await valueOf(page, '#composer-input') === '', 'the draft followed to the new agent');
+  await page.goBack();
+  await until('the draft stayed with its agent', async () => hashOf(page) === here
+    && await valueOf(page, '#composer-input') === 'Please also check the socket backlog retry. Then stop');
+
+  // Typing in the terminal counts, and a keyboard Dismiss keeps a place on the page.
+  await page.click('#tab-term');
+  await textUntil(page, '.xterm-rows', SCREEN_LAST, 'the terminal');
+  fx.rows = [own]; // The fixture gives every duplicate the same pane.
+  await refreshFixture(page, fx, '/api/agents');
+  await page.click('#toolbar-dupe');
+  await textUntil(page, '.banners', 'Waiting for codex', 'the second Dupe wait');
+  await page.locator('.xterm-helper-textarea').focus();
+  const inTerm = hashOf(page);
+  fx.rows = [own, row(fx, 'live:dev:10', 'idle', { pane_id: 'terminal_9' })];
+  await textUntil(page, '.banners', 'The new codex agent in terminal_9 is ready.', 'the banner beside the terminal');
+  check(hashOf(page) === inTerm && await isFocused(page.locator('.xterm-helper-textarea')), 'the new agent took the terminal away');
+  await banner.getByRole('button', { name: 'Dismiss' }).focus();
+  await page.keyboard.press('Enter');
+  await until('a keyboard Dismiss keeps the focus on the page', () => isFocused(page.locator('.detail-page')));
+  check(fx.count('/api/agent/prompt') === 0, 'a launch sent a prompt');
+}
+
+async function desktopPolishLaunchFocus(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const own = row(fx, 'live:dev:8', 'busy');
+  fx.rows = [own];
+  await openList(page);
+  await page.click('#start-agent');
+  const form = page.locator('#detail-inspector');
+  await fillStart(form);
+  await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await textUntil(page, '.banner', 'Waiting for codex', 'the launch wait');
+  const started = row(fx, AGENT_ID, 'idle');
+  fx.rows = [own, started];
+  const arrives = (id) => until(`${id} opens`, () => decodeURIComponent(hashOf(page)).startsWith(`#/a/${id}?`));
+  await arrives(AGENT_ID);
+  await until('the new agent is ready for its first prompt', async () => await activeId(page) === 'composer-input');
+
+  // The prompt box can open later than the page. A press in between ends the offer.
+  const dupe = async (n) => {
+    fx.rows = [started]; // The fixture gives every duplicate the same pane.
+    await refreshFixture(page, fx, '/api/agents');
+    await page.focus('#toolbar-dupe');
+    await page.keyboard.press('Enter');
+    await textUntil(page, '.banners', 'Waiting for codex', 'the Dupe wait');
+    fx.rows = [started, row(fx, `live:dev:${n}`, 'idle', { pane_id: 'terminal_9' })];
+    await arrives(`live:dev:${n}`);
+  };
+  const usable = (can_prompt) => { fx.live = { can_prompt, prompt_unavailable: can_prompt ? null : 'Starting up.' }; };
+  usable(false);
+  await dupe(9);
+  await textUntil(page, '#composer-reason', 'Starting up.', 'a prompt box that is not ready');
+  check(await page.evaluate(() => document.activeElement === document.body), 'the focus went somewhere else first');
+  usable(true);
+  await until('the prompt box takes the focus once it is ready', async () => await activeId(page) === 'composer-input');
+  usable(false);
+  await dupe(10);
+  await textUntil(page, '#composer-reason', 'Starting up.', 'the next prompt box that is not ready');
+  await page.keyboard.press('ArrowDown');
+  usable(true);
+  await until('the prompt box is ready', () => exists(page, '#composer-input:not(:disabled)'));
+  await nextFrame(page);
+  check(await activeId(page) !== 'composer-input', 'the prompt box took the focus after a key press');
+
+  // The run is recorded a little later, which starts the page again, but not under the typing.
+  const early = row(fx, 'live:dev:12', 'idle', { pane_id: 'terminal_9', run: null });
+  fx.rows = [started];
+  await refreshFixture(page, fx, '/api/agents');
+  await page.click('#toolbar-dupe');
+  await textUntil(page, '.banners', 'Waiting for codex', 'the Dupe wait before a run');
+  fx.rows = [started, early];
+  await until('the agent opens without a run', async () => decodeURIComponent(hashOf(page)).startsWith(`#/a/${early.id}`) && await activeId(page) === 'composer-input');
+  const prompt = 'Do not delete the sources of the parser, only write a plan';
+  const typing = page.keyboard.type(prompt, { delay: 60 });
+  fx.rows = [started, { ...early, run: 'run-12' }];
+  await refreshFixture(page, fx, '/api/agents');
+  await typing;
+  check(await valueOf(page, '#composer-input') === prompt, `the first prompt became ${await valueOf(page, '#composer-input')}`);
+  await until('the page of the recorded run', () => hashOf(page).includes('run=run-12'));
+  await until('the prompt box has the focus again', async () => await activeId(page) === 'composer-input');
+  await page.keyboard.type(' first');
+  await page.keyboard.press('Enter');
+  await until('the first prompt is sent', () => sentTexts(fx).length === 1);
+  check(sentTexts(fx)[0] === `${prompt} first`, `sent ${JSON.stringify(sentTexts(fx))}`);
+
+  // Narrower screens may show a keyboard on focus, so they stay as they were.
+  await page.setViewportSize({ width: 1024, height: 800 });
+  await dupe(11);
+  await until('the prompt box at 1024px', () => exists(page, '#composer-input:not(:disabled)'));
+  await nextFrame(page);
+  check(await activeId(page) !== 'composer-input', 'the prompt box took the focus at 1024px');
+}
+
+async function desktopPolishDoublePress(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const agent = row(fx, AGENT_ID, 'waiting');
+  fx.rows = [agent];
+  await openList(page);
+  const toasts = await recordToasts(page);
+  const keys = () => fx.bodies('/api/agent/keys').map((body) => body.keys.join('+')).join();
+  const key = page.locator(`${cardSelector(agent.id)} .quick-key[data-key="1"]`);
+  const press = async (locator, clickCount) => {
+    const { x, y, width, height } = await locator.boundingBox();
+    await page.mouse.move(x + width / 2, y + height / 2);
+    await page.mouse.down({ clickCount });
+    await page.mouse.up({ clickCount });
+  };
+  await press(key, 1);
+  await until('the first press answers', () => keys() === '1');
+  // The reply is back and the agent asks its next question before the second press lands.
+  await until('the key is ready again', () => key.isEnabled());
+  await idle(page);
+  await press(key, 2);
+  await idle(page);
+  await nextFrame(page);
+  check(keys() === '1', `a double-click sent ${keys()}`);
+  check(!toasts.some((text) => text.includes('No key was sent')), 'the second press of a double-click was reported');
+  // Another key, a later press and the keyboard are answers of their own.
+  await press(page.locator(`${cardSelector(agent.id)} .quick-key[data-key="esc"]`), 1);
+  await until('another key is sent', () => keys() === '1,esc');
+  await until('the key is ready again', () => key.isEnabled());
+  await press(key, 1);
+  await until('a later press is sent', () => keys() === '1,esc,1');
+  await until('the key is ready again', () => key.isEnabled());
+  await key.focus();
+  await page.keyboard.press('Enter');
+  await until('the keyboard still sends', () => keys() === '1,esc,1,1');
+}
+
+// ---------------------------------------------------------------------------------------
+// The desktop's terminal: what is sent, what the status line says, and the focus
+
+const TERM_LIVE = 'Typing goes to this agent. F6 leaves the terminal.';
+const termState = async (page) => ((await textOf(page, '#term-state')) || '').replace(/\s+/g, ' ').trim();
+const termSays = (page, text, what) => until(`${what}: "${text}"`, async () => await termState(page) === text);
+const termReady = (page) => until('the terminal takes input', () => page.locator('.screen-keys .quick-key').first().isEnabled());
+const termFocused = (page) => page.evaluate(() => !!document.activeElement?.matches('.xterm-helper-textarea'));
+/** What the agent's pane received over every socket, with named keys in angle brackets. */
+const termReceived = (fx) => fx.sockets.flatMap((socket) => socket.inputs).map((data) => typeof data === 'string'
+  ? Buffer.from(data, 'base64').toString() : `<${[...data.key_modifiers, data.bare_key.Char ?? (data.bare_key.F ? `F${data.bare_key.F}` : data.bare_key)].join('+')}>`).join('');
+/** Types without a pause for as long as `wait` takes. */
+async function typeDuring(page, wait) {
+  let waiting = true;
+  const typing = (async () => {
+    while (waiting) await page.keyboard.type('do not delete the release branch ', { delay: 40 });
+  })();
+  try {
+    await wait();
+  } finally {
+    waiting = false;
+    await typing;
+  }
+}
+const nthSocket = async (fx, count, what) => {
+  await until(what, () => fx.sockets.length === count);
+  return fx.sockets[count - 1];
+};
+
+async function openTerminal(open, { width = 1440, height = 900, tab = 'term', setup } = {}) {
+  const { page, fx } = await open({ viewport: { width, height } });
+  fx.termStream = true;
+  setup?.(fx);
+  await openApp(page, detailHash('run-7', tab));
+  if (!fx.termStreamHeld) {
+    await textUntil(page, '.xterm-rows', '2. No', 'a populated terminal');
+    await termReady(page);
+  }
+  return { page, fx };
+}
+
+async function polishLostKeys(open) {
+  const { page, fx } = await openTerminal(open);
+  await page.locator('.xterm-screen').click();
+  await page.keyboard.type('please ');
+  await until('typing arrives', () => termReceived(fx) === 'please ');
+  // The network drops while the user types on. The terminal is back in the middle of
+  // the sentence, and its tail alone would say the opposite.
+  fx.termStreamHeld = true;
+  await fx.sockets[0].ws.close({ code: 1011, reason: 'network' });
+  await termSays(page, 'Reconnecting… typing is paused.', 'a dropped stream');
+  await typeDuring(page, async () => {
+    await termSays(page, 'Reconnecting… some keys were not sent.', 'the first lost key');
+    (await nthSocket(fx, 2, 'the next stream')).answer();
+    await termReady(page);
+    await termSays(page, 'Some keys were not sent. Pause, then type again.', 'the rest of the sentence');
+  });
+  await page.keyboard.press('Enter');
+  await termSays(page, 'Some keys were not sent. Check the line.', 'the pause after the sentence');
+  check(termReceived(fx) === 'please ', `part of a sentence was sent: ${JSON.stringify(termReceived(fx))}`);
+  // Nothing is replayed, and typing works again.
+  await page.keyboard.type('keep it');
+  await until('fresh typing arrives', () => termReceived(fx) === 'please keep it');
+  await termSays(page, TERM_LIVE, 'typing again');
+
+  // Escape and Ctrl+C go through as soon as the terminal takes input, also in a burst.
+  await fx.sockets[1].ws.close({ code: 1011, reason: 'network' });
+  await termSays(page, 'Reconnecting… typing is paused.', 'a second drop');
+  await page.keyboard.press('Escape');
+  await page.keyboard.type('stop');
+  await termSays(page, 'Reconnecting… some keys were not sent.', 'keys lost again');
+  (await nthSocket(fx, 3, 'the third stream')).answer();
+  await termReady(page);
+  await page.keyboard.press('Control+c');
+  await until('Ctrl+C interrupts', () => termReceived(fx) === 'please keep it<Ctrl+c>');
+  await page.keyboard.press('Escape');
+  await until('Escape arrives', () => termReceived(fx).endsWith('<Ctrl+c><Esc>'));
+
+  // A paste is all or nothing too, and pointer reports or copying are not lost typing.
+  await fx.sockets[2].ws.close({ code: 1011, reason: 'network' });
+  await termSays(page, 'Reconnecting… typing is paused.', 'a third drop');
+  await page.keyboard.press('Shift');
+  await page.keyboard.press('Control+Shift+c');
+  await page.mouse.move(700, 400);
+  check(await termState(page) === 'Reconnecting… typing is paused.', 'a key that sends nothing was reported as lost');
+  await page.locator('.xterm-helper-textarea').evaluate((el) => {
+    const paste = new ClipboardEvent('paste', { bubbles: true });
+    paste.clipboardData.setData('text/plain', 'rm -rf build');
+    el.dispatchEvent(paste);
+  });
+  await termSays(page, 'Reconnecting… some keys were not sent.', 'a lost paste');
+  // Refresh is the user's own fresh start: it ends the wait at once.
+  await page.locator('.screen-controls').getByRole('button', { name: 'Refresh', exact: true }).click();
+  (await nthSocket(fx, 4, 'the stream after Refresh')).answer();
+  await termReady(page);
+  await page.locator('.xterm-helper-textarea').focus();
+  await page.keyboard.type('z');
+  await until('typing right after Refresh', () => termReceived(fx).endsWith('<Ctrl+c><Esc>z'));
+
+  // Polling loses keys the same way when one read fails.
+  const polled = await open({ viewport: { width: 1440, height: 900 } });
+  await openApp(polled.page, detailHash('run-7', 'term'));
+  await textUntil(polled.page, '.xterm-rows', '2. No', 'a polled terminal');
+  await termReady(polled.page);
+  const received = () => polled.fx.bodies('/api/agent/term/input').map(({ data }) => Buffer.from(data, 'base64').toString()).join('');
+  await polled.page.locator('.xterm-screen').click();
+  await polled.page.keyboard.type('please ');
+  await until('polled typing arrives', () => received() === 'please ');
+  polled.fx.fail.set('/api/agent/term', { mode: 'abort', times: 1 });
+  await termSays(polled.page, 'Typing is paused.', 'a failed read');
+  await typeDuring(polled.page, async () => {
+    await termSays(polled.page, 'Typing is paused. Some keys were not sent.', 'the first lost key while polling');
+    await termReady(polled.page);
+    await termSays(polled.page, 'Some keys were not sent. Pause, then type again.', 'the rest of a polled burst');
+  });
+  await termSays(polled.page, 'Some keys were not sent. Check the line.', 'the pause after a polled burst');
+  check(received() === 'please ', `polling sent part of a sentence: ${JSON.stringify(received())}`);
+}
+
+async function polishRollover(open) {
+  const { page, fx } = await openTerminal(open);
+  await page.locator('.xterm-screen').click();
+  fx.termStreamHeld = true;
+  // The planned rollover keeps what is typed and sends it once.
+  await fx.sockets[0].ws.close({ code: 1001, reason: 'connection lifetime' });
+  await termSays(page, 'Reconnecting…', 'a planned rollover');
+  await page.keyboard.type('kept');
+  const second = await nthSocket(fx, 2, 'the rollover stream');
+  check(termReceived(fx) === '' && await termState(page) === 'Reconnecting…', 'typing during the rollover was sent early or called lost');
+  second.answer();
+  await until('the kept typing arrives', () => termReceived(fx) === 'kept');
+  await termSays(page, TERM_LIVE, 'after the rollover');
+
+  // When the next stream fails too, the screen may have moved on.
+  await second.ws.close({ code: 1001, reason: 'connection lifetime' });
+  await termSays(page, 'Reconnecting…', 'another rollover');
+  await page.keyboard.type('rm -rf build');
+  await page.keyboard.press('Enter');
+  await (await nthSocket(fx, 3, 'a stream that fails')).ws.close({ code: 1011, reason: 'network' });
+  await termSays(page, 'Reconnecting… some keys were not sent.', 'the failed rollover');
+  (await nthSocket(fx, 4, 'a stream that works')).answer();
+  await termReady(page);
+  await termSays(page, 'Some keys were not sent. Check the line.', 'the kept typing is gone');
+  await page.keyboard.type('ok');
+  await until('only new typing arrives', () => termReceived(fx) === 'keptok');
+
+  // Nor does it wait for a stream that never answers.
+  await fx.sockets[3].ws.close({ code: 1001, reason: 'connection lifetime' });
+  await termSays(page, 'Reconnecting…', 'a silent rollover');
+  await page.keyboard.type('yes');
+  const silent = await nthSocket(fx, 5, 'a stream that says nothing');
+  await termSays(page, 'Reconnecting… some keys were not sent.', 'the limit of the wait');
+  silent.answer();
+  await termReady(page);
+  await page.keyboard.press('Escape');
+  await until('Escape after the silence', () => termReceived(fx) === 'keptok<Esc>');
+}
+
+async function polishStatus(open) {
+  for (const [width, tab] of [[1440, 'term'], [1440, 'split'], [1100, 'split']]) {
+    const where = (what) => `${width}px ${tab}: ${what}`;
+    const { page, fx } = await openTerminal(open, { width, tab, setup: (it) => { it.termStreamHeld = true; } });
+    if (tab === 'split' && width >= 1280) await page.click('#inspector-toggle');
+    await expectCenter(page, { selected: `tab-${tab}`, panel: `panel-${tab}`, term: true }, where('the view'));
+    const dimmed = () => exists(page, '.screen-dim');
+    const layout = () => page.evaluate(() => ['.screen-controls', '.screen-scroll', '.screen-state'].map((sel) => {
+      const r = document.querySelector(sel).getBoundingClientRect();
+      return [r.left, r.top, r.width, r.height].map(Math.round).join();
+    }).join(' | '));
+    await termSays(page, 'Connecting to the terminal…', where('the first connect'));
+    check(await exists(page, '#term-state .spinner') && !await dimmed(), where('the first connect has no spinner or dims an empty screen'));
+    const still = await layout();
+    const steady = async (what) => {
+      await nextFrame(page);
+      const now = await layout();
+      check(now === still, where(`${what} moved the terminal or its controls: ${now}, was ${still}`));
+      await desktopCheck(page, where(what));
+    };
+    (await nthSocket(fx, 1, 'the first stream')).answer();
+    await termReady(page);
+    const wayIn = page.getByRole('button', { name: 'Type in terminal', exact: true });
+    await until(where('the way in'), () => wayIn.isVisible());
+    check(await termState(page) === '', where('an unfocused terminal claims the typing'));
+    await steady('the idle line');
+    await wayIn.click();
+    await termSays(page, TERM_LIVE, where('a focused terminal'));
+    check(await termFocused(page) && !await wayIn.count(), where('the way in did not focus the terminal'));
+    await steady('the focused line');
+
+    // A drop pauses typing at once and dims the screen a little later.
+    await page.evaluate(() => {
+      window.termTrace = [];
+      new MutationObserver(() => window.termTrace.push([performance.now(), document.getElementById('term-state').textContent.includes('Reconnecting'),
+        !!document.querySelector('.screen-dim')])).observe(document.querySelector('.screen-panel'), { subtree: true, childList: true, attributes: true, characterData: true });
+    });
+    await fx.sockets[0].ws.close({ code: 1011, reason: 'network' });
+    await until(where('the dimmed screen'), dimmed);
+    const trace = await page.evaluate(() => window.termTrace);
+    const paused = trace.find(([, reconnecting]) => reconnecting);
+    const dark = trace.find(([, , dim]) => dim);
+    check(paused && dark[0] - paused[0] >= 250, where(`the screen dimmed after ${Math.round(dark[0] - paused[0])} ms`));
+    check(await termState(page) === 'Reconnecting… typing is paused.', where('a drop is not named'));
+    check(Number(await page.locator('.term-stage').evaluate((el) => getComputedStyle(el).opacity)) < 1, where('the class dims nothing'));
+    await steady('the reconnecting line');
+    await page.keyboard.type('x');
+    await termSays(page, 'Reconnecting… some keys were not sent.', where('a lost key'));
+    await steady('the lost line');
+    (await nthSocket(fx, 2, 'the second stream')).answer();
+    await until(where('a live screen again'), async () => !await dimmed());
+    await termSays(page, 'Some keys were not sent. Check the line.', where('after the burst'));
+    await steady('the line after a loss');
+    await page.keyboard.press('F6');
+    await termSays(page, 'Some keys were not sent.', where('a loss seen from outside'));
+    await steady('the loss beside the way in');
+    await page.getByRole('button', { name: 'Type again', exact: true }).click();
+    await termSays(page, 'Some keys were not sent. Check the line.', where('back inside'));
+    await page.keyboard.type('y');
+    await termSays(page, TERM_LIVE, where('typing again'));
+
+    // Refresh shows that it is working until the next frame, without dimming the screen.
+    const refresh = page.locator('.screen-controls').getByRole('button', { name: 'Refresh', exact: true });
+    const busy = () => refresh.getAttribute('aria-busy');
+    check(await busy() === null, where('Refresh starts busy'));
+    await refresh.click();
+    await until(where('a busy Refresh'), async () => await busy() === 'true');
+    await steady('Refresh');
+    (await nthSocket(fx, 3, 'the stream of Refresh')).answer();
+    await until(where('Refresh is done'), async () => await busy() === null);
+    check(!await dimmed(), where('Refresh dimmed a live terminal'));
+
+    // A failed write stops typing until Reconnect. The banner says why.
+    fx.termStreamHeld = false;
+    fx.sockets[2].ws.send(JSON.stringify({ type: 'error', source: 'input', outcome: 'rejected', message: 'pane gone quiet' }));
+    await textUntil(page, '.screen-feedback .banner', 'Input stopped', where('the stopped banner'));
+    await termSays(page, 'Typing is paused. Some keys were not sent.', where('stopped typing'));
+    await page.getByRole('button', { name: 'Reconnect', exact: true }).click();
+    await until(where('Reconnect'), () => wayIn.isVisible());
+  }
+
+  // Polling: Refresh is busy until the reply, and a failed read pauses typing.
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await openApp(page, detailHash('run-7', 'term'));
+  await textUntil(page, '.xterm-rows', '2. No', 'a polled terminal');
+  await termReady(page);
+  const refresh = page.locator('.screen-controls').getByRole('button', { name: 'Refresh', exact: true });
+  fx.fail.set('/api/agent/term', { mode: 'hold', times: 1 });
+  await until('a held read', () => fx.held.length === 1);
+  await refresh.click();
+  await until('a busy polled Refresh', async () => await refresh.getAttribute('aria-busy') === 'true');
+  fx.releaseHeld();
+  await until('the reply ends it', async () => await refresh.getAttribute('aria-busy') === null);
+  await textUntil(page, '.xterm-rows', '2. No', 'the terminal stays');
+
+  // A narrower window keeps its short line and has no way in of its own.
+  await termReady(page);
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await until('no desktop controls at 1024px', async () => !await exists(page, '#term-type') && await termState(page) === '');
+  check(await page.locator('.xterm-helper-textarea').getAttribute('tabindex') === '0', 'the drawer tier lost the terminal from its tab order');
+}
+
+async function polishCopy(open) {
+  const { page, fx } = await openTerminal(open);
+  await page.evaluate(() => {
+    window.copies = [];
+    document.addEventListener('copy', (event) => window.copies.push(event.clipboardData.getData('text/plain')));
+  });
+  const select = async () => {
+    const line = await page.locator('.xterm-rows > div', { hasText: '? Allow edit' }).boundingBox();
+    const cell = (await page.locator('.xterm-screen').boundingBox()).width / 120;
+    await page.mouse.move(line.x + cell * 0.2, line.y + line.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(line.x + cell * 11.8, line.y + line.height / 2, { steps: 4 });
+    await page.mouse.up();
+  };
+  const selected = () => page.evaluate(() => !!document.querySelector('.xterm-selection > div'));
+  await select();
+  await until('a selection', selected);
+  // Selected text stays readable: its own color is set as 24-bit color too.
+  check(await page.locator('.xterm-rows span', { hasText: '? Allow edit' }).first().evaluate((el) => getComputedStyle(el).color) === 'rgb(10, 10, 10)',
+    'selected text keeps the color it had on black');
+  await page.keyboard.down('Control');
+  await page.keyboard.down('c');
+  await termSays(page, 'Copied.', 'the copy');
+  // Held a little too long, the same press must not interrupt.
+  await page.keyboard.down('c');
+  await page.keyboard.down('c');
+  await page.keyboard.up('c');
+  await page.keyboard.up('Control');
+  await until('the selection ends', async () => !await selected());
+  check(JSON.stringify(await page.evaluate(() => window.copies)) === JSON.stringify(['? Allow edit']),
+    `the clipboard got ${JSON.stringify(await page.evaluate(() => window.copies))}`);
+  check(termReceived(fx) === '', `copying sent ${termReceived(fx)}`);
+  await termSays(page, TERM_LIVE, 'the line returns');
+  await page.keyboard.press('Control+c');
+  await until('Ctrl+C without a selection interrupts', () => termReceived(fx) === '<Ctrl+c>');
+
+  // Any other way to copy ends the same way.
+  await select();
+  await until('another selection', selected);
+  await page.locator('.xterm-helper-textarea').evaluate((el) => el.dispatchEvent(new ClipboardEvent('copy', { bubbles: true, cancelable: true, clipboardData: new DataTransfer() })));
+  await termSays(page, 'Copied.', 'a copy from the menu');
+  await until('its selection ends', async () => !await selected());
+  await page.keyboard.press('Meta+c');
+  await page.keyboard.type('k');
+  await until('typing goes on', () => termReceived(fx) === '<Ctrl+c>k');
+}
+
+async function polishQuickKeys(open) {
+  const { page, fx } = await openTerminal(open);
+  const keys = () => fx.bodies('/api/agent/keys').map((body) => body.keys.join()).join(' ');
+  const key = (name) => page.locator(`.screen-keys [data-key="${name}"]`);
+  // From the terminal, Enter confirms there.
+  await page.locator('.xterm-screen').click();
+  await key(1).click();
+  await until('the key', () => keys() === '1');
+  check(await termFocused(page), 'a quick key took the focus from the terminal');
+  await page.keyboard.press('Enter');
+  await until('Enter reaches the terminal', () => termReceived(fx) === '\r');
+  await page.keyboard.press('Space');
+  await until('Space reaches the terminal', () => termReceived(fx) === '\r ');
+  check(keys() === '1', `Enter or Space pressed the key again: ${keys()}`);
+
+  // From elsewhere, a following key does nothing: no second press and no sent draft.
+  await page.fill('#composer-input', 'half a draft');
+  await key(2).click();
+  await until('the second key', () => keys() === '1 2');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Space');
+  await page.keyboard.type('more');
+  await idle(page);
+  check(keys() === '1 2' && termReceived(fx) === '\r ' && fx.count('/api/agent/prompt') === 0
+    && await valueOf(page, '#composer-input') === 'half a draft', 'a key after a click acted on the page');
+
+  // From the keyboard, a quick key keeps the focus and works again.
+  await page.keyboard.press('Tab');
+  check(await isFocused(key(1)), 'Tab does not lead from the row of keys to its first key');
+  await page.keyboard.press('Enter');
+  await until('a keyboard press', () => keys() === '1 2 1');
+  check(await isFocused(key(1)), 'a keyboard press lost its key');
+  await page.keyboard.press('Enter');
+  await until('a second keyboard press', () => keys() === '1 2 1 1');
+
+  // Keys > Instant, in the column and in the drawer, which stays open.
+  for (const width of [1440, 1024]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.click('#toolbar-keys');
+    await inspectorTabSelected(page, 'keys', `Keys at ${width}px`);
+    await page.click('#keys-mode-instant');
+    const before = keys();
+    await page.click('#inspector-panel-keys .quick-key[data-key="1"]');
+    await until('the Instant key', () => keys() === `${before} 1`);
+    await textUntil(page, '#keys-result', 'keys delivered', 'its result');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Space');
+    await idle(page);
+    check(keys() === `${before} 1`, `${width}px: Enter or Space pressed the Instant key again`);
+    await inspectorTabSelected(page, 'keys', `Keys stay open at ${width}px`);
+    await tabToKey(page, 'esc');
+    await page.keyboard.press('Enter');
+    await until('an Instant key from the keyboard', () => keys() === `${before} 1 esc`);
+    check(await page.evaluate(() => document.activeElement?.dataset?.key === 'esc'), 'the keyboard lost its Instant key');
+  }
+}
+
+async function polishTerminalAfterClear(open) {
+  const { page, fx } = await openTerminal(open);
+  await page.locator('.xterm-screen').click();
+  await page.keyboard.type('/clear\n');
+  await until('typing arrives', () => termReceived(fx) === '/clear\r');
+  fx.retarget = true;
+  await until('the new conversation', () => hashOf(page).includes('run-7b'));
+  await nthSocket(fx, 2, 'the stream of the new conversation');
+  await termReady(page);
+  check(await termFocused(page), 'the terminal lost the focus');
+  await termSays(page, TERM_LIVE, 'typing goes on');
+  await page.keyboard.type('next');
+  await until('typing goes on', () => termReceived(fx) === '/clear\rnext');
+
+  // A key that crosses the next change is refused, so the rest of its sentence is not sent.
+  fx.retarget = false;
+  const { ws } = fx.sockets[1];
+  await page.keyboard.type(' do n');
+  await until('the start of the sentence arrives', () => termReceived(fx).endsWith('next do n'));
+  ws.send(JSON.stringify({ type: 'error', source: 'input', outcome: 'target_changed', message: 'The agent changed.' }));
+  await ws.close({ code: 4409, reason: 'target changed' });
+  await typeDuring(page, async () => {
+    await nthSocket(fx, 3, 'the stream of the conversation after that');
+    await termReady(page);
+    await termSays(page, 'Some keys were not sent. Pause, then type again.', 'the rest of a refused sentence');
+  });
+  check(termReceived(fx).endsWith('next do n'), `the rest of a refused sentence was sent: ${JSON.stringify(termReceived(fx))}`);
+
+  // Another agent's terminal does not take the focus over.
+  const other = row(fx, 'live:dev:8', 'busy');
+  fx.rows = [other];
+  await page.evaluate((hash) => { window.location.hash = hash; }, detailHash('run-8', 'term', other.id));
+  await until('the other terminal', () => hashOf(page).includes('run-8'));
+  await termReady(page);
+  check(!await termFocused(page), "another agent's terminal took the focus");
+}
+
+async function polishTerminalFocus(open) {
+  const { page, fx } = await openTerminal(open, { tab: 'timeline', setup: (it) => {
+    // A Claude agent waiting on its terminal offers 'Respond in terminal'.
+    it.live = { ref: { id: AGENT_ID, kind: 'claude', session_id: 'conv-1' } };
+    it.termStreamHeld = true;
+  } });
+  // The control ends with the focus where the user answers, and the press that did it
+  // is not typed there, however long it is held.
+  await until('the timeline', () => exists(page, '#timeline .event'));
+  await page.getByRole('button', { name: 'Respond in terminal' }).focus();
+  await page.keyboard.down('Enter');
+  await until('Respond in terminal focuses Term', () => termFocused(page));
+  (await nthSocket(fx, 1, 'the stream')).answer();
+  fx.termStreamHeld = false;
+  await termReady(page);
+  await page.keyboard.down('Enter');
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await termSays(page, TERM_LIVE, 'the focused Term');
+  check(termReceived(fx) === '', `the held press was typed: ${JSON.stringify(termReceived(fx))}`);
+  await page.keyboard.press('Enter');
+  await until('a new press is typing', () => termReceived(fx) === '\r');
+
+  // Inside, Tab and Shift+Tab belong to the agent. F6 leaves, to the prompt box.
+  await page.keyboard.press('Shift+Tab');
+  await until('Shift+Tab goes to the agent', () => termReceived(fx) === '\r<Shift+Tab>');
+  await page.keyboard.press('F6');
+  check(await activeId(page) === 'composer-input', `F6 went to ${await activeId(page)}`);
+  await until('the way in returns', () => exists(page, '#term-type'));
+  // Outside, Tab passes the terminal in both directions.
+  await tabUntil(page, 'term-type', { shift: true });
+  await tabUntil(page, 'composer-input');
+  check(termReceived(fx) === '\r<Shift+Tab>', 'Tab entered the terminal');
+  await tabUntil(page, 'term-type', { shift: true });
+  await page.keyboard.press('Enter');
+  await until('the way in', () => termFocused(page));
+  await page.keyboard.press('Control+F6');
+  await until('F6 with a modifier goes to the agent', () => termReceived(fx) === '\r<Shift+Tab><Ctrl+F6>');
+
+  // The black area around the output belongs to the terminal.
+  await page.keyboard.press('F6');
+  await page.setViewportSize({ width: 1440, height: 1400 });
+  const empty = await until('an empty area', () => page.evaluate(() => {
+    const panel = document.querySelector('.screen-scroll').getBoundingClientRect();
+    const stage = document.querySelector('.term-stage').getBoundingClientRect();
+    return panel.bottom - stage.bottom > 60 && { x: panel.left + 80, y: (stage.bottom + panel.bottom) / 2 };
+  }));
+  await page.mouse.click(empty.x, empty.y);
+  await until('a click below the output focuses the terminal', () => termFocused(page));
+  await page.keyboard.type('n');
+  await until('its typing arrives', () => termReceived(fx).endsWith('<Ctrl+F6>n'));
+
+  // Selecting Term does not focus it: a stray Enter would reach the agent.
+  await page.click('#tab-timeline');
+  await until('the timeline again', () => exists(page, '#timeline .event'));
+  await page.click('#tab-term');
+  await termReady(page);
+  check(await activeId(page) === 'tab-term', 'selecting Term moved the focus');
+
+  // Without a prompt box, F6 leaves to the selected view's tab.
+  fx.live = { ...fx.live, can_prompt: false, prompt_unavailable: 'No prompt here.' };
+  await until('a disabled prompt box', () => page.locator('#composer-input').isDisabled());
+  await page.click('#term-type');
+  await until('the terminal has the focus', () => termFocused(page));
+  await page.keyboard.press('F6');
+  check(await activeId(page) === 'tab-term', `F6 without a prompt box went to ${await activeId(page)}`);
+
+  // The way in leaves with the connection. Its focus stays beside it.
+  await page.focus('#term-type');
+  fx.termStreamHeld = true;
+  await fx.sockets.at(-1).ws.close({ code: 1011, reason: 'network' });
+  await until('the focus stays in the status row', () => page.evaluate(() => document.activeElement?.matches('.screen-feedback')));
+  fx.termStreamHeld = false;
+  fx.sockets.at(-1).answer?.();
+  await until('the way in has the focus again', async () => await activeId(page) === 'term-type');
+}
+
+async function polishTerminalColors(open) {
+  const { page } = await openTerminal(open);
+  const style = await page.locator('.xterm-rows span', { hasText: '$ cargo test' }).first().evaluate((el) => {
+    const { color, backgroundColor } = getComputedStyle(el);
+    return [color, backgroundColor];
+  });
+  check(style[0] === `rgb(${SCREEN_RED.join(', ')})` && style[1] === `rgb(${SCREEN_GREEN.join(', ')})`,
+    `24-bit colors render as ${style.join(' on ')}`);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -12741,6 +14539,473 @@ async function everydayFailureToast(open) {
   await until('the success leaves sooner', async () => !await textOf(page, '#toast'));
 }
 
+/** Answer history reads with the fixture's page after `edit` has changed it. */
+async function editHistory(page, fx, edit) {
+  await page.route((u) => u.origin === ORIGIN && u.pathname === '/api/history', (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    fx.log.push({ method: 'GET', path: '/api/history', query, body: null });
+    const reply = history(fx, query);
+    edit(reply, query);
+    return route.fulfill({ status: 200, json: reply });
+  });
+}
+
+/** A full message as web_render::reader writes it. */
+const fullMessage = (paragraphs, kind = 'message') =>
+  `<article class="reader"><h2>${kind}</h2><div class="markdown">${paragraphs.map((text) => `<p>${esc(text)}</p>`).join('\n')}</div></article>`;
+const LONG_MESSAGE = fullMessage(Array.from({ length: 30 }, (_, i) => `Part ${i + 1}. ${FILLER}`));
+
+/** Where a message is in Timeline's view, and the button that opens it in place. */
+const messagePlace = (page, key = 'e44') => page.evaluate((key) => {
+  const view = document.getElementById('timeline').getBoundingClientRect();
+  const item = document.querySelector(`#timeline [data-key="${key}"]`);
+  const button = item.querySelector('.event-expand');
+  const box = button?.getBoundingClientRect();
+  return { top: item.getBoundingClientRect().top - view.top, height: item.offsetHeight, view: view.height,
+    buttons: [...item.querySelectorAll('.link-button')].map((el) => el.textContent).join(),
+    button: box ? box.top - view.top : null, width: box?.width, label: button?.textContent, busy: button?.getAttribute('aria-busy') ?? null,
+    focused: !!button && document.activeElement === button, alert: item.querySelector('[role="alert"]')?.textContent ?? null };
+}, key);
+const messageLabel = (page, label, key) => until(`the message offers “${label}”`, async () => (await messagePlace(page, key)).label === label);
+
+async function desktopPolishOpenInPlace(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  fx.readerHtml = LONG_MESSAGE;
+  await openDetail(page);
+  await until('timeline pinned', async () => (await scrollState(page)).atBottom);
+  const button = page.locator('#timeline [data-key="e44"] .event-expand');
+  const before = await messagePlace(page);
+  check(before.buttons === 'Show the full message,Open in Reader', `a shortened message offers ${before.buttons}`);
+
+  // The pressed button shows its progress in place. Pressing it again asks for nothing more.
+  fx.fail.set('/api/event', { mode: 'hold', times: 1 });
+  await button.click();
+  await until('the full message is on its way', () => fx.held.length === 1);
+  await button.click({ force: true });
+  await page.keyboard.press('Enter');
+  await nextFrame(page);
+  const loading = await messagePlace(page);
+  check(loading.busy === 'true' && loading.label === before.label && loading.width === before.width && loading.button === before.button,
+    `loading changed the button: ${JSON.stringify([before, loading])}`);
+  check(fx.count('/api/event') === 1, 'pressing the button again sent another request');
+  const [status, json] = fixtureReply(fx, fx.log.findLast((entry) => entry.path === '/api/event'));
+  await fx.held.shift().fulfill({ status, json });
+  await messageLabel(page, 'Show less');
+  const opened = await messagePlace(page);
+  check(Math.abs(opened.top - before.top) <= 1 && opened.height > before.height + 500 && opened.busy === null && opened.focused,
+    `opening moved the reader or lost the focus: ${JSON.stringify([before, opened])}`);
+  check(await page.locator('#timeline [data-key="e44"] .event-body').evaluate((el) => el.textContent.includes('Part 30.')
+    && !el.querySelector('h2').getClientRects().length), 'the message is not whole, or repeats its heading');
+  check(await exists(page, '#inspector-tab-info[aria-selected="true"]') && !await exists(page, '.timeline-item-active'), 'opening in place used the Reader');
+  await detailContrast(page, 'an opened message');
+  await desktopCheck(page, 'an opened message');
+
+  // Polls and new messages leave the reader in place, which is no longer the end. These
+  // fill more than a screen, so the end of the timeline does not hold what follows still.
+  await waitPolls(page, fx);
+  fx.latest = 60;
+  await page.locator('#timeline-new').waitFor();
+  check(Math.abs((await messagePlace(page)).top - before.top) <= 1, 'a new message moved the reader of an opened one');
+
+  // Show less, at the end of a message that starts above the view, stays under the pointer.
+  await button.scrollIntoViewIfNeeded();
+  await page.evaluate(() => { document.getElementById('timeline').scrollTop += 40; });
+  await nextFrame(page);
+  const end = await messagePlace(page);
+  check(end.top < 0 && (await scrollState(page)).bottomGap > 500, 'the opened message does not fill the view, or nothing follows it');
+  await button.click();
+  await messageLabel(page, 'Show the full message');
+  const closed = await messagePlace(page);
+  check(Math.abs(closed.button - end.button) <= 2 && Math.abs(closed.height - before.height) <= 1 && closed.focused,
+    `closing moved the button: ${JSON.stringify([end, closed])}`);
+  await waitPolls(page, fx);
+  check(Math.abs((await messagePlace(page)).button - end.button) <= 2, 'a poll moved the closed message');
+
+  // A keyboard opens and closes it where it is, without reading it again.
+  await page.keyboard.press('Enter');
+  await messageLabel(page, 'Show less');
+  check((await messagePlace(page)).button > closed.view, 'the opened message ends in view');
+  await page.keyboard.press('Enter');
+  await messageLabel(page, 'Show the full message');
+  const again = await messagePlace(page);
+  check(Math.abs(again.button - closed.button) <= 2 && again.focused, `the keyboard moved the reader: ${JSON.stringify([closed, again])}`);
+  // Closed from its middle, with both ends out of view, it leaves the focused button in view.
+  await page.keyboard.press('Enter');
+  await messageLabel(page, 'Show less');
+  await page.evaluate(() => { document.getElementById('timeline').scrollTop += 600; });
+  await nextFrame(page);
+  const middle = await messagePlace(page);
+  check(middle.top < 0 && middle.button > middle.view + 100, `the view is not in the middle of the message: ${JSON.stringify(middle)}`);
+  await page.keyboard.press('Enter');
+  await messageLabel(page, 'Show the full message');
+  const shut = await messagePlace(page);
+  check(shut.focused && shut.button >= 0 && shut.button <= shut.view - 20, `closing from the middle hid the button: ${JSON.stringify([middle, shut])}`);
+  check(fx.count('/api/event') === 1, 'an opened message was read again');
+
+  await page.locator('#timeline [data-key="e44"] .event-read').click();
+  await inspectorReaderReady(page, 'Part 30.', 'Open in Reader opens the Reader');
+}
+
+async function desktopPolishOpenInPlaceEnds(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  fx.readerHtml = LONG_MESSAGE;
+  let archive = 'kept';
+  await editHistory(page, fx, (reply) => {
+    // The new run has a shortened message with the same revision.
+    if (reply.run === 'run-7b') Object.assign(reply.events.at(-1) ?? {}, { revision: 44, truncated: true, request: { op: 'event', run: 'run-7b', revision: 44 } });
+    if (archive === 'gone') Object.assign(reply, { events: [], navigation: {}, status: 'No recorded history' });
+  });
+  await openDetail(page);
+  await until('timeline pinned', async () => (await scrollState(page)).atBottom);
+  const button = page.locator('#timeline [data-key="e44"] .event-expand');
+
+  // A failure is shown in the message, above the button that tries again.
+  fx.fail.set('/api/event', { mode: 'reply', times: 1, status: 503, body: { error: { code: 'unavailable', message: 'The store is busy.' } } });
+  await button.click();
+  await until('the failure is in the message', async () => (await messagePlace(page)).alert === 'Could not load the full message: The store is busy.');
+  const failed = await messagePlace(page);
+  check(failed.label === 'Show the full message' && failed.busy === null && failed.focused && failed.button < failed.view - 40,
+    `a failure left no button for another try: ${JSON.stringify(failed)}`);
+  await button.click();
+  await messageLabel(page, 'Show less');
+  const opened = await messagePlace(page);
+  check(opened.alert === null && fx.count('/api/event') === 2, 'the second try kept the failure or read twice');
+
+  // Another view of the same agent keeps the message open and the reader in place.
+  await page.click('#tab-term');
+  await page.locator('#panel-term').waitFor();
+  await page.click('#tab-timeline');
+  await page.locator('#panel-timeline').waitFor();
+  await nextFrame(page);
+  const back = await messagePlace(page);
+  check(back.label === 'Show less' && Math.abs(back.top - opened.top) <= 2, `Term closed or moved the message: ${JSON.stringify([opened, back])}`);
+  // Narrower windows read long messages in the Reader only.
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await until('the drawer tier offers only the Reader', async () => (await messagePlace(page)).buttons === 'Read the full message');
+  check(!((await textOf(page, '#timeline [data-key="e44"]')) ?? '').includes('Part 30.'), 'the drawer tier shows the full message');
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await messageLabel(page, 'Show less');
+
+  // The same revision of a rebuilt archive, or of the agent's next run, is another message.
+  archive = 'gone';
+  await until('the archive is gone', async () => !await exists(page, '#timeline [data-key="e44"]'));
+  archive = 'kept';
+  await until('the archive returns', () => exists(page, '#timeline [data-key="e44"]'));
+  check((await messagePlace(page)).label === 'Show the full message', 'a rebuilt archive shows an earlier full message');
+  await button.click();
+  await messageLabel(page, 'Show less');
+  fx.retargetRun = true;
+  await textUntil(page, '#timeline', 'Retargeted run message 3', 'the agent moves to a new run');
+  check((await messagePlace(page)).label === 'Show the full message', 'the new run shows the full message of the last one');
+
+  // Opening another agent cancels the read.
+  fx.retargetRun = false;
+  fx.fail.set('/api/event', { mode: 'hold', times: 1 });
+  await button.click();
+  await until('another read is on its way', () => fx.held.length === 1);
+  await page.evaluate((hash) => { location.hash = hash; }, detailHash('run-8', 'timeline', 'live:dev:8'));
+  // Sooner than the read's own time limit would.
+  const held = fx.held.shift();
+  await until('leaving cancels the read', () => /NS_BINDING_ABORTED/.test(held.request().failure()?.errorText || ''), 3000);
+}
+
+/** Markdown as the server renders it (yinz-tile-markdown/src/html.rs): a line break in a paragraph is a newline. */
+async function desktopPolishPromptLines(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const lines = '<div class="markdown"><p>rebase on main\nrerun the attach suite\ntell me the numbers</p></div>';
+  await editHistory(page, fx, (reply) => {
+    for (const event of reply.events) if (event.revision === 45) Object.assign(event, { truncated: true, html: lines });
+  });
+  fx.readerHtml = `<article class="reader"><h2>prompt</h2>${lines}</article>`;
+  await openDetail(page);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    await nextFrame(page);
+    const got = await page.evaluate(() => {
+      // The app inserts server HTML; these stand in for it in a prompt and in a reply.
+      const samples = {
+        paragraph: '<p>one\ntwo\nthree</p>', tight: '<ul>\n<li>one\ntwo</li>\n</ul>', hard: '<p>one<br />\ntwo</p>', quote: '<blockquote>\n<p>one\ntwo</p>\n</blockquote>',
+        loose: '<ol>\n<li>\n<p>one</p>\n</li>\n<li>\n<p>two</p>\n</li>\n</ol>', nested: '<ul>\n<li>one\n<ul>\n<li>two</li>\n</ul>\n</li>\n</ul>',
+        code: '<ol>\n<li>\n<p>one</p>\n<pre><code>two\n</code></pre>\n</li>\n</ol>', table: '<ul>\n<li><div class="table-wrap"><table>\n<tbody>\n<tr><td>one</td></tr>\n</tbody>\n</table></div>\n</li>\n</ul>',
+      };
+      const bodies = ['prompt', 'message'].map((kind) => [...document.querySelectorAll(`#timeline .kind-${kind} .event-body`)].at(-2));
+      const line = parseFloat(getComputedStyle(bodies[0]).lineHeight);
+      return Object.fromEntries(Object.entries(samples).map(([name, html]) => [name, bodies.map((body) => {
+        body.innerHTML = `<div class="markdown">${html}</div>`;
+        return Math.round(body.firstChild.getBoundingClientRect().height / line * 10) / 10;
+      })]));
+    });
+    const same = ([prompt, reply]) => prompt === reply;
+    check(got.paragraph.join() === '3,1' && got.tight.join() === '2,1' && got.quote.join() === '2,1' && got.hard.join() === '2,2',
+      `line breaks at ${width}px, prompt then reply: ${JSON.stringify(got)}`);
+    check(same(got.loose) && same(got.nested) && same(got.code) && same(got.table), `blank lines in a prompt's lists at ${width}px: ${JSON.stringify(got)}`);
+  }
+
+  // The Reader keeps the lines of a prompt too.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  // Their style, because the text also wraps at this width.
+  const text = '#inspector-panel-reader .reader-body p';
+  await page.locator('#timeline [data-key="e45"] .event-read').click();
+  await inspectorReaderReady(page, 'rerun the attach suite', 'the prompt in the Reader');
+  check((await styleOf(page, text, 'whiteSpace'))[0] === 'pre-line', 'the Reader joins the lines of a prompt');
+  await page.locator('#timeline [data-key="e44"] .event-read').click();
+  await until('a reply in the Reader', async () => (await textOf(page, '#inspector-reader-heading')).startsWith('Agent') && await exists(page, text));
+  check((await styleOf(page, text, 'whiteSpace'))[0] === 'normal', 'the Reader breaks the lines of a reply');
+}
+
+async function desktopPolishColumn(open) {
+  const { page, fx } = await open({ viewport: { width: 1920, height: 1080 } });
+  const code = `<pre><code>${'let wide = "a line of code"; '.repeat(8)}\n</code></pre>`;
+  await editHistory(page, fx, (reply) => {
+    for (const event of reply.events) if (event.kind !== 'tools') event.html = `<div class="markdown"><h2>Title</h2>\n<p>${esc(FILLER.repeat(4))}</p>\n${event.kind === 'prompt' ? '' : code}</div>`;
+  });
+  fx.live = { run: 'run-7', pending_question: paletteQuestion('one') };
+  await openDetail(page);
+  const measure = () => page.evaluate(() => {
+    const box = (el) => el.getBoundingClientRect();
+    const timeline = document.getElementById('timeline');
+    const style = getComputedStyle(timeline);
+    const [reply, prompt] = ['message', 'prompt'].map((kind) => [...timeline.querySelectorAll(`.kind-${kind}`)].at(-1));
+    // The width of "0" in the body's font, as the ch unit measures it.
+    const probe = document.createElement('canvas').getContext('2d');
+    probe.font = `16px ${getComputedStyle(document.body).fontFamily}`;
+    const inner = (el) => box(el).width - parseFloat(getComputedStyle(el).paddingLeft) * 2 - 2;
+    return { column: timeline.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight), reply: box(reply).width, inner: inner(reply),
+      prose: box(reply.querySelector('p')).width / probe.measureText('0').width, code: box(reply.querySelector('pre')).width,
+      prompt: box(prompt).width, end: box(reply).right - box(prompt).right, edge: getComputedStyle(prompt).borderRightWidth + getComputedStyle(prompt).borderRightColor };
+  });
+  for (const width of [1100, 1280, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    await nextFrame(page);
+    const got = await measure();
+    const where = `${width}px: ${JSON.stringify(got)}`;
+    check(Math.abs(got.reply - got.column) <= 1 && Math.abs(got.code - got.inner) <= 1, `a reply and its code do not fill the column at ${where}`);
+    check(got.prose <= 88.5 && (width !== 1920 || got.code > got.prose * 8 + 100), `prose lines are too long at ${where}`);
+    check(got.prompt <= got.column * 0.8 + 1 && Math.abs(got.end) <= 1 && !got.edge.includes('57, 255, 20'), `a prompt is not a narrower message at the right at ${where}`);
+    await desktopCheck(page, `the reading column at ${width}px`);
+  }
+
+  // Split gives Term more of the room, and keeps Timeline wide enough to answer in.
+  await setInspector(page, false);
+  await selectSplit(page, 'Split');
+  for (const [width, ratio] of [[1440, 1.5], [1280, 1.5], [1100, null]]) {
+    await page.setViewportSize({ width, height: 800 });
+    await setInspector(page, false);
+    await until(`Split at ${width}px`, () => exists(page, '#panel-split'));
+    await nextFrame(page);
+    const panes = await paneWidths(page);
+    check(panes.timeline >= 360 && panes.term > panes.timeline && panes.timeline + panes.term <= panes.panel + 1
+      && (ratio === null || Math.abs(panes.timeline * ratio - panes.term) <= 2), `Split at ${width}px: ${JSON.stringify(panes)}`);
+    await desktopCheck(page, `Split with a question at ${width}px`);
+  }
+  await page.click('#tab-timeline');
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await until('the drawer tier keeps its message width', async () => {
+    const got = await measure();
+    return Math.abs(got.reply - got.column * 0.8) <= 1;
+  });
+}
+
+const dayDividers = (page) => page.locator('#timeline .timeline-day').allTextContents().then((days) => days.join());
+
+async function desktopPolishDays(open) {
+  const { page, context, fx } = await open({ viewport: { width: 1280, height: 800 }, clock: true });
+  const day = 86400000;
+  // Half a minute before midnight, tomorrow, so that the clock only moves forward.
+  const midnight = Math.ceil(Date.now() / day) * day + day;
+  await editHistory(page, fx, (reply) => {
+    for (const event of reply.events) {
+      if (event.revision > 45) continue;
+      // 1 to 24 are three days old, 25 to 35 two, 36 to 43 one, and the rest is of today.
+      const [ago, time] = event.revision < 25 ? [3, event.revision] : event.revision < 36 ? [2, event.revision] : event.revision < 44 ? [1, event.revision] : [0, event.revision];
+      event.created_at_ms = midnight - day - ago * day + 9 * 3600000 + time * 60000;
+      event.time = event.revision === 40 ? 'Time unavailable' : serverTime(event.created_at_ms);
+      if (event.revision === 43) event.html = '<p>Read <a href="https://example.com/" target="_blank" rel="noopener noreferrer">the notes</a>.</p>';
+    }
+    if (reply.navigation.earlier) reply.navigation.earlier.before.created_at_ms = 1;
+  });
+  await openDetail(page);
+  await context.clock.pauseAt(midnight - 30000);
+  await refreshFixture(page, fx, '/api/history');
+  const date = (ago) => new Date(midnight - day - ago * day).toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric',
+    year: new Date(midnight - day - ago * day).getUTCFullYear() === new Date(midnight - day).getUTCFullYear() ? undefined : 'numeric' });
+  await until('one divider for each day', async () => await dayDividers(page) === `${date(3)},${date(2)},Yesterday,Today`);
+  const order = () => page.evaluate(() => [...document.querySelectorAll('#timeline > :is(.timeline-day, [data-key])')].map((el) => el.dataset.key ?? el.textContent));
+  check((await order()).join().includes(`e24,${date(2)},e25`) && (await order()).join().includes('e43,Today,e44'), `dividers are out of place: ${await order()}`);
+
+  // Each message shows its time, with the whole date on hover and in the tools group's name.
+  const shown = (key) => page.locator(`#timeline [data-key="${key}"] .event-time`).evaluate((el) => [el.textContent, el.title]);
+  const full = serverTime(midnight - day + 9 * 3600000 + 44 * 60000);
+  check((await shown('e44')).join('|') === `9:44am|${full}` && full.endsWith(', 9:44am'), `a message shows ${await shown('e44')}`);
+  check((await shown('e40')).join('|') === 'Time unavailable|', `an unknown time shows ${await shown('e40')}`);
+  const tools = page.locator('#timeline .tools-group');
+  check(await tools.getAttribute('aria-label') === `Show 3 tool calls from ${serverTime(midnight - 3 * day + 9 * 3600000 + 30 * 60000)}` && !/\d{4}/.test(await tools.textContent()),
+    `the tools group is named ${await tools.getAttribute('aria-label')}`);
+
+  // Older messages of the same day go under its divider. What is on the page stays: its
+  // elements, the focus in one of them and the selected text.
+  await page.evaluate(() => {
+    window.__items = [...document.querySelectorAll('#timeline [data-key]')];
+    window.__days = [...document.querySelectorAll('.timeline-day')];
+    const link = document.querySelector('#timeline [data-key="e43"] a');
+    link.focus();
+    getSelection().selectAllChildren(link);
+  });
+  await domClick(page, '#timeline-earlier');
+  await until('earlier messages', async () => { await context.clock.runFor(20); return exists(page, '#timeline [data-key="e1"]'); });
+  const kept = await page.evaluate(() => ({ items: window.__items.length, connected: window.__items.filter((el) => el.isConnected && el === document.querySelector(`#timeline [data-key="${el.dataset.key}"]`)).length,
+    days: window.__days.every((el) => el.isConnected), focus: document.activeElement.textContent, selection: String(getSelection()) }));
+  check(kept.days && kept.items === 26 && kept.connected === 26 && kept.focus === 'the notes' && kept.selection === 'the notes', `Load earlier replaced messages: ${JSON.stringify(kept)}`);
+  check(await dayDividers(page) === `${date(3)},${date(2)},Yesterday,Today` && (await order())[0] === date(3) && (await order())[1] === 'e1', `after Load earlier: ${(await order()).slice(0, 4)}`);
+
+  // At midnight the same dividers get other names.
+  await context.clock.runFor(31000);
+  await until('the names change at midnight', async () => await dayDividers(page) === `${date(3)},${date(2)},${date(1)},Yesterday`);
+  check(await page.evaluate(() => window.__days.every((el) => el.isConnected) && window.__items.every((el) => el.isConnected)), 'midnight replaced the timeline');
+  await context.clock.resume();
+  await page.locator('#timeline [data-key="e44"] .event-read').click();
+  await textUntil(page, '#inspector-reader-heading', `Agent · ${full}`, 'the Reader keeps the whole date');
+  await detailContrast(page, 'day dividers');
+  await page.setViewportSize({ width: 390, height: 800 });
+  await desktopCheck(page, 'day dividers at 390px');
+}
+
+async function desktopPolishJumpToRequest(open) {
+  const answer = '/api/agent/question/answer';
+  // From above the card, and from the top of a plan that is taller than the Timeline.
+  for (const { jump, permission, name, top } of [
+    { jump: '#timeline-answer', permission: permissionPrompt('one', '{"command":"ls"}'), name: 'Allow once', top: () => 0 },
+    { jump: '#timeline-latest', permission: { token: 'plan', permission: { kind: 'plan', plan: Array.from({ length: 60 }, (_, i) => `Step ${i + 1}`).join('\n') } },
+      name: 'Approve plan in Manual mode', top: () => document.querySelector('.permission-card').offsetTop },
+  ]) {
+    const { page, context, fx } = await open({ viewport: { width: 1280, height: 480 }, clock: true });
+    fx.live = { run: 'run-7', ref: { ...REF7, kind: 'claude' }, state: 'waiting', pending_permission: permission };
+    await openDetail(page);
+    const allow = page.getByRole('button', { name });
+    await until('the request is ready', async () => await exists(page, '.permission-card') && await allow.getAttribute('aria-disabled') === null);
+    const at = await page.evaluate(top);
+    await page.evaluate((y) => { document.getElementById('timeline').scrollTop = y; }, at);
+    await page.locator(jump).waitFor();
+    await pauseClock(context, page);
+    await page.click(jump);
+    await allow.click({ force: true });
+    await context.clock.runFor(100);
+    check(fx.count(answer) === 0, `the second click on ${jump} answered the request`);
+    await context.clock.runFor(1000);
+    await allow.click();
+    await until('a later click answers', () => fx.count(answer) === 1);
+    await context.close();
+  }
+}
+
+async function desktopPolishFreshRequest(open, width) {
+  const { page, context, fx } = await open({ viewport: { width, height: 800 }, clock: true });
+  const answer = '/api/agent/question/answer';
+  const command = (token) => permissionPrompt(token, JSON.stringify({ command: `echo ${token}` }));
+  fx.live = { run: 'run-7', ref: { ...REF7, kind: 'claude' }, pending_permission: command('one') };
+  await openDetail(page);
+  if (width === 1100) await selectSplit(page, 'the narrow Timeline of Split');
+  const allow = page.getByRole('button', { name: 'Allow once' });
+  const answers = () => fx.bodies(answer).map(({ submission }) => `${submission.token} ${submission.decision}`).join();
+  await until('the first request is ready', async () => await exists(page, '.permission-card') && await allow.getAttribute('aria-disabled') === null);
+  // Page time stands still, so what follows happens just after each request appears.
+  await pauseClock(context, page);
+  const appears = async (pending) => {
+    fx.live.pending_permission = pending;
+    await refreshFixture(page, fx, '/api/history');
+    await textUntil(page, pending.permission.kind === 'plan' ? '.permission-card pre' : '.permission-command', pending.token, `the request ${pending.token}`);
+  };
+  const box = async () => { const { x, y } = await allow.boundingBox(); return { x: Math.round(x), y: Math.round(y) }; };
+  const aim = await allow.boundingBox();
+  const note = page.locator('.permission-early');
+  await page.mouse.move(aim.x + 20, aim.y + 20);
+  await appears(command('two'));
+  const at = await box();
+  check(Math.abs(at.x - aim.x) <= 1 && Math.abs(at.y - aim.y) <= 1, 'the requests do not share a place, so this checks nothing');
+  check(await allow.getAttribute('aria-disabled') === 'true' && (await styleOf(page, '.permission-actions .button-primary', 'opacity', 'backgroundColor')).join() === `1,${ACCENT}`,
+    'the new request looks unavailable');
+  check(await note.textContent() === '', 'the note is there before a click');
+  await page.mouse.down();
+  await page.mouse.up();
+  await context.clock.runFor(100);
+  check(fx.count(answer) === 0, `a click meant for the request before it sent ${answers()}`);
+  check(await note.textContent() === 'This request just appeared. Read it, then press again.' && await note.getAttribute('role') === 'status', 'a dropped click says nothing');
+  check(await note.evaluate((el) => { const a = el.getBoundingClientRect(); const b = document.getElementById('timeline').getBoundingClientRect(); return a.top >= b.top && a.bottom <= b.bottom + 1; }),
+    'the reason is out of view');
+  if (width >= 1280) check((await box()).y === at.y, 'the reason moved the buttons');
+  await desktopCheck(page, `a dropped click at ${width}px`);
+  await context.clock.runFor(500);
+  check(await allow.getAttribute('aria-disabled') === null && await textOf(page, '.permission-command') === 'echo two', 'the request did not settle');
+  await allow.click();
+  await until('a click on the settled request answers it', () => answers() === 'two allow');
+  await context.clock.runFor(100);
+  await until('the answer is confirmed', () => page.evaluate(() => window.__yinzOpen === 0));
+
+  // A second click at the same place does not answer the request that follows, or a plan.
+  await appears({ token: 'three', permission: { kind: 'plan', plan: 'Plan three' } });
+  const plan = page.getByRole('button', { name: 'Approve plan in Manual mode' });
+  const keep = page.getByRole('button', { name: 'Keep planning' });
+  for (const button of [plan, keep]) {
+    const { x, y } = await button.boundingBox();
+    await page.mouse.click(x + 20, y + 20, { clickCount: 2 });
+  }
+  await context.clock.runFor(100);
+  check(answers() === 'two allow', `a click on a new plan sent ${answers()}`);
+  // A key can only have been meant for the button that has the focus.
+  await keep.press('Enter');
+  await until('the keyboard answers at once', () => answers() === 'two allow,three deny');
+  check(!fx.problems.length, 'fixture problems');
+}
+
+async function desktopPolishQuestionKeys(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const answer = '/api/agent/question/answer';
+  fx.live = { run: 'run-7', pending_question: { token: 'keys', questions: [
+    { id: 'suites', header: 'Suites', question: 'Which suites?', multiple: true, custom: false, options: [{ label: 'Unit' }, { label: 'Browser' }] },
+    { id: 'note', header: 'Note', question: 'Anything else?', multiple: false, custom: true, options: [] },
+  ] } };
+  await openDetail(page);
+  const form = page.locator('.question-form');
+  const [unit, browserSuite] = ['Unit', 'Browser'].map((name) => form.getByRole('checkbox', { name }));
+  const note = form.locator('.question-custom input');
+  const nothingSent = async (what) => {
+    await nextFrame(page);
+    check(fx.count(answer) === 0 && await exists(page, '.question-form'), `${what} sent the form`);
+  };
+  await note.fill('First line');
+  await unit.focus();
+  await page.keyboard.press('Space');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await nothingSent('Enter on a checkbox');
+  check(await unit.isChecked() && await browserSuite.isChecked() && await isFocused(browserSuite), 'Enter did not tick the checkbox');
+  await page.keyboard.press('Shift+Enter');
+  await nothingSent('Shift+Enter on a checkbox');
+  check(!await browserSuite.isChecked(), 'Enter does not clear a ticked checkbox');
+  await page.keyboard.down('Enter');
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await nothingSent('a held Enter');
+  check(await browserSuite.isChecked(), 'a held Enter ticked the checkbox more than once');
+
+  await note.focus();
+  await page.keyboard.press('Shift+Enter');
+  await nothingSent('Shift+Enter in a text answer');
+  check(await note.inputValue() === 'First line' && await isFocused(note), 'Shift+Enter changed the answer');
+  await form.getByRole('button', { name: 'Submit answers' }).focus();
+  await page.keyboard.press('Shift+Enter');
+  await nothingSent('Shift+Enter on Submit answers');
+  // An Enter that ends an IME composition belongs to the browser: the form leaves it alone.
+  const untouched = await note.evaluate((el) => [{ isComposing: true }, { keyCode: 229 }].map((init) =>
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true, ...init }))).join());
+  check(untouched === 'true,true', 'the form took a key from an IME composition');
+
+  await note.press('Enter');
+  await until('Enter in a text answer still submits', () => fx.count(answer) === 1);
+  check(JSON.stringify(fx.bodies(answer)[0].submission.answers) === JSON.stringify([
+    { id: 'suites', choices: [0, 1], text: null }, { id: 'note', choices: [], text: 'First line' }]), 'the wrong answers were sent');
+}
+
 async function main() {
   browser = await firefox.launch({ headless: true });
   console.log(`yinz web browser checks: Firefox ${browser.version()} via Playwright (PLAYWRIGHT_BROWSERS_PATH set), server ${ORIGIN}`);
@@ -12907,6 +15172,53 @@ async function main() {
   await scenario('desktop ux: decision card arrives in view', desktopUxDecision);
   await scenario('desktop ux: Term points to the web answer', desktopUxAnswerFromTerm);
   await scenario('desktop ux: composer guidance and key labels', desktopUxComposer);
+  await scenario('desktop polish: switching agents keeps the page in place', polishSwitch);
+  await scenario('desktop polish: switching to a peer keeps the page in place', polishPeerSwitch);
+  await scenario('desktop polish: saved text of an agent that is gone', polishSavedText);
+  await scenario('desktop polish: a failed first read', polishFailedRead);
+  await scenario('desktop polish: the center without an agent', polishEmptyCenter);
+  await scenario('desktop polish: Start, Check launch, Move and Close show progress', polishTaskProgress);
+  await scenario('desktop polish: Interrupt shows that Esc is on its way', polishInterrupt);
+  await scenario('desktop polish: pressed controls move nothing', polishSteadyControls);
+  await scenario('desktop polish: loading texts name what loads', polishLoadingTexts);
+  await scenario('desktop polish: a sent message leaves the prompt box', polishSentMessage);
+  await scenario('desktop polish: undelivered text returns only to a blank box', polishUndelivered);
+  await scenario('desktop polish: a queued message stays until the agent takes it up', polishQueuedMessage);
+  await scenario('desktop polish: typing continues after /clear', polishDraftAfterClear);
+  await scenario('desktop polish: a conversation replaced elsewhere holds the draft', polishHeldDraft);
+  await scenario('desktop polish: the rest of a sentence is held', polishRestOfSentence);
+  await scenario('desktop polish: a draft that is not being typed stays behind', polishDraftLeftBehind);
+  await scenario('desktop polish: writing to a previewed agent opens it', polishPreviewClaim);
+  await scenario('desktop polish: a past prompt opens a previewed agent', polishPreviewPastPrompt);
+  await scenario('desktop polish: a refused Enter says why', polishRefusedEnter);
+  await scenario('desktop polish: the send key is a choice', polishSendKey);
+  await scenario('desktop polish: the prompt box fits its text', polishFittingBox);
+  await scenario('desktop polish: a disabled Send looks disabled', polishSendLook);
+  await scenario('desktop polish: a long message opens in place', desktopPolishOpenInPlace);
+  await scenario('desktop polish: an opened message belongs to its run and visit', desktopPolishOpenInPlaceEnds);
+  await scenario('desktop polish: prompts keep their line breaks', desktopPolishPromptLines);
+  await scenario('desktop polish: replies fill the reading column', desktopPolishColumn);
+  await scenario('desktop polish: the day appears once', desktopPolishDays);
+  for (const width of [1280, 1100, 390]) {
+    await scenario(`desktop polish: a click on a request that just appeared at ${width}px`, (open) => desktopPolishFreshRequest(open, width));
+  }
+  await scenario('desktop polish: a double-click on the way to a request', desktopPolishJumpToRequest);
+  await scenario('desktop polish: Enter and Shift+Enter in a question form', desktopPolishQuestionKeys);
+  await scenario('desktop polish: a prompt that another agent did not get', desktopPolishUndelivered);
+  await scenario('desktop polish: each outcome is told once, with its agent', desktopPolishOutcomeMessages);
+  await scenario('desktop polish: drafts left behind are marked', desktopPolishDrafts);
+  await scenario('desktop polish: agents that finished elsewhere', desktopPolishFinished);
+  await scenario('desktop polish: a new agent waits while you type', desktopPolishLaunchWhileTyping);
+  await scenario('desktop polish: a new agent opens with its prompt box focused', desktopPolishLaunchFocus);
+  await scenario('desktop polish: a double-click on a card key answers once', desktopPolishDoublePress);
+  await scenario('desktop polish: keys typed while Term reconnects are not sent', polishLostKeys);
+  await scenario('desktop polish: Term keeps typing only across a rollover that works', polishRollover);
+  await scenario('desktop polish: the terminal status line', polishStatus);
+  await scenario('desktop polish: Ctrl+C copies a terminal selection', polishCopy);
+  await scenario('desktop polish: a clicked quick key is pressed once', polishQuickKeys);
+  await scenario('desktop polish: the way in and out of the terminal', polishTerminalFocus);
+  await scenario('desktop polish: the terminal after /clear', polishTerminalAfterClear);
+  await scenario('desktop polish: 24-bit terminal colors', polishTerminalColors);
   await scenario('everyday use: the inspector resizes and keeps its width', everydayInspectorWidth);
   await scenario('everyday use: the status label holds still', everydaySteadyStatus);
   await scenario('everyday use: answers survive leaving the question', everydayKeptAnswers);

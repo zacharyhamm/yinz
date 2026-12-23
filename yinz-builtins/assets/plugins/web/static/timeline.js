@@ -230,6 +230,48 @@ export function displayItems(sorted, { run } = {}) {
   return items;
 }
 
+// ClientTimeZone::timestamp (yinz-runtime/src/client_time.rs): "Dec. 21st, 2026, 4:12pm".
+const SERVER_TIME = /^[A-Z][a-z]+\.? \d{1,2}(?:st|nd|rd|th), \d{4}, (\d{1,2}(?::\d{2})?[ap]m)$/;
+
+/** The time of day in a server time. Any other text, such as "Time unavailable", stays whole. */
+export function clockText(time) {
+  return SERVER_TIME.exec(time)?.[1] ?? time;
+}
+
+/** The browser's local midnight that starts the day of `ms`, or null without a time. */
+export function dayStart(ms) {
+  if (!Number.isFinite(ms)) return null;
+  const day = new Date(ms).setHours(0, 0, 0, 0);
+  return Number.isNaN(day) ? null : day;
+}
+
+/** Today, Yesterday or a date, for two local midnights. A day can have 23 or 25 hours. */
+export function dayLabel(day, today) {
+  const days = Math.round((today - day) / 86400000);
+  if (days === 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  const date = new Date(day);
+  return date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric',
+    year: date.getFullYear() === new Date(today).getFullYear() ? undefined : 'numeric' });
+}
+
+/**
+ * Items as Timeline shows them: a `{ key, day }` divider before the first item of each
+ * local day, and `clock`, the time without its date, on each item. Items are in time
+ * order, so a day has one divider, whose key holds when older items join before it.
+ */
+export function timelineRows(items, today) {
+  const rows = [];
+  let last = null;
+  for (const item of items) {
+    const day = dayStart(item.created_at_ms);
+    if (day !== null && day !== last) rows.push({ key: `day${day}`, day: dayLabel(day, today) });
+    last = day ?? last;
+    rows.push({ ...item, clock: clockText(item.time) });
+  }
+  return rows;
+}
+
 /**
  * Per-view navigation state. `agent` is the optional live binding: current-run
  * reads carry it (the native layer keeps it on earlier/continue/latest/received),

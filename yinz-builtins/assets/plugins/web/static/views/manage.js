@@ -1,11 +1,12 @@
 // Management forms keep the submitted agent reference and destination incarnation pinned.
 // Each renders as a modal sheet (phones and 720-1099 px) or, at 1100 px and
 // wider, as a task panel in the Right Inspector; the owner picks the host.
-import { Banner, FAILED, html, useEffect, useLayoutEffect, useRef, useState } from './ui.js';
+import { Banner, FAILED, Loading, html, useEffect, useLayoutEffect, useRef, useState } from './ui.js';
 import { KEYS, describeError } from '../api.js';
 import { cardDetail, controlTarget, detailHash } from '../app-route.js';
 import { sameTarget } from '../submission.js';
 import { ConfirmSheet, Sheet } from './sheets.js';
+import { focusPromptOnArrival } from './composer.js';
 
 function validDestinations(data) {
   const id = (value) => Number.isSafeInteger(value) && value >= 0;
@@ -41,7 +42,7 @@ export function useChoices(key, load, validate) {
 }
 
 function LoadStatus({ reply, retry }) {
-  if (!reply) return html`<p role="status">Loading choices…</p>`;
+  if (!reply) return html`<${Loading} label="Loading choices…" />`;
   if (reply.ok) return null;
   return html`<p class="error-text" role="alert">${describeError(reply)} <button type="button" class="link-button" onClick=${retry}>Retry</button></p>`;
 }
@@ -93,9 +94,10 @@ export function useSubmitLock() {
  * by the owner's `frame` when it supplies one. `message` is an error the owner
  * keeps outside the lock. Without `submit` the form only reports: it offers
  * Close and an optional `extraAction`. `onCancel` runs before `onClose` for the
- * Cancel button alone, not for the sheet's other ways to close.
+ * Cancel button alone, not for the sheet's other ways to close. `progress` says what a
+ * pressed submit button is doing, and `slow` why that can take long.
  */
-function ActionForm({ id, title, host = 'sheet', frame, formRef, lock, message, onClose, onCancel, submit, label, disabled, danger, extraAction,
+function ActionForm({ id, title, host = 'sheet', frame, formRef, lock, message, onClose, onCancel, submit, label, progress, slow, disabled, danger, extraAction,
   fallbackFocusRef, children }) {
   const { busy } = lock;
   const error = lock.error || message;
@@ -110,8 +112,10 @@ function ActionForm({ id, title, host = 'sheet', frame, formRef, lock, message, 
       ${error ? html`<p class="error-text" role="alert">${error}</p>` : null}
       <div class="form-actions"><button type="button" class="button" disabled=${busy}
         onClick=${() => { if (!lock.locked()) { onCancel?.(); onClose(); } }}>${submit ? 'Cancel' : 'Close'}</button>
-        ${submit ? html`<button type="submit" class=${danger ? 'button button-danger' : 'button button-primary'} disabled=${disabled || busy}>${label}</button>`
-          : extraAction}</div>
+        ${submit ? html`<button type="submit" class=${danger ? 'button button-danger' : 'button button-primary'} disabled=${disabled || busy}
+          aria-busy=${busy ? 'true' : null}>${label}</button>`
+          : extraAction}
+        <p class="form-status" role="status">${busy ? progress : null}${busy && slow ? html`<span class="form-slow"> ${slow}</span>` : null}</p></div>
     </form>`;
   if (host === 'panel') return frame ? frame(body) : body;
   return html`<${Sheet} id=${id} title=${title} onClose=${dismiss} fallbackFocusRef=${fallbackFocusRef}>${body}<//>`;
@@ -299,6 +303,9 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   const [held, setPending] = useState(() => savedLaunch(env.session));
   // The reply can reach the owner after a remount read the saved launch.
   const pending = held && held.body.submission_id !== rejected?.body.submission_id ? held : null;
+  // The submission this form is posting for the first time. Its form stays until the
+  // reply: only an unclear one leaves something to check or forget.
+  const firstPost = useRef(null);
   const [destinationClosed, setDestinationClosed] = useState(false);
   const [confirmForget, setConfirmForget] = useState(false);
   const [forgetError, setForgetError] = useState('');
@@ -453,6 +460,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     return () => { openForms.delete(takeOver); };
   }, []);
   async function launch() {
+    firstPost.current = null;
     setForgetError('');
     endAttempt();
     let submission = pending || savedLaunch(env.session);
@@ -473,6 +481,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
       submission = { operation, body };
       if (!persistLaunch(env, submission)) return { message: storageMessage };
       leftStart = null; // Older than what this form just sent.
+      firstPost.current = submission_id;
       setPending(submission);
       reject(null);
     }
@@ -538,7 +547,9 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   if (confirmForget && !panel) return html`<${ConfirmSheet} id="sheet-forget-launch" title="Forget launch?"
     message="The original agent may already be running. Starting again could create a second agent."
     confirmLabel="Forget launch" danger onConfirm=${forget} onClose=${() => setConfirmForget(false)} />`;
-  if (pending) return form({ title: 'Start agent', label: 'Check launch', submit: launch, disabled: panel && confirmForget }, html`
+  const starting = lock.busy && !!pending && firstPost.current === pending.body.submission_id;
+  if (pending && !starting) return form({ title: 'Start agent', label: 'Check launch', progress: 'Checking the launch…', submit: launch,
+    disabled: panel && confirmForget }, html`
     <p>${submissionSummary(pending)}</p>
     ${destinationClosed && onUseActiveGroup ? html`<button type="button" class="button" onClick=${() => forget(true)}>Start in active group</button>` : null}
     ${panel && confirmForget ? html`<div role="group" id="task-forget-launch" class="forget-confirm"
@@ -559,9 +570,9 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     const fork = operation === 'fork';
     const title = fork ? 'Fork agent' : 'Dupe agent';
     const alternatives = providers.filter((kind) => kind !== agent.kind);
-    return form({ title, label: title, disabled: !choices?.ok || (fork && !alternatives.includes(provider)), submit: launch }, html`
+    return form({ title, label: title, progress: fork ? 'Starting a fork…' : 'Starting a duplicate…', disabled: !choices?.ok || (fork && !alternatives.includes(provider)), submit: launch }, html`
       ${fork ? html`<label>Provider<select name="provider" required value=${provider} onChange=${(e) => setProvider(e.target.value)}>
-        <option value="">Choose a provider</option>${alternatives.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
+        <option value="">${choices ? 'Choose a provider' : 'Loading providers…'}</option>${alternatives.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
       </select></label>` : null}
       <${LoadStatus} reply=${choices} retry=${retry} />`);
   }
@@ -572,15 +583,17 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     endAttempt();
     set(e.target.value);
   };
-  return form({ title: 'Start agent', label: 'Start agent', disabled: !ready, submit: launch }, html`
+  const noChoicesYet = !choices && !initial.current;
+  return form({ title: 'Start agent', label: 'Start agent', progress: 'Starting the agent…',
+    slow: create ? 'Creating the worktree can take a while.' : null, disabled: !ready, submit: launch }, html`
     <label>Provider<select name="provider" required data-autofocus value=${provider} onChange=${edit(setProvider)}>
-      <option value="">Choose a provider</option>${providers.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
+      <option value="">${noChoicesYet ? 'Loading providers…' : 'Choose a provider'}</option>${providers.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
     </select></label>
     <label>Project<select name="project" required value=${project} onChange=${edit((value) => {
       setProject(value);
       if (!create || projects.includes(project)) setCheckout('');
     })}>
-      <option value="">Choose a project</option>${projects.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
+      <option value="">${noChoicesYet ? 'Loading projects…' : 'Choose a project'}</option>${projects.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
     </select></label>
     ${choices?.ok && !projects.length ? html`<p>Register a project in Yinz to start an agent.</p>` : null}
     ${project && choices?.ok ? html`<label>Worktree<select name="worktree" required value=${checkout} onChange=${edit(setCheckout)}>
@@ -591,11 +604,17 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     <${LoadStatus} reply=${choices} retry=${retry} />`);
 }
 
+/**
+ * Waits for a launched agent to report its conversation, then opens it. Someone typing, in
+ * a form or in the terminal, stays where they are and opens it from the banner instead.
+ */
 export function LaunchWait({ env, launched, data, onDone, setWaiting, bannerRef }) {
   const [visit] = useState(() => new AbortController());
   const entry = useRef(window.history.state?.yinzIndex);
   const verifying = useRef(false);
   const candidate = useRef(null);
+  const expiry = useRef(null);
+  const [ready, setReady] = useState(null); // the verified agent's address, once it waits for Open
   const { expiresAt } = launched;
   const expired = () => expiresAt !== null && Date.now() >= expiresAt;
 
@@ -606,26 +625,40 @@ export function LaunchWait({ env, launched, data, onDone, setWaiting, bannerRef 
     onDone();
     if (message) env.toast(message, tone);
   }
+  function open(href) {
+    stop();
+    env.pushHash(href);
+    focusPromptOnArrival();
+  }
+  function dismiss(event) {
+    // Dismiss leaves with the banner, so the focus it held goes to the page around it.
+    const page = event.currentTarget.closest('.banner').contains(document.activeElement)
+      ? event.currentTarget.closest('main') : null;
+    stop();
+    page?.focus({ preventScroll: true });
+  }
   useLayoutEffect(() => {
     setWaiting(expiresAt === null ? 'normal' : 'fast');
-    const timer = expiresAt === null ? null : setTimeout(
+    if (expiresAt !== null) expiry.current = setTimeout(
       () => stop('Still waiting for the conversation. Reopen Start agent to check this launch.', FAILED),
       expiresAt - Date.now());
     return () => {
       setWaiting(false);
-      if (timer !== null) clearTimeout(timer);
+      clearTimeout(expiry.current);
       visit.abort();
     };
   }, []);
 
+  const rows = data?.session === launched.session ? data.agents.filter((row) =>
+    row?.current_session === true && row.session === launched.session && row.pane_id === launched.pane_id) : [];
+  const row = rows.length === 1 ? rows[0] : null;
+
   useLayoutEffect(() => {
+    if (ready) return; // The saved launch is gone, and the agent is verified.
     if (!ownsSubmission()) {
       stop();
       return;
     }
-    const rows = data?.session === launched.session ? data.agents.filter((row) =>
-      row?.current_session === true && row.session === launched.session && row.pane_id === launched.pane_id) : [];
-    const row = rows.length === 1 ? rows[0] : null;
     const agent = row && controlTarget(row, data.session);
     candidate.current = agent?.kind === launched.kind ? { agent, href: detailHash(cardDetail(row, data.session)) } : null;
     if (!candidate.current || verifying.current || visit.signal.aborted || expired()) return;
@@ -651,13 +684,23 @@ export function LaunchWait({ env, launched, data, onDone, setWaiting, bannerRef 
         stop('Could not remove the saved launch from this browser tab.', FAILED);
         return;
       }
-      stop();
-      env.pushHash(href);
+      if (document.activeElement?.closest('textarea, input, select')) {
+        clearTimeout(expiry.current);
+        setWaiting(false);
+        setReady(href);
+        return;
+      }
+      open(href);
     });
   }, [data]);
 
-  return html`<${Banner} focusRef=${bannerRef} tone="info" actions=${html`<button type="button" class="link-button" onClick=${() => stop()}>Dismiss</button>`}>
-    ${launched.kind === 'muse'
+  // A mouse press on these buttons leaves the focus in the text being written.
+  const keepFocus = (event) => event.preventDefault();
+  return html`<${Banner} focusRef=${bannerRef} tone="info" actions=${html`
+      ${ready ? html`<button type="button" class="button" onMouseDown=${keepFocus}
+        onClick=${() => open(row ? detailHash(cardDetail(row, data.session)) : ready)}>Open</button>` : null}
+      <button type="button" class="link-button" onMouseDown=${keepFocus} onClick=${dismiss}>Dismiss</button>`}>
+    ${ready ? `The new ${launched.kind} agent in ${launched.pane_id} is ready.` : launched.kind === 'muse'
       ? `Send Muse its first prompt in the Yinz terminal ${launched.pane_id} (session ${launched.session}).`
       : `Waiting for ${launched.kind} in ${launched.pane_id} to report its conversation…`}<//>`;
 }
@@ -693,7 +736,7 @@ export function MoveSheet({ env, agent, live, host = 'sheet', lock, onClose, onM
     if (r.ok) onMoved();
     return r;
   }
-  return html`<${ActionForm} id="sheet-move" title="Move agent" label="Move agent" host=${host} lock=${lock}
+  return html`<${ActionForm} id="sheet-move" title="Move agent" label="Move agent" progress="Moving the agent…" host=${host} lock=${lock}
     onClose=${onClose} disabled=${!ready} submit=${move} fallbackFocusRef=${fallbackFocusRef}>
     <p>Current location · ${agentLocation(live)}</p>
     <${LoadStatus} reply=${inventory} retry=${retry} />
@@ -719,7 +762,7 @@ export function CloseSheet({ env, agent, live, host = 'sheet', lock, onClose, on
     if (r.ok) onClosed(r.data);
     return r;
   }
-  return html`<${ActionForm} id="sheet-close-agent" title="Close agent?" label="Close agent" danger host=${host} lock=${lock}
+  return html`<${ActionForm} id="sheet-close-agent" title="Close agent?" label="Close agent" progress="Closing the agent…" danger host=${host} lock=${lock}
     onClose=${onClose} submit=${close} fallbackFocusRef=${fallbackFocusRef}>
     <p>Close ${live.title || agent.kind} in ${agentLocation(live)}? Its archived conversation will remain available.</p>
   <//>`;

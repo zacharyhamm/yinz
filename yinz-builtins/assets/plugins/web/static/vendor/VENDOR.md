@@ -32,7 +32,7 @@ Preact and Preact hooks ESM builds plus htm's standalone core.
 | `htm.module.js` | htm: `package/dist/htm.module.js` | `ab33dd3f38059b9be4d5f5350128eefb2356639c4e0bbe9d9e8b3ba75847e9e4` | `ab33dd3f38059b9be4d5f5350128eefb2356639c4e0bbe9d9e8b3ba75847e9e4` |
 | `LICENSE-preact.txt` | preact: `package/LICENSE` (MIT) | `1fe6958409c8c257a70c587a18b6f7f412b179b456630790d30b2ec9a8e4b7d4` | `1fe6958409c8c257a70c587a18b6f7f412b179b456630790d30b2ec9a8e4b7d4` |
 | `LICENSE-htm.txt` | htm: `package/LICENSE` (Apache License 2.0) | `740725f7252e750af735d0028cc534970772f513331e9f68150fede8fb3ce00f` | `740725f7252e750af735d0028cc534970772f513331e9f68150fede8fb3ce00f` |
-| `xterm.mjs` | @xterm/xterm: `package/lib/xterm.mjs` | `b336ec65a086c056d4804b3d4c2347da5663d3f23c3f25be866467bd8857ad59` | `59ca5174aa9e0fd9485fb464a4564b9ff4a2afe26968a182ed4d63fc863b849b` |
+| `xterm.mjs` | @xterm/xterm: `package/lib/xterm.mjs` | `b336ec65a086c056d4804b3d4c2347da5663d3f23c3f25be866467bd8857ad59` | `4d587a885d0099823f502a062ef1a4fba2eb09e463d138ee3afb27b1b11c1177` |
 | `xterm.css` | @xterm/xterm: `package/css/xterm.css` | `854a7c0fb70e8b1a083c16797ab827299fb18744f5ad34f227b48337e33293c6` | `854a7c0fb70e8b1a083c16797ab827299fb18744f5ad34f227b48337e33293c6` |
 | `LICENSE-xterm.txt` | @xterm/xterm: `package/LICENSE` | `b569f629d00f2626a8100df2a1798210535621e42164dfd426a6fe5aac7b0ccd` | `b569f629d00f2626a8100df2a1798210535621e42164dfd426a6fe5aac7b0ccd` |
 | `TerminessNerdFontMono-Regular-latin.woff2` | Nerd Fonts 3.5.1: `TerminessNerdFontMono-Regular.ttf` | `1f0b30594e217a4771770dbdcae90ecbf1620b8b15429d01a23481865cce4de8` | `b4d0a5fb404040c75a9a6d902d6bc642b69e0798d4cd7c127df08cbba7ace0a7` |
@@ -88,4 +88,6 @@ pointer reports from keyboard input and pasted bytes.
 DECSET 1049 saves the normal cursor and starts the alternate buffer at the
 top left. Repeating it while the alternate buffer is active preserves both
 cursors. Modes 47 and 1047 still enter at the normal cursor position.
+The DOM renderer sets 24-bit and contrast-corrected cell colors with
+`style.setProperty`. Upstream writes a `style` attribute, which the CSP blocks.
 The unshipped source map reference is removed.
