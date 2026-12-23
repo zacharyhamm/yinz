@@ -5,7 +5,8 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
-    time::Instant,
+    sync::mpsc::{channel, Sender},
+    time::{Duration, Instant},
 };
 use yinz_client::remote_sessions::PreparedRemote;
 use yinz_ipc::ipc::{ClientToServerMsg, IpcReceiverWithContext, IpcRecv};
@@ -42,19 +43,25 @@ impl Mode {
     }
 }
 
-/// Pass one attachment on to the test's peer socket.
-fn relay_attachment(listener: &UnixListener, control: &mut UnixStream) {
+/// Pass one attachment on to the test's peer socket. `relayed` is dropped once the window has closed
+/// its end and all that it wrote has been passed on.
+fn relay_attachment(listener: &UnixListener, control: &mut UnixStream, relayed: Sender<()>) {
     let (stream, _) = listener.accept().unwrap();
     let peer = UnixStream::connect(std::env::var_os(PEER).unwrap()).unwrap();
     writeln!(control, "relaying").unwrap();
-    let pipe = |mut from: UnixStream, mut to: UnixStream| {
+    let pipe = |mut from: UnixStream, mut to: UnixStream, relayed: Option<Sender<()>>| {
         move || {
             let _ = std::io::copy(&mut from, &mut to);
             let _ = to.shutdown(std::net::Shutdown::Write);
+            drop(relayed);
         }
     };
-    std::thread::spawn(pipe(stream.try_clone().unwrap(), peer.try_clone().unwrap()));
-    std::thread::spawn(pipe(peer, stream));
+    std::thread::spawn(pipe(
+        stream.try_clone().unwrap(),
+        peer.try_clone().unwrap(),
+        Some(relayed),
+    ));
+    std::thread::spawn(pipe(peer, stream, None));
 }
 
 /// Serve as a tunnel's helper. The harness prints to stdout itself, so the script that started
@@ -65,12 +72,16 @@ fn stub_helper(listener: &UnixListener) -> ! {
         .write(true)
         .open("/dev/fd/3")
         .unwrap();
-    std::thread::spawn(|| {
+    let (relayed, all_relayed) = channel();
+    std::thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        // The window's last message can still be on its way to the peer. The owner kills a helper
+        // that takes longer than `TUNNEL_CLOSE_LIMIT`.
+        let _ = all_relayed.recv_timeout(Duration::from_secs(1));
         std::process::exit(0);
     });
     writeln!(statuses, "ready").unwrap();
-    relay_attachment(listener, &mut control);
+    relay_attachment(listener, &mut control, relayed);
     for line in BufReader::new(control).lines() {
         let line = line.unwrap();
         if line == "exit" {
@@ -104,7 +115,7 @@ pub(crate) fn stub_ssh() -> bool {
         drop(listener);
         writeln!(control, "unlinked").unwrap();
     } else if role == Mode::Relay.as_str() {
-        relay_attachment(&listener, &mut control);
+        relay_attachment(&listener, &mut control, channel().0);
     } else {
         let (stream, _) = listener.accept().unwrap();
         let stream = interprocess::os::unix::uds_local_socket::Stream::from(stream);
