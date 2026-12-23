@@ -12147,14 +12147,47 @@ async function polishQueuedMessage(open) {
   const reads = fx.count('/api/history');
   await until('two later reads', () => fx.count('/api/history') >= reads + 2);
   check(await exists(page, '.outgoing'), 'the queued message left before the agent took it up');
-  fx.latest += 5;
-  await until('a later prompt settles the queue', async () => !await exists(page, '.outgoing'));
+  // A prompt typed at the terminal is not the queued message.
+  let taken = null;
+  await editHistory(page, fx, (reply) => {
+    for (const e of reply.events) {
+      if (taken?.[e.revision]) Object.assign(e, { kind: 'prompt', markdown: taken[e.revision], html: `<p>${esc(taken[e.revision])}</p>` });
+    }
+  });
+  const take = async (text) => {
+    const revision = fx.latest + 1;
+    taken = { ...taken, [revision]: text };
+    fx.latest = revision;
+    await until('the prompt in the timeline', () => exists(page, `[data-key="e${revision}"].kind-prompt`));
+  };
+  await take('Typed at the terminal');
+  check(await exists(page, '.outgoing'), 'another prompt removed the queued message');
+  await take(`Queued ${XSS(6)}`);
+  await until('its own prompt settles the message', async () => !await exists(page, '.outgoing'));
+
+  // The page has not read an earlier message's prompt yet when the next one is sent.
+  const outgoing = () => page.locator('.outgoing .outgoing-text').allTextContents();
+  const send = async (text) => {
+    await page.keyboard.type(text);
+    await page.keyboard.press('Enter');
+    await until(`${text} in the queue`, async () => (await outgoing()).includes(text));
+  };
+  await send('Message A');
+  await send('Message B');
+  await take('Message A');
+  await until('the first message leaves', async () => (await outgoing()).join() === 'Message B');
+  const later = fx.count('/api/history');
+  await until('two more reads', () => fx.count('/api/history') >= later + 2);
+  check((await outgoing()).join() === 'Message B', "an earlier message's prompt removed the queued message");
+  await take('Message B');
+  await until('the second message leaves', async () => !await exists(page, '.outgoing'));
+
   await page.keyboard.type('Second in the queue');
   await page.keyboard.press('Enter');
   await textUntil(page, '.outgoing', 'Second in the queue', 'another queued message');
   fx.live = { state: 'idle' };
   await until('an idle agent settles the queue', async () => !await exists(page, '.outgoing'));
-  check(sentTexts(fx).length === 2, 'the queue was sent again');
+  check(sentTexts(fx).length === 4, 'the queue was sent again');
 }
 
 async function polishDraftAfterClear(open) {
@@ -13355,7 +13388,8 @@ async function openTerminal(open, { width = 1440, height = 900, tab = 'term', se
   return { page, fx };
 }
 
-// Longer than maxFlightMs in term.js: a stream that ends now has delivered what was typed.
+// Longer than maxFlightMs in term.js: a stream that the server ends now has delivered what was typed.
+// One that breaks (1006) has not, unless something came back since: see polishDeadLink.
 const keysLanded = (page) => page.waitForTimeout(600);
 
 async function polishLostKeys(open) {
@@ -13462,6 +13496,52 @@ async function polishLostKeys(open) {
   });
   await termSays(polled.page, 'Some keys were not sent. Check the line.', 'the pause after a polled burst');
   check(received() === 'please ', `polling sent part of a sentence: ${JSON.stringify(received())}`);
+}
+
+async function polishDeadLink(open) {
+  const { page, fx } = await openTerminal(open);
+  const broken = { code: 1006, reason: '' };
+  const output = (socket, data, cursor) => socket.ws.send(JSON.stringify({ type: 'frame', terminal: { cols: 120, rows: 24, snapshot: false,
+    cursor, data: Buffer.from(data).toString('base64') } }));
+  await page.locator('.xterm-screen').click();
+  fx.termStreamHeld = true;
+  // The network path is gone, but the browser keeps the stream open and takes the command.
+  await page.keyboard.type('git stash\n');
+  await until('the command leaves', () => termReceived(fx) === 'git stash\r');
+  await page.waitForTimeout(1500);
+  await fx.sockets[0].ws.close(broken);
+  await termSays(page, 'Reconnecting… some keys were not sent.', 'a command that nothing answered');
+  const second = await nthSocket(fx, 2, 'the stream after the dead one');
+  second.answer();
+  await termReady(page);
+  await termSays(page, 'Some keys were not sent. Check the line.', 'the lost command');
+  await page.keyboard.type('ls');
+  await until('new typing arrives', () => termReceived(fx) === 'git stash\rls');
+  await termSays(page, TERM_LIVE, 'typing after the loss');
+
+  // Output after the keys shows that the connection was alive.
+  output(second, 'echoed', '1-41');
+  await textUntil(page, '.xterm-rows', 'echoed', 'the echo');
+  await keysLanded(page);
+  await second.ws.close(broken);
+  await termSays(page, 'Reconnecting… typing is paused.', 'a break after an answer');
+  const third = await nthSocket(fx, 3, 'the third stream');
+  third.answer();
+  await termReady(page);
+  await termSays(page, TERM_LIVE, 'nothing was lost');
+
+  // Refresh releases a dead stream before the browser gives up on it. The loss is told then.
+  await page.keyboard.type('make');
+  await until('more typing leaves', () => termReceived(fx).endsWith('make'));
+  await keysLanded(page);
+  await page.locator('.screen-controls').getByRole('button', { name: 'Refresh', exact: true }).click();
+  (await nthSocket(fx, 4, 'the stream after Refresh')).answer();
+  await termReady(page);
+  await page.locator('.xterm-helper-textarea').focus();
+  await third.ws.close(broken);
+  await termSays(page, 'Some keys were not sent. Check the line.', 'the loss on the released stream');
+  await page.keyboard.type('ok');
+  await until('typing goes on at once', () => termReceived(fx).endsWith('ok'));
 }
 
 async function polishRollover(open) {
@@ -15369,6 +15449,7 @@ async function main() {
   await scenario('desktop polish: a new agent opens with its prompt box focused', desktopPolishLaunchFocus);
   await scenario('desktop polish: a double-click on a card key answers once', desktopPolishDoublePress);
   await scenario('desktop polish: keys typed while Term reconnects are not sent', polishLostKeys);
+  await scenario('desktop polish: keys typed on a dead connection are reported', polishDeadLink);
   await scenario('desktop polish: Term keeps typing only across a rollover that works', polishRollover);
   await scenario('desktop polish: the terminal status line', polishStatus);
   await scenario('desktop polish: Ctrl+C copies a terminal selection', polishCopy);

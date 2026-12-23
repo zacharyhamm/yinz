@@ -707,8 +707,9 @@ plugin configuration or secrets.
     some. Sending a message also moves to the end and shows it there as
     **You · Sending…** until Yinz reports the outcome. A delivered message stays as
     **You · Sent** until the timeline has been read again. A message delivered to a
-    working agent instead stays as **You · Queued** until the timeline has a later
-    prompt, the run changes or the agent is idle. These entries belong to the page and
+    working agent instead stays as **You · Queued** until the timeline has a new prompt
+    with its text, the run changes or the agent is idle. Another prompt, such as an
+    earlier message or one typed in the terminal, does not remove it. These entries belong to the page and
     are not part of the agent's record; a reload removes them. In wide windows, messages
     and the prompt box keep to a centered column. At 1100px and wider, replies fill
     that column, with lines of prose up to 88 characters wide, and your prompts are
@@ -777,6 +778,10 @@ plugin configuration or secrets.
     seconds and sends it once the next stream has caught up. If that stream fails, Term
     drops it. Any other close drops what was not sent yet. Keys sent in the half second
     before such a close may not have arrived, so Term treats them as not sent.
+    When the connection itself breaks, so are older keys if nothing arrived from the
+    terminal after them, since a dead connection can stay open for minutes. If you
+    pressed **Refresh** or hid the page before that, Term says so once the browser gives
+    up on the old connection. Keys that rightly produced no output are then reported too.
     A failed poll pauses queued input until the terminal has caught up.
     Keys typed while the terminal takes no input are not sent, and neither is the rest
     of that burst, until you pause for a second. The end of a sentence alone could

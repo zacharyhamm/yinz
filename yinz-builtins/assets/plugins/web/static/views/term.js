@@ -44,8 +44,11 @@ const rejectedRetryMs = 1000;
 // burst 200). Wheel and motion reports can come faster, so the stream sends at most
 // this often and input that waits coalesces into the queued batch.
 const minStreamGapMs = 12;
-// A key sent this shortly before a stream ends may not have reached the pane.
+// A key sent this shortly before a stream ends may not have reached the pane, even if
+// output arrived after it: that can have been on its way already.
 const maxFlightMs = 500;
+// The close code of a connection that broke without a close from the server.
+const brokenCode = 1006;
 // How long a planned rollover keeps what the user types. After that the screen may have
 // moved on, so it is dropped instead.
 const maxHoldMs = 5000;
@@ -135,6 +138,10 @@ export function createTypingGate({ gapMs = burstGapMs, onChange, setTimeout: set
   }
   return {
     lose,
+    /** Keys were lost before the ones typed now, which are not their tail. */
+    tell() {
+      if (burst === null) onChange('told');
+    },
     reset,
     stop: clear,
     /** The user is still typing in an input method, whose keys do not arrive one by one. */
@@ -396,11 +403,12 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, wide = d
     }
     // The stream did not carry on. What it had not sent may no longer fit the screen.
     // `cut`: it ended without a plan, so keys it took just before may not have arrived.
-    function dropUnsent({ cut = false } = {}) {
+    // `deadLink`: nor may older ones, because nothing came back after them.
+    function dropUnsent({ cut = false, deadLink = false } = {}) {
       clearTimeout(holdTimer);
       active.holding = false;
       pause();
-      if (unsent() || (cut && elapsedMs() - streamedAt < maxFlightMs)) gate.lose();
+      if (unsent() || deadLink || (cut && elapsedMs() - streamedAt < maxFlightMs)) gate.lose();
       active.queue.length = 0;
     }
     const unsent = () => active.queue.some((item) => !item.mouse);
@@ -515,6 +523,9 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, wide = d
         return;
       }
       stream = opened;
+      // Whether nothing has arrived since this stream last took typed keys. A dead
+      // connection takes them as a live one does, and can stay open for minutes.
+      opened.unanswered = false;
       active.streamInput = false;
       const { ws } = opened;
       // Set when a step throws: later frames must not advance the cursor past it.
@@ -540,6 +551,7 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, wide = d
         try {
           message = JSON.parse(event.data);
         } catch { /* Ignored; the server closes a stream it cannot continue. */ }
+        opened.unanswered = false;
         enqueue(async () => {
           if (!current()) return;
           if (message?.type === 'frame' && message.terminal) {
@@ -567,7 +579,12 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, wide = d
       });
       ws.addEventListener('close', ({ code }) => {
         enqueue(() => {
-          if (stream !== opened) return;
+          const deadLink = code === brokenCode && opened.unanswered;
+          if (stream !== opened) {
+            // Refresh or a hidden page released it, and its last keys did not get out.
+            if (deadLink && session.current === active) gate.tell();
+            return;
+          }
           stream = null;
           if (controller.signal.aborted) return;
           setRefreshing(false);
@@ -575,7 +592,7 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, wide = d
           // next stream has caught up. Any other close, also of that next stream, pauses
           // input until a frame arrives.
           if (code === 1001 && active.accepting && !active.holding) hold();
-          else dropUnsent({ cut: code !== 1001 && code !== 4409 }); // targetGone() judges the latter.
+          else dropUnsent({ cut: code !== 1001 && code !== 4409, deadLink }); // targetGone() judges the latter.
           if (firstFrameAt !== null && elapsedMs() - firstFrameAt >= stableStreamMs) retries = 0;
           if (code === 4409) active.targetGone();
           else if (code === 4401) opened.unauthenticated();
@@ -651,6 +668,7 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, wide = d
         if (!item.mouse) {
           streamedAt = lastStreamSend;
           typedAt = endsLine(item) ? -Infinity : lastStreamSend;
+          stream.unanswered = true;
         }
         stream.ws.send(JSON.stringify({ type: 'input', data: encode(item) }));
       }

@@ -245,6 +245,49 @@ export function outcomeNotice(classification, name) {
   return { text: `${name}: not sent. ${message.replace(/^Not sent: /, '')}`, failed: true };
 }
 
+/** The lines of a text as a recorded prompt keeps them: no control characters or outer spaces. */
+const textLines = (text) => String(text ?? '').split('\n')
+  .map((line) => line.replace(/\s+/g, ' ').replace(/\p{C}/gu, '').trim()).filter(Boolean);
+
+/**
+ * The lines of `prompt` after `message`, or null when it does not hold those lines in a row.
+ * A shortened prompt (`cut`) can end inside a message that it starts with.
+ */
+function linesAfter(prompt, message, cut) {
+  if (!message.length || !prompt.length) return null;
+  const start = prompt.findIndex((_, from) => message.every((line, i) => line === prompt[from + i]));
+  if (start >= 0) return prompt.slice(start + message.length);
+  const last = prompt.length - 1;
+  const cutInside = cut && message.length > last && message[last].startsWith(prompt[last])
+    && prompt.slice(0, last).every((line, i) => line === message[i]);
+  return cutInside ? [] : null;
+}
+
+/**
+ * The delivered `messages` (see `queued`) that none of the timeline's `prompts` shows. Both
+ * are oldest first. A prompt counts only for a message whose text it holds: another one can
+ * be an earlier message, or typed at the agent's terminal. An agent takes messages in order
+ * and can take several as one prompt. So the messages before a match are taken too, and
+ * those after it wait for a later prompt, which their new `seen` records.
+ */
+export function awaitingPrompt(messages, prompts) {
+  let waiting = messages;
+  for (const { revision, markdown, truncated } of prompts) {
+    const isNew = (message) => message.seen && message.seen.prompt < revision;
+    if (!waiting.some(isNew)) continue;
+    let rest = textLines(truncated ? String(markdown ?? '').replace(/…$/, '') : markdown);
+    let taken = 0;
+    waiting.forEach((message, i) => {
+      const after = isNew(message) ? linesAfter(rest, textLines(message.text), truncated) : null;
+      if (!after) return;
+      rest = after;
+      taken = i + 1;
+    });
+    if (taken) waiting = waiting.slice(taken).map((message) => isNew(message) ? { ...message, seen: { ...message.seen, prompt: revision } } : message);
+  }
+  return waiting;
+}
+
 export function createSubmissions({ storage, api, uuid = () => globalThis.crypto.randomUUID(), now = () => Date.now() }) {
   const memory = new Map();
   const listeners = new Set();
@@ -536,9 +579,9 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
     queued(target) {
       return queued.get(targetKey(target)) ?? [];
     },
-    /** Forget the messages of `queued` that `keep` rejects. */
-    settleQueued(target, keep = () => false) {
-      const rest = this.queued(target).filter(keep);
+    /** Replace the messages of `queued` with those that `remaining` returns for them. */
+    settleQueued(target, remaining = () => []) {
+      const rest = remaining(this.queued(target));
       if (rest.length) queued.set(targetKey(target), rest);
       else queued.delete(targetKey(target));
     },

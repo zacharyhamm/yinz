@@ -13,7 +13,7 @@ import {
 } from '../api.js';
 import { ToolsReader, dayStart, timelineRows, toolRecords } from '../timeline.js';
 import { Component, h } from '../vendor/preact.module.js';
-import { sameTarget, STEERED_TEXT, targetOf, validTarget } from '../submission.js';
+import { awaitingPrompt, sameTarget, STEERED_TEXT, targetOf, validTarget } from '../submission.js';
 import {
   CONNECTING_REASON, SPLIT_MIN_WIDTH, centerView, controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash,
   splitBlocked, validGroupId,
@@ -1916,22 +1916,26 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   // A new array only after a store change: the one-second age re-render must not rerun
   // the timeline's anchoring effect.
   const items = useMemo(() => (store ? store.items() : []), [store, version]);
-  // The end of the conversation as this page read it. A prompt after it means that the
-  // agent took up what was queued by then.
-  const lastPrompt = useMemo(() => items.reduce((last, item) => item.kind === 'prompt' ? Math.max(last, item.revision) : last, 0), [items]);
-  const seen = () => ({ run: store?.run ?? null, prompt: lastPrompt });
+  // The end of the conversation as this page read it. Only a prompt after it can be the
+  // message that is sent now.
+  const prompts = useMemo(() => items.filter((item) => item.kind === 'prompt').sort((a, b) => a.revision - b.revision), [items]);
+  const seen = () => ({ run: store?.run ?? null, prompt: prompts.at(-1)?.revision ?? 0 });
   const queued = scope ? env.submissions.queued(scope.target) : NO_ITEMS;
   // A first read after the confirmation tells a finished agent from one still shown as idle.
   const settled = !stale && live?.state === 'idle' && awaitingStatus?.scope !== scope;
-  const stillQueued = (message) => !settled && message.seen?.run === (store?.run ?? null) && message.seen.prompt >= lastPrompt;
+  const stillQueued = (message) => !settled && message.seen?.run === (store?.run ?? null);
   // A message that the agent has taken stays until the timeline is read again. The first one
   // starts the run, so its timeline can only come with that run.
   const readSince = (message) => lastRead.current?.store === store && lastRead.current.startedAt > message.at;
   const stillUnread = (message) => (store ? !readSince(message) : !settled) && !!message.seen
-    && (message.seen.run === null || message.seen.run === store?.run) && message.seen.prompt >= lastPrompt;
-  const stillOut = (message) => message.taken ? stillUnread(message) : stillQueued(message);
-  useEffect(() => { if (!queued.every(stillOut)) env.submissions.settleQueued(scope.target, stillOut); });
-  const outgoing = queued.filter(stillOut).map((message) => ({ ...message, queued: !message.taken }));
+    && (message.seen.run === null || message.seen.run === store?.run);
+  const stillOut = (messages) => awaitingPrompt(messages, prompts)
+    .filter((message) => message.taken ? stillUnread(message) : stillQueued(message));
+  const out = stillOut(queued);
+  useEffect(() => {
+    if (out.length !== queued.length || out.some((message, i) => message !== queued[i])) env.submissions.settleQueued(scope.target, stillOut);
+  });
+  const outgoing = out.map((message) => ({ ...message, queued: !message.taken }));
   const pendingSend = scope && env.submissions.get(scope.target).pending;
   if (pendingSend?.state === 'sending') outgoing.push(pendingSend);
   const waitingForAgent = actions && ((scope !== null && sending === scope)

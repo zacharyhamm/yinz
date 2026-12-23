@@ -804,7 +804,14 @@ test('terminal typing is sent or lost a burst at a time', async () => {
   gate.reset();
   assert.equal(latest(), null);
   assert.equal(gate.admits(true), true);
+  // Keys that a dead connection took before the ones typed now: told, but nothing is dropped.
+  gate.tell();
+  assert.equal(latest(), 'told');
+  assert.equal(gate.admits(true), true);
+  assert.equal(latest(), null);
   gate.lose();
+  gate.tell();
+  assert.equal(latest(), 'burst');
   gate.stop();
   const count = says.length;
   await clock.advance(5000);

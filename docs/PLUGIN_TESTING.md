@@ -263,7 +263,7 @@ Timeline alone; a refused peer opening again; focus after Send and Close; a term
 reader's place across a redraw, what returns it to the end, and the answer button on a
 landscape phone; what Start agent remembers; and how long failures stay. The
 `desktop polish:` scenarios (`YINZ_WEB_BROWSER_FILTER='desktop polish: '` with
-`YINZ_WEB_BROWSER_EXPECT=47`) check, in this order, loading and progress: the toolbar,
+`YINZ_WEB_BROWSER_EXPECT=48`) check, in this order, loading and progress: the toolbar,
 tabs and prompt box keeping their places while an agent or a peer opens; saved text of
 an agent that is gone; a failed first read; the center without an agent; progress in the
 pressed control of a task, Interrupt and the other actions, with nothing else moving; and
@@ -275,7 +275,7 @@ messages opened in place, line breaks in prompts, the reading column, day divide
 clicks on a request that just appeared or came into view, and Enter and Shift+Enter in question forms. The
 list: outcomes named for an agent that is not on screen, **Draft**, **Not sent**,
 **Check message** and **Finished** marks, a launch that becomes ready while the user types, and a double-click
-on a card's key. Term: keys typed while it reconnects, the planned rollover, its status
+on a card's key. Term: keys typed while it reconnects or on a dead connection, the planned rollover, its status
 line, copying, clicked quick keys, the way in and out, the focus after `/clear`, and
 24-bit colors. At 1100px and
 wider the `action toolbar fits` scenarios accept 32px targets with a mouse, and 44px

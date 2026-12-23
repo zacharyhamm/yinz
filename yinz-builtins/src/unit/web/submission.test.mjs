@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { FakeClock, FakeFetch, LogStorage, flush, response, staticUrl } from './fakes.mjs';
 
 const { createApi, createTokenStore, safeStorage, MemoryStorage, KEYS } = await import(staticUrl('api.js'));
-const { createSubmissions, classifyPromptResult, classifyDiscardResult, outcomeNotice, savedText, targetKey, COMMAND_FOLLOW_MS, UNKNOWN_TEXT, DISCARDED_TEXT, MOVED_TEXT, STEERED_TEXT } = await import(staticUrl('submission.js'));
+const { awaitingPrompt, createSubmissions, classifyPromptResult, classifyDiscardResult, outcomeNotice, savedText, targetKey, COMMAND_FOLLOW_MS, UNKNOWN_TEXT, DISCARDED_TEXT, MOVED_TEXT, STEERED_TEXT } = await import(staticUrl('submission.js'));
 
 const A = { id: 'live:local:7', kind: 'codex', session_id: 'conv-1' };
 const A2 = { id: 'live:local:7', kind: 'codex', session_id: 'conv-2' };
@@ -942,11 +942,39 @@ test('delivered messages are kept for display until they are settled', async () 
   assert.deepEqual(t.subs.queued(A).map(({ text, seen, taken }) => [text, seen.prompt, taken]), [['one', 3, false], ['two', 3, false], ['three', 5, true]]);
   assert.ok(t.subs.queued(A).every(({ at }) => at <= performance.now()));
   assert.deepEqual(t.subs.queued(A2), []);
-  t.subs.settleQueued(A, ({ text }) => text === 'two');
+  t.subs.settleQueued(A, (messages) => messages.filter(({ text }) => text === 'two'));
   assert.deepEqual(t.subs.queued(A).map(({ text }) => text), ['two']);
   t.subs.settleQueued(A);
   assert.deepEqual(t.subs.queued(A), []);
   assert.equal(t.fetch.calls.length, 4, 'nothing queued is sent again');
+});
+
+test('a delivered message waits for the prompt that holds its text', () => {
+  const sent = (text, prompt = 1) => ({ submission_id: text, text, seen: { run: 'r', prompt } });
+  const prompt = (revision, markdown, truncated = false) => ({ revision, markdown, truncated });
+  const left = (messages, prompts) => awaitingPrompt(messages, prompts).map(({ text }) => text);
+  const [a, b, c] = ['Message A', 'Message B', 'Message C'].map((text) => sent(text));
+  // An earlier message, or a prompt typed at the terminal, is not the one that waits.
+  assert.deepEqual(left([a, b], [prompt(2, 'Message A')]), ['Message B']);
+  assert.deepEqual(left([b], [prompt(2, 'Message A'), prompt(3, 'Say Message B again')]), ['Message B']);
+  assert.deepEqual(left([a, b], [prompt(2, 'Message A'), prompt(3, 'Message B')]), []);
+  // Messages are taken in order, one by one or several as one prompt.
+  assert.deepEqual(left([a, b, c], [prompt(2, 'Message B')]), ['Message C']);
+  assert.deepEqual(left([a, b, c], [prompt(2, 'Message A\n\nMessage B')]), ['Message C']);
+  // Prompts that the page already showed do not count, and neither does one for two messages.
+  assert.deepEqual(left([sent('go', 2)], [prompt(2, 'go')]), ['go']);
+  const again = awaitingPrompt([sent('go'), sent('go')], [prompt(2, 'go')]);
+  assert.deepEqual(again.map(({ seen }) => seen), [{ run: 'r', prompt: 2 }]);
+  assert.equal(awaitingPrompt(again, [prompt(2, 'go')]), again);
+  assert.deepEqual(left(again, [prompt(2, 'go'), prompt(3, 'go')]), []);
+  // The record trims a prompt, drops control characters and expands tabs. A page shortens it.
+  assert.deepEqual(left([sent(' one\ttwo\r\n\n  three\u0007 \n')], [prompt(2, 'one    two\n\n  three')]), []);
+  const long = `first line\n${'x'.repeat(3000)}\nlast line`;
+  const cut = prompt(2, `${long.slice(0, 2000)}…`, true);
+  assert.deepEqual(left([sent(long), b], [cut]), ['Message B']);
+  assert.deepEqual(left([sent('xx'), b], [cut]), ['xx', 'Message B']);
+  // Nothing to compare: it waits for the agent to be idle.
+  assert.deepEqual(left([sent('\u0007'), { text: 'Message A', seen: null }], [prompt(2, 'Message A')]), ['\u0007', 'Message A']);
 });
 
 test('invalid stored marks are dropped', () => {
