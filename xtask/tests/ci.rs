@@ -91,7 +91,7 @@ case "$*" in
     [ "$YINZ_SOCKET_DIR" = "$YINZ_TEST_CACHE_ROOT/sockets" ] || exit 99
     exit "$GATE_FAILURE" ;;
   'build --locked --offline -p rust-plugin-examples --bins')
-    for name in marker-project busy-agent-guard palette-table notification-policy agent-waiting forms custom-web; do
+    for name in marker-project agent-stack busy-agent-guard palette-table notification-policy agent-waiting forms custom-web; do
       cp /usr/bin/true "target/debug/$name" || exit 1
     done ;;
   'build --locked -p rust-clock --bin rust-clock')
@@ -103,7 +103,7 @@ case "$*" in
     [ "$YINZ_TEST_SDK_RUNNER" = "$YINZ_TEST_CACHE_ROOT/worker/sdk_runner" ] &&
       [ -f "$YINZ_TEST_SDK_RUNNER" ] && [ -x "$YINZ_TEST_SDK_RUNNER" ] || exit 94
     [ "$YINZ_TEST_EXAMPLES" = "$YINZ_TEST_CACHE_ROOT/worker/examples" ] || exit 93
-    for name in marker-project busy-agent-guard palette-table notification-policy agent-waiting forms custom-web; do
+    for name in marker-project agent-stack busy-agent-guard palette-table notification-policy agent-waiting forms custom-web; do
       [ -f "$YINZ_TEST_EXAMPLES/$name" ] && [ -x "$YINZ_TEST_EXAMPLES/$name" ] || exit 92
     done
     echo 'integration sdk validated' >> "$GATE_LOG"

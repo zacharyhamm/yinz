@@ -934,6 +934,234 @@ fn external_fixture_busy_agent_guard() {
     yinz.quit();
 }
 
+/// The staged example arranges a tab once for each change of its groups, for two clients too, and
+/// costs a running program at most two size changes when a shell opens.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn external_fixture_agent_stack() {
+    // The manifest reports the closed members of a stack differently in the two modes.
+    for stacked_pane_list in [true, false] {
+        check_agent_stack(stacked_pane_list);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_agent_stack(stacked_pane_list: bool) {
+    use yinz_integration_tests::{keys, FakePtyHandle, GridSnapshot};
+    use yinz_types::cli::{PluginOperation, PluginState};
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = yinz_integration_tests::test_env::stage_example(directory.path(), "agent-stack");
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!(
+            r#"stacked_pane_list {stacked_pane_list}
+load_plugins clear-defaults=true {{ "file:{}" {{ shared true; }}; }}"#,
+            plugin.display()
+        ))
+        .with_layout(LayoutInfo::Stringified(
+            r#"layout {
+    pane size=1 borderless=true { plugin location="tab-bar"; }
+    pane
+    pane size=1 borderless=true { plugin location="status-bar"; }
+}"#
+            .to_owned(),
+        ))
+        .start();
+    let instances = || {
+        lifecycle(
+            &yinz,
+            PluginOperation::Inspect,
+            &plugin,
+            Some([("shared".to_owned(), "true".to_owned())].into()),
+        )
+    };
+    let target = format!(
+        "plugin_{}",
+        wait_for_status(PluginState::Running, instances).id
+    );
+    let arrangements = || {
+        let output =
+            manifest_command(&yinz, &["plugins", "log", &target, "--lines", "1000"]).stdout;
+        let log = String::from_utf8(output).unwrap();
+        // The log format ends every line with a space.
+        log.lines()
+            .filter_map(|line| Some(line[line.find("Arranged ")?..].trim_end().to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let pane_infos = || {
+        let (code, json) = yinz.run_cli_action_reporting(CliAction::ListPanes {
+            tab: false,
+            command: false,
+            state: true,
+            geometry: true,
+            all: true,
+            json: true,
+        });
+        assert_eq!(code, 0, "{json}");
+        let panes: yinz_types::data::ListPanesResponse = serde_json::from_str(&json).unwrap();
+        panes.into_iter().map(|pane| pane.pane_info)
+    };
+    let name = |pane: &FakePtyHandle| format!("terminal_{}", pane.terminal_id());
+    let markers = std::cell::Cell::new(0);
+    // Wait until the plugin's latest arrangement is the expected one and every resize it caused
+    // has reached the programs.
+    //
+    // The log line shows that the host accepted the command. The ListPanes reply follows the
+    // screen's request to apply that command's resizes. The marker then passes through the same
+    // PTY writer queue behind them. Comparing sizes would not do: a pane that native placement
+    // shrinks and the arrangement restores has its final size before either resize is applied.
+    let settle = |shells: &[&FakePtyHandle], agents: &[&FakePtyHandle]| {
+        let line = format!(
+            "Arranged {} panes beside {} agents",
+            shells.len(),
+            agents.len()
+        );
+        let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+        while arrangements().last() != Some(&line) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for {line:?}: {:?}",
+                arrangements()
+            );
+            std::thread::yield_now();
+        }
+        let is_arranged = |panes: &[yinz_types::data::PaneInfo]| {
+            let in_place = |handle: &FakePtyHandle, x: usize, columns: usize| {
+                panes.iter().any(|pane| {
+                    let outer = pane.geometry.outer;
+                    pane.id.to_string() == name(handle)
+                        && (pane.focus.is_suppressed
+                            || (outer.x.get(), outer.columns.get()) == (x, columns))
+                })
+            };
+            shells.iter().all(|shell| in_place(shell, 0, 80))
+                && agents.iter().all(|agent| in_place(agent, 80, 40))
+        };
+        loop {
+            let panes: Vec<_> = pane_infos().collect();
+            if is_arranged(&panes) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for the geometry of {line:?}: {panes:?}"
+            );
+            std::thread::yield_now();
+        }
+        markers.set(markers.get() + 1);
+        let marker = format!("<settled {}>", markers.get());
+        let (code, output) = yinz.run_cli_action_reporting(CliAction::WriteChars {
+            chars: marker.clone(),
+            pane_id: Some(name(shells[0])),
+        });
+        assert_eq!(code, 0, "{output}");
+        shells[0].wait_for_stdin("the resizes are applied", |stdin| {
+            stdin
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+        });
+    };
+    let open_shell = || {
+        yinz.send_stdin(&keys::ctrl('p'));
+        yinz.send_stdin(&keys::key('n'));
+        yinz.expect_pty_spawn()
+    };
+    let start_agent = |pane: &FakePtyHandle| {
+        let (code, output) = yinz.run_cli_action_reporting(CliAction::AgentReport {
+            pane_id: Some(name(pane)),
+            kind: Some("codex".to_owned()),
+            state: Some("idle".to_owned()),
+            detail: None,
+            cwd: None,
+            hook_json: false,
+            clear: false,
+            run_id: None,
+        });
+        assert_eq!(code, 0, "{output}");
+    };
+
+    let shell = yinz.expect_pty_spawn();
+    shell.output(b"LEFT");
+    yinz.wait_until("the shell is ready", |grid| {
+        grid.contains("LEFT") && grid.status_bar_appears()
+    });
+    let first_agent = open_shell();
+    first_agent.output(b"RIGHT");
+    start_agent(&first_agent);
+    settle(&[&shell], &[&first_agent]);
+
+    let sizes = [shell.size_history(), first_agent.size_history()];
+    let side_by_side = |grid: &GridSnapshot| {
+        let column = |marker: &str| {
+            grid.lines().iter().find_map(|line| {
+                let before = &line[..line.find(marker)?];
+                Some(before.chars().count())
+            })
+        };
+        column("LEFT").is_some_and(|x| x < 80) && column("RIGHT").is_some_and(|x| x >= 80)
+    };
+    yinz.wait_until("the first client shows the arrangement", side_by_side);
+    let second_client = yinz.attach_client(TERMINAL_SIZE);
+    second_client.wait_until("the second client shows the arrangement", side_by_side);
+    settle(&[&shell], &[&first_agent]);
+    let plugins = instances().plugins;
+    assert_eq!(plugins.len(), 1, "{plugins:?}");
+    assert_eq!(plugins[0].state, PluginState::Running);
+    assert_eq!(
+        [shell.size_history(), first_agent.size_history()],
+        sizes,
+        "attaching a client of the same size resizes nothing"
+    );
+
+    // Native placement may resize a program once, and the arrangement once more.
+    let second_agent = open_shell();
+    settle(&[&shell, &second_agent], &[&first_agent]);
+    for (pane, before) in [&shell, &first_agent].into_iter().zip(&sizes) {
+        let history = pane.size_history();
+        assert!(
+            history.len() <= before.len() + 2,
+            "{} was resized more than twice, from {:?}: {:?}",
+            name(pane),
+            before.last(),
+            &history[before.len()..]
+        );
+    }
+
+    start_agent(&second_agent);
+    settle(&[&shell], &[&first_agent, &second_agent]);
+    // Opening the other member of the stack changes the manifest, but not the groups.
+    for agent in [&first_agent, &second_agent] {
+        yinz.run_cli_action(CliAction::FocusPaneId {
+            pane_id: name(agent),
+        });
+        let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+        while !pane_infos().any(|pane| {
+            pane.id.to_string() == name(agent) && pane.focus.is_focused && !pane.focus.is_suppressed
+        }) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for the focus of {}",
+                name(agent)
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    // A loop or a second instance would have logged more lines before this last change.
+    let last_shell = open_shell();
+    settle(&[&shell, &last_shell], &[&first_agent, &second_agent]);
+    assert_eq!(
+        arrangements(),
+        [
+            "Arranged 1 panes beside 1 agents",
+            "Arranged 2 panes beside 1 agents",
+            "Arranged 1 panes beside 2 agents",
+            "Arranged 2 panes beside 2 agents",
+        ]
+    );
+    second_client.quit();
+    yinz.quit();
+}
+
 #[path = "unit/manifest_plugins/client_timezone.rs"]
 mod client_timezone;
 

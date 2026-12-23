@@ -158,6 +158,7 @@ impl TestRun {
         std::fs::create_dir(&dir).context("create retained examples directory")?;
         for name in [
             "marker-project",
+            "agent-stack",
             "busy-agent-guard",
             "palette-table",
             "notification-policy",

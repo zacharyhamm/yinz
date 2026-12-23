@@ -811,7 +811,7 @@ cargo x integration-test -E 'test(rust_clock_manifest_session)' -j 16
 
 ## Rust manifest examples
 
-The [examples package](../example-plugins/rust-plugin-examples) builds seven
+The [examples package](../example-plugins/rust-plugin-examples) builds eight
 independent programs on Linux and macOS. Each uses the public SDK and the
 ordinary v1 exec runner. To try the form from the repository root, run
 
@@ -825,8 +825,8 @@ ordinary v1 exec runner. To try the form from the repository root, run
 Use a fresh stage for each name. Keep the binary beside its manifest and keep
 the custom web example's static directory intact. The clock demonstrates
 command grants. The form uses Markdown and keyboard input. Load
-`palette-table`, `marker-project` and `busy-agent-guard` as shared background
-plugins. Bind `notification-policy` to the notification hook, `agent-waiting` to
+`palette-table`, `marker-project`, `busy-agent-guard` and `agent-stack` as shared
+background plugins. Bind `notification-policy` to the notification hook, `agent-waiting` to
 agent_waiting, or `custom-web` to the web plugin setting. Use the absolute staged
 file URL.
 
@@ -864,6 +864,23 @@ reset its state to idle:
 
 [Guard a pane against closing](PLUGIN_SDK.md#guard-a-pane-against-closing) lists
 what a guard does not cover, such as quitting the session.
+
+`agent-stack` has no pane either. It is a small window manager built on
+[`ArrangePanes`](PLUGIN_PROTOCOL.md#arranging-a-tabs-panes). In each tab it puts panes
+without an agent in a column on the left two thirds and stacks the agent panes on the
+right third. It leaves a tab alone when it has only one of the two kinds. Stage,
+start, log and stop it with the same commands as `busy-agent-guard`, using
+`name=agent-stack`. Start it with `shared` set to true, so that several clients share
+one instance.
+
+It arranges a tab again only when a pane opens, closes, or gains or loses an agent.
+Until then a manual resize or a new pane order stays. While the host refuses an
+arrangement, for example because a pane is fullscreen, the tab stays as it is. The
+plugin logs the refusal and tries again on the next pane update.
+
+`PaneInfo` does not identify every pane that an arrangement must name or leave out.
+The host therefore refuses every arrangement of a tab that has a hidden member of a
+floating stack list or a selectable borderless plugin pane.
 
 Review the executable before running it. A native plugin can access your files
 as your user. Manifest permissions govern host calls only. Declare the pane and

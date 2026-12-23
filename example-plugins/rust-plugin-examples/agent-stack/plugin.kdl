@@ -1,0 +1,3 @@
+runner "exec"
+command "./agent-stack"
+permissions "ReadApplicationState" "ChangeApplicationState"

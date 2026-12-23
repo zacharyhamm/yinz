@@ -1883,7 +1883,14 @@ Check the geometry in the next `PaneUpdate` before retrying.
 
 `PaneUpdate` follows every accepted call, including one that moves nothing. A
 plugin that arranges panes in response to `PaneUpdate` must skip the command when
-the tree equals the last accepted one, or it loops. A refusal sends no update.
+nothing it cares about changed, or it loops. A refusal sends no update.
+
+Decide that by comparing something that neither an arrangement nor a user's reorder
+or focus change alters, such as which panes are in which group. Do not compare trees
+built from manifest order. Updates that were already queued still arrive one by one
+after an arrangement, and the hidden members of a stack list have no defined order in
+the manifest. Such a plugin can alternate between two trees forever. The
+[`agent-stack` example](PLUGINS.md#rust-manifest-examples) compares groups.
 
 ## Data watch delivery
 
