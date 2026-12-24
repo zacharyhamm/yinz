@@ -217,17 +217,24 @@ impl Screen {
     }
 
     /// Writes a pane's screen (the named one, or the client's active one) to `file`, or sends it
-    /// back to the CLI client as log output when no file is named.
+    /// back to the CLI client as log output when no file is named. A named pane that does not exist
+    /// is an error: an empty dump would pass for an empty screen.
     pub(super) fn dump_screen(
         &mut self,
         file: Option<String>,
         client_id: ClientId,
         full: bool,
         pane_id: Option<PaneId>,
-        completion_tx: Option<NotificationEnd>,
+        mut completion_tx: Option<NotificationEnd>,
         cli_client_id: Option<ClientId>,
         ansi: bool,
     ) -> Result<()> {
+        if let Some(pane_id) = pane_id
+            && self.tab_containing_pane(pane_id).is_none()
+        {
+            Self::report_pane_not_found(pane_id, &mut completion_tx);
+            return Ok(());
+        }
         match file {
             Some(file_path) => {
                 // Write dump to file (existing behavior)

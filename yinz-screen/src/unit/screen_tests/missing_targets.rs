@@ -17,7 +17,6 @@ const COMMANDS: &[&str] = &[
     "undo-rename-tab --tab-id TAB",
     "move-tab right --tab-id TAB",
     "toggle-active-sync-tab --tab-id TAB",
-    "toggle-active-sync-tab --tab-id TAB",
     "next-swap-layout --tab-id TAB",
     "previous-swap-layout --tab-id TAB",
     "write 97 --pane-id PANE",
@@ -38,8 +37,6 @@ const COMMANDS: &[&str] = &[
     "half-page-scroll-up --pane-id PANE",
     "half-page-scroll-down --pane-id PANE",
     "toggle-fullscreen --pane-id PANE",
-    "toggle-fullscreen --pane-id PANE",
-    "toggle-no-ui-fullscreen --pane-id PANE",
     "toggle-no-ui-fullscreen --pane-id PANE",
     "rename-pane other --pane-id PANE",
     "undo-rename-pane --pane-id PANE",
@@ -53,6 +50,10 @@ const COMMANDS: &[&str] = &[
     "stack-panes -- terminal_0 PANE",
     "show-floating-panes --tab-id TAB",
     "hide-floating-panes --tab-id TAB",
+    "dump-screen --pane-id PANE",
+    "dump-screen --ansi --pane-id PANE",
+    "dump-screen --pane-id PANE --path FILE",
+    "dump-screen --ansi --pane-id PANE --path FILE",
     "close-pane --pane-id PANE",
     "close-tab --tab-id TAB",
     "close-tab-by-id TAB",
@@ -124,9 +125,12 @@ fn every_command_with_a_missing_target_reports_it() {
     let (mut mock, threads) = session();
     let session = mock.clone_session_metadata();
     let mut silent = vec![];
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("dump");
     for command in COMMANDS {
         let missing = command
             .replace("PANE", "terminal_77")
+            .replace("FILE", file.to_str().unwrap())
             .replace("NUMBER", "9")
             .replace("NAME", "nosuch")
             .replace("TAB", "99");
@@ -158,6 +162,8 @@ fn a_command_whose_target_exists_reports_no_error() {
         "change-floating",
         "show-floating",
         "hide-floating",
+        // The text it answers with goes to the server, which holds the completion.
+        "dump-screen",
     ];
     for command in COMMANDS {
         if left_out.iter().any(|prefix| command.starts_with(prefix)) {
