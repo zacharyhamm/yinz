@@ -186,6 +186,136 @@ fn closing_a_flexible_pane_gives_its_share_to_a_flexible_neighbor() {
     assert!(halves[0].abs_diff(halves[1]) <= 1, "{halves:?}");
 }
 
+/// Splits the pane at column `x` to the right and returns the widths of the panes along the top
+/// row, from left to right, in a terminal with `cols` columns.
+fn widths_after_splitting(tab: &mut Tab, x: usize, cols: usize) -> Vec<usize> {
+    let right = PaneId::Terminal(TerminalId::new(100));
+    tab.vertical_split_of_pane_id(right, None, None, pane_at(tab, x, 0), None, None)
+        .unwrap();
+    tab.resize_whole_tab(Size {
+        cols,
+        rows: DISPLAY.rows,
+    })
+    .unwrap();
+    let columns: std::collections::BTreeMap<_, _> = tiled_pane_geoms(tab)
+        .into_iter()
+        .filter(|(_, geom)| geom.y == 0)
+        .map(|(_, geom)| (geom.x, geom.cols.as_usize()))
+        .collect();
+    tab.resize_whole_tab(DISPLAY).unwrap();
+    columns.into_values().collect()
+}
+
+#[test]
+fn closing_a_flexible_pane_gives_its_share_to_flexible_panes_past_a_fixed_one() {
+    for (layout, closing, expected) in [
+        ("pane; pane size=30; pane;", 0, vec![30, 100, 100]),
+        ("pane; pane size=30; pane;", 184, vec![100, 100, 30]),
+        (
+            r#"pane size="60%"; pane size=30; pane size="30%"; pane size="10%";"#,
+            0,
+            // The remaining panes keep their 3 to 1 ratio in the 200 columns beside the fixed one.
+            vec![30, 75, 75, 50],
+        ),
+    ] {
+        let mut tab = tab_from_kdl(&format!(
+            r#"layout {{ pane split_direction="vertical" {{ {layout} }}; }}"#
+        ));
+        close_pane_at(&mut tab, closing, 0);
+        assert_panes_keep_tiling(&mut tab);
+        let widths = widths_after_splitting(&mut tab, if closing == 0 { 31 } else { 0 }, 230);
+        assert_eq!(widths, expected, "{layout} without {closing}");
+        assert_panes_keep_tiling(&mut tab);
+    }
+}
+
+const STACK_OF_TEN: &str =
+    "pane stacked=true { pane; pane; pane; pane; pane; pane; pane; pane; pane; pane; };";
+
+/// Closes the pane at column `x` and row `y` of `DISPLAY` while the terminal has the size `small`,
+/// and enlarges it again.
+fn close_in_a_small_terminal(layout: &str, small: Size, x: usize, y: usize) -> Tab {
+    let mut tab = tab_from_kdl(&format!(
+        r#"layout {{ pane split_direction="vertical" {{ {layout} }}; }}"#
+    ));
+    let closing = pane_at(&tab, x, y);
+    tab.resize_whole_tab(small).unwrap();
+    tab.close_pane(closing, false, None);
+    assert!(!tab.has_pane_with_pid(&closing));
+    tab.resize_whole_tab(DISPLAY).unwrap();
+    assert_panes_keep_tiling(&mut tab);
+    tab
+}
+
+#[test]
+fn closing_in_a_terminal_too_small_for_the_layout_keeps_the_closed_pane_s_share() {
+    // The stack does not fit in 8 rows, so the panes keep the rows they had.
+    let small = Size { cols: 185, rows: 8 };
+    for (layout, closing, x, expected) in [
+        (
+            format!("{STACK_OF_TEN} pane; pane;"),
+            70,
+            184,
+            vec![160, 40, 40],
+        ),
+        (
+            format!(r#"pane size="20%"; pane size="30%"; pane size="50%" {{ {STACK_OF_TEN} }};"#),
+            40,
+            0,
+            vec![60, 60, 120],
+        ),
+    ] {
+        let mut tab = close_in_a_small_terminal(&layout, small, closing, 0);
+        assert_eq!(
+            widths_after_splitting(&mut tab, x, 240),
+            expected,
+            "{layout}"
+        );
+    }
+}
+
+#[test]
+fn closing_beside_a_fixed_pane_in_a_terminal_too_small_for_it_fills_the_display_later() {
+    for (layout, small, closing) in [
+        (
+            format!("pane size=30 {{ {STACK_OF_TEN} }}; pane;"),
+            Size { cols: 185, rows: 8 },
+            100,
+        ),
+        (
+            "pane size=30; pane;".into(),
+            Size { cols: 20, rows: 61 },
+            100,
+        ),
+        (
+            format!("pane; pane size=30 {{ {STACK_OF_TEN} }}; pane;"),
+            Size { cols: 20, rows: 8 },
+            0,
+        ),
+    ] {
+        close_in_a_small_terminal(&layout, small, closing, 0);
+    }
+}
+
+#[test]
+fn closing_below_stacks_that_do_not_fit_keeps_every_pane_in_its_column() {
+    let small = Size { cols: 200, rows: 7 };
+    let layout = r#"
+        pane split_direction="horizontal" {
+            pane stacked=true size="20%" { pane expanded=true; pane; };
+            pane stacked=true size="35%" { pane; pane; };
+            pane size="45%";
+        };
+        pane split_direction="horizontal" { pane size="30%"; pane size="70%"; };
+        pane;"#;
+    let tab = close_in_a_small_terminal(layout, small, 0, DISPLAY.rows - 1);
+    let columns: std::collections::BTreeSet<_> = tiled_pane_geoms(&tab)
+        .into_iter()
+        .map(|(_, geom)| (geom.x, geom.cols.as_usize()))
+        .collect();
+    assert_eq!(columns.len(), 3, "{columns:?}");
+}
+
 #[test]
 fn closing_the_only_flexible_pane_keeps_the_bars_one_row_high() {
     for column in ["pane;", "pane; pane;"] {
@@ -305,21 +435,7 @@ fn panes_tile_the_display_after_every_close(tc: hegel::TestCase) {
         cols: 400,
         rows: 150,
     };
-    // A nested split can ask for more room than its fixed parent has.
-    tc.assume(
-        layout
-            .position_panes_in_space(
-                &PaneGeom {
-                    cols: full(display.cols),
-                    rows: full(display.rows),
-                    ..Default::default()
-                },
-                None,
-                false,
-                false,
-            )
-            .is_ok(),
-    );
+    tc.assume(fits(&layout, display));
     let mut tab = create_new_tab_with_layout(display, layout);
     assert_panes_tile_the_whole_display(&tab, display);
     loop {
@@ -335,6 +451,55 @@ fn panes_tile_the_display_after_every_close(tc: hegel::TestCase) {
         assert_panes_tile_the_whole_display(&tab, display);
         assert!(tab.get_active_pane_id(TEST_TAB_CLIENT).is_some());
     }
+}
+
+#[hegel::test]
+fn panes_closed_in_a_terminal_too_small_for_them_tile_a_larger_one(tc: hegel::TestCase) {
+    let columns = tc.draw(generators::booleans());
+    let layout = tc.draw(split_with_a_flexible_child(columns, 2));
+    let display = Size {
+        cols: 400,
+        rows: 150,
+    };
+    tc.assume(fits(&layout, display));
+    let mut tab = create_new_tab_with_layout(display, layout);
+    loop {
+        let panes: Vec<PaneId> = tiled_pane_geoms(&tab)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        if panes.len() == 1 {
+            break;
+        }
+        let (cols, rows) = tc.draw(generators::sampled_from(vec![
+            (400, 5),
+            (120, 7),
+            (120, 150),
+            (20, 150),
+            (20, 5),
+        ]));
+        tab.resize_whole_tab(Size { cols, rows }).unwrap();
+        let closing = tc.draw(generators::sampled_from(panes));
+        tab.close_pane(closing, false, None);
+        assert!(tab.get_active_pane_id(TEST_TAB_CLIENT).is_some());
+        if tc.draw(generators::booleans()) {
+            tab.resize_whole_tab(display).unwrap();
+            assert_panes_tile_the_whole_display(&tab, display);
+        }
+    }
+}
+
+/// Whether the panes of a layout have room. A nested split can ask for more than its fixed parent
+/// has.
+fn fits(layout: &TiledPaneLayout, display: Size) -> bool {
+    let geom = PaneGeom {
+        cols: full(display.cols),
+        rows: full(display.rows),
+        ..Default::default()
+    };
+    layout
+        .position_panes_in_space(&geom, None, false, false)
+        .is_ok()
 }
 
 fn full(cells: usize) -> yinz_types::pane_size::Dimension {

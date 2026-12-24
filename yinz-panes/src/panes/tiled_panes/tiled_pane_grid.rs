@@ -9,10 +9,11 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::geometry::{Direction, Resize, ResizeStrategy};
 use yinz_types::{
     geometry::SplitDirection,
-    pane_size::{Dimension, PaneGeom, Viewport},
+    pane_size::{Dimension, PaneGeom, Size, Viewport},
 };
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 pub const RESIZE_PERCENT: f64 = 5.0;
@@ -24,6 +25,32 @@ type BorderAndPaneIds = (usize, Vec<PaneId>);
 fn no_pane_id(pane_id: &PaneId) -> String {
     format!("no tiled pane with ID {:?} found", pane_id)
 }
+
+fn space_along(area: Size, direction: SplitDirection) -> usize {
+    match direction {
+        SplitDirection::Horizontal => area.cols,
+        SplitDirection::Vertical => area.rows,
+    }
+}
+
+fn size_along(geom: &PaneGeom, direction: SplitDirection) -> Dimension {
+    match direction {
+        SplitDirection::Horizontal => geom.cols,
+        SplitDirection::Vertical => geom.rows,
+    }
+}
+
+/// The rows a pane crosses if `direction` is horizontal, and otherwise the columns.
+fn lines_across(geom: &PaneGeom, direction: SplitDirection) -> Range<usize> {
+    match direction {
+        SplitDirection::Horizontal => geom.y..geom.y + geom.rows.as_usize(),
+        SplitDirection::Vertical => geom.x..geom.x + geom.cols.as_usize(),
+    }
+}
+
+/// The sizes some panes ask for along one direction. A stack goes by the id of its expanded pane,
+/// like in the resizer.
+type RequestedSizes = HashMap<PaneId, Dimension>;
 
 pub struct TiledPaneGrid<'a, G: TiledGridPane + ?Sized> {
     panes: Rc<RefCell<HashMap<PaneId, &'a mut G>>>,
@@ -1497,29 +1524,149 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         .filter_map(|(panes, direction)| Some((panes?, direction)))
         .collect())
     }
-    fn space_along(&self, direction: SplitDirection) -> usize {
-        match direction {
-            SplitDirection::Horizontal => self.display_area.cols,
-            SplitDirection::Vertical => self.display_area.rows,
+    /// The space the panes take up. An axis differs from the display area if the display is too
+    /// small for the panes there: they then keep the geometry they had.
+    fn occupied_area(&self) -> Size {
+        let panes = self.panes.borrow();
+        let geoms = || panes.values().map(|pane| pane.current_geom());
+        Size {
+            cols: geoms()
+                .map(|geom| geom.x + geom.cols.as_usize())
+                .max()
+                .unwrap_or(0),
+            rows: geoms()
+                .map(|geom| geom.y + geom.rows.as_usize())
+                .max()
+                .unwrap_or(0),
         }
     }
-    /// Lay out the panes along `direction` after `resize` changes the sizes they ask for. Returns
-    /// `false`, without having changed any pane, if they would not cover the display area.
+    /// Lay out the panes along `direction` with `sizes` in place of those they ask for. Returns
+    /// `false`, without having changed any pane, if they would not cover `area`.
     fn lay_out_to_fill(
         &mut self,
+        area: Size,
         direction: SplitDirection,
-        resize: impl Fn(PaneId, &mut Dimension),
+        sizes: &RequestedSizes,
     ) -> bool {
         let mut pane_resizer = PaneResizer::new(self.panes.clone());
         pane_resizer
-            .preview(direction, self.space_along(direction), resize)
+            .preview(direction, space_along(area, direction), |id, size| {
+                if let Some(requested) = sizes.get(&id) {
+                    *size = *requested;
+                }
+            })
             .is_ok_and(|spans| {
-                self.spans_fill_display_area(direction, &spans)
-                    && pane_resizer.apply_spans(spans).is_ok()
+                self.spans_fill(area, direction, &spans) && pane_resizer.apply_spans(spans).is_ok()
             })
     }
-    /// Whether the panes cover the display area without overlapping once `spans` are applied.
-    fn spans_fill_display_area(&self, direction: SplitDirection, spans: &[Span]) -> bool {
+    /// Give the panes the constraints of `sizes`, for the next layout. They keep their cells.
+    fn request_sizes(&mut self, direction: SplitDirection, sizes: &RequestedSizes) {
+        for (id, size) in sizes {
+            let Some(stack) = self
+                .panes
+                .borrow()
+                .get(id)
+                .map(|pane| pane.current_geom().stacked)
+            else {
+                continue;
+            };
+            // All of a stack has its width. Only the expanded pane has its height.
+            for (other_id, pane) in self.panes.borrow_mut().iter_mut() {
+                let mut geom = pane.current_geom();
+                let shares_width = stack.is_some()
+                    && geom.stacked == stack
+                    && direction == SplitDirection::Horizontal;
+                if other_id != id && !shares_width {
+                    continue;
+                }
+                let current = match direction {
+                    SplitDirection::Horizontal => &mut geom.cols,
+                    SplitDirection::Vertical => &mut geom.rows,
+                };
+                current.constraint = size.constraint;
+                if pane.geom_override().is_some() {
+                    pane.set_geom_override(geom);
+                } else {
+                    pane.set_geom(geom);
+                }
+            }
+        }
+    }
+    /// Stretch the cells of `panes` over the space of a closed pane next to them. What they ask for
+    /// stays as it is, so the next layout gives them that. Returns `false`, without having changed
+    /// any pane, if they do not border the space.
+    fn stretch_over(
+        &mut self,
+        closed: &PaneGeom,
+        panes: &[PaneId],
+        direction: SplitDirection,
+    ) -> bool {
+        let extent = |geom: &PaneGeom| match direction {
+            SplitDirection::Horizontal => geom.x..geom.x + geom.cols.as_usize(),
+            SplitDirection::Vertical => geom.y..geom.y + geom.rows.as_usize(),
+        };
+        let freed = extent(closed);
+        let mut stretched: HashMap<PaneId, PaneGeom> = HashMap::new();
+        for id in panes {
+            let Some(whole) = self.get_pane_geom(id) else {
+                return false;
+            };
+            let from_the_end = extent(&whole).start == freed.end;
+            if !from_the_end && extent(&whole).end != freed.start {
+                return false;
+            }
+            // In a stack, every pane gets wider, but only the expanded one gets higher.
+            let grid = self.panes.borrow();
+            let mut members: Vec<_> = grid
+                .iter()
+                .map(|(member_id, pane)| (*member_id, pane.current_geom()))
+                .filter(|(member_id, geom)| {
+                    member_id == id || (whole.is_stacked() && geom.stacked == whole.stacked)
+                })
+                .collect();
+            members.sort_by_key(|(_, geom)| geom.y);
+            let Some(expanded) = members
+                .iter()
+                .position(|(_, geom)| !geom.is_collapsed_in_stack())
+            else {
+                return false;
+            };
+            for (index, (member_id, mut geom)) in members.into_iter().enumerate() {
+                match direction {
+                    SplitDirection::Horizontal => {
+                        geom.cols.set_inner(geom.cols.as_usize() + freed.len());
+                        if from_the_end {
+                            geom.x = freed.start;
+                        }
+                    },
+                    SplitDirection::Vertical => {
+                        if index == expanded {
+                            geom.rows.set_inner(geom.rows.as_usize() + freed.len());
+                        }
+                        if from_the_end && index <= expanded {
+                            geom.y -= freed.len();
+                        } else if !from_the_end && index > expanded {
+                            geom.y += freed.len();
+                        }
+                    },
+                }
+                stretched.insert(member_id, geom);
+            }
+        }
+        let mut panes = self.panes.borrow_mut();
+        for (id, geom) in stretched {
+            if let Some(pane) = panes.get_mut(&id) {
+                if pane.geom_override().is_some() {
+                    pane.set_geom_override(geom);
+                } else {
+                    pane.set_geom(geom);
+                }
+            }
+        }
+        true
+    }
+    /// Whether the panes cover `area` without overlapping once `spans` are applied.
+    fn spans_fill(&self, area: Size, direction: SplitDirection, spans: &[Span]) -> bool {
         // A pane has a span in every row or column it crosses, and they can disagree.
         let mut areas = HashSet::new();
         for span in spans {
@@ -1536,32 +1683,99 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         let overlap = |a: &(usize, usize, usize, usize), b: &(usize, usize, usize, usize)| {
             a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
         };
-        areas.iter().map(|area| area.2 * area.3).sum::<usize>()
-            == self.display_area.cols * self.display_area.rows
+        areas.iter().map(|area| area.2 * area.3).sum::<usize>() == area.cols * area.rows
             && areas
                 .iter()
                 .enumerate()
                 .all(|(i, area)| !areas[..i].iter().any(|other| overlap(area, other)))
     }
-    /// Give `panes` the space `freed` by a closed pane next to them. Returns `false`, without
-    /// having changed them, if that does not fill the display area, or if it takes making a
-    /// fixed-size pane larger and `grow_fixed` is not set.
-    fn grow_panes_to_fill(
-        &mut self,
+    /// Whether a pane with a fixed size along `direction` leaves some lines of `area` to others.
+    /// The panes in those lines may then be unable to grow past it.
+    fn fixed_panes_confine_others(&self, area: Size, direction: SplitDirection) -> bool {
+        let all_lines = match direction {
+            SplitDirection::Horizontal => 0..area.rows,
+            SplitDirection::Vertical => 0..area.cols,
+        };
+        let panes = self.panes.borrow();
+        panes.iter().any(|(id, pane)| {
+            !pane.current_geom().is_collapsed_in_stack()
+                && self.get_pane_geom(id).is_some_and(|geom| {
+                    size_along(&geom, direction).is_fixed()
+                        && lines_across(&geom, direction) != all_lines
+                })
+        })
+    }
+    /// The flexible panes in the rows or columns of a closed pane, with the lines they cross.
+    fn flexible_panes_in_line(
+        &self,
+        closed: &PaneGeom,
+        direction: SplitDirection,
+    ) -> Vec<(PaneId, Range<usize>, f64)> {
+        let closed_lines = lines_across(closed, direction);
+        self.panes
+            .borrow()
+            .iter()
+            .filter(|(_, pane)| !pane.current_geom().is_collapsed_in_stack())
+            .filter_map(|(id, _)| {
+                let geom = self.get_pane_geom(id)?;
+                let percent = size_along(&geom, direction).as_percent()?;
+                Some((*id, lines_across(&geom, direction), percent))
+            })
+            .filter(|(_, lines, _)| {
+                lines.start < closed_lines.end && closed_lines.start < lines.end
+            })
+            .collect()
+    }
+    /// The sizes with which the flexible panes in line with a closed pane share out its
+    /// percentage, in proportion to those they have. `None` if there is nothing to share out, or
+    /// if one of them reaches past the closed pane, into a line that has all of its percentages.
+    fn shares_after_closing(
+        &self,
+        closed: &PaneGeom,
+        direction: SplitDirection,
+    ) -> Option<RequestedSizes> {
+        let freed = size_along(closed, direction).as_percent()?;
+        let closed_lines = lines_across(closed, direction);
+        let panes = self.flexible_panes_in_line(closed, direction);
+        if panes
+            .iter()
+            .any(|(_, lines, _)| lines.start < closed_lines.start || closed_lines.end < lines.end)
+        {
+            return None;
+        }
+        let mut shares: HashMap<PaneId, f64> = HashMap::new();
+        for line in panes.iter().map(|(_, lines, _)| lines.start) {
+            let in_line = || panes.iter().filter(|(_, lines, _)| lines.contains(&line));
+            let total: f64 = in_line().map(|(_, _, percent)| percent).sum();
+            for (id, _, percent) in in_line() {
+                let share = percent * (total + freed) / total;
+                let previous = *shares.entry(*id).or_insert(share);
+                if !share.is_finite() || (previous - share).abs() > 1e-6 {
+                    return None;
+                }
+            }
+        }
+        let shares = shares.into_iter();
+        Some(
+            shares
+                .map(|(id, share)| (id, Dimension::percent(share)))
+                .collect(),
+        )
+        .filter(|sizes: &RequestedSizes| !sizes.is_empty())
+    }
+    /// The sizes with which `panes` take over the space `freed` by a closed pane next to them.
+    /// `None` if it takes making a fixed-size pane larger and `grow_fixed` is not set.
+    fn grown_sizes(
+        &self,
         panes: &[PaneId],
         direction: SplitDirection,
         freed: Dimension,
         grow_fixed: bool,
-    ) -> bool {
+    ) -> Option<RequestedSizes> {
         let mut sizes = HashMap::new();
         for id in panes {
-            let Some(geom) = self.get_pane_geom(id) else {
-                return false;
-            };
-            let size = match direction {
-                SplitDirection::Horizontal => geom.cols,
-                SplitDirection::Vertical => geom.rows,
-            };
+            let geom = self.get_pane_geom(id)?;
+            let size = size_along(&geom, direction);
             if size.is_fixed() {
                 let is_ui_pane = self
                     .panes
@@ -1569,7 +1783,7 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
                     .get(id)
                     .is_some_and(|pane| super::is_ui_pane(&**pane));
                 if !grow_fixed || is_ui_pane {
-                    return false;
+                    return None;
                 }
             }
             let grown = match (size.as_percent(), freed.as_percent()) {
@@ -1578,7 +1792,6 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
                 // The flexible panes share whatever the fixed ones leave.
                 (Some(_), None) => size,
             };
-            // The resizer sizes a stack through its expanded pane.
             let id = if geom.is_stacked() {
                 StackedPanes::new(self.panes.clone()).flexible_pane_id_in_stack(id)
             } else {
@@ -1588,11 +1801,7 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
                 sizes.insert(id, grown);
             }
         }
-        self.lay_out_to_fill(direction, |id, size| {
-            if let Some(grown) = sizes.get(&id) {
-                *size = *grown;
-            }
-        })
+        Some(sizes)
     }
     pub fn fill_space_over_pane(&mut self, id: PaneId) -> bool {
         // true => removed the pane from the grid and gave its space to other panes if any could
@@ -1623,30 +1832,78 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
                 vec![]
             },
         };
+        // In an axis where the display is too small for the panes, they still have the geometry of
+        // a larger one. Closing a pane there works as it would have in the larger one.
+        let area = self.occupied_area();
         self.panes.borrow_mut().remove(&id);
-        let grow = |grid: &mut Self, grow_fixed: bool| {
-            candidates.iter().any(|(panes, direction)| {
-                let freed = match direction {
-                    SplitDirection::Horizontal => freed_space.cols,
-                    SplitDirection::Vertical => freed_space.rows,
-                };
-                // The space of a fixed pane goes to every flexible pane, unless none can take it.
-                (freed.is_percent() || grow_fixed)
-                    && grid.grow_panes_to_fill(panes, *direction, freed, grow_fixed)
-            })
+        let directions = [SplitDirection::Horizontal, SplitDirection::Vertical];
+        let grown = |grid: &Self, grow_fixed: bool| -> Vec<(SplitDirection, RequestedSizes)> {
+            candidates
+                .iter()
+                .filter_map(|(panes, direction)| {
+                    let freed = size_along(&freed_space, *direction);
+                    // The space of a fixed pane goes to every flexible pane, unless none can take
+                    // it.
+                    if freed.is_fixed() && !grow_fixed {
+                        return None;
+                    }
+                    let sizes = grid.grown_sizes(panes, *direction, freed, grow_fixed)?;
+                    Some((*direction, sizes))
+                })
+                .collect()
         };
         // Fixed panes keep their size as long as flexible ones can fill the space.
-        let directions = [SplitDirection::Horizontal, SplitDirection::Vertical];
-        if !grow(self, false)
-            && !directions
-                .iter()
-                .any(|direction| self.lay_out_to_fill(*direction, |_, _| {}))
-            && !grow(self, true)
+        let mut ways = grown(self, false);
+        if let Some((direction, _)) = ways.first()
+            && !self.fixed_panes_confine_others(area, *direction)
         {
-            log::warn!("No pane could fill the space of {:?}", id);
+            // This fills any display that has room for the panes. While it does not, another way
+            // might, but would leave the panes with other shares in a larger one.
+            ways.truncate(1);
+        } else {
             for direction in directions {
-                let _ = self.layout(direction, self.space_along(direction));
+                let shares = self.shares_after_closing(&freed_space, direction);
+                ways.extend(shares.map(|shares| (direction, shares)));
+                ways.push((direction, RequestedSizes::new()));
             }
+            ways.extend(grown(self, true));
+        }
+        let filled = ways
+            .iter()
+            .any(|(direction, sizes)| self.lay_out_to_fill(area, *direction, sizes));
+        let display = Size {
+            cols: self.display_area.cols,
+            rows: self.display_area.rows,
+        };
+        let covered = filled || {
+            log::warn!("No pane could fill the space of {:?}", id);
+            // It still has to go to a pane, which gets its share once the display has room for it.
+            let way = ways.iter().find(|(direction, sizes)| {
+                let grows_fixed = sizes.keys().any(|id| {
+                    self.get_pane_geom(id)
+                        .is_some_and(|geom| size_along(&geom, *direction).is_fixed())
+                });
+                let others_can_grow = || {
+                    let flexible = self.flexible_panes_in_line(&freed_space, *direction);
+                    !flexible.is_empty()
+                };
+                !sizes.is_empty() && !(grows_fixed && others_can_grow())
+            });
+            if let Some((direction, sizes)) = way {
+                self.request_sizes(*direction, sizes);
+            }
+            // A gap until then would lead the next layout to move panes from other rows into it.
+            candidates.iter().any(|(panes, direction)| {
+                way.is_none_or(|(way, _)| way == direction)
+                    && self.stretch_over(&freed_space, panes, *direction)
+            })
+        };
+        // The remaining panes may fit the display now.
+        let to_lay_out = directions.into_iter().filter(|direction| {
+            !covered || space_along(area, *direction) != space_along(display, *direction)
+        });
+        for direction in to_lay_out {
+            let _ = self.layout(direction, space_along(display, direction));
         }
         true
     }
