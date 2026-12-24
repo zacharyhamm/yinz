@@ -25,6 +25,12 @@ struct Terminals {
     prepare: fn(usize) -> Option<MigrationPreparation>,
 }
 
+/// Clients that are still attached but no longer read their connection, like one on a machine that
+/// sleeps. The server answers for them once it gives up.
+type Silent = Arc<std::sync::Mutex<Vec<ClientId>>>;
+const CLIENT_TIMED_OUT: &str =
+    "client update request timed out; inspect its journal before retrying";
+
 fn unfinished_work() -> MigrationPreparation {
     MigrationPreparation::Waiting(vec![
         PreparationWork::PaneTransfer,
@@ -59,6 +65,7 @@ impl Server {
             socket,
             move || inventory.clone(),
             terminals,
+            Silent::default(),
             |_, request| panic!("unexpected client request: {request:?}"),
         )
     }
@@ -67,6 +74,7 @@ impl Server {
         socket: PathBuf,
         inventory: impl Fn() -> Inventory + Send + Sync + 'static,
         terminals: Terminals,
+        silent: Silent,
         client_reply: impl Fn(ClientId, ClientRequest) -> Result<ClientReply, String>
             + Send
             + Sync
@@ -77,6 +85,14 @@ impl Server {
         let stopping = stop.clone();
         let commands = yinz_test_support::Watched::new(Vec::new());
         let received = commands.clone();
+        let detached = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gone = detached.clone();
+        let inventory = move || {
+            let mut current = inventory();
+            let gone = gone.lock().unwrap();
+            current.clients.retain(|client| !gone.contains(&client.id));
+            current
+        };
         let worker = std::thread::spawn(move || {
             std::thread::scope(|scope| loop {
                 let stream = listener.accept().unwrap();
@@ -87,6 +103,8 @@ impl Server {
                 let received = &received;
                 let client_reply = &client_reply;
                 let terminals = &terminals;
+                let silent = &silent;
+                let detached = &detached;
                 scope.spawn(move || {
                     let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(stream);
                     receiver
@@ -134,12 +152,33 @@ impl Server {
                                         Ok(serde_json::to_value(inventory()).unwrap())
                                     },
                                     Command::Client { client, request } => {
-                                        client_reply(client, request.request)
-                                            .map(|reply| serde_json::to_value(reply).unwrap())
+                                        let attached =
+                                            inventory().clients.iter().any(|c| c.id == client);
+                                        match request.request {
+                                            _ if attached
+                                                && silent.lock().unwrap().contains(&client) =>
+                                            {
+                                                Err(CLIENT_TIMED_OUT.into())
+                                            },
+                                            // No scripted client leaves its work pending.
+                                            ClientRequest::Poll { .. } if attached => {
+                                                Err("unknown update request token".into())
+                                            },
+                                            ClientRequest::Poll { .. } => {
+                                                Err(yinz_types::update_client::DISCONNECTED_CLIENT
+                                                    .into())
+                                            },
+                                            request => client_reply(client, request)
+                                                .map(|reply| serde_json::to_value(reply).unwrap()),
+                                        }
                                     },
-                                    // No test has a client that is still there to disconnect.
-                                    Command::DisconnectUpdateClient { .. } => {
-                                        Err("update participant has disconnected".into())
+                                    Command::DisconnectUpdateClient { client } => {
+                                        if inventory().clients.iter().any(|c| c.id == client) {
+                                            detached.lock().unwrap().push(client);
+                                            Ok(serde_json::Value::Null)
+                                        } else {
+                                            Err("update participant has disconnected".into())
+                                        }
                                     },
                                     Command::Notify { .. }
                                     | Command::AbortMigration
@@ -357,6 +396,7 @@ fn stage_two_clients(terminals: Terminals) -> Vec<Command> {
             current
         },
         terminals,
+        Silent::default(),
         move |client, request| {
             let ClientRequest::Participant(request) = request else {
                 panic!("unexpected client request: {request:?}");
@@ -597,6 +637,7 @@ struct Separate {
     /// How many of the clients, numbered from 1, have attached and how many have left.
     attached: Arc<std::sync::atomic::AtomicU32>,
     left: Arc<std::sync::atomic::AtomicU32>,
+    silent: Silent,
 }
 
 impl Separate {
@@ -604,6 +645,7 @@ impl Separate {
         Self {
             attached: Arc::new(1.into()),
             left: Arc::new(0.into()),
+            silent: Silent::default(),
         }
     }
 
@@ -665,6 +707,7 @@ fn stage_with(
             preflight: || Ok(transferable()),
             ..UNSETTLED
         },
+        separate.silent.clone(),
         move |client, request| {
             let present = |id: u32| {
                 id > left.load(Ordering::Acquire) && id <= attached.load(Ordering::Acquire)
@@ -790,6 +833,228 @@ fn client_that_detaches_after_it_is_staged_does_not_keep_a_failed_update_open() 
     assert_eq!(journal.phase, Phase::Failed);
     assert_eq!(journal.left_behind.len(), 1);
     assert_eq!(journal.left_behind[0].state, "prepared");
+}
+
+/// The server still lists a client whose machine sleeps or whose link is dead. It is found out
+/// before the session is paused, and it is never taken for one that may have published.
+#[test]
+fn client_that_falls_silent_after_it_is_staged_is_detached_before_the_session_is_paused() {
+    let separate = Separate::new();
+    let silent = separate.silent.clone();
+    let (journal, commands) = stage_separate(
+        &separate,
+        move |client| {
+            // The reply still arrives, and it is the last one.
+            silent.lock().unwrap().push(client);
+            Ok(ClientReply::Participant(serde_json::json!("prepared")))
+        },
+        |_| {},
+    );
+    assert_eq!(journal.phase, Phase::Failed);
+    assert_eq!(journal.disconnected_clients, [ClientId::new(1)]);
+    assert_eq!(journal.left_behind.len(), 1);
+    assert_eq!(journal.left_behind[0].state, "prepared");
+    let paused = commands
+        .iter()
+        .position(|command| matches!(command, Command::PrepareUpdate))
+        .expect("the update went on to pause the session");
+    assert!(
+        !commands[paused..]
+            .iter()
+            .any(|command| matches!(command, Command::Client { .. })),
+        "the paused session waited for a silent client: {commands:?}"
+    );
+}
+
+#[test]
+fn client_that_falls_silent_while_it_is_staged_is_left_out_of_the_update() {
+    let separate = Separate::new();
+    let silent = separate.silent.clone();
+    let (journal, _) = stage_separate(
+        &separate,
+        move |client| {
+            silent.lock().unwrap().push(client);
+            Err(CLIENT_TIMED_OUT.into())
+        },
+        |_| {},
+    );
+    assert_eq!(journal.phase, Phase::Failed);
+    assert_eq!(journal.disconnected_clients, [ClientId::new(1)]);
+    assert_eq!(journal.left_behind.len(), 1);
+    // Its helper can still finish what it was asked, so the next update there has to look.
+    assert_eq!(journal.left_behind[0].state, "preparing");
+}
+
+#[test]
+fn client_that_is_silent_from_the_start_does_not_fail_staging() {
+    let separate = Separate::new();
+    separate.silent.lock().unwrap().push(ClientId::new(1));
+    let (journal, _) = stage_separate(
+        &separate,
+        |client| panic!("client {client} cannot be staged"),
+        |_| {},
+    );
+    assert_eq!(journal.phase, Phase::Failed);
+    assert_eq!(journal.disconnected_clients, [ClientId::new(1)]);
+    assert!(journal.left_behind.is_empty(), "{:?}", journal.left_behind);
+}
+
+/// A client that answers with an error is there. Its update has to fail, not go on without it.
+#[test]
+fn client_that_reports_a_failure_is_not_taken_for_a_silent_one() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
+    let mut inventory = source_inventory(root.path().join("yinz"));
+    inventory.clients.push(update_client(ClientId::new(1)));
+    store.journal.participants = vec![Participant {
+        installation: Separate::installation(),
+        route: Route::Client(ClientId::new(1)),
+        state: "prepared".into(),
+    }];
+    let server = Server::with_clients(
+        socket.clone(),
+        move || inventory.clone(),
+        UNSETTLED,
+        Silent::default(),
+        |_, _| Err("no space left on device".into()),
+    );
+    let mut source = Connection::connect(&socket).unwrap();
+    let error =
+        publish_participants(&isolated_paths(root.path()), &mut store, &mut source).unwrap_err();
+    assert_eq!(error.to_string(), "no space left on device");
+    assert!(!server
+        .commands
+        .lock()
+        .iter()
+        .any(|command| matches!(command, Command::DisconnectUpdateClient { .. })));
+    // It may have published before it failed, so only its rollback can settle that.
+    assert_eq!(store.journal.participants[0].state, "publishing");
+}
+
+/// Everything here runs with the session paused, whichever client owns or shares what is
+/// published.
+#[test]
+fn silent_client_is_not_asked_to_publish() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
+    let mut inventory = source_inventory(root.path().join("yinz"));
+    // Clients 1 and 2 share an installation, and so do 3 and 4. Client 5 has its own.
+    let hosts = ["first", "first", "second", "second", "third"];
+    for (id, host) in (1..).zip(hosts) {
+        inventory.clients.push(update_client(ClientId::new(id)));
+        store.journal.participants.push(Participant {
+            installation: Installation {
+                host: host.into(),
+                ..Separate::installation()
+            },
+            route: Route::Client(ClientId::new(id)),
+            state: "prepared".into(),
+        });
+    }
+    let silent = Silent::default();
+    let lost = [1, 4, 5].map(ClientId::new);
+    silent.lock().unwrap().extend(lost);
+    let server = Server::with_clients(
+        socket.clone(),
+        move || inventory.clone(),
+        UNSETTLED,
+        silent,
+        |_, request| match request {
+            ClientRequest::Participant(ParticipantRequest::Publish { .. }) => {
+                Ok(ClientReply::Participant(serde_json::json!("published")))
+            },
+            request => panic!("unexpected client request: {request:?}"),
+        },
+    );
+    let mut source = Connection::connect(&socket).unwrap();
+    publish_participants(&isolated_paths(root.path()), &mut store, &mut source).unwrap();
+    let asked: Vec<_> = server
+        .commands
+        .lock()
+        .iter()
+        .filter_map(|command| match command {
+            Command::Client { client, request } => matches!(
+                request.request,
+                ClientRequest::Participant(ParticipantRequest::Publish { .. })
+            )
+            .then_some(*client),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, [2, 3].map(ClientId::new));
+    let journal = &store.journal;
+    assert_eq!(
+        journal
+            .participants
+            .iter()
+            .map(|participant| participant.state.as_str())
+            .collect::<Vec<_>>(),
+        ["published", "published"]
+    );
+    let mut disconnected = journal.disconnected_clients.clone();
+    disconnected.sort();
+    assert_eq!(disconnected, lost);
+    // The others published what clients 1 and 4 share with them.
+    assert_eq!(journal.left_behind.len(), 1);
+    assert_eq!(journal.left_behind[0].installation.host, "third");
+    assert_eq!(journal.left_behind[0].state, "prepared");
+}
+
+/// A failed transfer rolls its installations back before it gives the terminals back.
+#[test]
+fn rollback_does_not_wait_for_a_silent_client() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
+    let mut inventory = source_inventory(root.path().join("yinz"));
+    store.journal.source = Some(inventory.clone());
+    for id in [1, 2] {
+        inventory.clients.push(update_client(ClientId::new(id)));
+    }
+    store.journal.participants = vec![Participant {
+        installation: Separate::installation(),
+        route: Route::Client(ClientId::new(2)),
+        state: "publishing".into(),
+    }];
+    store.phase(Phase::Transfer).unwrap();
+    let silent = Silent::default();
+    silent.lock().unwrap().push(ClientId::new(1));
+    let server = Server::with_clients(
+        socket.clone(),
+        move || inventory.clone(),
+        UNSETTLED,
+        silent,
+        |_, request| {
+            Ok(ClientReply::Participant(match request {
+                ClientRequest::Participant(ParticipantRequest::Inventory) => {
+                    serde_json::to_value(Separate::installation()).unwrap()
+                },
+                ClientRequest::Participant(ParticipantRequest::Rollback { .. }) => {
+                    serde_json::json!("rolled_back")
+                },
+                request => panic!("unexpected client request: {request:?}"),
+            }))
+        },
+    );
+    let mut source = Connection::connect(&socket).unwrap();
+    recover(&isolated_paths(root.path()), &mut store, &mut source, None).unwrap();
+    assert_eq!(store.journal.phase, Phase::Failed);
+    let commands = server.commands.lock();
+    assert!(
+        !commands.iter().any(|command| matches!(
+            command,
+            Command::Client { client, request }
+                if *client == ClientId::new(1)
+                    && matches!(request.request, ClientRequest::Participant(_))
+        )),
+        "{commands:?}"
+    );
+    // Only the client can tell what it did, so it stays for a later recovery to ask.
+    assert!(!commands
+        .iter()
+        .any(|command| matches!(command, Command::DisconnectUpdateClient { .. })));
 }
 
 #[test]
@@ -1107,6 +1372,7 @@ fn recovery_commit_reports_installation_failure_in_returned_and_latest_error() {
         socket.clone(),
         move || replacement.clone(),
         UNSETTLED,
+        Silent::default(),
         move |id, request| {
             assert_eq!(id, client);
             assert!(matches!(
@@ -1289,6 +1555,7 @@ mod session_rollback_feedback {
             socket.clone(),
             inventory,
             UNSETTLED,
+            Silent::default(),
             move |client, request| {
                 if client == other_client {
                     assert!(matches!(

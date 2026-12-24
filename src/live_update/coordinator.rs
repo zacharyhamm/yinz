@@ -802,8 +802,18 @@ fn inventory_update_clients(
             store.save()?;
             continue;
         }
-        match client_participant(source, &operation, client.id, ParticipantRequest::Inventory) {
-            Ok(value) => {
+        // Ask whether it answers first: this can run with the session paused.
+        let installation = if detach_silent_client(store, source, client.id)? {
+            None
+        } else {
+            match client_participant(source, &operation, client.id, ParticipantRequest::Inventory) {
+                Ok(value) => Some(value),
+                Err(_) if client_lost(store, source, client.id)? => None,
+                Err(error) => return Err(error),
+            }
+        };
+        match installation {
+            Some(value) => {
                 let installation: Installation =
                     serde_json::from_value(value).context("decode client installation")?;
                 require_prerelease_support(release, &installation)?;
@@ -814,12 +824,7 @@ fn inventory_update_clients(
                     state,
                 });
             },
-            Err(error) => {
-                if !client_left(source, &operation, client.id)? {
-                    return Err(error);
-                }
-                store.journal.disconnected_clients.push(client.id);
-            },
+            None => store.journal.disconnected_clients.push(client.id),
         }
         store.save()?;
     }
@@ -898,6 +903,86 @@ fn client_left(source: &mut Connection, operation: &str, client: ClientId) -> Re
     }
 }
 
+/// Whether `client` still reads and answers requests. The server lists a client until its
+/// connection closes, which a sleeping machine or a dead link can put off for a long time.
+fn client_answers(store: &Store, source: &mut Connection, client: ClientId) -> Result<bool> {
+    let operation = &store.journal.operation;
+    let current: Inventory = serde_json::from_value(source.request(operation, Command::Inventory)?)
+        .context("find the session of an update client")?;
+    // The server holds a connection for up to 30 seconds while it waits for a client, so ask on
+    // one that can be given up earlier.
+    let socket = store.journal.source_socket.with_file_name(&current.session);
+    let probe = Connection::connect(&socket).and_then(|mut probe| {
+        verify_identity(&mut probe, operation, &server_identity(&current))?;
+        Ok(probe)
+    });
+    let mut probe = match probe {
+        Ok(probe) => probe,
+        Err(error) => {
+            // That says nothing about the client. The next request to it decides.
+            log::warn!("could not check whether client {client} answers: {error:#}");
+            return Ok(true);
+        },
+    };
+    let deadline = Instant::now() + client_answer_timeout(store.journal.phase);
+    let reply = probe.request_until(
+        operation,
+        Command::Client {
+            client,
+            // Every client refuses to poll a token that it never saw, at once and without starting
+            // any work. That it answers is all that matters.
+            request: Request {
+                token: uuid::Uuid::new_v4().to_string(),
+                request: ClientRequest::Poll {
+                    token: uuid::Uuid::new_v4().to_string(),
+                },
+            },
+        },
+        deadline,
+    );
+    Ok(match reply {
+        Ok(_) => true,
+        Err(error) => {
+            Instant::now() < deadline
+                && !format!("{error:#}").contains(yinz_types::update_client::CLIENT_TIMED_OUT)
+        },
+    })
+}
+
+/// How long a client may take to answer. A short network outage must not cost it the update, but
+/// once the session may be paused, everyone attached waits for that answer. Both limits are
+/// shorter than the 30 seconds after which the server answers in the client's place.
+fn client_answer_timeout(phase: Phase) -> Duration {
+    if phase == Phase::Prepare {
+        Duration::from_secs(20)
+    } else {
+        Duration::from_secs(10)
+    }
+}
+
+/// Detach `client` if it no longer answers, and return whether that was so. The update then goes
+/// on without it, as if it had left. It must not be asked to publish: nobody could tell whether
+/// it did.
+fn detach_silent_client(store: &Store, source: &mut Connection, client: ClientId) -> Result<bool> {
+    if client_answers(store, source, client)? {
+        return Ok(false);
+    }
+    log::warn!("client {client} does not answer; the update continues without it");
+    let operation = &store.journal.operation;
+    source
+        .request(operation, Command::DisconnectUpdateClient { client })
+        .context("detach a client that does not answer")
+        .non_fatal();
+    client_left(source, operation, client)?;
+    Ok(true)
+}
+
+/// Whether a request to `client` failed because it left or stopped answering.
+fn client_lost(store: &Store, source: &mut Connection, client: ClientId) -> Result<bool> {
+    Ok(detach_silent_client(store, source, client)?
+        || client_left(source, &store.journal.operation, client)?)
+}
+
 /// Continue without the clients that have left. Only one whose installation may have been
 /// published stays.
 fn release_departed_clients(
@@ -929,7 +1014,6 @@ fn prepare_update_participants(
     source: &mut Connection,
     release: &update::Release,
 ) -> Result<bool> {
-    let operation = store.journal.operation.clone();
     let mut staged = false;
     while let Some(index) = unique_participants(&store.journal)
         .into_iter()
@@ -941,17 +1025,17 @@ fn prepare_update_participants(
                 staged = true;
             },
             Err(error) => {
-                // The session stays open meanwhile, so a client can detach. The others do not
-                // depend on it. Another client of the same installation takes its place.
+                // The session stays open meanwhile, so a client can detach or fall silent. The
+                // others do not depend on it. Another client of the same installation takes its place.
                 let Route::Client(client) = store.journal.participants[index].route else {
                     return Err(error);
                 };
-                if !client_left(source, &operation, client).unwrap_or(false)
+                if !client_lost(store, source, client).unwrap_or(false)
                     || !store.journal.release_client(client)
                 {
                     return Err(error);
                 }
-                log::info!("client {client} left while its installation was staged: {error:#}");
+                log::info!("client {client} was lost while its installation was staged: {error:#}");
             },
         }
         store.save()?;
@@ -1087,9 +1171,30 @@ fn stage_new_participants(
             .clone()
             .context("missing migration inventory")?;
         if !reconcile_update_participants(paths, store, source, release, &migration)? {
-            return Ok(());
+            return release_silent_clients(store, source);
         }
     }
+}
+
+/// A client that was staged early may have stopped answering while the others were. Find that out
+/// before the session is paused, not while everyone waits.
+fn release_silent_clients(store: &mut Store, source: &mut Connection) -> Result<()> {
+    let clients: Vec<_> = store
+        .journal
+        .participants
+        .iter()
+        .filter_map(|participant| match participant.route {
+            Route::Client(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    for client in clients {
+        if detach_silent_client(store, source, client)? {
+            store.journal.release_client(client);
+            store.save()?;
+        }
+    }
+    Ok(())
 }
 
 /// The release is resolved exactly once, before any participant is prepared.
@@ -1525,11 +1630,13 @@ pub(super) fn publish_participants(
     {
         let route = store.journal.participants[index].route.clone();
         if let Route::Client(client) = route {
-            // Once it is asked to publish, a client that leaves keeps the update from ending.
+            // Once it is asked to publish, a client that leaves or falls silent keeps the update
+            // from ending.
+            let silent = detach_silent_client(store, source, client)?;
             let current: Inventory =
                 serde_json::from_value(source.request(&operation, Command::Inventory)?)
                     .context("check a client before its publication")?;
-            if !current.clients.iter().any(|current| current.id == client)
+            if (silent || !current.clients.iter().any(|current| current.id == client))
                 && store.journal.release_client(client)
             {
                 store.save()?;
@@ -1569,23 +1676,24 @@ pub(super) fn publish_participants(
         })
         .collect();
     for client in sharing {
-        let published = client_participant(
-            source,
-            &operation,
-            client,
-            ParticipantRequest::Publish {
-                operation: operation.clone(),
-            },
-        );
-        if let Err(error) = published {
-            // Its installation is published either way, so nothing depends on this client.
-            if !client_left(source, &operation, client).unwrap_or(false)
-                || !store.journal.release_client(client)
-            {
-                return Err(error);
+        // Its installation is published either way, so nothing depends on this client.
+        if !detach_silent_client(store, source, client)? {
+            let published = client_participant(
+                source,
+                &operation,
+                client,
+                ParticipantRequest::Publish {
+                    operation: operation.clone(),
+                },
+            );
+            match published {
+                Ok(_) => continue,
+                Err(_) if client_lost(store, source, client).unwrap_or(false) => {},
+                Err(error) => return Err(error),
             }
-            store.save()?;
         }
+        store.journal.release_client(client);
+        store.save()?;
     }
     Ok(())
 }
@@ -1698,12 +1806,18 @@ fn rollback_participant(
         .iter()
         .filter(|client| client.supports_update)
     {
-        let identity = client_participant(
-            source,
-            &store.journal.operation,
-            client.id,
-            ParticipantRequest::Inventory,
-        )
+        // The session can still be paused, and every installation asks every client.
+        let answers = client_answers(store, source, client.id)?;
+        let identity = if answers {
+            client_participant(
+                source,
+                &store.journal.operation,
+                client.id,
+                ParticipantRequest::Inventory,
+            )
+        } else {
+            Err(anyhow!("it does not answer"))
+        }
         .and_then(|value| {
             serde_json::from_value::<Installation>(value)
                 .context("decode rollback participant identity")

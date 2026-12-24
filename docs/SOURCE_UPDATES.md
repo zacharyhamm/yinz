@@ -58,7 +58,9 @@ was not built stops preparation before publication. The session stays usable unt
 every installation is staged, so clients and remote panes opened meanwhile are staged
 too, and the session can be renamed. A client that detaches before the transfer is left
 out: its own installation is not published, and the next update on its host discards what
-was staged there. Quitting the session ends the operation without publishing anything.
+was staged there. The coordinator checks that every client still answers before it pauses
+the session, and again right before it asks one to publish. One that does not, because its
+machine is asleep or its link is dead, is detached and left out in the same way. Quitting the session ends the operation without publishing anything.
 Other structural changes are checked again when the coordinator pauses the session for
 the transfer. A remote pane whose connection is down stops the update until it is back or
 closed (see

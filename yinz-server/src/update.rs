@@ -381,7 +381,7 @@ fn dispatch(
                 .context("route participant request")?;
             let result = receive
                 .recv_timeout(Duration::from_secs(30))
-                .context("client update request timed out; inspect its journal before retrying")?
+                .context(update_client::CLIENT_TIMED_OUT)?
                 .map_err(anyhow::Error::msg)?;
             serde_json::to_value(result).context("encode participant reply")
         },

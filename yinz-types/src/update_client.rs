@@ -5,6 +5,9 @@ use std::path::PathBuf;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DISCONNECTED_CLIENT: &str = "Update client disconnected";
+/// The server gave up waiting for a client that is still attached.
+pub const CLIENT_TIMED_OUT: &str =
+    "client update request timed out; inspect its journal before retrying";
 pub const UNSUPPORTED_CLIENT: &str =
     "This legacy client requires a manual update/restart on its host after the session update";
 pub const PARTICIPANT_ARG: &str = "--update-participant";

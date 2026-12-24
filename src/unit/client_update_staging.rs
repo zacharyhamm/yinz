@@ -30,24 +30,15 @@ impl Staging {
         fixture.start();
         let first = Attached::start(&fixture);
         first.wait_for("READY-first");
-        let separate_binary = fixture.executables().join("separate-yinz");
-        fs::copy(&fixture.binary, &separate_binary).unwrap();
-        let separate_data = fixture.root.path().join("separate-data");
-        yinz_runtime::builtin_generation::install(&separate_data).unwrap();
         let operation = uuid::Uuid::new_v4().to_string();
         fixture.prepare(&operation);
-        drop(
-            Transaction::prepare(
-                &fixture.release(),
-                &separate_binary,
-                &separate_data,
-                &operation,
-            )
-            .unwrap(),
+        write_receipt(
+            &fixture.data,
+            &fixture.binary,
+            &operation,
+            &fixture_release(),
         );
-        let release = fixture_release();
-        write_receipt(&fixture.data, &fixture.binary, &operation, &release);
-        write_receipt(&separate_data, &separate_binary, &operation, &release);
+        let (separate_binary, separate_data) = install(&fixture, &operation, "separate");
         Self {
             fixture,
             operation,
@@ -100,6 +91,11 @@ impl Staging {
             .collect()
     }
 
+    fn separate_command(&self) -> Command {
+        self.fixture
+            .command_for(&self.separate_binary, &self.separate_data)
+    }
+
     /// Attach through `command`'s installation and return the new client with its id.
     fn attach(&self, mut command: Command) -> (Attached, ClientId) {
         let before = self.clients();
@@ -119,10 +115,7 @@ impl Staging {
     }
 
     fn attach_separate(&self) -> (Attached, ClientId) {
-        self.attach(
-            self.fixture
-                .command_for(&self.separate_binary, &self.separate_data),
-        )
+        self.attach(self.separate_command())
     }
 
     /// Ends the client as a closed terminal window does, and waits until the server noticed.
@@ -140,6 +133,30 @@ impl Staging {
             .unwrap()
             .status()
     }
+}
+
+/// Another installation of the fixture's release, with `operation` staged in it.
+fn install(fixture: &Fixture, operation: &str, name: &str) -> (PathBuf, PathBuf) {
+    let binary = fixture.executables().join(format!("{name}-yinz"));
+    fs::copy(&fixture.binary, &binary).unwrap();
+    let data = fixture.root.path().join(format!("{name}-data"));
+    yinz_runtime::builtin_generation::install(&data).unwrap();
+    drop(Transaction::prepare(&fixture.release(), &binary, &data, operation).unwrap());
+    write_receipt(&data, &binary, operation, &fixture_release());
+    (binary, data)
+}
+
+/// Stops the client as a sleeping laptop does: its connection stays open, and nothing reads it.
+fn suspend(client: &Attached) {
+    signal(client, nix::sys::signal::Signal::SIGSTOP);
+}
+
+fn signal(client: &Attached, signal: nix::sys::signal::Signal) {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(client.child.id().try_into().unwrap()),
+        signal,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -184,8 +201,7 @@ fn separately_installed_client_that_leaves_while_it_is_staged_keeps_its_release(
     );
     // Its own next update is not held up by the one that it left.
     let output = staging
-        .fixture
-        .command_for(&staging.separate_binary, &staging.separate_data)
+        .separate_command()
         .args(["update", "--recover"])
         .output()
         .unwrap();
@@ -194,6 +210,95 @@ fn separately_installed_client_that_leaves_while_it_is_staged_keeps_its_release(
         staging.separate_status(),
         crate::update::transaction::Status::RolledBack
     );
+}
+
+#[test]
+fn client_suspended_after_it_was_staged_neither_fails_the_update_nor_keeps_it_open() {
+    let staging = Staging::new();
+    let installed = fs::metadata(&staging.separate_binary).unwrap().ino();
+    let (other_binary, other_data) = install(&staging.fixture, &staging.operation, "other");
+    let (mut suspended, suspended_id) = staging.attach_separate();
+    let (_other, other_id) =
+        staging.attach(staging.fixture.command_for(&other_binary, &other_data));
+    let mut coordinator = staging.update();
+    // The session's own installation, then the first client's.
+    while_staging(&staging.fixture, &mut coordinator, || {});
+    while_staging(&staging.fixture, &mut coordinator, || {});
+    while_staging(&staging.fixture, &mut coordinator, || suspend(&suspended));
+    let journal = staging.finish(coordinator);
+    assert_eq!(journal.phase, Phase::Complete, "{:?}", journal.errors);
+    assert!(journal.disconnected_clients.contains(&suspended_id));
+    assert!(journal.restarted_clients.contains(&other_id));
+    assert_eq!(
+        fs::metadata(&staging.separate_binary).unwrap().ino(),
+        installed
+    );
+    assert_eq!(
+        staging.separate_status(),
+        crate::update::transaction::Status::Prepared
+    );
+    // Once its machine wakes up, the client learns that it was detached and ends.
+    signal(&suspended, nix::sys::signal::Signal::SIGCONT);
+    let deadline = Instant::now() + TIMEOUT;
+    while suspended.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the detached client never ended");
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+    assert_eq!(
+        staging.separate_status(),
+        crate::update::transaction::Status::Prepared
+    );
+}
+
+/// From here on the session is paused, so a client that falls silent now must not hold it for as
+/// long as the server would wait.
+#[test]
+fn client_suspended_right_before_its_publication_is_skipped() {
+    use crate::live_update::{
+        coordinator,
+        journal::{Participant, Route, Store},
+        transport::Connection,
+    };
+    const SERVER_LIMIT: Duration = Duration::from_secs(30);
+    let staging = Staging::new();
+    let (suspended, id) = staging.attach_separate();
+    let installation: Installation =
+        serde_json::from_value(Peer::connect(&staging.fixture.socket()).participant(
+            &staging.operation,
+            id,
+            ParticipantRequest::Inventory,
+        ))
+        .unwrap();
+    let mut store = Store::open(
+        &staging.fixture.socket(),
+        &staging.fixture.data,
+        &staging.operation,
+    )
+    .unwrap();
+    store.journal.participants = vec![Participant {
+        installation,
+        route: Route::Client(id),
+        state: "prepared".into(),
+    }];
+    store.phase(Phase::Transfer).unwrap();
+    let mut source = Connection::connect(&staging.fixture.socket()).unwrap();
+    suspend(&suspended);
+    let started = Instant::now();
+    let published = coordinator::publish_participants(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &mut store,
+        &mut source,
+    );
+    let held = started.elapsed();
+    assert!(
+        published.is_ok(),
+        "{published:?}: {:?}",
+        store.journal.participants
+    );
+    assert!(held < SERVER_LIMIT, "the session was held for {held:?}");
+    assert!(store.journal.participants.is_empty());
+    assert_eq!(store.journal.left_behind[0].state, "prepared");
+    assert!(!staging.clients().contains(&id));
 }
 
 /// The notification of the abandoned update names the session as the update knows it.

@@ -270,9 +270,12 @@ You can rename or quit the session and detach clients in the meantime. Recovery 
 using the name that the session had when the update started. If you quit the session,
 the update ends and nothing is installed. A client with its own installation that
 detaches before the transfer keeps its old release, and the update continues without it.
-The files staged for it are discarded by the next update on its host, or by
-`yinz update --recover` there. If that client is Yinz 0.1.2 or older, it cannot discard
-them itself: attach it to a session on the same server host and update that session.
+A client that no longer answers, for example because its machine is asleep, is detached
+after a short wait, and the update continues without it in the same way. Attach it again
+when it is back. The files staged for a client that was left out are discarded by the
+next update on its host, or by `yinz update --recover` there. If that client is Yinz
+0.1.2 or older, it cannot discard them itself: attach it to a session on the same server
+host and update that session.
 
 Failures before session handoff restore the previous installation. After handoff,
 recovery finishes the committed update to preserve work entered in the new session.
