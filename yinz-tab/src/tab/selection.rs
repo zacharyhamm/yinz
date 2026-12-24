@@ -40,7 +40,9 @@ impl Tab {
 
     pub fn move_text_selection(&mut self, direction: Direction, client_id: ClientId) {
         if let Some(pane) = self.text_selection_pane_mut(client_id) {
+            let pane_id = pane.pid();
             pane.move_text_selection(direction, client_id);
+            self.feed_queue_at_bottom(pane_id).non_fatal();
         }
     }
 
@@ -93,25 +95,15 @@ impl Tab {
     }
 
     pub fn scroll_active_terminal_to_top(&mut self, client_id: ClientId) -> Result<()> {
-        if let Some(terminal) = self
-            .get_active_pane_or_floating_pane_mut(client_id)
-            .and_then(|p| p.terminal_mut())
-        {
-            terminal.clear_scroll();
-            if let Some(size) = terminal.get_line_number() {
-                terminal.scroll_up(size);
-            }
+        match self.get_active_pane_id(client_id) {
+            Some(pane_id) => self.scroll_to_top_by_pane_id(pane_id),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub fn scroll_terminal_to_top(&mut self, terminal_pane_id: TerminalId) {
-        if let Some(terminal) = self.get_terminal_mut(PaneId::Terminal(terminal_pane_id)) {
-            terminal.clear_scroll();
-            if let Some(size) = terminal.get_line_number() {
-                terminal.scroll_up(size);
-            }
-        }
+        self.scroll_to_top_by_pane_id(PaneId::Terminal(terminal_pane_id))
+            .non_fatal();
     }
 
     /// Handler for `ScreenInstruction::ClearScroll`. Returns whether anything was
@@ -561,21 +553,12 @@ impl Tab {
     }
 
     pub fn search_down(&mut self, client_id: ClientId) {
-        if let Some(term) = self
-            .get_active_pane_or_floating_pane_mut(client_id)
-            .and_then(|active_pane| active_pane.terminal_mut())
-        {
-            term.search_down();
-        }
+        self.move_active_viewport(client_id, |term| term.search_down());
     }
 
     pub fn search_up(&mut self, client_id: ClientId) {
-        if let Some(term) = self
-            .get_active_pane_or_floating_pane_mut(client_id)
-            .and_then(|active_pane| active_pane.terminal_mut())
-        {
-            term.search_up();
-        }
+        // A search that wraps goes on from the bottom.
+        self.move_active_viewport(client_id, |term| term.search_up());
     }
 
     pub fn toggle_search_case_sensitivity(&mut self, client_id: ClientId) {

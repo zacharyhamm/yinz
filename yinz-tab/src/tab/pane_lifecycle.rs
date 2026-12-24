@@ -1511,6 +1511,9 @@ impl Tab {
                     pane_to_rerun.terminal_mut().and_then(|term| term.rerun())
                 {
                     self.pids_waiting_resize.insert(terminal_pane_id);
+                    // Queued by the run whose screen this erased. Its queries must not be
+                    // answered to the next one either.
+                    self.pending_vte_events.remove(&terminal_pane_id);
                     let _ = self.senders.send_to_pty(PtyInstruction::ReRunCommandInPane(
                         pane_id,
                         command_to_rerun,
@@ -1542,6 +1545,14 @@ impl Tab {
         keep_scrollback: bool,
     ) -> bool {
         let pane_id = PaneId::Terminal(terminal_pane_id);
+        if keep_scrollback
+            && self
+                .get_terminal(pane_id)
+                .is_some_and(|term| term.is_held())
+        {
+            // The transcript that is kept includes what is still queued.
+            self.flush_pending_vte_events(terminal_pane_id).non_fatal();
+        }
         match self.get_pane_with_id_mut(pane_id) {
             Some(pane) => {
                 if let Some(command_to_run) = pane
@@ -1550,6 +1561,7 @@ impl Tab {
                 {
                     self.pending_command_respawns.remove(&pane_id);
                     self.pids_waiting_resize.insert(terminal_pane_id);
+                    self.pending_vte_events.remove(&terminal_pane_id);
                     let _ = self.senders.send_to_pty(PtyInstruction::ReRunCommandInPane(
                         pane_id,
                         command_to_run,

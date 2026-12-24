@@ -56,6 +56,10 @@ impl Tab {
             }
             return Ok(());
         }
+        // Every action that ends the scroll feeds the queue itself, so that it shows at once.
+        // Should one leave it behind, what is queued is still older than these bytes.
+        self.process_pending_vte_events(pid)
+            .with_context(err_context)?;
         self.process_pty_bytes(pid, bytes).with_context(err_context)
     }
     pub fn remote_pane_ready(&mut self, pid: TerminalId) -> Result<()> {
@@ -126,6 +130,22 @@ impl Tab {
         }
         Ok(())
     }
+    /// Feed output queued while a pane was scrolled into its grid, if the pane is back at the
+    /// bottom. Anything that can move a terminal's viewport down calls this afterwards. While the
+    /// pane is still scrolled its output stays queued: parsed then, it would be drawn into the
+    /// rows the user is reading.
+    pub(super) fn feed_queue_at_bottom(&mut self, pane_id: PaneId) -> Result<()> {
+        if let PaneId::Terminal(pid) = pane_id
+            && self.pending_vte_events.contains_key(&pid)
+            && self
+                .get_terminal(pane_id)
+                .is_some_and(|term| !term.is_scrolled())
+        {
+            self.process_pending_vte_events(pid)
+                .with_context(|| format!("failed to feed queued output of pane {pid}"))?;
+        }
+        Ok(())
+    }
     /// Feed output queued while a pane was scrolled into its grid, scrolling the pane to the
     /// bottom first, as an overflow of the queue would. A pane leaves the tab through here so
     /// its output goes with it: the queue is keyed by this tab and cannot follow the pane.
@@ -190,14 +210,21 @@ impl Tab {
         }
         // Clear the pause and pull out any bytes that were buffered
         // while it waited for the host reply.
-        let buffered = if let Some(terminal_output) = self.get_terminal_mut(PaneId::Terminal(pid)) {
-            terminal_output.clear_forward_pause();
-            terminal_output.drain_pending_pty_input()
-        } else {
+        let Some(terminal_output) = self.get_terminal_mut(PaneId::Terminal(pid)) else {
             // Pane closed between forward dispatch and reply arrival.
             return Ok(());
         };
-        if !buffered.is_empty() {
+        terminal_output.clear_forward_pause();
+        let buffered = terminal_output.drain_pending_pty_input();
+        let pane_is_scrolled = terminal_output.is_scrolled();
+        if !buffered.is_empty() && pane_is_scrolled {
+            // The user scrolled the pane while it waited, so these bytes wait for the bottom as
+            // well, ahead of those that arrived since.
+            self.pending_vte_events
+                .entry(pid)
+                .or_default()
+                .insert(0, buffered);
+        } else if !buffered.is_empty() {
             self.process_pty_bytes(pid, buffered)
                 .with_context(err_context)?;
         }
@@ -688,6 +715,8 @@ impl Tab {
                         },
                         Some(AdjustedInput::DropToShellInThisPane { working_dir }) => {
                             self.pids_waiting_resize.insert(active_terminal_id);
+                            // Queued by the command whose screen this erased.
+                            self.pending_vte_events.remove(&active_terminal_id);
                             self.senders
                                 .send_to_pty(PtyInstruction::DropToShellInPane {
                                     pane_id: PaneId::Terminal(active_terminal_id),

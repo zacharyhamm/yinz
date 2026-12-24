@@ -1,4 +1,7 @@
 use super::*;
+use yinz_types::keys::{BareKey, KeyWithModifier};
+use yinz_types::mouse::MouseEvent;
+use yinz_types::position::Position;
 
 #[test]
 pub fn scroll_terminal_up_forwards_sgr_when_pane_tracks_mouse() {
@@ -441,4 +444,309 @@ fn bottom_actions_keep_output_queued_until_a_bounded_reset_reaches_the_bottom() 
             "{action}: queued output is missing from the live viewport: {viewport:?}"
         );
     }
+}
+
+const QUEUE_CLIENT: ClientId = ClientId::new(1);
+const QUEUE_TERMINAL: TerminalId = TerminalId::new(1);
+const QUEUE_PANE: PaneId = PaneId::Terminal(QUEUE_TERMINAL);
+
+/// A tab whose pane shows the end of thirty shell prompts. "needle" is on the second and on the
+/// last, which has no line break after it, so that its row is the bottom of the viewport.
+fn tab_with_prompt_history() -> Tab {
+    let mut tab = create_new_tab(Size { cols: 60, rows: 8 }, true);
+    let history: Vec<String> = (0..30)
+        .map(|line| {
+            let word = if [1, 29].contains(&line) {
+                "needle"
+            } else {
+                "command"
+            };
+            format!("\x1b]133;A\x07$ \x1b]133;B\x07{word} {line}")
+        })
+        .collect();
+    tab.handle_pty_bytes(QUEUE_TERMINAL, history.join("\r\n").into_bytes())
+        .unwrap();
+    tab
+}
+
+fn queue_pane_is_scrolled(tab: &Tab) -> bool {
+    tab.get_terminal(QUEUE_PANE).unwrap().is_scrolled()
+}
+
+fn assert_queued(tab: &Tab, what: &str) {
+    assert!(queue_pane_is_scrolled(tab), "{what}: the pane is scrolled");
+    assert!(
+        tab.pending_vte_events.contains_key(&QUEUE_TERMINAL),
+        "{what}: output waits while the pane is scrolled"
+    );
+}
+
+/// Output that arrived while a pane was scrolled is older than anything that arrives after it, so
+/// it has to be on screen as soon as the viewport is back at the bottom, whichever action brought
+/// it there.
+#[test]
+fn every_action_that_reaches_the_bottom_shows_queued_output_before_newer_output() {
+    let previous_prompts = |tab: &mut Tab| {
+        for _ in 0..5 {
+            tab.scroll_active_terminal_to_previous_prompt(QUEUE_CLIENT);
+        }
+    };
+    let find_first_needle = |tab: &mut Tab| {
+        tab.update_search_term(b"needle".to_vec(), QUEUE_CLIENT);
+        tab.search_up(QUEUE_CLIENT);
+        tab.search_up(QUEUE_CLIENT);
+    };
+    let below_the_pane = Position::new(40, 5);
+    for action in [
+        "next prompt",
+        "alt+wheel down",
+        "search down",
+        "search up past the top",
+        "keyboard selection",
+        "mouse selection",
+    ] {
+        let mut tab = tab_with_prompt_history();
+        match action {
+            "search down" => find_first_needle(&mut tab),
+            "search up past the top" => {
+                tab.toggle_search_wrap(QUEUE_CLIENT);
+                find_first_needle(&mut tab);
+            },
+            "keyboard selection" => {
+                previous_prompts(&mut tab);
+                tab.start_text_selection(QUEUE_CLIENT);
+            },
+            "mouse selection" => {
+                previous_prompts(&mut tab);
+                tab.handle_mouse_event(
+                    &MouseEvent::new_left_press_event(Position::new(2, 5)),
+                    QUEUE_CLIENT,
+                )
+                .unwrap();
+            },
+            _ => previous_prompts(&mut tab),
+        }
+        tab.handle_pty_bytes(QUEUE_TERMINAL, b"\r\nFIRST\r\n".to_vec())
+            .unwrap();
+        assert_queued(&tab, action);
+
+        let mut steps = 0;
+        while queue_pane_is_scrolled(&tab) {
+            assert_queued(&tab, action);
+            steps += 1;
+            assert!(
+                steps < 100,
+                "{action}: the viewport never reached the bottom"
+            );
+            match action {
+                "next prompt" => tab.scroll_active_terminal_to_next_prompt(QUEUE_CLIENT),
+                "alt+wheel down" => {
+                    tab.handle_mouse_event(
+                        &MouseEvent::new_alt_scroll_down_event(Position::new(3, 5)),
+                        QUEUE_CLIENT,
+                    )
+                    .unwrap();
+                },
+                "search down" => tab.search_down(QUEUE_CLIENT),
+                "search up past the top" => tab.search_up(QUEUE_CLIENT),
+                "keyboard selection" => tab.move_text_selection(Direction::Down, QUEUE_CLIENT),
+                _ => {
+                    // A drag past the edge scrolls at most once per interval.
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        crate::panes::terminal_pane::SELECTION_SCROLL_INTERVAL_MS,
+                    ));
+                    tab.handle_mouse_event(
+                        &MouseEvent::new_left_motion_event(below_the_pane),
+                        QUEUE_CLIENT,
+                    )
+                    .unwrap();
+                },
+            }
+        }
+
+        assert!(
+            !tab.terminal_output_paused(QUEUE_PANE),
+            "{action}: a pane at the bottom has no output waiting"
+        );
+        let viewport = tab.get_dump_terminal_screen(QUEUE_PANE, false).unwrap();
+        assert!(
+            viewport.contains("FIRST"),
+            "{action}: queued output is missing from the live viewport: {viewport}"
+        );
+        tab.handle_pty_bytes(QUEUE_TERMINAL, b"SECOND\r\n".to_vec())
+            .unwrap();
+        tab.clear_active_terminal_scroll(QUEUE_CLIENT).unwrap();
+        let transcript = tab.get_dump_terminal_screen(QUEUE_PANE, true).unwrap();
+        assert!(
+            transcript.trim_end().ends_with("needle 29\nFIRST\nSECOND"),
+            "{action}: output is out of order: {transcript}"
+        );
+    }
+}
+
+/// Typing a search term pauses the output of a pane that has no history. Scrolling that pane to
+/// the top leaves it at the bottom too.
+#[test]
+fn scrolling_a_pane_without_history_to_the_top_shows_queued_output() {
+    for action in ["active pane", "terminal ID", "pane ID"] {
+        let mut tab = create_new_tab(Size { cols: 60, rows: 8 }, true);
+        tab.handle_pty_bytes(QUEUE_TERMINAL, b"needle\r\n".to_vec())
+            .unwrap();
+        tab.update_search_term(b"needle".to_vec(), QUEUE_CLIENT);
+        tab.handle_pty_bytes(QUEUE_TERMINAL, b"FIRST\r\n".to_vec())
+            .unwrap();
+        assert_queued(&tab, action);
+
+        match action {
+            "active pane" => tab.scroll_active_terminal_to_top(QUEUE_CLIENT).unwrap(),
+            "terminal ID" => tab.scroll_terminal_to_top(QUEUE_TERMINAL),
+            _ => tab.scroll_to_top_by_pane_id(QUEUE_PANE).unwrap(),
+        }
+
+        assert!(!tab.terminal_output_paused(QUEUE_PANE), "{action}");
+        let viewport = tab.get_dump_terminal_screen(QUEUE_PANE, false).unwrap();
+        assert_eq!(viewport.trim_end(), "needle\nFIRST", "{action}");
+    }
+}
+
+/// Whatever moved the viewport, output that arrives at the bottom comes after what is queued. A
+/// program that redraws a line in place ends up with the wrong screen otherwise.
+#[test]
+fn arriving_output_never_overtakes_queued_output() {
+    let mut tab = tab_with_prompt_history();
+    tab.scroll_active_terminal_up(QUEUE_CLIENT);
+    tab.handle_pty_bytes(QUEUE_TERMINAL, b"\r\nstatus 10%\r\n".to_vec())
+        .unwrap();
+    tab.handle_pty_bytes(QUEUE_TERMINAL, b"\x1b[1A\x1b[2Kstatus 20%\r\n".to_vec())
+        .unwrap();
+    assert_queued(&tab, "status line");
+
+    // Not through the tab, which would feed the queue itself.
+    tab.get_terminal_mut(QUEUE_PANE).unwrap().scroll_down(1);
+    for rest in ["\x1b[1A\x1b[2Kstatus 100%\r\n", "done\r\n"] {
+        tab.handle_pty_bytes(QUEUE_TERMINAL, rest.as_bytes().to_vec())
+            .unwrap();
+    }
+
+    let transcript = tab.get_dump_terminal_screen(QUEUE_PANE, true).unwrap();
+    assert!(
+        transcript
+            .trim_end()
+            .ends_with("needle 29\nstatus 100%\ndone"),
+        "{transcript}"
+    );
+}
+
+/// Output queued before a clear is part of what the clear erases. It is still parsed: a program
+/// that entered the alternate screen meanwhile is on it, and a clear leaves that alone.
+#[test]
+fn clearing_a_scrolled_pane_clears_its_queued_output_too() {
+    type Clear = fn(&mut Tab);
+    let clears: [(&str, Clear); 2] = [
+        ("active pane", |tab| {
+            tab.clear_active_terminal_screen(QUEUE_CLIENT).unwrap()
+        }),
+        ("pane ID", |tab| tab.clear_screen_for_pane_id(QUEUE_PANE)),
+    ];
+    for (action, clear) in clears {
+        let mut tab = tab_with_prompt_history();
+        tab.scroll_active_terminal_up(QUEUE_CLIENT);
+        tab.handle_pty_bytes(QUEUE_TERMINAL, b"\r\nFIRST\r\n".to_vec())
+            .unwrap();
+        assert_queued(&tab, action);
+
+        clear(&mut tab);
+        assert!(!tab.terminal_output_paused(QUEUE_PANE), "{action}");
+        tab.handle_pty_bytes(QUEUE_TERMINAL, b"SECOND\r\n".to_vec())
+            .unwrap();
+        tab.clear_active_terminal_scroll(QUEUE_CLIENT).unwrap();
+        let transcript = tab.get_dump_terminal_screen(QUEUE_PANE, true).unwrap();
+        assert_eq!(transcript.trim_end(), "SECOND", "{action}");
+
+        let mut tab = tab_with_prompt_history();
+        tab.scroll_active_terminal_up(QUEUE_CLIENT);
+        tab.handle_pty_bytes(QUEUE_TERMINAL, b"\x1b[?1049h\x1b[Hfull screen".to_vec())
+            .unwrap();
+        clear(&mut tab);
+        assert!(!tab.terminal_output_paused(QUEUE_PANE), "{action}");
+        let viewport = tab.get_dump_terminal_screen(QUEUE_PANE, false).unwrap();
+        assert_eq!(viewport.trim_end(), "full screen", "{action}");
+    }
+}
+
+/// The queue of a pane that is scrolled when its command is replaced belongs to the command that
+/// exited, so none of it can appear in what the next one prints.
+#[test]
+fn a_restarted_command_does_not_print_the_queued_output_of_the_one_before() {
+    for (action, kept) in [
+        ("rerun", ""),
+        ("replace", ""),
+        ("replace and keep the scrollback", "needle 29\nFIRST\n"),
+        ("drop to shell", ""),
+    ] {
+        let mut tab = tab_with_prompt_history();
+        tab.scroll_active_terminal_up(QUEUE_CLIENT);
+        tab.handle_pty_bytes(QUEUE_TERMINAL, b"\r\nFIRST".to_vec())
+            .unwrap();
+        tab.hold_pane(QUEUE_PANE, Some(0), false, RunCommand::default());
+        assert_queued(&tab, action);
+
+        match action {
+            "rerun" => assert!(tab.rerun_terminal_pane_with_id(QUEUE_TERMINAL, None)),
+            "replace" | "replace and keep the scrollback" => {
+                assert!(tab.run_command_in_pane_with_id(
+                    QUEUE_TERMINAL,
+                    RunCommand::default(),
+                    action != "replace",
+                ))
+            },
+            _ => {
+                let esc = KeyWithModifier::new(BareKey::Esc);
+                tab.write_to_pane_id(&Some(esc), vec![27], false, QUEUE_PANE, None, None)
+                    .unwrap();
+            },
+        }
+
+        assert!(!tab.terminal_output_paused(QUEUE_PANE), "{action}");
+        tab.handle_pty_bytes(QUEUE_TERMINAL, b"SECOND".to_vec())
+            .unwrap();
+        let transcript = tab.get_dump_terminal_screen(QUEUE_PANE, true).unwrap();
+        let expected = format!("{kept}SECOND");
+        assert!(
+            transcript.trim_end().ends_with(&expected)
+                && transcript.matches("FIRST").count() == kept.matches("FIRST").count(),
+            "{action}: {transcript}"
+        );
+    }
+}
+
+/// A query to the host terminal holds back the output behind it until the reply. If the user
+/// scrolls meanwhile, that output waits like any other instead of being drawn into the history.
+#[test]
+fn output_held_back_by_a_host_query_stays_out_of_a_scrolled_viewport() {
+    let mut tab = tab_with_prompt_history();
+    tab.handle_pty_bytes(QUEUE_TERMINAL, b"\x1b[14t\r\nFIRST\r\n".to_vec())
+        .unwrap();
+    assert!(tab.get_terminal(QUEUE_PANE).unwrap().is_forward_paused());
+    for _ in 0..4 {
+        tab.scroll_active_terminal_up(QUEUE_CLIENT);
+    }
+    tab.handle_pty_bytes(QUEUE_TERMINAL, b"SECOND\r\n".to_vec())
+        .unwrap();
+    let reading = tab.get_dump_terminal_screen(QUEUE_PANE, false).unwrap();
+
+    tab.resume_pane_after_forward(QUEUE_TERMINAL, vec![])
+        .unwrap();
+    assert_queued(&tab, "resumed pane");
+    assert_eq!(
+        tab.get_dump_terminal_screen(QUEUE_PANE, false).unwrap(),
+        reading
+    );
+
+    tab.scroll_active_terminal_to_bottom(QUEUE_CLIENT).unwrap();
+    let transcript = tab.get_dump_terminal_screen(QUEUE_PANE, true).unwrap();
+    assert!(
+        transcript.trim_end().ends_with("needle 29\nFIRST\nSECOND"),
+        "{transcript}"
+    );
 }

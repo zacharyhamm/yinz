@@ -1346,6 +1346,9 @@ impl MouseHandler {
                         Mouse::Hold(relative_position.line(), relative_position.column()),
                         client_id,
                     );
+                    // A drag past the bottom edge scrolls down.
+                    tab.feed_queue_at_bottom(pane_id_with_selection)
+                        .with_context(err_context)?;
                 }
                 Ok(MouseEffect::default())
             },
@@ -2859,6 +2862,8 @@ impl MouseHandler {
                 }
             }
         }
+        tab.feed_queue_at_bottom(pane_id)
+            .with_context(err_context)?;
         Ok(MouseEffect::state_changed())
     }
 

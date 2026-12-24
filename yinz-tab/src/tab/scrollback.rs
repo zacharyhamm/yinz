@@ -18,15 +18,18 @@ use yinz_types::position::Position;
 
 impl Tab {
     pub fn clear_active_terminal_screen(&mut self, client_id: ClientId) -> Result<()> {
-        if let Some(term) = self
-            .get_active_pane_or_floating_pane_mut(client_id)
-            .and_then(|active_pane| active_pane.terminal_mut())
-        {
-            term.clear_screen();
+        if let Some(pane_id) = self.get_active_pane_id(client_id) {
+            self.clear_screen_for_pane_id(pane_id);
         }
         Ok(())
     }
     pub fn clear_screen_for_pane_id(&mut self, pane_id: PaneId) {
+        // Output queued while the pane was scrolled came before the clear. It is parsed rather
+        // than dropped, because it can hold more than text: a switch to the alternate screen, or
+        // a query the program waits on.
+        if let PaneId::Terminal(pid) = pane_id {
+            self.flush_pending_vte_events(pid).non_fatal();
+        }
         if let Some(term) = self.get_terminal_mut(pane_id) {
             term.clear_screen();
         }
@@ -417,11 +420,23 @@ impl Tab {
     }
 
     pub fn scroll_active_terminal_to_next_prompt(&mut self, client_id: ClientId) {
-        if let Some(term) = self
-            .get_active_pane_or_floating_pane_mut(client_id)
-            .and_then(|active_pane| active_pane.terminal_mut())
-        {
-            term.scroll_to_next_prompt(client_id);
+        self.move_active_viewport(client_id, |term| term.scroll_to_next_prompt(client_id));
+    }
+
+    /// Run an operation that can bring the active terminal to the bottom, where its queued output
+    /// belongs on screen.
+    pub(super) fn move_active_viewport(
+        &mut self,
+        client_id: ClientId,
+        operation: impl FnOnce(&mut dyn TerminalPaneOps),
+    ) {
+        let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) else {
+            return;
+        };
+        let pane_id = active_pane.pid();
+        if let Some(term) = active_pane.terminal_mut() {
+            operation(term);
+            self.feed_queue_at_bottom(pane_id).non_fatal();
         }
     }
 
@@ -494,7 +509,8 @@ impl Tab {
                 term.scroll_up(size);
             }
         }
-        Ok(())
+        // Without history the top is the bottom.
+        self.feed_queue_at_bottom(pane_id)
     }
     pub fn scroll_to_bottom_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         self.clear_terminal_scroll(pane_id).map(|_| ())
