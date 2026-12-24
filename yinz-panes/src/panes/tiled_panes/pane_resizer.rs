@@ -47,19 +47,21 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
     }
 
     pub fn layout(&mut self, direction: SplitDirection, space: usize) -> Result<()> {
-        let spans = self.preview(direction, space, &HashMap::new())?;
+        let spans = self.preview(direction, space, |_, _| {})?;
         self.apply_spans(spans)
     }
 
+    /// Lay out the panes without changing them, after `resize` changes the requested sizes of the
+    /// spans it is called with. A stack is one span, with the id of its expanded pane.
     pub(super) fn preview(
         &mut self,
         direction: SplitDirection,
         space: usize,
-        percent_changes: &HashMap<PaneId, f64>,
+        resize: impl Fn(PaneId, &mut Dimension),
     ) -> Result<Vec<Span>> {
         self.solver.reset();
         let grid = self
-            .solve(direction, space, percent_changes)
+            .solve(direction, space, resize)
             .map_err(|err| anyhow!("{}", err))?;
         let spans = self
             .discretize_spans(grid, space)
@@ -76,7 +78,7 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
         &mut self,
         direction: SplitDirection,
         space: usize,
-        percent_changes: &HashMap<PaneId, f64>,
+        resize: impl Fn(PaneId, &mut Dimension),
     ) -> Result<Grid, String> {
         let mut grid: Grid = self
             .grid_boundaries(direction)
@@ -85,11 +87,7 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
             .collect();
 
         for span in grid.iter_mut().flatten() {
-            if let (Some(percent), Some(change)) =
-                (span.size.as_percent(), percent_changes.get(&span.pid))
-            {
-                span.size.set_percent(percent + change);
-            }
+            resize(span.pid, &mut span.size);
         }
 
         let mut constraints: HashSet<kasuari::Constraint> = HashSet::new();

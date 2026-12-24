@@ -1,5 +1,5 @@
 use super::is_inside_viewport;
-use super::pane_resizer::{self, PaneResizer};
+use super::pane_resizer::{self, PaneResizer, Span};
 use super::stacked_panes::StackedPanes;
 use crate::pane::{MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
 use crate::{pane::TiledGridPane, panes::PaneId};
@@ -606,12 +606,15 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         }
         let mut resizer = PaneResizer::new(self.panes.clone());
         let mut preview = |amount: f64| -> Result<_> {
-            let changes = changes
-                .iter()
-                .map(|(id, sign)| (*id, sign * amount))
-                .collect();
-            let spans =
-                resizer.preview(SplitDirection::Horizontal, self.display_area.cols, &changes)?;
+            let spans = resizer.preview(
+                SplitDirection::Horizontal,
+                self.display_area.cols,
+                |id, size| {
+                    if let (Some(percent), Some(sign)) = (size.as_percent(), changes.get(&id)) {
+                        size.set_percent(percent + sign * amount);
+                    }
+                },
+            )?;
             for span in &spans {
                 if span.size.is_percent()
                     && span.size.as_usize() < MIN_TERMINAL_WIDTH
@@ -797,24 +800,6 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             let mut panes = self.panes.borrow_mut();
             if let Some(terminal) = panes.get_mut(id) {
                 terminal.increase_height(percent);
-            }
-        }
-    }
-    fn increase_pane_width(&mut self, id: &PaneId, percent: f64) {
-        let Some(current_pane_is_stacked) = self
-            .panes
-            .borrow()
-            .get(id)
-            .map(|p| p.current_geom().is_stacked())
-        else {
-            return;
-        };
-        if current_pane_is_stacked {
-            let _ = StackedPanes::new(self.panes.clone()).increase_stack_width(id, percent);
-        } else {
-            let mut panes = self.panes.borrow_mut();
-            if let Some(pane) = panes.get_mut(id) {
-                pane.increase_width(percent);
             }
         }
     }
@@ -1492,61 +1477,136 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         }
         Ok(None)
     }
-    fn find_panes_to_grow(&self, id: PaneId) -> Result<Option<(Vec<PaneId>, SplitDirection)>> {
-        let horizontal = match self.panes_to_the_left_between_aligning_borders(id)? {
-            Some(panes) => Some(panes),
-            None => self.panes_to_the_right_between_aligning_borders(id)?,
-        };
-        if let Some(panes) = horizontal {
-            return Ok(Some((panes, SplitDirection::Horizontal)));
+    /// The panes on each side of `id` that span exactly its side, and the direction in which they
+    /// would grow over it, in order of preference.
+    fn find_panes_to_grow(&self, id: PaneId) -> Result<Vec<(Vec<PaneId>, SplitDirection)>> {
+        use SplitDirection::{Horizontal, Vertical};
+        Ok([
+            (
+                self.panes_to_the_left_between_aligning_borders(id)?,
+                Horizontal,
+            ),
+            (
+                self.panes_to_the_right_between_aligning_borders(id)?,
+                Horizontal,
+            ),
+            (self.panes_above_between_aligning_borders(id)?, Vertical),
+            (self.panes_below_between_aligning_borders(id)?, Vertical),
+        ]
+        .into_iter()
+        .filter_map(|(panes, direction)| Some((panes?, direction)))
+        .collect())
+    }
+    fn space_along(&self, direction: SplitDirection) -> usize {
+        match direction {
+            SplitDirection::Horizontal => self.display_area.cols,
+            SplitDirection::Vertical => self.display_area.rows,
         }
-
-        let vertical = match self.panes_above_between_aligning_borders(id)? {
-            Some(panes) => Some(panes),
-            None => self.panes_below_between_aligning_borders(id)?,
-        };
-        Ok(vertical.map(|panes| (panes, SplitDirection::Vertical)))
     }
-    fn remove_pane_and_relayout(&mut self, id: PaneId) {
-        self.panes.borrow_mut().remove(&id);
+    /// Lay out the panes along `direction` after `resize` changes the sizes they ask for. Returns
+    /// `false`, without having changed any pane, if they would not cover the display area.
+    fn lay_out_to_fill(
+        &mut self,
+        direction: SplitDirection,
+        resize: impl Fn(PaneId, &mut Dimension),
+    ) -> bool {
         let mut pane_resizer = PaneResizer::new(self.panes.clone());
-        let _ = pane_resizer.layout(SplitDirection::Horizontal, self.display_area.cols);
-        let _ = pane_resizer.layout(SplitDirection::Vertical, self.display_area.rows);
+        pane_resizer
+            .preview(direction, self.space_along(direction), resize)
+            .is_ok_and(|spans| {
+                self.spans_fill_display_area(direction, &spans)
+                    && pane_resizer.apply_spans(spans).is_ok()
+            })
     }
-    fn grow_panes(
+    /// Whether the panes cover the display area without overlapping once `spans` are applied.
+    fn spans_fill_display_area(&self, direction: SplitDirection, spans: &[Span]) -> bool {
+        // A pane has a span in every row or column it crosses, and they can disagree.
+        let mut areas = HashSet::new();
+        for span in spans {
+            let Some(geom) = self.get_pane_geom(&span.pid) else {
+                return false;
+            };
+            let (cols, rows) = (geom.cols.as_usize(), geom.rows.as_usize());
+            areas.insert(match direction {
+                SplitDirection::Horizontal => (span.pos, geom.y, span.size.as_usize(), rows),
+                SplitDirection::Vertical => (geom.x, span.pos, cols, span.size.as_usize()),
+            });
+        }
+        let areas: Vec<_> = areas.into_iter().collect();
+        let overlap = |a: &(usize, usize, usize, usize), b: &(usize, usize, usize, usize)| {
+            a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+        };
+        areas.iter().map(|area| area.2 * area.3).sum::<usize>()
+            == self.display_area.cols * self.display_area.rows
+            && areas
+                .iter()
+                .enumerate()
+                .all(|(i, area)| !areas[..i].iter().any(|other| overlap(area, other)))
+    }
+    /// Give `panes` the space `freed` by a closed pane next to them. Returns `false`, without
+    /// having changed them, if that does not fill the display area, or if it takes making a
+    /// fixed-size pane larger and `grow_fixed` is not set.
+    fn grow_panes_to_fill(
         &mut self,
         panes: &[PaneId],
         direction: SplitDirection,
-        (width, height): (f64, f64),
-    ) {
-        match direction {
-            SplitDirection::Horizontal => {
-                for pane_id in panes {
-                    self.increase_pane_width(pane_id, width);
-                }
-            },
-            SplitDirection::Vertical => {
-                for pane_id in panes {
-                    self.increase_pane_height(pane_id, height);
-                }
-            },
-        };
-    }
-    pub fn fill_space_over_pane(&mut self, id: PaneId) -> bool {
-        // true => successfully filled space over pane
-        // false => didn't succeed, so didn't do anything
-        let (freed_width, freed_height, pane_to_close_is_stacked) = {
-            let panes = self.panes.borrow_mut();
-            let Some(pane_to_close) = panes.get(&id) else {
+        freed: Dimension,
+        grow_fixed: bool,
+    ) -> bool {
+        let mut sizes = HashMap::new();
+        for id in panes {
+            let Some(geom) = self.get_pane_geom(id) else {
                 return false;
             };
-            let freed_space = pane_to_close.position_and_size();
-            let freed_width = freed_space.cols.as_percent();
-            let freed_height = freed_space.rows.as_percent();
-            let pane_to_close_is_stacked = pane_to_close.current_geom().is_stacked();
-            (freed_width, freed_height, pane_to_close_is_stacked)
+            let size = match direction {
+                SplitDirection::Horizontal => geom.cols,
+                SplitDirection::Vertical => geom.rows,
+            };
+            if size.is_fixed() {
+                let is_ui_pane = self
+                    .panes
+                    .borrow()
+                    .get(id)
+                    .is_some_and(|pane| super::is_ui_pane(&**pane));
+                if !grow_fixed || is_ui_pane {
+                    return false;
+                }
+            }
+            let grown = match (size.as_percent(), freed.as_percent()) {
+                (percent, Some(freed)) => Dimension::percent(percent.unwrap_or(0.0) + freed),
+                (None, None) => Dimension::fixed(size.as_usize() + freed.as_usize()),
+                // The flexible panes share whatever the fixed ones leave.
+                (Some(_), None) => size,
+            };
+            // The resizer sizes a stack through its expanded pane.
+            let id = if geom.is_stacked() {
+                StackedPanes::new(self.panes.clone()).flexible_pane_id_in_stack(id)
+            } else {
+                Some(*id)
+            };
+            if let Some(id) = id {
+                sizes.insert(id, grown);
+            }
+        }
+        self.lay_out_to_fill(direction, |id, size| {
+            if let Some(grown) = sizes.get(&id) {
+                *size = *grown;
+            }
+        })
+    }
+    pub fn fill_space_over_pane(&mut self, id: PaneId) -> bool {
+        // true => removed the pane from the grid and gave its space to other panes if any could
+        // take it
+        // false => no pane borders this one, so didn't do anything
+        let Some(freed_space) = self
+            .panes
+            .borrow()
+            .get(&id)
+            .map(|pane| pane.position_and_size())
+        else {
+            return false;
         };
-        if pane_to_close_is_stacked {
+        if freed_space.is_stacked() {
             let successfully_filled_space = StackedPanes::new(self.panes.clone())
                 .fill_space_over_pane_in_stack(&id)
                 .unwrap_or(false);
@@ -1554,33 +1614,41 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
                 return true;
             }
         }
-        if let (Some(freed_width), Some(freed_height)) = (freed_width, freed_height) {
-            match self.find_panes_to_grow(id) {
-                Ok(Some((panes_to_grow, direction))) => {
-                    self.grow_panes(&panes_to_grow, direction, (freed_width, freed_height));
-                    let side_length = match direction {
-                        SplitDirection::Vertical => self.display_area.rows,
-                        SplitDirection::Horizontal => self.display_area.cols,
-                    };
-                    self.panes.borrow_mut().remove(&id);
-                    let mut pane_resizer = PaneResizer::new(self.panes.clone());
-                    let _ = pane_resizer.layout(direction, side_length);
-                    return true;
-                },
-                Ok(None) => {},
-                Err(e) => {
-                    log::error!("Failed to find panes to grow over {:?}: {:?}", id, e);
-                    self.remove_pane_and_relayout(id);
-                    return true;
-                },
+        let is_flexible = freed_space.cols.is_percent() && freed_space.rows.is_percent();
+        let candidates = match self.find_panes_to_grow(id) {
+            Ok(candidates) if candidates.is_empty() && is_flexible => return false,
+            Ok(candidates) => candidates,
+            Err(e) => {
+                log::error!("Failed to find panes to grow over {:?}: {:?}", id, e);
+                vec![]
+            },
+        };
+        self.panes.borrow_mut().remove(&id);
+        let grow = |grid: &mut Self, grow_fixed: bool| {
+            candidates.iter().any(|(panes, direction)| {
+                let freed = match direction {
+                    SplitDirection::Horizontal => freed_space.cols,
+                    SplitDirection::Vertical => freed_space.rows,
+                };
+                // The space of a fixed pane goes to every flexible pane, unless none can take it.
+                (freed.is_percent() || grow_fixed)
+                    && grid.grow_panes_to_fill(panes, *direction, freed, grow_fixed)
+            })
+        };
+        // Fixed panes keep their size as long as flexible ones can fill the space.
+        let directions = [SplitDirection::Horizontal, SplitDirection::Vertical];
+        if !grow(self, false)
+            && !directions
+                .iter()
+                .any(|direction| self.lay_out_to_fill(*direction, |_, _| {}))
+            && !grow(self, true)
+        {
+            log::warn!("No pane could fill the space of {:?}", id);
+            for direction in directions {
+                let _ = self.layout(direction, self.space_along(direction));
             }
-        } else {
-            // best effort resize - we just remove the pane and relayout everything
-            // this might happen if we are closing a fixed pane
-            self.remove_pane_and_relayout(id);
-            return true;
         }
-        false
+        true
     }
     pub fn find_room_for_new_pane(
         &self,

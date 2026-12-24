@@ -407,6 +407,7 @@ fn drain_pty_writer(
 
 mod clients;
 mod closing;
+mod closing_fixed_panes;
 mod floating_fullscreen;
 mod focus_guards;
 mod focus_movement;

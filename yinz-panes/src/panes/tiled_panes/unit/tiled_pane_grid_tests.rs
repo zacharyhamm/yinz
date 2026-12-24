@@ -347,7 +347,6 @@ fn missing_geometry_is_ignored_by_resize_and_border_checks() {
     );
     let missing = PaneId::Terminal(crate::TerminalId::new(99));
     assert!(grid.can_reduce_pane_width(&missing, 5.0).is_err());
-    grid.increase_pane_width(&missing, 5.0);
     grid.reduce_pane_height(&missing, 5.0);
     grid.increase_pane_height(&missing, 5.0);
     assert!(!grid.is_inside_viewport(&missing));
@@ -355,7 +354,7 @@ fn missing_geometry_is_ignored_by_resize_and_border_checks() {
     assert!(!grid.pane_is_between_horizontal_borders(&missing, 0, 20));
     assert!(!grid.pane_is_between_vertical_borders(&missing, 0, 80));
     assert!(grid.horizontal_borders(&[missing]).is_empty());
-    assert!(grid.find_panes_to_grow(missing).unwrap().is_none());
+    assert!(grid.find_panes_to_grow(missing).unwrap().is_empty());
     assert!(!grid.fill_space_over_pane(missing));
 }
 
@@ -389,7 +388,7 @@ fn closing_with_unavailable_neighbor_geometry_removes_only_the_grid_reference() 
 
     panes.remove(&neighbor.id);
     let mut grid = TiledPaneGrid::new(&mut panes, &HashSet::new(), viewport, viewport);
-    assert!(grid.find_panes_to_grow(closing.id).unwrap().is_none());
+    assert!(grid.find_panes_to_grow(closing.id).unwrap().is_empty());
     assert!(!grid.fill_space_over_pane(closing.id));
     assert!(grid.panes.borrow().contains_key(&closing.id));
 }
