@@ -1626,6 +1626,9 @@ impl Config {
         }
     }
 
+    /// The main config file of a session: the explicit one, else `config.kdl` in the explicit
+    /// config dir or in the user's own ([`ConfigSearch::user_config_dir`]). Neither the file nor
+    /// its directory has to exist, and this creates neither.
     pub fn config_file_path(
         config_path: Option<&Path>,
         config_dir: Option<&Path>,
@@ -1634,10 +1637,7 @@ impl Config {
         config_path.map(Path::to_path_buf).or_else(|| {
             config_dir
                 .map(Path::to_path_buf)
-                .or_else(|| {
-                    search.try_create_home_config_dir();
-                    search.find_default_config_dir()
-                })
+                .or_else(|| search.user_config_dir())
                 .map(|config_dir| config_dir.join(DEFAULT_CONFIG_FILE_NAME))
         })
     }

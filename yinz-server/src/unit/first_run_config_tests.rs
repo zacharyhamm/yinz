@@ -148,3 +148,66 @@ fn named_bootstrap_eligibility_uses_the_checked_client_selection() {
     fs::remove_file(&file).unwrap();
     assert!(Config::load_named_config(&next).is_err());
 }
+
+/// A start puts `config.kdl` in the user's directory. It creates the home one, and only when no
+/// per-user directory exists.
+#[test]
+fn a_start_creates_the_home_config_directory_only_for_a_new_user() {
+    for (existing, created) in [
+        (&[][..], Some("home")),
+        (&["system"], Some("home")),
+        (&["platform"], None),
+        (&["platform", "system"], None),
+        (&["home", "platform"], None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let search = yinz_runtime::ConfigSearch::new(
+            Some(root.path().join("home")),
+            root.path().join("platform"),
+            root.path().join("system"),
+        );
+        for directory in existing {
+            fs::create_dir(root.path().join(directory)).unwrap();
+        }
+        let file = Config::config_file_path(None, None, &search).unwrap();
+        let client = assets(&file);
+
+        create_first_run_config_dir(&client, &search);
+        let mut expected: Vec<_> = existing.iter().copied().chain(created).collect();
+        expected.sort_unstable();
+        assert_eq!(entries(root.path()), expected, "{existing:?}");
+
+        // Nobody has a config.kdl yet, so this is a first start wherever it is written.
+        assert!(write_first_run_config(&client), "{existing:?}");
+        create_first_run_config_dir(&client, &search);
+        assert!(!write_first_run_config(&client), "{existing:?}");
+        assert_eq!(Config::config_file_path(None, None, &search), Some(file));
+    }
+}
+
+#[test]
+fn a_start_does_not_create_an_explicit_or_an_updated_config_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let search = yinz_runtime::ConfigSearch::new(
+        Some(home.clone()),
+        root.path().join("platform"),
+        root.path().join("system"),
+    );
+    let file = home.join("config.kdl");
+    for client in [
+        CliAssets {
+            config_dir: Some(home.clone()),
+            ..assets(&file)
+        },
+        CliAssets {
+            update_target: Some("replacement".into()),
+            ..assets(&file)
+        },
+        assets(&root.path().join("elsewhere/config.kdl")),
+        CliAssets::default(),
+    ] {
+        create_first_run_config_dir(&client, &search);
+        assert!(entries(root.path()).is_empty());
+    }
+}

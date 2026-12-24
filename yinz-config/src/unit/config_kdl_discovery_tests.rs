@@ -75,3 +75,55 @@ fn discovery_ignores_lua_and_reloads_kdl_and_overlays() {
         "error('must never execute')"
     );
 }
+
+/// Resolving where `config.kdl` belongs never creates a directory, so a check or an attach
+/// cannot hide a configuration kept in the platform directory, and it names the same file as
+/// the selection a named window makes.
+#[test]
+fn the_config_file_path_keeps_an_existing_user_directory_and_creates_nothing() {
+    for (existing, expected) in [
+        (&[][..], "home"),
+        (&["home"], "home"),
+        (&["xdg"], "xdg"),
+        (&["system"], "home"),
+        (&["home", "xdg"], "home"),
+        (&["system", "xdg"], "xdg"),
+        (&["home", "system", "xdg"], "home"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let search = yinz_runtime::ConfigSearch::new(
+            Some(root.path().join("home")),
+            root.path().join("xdg"),
+            root.path().join("system"),
+        );
+        for directory in existing {
+            std::fs::create_dir(root.path().join(directory)).unwrap();
+        }
+        let main = Some(root.path().join(expected).join("config.kdl"));
+        for _ in 0..2 {
+            assert_eq!(
+                Config::config_file_path(None, None, &search),
+                main,
+                "{existing:?}"
+            );
+        }
+        let mut found: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        found.sort();
+        assert_eq!(found, existing, "{existing:?}");
+        assert_eq!(
+            Config::select_named_config(None, None, &search)
+                .unwrap()
+                .1
+                .main,
+            main,
+            "{existing:?}"
+        );
+    }
+    assert_eq!(
+        Config::config_file_path(None, None, &yinz_runtime::ConfigSearch::empty()),
+        None
+    );
+}

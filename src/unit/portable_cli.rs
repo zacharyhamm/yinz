@@ -471,6 +471,67 @@ fn failure(out: Output, expected: &str) {
     );
 }
 
+/// A configuration kept only in `$XDG_CONFIG_HOME/yinz` stays the one in use: neither the check
+/// nor a first start creates `~/.config/yinz`, which is searched first.
+#[test]
+fn a_check_and_a_start_keep_a_platform_configuration_in_use() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let platform = root.path().join("xdg/yinz");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir_all(&platform).unwrap();
+    fs::write(platform.join("config.kdl"), "session_name \"mine\"\n").unwrap();
+    let yinz = |args: &[&str]| {
+        let output = isolated_command(root.path())
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", root.path().join("xdg"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let platform_file = format!(
+        "[LOOKING FOR CONFIG FILE FROM]: {:?}",
+        platform.join("config.kdl")
+    );
+    for _ in 0..2 {
+        let check = yinz(&["setup", "--check"]);
+        assert!(check.contains(&platform_file), "{check}");
+        assert!(check.contains("[CONFIG FILE]: Well defined."), "{check}");
+        assert!(!check.contains("[IGNORED CONFIG FILE]"), "{check}");
+        assert!(!home.join(".config").exists());
+    }
+
+    struct Started<'a>(&'a dyn Fn(&[&str]) -> String, &'static str);
+    impl Drop for Started<'_> {
+        fn drop(&mut self) {
+            (self.0)(&["kill-session", self.1]);
+        }
+    }
+    for session in ["first", "second"] {
+        yinz(&["attach", "--create-background", session]);
+        let _started = Started(&yinz, session);
+        // The answer comes from the server's main loop, which has then finished its start.
+        yinz(&["--session", session, "action", "query-tab-names"]);
+        assert!(!home.join(".config").exists(), "{session}");
+        assert_eq!(
+            fs::read_to_string(platform.join("config.kdl")).unwrap(),
+            "session_name \"mine\"\n"
+        );
+    }
+
+    // Someone who has both directories is told which file is not read.
+    fs::create_dir_all(home.join(".config/yinz")).unwrap();
+    fs::write(home.join(".config/yinz/config.kdl"), "").unwrap();
+    let check = yinz(&["setup", "--check"]);
+    let ignored = format!("[IGNORED CONFIG FILE]: {:?}", platform.join("config.kdl"));
+    assert!(check.contains(&ignored), "{check}");
+}
+
 #[test]
 fn underline_metrics_setup_validation_points_to_a_copyable_example() {
     use yinz_config::config::Config;

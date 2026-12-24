@@ -129,6 +129,9 @@ pub struct ConfigSearch {
     home: Option<PathBuf>,
     xdg: Option<PathBuf>,
     system: Option<PathBuf>,
+    /// The platform config dir is also the data dir, as it is on macOS. It then exists without
+    /// anyone having configured Yinz.
+    xdg_holds_data: bool,
 }
 
 impl ConfigSearch {
@@ -137,7 +140,14 @@ impl ConfigSearch {
             home,
             xdg: Some(xdg),
             system: Some(system),
+            xdg_holds_data: false,
         }
+    }
+
+    /// Tell the search where Yinz keeps its data, which can be the platform config dir.
+    pub fn with_data_dir(mut self, data_dir: &Path) -> Self {
+        self.xdg_holds_data = self.xdg.as_deref() == Some(data_dir);
+        self
     }
 
     /// A search that looks nowhere: no config dir is ever found or created. For callers that
@@ -158,12 +168,29 @@ impl ConfigSearch {
 
     /// Keep a first-run file beside existing per-user layers. System layers may be
     /// read at startup, but a per-user bootstrap belongs in the preferred user directory.
+    /// So does one whose platform directory holds only Yinz's data.
     pub fn user_bootstrap_dir(&self, layers: Option<&Path>) -> Option<PathBuf> {
-        if layers.is_some() && layers == self.xdg.as_deref() {
+        if layers.is_some() && layers == self.xdg.as_deref() && self.xdg_is_configured() {
             self.xdg.clone()
         } else {
             self.home.clone().or_else(|| self.xdg.clone())
         }
+    }
+
+    fn xdg_is_configured(&self) -> bool {
+        !self.xdg_holds_data
+            || self.xdg.as_deref().is_some_and(|dir| {
+                ["config.kdl", CONFIG_OVERLAY_DIR_NAME, "layouts", "themes"]
+                    .iter()
+                    .any(|entry| dir.join(entry).exists())
+            })
+    }
+
+    /// The per-user directory `config.kdl` belongs in: the home one when it exists, else an
+    /// existing platform one, else the home one, which this does not create. A new home
+    /// directory would hide a configuration kept in the platform one.
+    pub fn user_config_dir(&self) -> Option<PathBuf> {
+        self.user_bootstrap_dir(self.find_default_config_dir().as_deref())
     }
 
     /// Order in which config directories are checked.
@@ -179,7 +206,7 @@ impl ConfigSearch {
             .find(|dir| dir.exists())
     }
 
-    pub fn try_create_home_config_dir(&self) {
+    fn try_create_home_config_dir(&self) {
         if let Some(dir) = &self.home
             && let Err(e) = std::fs::create_dir_all(dir)
         {
@@ -194,8 +221,8 @@ impl ConfigSearch {
     /// [`Self::find_default_config_dir`], so what is written here is what they find, and an
     /// existing conventional dir is never shadowed by a new home one.
     ///
-    /// `Config::config_file_path` deliberately does not use this: it creates the home dir before
-    /// looking, so a first start prefers `~/.config/yinz` over an existing system dir.
+    /// [`Self::user_config_dir`], where the first start puts `config.kdl`, differs from this: it
+    /// creates nothing and never answers with the system dir.
     pub fn find_or_create_default_config_dir(&self) -> Option<PathBuf> {
         self.find_default_config_dir().or_else(|| {
             self.try_create_home_config_dir();
@@ -325,7 +352,8 @@ impl RuntimePaths {
                     .map(|home| home.join(HOME_CONFIG_LOCATION)),
                 inputs.project_config_dir.clone(),
                 inputs.system_config_dir.clone(),
-            ),
+            )
+            .with_data_dir(&inputs.project_data_dir),
             home_dir: inputs.home_dir.clone(),
             terminfo: inputs.terminfo.clone(),
             terminfo_dirs: inputs.terminfo_dirs.clone(),

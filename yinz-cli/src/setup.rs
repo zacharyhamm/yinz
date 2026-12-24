@@ -459,6 +459,21 @@ impl Setup {
                 )
                 .unwrap(),
             }
+            // Earlier versions created the home directory by themselves, which hid this one.
+            if opts.config.is_none()
+                && opts.config_dir.is_none()
+                && let Some(ignored) = search
+                    .xdg_config_dir()
+                    .map(|dir| dir.join(CONFIG_NAME))
+                    .filter(|ignored| *ignored != config_file && ignored.exists())
+            {
+                writeln!(
+                    &mut message,
+                    "[IGNORED CONFIG FILE]: \"{}\"\n The directory of the file above comes first. Keep your configuration in one of the two, or pass --config-dir.",
+                    ignored.display()
+                )
+                .unwrap();
+            }
         } else {
             message.push_str("[CONFIG FILE]: Not Found\n");
             writeln!(

@@ -2027,6 +2027,7 @@ fn run_server(
                                     )
                                 });
                             }
+                            create_first_run_config_dir(&cli_assets, paths.config());
                             if cli_assets.update_target.is_some() {
                                 let config =
                                     update::restore_configuration(&cli_assets, paths.config())?;
@@ -4376,12 +4377,34 @@ fn init_session(
     Ok(())
 }
 
+/// Create the user's config directory when a start is about to put the bootstrap config there.
+///
+/// Before the configuration is read, so that this start finds `config.d`, `layouts` and `themes`
+/// in the directory its watcher and saves use, and not in a system one that the new directory
+/// hides. An explicit `--config-dir` is the user's to create.
+fn create_first_run_config_dir(cli_assets: &CliAssets, search: &yinz_runtime::ConfigSearch) {
+    if cli_assets.update_target.is_some() || cli_assets.config_dir.is_some() {
+        return;
+    }
+    let directory = cli_assets
+        .config_file_path
+        .as_deref()
+        .and_then(Path::parent);
+    if let Some(directory) = directory
+        && search.user_config_dir().as_deref() == Some(directory)
+    {
+        std::fs::create_dir_all(directory)
+            .context("create the user's config directory")
+            .non_fatal();
+    }
+}
+
 /// Create the comment-only bootstrap config ([`FIRST_RUN_CONFIG`]) if `config.kdl` does not
 /// exist yet, and return whether this call created it, which marks a first start.
 ///
-/// That file is the only configuration a first start creates. Its directory is created when
-/// the client resolves `config.kdl`'s path (`Config::config_file_path`), only because the file
-/// lives there. The cache, session-info and run directories also created at startup hold
+/// That file is the only configuration a first start creates. Its directory is created just
+/// before, only because the file lives there: by [`create_first_run_config_dir`], or for a
+/// named start once its configuration is read. The cache, session-info and run directories also created at startup hold
 /// session state, not configuration. `config.d`, `layouts` and `themes` are created only when
 /// something is written to them, and saved settings go to `config.d/yinz-managed.kdl`.
 ///

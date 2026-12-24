@@ -216,3 +216,41 @@ fn named_native_session_info_root_is_independent_of_generic_cache() {
     assert_eq!(bound.permissions_cache(), paths.permissions_cache());
     assert_eq!(bound.socket_dir(), paths.socket_dir());
 }
+
+/// On macOS the platform config dir is also the data dir, which an installation or an earlier
+/// session creates. It counts as the user's config directory only once it holds configuration.
+#[test]
+fn a_platform_directory_that_only_holds_data_does_not_take_the_first_config_file() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home/.config/yinz");
+    let shared = root.path().join("shared");
+    let mut inputs = inputs(root.path());
+    inputs.project_config_dir = shared.clone();
+    inputs.project_data_dir = shared.clone();
+    let paths = RuntimePaths::resolve(&inputs).unwrap();
+    std::fs::create_dir_all(shared.join("plugins/builtins/web/static")).unwrap();
+    std::fs::write(shared.join("plugin-data.db"), "").unwrap();
+    assert_eq!(paths.config().user_config_dir(), Some(home.clone()));
+
+    for entry in ["config.d", "layouts", "themes"] {
+        std::fs::create_dir(shared.join(entry)).unwrap();
+        assert_eq!(paths.config().user_config_dir(), Some(shared.clone()));
+        std::fs::remove_dir(shared.join(entry)).unwrap();
+    }
+    std::fs::write(shared.join("config.kdl"), "").unwrap();
+    assert_eq!(paths.config().user_config_dir(), Some(shared.clone()));
+    assert!(!home.exists());
+
+    std::fs::create_dir_all(&home).unwrap();
+    assert_eq!(paths.config().user_config_dir(), Some(home));
+
+    // A separate platform directory is the user's as soon as it exists.
+    inputs.project_config_dir = root.path().join("config");
+    let paths = RuntimePaths::resolve(&inputs).unwrap();
+    std::fs::remove_dir(root.path().join("home/.config/yinz")).unwrap();
+    std::fs::create_dir(root.path().join("config")).unwrap();
+    assert_eq!(
+        paths.config().user_config_dir(),
+        Some(root.path().join("config"))
+    );
+}
