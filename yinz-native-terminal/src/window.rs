@@ -81,6 +81,9 @@ use reader_queue::{reader_queue, ReaderMessages, ReaderSender};
 mod recovery;
 use recovery::{Attempt, Recovery};
 
+#[cfg(target_os = "linux")]
+mod x11_fullscreen;
+
 #[derive(Default)]
 struct ScrollAccumulator {
     x: f64,
@@ -252,6 +255,9 @@ struct App {
     /// event loop.
     #[cfg(target_os = "linux")]
     output_scales: output_scale::OutputScales,
+    /// On X11, whether the window manager shows the window in fullscreen.
+    #[cfg(target_os = "linux")]
+    x11_fullscreen: x11_fullscreen::X11Fullscreen,
     /// The band the last published geometry was laid out with.
     published_band: Option<notch::NotchBand>,
     zoom: f32,
@@ -1428,6 +1434,17 @@ pub(crate) fn compositing_manager_selection(screen: usize) -> String {
     format!("_NET_WM_CM_S{screen}")
 }
 
+/// The window's id on the X server, if it is an X11 window.
+#[cfg(target_os = "linux")]
+fn x11_window(window: &Window) -> Option<u32> {
+    use winit::raw_window_handle::RawWindowHandle;
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        _ => None,
+    }
+}
+
 /// Whether an X11 compositing manager is running on the default screen of the
 /// display winit uses (`DISPLAY`): whether anyone owns that screen's
 /// [`compositing_manager_selection`]. `None` with a warning when the X server
@@ -2481,6 +2498,8 @@ impl App {
             detected_notch: notch::DetectedNotch::detect(),
             #[cfg(target_os = "linux")]
             output_scales: Default::default(),
+            #[cfg(target_os = "linux")]
+            x11_fullscreen: Default::default(),
             published_band: None,
             zoom: 1.0,
             startup_mode,
@@ -3434,6 +3453,7 @@ impl App {
     }
 
     fn resize_to(&mut self, size: PhysicalSize<u32>) -> Result<()> {
+        self.read_x11_fullscreen();
         if let (Some(surfaces), Some(width), Some(height)) = (
             &self.surfaces,
             NonZeroU32::new(size.width),
@@ -3460,6 +3480,7 @@ impl App {
     }
 
     fn refresh_geometry(&mut self) -> Result<()> {
+        self.read_x11_fullscreen();
         let Some(geometry) = self.live_geometry()? else {
             return Ok(());
         };
@@ -3480,6 +3501,71 @@ impl App {
             };
         }
         self.refresh_geometry()
+    }
+
+    /// Whether the window is fullscreen. winit does not know on X11 when the window manager
+    /// changed that.
+    fn is_fullscreen(&self, window: &Window) -> bool {
+        let requested = window.fullscreen().is_some();
+        #[cfg(target_os = "linux")]
+        if self.x11 {
+            return self.x11_fullscreen.is_on(requested);
+        }
+        requested
+    }
+
+    /// Before every layout, which depends on the state only if there can be a band.
+    fn read_x11_fullscreen(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.x11
+            && self.has_fullscreen_band()
+            && let Some(window) = self.surfaces.as_ref().and_then(|it| x11_window(&it.window))
+        {
+            self.x11_fullscreen
+                .refresh(window, self.connection_geometry.received_frame);
+        }
+    }
+
+    /// Lays the window out for its new size. With a band on X11 that waits a moment for the window
+    /// manager to say whether the window is fullscreen now.
+    fn window_resized(&mut self, now: Instant) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.x11 && self.has_fullscreen_band() && self.opening.is_none() {
+            self.x11_fullscreen.resized(now);
+            return Ok(());
+        }
+        let _ = now;
+        self.resize()
+    }
+
+    /// Follows the band at the end of a turn of the event loop.
+    fn follow_window(&mut self, now: Instant) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if !self.x11 || !self.has_fullscreen_band() {
+            self.x11_fullscreen.pause();
+        } else if self.x11_fullscreen.is_due(now) {
+            if self.x11_fullscreen.take_resized() {
+                self.resize()?;
+            } else {
+                self.read_x11_fullscreen();
+            }
+        } else if self.x11_fullscreen.is_resized() {
+            return Ok(());
+        }
+        let _ = now;
+        self.follow_notch_band()
+    }
+
+    fn x11_fullscreen_due(&self) -> Option<Instant> {
+        #[cfg(target_os = "linux")]
+        return self.x11_fullscreen.due();
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    /// Whether the settings ask for a band at the top of a fullscreen window.
+    fn has_fullscreen_band(&self) -> bool {
+        self.settings.notch_mode_enabled() || self.settings.tall_tabs_enabled()
     }
 
     /// Only here, so that a layout and the band published with it have the same scale.
@@ -3609,8 +3695,8 @@ impl App {
     fn notch_undecided(&self) -> bool {
         self.surfaces.as_ref().is_some_and(|surfaces| {
             notch::undecided(
-                self.settings.notch_mode_enabled() || self.settings.tall_tabs_enabled(),
-                surfaces.window.fullscreen().is_some(),
+                self.has_fullscreen_band(),
+                self.is_fullscreen(&surfaces.window),
                 surfaces.window.current_monitor().is_some(),
             )
         })
@@ -3648,11 +3734,13 @@ impl App {
     /// The band at the top of a fullscreen window: beside the notch in notch mode, or else that
     /// of a tall tab bar.
     fn top_band(&self) -> Option<notch::NotchBand> {
-        if !self.settings.notch_mode_enabled() && !self.settings.tall_tabs_enabled() {
+        if !self.has_fullscreen_band() {
             return None;
         }
         let window = &self.surfaces.as_ref()?.window;
-        window.fullscreen()?;
+        if !self.is_fullscreen(window) {
+            return None;
+        }
         let monitor = window.current_monitor()?;
         let size = window.inner_size();
         if let Some(notch) = self.notch_on(&monitor, size) {
@@ -5128,7 +5216,7 @@ impl App {
                         );
                     }
                 }
-                self.resize()?;
+                self.window_resized(Instant::now())?;
             },
             WindowEvent::Moved(_) => {
                 self.configure_pending = true;
@@ -5840,6 +5928,7 @@ impl App {
             future(self.pane_glyphs_retry_at()),
             future(self.prediction_overdue_at()),
             future(self.opening.as_ref().map(OpeningGeometry::wake_at)),
+            future(self.x11_fullscreen_due()),
             first_frame,
             self.capture_deadline(),
             self.pending_switch.as_ref().map(|pending| pending.deadline),
@@ -6016,7 +6105,7 @@ impl ApplicationHandler<u64> for App {
             self.fail(error, event_loop);
             return;
         }
-        if let Err(error) = self.follow_notch_band() {
+        if let Err(error) = self.follow_window(now) {
             self.fail(error, event_loop);
             return;
         }

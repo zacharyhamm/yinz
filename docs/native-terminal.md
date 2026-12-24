@@ -367,7 +367,8 @@ their own height. The window checks that both normal and compact letters fit
 when deciding how many grid rows to place beside the notch. The band shows its
 rows' colours whatever `padding_color` says. Vertical
 `padding_balance` does not apply below the band, and `padding_top` gives way to
-it. Leaving fullscreen restores the normal layout.
+it. Leaving fullscreen restores the normal layout. On X11 the window takes its fullscreen state from
+the window manager's `_NET_WM_STATE`, so the desktop's own fullscreen shortcut counts too.
 `notch_mode` takes one plain boolean and defaults to `false`. Sessions from before
 notch mode never receive the cutout; their tab bar draws under the notch. Those
 from before several rows keep one row in the band.
