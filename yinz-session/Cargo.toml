@@ -23,6 +23,7 @@ expect-test = "1.4.1"
 tempfile = { workspace = true }
 insta = "1.48"
 hegeltest = "0.29.3"
+yinz-test-support = { path = "../yinz-test-support" }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

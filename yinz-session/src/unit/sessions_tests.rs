@@ -158,7 +158,8 @@ fn stale_socket_probes_do_not_delay_each_other() {
     use yinz_runtime::session_checkpoint::write_checkpoint;
 
     let sockets = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+    // Each checkpoint syncs several files, which can outlast the test limit on a busy disk.
+    let cache = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let live_name = SessionName::new("live-session");
     let mut live_listener = None;
     for name in (0..10)

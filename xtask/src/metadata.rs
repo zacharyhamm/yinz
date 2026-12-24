@@ -227,7 +227,13 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ),
     (
         "yinz-session",
-        &["yinz-types", "yinz-runtime", "yinz-config", "yinz-ipc"],
+        &[
+            "yinz-types",
+            "yinz-runtime",
+            "yinz-config",
+            "yinz-ipc",
+            "yinz-test-support",
+        ],
     ),
     (
         "yinz-cli",
@@ -484,6 +490,7 @@ const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-plugin-authoring", &["yinz-test-support"]),
     ("yinz-plugin-protocol", &["yinz-test-support"]),
     ("yinz-screen", &["yinz-cli", "yinz-test-support"]),
+    ("yinz-session", &["yinz-test-support"]),
     ("yinz-agent-control", &["yinz-test-support"]),
     (
         "yinz-pty",

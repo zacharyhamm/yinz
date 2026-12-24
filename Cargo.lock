@@ -7952,6 +7952,7 @@ dependencies = [
  "yinz-config",
  "yinz-ipc",
  "yinz-runtime",
+ "yinz-test-support",
  "yinz-types",
 ]
 
