@@ -570,8 +570,9 @@ context_menu {
 // Configure the scroll back buffer size
 // This is the number of lines yinz stores for each pane in the scroll back
 // buffer. Excess number of lines are discarded in a FIFO fashion.
-// The buffer holds at most 512 characters per line on average, so a pane
-// that prints longer lines keeps fewer of them.
+// The buffer holds at most 512 characters per line on average, or the width
+// of the pane if that is more. A pane that prints longer lines keeps fewer
+// of them.
 // (Requires restart)
 // Valid values: positive integers
 // Default value: 10000

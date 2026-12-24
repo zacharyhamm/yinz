@@ -572,6 +572,7 @@ fn bounded_push(
     if value.columns.len() < value.columns.capacity() / 2 {
         value.columns.shrink_to_fit();
     }
+    lines_above.fit_width(max_viewport_width);
     let mut dropped_height = 0;
     while lines_above.is_full_for(value.columns.len()) {
         let Some(line) = lines_above.pop_front() else {

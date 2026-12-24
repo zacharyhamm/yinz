@@ -7,7 +7,8 @@ use super::Row;
 /// this limits what a scroll can cost.
 pub(super) const MAX_LINE_CELLS: usize = 32 * 1024;
 
-/// How many cells the scrollback holds for each line that `scroll_buffer_size` allows.
+/// How many cells the scrollback holds for each line that `scroll_buffer_size` allows, unless the
+/// pane is wider. Erasing the rest of a line fills its row to the edge of the pane.
 const CELLS_PER_LINE: usize = 512;
 
 /// The scrollback: one row for each line of output, not wrapped to the width of the pane.
@@ -19,20 +20,28 @@ pub struct LinesAbove {
     cells: usize,
     /// How many rows it holds.
     max_rows: usize,
+    /// How many cells it holds for each of them.
+    cells_per_line: usize,
+    /// How many cells it holds in all, which follows from the two above.
+    max_cells: usize,
 }
 
 impl LinesAbove {
     pub(super) fn new(max_rows: usize) -> Self {
-        LinesAbove {
+        let mut lines_above = LinesAbove {
             rows: VecDeque::new(),
             cells: 0,
             max_rows,
-        }
+            cells_per_line: 0,
+            max_cells: 0,
+        };
+        lines_above.fit_width(CELLS_PER_LINE);
+        lines_above
     }
 
     /// Takes all rows out and leaves the limits as they are.
     pub(super) fn take(&mut self) -> Self {
-        let empty = LinesAbove::new(self.max_rows);
+        let empty = self.with_rows(VecDeque::new());
         std::mem::replace(self, empty)
     }
 
@@ -42,15 +51,25 @@ impl LinesAbove {
             cells: rows.iter().map(|row| row.columns.len()).sum(),
             rows,
             max_rows: self.max_rows,
+            cells_per_line: self.cells_per_line,
+            max_cells: self.max_cells,
+        }
+    }
+
+    /// Makes room for as many full rows of a pane that is `columns` wide. That lasts when the pane
+    /// becomes narrower, because the rows from before keep their cells.
+    #[inline]
+    pub(super) fn fit_width(&mut self, columns: usize) {
+        if columns > self.cells_per_line {
+            self.cells_per_line = columns;
+            self.max_cells = self.max_rows.saturating_mul(columns).max(MAX_LINE_CELLS);
         }
     }
 
     /// Whether the oldest row has to go before a row of `cells` cells is added.
     #[inline]
     pub(super) fn is_full_for(&self, cells: usize) -> bool {
-        let max_cells = self.max_rows.saturating_mul(CELLS_PER_LINE);
-        let max_cells = max_cells.max(MAX_LINE_CELLS);
-        self.rows.len() >= self.max_rows || self.cells + cells > max_cells
+        self.rows.len() >= self.max_rows || self.cells + cells > self.max_cells
     }
 
     #[inline]

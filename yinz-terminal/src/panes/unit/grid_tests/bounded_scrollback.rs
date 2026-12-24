@@ -98,6 +98,25 @@ fn ordinary_lines_are_limited_by_their_number_only() {
     assert_eq!(grid.lines_above.len(), LIMIT);
 }
 
+/// `grep --color` ends its lines like this. The erase fills the row to the edge of the pane.
+#[test]
+fn erased_line_ends_do_not_shorten_the_scrollback_of_a_wide_pane() {
+    let lines = "x\x1b[K\r\n".repeat(LIMIT + 60);
+    for width in [WIDTH, 640, 1000] {
+        let mut grid = grid_with("");
+        grid.change_size(HEIGHT, width);
+        feed_bytes(&mut grid, lines.as_bytes());
+        assert_eq!(grid.lines_above.len(), LIMIT, "{width} columns");
+        // The rows keep their cells in a narrower pane.
+        grid.change_size(HEIGHT, WIDTH);
+        feed_bytes(&mut grid, b"y\r\n");
+        assert_eq!(grid.lines_above.len(), LIMIT, "{width} columns, narrower");
+        feed_bytes(&mut grid, b"\x1b[?1049h\x1b[?1049lz\r\n");
+        assert_eq!(grid.lines_above.len(), LIMIT, "after a full-screen program");
+        assert_rows_above_are_counted(&mut grid);
+    }
+}
+
 #[test]
 fn scrolling_and_reflowing_an_endless_line_keeps_what_is_there() {
     let output = endless(3 * MAX_LINE);
