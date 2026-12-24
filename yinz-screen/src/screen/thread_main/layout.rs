@@ -256,11 +256,7 @@ pub(super) fn previous_swap_layout_with_tab_id(
     if let Some(tab) = screen.core.tabs.get_mut(&tab_id) {
         tab.previous_swap_layout().non_fatal();
     } else {
-        log::error!("Tab with id {} not found", tab_id);
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message(format!("Tab with id {} not found", tab_id));
-        }
+        Screen::report_tab_not_found(tab_id, &mut _completion_tx);
     }
     screen.render()?;
     screen.log_and_report_session_state()?;
@@ -275,11 +271,7 @@ pub(super) fn next_swap_layout_with_tab_id(
     if let Some(tab) = screen.core.tabs.get_mut(&tab_id) {
         tab.next_swap_layout().non_fatal();
     } else {
-        log::error!("Tab with id {} not found", tab_id);
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message(format!("Tab with id {} not found", tab_id));
-        }
+        Screen::report_tab_not_found(tab_id, &mut _completion_tx);
     }
     screen.render()?;
     screen.log_and_report_session_state()?;

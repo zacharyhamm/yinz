@@ -69,6 +69,13 @@ impl Harness {
             .collect()
     }
 
+    pub(super) fn plugin_instructions(&self) -> Vec<PluginInstruction> {
+        self.plugin
+            .try_iter()
+            .map(|(instruction, _)| instruction)
+            .collect()
+    }
+
     pub(super) fn has_pane(&self, plugin: PluginId) -> bool {
         self.screen
             .tab_containing_pane(PaneId::Plugin(plugin))

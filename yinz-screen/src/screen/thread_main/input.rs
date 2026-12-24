@@ -718,9 +718,9 @@ pub(super) fn paste(
     match pane_id {
         None if screen.command_palette_handles_input(&None, &bytes, false, client_id) => {},
         Some(pane_id) => {
-            screen
-                .paste_to_pane_id(bytes, pane_id, Some(client_id), _completion)
-                .non_fatal();
+            let pasted = screen.paste_to_pane_id(bytes, pane_id, Some(client_id), _completion);
+            screen.render()?;
+            return pasted;
         },
         None => {
             active_tab_and_connected_client_id!(
@@ -743,20 +743,18 @@ pub(super) fn write_key_to_pane_id(
     bytes: Vec<u8>,
     is_kitty: bool,
     pane_id: PaneId,
-    _completion: Option<NotificationEnd>,
+    completion: Option<NotificationEnd>,
 ) -> Result<()> {
-    screen
-        .write_to_pane_id(
-            &key_with_modifier,
-            bytes,
-            is_kitty,
-            pane_id,
-            None,
-            _completion,
-        )
-        .non_fatal();
+    let written = screen.write_to_pane_id(
+        &key_with_modifier,
+        bytes,
+        is_kitty,
+        pane_id,
+        None,
+        completion,
+    );
     screen.render()?;
-    Ok(())
+    written.map(|_| ())
 }
 
 pub(super) fn copy_text_to_clipboard(

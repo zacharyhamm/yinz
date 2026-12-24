@@ -1762,7 +1762,7 @@ impl Screen {
         raw_input_bytes_are_kitty: bool,
         pane_id: PaneId,
         client_id: Option<ClientId>,
-        completion_tx: Option<NotificationEnd>,
+        mut completion_tx: Option<NotificationEnd>,
     ) -> Result<bool> {
         match self.tab_containing_pane_mut(pane_id) {
             Some(tab) => tab.write_to_pane_id(
@@ -1773,7 +1773,10 @@ impl Screen {
                 client_id,
                 completion_tx,
             ),
-            None => Err(anyhow!("failed to find pane with id {pane_id:?}")),
+            None => {
+                Self::report_pane_not_found(pane_id, &mut completion_tx);
+                Ok(false)
+            },
         }
     }
 
@@ -1782,13 +1785,16 @@ impl Screen {
         bytes: Vec<u8>,
         pane_id: PaneId,
         client_id: Option<ClientId>,
-        completion_tx: Option<NotificationEnd>,
+        mut completion_tx: Option<NotificationEnd>,
     ) -> Result<()> {
         match self.tab_containing_pane_mut(pane_id) {
             Some(tab) => tab
                 .paste_to_pane_id(bytes, pane_id, client_id, completion_tx)
                 .map(|_| ()),
-            None => Err(anyhow!("failed to find pane with id {pane_id:?}")),
+            None => {
+                Self::report_pane_not_found(pane_id, &mut completion_tx);
+                Ok(())
+            },
         }
     }
 
@@ -3805,7 +3811,7 @@ impl Screen {
     pub fn rerun_command_pane_with_id(
         &mut self,
         terminal_pane_id: TerminalId,
-        completion_tx: Option<NotificationEnd>,
+        mut completion_tx: Option<NotificationEnd>,
     ) {
         let pane_id = PaneId::Terminal(terminal_pane_id);
         self.refresh_agent_events();
@@ -3817,10 +3823,7 @@ impl Screen {
         let accepted = match self.tab_containing_pane_mut(pane_id) {
             Some(tab) => tab.rerun_terminal_pane_with_id(terminal_pane_id, completion_tx),
             None => {
-                log::error!(
-                    "Failed to find terminal pane with id: {} to run",
-                    terminal_pane_id
-                );
+                Self::report_pane_not_found(pane_id, &mut completion_tx);
                 return;
             },
         };
@@ -4395,14 +4398,27 @@ impl Screen {
             Err(anyhow!(refused.join("; ")))
         }
     }
-    pub fn toggle_pane_borderless(&mut self, pane_id: PaneId) {
+    pub fn toggle_pane_borderless(
+        &mut self,
+        pane_id: PaneId,
+        completion_tx: &mut Option<NotificationEnd>,
+    ) {
         if let Some(tab) = self.tab_containing_pane_mut(pane_id) {
             tab.toggle_pane_borderless(&pane_id).non_fatal();
+        } else {
+            Self::report_pane_not_found(pane_id, completion_tx);
         }
     }
-    pub fn set_pane_borderless(&mut self, pane_id: PaneId, borderless: bool) {
+    pub fn set_pane_borderless(
+        &mut self,
+        pane_id: PaneId,
+        borderless: bool,
+        completion_tx: &mut Option<NotificationEnd>,
+    ) {
         if let Some(tab) = self.tab_containing_pane_mut(pane_id) {
             tab.set_pane_borderless(&pane_id, borderless).non_fatal();
+        } else {
+            Self::report_pane_not_found(pane_id, completion_tx);
         }
     }
     /// Record which machine a pane runs on. Usually this arrives once when a pane is created

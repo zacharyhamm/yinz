@@ -2300,6 +2300,7 @@ mod host_query;
 mod key_intercepts;
 mod layout_watcher;
 mod lent_slots;
+mod missing_targets;
 mod mouse;
 mod native_scene;
 mod native_update;

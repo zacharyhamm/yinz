@@ -807,7 +807,16 @@ pub(super) fn stack_panes(
     screen: &mut Screen,
     pane_ids_to_stack: Vec<PaneId>,
     client_id: ClientId,
+    mut completion_tx: Option<NotificationEnd>,
 ) -> Result<()> {
+    // Those that are there are stacked all the same, unless the first, which holds the stack, is
+    // the one missing.
+    if let Some(missing) = pane_ids_to_stack
+        .iter()
+        .find(|pane_id| screen.tab_containing_pane(**pane_id).is_none())
+    {
+        Screen::report_pane_not_found(*missing, &mut completion_tx);
+    }
     if let Some(last_pane_id) = screen.stack_panes(pane_ids_to_stack) {
         let _ = screen.focus_pane_with_id(last_pane_id, false, false, client_id);
         let _ = screen.render();

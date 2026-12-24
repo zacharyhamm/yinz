@@ -111,7 +111,8 @@ impl Screen {
     }
 
     /// Switches the client to the tab called `tab_name`, creating it first when `create` is set
-    /// and no tab has that name. A client that is not connected falls back to the first one.
+    /// and no tab has that name. A client that is not connected falls back to the first one. With
+    /// nobody attached there is no one to switch, but the tab is still created.
     pub(super) fn go_to_or_create_tab_by_name(
         &mut self,
         tab_name: String,
@@ -120,55 +121,58 @@ impl Screen {
         client_id: Option<ClientId>,
         mut completion_tx: Option<NotificationEnd>,
     ) -> Result<()> {
-        let swap_layouts = (
-            self.core.default_layout.swap_tiled_layouts.clone(),
-            self.core.default_layout.swap_floating_layouts.clone(),
-        );
+        let existing = self
+            .core
+            .tabs
+            .values()
+            .find(|tab| tab.name() == tab_name)
+            .map(|tab| tab.id());
+        if existing.is_none() && !create {
+            Self::fail_request(
+                format!("Tab with name {tab_name} not found"),
+                &mut completion_tx,
+            );
+            return Ok(());
+        }
+        let requester = client_id;
         let client_id = match client_id {
             None => None,
             Some(client_id) if self.core.active_tab_ids.contains_key(&client_id) => Some(client_id),
             Some(_) => self.core.active_tab_ids.keys().next().copied(),
         };
-        if let Some(client_id) = client_id
-            && let Ok(tab_exists) = self.go_to_tab_name(tab_name.clone(), client_id)
-        {
-            self.render()?;
-            if tab_exists {
-                // Tab already exists - find its ID and set in completion
-                if let Some(existing_tab) = self.core.tabs.values().find(|t| t.name() == tab_name)
-                    && let Some(c) = completion_tx.as_mut()
-                {
-                    c.set_affected_tab_id(existing_tab.id())
-                }
+        if let Some(tab_id) = existing {
+            if let Some(client_id) = client_id {
+                self.go_to_tab_name(tab_name, client_id)?;
+                self.render()?;
             }
-            if create && !tab_exists {
-                let tab_index = self.get_new_tab_id();
-                let should_change_focus_to_new_tab = true;
-                // The name was typed in the command that asked for the tab.
-                let user_named = !tab_name.is_empty();
-                self.new_tab(tab_index, swap_layouts, Some(tab_name), Some(client_id))?;
-                if let Some(tab) = self.core.tabs.get_mut(&tab_index) {
-                    tab.set_user_named(user_named);
-                }
-                self.core
-                    .bus
-                    .senders
-                    .send_to_plugin(PluginInstruction::NewTab(
-                        None,
-                        default_shell,
-                        None,
-                        None,
-                        tab_index,
-                        None,  // initial_panes
-                        false, // block_on_first_terminal
-                        should_change_focus_to_new_tab,
-                        client_id,
-                        completion_tx,
-                    ))?;
-                return Ok(()); // so we don't get to the completion signalling below
+            if (client_id.is_some() || create)
+                && let Some(c) = completion_tx.as_mut()
+            {
+                c.set_affected_tab_id(tab_id)
             }
+            return Ok(());
         }
-        Ok(())
+        let Some(client) = client_id.or(requester) else {
+            Self::fail_request(
+                format!("Cannot create tab {tab_name}: no client asked for it"),
+                &mut completion_tx,
+            );
+            return Ok(());
+        };
+        self.open_new_tab(
+            None,
+            default_shell,
+            None,
+            vec![],
+            Some(tab_name),
+            None,
+            None,
+            None,
+            false,
+            client_id.is_some(),
+            client,
+            completion_tx,
+        )
     }
 
     /// Creates an empty tab and asks the plugin thread to fill it: the layout lands later as
@@ -464,11 +468,7 @@ impl Screen {
         pane_id: PaneId,
         completion_tx: &mut Option<NotificationEnd>,
     ) {
-        log::error!("Pane with id {:?} not found", pane_id);
-        if let Some(completion_tx) = completion_tx.as_mut() {
-            completion_tx.set_exit_status(1);
-            completion_tx.set_error_message(format!("Pane with id {:?} not found", pane_id));
-        }
+        Self::fail_request(format!("Pane with id {pane_id:?} not found"), completion_tx);
     }
 
     /// The same, for a tab id that names no tab.

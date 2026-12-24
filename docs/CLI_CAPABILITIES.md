@@ -46,6 +46,12 @@ clipboard owners such as xclip to remain alive. Known spawn and transfer failure
 are omitted. OSC 52 copies are recorded after output submission; terminals do not
 acknowledge delivery. Persistence errors are logged without failing the copy.
 
+## Missing tabs and panes
+
+An action that names a tab or pane that does not exist prints an error and exits
+with a non-zero status. `go-to-tab-name NAME --create` creates the tab instead and
+prints its ID. With no client attached, it creates the tab without focusing it.
+
 ## Tab groups
 
 Create a group with a fresh tab and capture its stable ID:

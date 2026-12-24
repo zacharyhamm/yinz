@@ -413,8 +413,12 @@ pub(super) fn dispatch(
             client,
             mut completion,
         } => match tab {
-            TabTarget::Number(tab_index) => tabs::go_to_tab(state, screen, tab_index, client)?,
-            TabTarget::Id(tab_id) => tabs::go_to_tab_with_id(screen, tab_id, client)?,
+            TabTarget::Number(tab_index) => {
+                tabs::go_to_tab(state, screen, tab_index, client, &mut completion)?
+            },
+            TabTarget::Id(tab_id) => {
+                tabs::go_to_tab_with_id(screen, tab_id, client, &mut completion)?
+            },
             TabTarget::Focused(_) | TabTarget::Position(_) => {
                 Screen::refuse_target("GoToTab", tab.kind(), &mut completion)
             },
@@ -437,8 +441,12 @@ pub(super) fn dispatch(
             name,
             mut completion,
         } => match tab {
-            TabTarget::Number(tab_index) => tabs::rename_tab(screen, tab_index, name)?,
-            TabTarget::Id(tab_id) => tabs::rename_tab_with_id(screen, tab_id, name)?,
+            TabTarget::Number(tab_index) => {
+                tabs::rename_tab(screen, tab_index, name, &mut completion)?
+            },
+            TabTarget::Id(tab_id) => {
+                tabs::rename_tab_with_id(screen, tab_id, name, &mut completion)?
+            },
             TabTarget::Focused(_) | TabTarget::Position(_) => {
                 Screen::refuse_target("RenameTab", tab.kind(), &mut completion)
             },
@@ -2030,11 +2038,8 @@ pub(super) fn dispatch(
         ScreenInstruction::RunCommandInPane(terminal_pane_id, run_command, keep_scrollback) => {
             panes::run_command_in_pane(screen, terminal_pane_id, run_command, keep_scrollback)?
         },
-        ScreenInstruction::WriteToPaneId(bytes, pane_id, _completion) => {
-            screen
-                .write_to_pane_id(&None, bytes, false, pane_id, None, _completion)
-                .non_fatal();
-            screen.render()?;
+        ScreenInstruction::WriteToPaneId(bytes, pane_id, completion) => {
+            input::write_key_to_pane_id(screen, None, bytes, false, pane_id, completion)?
         },
         ScreenInstruction::Paste(bytes, pane_id, client_id, _completion) => {
             input::paste(screen, bytes, pane_id, client_id, _completion)?
@@ -2148,9 +2153,11 @@ pub(super) fn dispatch(
         ScreenInstruction::ConfirmQuit(client_id, completion) => {
             screen.confirm_quit(client_id, false, completion)?;
         },
-        ScreenInstruction::SetPaneColor(pane_id, fg, bg, _completion) => {
+        ScreenInstruction::SetPaneColor(pane_id, fg, bg, mut completion) => {
             if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
                 tab.set_pane_color(pane_id, fg, bg).non_fatal();
+            } else {
+                Screen::report_pane_not_found(pane_id, &mut completion);
             }
             screen.render()?;
         },
@@ -2190,8 +2197,8 @@ pub(super) fn dispatch(
         ScreenInstruction::SetFloatingPanePinned(pane_id, should_be_pinned) => {
             screen.set_floating_pane_pinned(pane_id, should_be_pinned);
         },
-        ScreenInstruction::StackPanes(pane_ids_to_stack, client_id, _completion_tx) => {
-            panes::stack_panes(screen, pane_ids_to_stack, client_id)?
+        ScreenInstruction::StackPanes(pane_ids_to_stack, client_id, completion_tx) => {
+            panes::stack_panes(screen, pane_ids_to_stack, client_id, completion_tx)?
         },
         ScreenInstruction::ArrangePanes(tree, completion_tx) => {
             screen.arrange_panes(&tree, completion_tx).non_fatal()
@@ -2265,12 +2272,12 @@ pub(super) fn dispatch(
             pane_ids_and_coordinates,
             override_user_placement,
         )?,
-        ScreenInstruction::TogglePaneBorderless(pane_id, _completion_tx) => {
-            screen.toggle_pane_borderless(pane_id);
+        ScreenInstruction::TogglePaneBorderless(pane_id, mut completion_tx) => {
+            screen.toggle_pane_borderless(pane_id, &mut completion_tx);
             let _ = screen.render();
         },
-        ScreenInstruction::SetPaneBorderless(pane_id, borderless, _completion_tx) => {
-            screen.set_pane_borderless(pane_id, borderless);
+        ScreenInstruction::SetPaneBorderless(pane_id, borderless, mut completion_tx) => {
+            screen.set_pane_borderless(pane_id, borderless, &mut completion_tx);
             let _ = screen.render();
         },
         ScreenInstruction::GroupAndUngroupPanes(

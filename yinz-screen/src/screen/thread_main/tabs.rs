@@ -134,7 +134,16 @@ pub(super) fn go_to_tab(
     screen: &mut Screen,
     tab_index: TabNumber,
     client_id: Option<ClientId>,
+    completion: &mut Option<NotificationEnd>,
 ) -> Result<()> {
+    // A tab whose layout is still loading has its position already, so this one is not coming.
+    if screen
+        .get_tab_id_at_position(tab_index.position())
+        .is_none()
+    {
+        Screen::fail_request(format!("Tab number {tab_index} not found"), completion);
+        return Ok(());
+    }
     let client_id_to_switch = match client_id {
         None => None,
         Some(client_id) if screen.core.active_tab_ids.contains_key(&client_id) => Some(client_id),
@@ -282,6 +291,7 @@ pub(super) fn rename_tab(
     screen: &mut Screen,
     tab_index: TabNumber,
     new_name: Vec<u8>,
+    completion: &mut Option<NotificationEnd>,
 ) -> Result<()> {
     // tab_index here is 1-based user input representing display position
     let tab_position = tab_index.position();
@@ -291,7 +301,7 @@ pub(super) fn rename_tab(
             tab.rename_by_user(String::from_utf8_lossy(&new_name).to_string());
         },
         None => {
-            log::error!("Failed to find tab at position: {}", tab_position);
+            Screen::fail_request(format!("Tab number {tab_index} not found"), completion);
         },
     }
     screen.log_and_report_session_state()?;
@@ -302,7 +312,12 @@ pub(super) fn go_to_tab_with_id(
     screen: &mut Screen,
     tab_id: TabId,
     client_id: Option<ClientId>,
+    completion: &mut Option<NotificationEnd>,
 ) -> Result<()> {
+    let Some(tab_position) = screen.get_tab_position_by_id(tab_id) else {
+        Screen::report_tab_not_found(tab_id, completion);
+        return Ok(());
+    };
     let client_id_to_switch = client_id
         .and_then(|cid| {
             if screen.core.active_tab_ids.contains_key(&cid) {
@@ -314,21 +329,16 @@ pub(super) fn go_to_tab_with_id(
         .or_else(|| screen.core.active_tab_ids.keys().next().copied());
 
     if let Some(client_id) = client_id_to_switch {
-        // Get the position from the ID
-        if let Some(tab_position) = screen.get_tab_position_by_id(tab_id) {
-            // Navigation uses a 0-based display position.
-            screen.navigate_to_tab(tab_position, None, true, client_id)?;
-            screen.render()?;
+        // Navigation uses a 0-based display position.
+        screen.navigate_to_tab(tab_position, None, true, client_id)?;
+        screen.render()?;
 
-            screen
-                .core
-                .tab_history
-                .entry(client_id)
-                .or_default()
-                .push(tab_id);
-        } else {
-            log::error!("Tab with ID {} not found", tab_id);
-        }
+        screen
+            .core
+            .tab_history
+            .entry(client_id)
+            .or_default()
+            .push(tab_id);
     }
     Ok(())
 }
@@ -337,13 +347,14 @@ pub(super) fn rename_tab_with_id(
     screen: &mut Screen,
     tab_id: TabId,
     new_name: Vec<u8>,
+    completion: &mut Option<NotificationEnd>,
 ) -> Result<()> {
     // Use get_tab_by_id_mut() helper method
     if let Some(tab) = screen.get_tab_by_id_mut(tab_id) {
         tab.rename_by_user(String::from_utf8_lossy(&new_name).to_string());
         screen.log_and_report_session_state()?;
     } else {
-        log::error!("Failed to find tab with ID: {}", tab_id);
+        Screen::report_tab_not_found(tab_id, completion);
     }
     Ok(())
 }
@@ -384,7 +395,7 @@ pub(super) fn close_tab_with_id(
             .request_close_tab(tab_id, None, completion)
             .non_fatal();
     } else {
-        log::error!("Failed to find tab with ID: {}", tab_id);
+        Screen::report_tab_not_found(tab_id, completion);
     }
     Ok(())
 }
@@ -441,7 +452,7 @@ pub(super) fn close_tab_with_index(
             .request_close_tab(tab_id, None, completion)
             .non_fatal();
     } else {
-        log::error!("Failed to find tab at position: {}", tab_index);
+        Screen::fail_request(format!("Tab at position {tab_index} not found"), completion);
     }
     Ok(())
 }
@@ -563,11 +574,7 @@ pub(super) fn undo_rename_tab_with_tab_id(
             screen.log_and_report_session_state()?;
         }
     } else {
-        log::error!("Tab with id {} not found", tab_id);
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message(format!("Tab with id {} not found", tab_id));
-        }
+        Screen::report_tab_not_found(tab_id, &mut _completion_tx);
     }
     screen.render()?;
     Ok(())
@@ -581,11 +588,7 @@ pub(super) fn toggle_active_sync_tab_with_tab_id(
     if let Some(tab) = screen.core.tabs.get_mut(&tab_id) {
         tab.toggle_sync_panes_is_active();
     } else {
-        log::error!("Tab with id {} not found", tab_id);
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message(format!("Tab with id {} not found", tab_id));
-        }
+        Screen::report_tab_not_found(tab_id, &mut _completion_tx);
     }
     screen.log_and_report_session_state()?;
     screen.render()?;
@@ -604,11 +607,7 @@ pub(super) fn toggle_floating_panes_with_tab_id(
         tab.toggle_floating_panes(None, default_shell, completion_tx)
             .non_fatal();
     } else {
-        log::error!("Tab with id {} not found", tab_id);
-        if let Some(ref mut c) = completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message(format!("Tab with id {} not found", tab_id));
-        }
+        Screen::report_tab_not_found(tab_id, &mut completion_tx);
         drop(completion_tx);
     }
     screen.log_and_report_session_state()?;
