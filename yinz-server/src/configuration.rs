@@ -1,5 +1,6 @@
 //! Session configuration, live reconfiguration and persistence.
 use super::*;
+use std::borrow::Cow;
 use std::time::Instant;
 use yinz_config::config::{
     ConfigWatchDirs, DiskConfigChange, DiskConfigDelivery, DiskConfigObservation,
@@ -898,6 +899,49 @@ impl SessionConfiguration {
         self.forget_transient(client_id);
         Ok((Some(effective), changed))
     }
+
+    /// Put back what a plugin did not receive of the actions that it binds. An event leaves out
+    /// the swap layouts that JSON cannot carry, so a binding moved to another key would lose them.
+    /// Call this before the keys in `unbound` are cleared.
+    fn restore_received_actions(
+        &self,
+        client_id: &ClientId,
+        rebound: &mut [(InputMode, KeyWithModifier, Vec<Action>)],
+        unbound: &[(InputMode, KeyWithModifier)],
+    ) {
+        let live = self.with_plugin_defaults(self.get_client_configuration(client_id));
+        let slots = [&live.keybinds, &self.saved_config.keybinds]
+            .into_iter()
+            .flat_map(|keybinds| &keybinds.0)
+            .flat_map(|(mode, keys)| keys.iter().map(move |(key, actions)| (mode, key, actions)));
+        let mut incomplete: Vec<_> = slots
+            .flat_map(|(mode, key, actions)| actions.iter().map(move |action| (mode, key, action)))
+            .filter_map(|(mode, key, action)| match action.for_plugin_event() {
+                // `NoOp` stands for any action that JSON refuses, so it does not tell which.
+                Cow::Borrowed(_) | Cow::Owned(Action::NoOp) => None,
+                Cow::Owned(received) => {
+                    let received = serde_json::to_value(received).ok()?;
+                    let edited = unbound.iter().any(|slot| (&slot.0, &slot.1) == (mode, key))
+                        || rebound.iter().any(|slot| (&slot.0, &slot.1) == (mode, key));
+                    Some((edited, received, action.clone()))
+                },
+            })
+            .collect();
+        if incomplete.is_empty() {
+            return;
+        }
+        // Of bindings that look alike, the one that the request moves is the more likely source.
+        incomplete.sort_by_key(|(edited, ..)| !edited);
+        for action in rebound.iter_mut().flat_map(|(_, _, actions)| actions) {
+            let Ok(sent) = serde_json::to_value(&*action) else {
+                continue;
+            };
+            if let Some((_, _, source)) = incomplete.iter().find(|(_, form, _)| *form == sent) {
+                *action = source.clone();
+            }
+        }
+    }
+
     pub fn rebind_keys(
         &mut self,
         client_id: &ClientId,
@@ -2784,7 +2828,7 @@ fn complete_plugin_reconfiguration(
 /// [`configuration_target`] decides.
 pub(super) fn rebind_client_keys(
     client_id: ClientId,
-    keys_to_rebind: Vec<(InputMode, KeyWithModifier, Vec<Action>)>,
+    mut keys_to_rebind: Vec<(InputMode, KeyWithModifier, Vec<Action>)>,
     keys_to_unbind: Vec<(InputMode, KeyWithModifier)>,
     write_config_to_disk: bool,
     session_state: &Arc<RwLock<SessionState>>,
@@ -2799,6 +2843,13 @@ pub(super) fn rebind_client_keys(
     else {
         return Ok(());
     };
+    with_session(session_data, |session| {
+        session.session_configuration.restore_received_actions(
+            &target.client_id,
+            &mut keys_to_rebind,
+            &keys_to_unbind,
+        )
+    })?;
     if write_config_to_disk {
         return save_rebound_keys(target, keys_to_rebind, keys_to_unbind, session_data);
     }
@@ -3019,11 +3070,16 @@ impl SessionMetaData {
             return Err(reason.into());
         }
         let yinz_bus::server_instruction::GuardedRebind {
-            keys_to_rebind,
+            mut keys_to_rebind,
             keys_to_unbind,
             write_config_to_disk,
             ..
         } = rebind;
+        self.session_configuration.restore_received_actions(
+            &client_id,
+            &mut keys_to_rebind,
+            &keys_to_unbind,
+        );
         // Editor overrides and plugin defaults sit above the client's own bindings. One on an
         // edited slot would hide the edit or refill a cleared key.
         let mut edited: HashMap<(InputMode, KeyWithModifier), Option<Vec<Action>>> = keys_to_unbind

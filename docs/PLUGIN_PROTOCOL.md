@@ -1433,6 +1433,15 @@ form, such as one with a path that is not UTF-8, arrives as `"NoOp"`, and its ke
 stays bound. `yinz plugins keys` names that action. `RebindKeysGuarded` accepts
 the received form as `expected`.
 
+A received action whose swap layouts are null is not a full copy. When a
+`RebindKeys` or `RebindKeysGuarded` request binds an action that equals the
+received form of one that is still bound for the client or in the saved
+configuration, Yinz binds the full action. To move a binding, unbind the old key
+and rebind the new one in the same request. An action sent after its binding is
+gone stays without its swap layouts, and a tab that it opens uses the session's.
+Never bind or run a received `"NoOp"` in place of the action it stands for: it
+does nothing.
+
 In a `RunCommand`, `require_cwd: true` makes the launch fail when `cwd` is not an
 available directory. Without it, the command starts in the directory inherited from
 the session. It applies to one launch, and saved layouts drop it.

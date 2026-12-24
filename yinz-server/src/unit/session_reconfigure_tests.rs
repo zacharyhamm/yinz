@@ -9050,6 +9050,119 @@ plugin_runners { sibling "R"; }"#,
     }
 
     #[test]
+    fn moving_a_received_binding_to_another_key_keeps_its_swap_layouts() {
+        let slot = |chord| (InputMode::Normal, key(chord));
+        let sources = [
+            (
+                "Ctrl Alt o",
+                r#"NewTab { layout "compact"; }"#,
+                [false, true].as_slice(),
+            ),
+            (
+                "Ctrl Alt p",
+                r#"NewTab { name "x"; }"#,
+                [false, true].as_slice(),
+            ),
+            // Its file form names the layout, which a loaded action does not.
+            (
+                "Ctrl Alt u",
+                r#"OverrideLayout { layout "compact"; }"#,
+                [false].as_slice(),
+            ),
+        ];
+        for (chord, action, saves) in sources {
+            // Another binding that loads a layout, to be left alone.
+            let config = format!(
+                r#"keybinds {{ normal {{
+                    bind "{chord}" {{ {action}; }};
+                    bind "Ctrl Alt i" {{ NewTab {{ layout "strider"; }}; }};
+                }}; }}"#
+            );
+            let config = Config::from_kdl(&config, None).unwrap().keybinds;
+            let live = bound(&config, InputMode::Normal, chord).unwrap();
+            let other = bound(&config, InputMode::Normal, "Ctrl Alt i").unwrap();
+            // The form in which an event carries them.
+            let received: Vec<Action> = live
+                .iter()
+                .map(|action| {
+                    let wire = serde_json::to_value(action.for_plugin_event()).unwrap();
+                    serde_json::from_value(wire).unwrap()
+                })
+                .collect();
+            assert_ne!(received, live);
+            for &save in saves {
+                for guarded in [false, true] {
+                    let f = Fixture::new(&[CLIENT]);
+                    let bind = |chord, actions: &Vec<Action>| {
+                        let (mode, key) = slot(chord);
+                        (mode, key, actions.clone())
+                    };
+                    let bindings = vec![bind(chord, &live), bind("Ctrl Alt i", &other)];
+                    f.rebind(CLIENT, bindings, vec![], false).unwrap();
+                    f.drain();
+                    let edit = (vec![bind("Ctrl Alt y", &received)], vec![slot(chord)]);
+                    if guarded {
+                        let outcome = f.guarded(CLIENT, edit, save, f.expected(CLIENT));
+                        let expected = [RebindOutcome::Applied, RebindOutcome::Saved];
+                        assert_eq!(outcome, expected[usize::from(save)]);
+                    } else {
+                        f.rebind(CLIENT, edit.0, edit.1, save).unwrap();
+                    }
+                    let now = f.client_config(CLIENT).keybinds;
+                    let context = format!("{action}, save {save}, guarded {guarded}");
+                    assert_eq!(
+                        bound(&now, InputMode::Normal, "Ctrl Alt y").as_ref(),
+                        Some(&live),
+                        "{context}"
+                    );
+                    assert_eq!(bound(&now, InputMode::Normal, chord), None, "{context}");
+                    assert_eq!(
+                        bound(&now, InputMode::Normal, "Ctrl Alt i").as_ref(),
+                        Some(&other),
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_action_that_matches_no_binding_is_bound_as_sent() {
+        let config =
+            r#"keybinds { normal { bind "Ctrl Alt o" { NewTab { layout "compact"; }; }; }; }"#;
+        let config = Config::from_kdl(config, None).unwrap().keybinds;
+        let live = bound(&config, InputMode::Normal, "Ctrl Alt o").unwrap();
+        let f = Fixture::new(&[CLIENT]);
+        let bind = |chord, action| (InputMode::Normal, key(chord), vec![action]);
+        f.rebind(
+            CLIENT,
+            vec![bind("Ctrl Alt o", live[0].clone())],
+            vec![],
+            false,
+        )
+        .unwrap();
+        let mut renamed = live[0].for_plugin_event().into_owned();
+        let Action::NewTab { tab_name, .. } = &mut renamed else {
+            panic!("{renamed:?}")
+        };
+        *tab_name = Some("mine".into());
+        for sent in [renamed, Action::NoOp] {
+            f.rebind(
+                CLIENT,
+                vec![bind("Ctrl Alt y", sent.clone())],
+                vec![],
+                false,
+            )
+            .unwrap();
+            let now = f.client_config(CLIENT).keybinds;
+            assert_eq!(
+                bound(&now, InputMode::Normal, "Ctrl Alt y"),
+                Some(vec![sent])
+            );
+        }
+    }
+
+    #[test]
     fn guarded_rebind_refuses_a_masked_slot() {
         // A plugin default: refills a cleared key, and is hidden by the client's own binding.
         let f = Fixture::new(&[CLIENT]);
