@@ -14135,8 +14135,17 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         else {
             panic!("missing offer")
         };
-        assert_eq!(offer.features & caps::PANE_GRIDS != 0, expected);
-        assert_eq!(offer.features & caps::TALL_TABS != 0, expected);
+        // The whole offer: the yinz `native_terminal` test of a forwarded window pins the same
+        // features against a real session, so a new one belongs in both.
+        let mut whole = caps::Offer::reader(None);
+        if expected {
+            whole.features |= caps::PANE_GRIDS
+                | caps::COMPACT_TAB_BAR
+                | caps::PANE_TEXT_SCALES
+                | caps::PANE_TITLES
+                | caps::TALL_TABS;
+        }
+        assert_eq!(offer, whole);
         offer.features &= !caps::PANE_GRIDS;
         server
             .send_server_msg(ServerToClientMsg::NativeRenderResult(
