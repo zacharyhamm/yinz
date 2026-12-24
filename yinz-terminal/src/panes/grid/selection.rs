@@ -375,7 +375,7 @@ impl Grid {
     }
     pub fn last_index_in_line(&self, position: &Position) -> Option<usize> {
         let position_row = self.viewport.get(position.line.get() as usize)?;
-        Some(position_row.last_index_in_line())
+        Some(position_row.width())
     }
     pub fn word_around_position(&self, position: &Position) -> Option<(Position, Position)> {
         let position_row = self.viewport.get(position.line.get() as usize)?;
@@ -430,10 +430,8 @@ impl Grid {
         let position_row = self.viewport.get(position.line.get() as usize)?;
 
         let mut position_start = Position::new(position.line.get() as i32, 0);
-        let mut position_end = Position::new(
-            position.line.get() as i32,
-            (position_row.columns.len() + position_row.excess_width()) as u16,
-        );
+        let mut position_end =
+            Position::new(position.line.get() as i32, position_row.width() as u16);
 
         let mut found_canonical_row_start = position_row.is_canonical;
         while !found_canonical_row_start {
@@ -454,10 +452,8 @@ impl Grid {
                 if row_below.is_canonical {
                     found_canonical_row_end = true;
                 } else {
-                    position_end = Position::new(
-                        position_end.line.get() as i32 + 1,
-                        row_below.columns.len() as u16,
-                    );
+                    position_end =
+                        Position::new(position_end.line.get() as i32 + 1, row_below.width() as u16);
                 }
             } else {
                 break;

@@ -135,6 +135,33 @@ fn a_command_selected_in_a_pane_that_grew_at_the_top_is_copied_whole() {
 }
 
 #[test]
+fn a_triple_click_selects_a_wrapped_line_of_wide_characters_to_its_end() {
+    let line = "一二三四五六七八";
+    let content = format!("above\r\n{line}\r\nbelow");
+    let mut grid = create_grid_with_size_and_raw(5, 8, content.as_bytes());
+    for row in [1, 2] {
+        let (start, end) = grid
+            .canonical_line_around_position(&Position::new(row, 0))
+            .unwrap();
+        assert_eq!((start, end), (Position::new(1, 0), Position::new(2, 8)));
+        assert_eq!(grid.text_in_range(start, end).as_deref(), Some(line));
+        for _ in 0..3 {
+            grid.start_selection(&Position::new(row, 0));
+            grid.end_selection(&Position::new(row, 0));
+        }
+        assert_eq!(grid.get_selected_text().as_deref(), Some(line), "{row}");
+        grid.reset_selection();
+    }
+
+    // A drag after the third click adds whole rows.
+    for _ in 0..3 {
+        grid.start_selection(&Position::new(0, 0));
+    }
+    grid.update_selection(&Position::new(1, 3));
+    assert_eq!(grid.get_selected_text().unwrap(), "above\n一二三四");
+}
+
+#[test]
 fn a_drag_across_wrapped_scrollback_starts_on_the_row_it_was_started_on() {
     let (content, output) = command_with_a_wrapped_line();
     let mut grid = create_grid_with_size_and_raw(24, 80, content.as_bytes());

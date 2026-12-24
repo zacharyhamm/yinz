@@ -963,9 +963,6 @@ impl Row {
         self.osc133_markers.push(Osc133Marker { column, kind });
         self.osc133_markers.sort_by_key(|marker| marker.column);
     }
-    pub fn last_index_in_line(&self) -> usize {
-        self.columns.len()
-    }
     pub fn word_indices_around_character_index(
         &self,
         index: usize,
