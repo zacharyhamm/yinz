@@ -498,6 +498,11 @@ moves. So over SSH a bar with a session name in parentheses always has the mark.
 the path of a nested session, such as `(parent ▸ child)`: it is never left out for the mark, so a
 bar with one can lack the mark.
 
+Beside a [camera notch](native-terminal.md) and in tall tabs, the names have fixed columns, whatever
+the tabs. The mark can then move tabs behind an overflow arrow. It takes the place of the session name
+only where it does not fit after the host name. If neither has room, the host name is shortened and
+keeps the mark.
+
 A client or a session from an older build shows no mark.
 
 ## Local sessions from other builds

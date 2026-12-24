@@ -3394,9 +3394,10 @@ fn resize_hint_text_tracks_mouse_scroll_resize_updates() {
     tab.update_mouse_scroll_resize(true);
     let enabled_hints = tab.resolve_hint_text(client_id);
     assert!(!enabled_hints.is_empty());
-    assert!(enabled_hints
-        .values()
-        .all(|hint| hint.text.contains("MouseScroll")));
+    // The shortest version names only dragging.
+    assert!(enabled_hints.iter().all(|(columns, hint)| *columns
+        <= crate::ui::hint_text::COMPACT_HINT_COLUMNS
+        || hint.text.contains("MouseScroll")));
 }
 
 /// A modal is not resizable (`OverlayPanes::is_resizable`), so nothing may offer to resize it -
@@ -3484,16 +3485,18 @@ fn a_suspended_pane_says_how_to_resume_itself() {
     assert!(!hints.is_empty(), "a suspended pane must say something");
     assert!(
         hints
-            .values()
-            .all(|hint| hint.text.contains("SUSPENDED") && hint.text.contains("resume")),
-        "every width of the hint must name the state and the way out: {hints:?}"
+            .iter()
+            .all(|(columns, hint)| hint.text.contains("resume")
+                && (*columns <= crate::ui::hint_text::COMPACT_HINT_COLUMNS
+                    || hint.text.contains("SUSPENDED"))),
+        "every hint must name the way out, and all but the shortest the state: {hints:?}"
     );
 
     // ...and it goes away again once the process is running, rather than
     // sticking around over a pane that is perfectly usable.
     tab.set_pane_suspended(focused, false).unwrap();
     let hints = tab.resolve_hint_text(client_id);
-    assert!(hints.values().all(|hint| !hint.text.contains("SUSPENDED")));
+    assert!(hints.values().all(|hint| !hint.text.contains("resume")));
 }
 
 #[test]

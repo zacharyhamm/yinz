@@ -41,6 +41,10 @@ const MIN_TAB_WIDTH: usize = MIN_NAME_BUDGET + 2;
 /// character and an ellipsis.
 const SHORTEST_NAME: usize = 3;
 const GROUP_NAME_CAP: usize = 40;
+/// The columns kept beside a cutout for the name of a swap layout. Longer ones are shortened.
+const SWAP_NAME_COLUMNS: usize = "HORIZONTAL".len();
+/// The least columns kept there for whatever stands at the right end.
+const MIN_SLOT: usize = "[ SCROLL 2/20 ]".len();
 const HINT_SECONDS: f64 = 5.0;
 /// Emphasis levels a text component accepts.
 const TEXT_LEVELS: usize = 9;
@@ -150,10 +154,6 @@ struct Row {
     parts: Vec<Part>,
     len: usize,
     cols: usize,
-    /// Whether it shows the current hint.
-    hinted: bool,
-    /// The width of the names in front of its tiles beside a cutout.
-    names: usize,
     /// Whether it shows the SSH mark after the host name, which must be whole for that.
     marked: bool,
     /// The tabs or groups it shows with a tile of their own, out of `count`.
@@ -169,8 +169,6 @@ impl Row {
             parts: vec![],
             len: 0,
             cols: 0,
-            hinted: false,
-            names: 0,
             marked: false,
             visible: Visible {
                 tiles: 0..0,
@@ -179,11 +177,6 @@ impl Row {
             },
             count: strip.count,
         }
-    }
-
-    /// Whether it shows every tab or group.
-    fn whole(&self) -> bool {
-        self.visible.tiles.len() == self.count
     }
 
     fn has(&self, target: Target) -> bool {
@@ -464,32 +457,30 @@ impl Spaces {
 
 /// What stands at an end of a strip, beside its tiles and the plus button.
 enum End {
-    /// The names, or the hint or indicator, as far as they fit in the strip's own text rows. Over
-    /// several rows they can be `stacked` in two lines. If not, the session name is left out there,
-    /// and so is the indicator, even one of a single line: keys beside the layout are wider still.
-    Own {
-        stacked: bool,
-    },
-    /// This strip's lines of a block that the groups and the tabs share.
+    /// The names, or the hint or indicator, as far as they fit in the strip's own text rows.
+    Own,
+    /// This strip's lines of a block with a fixed width, which the groups and the tabs can share.
     Shared(Block),
     Nothing,
 }
 
 impl End {
     fn own(&self) -> bool {
-        matches!(self, Self::Own { .. })
-    }
-
-    fn stacked(&self) -> bool {
-        matches!(self, Self::Own { stacked: true })
+        matches!(self, Self::Own)
     }
 
     fn shared(&self) -> Option<&Block> {
         match self {
             Self::Shared(block) => Some(block),
-            Self::Own { .. } | Self::Nothing => None,
+            Self::Own | Self::Nothing => None,
         }
     }
+}
+
+/// The ends of all rows beside a cutout. Their widths do not depend on the tabs.
+struct FixedEnds {
+    names: Block,
+    status: Block,
 }
 
 struct Ends {
@@ -536,12 +527,8 @@ enum Status {
     /// The swap layout as it is without a scroll position and in the usual input mode. What is chosen
     /// with it does not change with those.
     Steady,
-    /// The widest swap layout in the displayed group, with the current keys.
-    Widest,
     /// The active tab's swap layout with the current keys: the indicator, but never a scroll position.
     Mode,
-    /// The current indicator.
-    Indicator,
     /// The current hint, or else the indicator.
     Hint,
 }
@@ -562,6 +549,10 @@ struct Strip<'a> {
     slack: usize,
     /// Draws a tile, given its index and the columns for each line of its name.
     tile: &'a dyn Fn(usize, usize) -> Tile,
+    /// Draws a flat tile with this many columns, given its index.
+    button: &'a dyn Fn(usize, usize) -> Tile,
+    /// The index of the tile that a tab at this position belongs to.
+    index_at: &'a dyn Fn(&TabPosition) -> Option<usize>,
     target: fn(usize) -> Target,
     plus: Target,
 }
@@ -1113,19 +1104,35 @@ impl TabBar {
         let mut frame = Frame::default();
         let gap = self.mode.top_cutout.and_then(|gap| gap.within(0, cols));
         let cutout_rows = gap.map_or(0, |gap| gap.rows.min(rows));
-        let layout = |heading, status| {
-            if group_row {
-                self.group_and_tab_rows(viewer, cutout_rows, cols, gap, heading, status)
+        let over_ssh = self.over_ssh.contains(viewer);
+        let fixed = gap.and_then(|gap| {
+            let ends = self.fixed_ends(gap, cols, cutout_rows.max(1), group_row, over_ssh)?;
+            Some(self.fixed_rows(
+                viewer,
+                group_row,
+                cutout_rows.max(1),
+                cols,
+                Some(gap),
+                &ends,
+            ))
+        });
+        let rows = fixed.unwrap_or_else(|| {
+            let layout = |heading, status| {
+                if group_row {
+                    self.group_and_tab_rows(viewer, cutout_rows, cols, gap, heading, status)
+                } else {
+                    let height = cutout_rows.max(1);
+                    self.only_tab_row(viewer, height, cols, gap, heading, status)
+                }
+            };
+            let heading = if over_ssh {
+                marked_heading(layout)
             } else {
-                self.only_tab_row(viewer, cutout_rows.max(1), cols, gap, heading, status)
-            }
-        };
-        let heading = if self.over_ssh.contains(viewer) {
-            marked_heading(layout)
-        } else {
-            Heading::LOCAL
-        };
-        for (index, row) in layout(heading, Status::Hint).into_iter().enumerate() {
+                Heading::LOCAL
+            };
+            layout(heading, Status::Hint)
+        });
+        for (index, row) in rows.into_iter().enumerate() {
             if index > 0 {
                 frame.output.push_str("\r\n");
             }
@@ -1134,8 +1141,236 @@ impl TabBar {
         frame
     }
 
-    /// Lays out the tabs without a group row. Over several text rows, first the swap layout and then
-    /// the session name are left out if that shows every tab.
+    /// What stands at both ends beside a cutout. Only the window, the names and the configured keys
+    /// decide it, never the tabs, so that the tabs always have the same columns on each side. Returns
+    /// nothing if the window is too narrow for that even without the ends.
+    ///
+    /// Each side keeps room for a tab and an overflow marker, and the right one for the button too. If
+    /// it is short, the right end shrinks to its least columns, which have no room for keys beside the
+    /// swap layout, and then goes. On the left the session name goes first. Then the
+    /// host name is shortened, and the SSH mark goes last.
+    fn fixed_ends(
+        &self,
+        gap: CutoutColumns,
+        cols: usize,
+        rows: usize,
+        group_row: bool,
+        over_ssh: bool,
+    ) -> Option<FixedEnds> {
+        let marker = room(&marker_label(usize::MAX, true));
+        let button = " + ".len();
+        let one_side = gap.hides_nothing();
+        // The columns that the names and the slot can take.
+        let (left, right) = if one_side {
+            let free = cols.checked_sub(MIN_TAB_WIDTH + 2 * marker + button)?;
+            (free, free)
+        } else {
+            (
+                gap.start.checked_sub(MIN_TAB_WIDTH + marker)?,
+                cols.checked_sub(gap.end + MIN_TAB_WIDTH + marker + button)?,
+            )
+        };
+        let heading = |mark, session| Heading { mark, session };
+        let mut headings = vec![];
+        if over_ssh {
+            headings.push(heading(Mark::AfterHost, true));
+            if self.has_breadcrumb() {
+                // It is a way back to the outer session, so it stays longer than the mark.
+                headings.push(Heading::LOCAL);
+            }
+            headings.push(heading(Mark::AfterHost, false));
+            headings.push(Heading::MARK_FOR_SESSION);
+        } else {
+            headings.push(Heading::LOCAL);
+        }
+        // A shortened host name, with the mark if there is one.
+        let short = |marked: bool| {
+            let mark = if marked { self.mark() } else { Line::default() };
+            let name = ellipsize(self.host_name(), left.saturating_sub(2 + mark.room()));
+            if matches!(name.as_str(), "" | "…") {
+                return None;
+            }
+            let mut line = self.host_label(&name);
+            let label = line.cols;
+            line.add(mark);
+            Some(self.host_lines(line, label, rows, group_row))
+        };
+        let names = headings
+            .into_iter()
+            .map(|heading| self.fixed_names(heading, rows, group_row))
+            .find(|names| names.room() <= left)
+            .or_else(|| short(true).filter(|_| over_ssh))
+            .or_else(|| {
+                Some(self.fixed_names(heading(Mark::None, false), rows, group_row))
+                    .filter(|names| names.room() <= left)
+            })
+            .or_else(|| short(false))
+            .unwrap_or_else(|| Block::new(vec![Line::default(); rows]));
+        let right = if one_side {
+            right - names.room()
+        } else {
+            right
+        };
+        let slot = [self.slot_width(rows), MIN_SLOT]
+            .into_iter()
+            .find(|slot| *slot <= right)
+            .unwrap_or(0);
+        let status = self.slot(slot, rows, group_row);
+        Some(FixedEnds { names, status })
+    }
+
+    /// Lays out the rows between these ends. If the cutout crosses the groups and the tabs, the ends
+    /// span both.
+    fn fixed_rows(
+        &self,
+        viewer: &Viewer,
+        group_row: bool,
+        height: usize,
+        cols: usize,
+        gap: Option<CutoutColumns>,
+        ends: &FixedEnds,
+    ) -> Vec<Row> {
+        let part = |rows: Range<usize>| Ends {
+            left: End::Shared(ends.names.part(rows.clone())),
+            heading: Heading::LOCAL,
+            right: End::Shared(ends.status.part(rows)),
+            status: Status::Steady,
+        };
+        if !group_row {
+            let ends = Ends {
+                left: End::Shared(ends.names.clone()),
+                right: End::Shared(ends.status.clone()),
+                ..part(0..0)
+            };
+            let row = self.tab_row(viewer, 0, height, cols, gap, ends);
+            return row.into_iter().collect();
+        }
+        let groups = self.group_row(viewer, cols, gap, part(0..1));
+        let tabs = if height > 1 {
+            self.tab_row(viewer, 1, height - 1, cols, gap, part(1..height))
+        } else {
+            let ends = Ends {
+                left: End::Nothing,
+                right: End::Nothing,
+                ..part(0..0)
+            };
+            self.tab_row(viewer, 1, 1, cols, None, ends)
+        };
+        groups.into_iter().chain(tabs).collect()
+    }
+
+    /// The names at the left end, in as many lines as there are text rows.
+    fn fixed_names(&self, heading: Heading, rows: usize, group_row: bool) -> Block {
+        if rows > 1
+            && let Some(names) = self.names(rows, heading)
+        {
+            return names;
+        }
+        let label = self.host_label(self.host_name()).cols;
+        let mut block = self.host_lines(self.host_line(heading), label, rows, group_row);
+        if rows == 1 && heading.session {
+            for (line, target) in self.session_label(heading) {
+                let start = block.lines[0].cols;
+                block.lines[0].add(line);
+                block.links.extend(target.map(|target| Link {
+                    row: 0,
+                    columns: start..block.lines[0].cols,
+                    target,
+                }));
+            }
+        }
+        block
+    }
+
+    /// The host's line alone, whose first `label` columns are its label. It is beside the groups if
+    /// there are any, and else in the middle.
+    fn host_lines(&self, line: Line, label: usize, rows: usize, group_row: bool) -> Block {
+        if !group_row {
+            return self.host_block(line, label, rows);
+        }
+        let blank = self.padding(line.cols);
+        let mut block = self.host_block(line, label, 1);
+        block.lines.resize(rows, blank);
+        block
+    }
+
+    fn has_breadcrumb(&self) -> bool {
+        let session = self.session_label(Heading::LOCAL);
+        session
+            .iter()
+            .any(|(_, target)| *target == Some(Target::HostSession))
+    }
+
+    /// The columns kept at the right end beside a cutout, whatever is shown there.
+    fn slot_width(&self, rows: usize) -> usize {
+        if self.hide_swap_layout {
+            return MIN_SLOT;
+        }
+        let layout = SWAP_NAME_COLUMNS + self.ribbon_padding();
+        let keys = self.steady_swap_keys();
+        let keys = if keys.is_empty() {
+            0
+        } else {
+            component_keys(&keys, 0, false).room()
+        };
+        let width = if rows > 1 {
+            layout.max(keys)
+        } else {
+            layout + keys
+        };
+        width.max(MIN_SLOT)
+    }
+
+    /// The hint, swap layout or scroll position at the right edge of this many columns. A single line
+    /// is beside the groups if there are any, and else in the middle.
+    fn slot(&self, width: usize, rows: usize, group_row: bool) -> Block {
+        let content = self.slot_content(width, rows);
+        let mut lines = content.map_or_else(|| vec![Line::default()], |content| content.lines);
+        if lines.len() < rows && group_row {
+            lines.resize(rows, Line::default());
+        }
+        let lines = lines.into_iter().map(|line| {
+            let mut padded = self.padding(width.saturating_sub(line.cols));
+            padded.add(line);
+            padded
+        });
+        Block::new(lines.collect())
+    }
+
+    /// The first of the hint, the swap layout with its keys, that without them and the scroll position
+    /// that fits.
+    fn slot_content(&self, width: usize, rows: usize) -> Option<Block> {
+        if let Some(hint) = self.hint(width, true).filter(|hint| hint.room() <= width) {
+            return Some(hint.into());
+        }
+        if let Some(name) = self.swap_layout_name(&self.tabs[self.active], self.scroll.is_some()) {
+            let keys = self.swap_keys(self.mode.mode);
+            return [keys.as_slice(), &[]].into_iter().find_map(|keys| {
+                let beside = if rows > 1 || keys.is_empty() {
+                    0
+                } else {
+                    component_keys(keys, 0, false).room()
+                };
+                let budget = width.checked_sub(self.ribbon_padding() + beside)?;
+                if budget < room(&name).min(SWAP_NAME_COLUMNS) {
+                    return None;
+                }
+                Some(self.swap_indicator(&ellipsize(&name, budget), keys, rows))
+                    .filter(|block| block.room() <= width)
+            });
+        }
+        let (position, length) = self.scroll?;
+        [
+            format!("[ SCROLL {position}/{length} ]"),
+            format!("[ {position}/{length} ]"),
+            format!("{position}/{length}"),
+        ]
+        .into_iter()
+        .find(|text| text.len() <= width)
+        .map(|text| self.scroll_label(&text))
+    }
+
+    /// Lays out the tabs without a group row.
     fn only_tab_row(
         &self,
         viewer: &Viewer,
@@ -1145,69 +1380,17 @@ impl TabBar {
         heading: Heading,
         status: Status,
     ) -> Vec<Row> {
-        let layout = |(names, swap), status| {
-            let ends = Ends {
-                left: End::Own { stacked: names },
-                heading,
-                right: End::Own { stacked: swap },
-                status,
-            };
-            Some(vec![self.tab_row(viewer, 0, height, cols, gap, ends)?])
+        let ends = Ends {
+            left: End::Own,
+            heading,
+            right: End::Own,
+            status,
         };
-        // A swap layout without keys can give way even though it has only one line.
-        let names = height > 1 && heading.session && !self.session_label(heading).is_empty();
-        let swap = height > 1 && self.widest_swap_layout_name().is_some();
-        let stacked = [(true, true), (true, false), (false, true), (false, false)]
-            .into_iter()
-            .filter(|stacked| (stacked.0 || names) && (stacked.1 || swap));
-        // The current hint does not change which ends these are, so that it does not move the names, or
-        // the tabs across the cutout, and back.
-        let without_hint = match status {
-            Status::Hint => Status::Indicator,
-            status => status,
-        };
-        self.most_whole(cols, stacked, |ends| layout(ends, without_hint))
-            .and_then(|(ends, rows)| match self.hint {
-                Some(_) if status == Status::Hint => layout(ends, status),
-                _ => Some(rows),
-            })
-            .unwrap_or_default()
+        let row = self.tab_row(viewer, 0, height, cols, gap, ends);
+        row.into_iter().collect()
     }
 
-    /// Lays out the rows with the first of these ends that shows every tab and group, or else every
-    /// tab, or else the first that fits. Returns those ends too.
-    fn most_whole<T: Copy>(
-        &self,
-        cols: usize,
-        ends: impl IntoIterator<Item = T>,
-        layout: impl Fn(T) -> Option<Vec<Row>>,
-    ) -> Option<(T, Vec<Row>)> {
-        let mut best: Option<(usize, T, Vec<Row>)> = None;
-        for ends in ends {
-            let Some(rows) = layout(ends) else {
-                continue;
-            };
-            // The tabs are in the last row.
-            let whole = rows.iter().rev().take_while(|row| row.whole()).count();
-            // With this many tabs some are always hidden.
-            let last = whole == rows.len() || self.tabs.len() > cols;
-            if best.as_ref().is_none_or(|(most, ..)| whole > *most) {
-                best = Some((whole, ends, rows));
-            }
-            if last {
-                break;
-            }
-        }
-        best.map(|(_, ends, rows)| (ends, rows))
-    }
-
-    /// Lays out the groups and the tabs under them. If a cutout crosses both, the names and the swap
-    /// layout with its keys take the ends of both. The swap layout gives way first, and then the
-    /// names, if one of the two rows is too short or if that shows every tab. What gives way goes on
-    /// one line beside the groups.
-    ///
-    /// A hint, the scroll position or a layout without keys has one line, which is beside the groups.
-    /// The tabs still leave the swap layout's columns free then, so that they do not move.
+    /// Lays out the groups, with the names and the status beside them, and the tabs under them.
     fn group_and_tab_rows(
         &self,
         viewer: &Viewer,
@@ -1220,83 +1403,16 @@ impl TabBar {
         // The groups take the first of the cutout's rows, and the tabs the others.
         let height = cutout_rows.saturating_sub(1);
         let tab_gap = gap.filter(|_| height > 0);
-        let ends = |rows: Range<usize>, names: Option<&Block>, swap: Option<&Block>, status| {
-            let end = |shared: Option<&Block>| match shared {
-                Some(block) => End::Shared(block.part(rows.clone())),
-                None if rows.start == 0 => End::Own { stacked: false },
-                None => End::Nothing,
-            };
-            Ends {
-                left: end(names),
-                heading,
-                right: end(swap),
-                status,
-            }
+        let ends = |end: fn() -> End| Ends {
+            left: end(),
+            heading,
+            right: end(),
+            status,
         };
-        let groups = |names: Option<&Block>, swap: Option<&Block>, status| {
-            self.group_row(cols, gap, ends(0..1, names, swap, status))
-        };
-        let tabs = |names: Option<&Block>, swap: Option<&Block>| {
-            let ends = ends(1..cutout_rows, names, swap, Status::Steady);
-            self.tab_row(viewer, 1, height.max(1), cols, tab_gap, ends)
-        };
-        if height == 0 {
-            let rows = [groups(None, None, status), tabs(None, None)];
-            return rows.into_iter().flatten().collect();
-        }
-
-        let shared = |status| {
-            let block = self.indicator(cutout_rows, status);
-            block.filter(|block| block.lines.len() > 1)
-        };
-        let names = self.names(cutout_rows, heading);
-        let names = names.as_ref();
-        let steady = shared(Status::Steady);
-        // Without a session name, the host name is beside the groups only. The swap layout also gives
-        // way if that leaves more of the host name.
-        let keeps_host = |rows: &[Row]| {
-            let shown = rows.first().map_or(0, |groups| groups.names);
-            names.is_some()
-                || shown >= self.host_line(heading).len
-                || groups(None, None, Status::Steady).is_none_or(|without| shown >= without.names)
-        };
-        let choices = [
-            steady.as_ref().map(|swap| (names, Some(swap))),
-            Some((names, None)),
-            names.and(Some((None, None))),
-        ];
-        let best = self.most_whole(cols, choices.into_iter().flatten(), |(names, swap)| {
-            let rows = vec![groups(names, swap, Status::Steady)?, tabs(names, swap)?];
-            (swap.is_none() || keeps_host(&rows)).then_some(rows)
-        });
-        let Some(((names, reserved), rows)) = best else {
-            return vec![];
-        };
-        if status == Status::Steady {
-            return rows;
-        }
-        let with_status = || {
-            let one_line = groups(names, None, status)?;
-            let Some(reserved) = reserved else {
-                return Some(vec![one_line, tabs(names, None)?]);
-            };
-            // In another input mode the keys can be wider. They are on one line then too.
-            let swap = shared(status)
-                .filter(|swap| !one_line.hinted && swap.room() <= reserved.room())
-                .map(|swap| {
-                    let lines = swap.lines.into_iter();
-                    let widen = |line| center(line, reserved.cols(), self.background());
-                    Block::new(lines.map(widen).collect())
-                });
-            Some(match &swap {
-                Some(swap) => vec![groups(names, Some(swap), status)?, tabs(names, Some(swap))?],
-                None => {
-                    let blank = Block::new(vec![self.padding(reserved.room()); cutout_rows]);
-                    vec![one_line, tabs(names, Some(&blank))?]
-                },
-            })
-        };
-        with_status().unwrap_or(rows)
+        let groups = self.group_row(viewer, cols, gap, ends(|| End::Own));
+        let tabs = ends(|| End::Nothing);
+        let tabs = self.tab_row(viewer, 1, height.max(1), cols, tab_gap, tabs);
+        groups.into_iter().chain(tabs).collect()
     }
 
     fn draw(&self, frame: &mut Frame, row: Row) {
@@ -1347,7 +1463,13 @@ impl TabBar {
         paint(&" ".repeat(count), Some(background), background, "")
     }
 
-    fn group_row(&self, cols: usize, gap: Option<CutoutColumns>, ends: Ends) -> Option<Row> {
+    fn group_row(
+        &self,
+        viewer: &Viewer,
+        cols: usize,
+        gap: Option<CutoutColumns>,
+        ends: Ends,
+    ) -> Option<Row> {
         let flat = gap.is_some();
         let strip = Strip {
             row: 0,
@@ -1364,10 +1486,21 @@ impl TabBar {
             name_cap: GROUP_NAME_CAP,
             slack: 2 * self.edge_width(flat) + 3,
             tile: &|index, budget| self.group_tile(index, &self.groups[index], budget, flat),
+            button: &|index, cols| {
+                self.group_tile(index, &self.groups[index], cols.saturating_sub(2), true)
+            },
+            index_at: &|position| {
+                let index = self
+                    .all_tabs
+                    .binary_search_by_key(position, |tab| tab.position)
+                    .ok()?;
+                let id = group(&self.all_tabs[index]).id;
+                self.groups.iter().position(|group| group.id == id)
+            },
             target: Target::Group,
             plus: Target::NewGroup,
         };
-        self.row(&strip, cols, gap)
+        self.row(viewer, &strip, cols, gap)
     }
 
     fn tab_row(
@@ -1392,21 +1525,17 @@ impl TabBar {
             tile: &|tab, budget| {
                 self.tab_tile(tab, TabWidth::NameBudget(budget), height, flat, index > 0)
             },
+            button: &|tab, cols| self.tab_tile(tab, TabWidth::Button(cols), height, true, false),
+            // Positions outside the current group have no match.
+            index_at: &|position| {
+                self.tabs
+                    .binary_search_by_key(position, |tab| tab.position)
+                    .ok()
+            },
             target: Target::Tab,
             plus: Target::NewTab,
         };
-        if let Some(gap) = gap {
-            let row = self.notch_tabs(viewer, &strip, cols, gap);
-            // Try moving the shared ends to the group row before using the compact layout.
-            if row.is_some()
-                || strip.ends.left.shared().is_some()
-                || strip.ends.right.shared().is_some()
-            {
-                return row;
-            }
-        }
-        // Keep the compact layout when the controls and minimum tab widths cannot fit.
-        self.row(&strip, cols, gap)
+        self.row(viewer, &strip, cols, gap)
     }
 
     /// Each tab has its own bar instance. Replay this group's focus history so even a newly
@@ -1437,13 +1566,8 @@ impl TabBar {
         if shown.0.end == strip.count {
             return Some(shown);
         }
-        // TabUpdate is in position order. Positions outside the current group have no match.
         let history = self.focus_history.get(viewer).into_iter().flatten();
-        let order = history.filter_map(|(_, position)| {
-            self.tabs
-                .binary_search_by_key(position, |tab| tab.position)
-                .ok()
-        });
+        let order = history.filter_map(|(_, position)| (strip.index_at)(position));
         for index in order.chain([strip.active]) {
             if index < shown.0.start {
                 shown = from(index)?;
@@ -1458,84 +1582,27 @@ impl TabBar {
         Some(shown)
     }
 
-    /// Reserve the ends and markers before measuring any titles.
-    fn notch_tabs(
+    /// Lays the tabs or groups out between fixed ends. Reserves the markers before measuring any titles.
+    fn fixed_row(
         &self,
         viewer: &Viewer,
         strip: &Strip,
         cols: usize,
         gap: CutoutColumns,
+        names: &Block,
+        status: &Block,
     ) -> Option<Row> {
         let mut row = Row::new(strip);
-        let one_side = gap.hides_nothing();
-        let button = self.button(strip, strip.count).cols();
-        let limit = if one_side {
-            cols.checked_sub(button)?
-        } else {
-            gap.start
-        };
-        if let Some(names) = strip.ends.left.shared() {
-            row.push(names.clone(), None);
-            row.marked = strip.ends.heading.mark == Mark::AfterHost;
-        } else if strip.ends.left.own() {
-            if self.host_line(strip.ends.heading).room() + MIN_TAB_WIDTH > limit {
-                return None;
-            }
-            let names = (strip.height > 1 && strip.ends.left.stacked())
-                .then(|| self.names(strip.height, strip.ends.heading))
-                .flatten();
-            self.prefix(&mut row, limit, strip.ends.heading, names.as_ref(), &|_| {
-                MIN_TAB_WIDTH
-            });
-        }
-        row.names = row.len;
-        if limit.checked_sub(row.cols)? < MIN_TAB_WIDTH {
-            return None;
-        }
-        let (left, start) = if one_side {
+        row.push(names.clone(), None);
+        let (left, start) = if gap.hides_nothing() {
             (0, row.cols)
         } else {
-            (gap.start - row.cols, gap.end)
+            (gap.start.checked_sub(row.cols)?, gap.end)
         };
-        let right = cols.checked_sub(start + button)?;
+        let button = self.button(strip, strip.count).cols();
+        let right = cols.checked_sub(start + button + status.cols())?;
         let spaces = Spaces { left, right };
-        // Whether a tab needs some of the right side.
-        let tab_on_right = one_side || strip.count > 1;
-        let (mut status, reserved) = if strip.ends.right.own() {
-            let budget = if tab_on_right {
-                right.saturating_sub(MIN_TAB_WIDTH)
-            } else {
-                right
-            };
-            let hint = (strip.ends.status == Status::Hint)
-                .then(|| self.hint(budget, true))
-                .flatten()
-                .filter(|hint| hint.room() <= budget);
-            row.hinted = hint.is_some();
-            if let Some(hint) = hint {
-                (Some(Block::from(hint)), 0)
-            } else if strip.height == 1 || strip.ends.right.stacked() {
-                self.notch_indicator(strip.height, spaces, strip.ends.status)
-            } else {
-                (None, 0)
-            }
-        } else {
-            (strip.ends.right.shared().cloned(), 0)
-        };
-        let width = reserved.max(status.as_ref().map_or(0, Block::cols));
-        let mut spaces = spaces.reserve(true, width)?;
-        if strip.ends.right.shared().is_some() && tab_on_right && spaces.right < MIN_TAB_WIDTH {
-            return None;
-        }
-        let (range, free) = self.notch_range(viewer, strip, spaces).or_else(|| {
-            // Overflow controls take priority over an optional indicator.
-            if reserved == 0 {
-                return None;
-            }
-            status = None;
-            spaces.right = right;
-            self.notch_range(viewer, strip, spaces)
-        })?;
+        let (range, free) = self.notch_range(viewer, strip, spaces)?;
         row.visible = Visible {
             tiles: range.clone(),
             left_marker: range.start > 0,
@@ -1544,7 +1611,7 @@ impl TabBar {
         let middle = range.start + free.tabs_on_left(range.len());
         if range.start > 0 {
             let marker = self.marker(range.start, true, strip, range.start - 1);
-            row.target(marker.block(), Target::Tab(range.start - 1));
+            row.target(marker.block(), (strip.target)(range.start - 1));
         }
         for (indices, width) in [
             (range.start..middle, free.left),
@@ -1553,16 +1620,15 @@ impl TabBar {
             let count = indices.len();
             for (offset, index) in indices.enumerate() {
                 let cols = width / count + usize::from(offset < width % count);
-                let mut tile =
-                    self.tab_tile(index, TabWidth::Button(cols), strip.height, true, false);
+                let mut tile = (strip.button)(index, cols);
                 tile.width = cols;
-                row.target(tile.block(), Target::Tab(index));
+                row.target(tile.block(), (strip.target)(index));
             }
             row.cols = row.cols.max(gap.end);
         }
         if range.end < strip.count {
             let marker = self.marker(strip.count - range.end, false, strip, range.end);
-            row.target(marker.block(), Target::Tab(range.end));
+            row.target(marker.block(), (strip.target)(range.end));
         }
         let place = range.end + usize::from(range.end < strip.count);
         row.place(
@@ -1570,15 +1636,23 @@ impl TabBar {
             Some(strip.plus),
             start + spaces.right,
         );
-        if let Some(status) = status {
-            let start = cols - status.cols();
-            row.place(status, None, start);
-        }
+        row.place(status.clone(), None, cols - status.cols());
         Some(row)
     }
 
-    /// Lays a strip out, or returns nothing if its shared ends leave it too little room.
-    fn row(&self, strip: &Strip, cols: usize, gap: Option<CutoutColumns>) -> Option<Row> {
+    /// Lays a strip out, or returns nothing if the cutout leaves it no room.
+    fn row(
+        &self,
+        viewer: &Viewer,
+        strip: &Strip,
+        cols: usize,
+        gap: Option<CutoutColumns>,
+    ) -> Option<Row> {
+        if let (Some(gap), Some(names), Some(status)) =
+            (gap, strip.ends.left.shared(), strip.ends.right.shared())
+        {
+            return self.fixed_row(viewer, strip, cols, gap, names, status);
+        }
         let sides = self.sides(strip, &|index| (strip.tile)(index, strip.name_cap).room());
         if let Some(gap) = gap {
             return self.split_row(strip, &sides, cols, gap);
@@ -1609,8 +1683,7 @@ impl TabBar {
     }
 
     /// Lays a row out around a cutout. The controls stay at the right edge, and the tabs on each
-    /// side widen to fill it. Shared ends must leave room for the active tile, a marker on each side
-    /// of it and the button.
+    /// side widen to fill it. This is for windows too narrow for fixed ends.
     fn split_row(
         &self,
         strip: &Strip,
@@ -1618,14 +1691,10 @@ impl TabBar {
         cols: usize,
         gap: CutoutColumns,
     ) -> Option<Row> {
-        let edge = cols;
-        let (shared_left, shared_right) = (strip.ends.left.shared(), strip.ends.right.shared());
-        let cols = cols
-            .checked_sub(shared_right.map_or(0, Block::room))
-            .filter(|cols| *cols >= gap.end)?;
+        let right_columns = cols.checked_sub(gap.end)?;
         let whole = Spaces {
             left: gap.start,
-            right: cols - gap.end,
+            right: right_columns,
         };
         let active_tile = |budget| (strip.tile)(strip.active, budget);
         // Over several rows, a name above its flags can take less room than a shorter one beside
@@ -1661,72 +1730,53 @@ impl TabBar {
         let usual = active_tile(MIN_NAME_BUDGET).room();
         // Two lines of names go past the cutout only where the host name does so by itself.
         let names = Some(strip.height)
-            .filter(|height| strip.ends.left.stacked() && *height > 1)
+            .filter(|height| strip.ends.left.own() && *height > 1)
             .and_then(|height| self.names(height, strip.ends.heading))
             .filter(|names| {
                 names.cols() <= gap.start || self.host_line(strip.ends.heading).cols > gap.start
             });
-        let beside_own_names = || {
-            [
-                (both, usual, true),
-                (whole.widest(), usual, true),
-                (both, usual, false),
-                (whole.widest(), usual, false),
-                (both, shortest, false),
-                (whole.widest(), shortest, false),
-            ]
-            .into_iter()
-            // The session name goes before the host name gets any shorter.
-            .flat_map(|limits| [(limits, true), (limits, false)])
-            .find_map(|((limit, active, with_button), session)| {
-                let mut row = Row::new(strip);
-                if strip.ends.left.own() {
-                    let limit = limit.saturating_sub(marker.width);
-                    let heading = Heading {
-                        session: session && strip.ends.heading.session,
-                        ..strip.ends.heading
-                    };
-                    self.prefix(&mut row, limit, heading, names.as_ref(), &|budget| {
-                        active_tile(budget).room()
-                    });
-                }
-                row.flow(gap);
-                let spaces = Spaces {
-                    left: gap.start.saturating_sub(row.cols),
-                    right: cols.checked_sub(row.cols.max(gap.end))?,
-                };
-                let (available, beside) = if with_button && row.cols > gap.start {
-                    (spaces.reserve(on_right, button_room)?, None)
-                } else {
-                    (spaces, Some(marker))
-                };
-                let fits = available.hold(&sides.around(active, beside))
-                    || spare_with_all(available).is_some();
-                fits.then_some((row, spaces))
-            })
-            .unwrap_or_else(|| (Row::new(strip), whole))
-        };
-        let (mut row, spaces) = if let Some(names) = shared_left {
+        let (mut row, spaces) = [
+            (both, usual, true),
+            (whole.widest(), usual, true),
+            (both, usual, false),
+            (whole.widest(), usual, false),
+            (both, shortest, false),
+            (whole.widest(), shortest, false),
+        ]
+        .into_iter()
+        // The session name goes before the host name gets any shorter.
+        .flat_map(|limits| [(limits, true), (limits, false)])
+        .find_map(|((limit, active, with_button), session)| {
             let mut row = Row::new(strip);
-            row.push(names.clone(), None);
-            row.marked = strip.ends.heading.mark == Mark::AfterHost;
-            (row, whole.reserve(gap.hides_nothing(), names.room())?)
-        } else {
-            beside_own_names()
-        };
-        if shared_left.or(shared_right).is_some() {
-            let available = spaces.reserve(on_right, button_room)?;
-            let fits =
-                available.hold(&sides.around(usual, None)) || spare_with_all(available).is_some();
-            if !fits || (shared_right.is_some() && !on_right) {
-                return None;
+            if strip.ends.left.own() {
+                let limit = limit.saturating_sub(marker.width);
+                let heading = Heading {
+                    session: session && strip.ends.heading.session,
+                    ..strip.ends.heading
+                };
+                self.prefix(&mut row, limit, heading, names.as_ref(), &|budget| {
+                    active_tile(budget).room()
+                });
             }
-        }
-        row.names = row.len;
+            row.flow(gap);
+            let spaces = Spaces {
+                left: gap.start.saturating_sub(row.cols),
+                right: cols.checked_sub(row.cols.max(gap.end))?,
+            };
+            let (available, beside) = if with_button && row.cols > gap.start {
+                (spaces.reserve(on_right, button_room)?, None)
+            } else {
+                (spaces, Some(marker))
+            };
+            let fits = available.hold(&sides.around(active, beside))
+                || spare_with_all(available).is_some();
+            fits.then_some((row, spaces))
+        })
+        .unwrap_or_else(|| (Row::new(strip), whole));
 
         // Shorten the active name for the usual controls, but not for a hint, which soon goes.
         let own_status = strip.ends.right.own();
-        let indicator = (own_status && (strip.height == 1 || strip.ends.right.stacked()))
+        let indicator = own_status
             .then(|| self.indicator(strip.height, strip.ends.status))
             .flatten();
         let indicator_width = indicator.as_ref().map_or(0, Block::room);
@@ -1755,22 +1805,17 @@ impl TabBar {
             let spare = spaces.spare(on_right, &sides.around(active.room(), None));
             (active, spare)
         };
-        let status = spare.and_then(|spare| {
-            let widest = |room| {
-                self.hint(room, true)
-                    .filter(|_| own_status && strip.ends.status == Status::Hint)
-                    .map(|hint| (hint.into(), true))
-                    .into_iter()
-                    .chain(indicator.clone().map(|indicator| (indicator, false)))
-                    .find(|(status, _): &(Block, bool)| status.room() <= room)
-            };
-            spare
-                .checked_sub(button_room)
-                .and_then(widest)
-                .or_else(|| widest(spare))
+        // As in wider windows, the button does not give way to the status.
+        let beside_button = spare.and_then(|spare| spare.checked_sub(button_room));
+        let status = beside_button.and_then(|room| {
+            self.hint(room, true)
+                .filter(|_| own_status && strip.ends.status == Status::Hint)
+                .map(Block::from)
+                .into_iter()
+                .chain(indicator)
+                .find(|status| status.room() <= room)
         });
-        row.hinted = status.as_ref().is_some_and(|(_, hint)| *hint);
-        let status_width = status.as_ref().map_or(0, |(status, _)| status.room());
+        let status_width = status.as_ref().map_or(0, Block::room);
         let with_button = spare.is_some_and(|spare| status_width + button_room <= spare);
         let width = status_width + if with_button { button_room } else { 0 };
         // The controls fit in the spare room, so there is always room to reserve.
@@ -1813,7 +1858,7 @@ impl TabBar {
         let controls: Vec<_> = with_button
             .then(|| (self.button(strip, place), Some(strip.plus)))
             .into_iter()
-            .chain(status.map(|(status, _)| (status, None)))
+            .chain(status.map(|status| (status, None)))
             .collect();
         let width: usize = controls.iter().map(|(block, _)| block.cols()).sum();
         let (left_width, right_width) = if on_right { (0, width) } else { (width, 0) };
@@ -1835,9 +1880,6 @@ impl TabBar {
                 start = next;
             }
             row.cols = row.cols.max(gap.end);
-        }
-        if let Some(block) = shared_right {
-            row.place(block.clone(), None, edge - block.cols());
         }
         Some(row)
     }
@@ -2606,66 +2648,13 @@ impl TabBar {
         Some(line)
     }
 
-    /// A pane's scroll position can change with focus. Fit it inside the group's layout slot.
-    fn notch_indicator(
-        &self,
-        height: usize,
-        spaces: Spaces,
-        shown: Status,
-    ) -> (Option<Block>, usize) {
-        let right = spaces.right;
-        // A single tab is on the left, if there is a left side.
-        let free = if spaces.left == 0 {
-            right.saturating_sub(MIN_TAB_WIDTH)
-        } else {
-            right
-        };
-        let status = self
-            .indicator(height, shown)
-            .filter(|block| block.room() <= free);
-        if self.tabs.len() == 1 {
-            return (status, 0);
-        }
-        let widest = match shown {
-            Status::Steady => Status::Steady,
-            _ => Status::Widest,
-        };
-        let Some(widest) = self.indicator(height, widest) else {
-            return (status, 0);
-        };
-        let Some(buttons) = spaces.reserve(true, widest.room()) else {
-            return (None, 0);
-        };
-        let mut reserved = widest.cols();
-        // Preserve room for the right-hand tabs in the group's proportional split.
-        let count = self.tabs.len();
-        let spare = if buttons.capacity() >= count {
-            right - (count - buttons.tabs_on_left(count)) * MIN_TAB_WIDTH
-        } else {
-            0
-        };
-        if spare >= "[ SCROLL 0/0 ]".len()
-            && self
-                .tabs
-                .iter()
-                .any(|tab| self.swap_layout_name(tab, true).is_none())
-        {
-            reserved = reserved.max(spare.min("[ SCROLL 00000/00000 ]".len()));
-        }
-        let status = status.filter(|block| block.cols() <= reserved);
-        (status, reserved)
-    }
-
     /// The swap layout and its keys, or the active pane's scroll position. Over several text rows, the
     /// keys are above the layout.
     fn indicator(&self, height: usize, status: Status) -> Option<Block> {
         let steady = status == Status::Steady;
-        let scroll = self
-            .scroll
-            .filter(|_| matches!(status, Status::Indicator | Status::Hint));
+        let scroll = self.scroll.filter(|_| status == Status::Hint);
         let tab = &self.tabs[self.active];
-        let dim = dimmed(&self.mode);
-        let name = if steady || status == Status::Widest {
+        let name = if steady {
             self.widest_swap_layout_name()
         } else {
             self.swap_layout_name(tab, scroll.is_some())
@@ -2676,35 +2665,48 @@ impl TabBar {
             } else {
                 self.swap_keys(self.mode.mode)
             };
-            let mut text = Text::new(&name);
-            if dim {
-                text = text.disabled();
-            } else if !tab.is_swap_layout_dirty {
-                text = text.selected();
-            }
-            let padding = 2 + 2 * self.edge_width(false);
-            let layout = Line::encoded(
-                serialize_ribbon(&text),
-                width(&name) + padding,
-                grid_width(&name) + padding,
-            );
-            if keys.is_empty() {
-                return Some(layout.into());
-            }
-            let mut keys = component_keys(&keys, 0, dim);
-            if height > 1 {
-                keys.ansi.push_str(COMPONENT_END);
-                return Some(stack(keys, layout, height, self.background()));
-            }
-            keys.add(layout);
-            return Some(keys.into());
+            return Some(self.swap_indicator(&name, &keys, height));
         }
         scroll.map(|position| self.scroll_indicator(position))
     }
 
+    fn ribbon_padding(&self) -> usize {
+        2 + 2 * self.edge_width(false)
+    }
+
+    fn swap_indicator(&self, name: &str, keys: &[KeyWithModifier], height: usize) -> Block {
+        let dim = dimmed(&self.mode);
+        let mut text = Text::new(name);
+        if dim {
+            text = text.disabled();
+        } else if !self.tabs[self.active].is_swap_layout_dirty {
+            text = text.selected();
+        }
+        let padding = self.ribbon_padding();
+        let layout = Line::encoded(
+            serialize_ribbon(&text),
+            width(name) + padding,
+            grid_width(name) + padding,
+        );
+        if keys.is_empty() {
+            return layout.into();
+        }
+        let mut keys = component_keys(keys, 0, dim);
+        if height > 1 {
+            keys.ansi.push_str(COMPONENT_END);
+            return stack(keys, layout, height, self.background());
+        }
+        keys.add(layout);
+        keys.into()
+    }
+
     fn scroll_indicator(&self, (position, length): (usize, usize)) -> Block {
+        self.scroll_label(&format!("[ SCROLL {position}/{length} ]"))
+    }
+
+    fn scroll_label(&self, text: &str) -> Block {
         let position = self.label(
-            &format!("[ SCROLL {position}/{length} ]"),
+            text,
             self.mode.style.colors.text_unselected.base,
             self.background(),
         );
