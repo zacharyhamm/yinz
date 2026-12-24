@@ -237,13 +237,35 @@ pub fn hover_segments(tier: HintTier) -> Vec<HintSegment> {
     }
 }
 
-/// The most columns of the shortest version of every hint. The tab bar keeps at least this many for
-/// it beside a camera notch.
+/// The most columns of the shortest version of every hint for a bar beside a cutout, which keeps at
+/// least this many for it.
 pub const COMPACT_HINT_COLUMNS: usize = 15;
 
-fn insert_variant(variants: &mut BTreeMap<usize, StyledText>, segments: &[HintSegment]) {
-    let styled_text = segments_to_styled_text(segments);
-    variants.insert(styled_text.text.width(), styled_text);
+/// The bar that hints are for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HintBar {
+    /// Takes the columns of a hint from its tabs and the new-tab button, so a hint that needs many
+    /// has no shorter version here that would fit instead.
+    Plain,
+    /// Keeps columns for its indicators and hints alone.
+    BesideCutout,
+}
+
+/// Every version of a hint by its columns, with the `compact` one only beside a cutout.
+fn variants(
+    tiers: impl Fn(HintTier) -> Vec<HintSegment>,
+    compact: Vec<HintSegment>,
+    bar: HintBar,
+) -> BTreeMap<usize, StyledText> {
+    ALL_TIERS
+        .into_iter()
+        .map(tiers)
+        .chain((bar == HintBar::BesideCutout).then_some(compact))
+        .map(|segments| {
+            let styled_text = segments_to_styled_text(&segments);
+            (styled_text.text.width(), styled_text)
+        })
+        .collect()
 }
 
 fn compact_hover_segments() -> Vec<HintSegment> {
@@ -253,18 +275,19 @@ fn compact_hover_segments() -> Vec<HintSegment> {
     ]
 }
 
-/// Dragging works with and without scroll resizing, so this names only that.
+/// Dragging works with and without scroll resizing, so this names only that. It says what to drag,
+/// because a drag inside a pane does not resize it.
 fn compact_resize_segments(is_floating: bool) -> Vec<HintSegment> {
     if is_floating {
         vec![
             HintSegment::emphasis_2("Ctrl-drag"),
-            HintSegment::plain(": size"),
+            HintSegment::plain(" edges"),
         ]
     } else {
         vec![
             HintSegment::plain("<"),
-            HintSegment::emphasis_2("drag"),
-            HintSegment::plain("> resize"),
+            HintSegment::emphasis_2("drag borders"),
+            HintSegment::plain(">"),
         ]
     }
 }
@@ -277,14 +300,8 @@ fn compact_suspended_segments() -> Vec<HintSegment> {
     ]
 }
 
-pub fn hover_hint_variants() -> BTreeMap<usize, StyledText> {
-    let mut variants = BTreeMap::new();
-    for tier in ALL_TIERS {
-        let styled_text = segments_to_styled_text(&hover_segments(tier));
-        variants.insert(styled_text.text.width(), styled_text);
-    }
-    insert_variant(&mut variants, &compact_hover_segments());
-    variants
+pub fn hover_hint_variants(bar: HintBar) -> BTreeMap<usize, StyledText> {
+    variants(hover_segments, compact_hover_segments(), bar)
 }
 
 pub fn resize_segments(
@@ -411,47 +428,32 @@ pub fn resize_segments(
 pub fn resize_hint_variants(
     is_floating: bool,
     mouse_scroll_resize: bool,
+    bar: HintBar,
 ) -> BTreeMap<usize, StyledText> {
-    let mut variants = BTreeMap::new();
-    for tier in ALL_TIERS {
-        let styled_text =
-            segments_to_styled_text(&resize_segments(is_floating, mouse_scroll_resize, tier));
-        variants.insert(styled_text.text.width(), styled_text);
-    }
-    insert_variant(&mut variants, &compact_resize_segments(is_floating));
-    variants
+    variants(
+        |tier| resize_segments(is_floating, mouse_scroll_resize, tier),
+        compact_resize_segments(is_floating),
+        bar,
+    )
 }
 
 pub fn held_hint_variants(
     is_first_run: bool,
     exit_status: Option<HintExitStatus>,
+    bar: HintBar,
 ) -> BTreeMap<usize, StyledText> {
-    let mut variants = BTreeMap::new();
-    for tier in ALL_TIERS {
-        let mut segments = vec![];
-        if let Some(exit_status) = exit_status {
-            segments.extend(exit_code_segments(exit_status));
-        }
+    let tiers = |tier| {
+        let mut segments = exit_status.map_or_else(Vec::new, exit_code_segments);
         segments.extend(rerun_segments(is_first_run, tier));
-        let styled_text = segments_to_styled_text(&segments);
-        variants.insert(styled_text.text.width(), styled_text);
-    }
+        segments
+    };
     // Without the exit code, which leaves no room for the key.
-    insert_variant(
-        &mut variants,
-        &rerun_segments(is_first_run, HintTier::Minimal),
-    );
-    variants
+    let compact = rerun_segments(is_first_run, HintTier::Minimal);
+    variants(tiers, compact, bar)
 }
 
-pub fn suspended_hint_variants() -> BTreeMap<usize, StyledText> {
-    let mut variants = BTreeMap::new();
-    for tier in ALL_TIERS {
-        let styled_text = segments_to_styled_text(&suspended_segments(tier));
-        variants.insert(styled_text.text.width(), styled_text);
-    }
-    insert_variant(&mut variants, &compact_suspended_segments());
-    variants
+pub fn suspended_hint_variants(bar: HintBar) -> BTreeMap<usize, StyledText> {
+    variants(suspended_segments, compact_suspended_segments(), bar)
 }
 
 #[cfg(test)]

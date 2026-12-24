@@ -2493,6 +2493,52 @@ fn cutout_hints_wider_than_the_status_columns_give_way() {
     }
 }
 
+/// A plain row takes the columns of a hint from the tabs and the button. When a window leaves the
+/// screen with the notch, the version for the columns beside it must not cost it any of them.
+#[test]
+fn cutout_hint_that_is_short_is_not_shown_in_a_plain_row() {
+    let hint = |text: &str| {
+        let hint = StyledText {
+            text: text.into(),
+            indices: vec![],
+        };
+        (text.len(), hint)
+    };
+    let (long, short) = (" [ SUSPENDED ] <ENTER> resume", "<ENTER> resume");
+    let plain = ModeInfo {
+        top_cutout: None,
+        ..cutout(55, 72)
+    };
+    let [mut usual, mut left_a_cutout] = [vec![long], vec![long, short]].map(|versions| {
+        let beside = versions.len() > 1;
+        let mut bar = Bar::new();
+        bar.tabs(&[tab(0, "editor", true), tab(1, "server", false)]);
+        if beside {
+            bar.mode(&cutout(55, 72));
+        } else {
+            bar.mode(&plain);
+        }
+        bar.0
+            .expect(
+                PluginCommand::SetTimeout(FractionalSeconds::new(5.0)),
+                TypedReply::Unit(()),
+            )
+            .unwrap();
+        bar.event(Event::HintText(versions.into_iter().map(hint).collect()));
+        assert!(bar.render(1, 127)[0].contains(short));
+        assert_eq!(bar.render(1, 127)[0].contains(long), !beside);
+        bar.mode(&plain);
+        bar
+    });
+    let mut hinted = 0;
+    for columns in 30..=100 {
+        let row = usual.render(1, columns);
+        hinted += usize::from(row[0].contains(long));
+        assert_eq!(left_a_cutout.render(1, columns), row, "{columns}");
+    }
+    assert!((1..71).contains(&hinted), "{hinted}");
+}
+
 /// Beside a notch the window can move a hint into the next row, which only has the bar's color.
 #[test]
 fn cutout_hints_have_the_background_of_the_bar() {

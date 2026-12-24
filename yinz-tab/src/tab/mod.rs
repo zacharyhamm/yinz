@@ -69,6 +69,7 @@ use crate::ui::hint_text::held_hint_variants;
 use crate::ui::hint_text::hover_hint_variants;
 use crate::ui::hint_text::resize_hint_variants;
 use crate::ui::hint_text::suspended_hint_variants;
+use crate::ui::hint_text::HintBar;
 use crate::ui::hint_text::HintExitStatus;
 use crate::ui::loading_indication::LoadingIndication;
 use swap_layouts::SwapLayouts;
@@ -969,21 +970,21 @@ impl Tab {
         self.sent_top_cutouts.extend(sent_top_cutouts);
         Ok(())
     }
-    fn resolve_hint_text(&self, client_id: ClientId) -> BTreeMap<usize, StyledText> {
+    fn resolve_hint_text(&self, client_id: ClientId, bar: HintBar) -> BTreeMap<usize, StyledText> {
         let focused_pane_id = self.get_active_pane_id(client_id);
         let hovered_pane_id = self.mouse_hover_pane_id.get(&client_id).copied();
         if self.mouse_options.mouse_hover_effects.tips
             && let Some(hovered_pane_id) = hovered_pane_id
             && Some(hovered_pane_id) != focused_pane_id
         {
-            return hover_hint_variants();
+            return hover_hint_variants(bar);
         }
         if let Some(focused_pane) = self.get_active_pane(client_id) {
             if focused_pane
                 .terminal()
                 .is_some_and(|term| term.is_suspended())
             {
-                return suspended_hint_variants();
+                return suspended_hint_variants(bar);
             }
             if focused_pane.terminal().is_some_and(|term| term.is_held()) {
                 let exited = focused_pane.terminal().is_some_and(|term| term.exited());
@@ -998,7 +999,7 @@ impl Tab {
                 } else {
                     None
                 };
-                return held_hint_variants(is_first_run, exit_status);
+                return held_hint_variants(is_first_run, exit_status, bar);
             }
         }
         let resize_help_visible = self
@@ -1022,6 +1023,7 @@ impl Tab {
                 return resize_hint_variants(
                     focused_pane_is_floating,
                     self.mouse_options.mouse_scroll_resize,
+                    bar,
                 );
             }
         }
@@ -1031,10 +1033,27 @@ impl Tab {
         let connected_clients: Vec<ClientId> = self.connected_clients.to_vec();
         let mut plugin_updates = vec![];
         for client_id in connected_clients {
-            let hint_text = self.resolve_hint_text(client_id);
-            if self.last_hint_text.get(&client_id) != Some(&hint_text) {
-                self.last_hint_text.insert(client_id, hint_text.clone());
-                plugin_updates.push((None, Some(client_id), Event::HintText(hint_text)));
+            let hint_text = self.resolve_hint_text(client_id, HintBar::Plain);
+            if self.last_hint_text.get(&client_id) == Some(&hint_text) {
+                continue;
+            }
+            self.last_hint_text.insert(client_id, hint_text.clone());
+            let shown = !hint_text.is_empty();
+            plugin_updates.push((None, Some(client_id), Event::HintText(hint_text)));
+            if !shown {
+                continue;
+            }
+            // Replaces what the plugins that know of a cutout just got. A plugin takes a batch of
+            // updates before it draws.
+            let beside_cutout = self.resolve_hint_text(client_id, HintBar::BesideCutout);
+            for (client, plugin_id) in self.sent_top_cutouts.keys() {
+                if *client == client_id {
+                    plugin_updates.push((
+                        Some(*plugin_id),
+                        Some(client_id),
+                        Event::HintText(beside_cutout.clone()),
+                    ));
+                }
             }
         }
         if !plugin_updates.is_empty() {

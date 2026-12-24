@@ -673,6 +673,84 @@ fn compact_pane_under_a_notch_is_normal() {
     assert_compact(&tab);
 }
 
+/// A plain bar would take the columns of a short hint from its tabs, so only the plugins that were
+/// told a cutout get one, whatever else the client shows.
+#[test]
+fn short_hint_goes_only_to_the_plugins_beside_a_cutout() {
+    use crate::ui::hint_text::COMPACT_HINT_COLUMNS;
+    use yinz_types::data::{CutoutColumns, Event};
+    let (mut tab, receiver) = create_new_tab_with_plugin_receiver(SIZE, ModeInfo::default());
+    tab.new_pane(
+        PANE,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::Tiled {
+            direction: None,
+            borderless: Some(true),
+        },
+        Some(CLIENT),
+        None,
+    )
+    .unwrap();
+    // Each hint that was sent: to which plugin, and whether it has a short version.
+    let sent = || -> Vec<(Option<PluginId>, bool)> {
+        let updates = receiver.try_iter().filter_map(|(instruction, _)| {
+            let PluginInstruction::Update(updates) = instruction else {
+                return None;
+            };
+            Some(updates)
+        });
+        let hints = updates.flatten().filter_map(|(plugin, client, event)| {
+            let Event::HintText(hint) = event else {
+                return None;
+            };
+            assert_eq!(client, Some(CLIENT));
+            let short = hint.keys().any(|columns| *columns <= COMPACT_HINT_COLUMNS);
+            Some((plugin, short))
+        });
+        hints.collect()
+    };
+    let suspend = |tab: &mut Tab, suspended| {
+        tab.focus_pane_with_id(NEIGHBOUR, false, false, CLIENT)
+            .unwrap();
+        tab.set_pane_suspended(NEIGHBOUR, suspended).unwrap();
+    };
+    tab.sync_top_cutouts(CLIENT, (0, 0)).unwrap();
+    sent();
+    suspend(&mut tab, true);
+    assert_eq!(sent(), [(None, false)], "without a cutout");
+    suspend(&mut tab, false);
+    assert_eq!(sent(), [(None, false)], "no hint is left");
+
+    let pane = tab.get_pane_with_id(PANE).unwrap();
+    let (start, row) = (pane.get_content_x() + 2, pane.get_content_y());
+    for (rows, expected) in [
+        // The hint for all plugins comes first, so that the other one replaces it.
+        (row + 1, vec![(None, false), (Some(PLUGIN), true)]),
+        // The cutout ends above the plugin.
+        (row, vec![(None, false)]),
+    ] {
+        let mode_info = ModeInfo {
+            top_cutout: Some(CutoutColumns {
+                start,
+                end: start + 4,
+                rows,
+            }),
+            ..Default::default()
+        };
+        tab.change_mode_info(mode_info, CLIENT);
+        tab.sync_top_cutouts(CLIENT, (0, 0)).unwrap();
+        assert_eq!(tab.plugin_top_cutout(PLUGIN, CLIENT).is_some(), rows > row);
+        assert_eq!(sent(), [], "a cutout alone shows no hint again");
+        suspend(&mut tab, true);
+        assert_eq!(sent(), expected, "{rows} rows");
+        suspend(&mut tab, false);
+        assert_eq!(sent(), [(None, false)], "no hint is left");
+    }
+}
+
 /// The builtin tab bar lays its tabs out around a notch in its own cells, if the window places
 /// its rows there.
 #[test]

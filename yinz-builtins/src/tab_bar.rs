@@ -936,6 +936,14 @@ impl TabBar {
             return reconnected;
         }
         let regroup = self.mode.tab_groups != mode.tab_groups;
+        if mode.top_cutout.is_none()
+            && self.mode.top_cutout.is_some()
+            && let Some(hint) = &mut self.hint
+            && hint.keys().any(|columns| *columns > MIN_SLOT)
+        {
+            // The versions for the columns beside a cutout would cost tabs in a plain row.
+            hint.retain(|columns, _| *columns > MIN_SLOT);
+        }
         self.mode = mode;
         if regroup {
             self.show_tabs();

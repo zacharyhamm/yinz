@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::hint_text::HintBar;
 
 #[test]
 fn fullscreen_overlay_divider_drags_with_complete_borders_under_title_only_frames() {
@@ -3385,19 +3386,18 @@ fn resize_hint_text_tracks_mouse_scroll_resize_updates() {
     tab.mouse_help_text_visible.insert(client_id, true);
 
     tab.update_mouse_scroll_resize(false);
-    let disabled_hints = tab.resolve_hint_text(client_id);
+    let disabled_hints = tab.resolve_hint_text(client_id, HintBar::Plain);
     assert!(!disabled_hints.is_empty());
     assert!(disabled_hints
         .values()
         .all(|hint| !hint.text.contains("MouseScroll")));
 
     tab.update_mouse_scroll_resize(true);
-    let enabled_hints = tab.resolve_hint_text(client_id);
+    let enabled_hints = tab.resolve_hint_text(client_id, HintBar::Plain);
     assert!(!enabled_hints.is_empty());
-    // The shortest version names only dragging.
-    assert!(enabled_hints.iter().all(|(columns, hint)| *columns
-        <= crate::ui::hint_text::COMPACT_HINT_COLUMNS
-        || hint.text.contains("MouseScroll")));
+    assert!(enabled_hints
+        .values()
+        .all(|hint| hint.text.contains("MouseScroll")));
 }
 
 /// A modal is not resizable (`OverlayPanes::is_resizable`), so nothing may offer to resize it -
@@ -3422,7 +3422,7 @@ fn a_focused_modal_is_not_told_how_to_resize_itself() {
     .unwrap();
     tab.mouse_help_text_visible.insert(client_id, true);
     assert!(
-        !tab.resolve_hint_text(client_id).is_empty(),
+        !tab.resolve_hint_text(client_id, HintBar::Plain).is_empty(),
         "pre-condition: an ordinary focused pane does get the resize hint"
     );
 
@@ -3451,7 +3451,7 @@ fn a_focused_modal_is_not_told_how_to_resize_itself() {
     );
 
     assert!(
-        tab.resolve_hint_text(client_id).is_empty(),
+        tab.resolve_hint_text(client_id, HintBar::Plain).is_empty(),
         "a modal is sized by its plugin, so it says nothing about resizing"
     );
 }
@@ -3481,22 +3481,26 @@ fn a_suspended_pane_says_how_to_resume_itself() {
     let focused = tab.get_active_pane_id(client_id).expect("no focused pane");
     tab.set_pane_suspended(focused, true).unwrap();
 
-    let hints = tab.resolve_hint_text(client_id);
+    let hints = tab.resolve_hint_text(client_id, HintBar::Plain);
     assert!(!hints.is_empty(), "a suspended pane must say something");
     assert!(
         hints
-            .iter()
-            .all(|(columns, hint)| hint.text.contains("resume")
-                && (*columns <= crate::ui::hint_text::COMPACT_HINT_COLUMNS
-                    || hint.text.contains("SUSPENDED"))),
-        "every hint must name the way out, and all but the shortest the state: {hints:?}"
+            .values()
+            .all(|hint| hint.text.contains("SUSPENDED") && hint.text.contains("resume")),
+        "every width of the hint must name the state and the way out: {hints:?}"
     );
+    let beside_cutout = tab.resolve_hint_text(client_id, HintBar::BesideCutout);
+    assert!(beside_cutout
+        .values()
+        .all(|hint| hint.text.contains("resume")));
 
     // ...and it goes away again once the process is running, rather than
     // sticking around over a pane that is perfectly usable.
     tab.set_pane_suspended(focused, false).unwrap();
-    let hints = tab.resolve_hint_text(client_id);
-    assert!(hints.values().all(|hint| !hint.text.contains("resume")));
+    for bar in [HintBar::Plain, HintBar::BesideCutout] {
+        let hints = tab.resolve_hint_text(client_id, bar);
+        assert!(hints.values().all(|hint| !hint.text.contains("resume")));
+    }
 }
 
 #[test]
@@ -4671,7 +4675,7 @@ fn hover_highlights_and_tips_can_be_switched_independently() {
             });
             assert_eq!(title_highlighted, highlight, "{style:?}");
             assert_eq!(
-                tab.resolve_hint_text(client)
+                tab.resolve_hint_text(client, HintBar::Plain)
                     .values()
                     .any(|hint| hint.text.contains("group")),
                 tips
@@ -4689,7 +4693,7 @@ fn hover_highlights_and_tips_can_be_switched_independently() {
                 tab.handle_mouse_event(&motion, client).unwrap();
             }
             assert_eq!(
-                tab.resolve_hint_text(client)
+                tab.resolve_hint_text(client, HintBar::Plain)
                     .values()
                     .any(|hint| hint.text.contains("resize")),
                 tips
