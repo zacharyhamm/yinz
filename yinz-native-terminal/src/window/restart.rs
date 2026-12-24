@@ -711,21 +711,31 @@ impl App {
         self.begin_capture_observed(identity, current, false, false)
     }
 
+    /// End a restart that was for an attachment which the window has left, or is leaving for an
+    /// adopted one. The adoption does not leave this to the next tick: until then, a loss of the
+    /// new attachment would count as one during the restart, and send the window to its target.
+    pub(super) fn abandon_restart(&mut self) {
+        let Some(restart) = self.restart.take() else {
+            return;
+        };
+        log::info!("abandoning a native restart for a departed attachment");
+        #[cfg(feature = "attachment-test-support")]
+        self.restart_failures
+            .push("abandoned a native restart for a departed attachment".into());
+        self.capture_pending = None;
+        self.abandon_stage(restart.stage, true);
+    }
+
     /// Advance a restart's capture, preparation or hold.
     pub(super) fn restart_tick(&mut self, now: Instant) {
+        let departed = |restart: &Restart| restart.request.connection != self.connection_id;
+        if self.restart.as_ref().is_some_and(departed) {
+            self.abandon_restart();
+            return;
+        }
         let Some(mut restart) = self.restart.take() else {
             return;
         };
-        if restart.request.connection != self.connection_id {
-            // The window moved to another attachment; the restart was for the old one.
-            log::info!("abandoning a native restart for a departed attachment");
-            #[cfg(feature = "attachment-test-support")]
-            self.restart_failures
-                .push("abandoned a native restart for a departed attachment".into());
-            self.capture_pending = None;
-            self.abandon_stage(restart.stage, true);
-            return;
-        }
         match restart.stage {
             Stage::Capturing { deadline } => match self.poll_capture_state(now) {
                 Ok(Some(state)) => match self.start_preparation(&restart.request, state) {

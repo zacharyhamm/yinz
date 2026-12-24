@@ -4871,6 +4871,7 @@ impl App {
             return Err(error);
         }
         self.retire_updates(self.connection_id);
+        self.abandon_restart();
         self.requests.cancel();
         if pending.attempt.is_some() {
             // A recovery attempt brings its own forward. A source still attached beside it,

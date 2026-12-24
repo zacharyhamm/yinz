@@ -915,11 +915,53 @@ fn a_commit_abandons_a_restart_captured_for_the_session_it_leaves() {
         assert!(source.app.restart.as_ref().unwrap().held());
         let next = Next::prepare(&mut source, to, TEST);
         let (_old, next) = moved(&mut source, next);
-        source.app.restart_tick(Instant::now());
+        // At once: a loss can come before the next tick.
         assert!(source.app.restart.is_none() && source.app.pending_switch.is_none());
         assert!(!source.app.recovering() && source.app.switch_notice.is_none());
         assert_eq!(source.app.connection_id, next.id);
         // A newer attempt of that update can still use it.
+        assert!(record.exists());
+        source.finish();
+    }
+}
+
+/// The update of the session that the window left is still held when the commit starts, and the new
+/// link is lost in the same turn of the event loop, before anything ticks.
+#[test]
+fn a_link_lost_right_after_a_commit_does_not_return_to_the_target_of_an_older_update() {
+    const TEST: &str = "window::tests::session_commit::a_link_lost_right_after_a_commit_does_not_return_to_the_target_of_an_older_update";
+    if stub_ssh() {
+        return;
+    }
+    let cases = [Move::LocalToSsh, Move::SshToOther]
+        .into_iter()
+        .flat_map(|to| [(to, false), (to, true)]);
+    for (to, failed_write) in cases {
+        let replacements = Replacements::default();
+        let mut source = to.source(TEST, "old", &replacements);
+        let update = Update::publish(&mut source);
+        let record = update.prepare(&mut source, "old");
+        let next = Next::prepare(&mut source, to, TEST);
+        assert!(source.app.restart.as_ref().unwrap().held());
+        let (_old, next) = moved(&mut source, next);
+        if failed_write {
+            *source.app.lost.borrow_mut() = Some(anyhow!("stalled"));
+            source.app.take_write_loss(Instant::now());
+        } else {
+            // Only wakes are delivered here, as while the event loop still has events.
+            source.peer.raw.shutdown(std::net::Shutdown::Both).unwrap();
+            source.pump("the loss", App::recovering);
+        }
+        assert!(source.app.recovering() && source.app.restart_recovery.is_none());
+        assert_eq!(source.app.session_label(), "work", "{to:?}");
+        let _second = source.reconnect_lost(TEST, &next.forwards);
+        source.assert_live();
+        assert_eq!(*next.forwards.names.lock().unwrap(), ["work", "work"]);
+        assert_eq!(source.app.session_label(), "work");
+        // Nothing says that an update of this session failed.
+        assert!(source.app.switch_notice.is_none(), "{to:?}");
+        assert!(replacements.names.lock().unwrap().is_empty(), "{to:?}");
+        assert!(next.local.0.try_recv().is_err(), "{to:?} attached locally");
         assert!(record.exists());
         source.finish();
     }
