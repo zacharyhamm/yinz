@@ -743,11 +743,18 @@ impl Restart {
             .collect()
     }
 
-    /// A native participant that is neither resumed nor one of `except`.
-    pub(super) fn participant_except(&self, except: &[ClientId]) -> ClientId {
-        let mut peer = Peer::connect(&self.fixture.socket());
-        wait_for_native(&mut peer, &self.operation, true, |client| {
-            client.resumed.is_none() && !except.contains(&client.id)
+    /// The replacement's native participant that is not a promoted successor.
+    fn reconnected(&self) -> ClientId {
+        let mut replacement = Peer::connect(&self.fixture.socket());
+        // Its client ID says nothing: each server allocates its own, one for every probe too, so it can
+        // be the original's.
+        let expected = self.journal().replacement.expect("recorded replacement");
+        assert_eq!(
+            replacement.inventory(&self.operation).server_instance,
+            expected.server_instance
+        );
+        wait_for_native(&mut replacement, &self.operation, true, |client| {
+            client.resumed.is_none()
         })
     }
 
@@ -987,7 +994,7 @@ fn native_restart_remote_window_that_loses_its_tunnel_while_held_reconnects() {
     let error = failed.value["error"].as_str().unwrap();
     assert!(error.contains("lost during the native restart"), "{error}");
     assert!(restart.source.named("launch").is_empty());
-    let current = restart.participant_except(&[restart.native]);
+    let current = restart.reconnected();
     assert_eq!(restart.remote_participant(|_| true), current);
     assert_ne!(restart.helper(), helper);
     assert_eq!(restart.ssh_calls(), [TUNNELLED, TUNNELLED].concat());
@@ -1020,7 +1027,7 @@ fn native_restart_retries_after_an_injected_exec_failure() {
         PathBuf::from(failed.value["record"].as_str().unwrap())
     );
     assert!(record.exists(), "exec-failed keeps the record");
-    let current = restart.participant_except(&[restart.native]);
+    let current = restart.reconnected();
 
     restart.coordinate(Some((restart.native, current)), false);
     let retried = source.nth("launch", 1, |_| true);
@@ -1080,7 +1087,7 @@ fn native_restart_falls_back_after_the_attempt_expired() {
         "the original is untouched"
     );
     assert!(restart.resumed().is_empty());
-    let current = restart.participant_except(&[restart.native]);
+    let current = restart.reconnected();
 
     restart.coordinate(Some((restart.native, current)), false);
     let entered = restart

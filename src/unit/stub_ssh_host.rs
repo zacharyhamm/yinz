@@ -9,6 +9,11 @@ use std::{
 use yinz_test_support::{python_executable, write_warm_script};
 
 /// Its [`Self::root`] belongs first in the client's `PATH`, and is a socket directory for it.
+///
+/// The product gives a session 500 ms to answer a remote command's probe, which a busy disk alone can
+/// use up (see `missed_server.rs`). A client can answer one such refusal by giving up, falling back or
+/// trying again, so the stub does not pass it on: it repeats the command within the same `ssh`. A
+/// session that never answers ends with the client's own limit. The refusals are in the file `missed`.
 pub(super) struct StubHost {
     dir: tempfile::TempDir,
 }
@@ -79,13 +84,33 @@ case " $* " in
     exec '{python}' "$dir/forward.py" "$2" ;;
 esac
 for command; do :; done
-relay() {{ sh -c "$command"; }}
 case "$command" in
-  *"'remote-relay'"*) [ ! -e "$dir/relay" ] || . "$dir/relay" ;;
+  *"'remote-session'"*) hook=bootstrap ;;
+  *"'remote-relay'"*) hook=relay ;;
+  *) hook=other ;;
 esac
+relay() {{ sh -c "$command"; }}
+[ ! -e "$dir/$hook" ] || . "$dir/$hook"
+# A command that found the session unresponsive has printed and left nothing. It runs again until the
+# client gives up and kills this `ssh`.
+answered() {{
+  while :; do
+    errors=$(relay 2>&1 >&4 4>&-)
+    status=$?
+    case "$errors" in
+      *'YINZ_REMOTE_ERROR "unresponsive"'*)
+        if kill -0 $$ 2>/dev/null; then
+          printf '%s\n' "$errors" >> "$dir/missed"
+          continue
+        fi ;;
+    esac
+    [ -z "$errors" ] || printf '%s\n' "$errors" >&2
+    return $status
+  done
+}}
 # A background job's own input is /dev/null.
-exec 3<&0
-relay <&3 3<&- &
+exec 3<&0 4>&1
+answered <&3 3<&- &
 wait $!"#,
                 root = root.display(),
                 python = python_executable(),
@@ -103,7 +128,7 @@ wait $!"#,
         self.root().join("forward.py")
     }
 
-    /// The arguments of every `ssh` so far.
+    /// The arguments of every `ssh` so far. A repeated command is one call.
     pub(super) fn calls(&self) -> Vec<String> {
         let calls = fs::read_to_string(self.root().join("calls")).unwrap_or_default();
         calls.lines().map(str::to_owned).collect()
@@ -140,8 +165,11 @@ wait $!"#,
 }
 
 impl Drop for StubHost {
-    /// A relay whose client was killed would otherwise stay for its idle timeout.
     fn drop(&mut self) {
+        if let Ok(missed) = fs::read_to_string(self.root().join("missed")) {
+            eprintln!("the session missed a probe, and the stub ssh asked again:\n{missed}");
+        }
+        // A relay whose client was killed would otherwise stay for its idle timeout.
         let fingerprints = self.fingerprints();
         if fingerprints.is_empty() {
             return;
