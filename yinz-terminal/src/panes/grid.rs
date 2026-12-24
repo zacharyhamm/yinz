@@ -2030,8 +2030,43 @@ impl Grid {
                 }
             }
 
+            // The width that a line needs for a cursor to stay on a row of it. Without that row the
+            // cursor would land on the text before it, and the next output would overwrite that.
+            let cursor_rows = [
+                Some((
+                    cursor_canonical_line_index,
+                    cursor_index_in_canonical_line,
+                    self.cursor.x,
+                )),
+                saved_cursor_canonical_line_index
+                    .zip(saved_cursor_index_in_canonical_line)
+                    .zip(self.saved_cursor_position.as_ref())
+                    .map(|((line, index), cursor)| (line, index, cursor.x)),
+            ];
+            let width_for_cursors = |line_index: usize| {
+                cursor_rows
+                    .iter()
+                    .flatten()
+                    .filter(|(line, ..)| *line == line_index)
+                    .map(|(_, index, x)| {
+                        // As below: at the end of a row, unless it was at the beginning of one.
+                        let row = if *x == 0 {
+                            index / new_columns
+                        } else {
+                            index.saturating_sub(1) / new_columns
+                        };
+                        if row == 0 {
+                            0
+                        } else {
+                            row * new_columns + 1
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0)
+            };
+
             // Remove unprinted padding before reflow, preserving explicitly printed spaces.
-            for line in &mut viewport_canonical_lines {
+            for (line_index, line) in viewport_canonical_lines.iter_mut().enumerate() {
                 let mut trim_at = None;
                 for (index, character) in line.columns.iter().enumerate() {
                     let is_trimmable_space = character.is_implicit_blank()
@@ -2050,7 +2085,8 @@ impl Grid {
                 }
                 if let Some(trim_at) = trim_at {
                     let excess_width_until_trim_at = line.excess_width_until(trim_at);
-                    line.truncate(trim_at + excess_width_until_trim_at);
+                    let width = trim_at + excess_width_until_trim_at;
+                    line.truncate(width.max(width_for_cursors(line_index)));
                 }
             }
 
@@ -4057,6 +4093,8 @@ impl Grid {
             // same size and that lines don't "leak" outside of it
             // so we add an empty line where the cursor currently is, and delete the last line
             // of the scroll region
+            // A resize can leave the cursor below the last row that exists.
+            self.pad_lines_until(current_line_index, EMPTY_TERMINAL_CHARACTER);
             for _ in 0..count {
                 let columns = VecDeque::from(vec![pad_character.clone(); self.width]);
                 self.scroll_region_content_down(
