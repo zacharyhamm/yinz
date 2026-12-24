@@ -1588,8 +1588,9 @@ fn legacy_remote_bootstrap_signals_restore_the_terminal_and_clean_up_children() 
         let root = std::path::PathBuf::from(std::env::var_os("YINZ_TEST_RECONNECT_ROOT").unwrap());
         let socket = root.join("forward.sock");
         if phase == "forward" {
-            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
             std::fs::write(root.join("forward.pid"), std::process::id().to_string()).unwrap();
+            // Binding makes the forward ready, and cancellation may kill us from then on.
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
             // HostForward's readiness connection closes; the next accept waits until cleanup kills us.
             drop(listener.accept().unwrap());
             let _ = listener.accept();
