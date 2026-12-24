@@ -201,6 +201,47 @@ fn show_split_at(grid: &mut Grid, row: usize) {
 }
 
 #[test]
+fn an_editor_opens_the_scrollback_at_the_row_of_the_cursor() {
+    let numbered = |name: &str, count: usize| -> String {
+        (0..count)
+            .map(|line| format!("{name} {line}\r\n"))
+            .collect()
+    };
+    let wrapped = "x".repeat(WIDTH * 2 + 3);
+    let output = format!(
+        "{}{}\r\n{}{wrapped}\r\n{}",
+        numbered("before", 20),
+        endless(2 * MAX_LINE),
+        numbered("after", 30),
+        numbered("end", 30),
+    );
+    let mut grid = grid_with(&output);
+    let line_at_cursor = |grid: &Grid| {
+        let dump = grid.dump_screen(true);
+        let line = dump.lines().nth(grid.cursor_line_in_dump() - 1);
+        line.unwrap_or_default().to_owned()
+    };
+    assert_eq!(line_at_cursor(&grid), "", "at the bottom");
+    for (up, expected) in [
+        (10, "end 20"),
+        (21, wrapped.as_str()),
+        (1, &wrapped),
+        (1, &wrapped),
+        (1, "after 29"),
+        (29, "after 0"),
+    ] {
+        grid.move_viewport_up(up);
+        assert_eq!(line_at_cursor(&grid), expected);
+    }
+    // The dump begins within a line whose start is gone.
+    grid.move_viewport_up(1);
+    grid.clear_lines_above();
+    assert!(!grid.viewport[0].starts_line());
+    grid.cursor.y = 0;
+    assert_eq!(grid.cursor_line_in_dump(), 1);
+}
+
+#[test]
 fn a_url_across_a_split_is_one_link() {
     let url = format!("https://example.com/{}", "abcdefghij".repeat(30));
     let mut grid = grid_with(&line_with(&format!(" {url} "), 101));

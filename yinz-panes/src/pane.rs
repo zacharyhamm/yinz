@@ -456,6 +456,7 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     fn set_notification_end(&mut self, notification_end: Option<NotificationEnd>);
 
     // Scrollback, search, and shell prompts
+    /// The line of a full dump that the cursor's row is in, counted from 1.
     fn get_line_number(&self) -> Option<usize>;
     fn scroll_position(&self) -> (usize, usize);
     fn clear_screen(&mut self);
