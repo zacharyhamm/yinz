@@ -561,6 +561,8 @@ pub(crate) fn route_thread_main(
     // its connection slot for the life of the server. See
     // `FIRST_CLIENT_MESSAGE_TIMEOUT` for why only the first read is bounded.
     let mut received_first_message = false;
+    // Whether this client was told that a session update discards its input.
+    let mut reported_update_pause = false;
     receiver
         .set_recv_timeout(Some(first_message_timeout))
         .with_context(|| format!("failed to bound the first read from client {client_id}"))
@@ -868,7 +870,35 @@ pub(crate) fn route_thread_main(
                             | ClientToServerMsg::PluginRequest { .. }
                     ) {
                         os_input.send_to_client(client_id,ServerToClientMsg::LogError {lines:vec!["Session update is transferring terminals; retry after it finishes".into()]}).context("refuse input during session handoff")?;
+                        // The client only logs that, so tell whoever is typing once.
+                        if matches!(
+                            &instruction,
+                            ClientToServerMsg::Key { .. }
+                                | ClientToServerMsg::Paste(_)
+                                | ClientToServerMsg::Text(_)
+                        ) && !std::mem::replace(&mut reported_update_pause, true)
+                            && let Some(senders) = &senders
+                        {
+                            senders
+                                .send_to_screen(ScreenInstruction::Notify(
+                                    "Yinz is updating this session. What you type is discarded until it finishes.".into(),
+                                    None,
+                                    None,
+                                    None,
+                                ))
+                                .context("explain input refused by a session update")
+                                .non_fatal();
+                        }
                         return Ok(false);
+                    }
+                    if matches!(
+                        &instruction,
+                        ClientToServerMsg::Key { .. }
+                            | ClientToServerMsg::Paste(_)
+                            | ClientToServerMsg::Text(_)
+                    ) {
+                        // Accepted input ends the pause; a later one is worth a new notice.
+                        reported_update_pause = false;
                     }
                     match instruction {
                         ClientToServerMsg::NativeUpdateControl(_) | ClientToServerMsg::RefusedNativeUpdate => {

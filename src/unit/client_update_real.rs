@@ -1590,21 +1590,55 @@ fn coordinator_diagnostics(fixture: &Fixture, operation: &str, log_path: &Path) 
 
 #[test]
 fn full_update_coordinator_preserves_two_clients_focus_input_and_terminal_processes() {
-    check_full_update_coordinator(false, false);
+    check_full_update_coordinator(false, false, false);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn same_version_source_update_streams_to_client_and_preserves_processes() {
-    check_full_update_coordinator(true, false);
+    check_full_update_coordinator(true, false, false);
 }
 
 #[test]
 fn coordinator_reconciles_client_missing_from_initial_inventory() {
-    check_full_update_coordinator(false, true);
+    check_full_update_coordinator(false, true, false);
 }
 
-fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
+#[test]
+fn session_takes_input_and_a_new_name_while_its_update_is_staged() {
+    check_full_update_coordinator(false, false, true);
+}
+
+/// Holds the first installation's staging open until `work` returns: before it stages, a
+/// participant asks every local session what it supports, and this one answers late.
+fn while_staging(fixture: &Fixture, coordinator: &mut Child, work: impl FnOnce()) {
+    use interprocess::local_socket::{traits::Listener, ListenerNonblockingMode};
+    let probed = fixture.socket().with_file_name("probed-by-staging");
+    let listener = yinz_ipc::consts::ipc_bind(&probed).unwrap();
+    listener
+        .set_nonblocking(ListenerNonblockingMode::Accept)
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let probe = loop {
+        match listener.accept() {
+            Ok(stream) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {},
+            Err(error) => panic!("accept staging probe: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline && coordinator.try_wait().unwrap().is_none(),
+            "the coordinator never staged an installation"
+        );
+        std::thread::park_timeout(Duration::from_millis(10));
+    };
+    // Later participants find no session here.
+    drop(listener);
+    let _ = fs::remove_file(probed);
+    work();
+    super::reply_to_session_probe(probe, yinz_types::session_update::PROTOCOL_VERSION);
+}
+
+fn check_full_update_coordinator(from_source: bool, stale_clients: bool, use_meanwhile: bool) {
     use sha2::{Digest, Sha256};
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join("config.kdl"), "detachable_panes true\nmirror_session false\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\n").unwrap();
@@ -1758,6 +1792,15 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
         .stdout(log.try_clone().unwrap())
         .stderr(log);
     let mut child = command.spawn().unwrap();
+    let mut session = SESSION;
+    if use_meanwhile {
+        while_staging(&fixture, &mut child, || {
+            first.master.write_all(b"while-staging\n").unwrap();
+            first.wait_for("ECHO-first:while-staging");
+            session = "renamed";
+            fixture.success(&["--session", SESSION, "action", "rename-session", session]);
+        });
+    }
     let completed = Watched::new(None);
     // Source transfer carries the much larger debug executable through the
     // production bounded request path; this test measures correctness, not speed.
@@ -1826,10 +1869,10 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
         .unwrap_or_default()
     );
     drop(source);
-    let mut destination = Peer::connect(&fixture.socket());
+    let mut destination = Peer::connect(&fixture.socket().with_file_name(session));
     let after = destination.inventory(&operation);
     assert_ne!(after.server_pid, before.server_pid);
-    assert_eq!(after.session, SESSION);
+    assert_eq!(after.session, session);
     let source_exited = Watched::new(Ok(false));
     std::thread::scope(|scope| {
         let source_exited = &source_exited;
@@ -1903,7 +1946,11 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
     second.wait_for("ECHO-second:after-full-update-second");
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("first-input")).unwrap(),
-        "after-full-update-first\n"
+        if use_meanwhile {
+            "while-staging\nafter-full-update-first\n"
+        } else {
+            "after-full-update-first\n"
+        }
     );
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("second-input")).unwrap(),

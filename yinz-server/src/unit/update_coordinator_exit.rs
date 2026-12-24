@@ -1,0 +1,152 @@
+use super::*;
+use std::io::Write;
+use yinz_bus::{channels::SenderWithContext, migration::ScreenRequest};
+use yinz_types::input::cli_assets::CliAssets;
+
+/// Starts an update whose coordinator records `phase` and exits without another word to the
+/// session. Returns what the session's screen then receives.
+fn screen_after_coordinator_exit(phase: &str) -> (String, Vec<ScreenInstruction>) {
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = root.path().join("data");
+    let mut session = crate::session_shutdown_tests::empty_session();
+    let (to_screen, screen) = yinz_bus::channels::unbounded();
+    session.senders.to_screen = Some(SenderWithContext::new(to_screen));
+    session.senders.context = Some(crate::test_context());
+    let context = session.senders.context().unwrap();
+    std::fs::create_dir_all(context.paths.socket_dir()).unwrap();
+    let socket = context
+        .paths
+        .socket_dir()
+        .join(session.senders.session.current().as_str());
+    let record = yinz_runtime::session_update::record(&data_dir, &socket).unwrap();
+    // The coordinator lives until the test closes this pipe, so `start` always finds its journal.
+    let held = root.path().join("held");
+    nix::unistd::mkfifo(&held, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let coordinator = root.path().join("coordinator");
+    yinz_test_support::write_warm_script(
+        &coordinator,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = {} ] || exit 0\nmkdir -p \"$3/updates/$4\"\n\
+             printf '{{\"operation\":\"%s\",\"phase\":\"{phase}\"}}' \"$4\" > \"$3/updates/$4/journal.json\"\n\
+             printf '\"%s\"' \"$4\" > '{}.new'\nmv '{}.new' '{}'\nread -r _ < '{}'\n",
+            session_update::COORDINATOR_ARG,
+            record.display(),
+            record.display(),
+            record.display(),
+            held.display(),
+        ),
+    );
+    let mut state = SessionState::new();
+    state.update_startup_assets = Some(CliAssets {
+        data_dir: Some(data_dir),
+        ..Default::default()
+    });
+    state.update_executable = Some(coordinator);
+    let operation = uuid::Uuid::new_v4().to_string();
+    let reply = handle(
+        session_update::Request {
+            token: "token".into(),
+            operation: operation.clone(),
+            command: session_update::Command::Start,
+        },
+        ClientId::new(1),
+        &Arc::new(RwLock::new(state)),
+        &Arc::new(RwLock::new(Some(session))),
+    );
+    assert_eq!(reply.result.unwrap()["phase"], phase);
+    let mut held = std::fs::OpenOptions::new().write(true).open(held).unwrap();
+    held.write_all(b"exit\n").unwrap();
+    drop(held);
+    // Every sender is gone once the thread that waited for the coordinator has finished.
+    let mut received = Vec::new();
+    loop {
+        match screen.recv_timeout(yinz_test_support::default_timeout()) {
+            // The session itself was dropped with `handle`'s arguments.
+            Ok((ScreenInstruction::Exit, _)) => {},
+            Ok((instruction, _)) => {
+                if let ScreenInstruction::SessionMigration(ScreenRequest::Abort { reply, .. }) =
+                    &instruction
+                {
+                    reply.send(Ok(())).unwrap();
+                }
+                received.push(instruction);
+            },
+            Err(yinz_bus::channels::RecvTimeoutError::Disconnected) => break,
+            Err(error) => panic!("the coordinator's exit was not handled: {error}"),
+        }
+    }
+    (operation, received)
+}
+
+#[test]
+fn coordinator_that_dies_before_the_transfer_leaves_the_session_usable() {
+    for phase in ["Prepare", "Quiesce"] {
+        let (operation, received) = screen_after_coordinator_exit(phase);
+        assert!(
+            matches!(received.first(), Some(ScreenInstruction::SessionMigration(
+                ScreenRequest::Abort { operation: aborted, .. }
+            )) if *aborted == operation),
+            "{phase}: {received:?}"
+        );
+        assert!(
+            matches!(received.last(), Some(ScreenInstruction::Notify(text, ..))
+                if text.contains("--recover")),
+            "{phase}: {received:?}"
+        );
+    }
+}
+
+#[test]
+fn coordinator_exit_leaves_terminals_that_may_have_moved_to_recovery() {
+    // An update that ended reopened the session itself, or handed it over.
+    for phase in [
+        "Transfer",
+        "Recovering",
+        "RecoveryRequired",
+        "Failed",
+        "Complete",
+    ] {
+        let (_, received) = screen_after_coordinator_exit(phase);
+        assert!(received.is_empty(), "{phase}: {received:?}");
+    }
+}
+
+#[test]
+fn renamed_session_keeps_the_update_it_started() {
+    let root = tempfile::tempdir().unwrap();
+    let data = Arc::new(RwLock::new(Some(
+        crate::session_shutdown_tests::empty_session(),
+    )));
+    let sockets = session_paths(&data).unwrap().socket_dir().to_path_buf();
+    std::fs::create_dir_all(&sockets).unwrap();
+    let started = sockets.join("started");
+    let mut state = SessionState::new();
+    state.update_control_socket = Some(started.clone());
+    let state = Arc::new(RwLock::new(state));
+    let current = || control_socket("renamed", root.path(), &state, &data).unwrap();
+
+    let operation = uuid::Uuid::new_v4().to_string();
+    let directory = root.path().join("updates").join(&operation);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        yinz_runtime::session_update::record(root.path(), &started).unwrap(),
+        serde_json::to_vec(&operation).unwrap(),
+    )
+    .unwrap();
+    for (phase, expected) in [
+        ("Prepare", &started),
+        ("Complete", &sockets.join("renamed")),
+        ("Failed", &sockets.join("renamed")),
+    ] {
+        std::fs::write(
+            directory.join("journal.json"),
+            serde_json::to_vec(&serde_json::json!({"operation": operation, "phase": phase}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&current(), expected, "{phase}");
+    }
+    // An update whose journal is gone cannot be continued, so it hides nothing.
+    std::fs::remove_file(directory.join("journal.json")).unwrap();
+    assert_eq!(current(), sockets.join("renamed"));
+}

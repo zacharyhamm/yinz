@@ -2744,6 +2744,35 @@ fn handled_input_counts_what_the_server_consumes_or_refuses() {
     );
 }
 
+/// The client only logs a refusal, so the session itself must say why typing does nothing.
+#[test]
+fn typing_refused_during_a_session_update_is_explained_once() {
+    let (names, _, _) = route_inputs(|session, _| {
+        session
+            .senders
+            .session_update_quiesced
+            .store(true, std::sync::atomic::Ordering::Release);
+        let inputs = vec![
+            typed("a", b"a"),
+            ClientToServerMsg::Text("b".into()),
+            ClientToServerMsg::Paste("c".into()),
+        ];
+        vec![(CLIENT_1, inputs)]
+    });
+    let notices = names.iter().filter(|name| **name == "Notify").count();
+    assert_eq!(notices, 1, "{names:?}");
+
+    // A program's request carries its own answer, and nobody typed it.
+    let (names, _, _) = route_inputs(|session, _| {
+        session
+            .senders
+            .session_update_quiesced
+            .store(true, std::sync::atomic::Ordering::Release);
+        vec![(CLIENT_1, vec![early_plugin_request()])]
+    });
+    assert!(!names.contains(&"Notify"), "{names:?}");
+}
+
 #[test]
 fn handled_input_is_counted_for_each_connection() {
     const OTHER: ClientId = ClientId::new(2);

@@ -261,6 +261,12 @@ was started with `YINZ_SOCKET_DIR`, set it to the same value in the recovery she
 The command uses the session’s recorded operation and release channel, even while
 input is paused.
 
+A session stays usable while its update checks, downloads and stages every
+installation. Input pauses only while terminals move to the new server; anything typed
+then is discarded, and the session says so. If the update process dies before that move,
+the session takes input again and names the recovery command. If you quit the session
+while its update is staged, the update ends and nothing is installed.
+
 Failures before session handoff restore the previous installation. After handoff,
 recovery finishes the committed update to preserve work entered in the new session.
 If the replacement has exited and the source is retired or exited, recovery finalizes

@@ -417,17 +417,8 @@ fn dispatch(
             Ok(serde_json::Value::Null)
         },
         Command::PrepareUpdate => {
-            state
-                .write()
-                .to_anyhow()
-                .context("remember preparing update endpoint")?
-                .update_control_socket = Some(
-                senders
-                    .context()?
-                    .paths
-                    .socket_dir()
-                    .join(senders.session.current().as_str()),
-            );
+            remember_control_socket(&senders, state, data)
+                .context("remember preparing update endpoint")?;
             let value = yinz_bus::migration::prepare_update(
                 &senders,
                 &request.operation,
@@ -450,22 +441,8 @@ fn dispatch(
             forward_agent_reports,
             destination_pane_metadata,
         } => {
-            if !senders
-                .session_update_quiesced
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                state
-                    .write()
-                    .to_anyhow()
-                    .context("remember update control endpoint")?
-                    .update_control_socket = Some(
-                    senders
-                        .context()?
-                        .paths
-                        .socket_dir()
-                        .join(senders.session.current().as_str()),
-                );
-            }
+            remember_control_socket(&senders, state, data)
+                .context("remember update control endpoint")?;
             let value = yinz_bus::migration::release_session(
                 &senders,
                 &request.operation,
@@ -561,7 +538,7 @@ fn start(
         .clone()
         .map(Ok)
         .unwrap_or_else(|| session_paths(data).map(|paths| paths.data_dir().to_path_buf()))?;
-    let socket = control_socket(&inventory.session, state, data)?;
+    let socket = control_socket(&inventory.session, &data_dir, state, data)?;
     yinz_runtime::shared::ensure_secure_dir(&data_dir.join("updates"))
         .context("secure session update directory")?;
     let record = yinz_runtime::session_update::record(&data_dir, &socket)?;
@@ -656,13 +633,59 @@ fn start(
         }
         std::thread::park_timeout(Duration::from_millis(10));
     };
+    if result.is_ok() {
+        state
+            .write()
+            .to_anyhow()
+            .context("remember started update endpoint")?
+            .update_control_socket = Some(socket.clone());
+    }
+    let senders = with_session(data, |session| session.senders.clone())?;
     thread::Builder::new()
         .name("update-coordinator-wait".into())
         .spawn(move || {
             child.wait().context("reap update coordinator").non_fatal();
+            if let Some(senders) = senders {
+                reopen_abandoned_session(&senders, &socket, &data_dir, &operation)
+                    .context("reopen the session after its update coordinator exited")
+                    .non_fatal();
+            }
         })
         .context("watch update coordinator")?;
     result
+}
+
+/// A coordinator reopens the session itself when its update fails. One that was killed or crashed
+/// cannot, so take back a pause that no transfer followed. From the Transfer phase on, terminals
+/// or installations may have changed, and only recovery can decide what to do with them.
+fn reopen_abandoned_session(
+    senders: &ThreadSenders,
+    socket: &std::path::Path,
+    data_dir: &std::path::Path,
+    operation: &str,
+) -> Result<()> {
+    let journal =
+        yinz_runtime::session_update::read_journal(&data_dir.join("updates").join(operation))?;
+    if !matches!(journal["phase"].as_str(), Some("Prepare" | "Quiesce")) {
+        return Ok(());
+    }
+    // Recovery finds the update under the name that the session had when it started.
+    let name = socket
+        .file_name()
+        .context("update control endpoint has no name")?
+        .to_string_lossy();
+    yinz_bus::migration::abort_session(senders, operation, Duration::from_secs(60))?;
+    senders
+        .send_to_screen(ScreenInstruction::Notify(
+            format!(
+                "The Yinz update stopped unexpectedly before it changed this session. Run \
+                 `yinz update --recover --session {name}` to discard what it staged."
+            ),
+            None,
+            None,
+            None,
+        ))
+        .context("report the abandoned update")
 }
 
 fn requested_mode(command: &session_update::Command) -> (bool, session_update::ReleaseChannel) {
@@ -700,11 +723,39 @@ fn check_start_mode(active: &serde_json::Value, request: &session_update::Reques
     )
 }
 
-/// A retired source still serves its attached clients while the coordinator
-/// replaces them. Its temporary socket name must not create a second operation
-/// or hide the journal which was keyed by the original public endpoint.
+/// Keeps naming the endpoint that keys the update once the session is paused and renamed.
+fn remember_control_socket(
+    senders: &ThreadSenders,
+    state: &Arc<RwLock<SessionState>>,
+    data: &Arc<RwLock<Option<SessionMetaData>>>,
+) -> Result<()> {
+    let data_dir = state
+        .read()
+        .to_anyhow()
+        .context("read update data directory")?
+        .update_startup_assets
+        .as_ref()
+        .and_then(|assets| assets.data_dir.clone());
+    let data_dir = match data_dir {
+        Some(data_dir) => data_dir,
+        None => senders.context()?.paths.data_dir().to_path_buf(),
+    };
+    let socket = control_socket(senders.session.current().as_str(), &data_dir, state, data)?;
+    state
+        .write()
+        .to_anyhow()
+        .context("record update control endpoint")?
+        .update_control_socket = Some(socket);
+    Ok(())
+}
+
+/// The endpoint that keys this session's update journal. It is the session's own, except while
+/// an update that this server knows about is unfinished: the session can be renamed while the
+/// update is staged, and a retired source still serves its attached clients under a temporary
+/// name. Neither may create a second operation or hide the journal.
 fn control_socket(
     session: &str,
+    data_dir: &std::path::Path,
     state: &Arc<RwLock<SessionState>>,
     data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> Result<PathBuf> {
@@ -719,13 +770,20 @@ fn control_socket(
                 .session_update_quiesced
                 .load(std::sync::atomic::Ordering::Acquire)
         });
-    if quiesced
-        && let Some(socket) = state
-            .read()
-            .to_anyhow()
-            .context("read update control endpoint")?
-            .update_control_socket
-            .clone()
+    let recorded = state
+        .read()
+        .to_anyhow()
+        .context("read update control endpoint")?
+        .update_control_socket
+        .clone();
+    if let Some(socket) = recorded
+        && (quiesced
+            || yinz_runtime::session_update::read_active(data_dir, &socket)
+                .ok()
+                .flatten()
+                .is_some_and(|active| {
+                    !matches!(active["phase"].as_str(), Some("Complete" | "Failed"))
+                }))
     {
         return Ok(socket);
     }
@@ -799,7 +857,7 @@ pub(crate) fn active_status(
         .data_dir
         .map(Ok)
         .unwrap_or_else(|| session_paths(data).map(|paths| paths.data_dir().to_path_buf()))?;
-    let socket = control_socket(&inventory.session, state, data)?;
+    let socket = control_socket(&inventory.session, &data_dir, state, data)?;
     let Some(active) = yinz_runtime::session_update::read_active(&data_dir, &socket)? else {
         return Ok("No Yinz update has been started for this session".into());
     };
@@ -936,3 +994,7 @@ mod source_update_status_tests;
 #[cfg(test)]
 #[path = "unit/update_restore_clients.rs"]
 mod restore_clients_tests;
+
+#[cfg(test)]
+#[path = "unit/update_coordinator_exit.rs"]
+mod coordinator_exit_tests;

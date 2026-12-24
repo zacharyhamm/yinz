@@ -6,7 +6,9 @@ use std::sync::{
     Arc,
 };
 use yinz_ipc::ipc::{ClientToServerMsg, IpcReceiverWithContext, IpcRecv, ServerToClientMsg};
-use yinz_types::session_migration::{MigrationPreparation, PreparationWork};
+use yinz_types::session_migration::{
+    MigrationPreparation, PreparationWork, SessionMigrationInventory, SESSION_MIGRATION_FORMAT,
+};
 
 struct Server {
     socket: PathBuf,
@@ -15,12 +17,48 @@ struct Server {
     commands: yinz_test_support::Watched<Vec<Command>>,
 }
 
+/// How the session answers the read-only check and each request to pause for the transfer.
+struct Terminals {
+    preflight: fn() -> Result<SessionMigrationInventory, String>,
+    /// Given how many times the session was asked, including this one. `None` withholds the
+    /// reply.
+    prepare: fn(usize) -> Option<MigrationPreparation>,
+}
+
+fn unfinished_work() -> MigrationPreparation {
+    MigrationPreparation::Waiting(vec![
+        PreparationWork::PaneTransfer,
+        PreparationWork::HostReply,
+    ])
+}
+
+/// Work in the session never finishes, so neither request can succeed.
+const UNSETTLED: Terminals = Terminals {
+    preflight: || Err("a pane transfer is already active".into()),
+    prepare: |_| Some(unfinished_work()),
+};
+
+fn transferable() -> SessionMigrationInventory {
+    SessionMigrationInventory {
+        format: SESSION_MIGRATION_FORMAT,
+        session_name: "session".into(),
+        instance_id: "source".into(),
+        tabs: vec![],
+        clients: vec![],
+        remote_hosts: vec![],
+        global_last_active_tab: yinz_types::internal_ids::TabId::new(0),
+        tab_group_preferences: vec![],
+        paneless_plugins: vec![],
+        display_size: None,
+    }
+}
+
 impl Server {
-    fn new(socket: PathBuf, inventory: Inventory, stall_reply: bool) -> Self {
+    fn new(socket: PathBuf, inventory: Inventory, terminals: Terminals) -> Self {
         Self::with_clients(
             socket,
             move || inventory.clone(),
-            stall_reply,
+            terminals,
             |_, request| panic!("unexpected client request: {request:?}"),
         )
     }
@@ -28,7 +66,7 @@ impl Server {
     fn with_clients(
         socket: PathBuf,
         inventory: impl Fn() -> Inventory + Send + Sync + 'static,
-        stall_reply: bool,
+        terminals: Terminals,
         client_reply: impl Fn(ClientId, ClientRequest) -> Result<ClientReply, String>
             + Send
             + Sync
@@ -40,95 +78,89 @@ impl Server {
         let commands = yinz_test_support::Watched::new(Vec::new());
         let received = commands.clone();
         let worker = std::thread::spawn(move || {
-            std::thread::scope(|scope| {
-                loop {
-                    let stream = listener.accept().unwrap();
-                    if stopping.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let inventory = &inventory;
-                    let received = &received;
-                    let client_reply = &client_reply;
-                    scope.spawn(move || {
-                        let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(stream);
-                        receiver
-                            .set_recv_timeout(Some(yinz_test_support::default_timeout()))
-                            .unwrap();
-                        let mut sender = receiver.get_sender::<ServerToClientMsg>().unwrap();
-                        let mut preparations = 0;
-                        loop {
-                            match receiver.recv_client_msg() {
-                                IpcRecv::Msg(ClientToServerMsg::ConnStatus, _) => {
-                                    sender
-                                        .send_server_msg(ServerToClientMsg::Connected {
-                                            native_render_revision: None,
-                                            warp_companions: false,
-                                            warp_held_terminals: false,
-                                            warp_agent_tracking: false,
-                                            warp_pane_metadata: false,
-                                            warp_terminal_state: 0,
-                                            signal_quit: false,
-                                            update_protocol:
-                                                yinz_types::session_update::PROTOCOL_VERSION,
-                                            server_version: String::new(),
-                                            server_host: String::new(),
-                                        })
-                                        .unwrap();
-                                },
-                                IpcRecv::Msg(ClientToServerMsg::SessionUpdate(request), _) => {
-                                    received.lock().push(request.command.clone());
-                                    let result = match request.command {
-                                        Command::PrepareUpdate => {
-                                            preparations += 1;
-                                            // Withhold a later reply to check that RPC time also
-                                            // counts against the preparation deadline.
-                                            if stall_reply && preparations > 1 {
-                                                continue;
-                                            }
-                                            Ok(serde_json::to_value(MigrationPreparation::Waiting(
-                                                vec![
-                                                    PreparationWork::PaneTransfer,
-                                                    PreparationWork::HostReply,
-                                                ],
-                                            ))
-                                            .unwrap())
-                                        },
-                                        Command::Identity => {
-                                            Ok(serde_json::to_value(server_identity(&inventory()))
-                                                .unwrap())
-                                        },
-                                        Command::Inventory => {
-                                            Ok(serde_json::to_value(inventory()).unwrap())
-                                        },
-                                        Command::Client { client, request } => {
-                                            client_reply(client, request.request)
-                                                .map(|reply| serde_json::to_value(reply).unwrap())
-                                        },
-                                        Command::Notify { .. }
-                                        | Command::AbortMigration
-                                        | Command::FinishMigration => Ok(serde_json::Value::Null),
-                                        command => panic!(
-                                            "unexpected preparation/recovery command: {command:?}"
-                                        ),
-                                    };
-                                    sender
-                                        .send_server_msg(ServerToClientMsg::SessionUpdateReply(
-                                            yinz_types::session_update::Reply {
-                                                token: request.token,
-                                                operation: request.operation,
-                                                result,
-                                            },
-                                        ))
-                                        .unwrap();
-                                },
-                                IpcRecv::Msg(ClientToServerMsg::ClientExited, _) | IpcRecv::Eof => {
-                                    break
-                                },
-                                _ => panic!("unexpected coordinator message or transport failure"),
-                            }
-                        }
-                    });
+            std::thread::scope(|scope| loop {
+                let stream = listener.accept().unwrap();
+                if stopping.load(Ordering::Acquire) {
+                    break;
                 }
+                let inventory = &inventory;
+                let received = &received;
+                let client_reply = &client_reply;
+                let terminals = &terminals;
+                scope.spawn(move || {
+                    let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(stream);
+                    receiver
+                        .set_recv_timeout(Some(yinz_test_support::default_timeout()))
+                        .unwrap();
+                    let mut sender = receiver.get_sender::<ServerToClientMsg>().unwrap();
+                    let mut preparations = 0;
+                    loop {
+                        match receiver.recv_client_msg() {
+                            IpcRecv::Msg(ClientToServerMsg::ConnStatus, _) => {
+                                sender
+                                    .send_server_msg(ServerToClientMsg::Connected {
+                                        native_render_revision: None,
+                                        warp_companions: false,
+                                        warp_held_terminals: false,
+                                        warp_agent_tracking: false,
+                                        warp_pane_metadata: false,
+                                        warp_terminal_state: 0,
+                                        signal_quit: false,
+                                        update_protocol:
+                                            yinz_types::session_update::PROTOCOL_VERSION,
+                                        server_version: String::new(),
+                                        server_host: String::new(),
+                                    })
+                                    .unwrap();
+                            },
+                            IpcRecv::Msg(ClientToServerMsg::SessionUpdate(request), _) => {
+                                received.lock().push(request.command.clone());
+                                let result = match request.command {
+                                    Command::PrepareMigration => (terminals.preflight)()
+                                        .map(|ready| serde_json::to_value(ready).unwrap()),
+                                    Command::PrepareUpdate => {
+                                        preparations += 1;
+                                        let Some(progress) = (terminals.prepare)(preparations)
+                                        else {
+                                            continue;
+                                        };
+                                        Ok(serde_json::to_value(progress).unwrap())
+                                    },
+                                    Command::Identity => {
+                                        Ok(serde_json::to_value(server_identity(&inventory()))
+                                            .unwrap())
+                                    },
+                                    Command::Inventory => {
+                                        Ok(serde_json::to_value(inventory()).unwrap())
+                                    },
+                                    Command::Client { client, request } => {
+                                        client_reply(client, request.request)
+                                            .map(|reply| serde_json::to_value(reply).unwrap())
+                                    },
+                                    Command::Notify { .. }
+                                    | Command::AbortMigration
+                                    | Command::FinishMigration => Ok(serde_json::Value::Null),
+                                    command => panic!(
+                                        "unexpected preparation/recovery command: {command:?}"
+                                    ),
+                                };
+                                sender
+                                    .send_server_msg(ServerToClientMsg::SessionUpdateReply(
+                                        yinz_types::session_update::Reply {
+                                            token: request.token,
+                                            operation: request.operation,
+                                            result,
+                                        },
+                                    ))
+                                    .unwrap();
+                            },
+                            IpcRecv::Msg(ClientToServerMsg::ClientExited, _) | IpcRecv::Eof => {
+                                break
+                            },
+                            _ => panic!("unexpected coordinator message or transport failure"),
+                        }
+                    }
+                });
             })
         });
         Self {
@@ -165,13 +197,18 @@ fn source_inventory(executable: PathBuf) -> Inventory {
 
 #[test]
 fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
-    for stall_reply in [false, true] {
+    // Withhold a later reply to check that RPC time also counts against the preparation deadline.
+    let stalled = Terminals {
+        prepare: |asked| (asked == 1).then(unfinished_work),
+        ..UNSETTLED
+    };
+    for terminals in [UNSETTLED, stalled] {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("session");
         let mut store =
             Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
         let inventory = source_inventory(root.path().join("yinz"));
-        let server = Server::new(socket.clone(), inventory.clone(), stall_reply);
+        let server = Server::new(socket.clone(), inventory.clone(), terminals);
         let mut source = Connection::connect(&socket).unwrap();
         let old_timeout = PREPARATION_TIMEOUT.replace(Duration::from_secs(1));
         let started = Instant::now();
@@ -213,6 +250,292 @@ fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
     }
 }
 
+/// Paths under `root`, so staging probes no session of the account running the tests.
+fn isolated_paths(root: &Path) -> yinz_runtime::RuntimePaths {
+    yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root)).unwrap()
+}
+
+/// An installation the update can stage without a download: its release is already prepared.
+struct StagedInstallation {
+    executable: PathBuf,
+    data_dir: PathBuf,
+    release: update::Release,
+}
+
+impl StagedInstallation {
+    fn new(root: &Path, operation: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let source = root.join("release");
+        std::fs::create_dir_all(source.join("plugins/builtins")).unwrap();
+        std::fs::write(source.join("yinz"), b"new binary").unwrap();
+        std::fs::write(source.join("plugins/builtins/main.scm"), b"new plugin").unwrap();
+        let executable = root.join("yinz");
+        yinz_test_support::write_warm_script(&executable, "#!/bin/sh\necho 'yinz 1.0.0'\n");
+        let executable = executable.canonicalize().unwrap();
+        let data_dir = root.join("installed");
+        std::fs::create_dir_all(data_dir.join("plugins/builtins")).unwrap();
+        drop(
+            update::transaction::Transaction::prepare(&source, &executable, &data_dir, operation)
+                .unwrap(),
+        );
+        let release = update::Release {
+            channel: ReleaseChannel::Stable,
+            tag_name: "2.0.0".into(),
+            assets: vec![],
+            source: None,
+        };
+        let receipts = data_dir
+            .join("updates")
+            .join(operation)
+            .join("participants");
+        std::fs::create_dir_all(&receipts).unwrap();
+        let key = update::hex(&Sha256::digest(executable.as_os_str().as_encoded_bytes()));
+        std::fs::write(
+            receipts.join(format!("{key}.json")),
+            serde_json::to_vec(&release).unwrap(),
+        )
+        .unwrap();
+        Self {
+            executable,
+            data_dir,
+            release,
+        }
+    }
+
+    fn inventory(&self) -> Inventory {
+        let mut inventory = source_inventory(self.executable.clone());
+        inventory.assets.data_dir = Some(self.data_dir.clone());
+        inventory
+    }
+
+    fn status(&self, operation: &str) -> Option<update::transaction::Status> {
+        update::transaction::Transaction::lookup(&self.executable, &self.data_dir, operation)
+            .unwrap()
+            .map(|transaction| transaction.status())
+    }
+}
+
+fn update_client(id: ClientId) -> yinz_types::session_update::Client {
+    yinz_types::session_update::Client {
+        native_update: false,
+        native_remote: false,
+        id,
+        supports_update: true,
+        supports_source_update: false,
+        resumed: None,
+        configuration: String::new(),
+        themes: None,
+        mode: Default::default(),
+    }
+}
+
+/// Runs an update whose session never settles for the transfer, with one separately installed
+/// client attached and another joining while the first is staged. Returns what the session was
+/// asked, in order.
+fn stage_two_clients(terminals: Terminals) -> Vec<Command> {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let installation = StagedInstallation::new(root.path(), &operation);
+    let mut store = Store::open(&socket, root.path(), &operation).unwrap();
+    let mut inventory = installation.inventory();
+    inventory.clients.push(update_client(ClientId::new(1)));
+    let late = Arc::new(AtomicBool::new(false));
+    let joined = late.clone();
+    let attached = inventory.clone();
+    let server = Server::with_clients(
+        socket.clone(),
+        move || {
+            let mut current = attached.clone();
+            if joined.load(Ordering::Acquire) {
+                current.clients.push(update_client(ClientId::new(2)));
+            }
+            current
+        },
+        terminals,
+        move |client, request| {
+            let ClientRequest::Participant(request) = request else {
+                panic!("unexpected client request: {request:?}");
+            };
+            Ok(ClientReply::Participant(match request {
+                ParticipantRequest::Inventory => serde_json::to_value(Installation {
+                    host: format!("host-{client}"),
+                    executable: "/client/yinz".into(),
+                    data_dir: "/client/data".into(),
+                    running_version: "1.0.0".into(),
+                    installed_version: "1.0.0".into(),
+                    target: "target".into(),
+                    capabilities: capabilities(),
+                })
+                .unwrap(),
+                ParticipantRequest::Prepare { .. } => {
+                    late.store(true, Ordering::Release);
+                    serde_json::json!("prepared")
+                },
+                ParticipantRequest::Rollback { .. } => serde_json::json!("rolled_back"),
+                request => panic!("unexpected participant request: {request:?}"),
+            }))
+        },
+    );
+    let mut source = Connection::connect(&socket).unwrap();
+    let old_timeout = PREPARATION_TIMEOUT.replace(Duration::from_secs(1));
+    let error = execute_release(
+        &isolated_paths(root.path()),
+        &mut store,
+        &mut source,
+        inventory,
+        installation.release.clone(),
+    )
+    .unwrap_err();
+    PREPARATION_TIMEOUT.set(old_timeout);
+    assert!(
+        format!("{error:#}").contains("preparation timed out"),
+        "{error:#}"
+    );
+    assert_eq!(store.journal.phase, Phase::Failed);
+    server.commands.lock().clone()
+}
+
+fn is_prepare(command: &Command, id: u32) -> bool {
+    matches!(command, Command::Client { client, request: Request {
+        request: ClientRequest::Participant(ParticipantRequest::Prepare { .. }), ..
+    } } if *client == ClientId::new(id))
+}
+
+#[test]
+fn session_is_paused_only_after_every_participant_is_staged() {
+    let commands = stage_two_clients(Terminals {
+        preflight: || Ok(transferable()),
+        ..UNSETTLED
+    });
+    let paused = commands
+        .iter()
+        .position(|command| matches!(command, Command::PrepareUpdate))
+        .expect("the session is prepared for the transfer");
+    for client in [1, 2] {
+        let staged = commands
+            .iter()
+            .position(|command| is_prepare(command, client))
+            .expect("the client is staged");
+        assert!(
+            staged < paused,
+            "client {client} was staged with the session paused: {commands:?}"
+        );
+    }
+}
+
+#[test]
+fn session_that_must_settle_first_is_reopened_before_staging() {
+    let commands = stage_two_clients(Terminals {
+        // Watchers and open overlays refuse the read-only check, and preparation removes them.
+        preflight: || Err("disconnect read-only watchers and retry the session update".into()),
+        prepare: |asked| {
+            Some(match asked {
+                2 => MigrationPreparation::Ready(transferable()),
+                _ => unfinished_work(),
+            })
+        },
+    });
+    let mut paused = false;
+    let mut staged = 0;
+    for command in &commands {
+        match command {
+            Command::PrepareUpdate => paused = true,
+            Command::AbortMigration => paused = false,
+            command if is_prepare(command, 1) || is_prepare(command, 2) => {
+                assert!(!paused, "staged with the session paused: {commands:?}");
+                staged += 1;
+            },
+            _ => {},
+        }
+    }
+    assert_eq!(staged, 2, "{commands:?}");
+}
+
+#[test]
+fn failed_staging_leaves_the_name_of_a_session_renamed_meanwhile() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
+    let mut inventory = source_inventory(root.path().join("yinz"));
+    store.journal.source = Some(inventory.clone());
+    store.phase(Phase::Prepare).unwrap();
+    inventory.session = "renamed".into();
+    let server = Server::new(socket.clone(), inventory, UNSETTLED);
+    let mut source = Connection::connect(&socket).unwrap();
+    // The source refuses to be renamed by an update that never took its terminals.
+    recover(&isolated_paths(root.path()), &mut store, &mut source, None).unwrap();
+    assert_eq!(store.journal.phase, Phase::Failed);
+    assert!(store.journal.source_restored);
+    assert!(!server
+        .commands
+        .lock()
+        .iter()
+        .any(|command| matches!(command, Command::RenameSession { .. })));
+}
+
+/// Input stays available while an update is staged, so the session can be quit meanwhile. That
+/// must not leave the installation claimed by an update nobody can finish.
+#[test]
+fn quitting_a_session_while_its_update_is_staged_releases_the_installation() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let staged = StagedInstallation::new(root.path(), &operation);
+    let mut store = Store::open(&socket, root.path(), &operation).unwrap();
+    let mut source = staged.inventory();
+    let mut exited = Process::new("/usr/bin/true").spawn().unwrap();
+    source.server_pid = exited.id();
+    assert!(exited.wait().unwrap().success());
+    store.journal.source = Some(source);
+    let installation = Installation {
+        host: "host".into(),
+        executable: staged.executable.clone(),
+        data_dir: staged.data_dir.clone(),
+        running_version: "1.0.0".into(),
+        installed_version: "1.0.0".into(),
+        target: "target".into(),
+        capabilities: capabilities(),
+    };
+    store.journal.participants = vec![
+        Participant {
+            installation: installation.clone(),
+            route: Route::Server,
+            state: "prepared".into(),
+        },
+        // Its connection went through the session, so nothing can reach it any more.
+        Participant {
+            installation: Installation {
+                host: "client-host".into(),
+                ..installation
+            },
+            route: Route::Client(ClientId::new(1)),
+            state: "preparing".into(),
+        },
+    ];
+    store.phase(Phase::Prepare).unwrap();
+    assert_eq!(
+        staged.status(&operation),
+        Some(update::transaction::Status::Prepared)
+    );
+    let journal = run_store(&isolated_paths(root.path()), store).unwrap();
+    assert_eq!(journal.phase, Phase::Failed);
+    assert_ne!(
+        staged.status(&operation),
+        Some(update::transaction::Status::Prepared)
+    );
+    assert!(
+        journal
+            .errors
+            .iter()
+            .any(|error| error.contains("/yinz on client-host")),
+        "{:?}",
+        journal.errors
+    );
+    let reason = journal.failed_update_reason().unwrap();
+    assert!(reason.contains("session exited"), "{reason}");
+}
+
 #[test]
 fn restored_update_reports_prepare_phase_write_failure() {
     let root = tempfile::tempdir().unwrap();
@@ -242,7 +565,7 @@ fn restored_update_reports_prepare_phase_write_failure() {
     store.save().unwrap();
     drop(store);
 
-    let _server = Server::new(socket.clone(), inventory, false);
+    let _server = Server::new(socket.clone(), inventory, UNSETTLED);
     let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
     let store = Store::open_active(&socket, root.path()).unwrap();
     run_store(&paths, store).unwrap();
@@ -355,7 +678,7 @@ fn recover_installation_owned_by_another_update(state: &str) -> (Store, Result<(
         .errors
         .push(format!("Preparation failed: {error:#}"));
     store.phase(Phase::Prepare).unwrap();
-    let server = Server::new(socket.clone(), inventory, false);
+    let server = Server::new(socket.clone(), inventory, UNSETTLED);
     let mut source = Connection::connect(&socket).unwrap();
     let result = recover(
         &yinz_runtime::RuntimePaths::from_process().unwrap(),
@@ -448,7 +771,7 @@ fn recovery_commit_reports_installation_failure_in_returned_and_latest_error() {
     let _server = Server::with_clients(
         socket.clone(),
         move || replacement.clone(),
-        false,
+        UNSETTLED,
         move |id, request| {
             assert_eq!(id, client);
             assert!(matches!(
@@ -626,8 +949,11 @@ mod session_rollback_feedback {
                 current
             }
         };
-        let server =
-            Server::with_clients(socket.clone(), inventory, false, move |client, request| {
+        let server = Server::with_clients(
+            socket.clone(),
+            inventory,
+            UNSETTLED,
+            move |client, request| {
                 if client == other_client {
                     assert!(matches!(
                         request,
@@ -662,7 +988,8 @@ mod session_rollback_feedback {
                     },
                     request => panic!("unexpected client request: {request:?}"),
                 }
-            });
+            },
+        );
         let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
         let error = format!("{:#}", run_store(&paths, store).unwrap_err());
         for command in server.commands.lock().iter() {

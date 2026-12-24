@@ -54,8 +54,10 @@ checked before the build and again before preparation; an unsupported one stops
 the operation before anything is published. A client that attaches later without
 source-update support is disconnected from the session instead, and the operation
 continues without changing its installation. A newly attached client whose target
-was not built stops preparation before publication. Other structural changes are
-checked again at quiescence by the existing coordinator.
+was not built stops preparation before publication. The session stays usable until
+every installation is staged, so clients and remote panes opened meanwhile are staged
+too, and the session can be renamed. Other structural changes are checked again when the
+coordinator pauses the session for the transfer.
 
 ## Native windows
 

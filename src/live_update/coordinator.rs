@@ -343,6 +343,9 @@ pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) ->
             source.is_some() || store.journal.phase != Phase::Discover,
             "the source server is unavailable; no installation was changed"
         );
+        if source.is_none() && nothing_released(&store) && source_exited(&store) {
+            return abandon_exited_source(paths, &mut store);
+        }
         let mut recreated = false;
         if !store.journal.handoff_committed && source.is_none() && store.journal.source.is_some() {
             match recreate_source(paths, &mut store) {
@@ -385,7 +388,7 @@ pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) ->
         store.save()?;
         record_discovery_failure(&mut store, error)?;
         if let Some(source) = source.as_mut() {
-            let _ = source.request(
+            let told = source.request(
                 &store.journal.operation,
                 Command::Notify {
                     text: format!(
@@ -394,6 +397,17 @@ pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) ->
                     ),
                 },
             );
+            if told.is_err() && nothing_released(&store) {
+                // The session may have been quit meanwhile, and nobody else may come to release
+                // the installations. A server closes its connections before it is gone.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !source_exited(&store) && Instant::now() < deadline {
+                    std::thread::park_timeout(Duration::from_millis(50));
+                }
+                if source_exited(&store) {
+                    abandon_exited_source(paths, &mut store).non_fatal();
+                }
+            }
         }
     }
     result.map(|()| store.journal)
@@ -654,6 +668,39 @@ fn require_prerelease_support(
     Ok(())
 }
 
+/// Check every terminal without pausing the session or changing anything in it. The answer can
+/// be out of date by the time of the transfer, which prepares the session again.
+fn check_transfer(
+    store: &Store,
+    source: &mut Connection,
+) -> Result<yinz_types::session_migration::SessionMigrationInventory> {
+    serde_json::from_value(source.request(&store.journal.operation, Command::PrepareMigration)?)
+        .context("decode session transfer check")
+}
+
+/// Find the hosts that take part and report a session that cannot be transferred, before
+/// anything is staged. The session must be open again when this returns: staging downloads and
+/// uploads releases, which can take minutes, and a paused session discards what is typed.
+fn preflight_update(
+    store: &Store,
+    source: &mut Connection,
+) -> Result<yinz_types::session_migration::SessionMigrationInventory> {
+    match check_transfer(store, source) {
+        Ok(migration) => return Ok(migration),
+        Err(error) => log::info!(
+            "session update operation={} settles the session before staging: {error:#}",
+            store.journal.operation
+        ),
+    }
+    // The check also refuses what preparation resolves: watchers, open overlays and work in
+    // flight. Pause for that alone. A refusal that remains is a reason to stop now.
+    let migration = wait_for_update_preparation(store, source)?;
+    source
+        .request(&store.journal.operation, Command::AbortMigration)
+        .context("reopen the session while its update is staged")?;
+    Ok(migration)
+}
+
 fn wait_for_update_preparation(
     store: &Store,
     source: &mut Connection,
@@ -896,6 +943,32 @@ fn reconcile_update_participants(
     prepare_update_participants(paths, store, source, release)
 }
 
+/// Clients and hosts can join while the others are staged, since the session stays open. Stage
+/// them too before it is paused, repeating while each pass finds more.
+fn stage_new_participants(
+    paths: &yinz_runtime::RuntimePaths,
+    store: &mut Store,
+    source: &mut Connection,
+    release: &update::Release,
+) -> Result<()> {
+    loop {
+        let known = store.journal.participants.len();
+        // A refusal here can be momentary. The pause that follows waits for it or reports it.
+        if let Ok(migration) = check_transfer(store, source) {
+            store.journal.migration = Some(migration);
+        }
+        let migration = store
+            .journal
+            .migration
+            .clone()
+            .context("missing migration inventory")?;
+        reconcile_update_participants(paths, store, source, release, &migration)?;
+        if store.journal.participants.len() == known {
+            return Ok(());
+        }
+    }
+}
+
 /// The release is resolved exactly once, before any participant is prepared.
 pub(super) fn execute_release(
     paths: &yinz_runtime::RuntimePaths,
@@ -926,7 +999,7 @@ pub(super) fn execute_release(
     }
     store.begin_preparation(&release)?;
     let prepared = (|| {
-        let migration = wait_for_update_preparation(store, source)?;
+        let migration = preflight_update(store, source)?;
         store.journal.migration = Some(migration);
         store.save()?;
         let mut installation: Installation = serde_json::from_value(participate(
@@ -989,7 +1062,6 @@ pub(super) fn execute_release(
             }
         }
         if already_current {
-            source.request(&operation, Command::AbortMigration)?;
             store.phase(Phase::Complete)?;
             source.request(&operation,Command::Notify{text:format!("Yinz {target} ({}) is up to date. {} legacy clients need a manual update/restart on their host to verify their running version.",release.channel.label(),store.journal.restart_required.len())})?;
             return Ok(());
@@ -1010,7 +1082,7 @@ pub(super) fn execute_release(
             },
         )?;
         prepare_update_participants(paths, store, source, &release)?;
-        Ok(())
+        stage_new_participants(paths, store, source, &release)
     })();
     if let Err(error) = prepared {
         store
@@ -1025,8 +1097,8 @@ pub(super) fn execute_release(
     }
     // Whether the source carried agent lifecycle tracking and will hand over its reports.
     let mut source_forwards = false;
-    // Pause old plugin workers before replacing their installed sources. Every
-    // installation has already staged and validated its generation at this point.
+    // Pause the session and its old plugin workers before replacing their installed
+    // sources. Every installation has already staged and validated its generation.
     let publication = (|| {
         store.phase(Phase::Quiesce)?;
         source.request(
@@ -1036,6 +1108,14 @@ pub(super) fn execute_release(
             },
         )?;
         let migration = wait_for_update_preparation(store, source)?;
+        // The session can have been renamed until this pause. The replacement takes the
+        // current name, and a rollback gives that one back.
+        store
+            .journal
+            .source
+            .as_mut()
+            .context("missing source inventory")?
+            .session = migration.session_name.to_string();
         reconcile_update_participants(paths, store, source, &release, &migration)?;
         store.journal.migration = Some(migration);
         store.save()?;
@@ -1162,7 +1242,14 @@ pub(super) fn execute_release(
             forward_agent_reports(&operation, source, &mut replacement)
                 .context("hand the source's agent reports to the replacement")?;
         }
-        replacement.rename(&operation, &inventory.session)?;
+        let session = store
+            .journal
+            .source
+            .as_ref()
+            .context("missing source inventory")?
+            .session
+            .clone();
+        replacement.rename(&operation, &session)?;
         store.phase(Phase::Reconnect)?;
         store.journal.handoff_committed = true;
         store.save()?;
@@ -2058,45 +2145,9 @@ fn initialize_recovery_source(store: &Store, source: &mut Connection) -> Result<
     Ok(())
 }
 
-/// Recover a source which died after its full frozen snapshot became durable,
-/// while the coordinator still has authority to roll the installation back.
-fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<Connection> {
-    anyhow::ensure!(
-        !store.journal.handoff_committed,
-        "cannot cold-roll back a committed handoff"
-    );
-    anyhow::ensure!(!store.journal.source_restored,"the restored source already resumed input; use normal session recovery instead of replaying its stale update snapshot");
-    ensure_process_dead(&source_identity(store)?)?;
-    store.phase(Phase::Recovering)?;
+/// Roll back what can be reached without the source session, and record the rest as errors.
+fn roll_back_without_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<()> {
     let operation = store.journal.operation.clone();
-    let mut destination = locate_server(store, true)?;
-    if let Some(destination) = destination.as_mut() {
-        let identity = destination.request(&operation, Command::Identity)?;
-        if identity
-            .get("initialized")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        {
-            anyhow::ensure!(
-                identity
-                    .get("update_operation")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(&operation),
-                "replacement belongs to another update"
-            );
-            let public_owner = Connection::connect(&store.journal.source_socket)
-                .ok()
-                .and_then(|mut connection| query_identity(&mut connection, &operation).ok());
-            if public_owner.as_ref() == store.journal.replacement_identity.as_ref() {
-                destination.rename(&operation, &format!(".update-{operation}"))?;
-            }
-            destination.request(&operation, Command::AbortMigration)?;
-        }
-    } else if let Some(identity) = &store.journal.replacement_identity {
-        ensure_process_dead(identity)?;
-    }
-    release_cold_snapshot(store)?;
-    forget_agent_tracking(store, true).context("omit agent tracking from a cold recovery")?;
     let server_host = store
         .journal
         .participants
@@ -2132,7 +2183,7 @@ fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Res
             Route::Remote{host,helper,..}=>transport::remote_participant(host,helper,&invocation,&config.env),
             Route::Server=>participate(paths, invocation),
             Route::Client(_) if participant.installation.host==server_host=>participate(paths, invocation),
-            Route::Client(_)=>Err(anyhow!("remote client installation {} is disconnected; its rollback receipt remains pending",participant.installation.executable.display())),
+            Route::Client(_)=>Err(anyhow!("remote client installation {} on {} is disconnected; its rollback receipt remains pending",participant.installation.executable.display(),participant.installation.host)),
         };
         match result {
             Ok(_) => set_installation_state(&mut store.journal, index, "rolled_back"),
@@ -2141,6 +2192,103 @@ fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Res
         store.save()?;
     }
     store.journal.errors.extend(failures);
+    Ok(())
+}
+
+/// Whether an update that staged installations never began to take the source's terminals. If
+/// that source exits, no session is left to recreate or to hand anything back to.
+fn nothing_released(store: &Store) -> bool {
+    let journal = &store.journal;
+    !matches!(
+        journal.phase,
+        Phase::Discover | Phase::Complete | Phase::Failed
+    ) && !journal.handoff_committed
+        && journal.replacement_identity.is_none()
+        && journal.recovery_source_identity.is_none()
+        && !journal.snapshot.exists()
+}
+
+fn source_exited(store: &Store) -> bool {
+    source_identity(store)
+        .and_then(|identity| ensure_process_dead(&identity))
+        .is_ok()
+}
+
+/// End the update of a session that was quit, or whose server died, while installations were
+/// staged. Nothing was published, so an installation that only its lost client could reach
+/// still runs its old release and does not keep the update open.
+fn abandon_exited_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<()> {
+    store.phase(Phase::Recovering)?;
+    let result = (|| {
+        roll_back_without_source(paths, store)?;
+        anyhow::ensure!(
+            store
+                .journal
+                .participants
+                .iter()
+                .filter(|participant| !matches!(participant.route, Route::Client(_)))
+                .all(|participant| matches!(
+                    participant.state.as_str(),
+                    "inventoried" | "rolled_back"
+                )),
+            "the session exited before its terminals were transferred, and its staged \
+             installations still require recovery: {}",
+            store.journal.errors.join("; ")
+        );
+        cleanup_remote_helpers(paths, store)?;
+        store.journal.errors.push(
+            "The session exited before its terminals were transferred; no installation was \
+             changed"
+                .into(),
+        );
+        store.phase(Phase::Failed)
+    })();
+    if result.is_err() {
+        store.phase(Phase::RecoveryRequired)?;
+    }
+    result
+}
+
+/// Recover a source which died after its full frozen snapshot became durable,
+/// while the coordinator still has authority to roll the installation back.
+fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<Connection> {
+    anyhow::ensure!(
+        !store.journal.handoff_committed,
+        "cannot cold-roll back a committed handoff"
+    );
+    anyhow::ensure!(!store.journal.source_restored,"the restored source already resumed input; use normal session recovery instead of replaying its stale update snapshot");
+    ensure_process_dead(&source_identity(store)?)?;
+    store.phase(Phase::Recovering)?;
+    let operation = store.journal.operation.clone();
+    let mut destination = locate_server(store, true)?;
+    if let Some(destination) = destination.as_mut() {
+        let identity = destination.request(&operation, Command::Identity)?;
+        if identity
+            .get("initialized")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            anyhow::ensure!(
+                identity
+                    .get("update_operation")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(&operation),
+                "replacement belongs to another update"
+            );
+            let public_owner = Connection::connect(&public_socket(&store.journal))
+                .ok()
+                .and_then(|mut connection| query_identity(&mut connection, &operation).ok());
+            if public_owner.as_ref() == store.journal.replacement_identity.as_ref() {
+                destination.rename(&operation, &format!(".update-{operation}"))?;
+            }
+            destination.request(&operation, Command::AbortMigration)?;
+        }
+    } else if let Some(identity) = &store.journal.replacement_identity {
+        ensure_process_dead(identity)?;
+    }
+    release_cold_snapshot(store)?;
+    forget_agent_tracking(store, true).context("omit agent tracking from a cold recovery")?;
+    roll_back_without_source(paths, store)?;
     anyhow::ensure!(
         store
             .journal
@@ -2316,6 +2464,15 @@ fn record_replacement(store: &mut Store, replacement: &mut Connection) -> Result
     store.save()
 }
 
+/// Where the session's owner listens. The journal is filed under the name the session had when
+/// its update started, and it may have been renamed before the transfer.
+fn public_socket(journal: &Journal) -> std::path::PathBuf {
+    journal.source.as_ref().map_or_else(
+        || journal.source_socket.clone(),
+        |source| journal.source_socket.with_file_name(&source.session),
+    )
+}
+
 fn locate_server(store: &Store, replacement: bool) -> Result<Option<Connection>> {
     let expected = if replacement {
         store.journal.replacement_identity.clone()
@@ -2338,6 +2495,7 @@ fn locate_server(store: &Store, replacement: bool) -> Result<Option<Connection>>
         .source_socket
         .with_file_name(format!(".rollback-{}", store.journal.operation));
     for path in [
+        &public_socket(&store.journal),
         &store.journal.source_socket,
         &store.journal.replacement_socket,
         &retired,
@@ -2934,7 +3092,7 @@ fn recover(
                 let current: Inventory =
                     serde_json::from_value(destination.request(&operation, Command::Inventory)?)
                         .context("inspect recovery destination endpoint")?;
-                let public_owner = Connection::connect(&store.journal.source_socket)
+                let public_owner = Connection::connect(&public_socket(&store.journal))
                     .ok()
                     .and_then(|mut connection| query_identity(&mut connection, &operation).ok());
                 if current.session == original
@@ -3023,10 +3181,15 @@ fn recover(
         let current: Inventory =
             serde_json::from_value(source.request(&operation, Command::Inventory)?)
                 .context("inspect source recovery endpoint")?;
-        let public_owner = Connection::connect(&store.journal.source_socket)
+        let public_owner = Connection::connect(&public_socket(&store.journal))
             .ok()
             .and_then(|mut connection| query_identity(&mut connection, &operation).ok());
-        if current.session != original || public_owner.as_ref() != Some(&source_identity(store)?) {
+        // A source that never released its terminals never gave its name up either. A different
+        // one is the user's, and it stays.
+        if released
+            && (current.session != original
+                || public_owner.as_ref() != Some(&source_identity(store)?))
+        {
             source.rename(&operation, &original)?;
         }
         store.journal.source_restored = true;
