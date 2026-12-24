@@ -105,6 +105,73 @@ fn a_title_reaches_the_signals_through_the_sideband() {
     assert_eq!(state.take_title(), None);
 }
 
+/// Each of these characters has the byte 0x9C in its UTF-8 form.
+const CARRY_9C: [&str; 6] = ["✳ Claude Code", "✓ done", "✨", "a ➜ b", "“quoted”", "末"];
+
+#[test]
+fn a_title_with_a_0x9c_byte_inside_a_character_arrives_whole_and_rings_no_bell() {
+    for text in CARRY_9C {
+        assert!(text.as_bytes().contains(&0x9c), "{text}");
+        for code in ["0", "2"] {
+            for terminator in ["\x07", "\x1b\\"] {
+                let sideband = format!("\x1b]{code};box:main | {text}{terminator}");
+                // A frame may end anywhere, also inside the character.
+                for split in 0..=sideband.len() {
+                    let (first, second) = sideband.as_bytes().split_at(split);
+                    let mut state = TerminalState::new(2, 8);
+                    state.apply_frame(&frame_of(8, 2, 0, first)).unwrap();
+                    state.apply_frame(&frame_of(8, 2, 1, second)).unwrap();
+                    assert_eq!(
+                        state.take_title(),
+                        Some(Some(format!("box:main | {text}"))),
+                        "{sideband:?} split at {split}"
+                    );
+                    assert_eq!(state.take_bells(), 0, "{sideband:?} split at {split}");
+                }
+            }
+        }
+        // The next bell is still a bell.
+        let mut state = TerminalState::new(2, 8);
+        let sideband = format!("\x1b]0;{text}\x07\x07");
+        state
+            .apply_frame(&frame_of(8, 2, 0, sideband.as_bytes()))
+            .unwrap();
+        assert_eq!(state.take_title(), Some(Some(text.to_owned())));
+        assert_eq!(state.take_bells(), 1);
+    }
+}
+
+#[test]
+fn notifications_with_a_0x9c_byte_inside_a_character_arrive_whole() {
+    for text in CARRY_9C {
+        for terminator in ["\x07", "\x1b\\"] {
+            let mut state = TerminalState::new(2, 8);
+            let sideband = format!(
+                "\x1b]9;{text}{terminator}\
+                 \x1b]99;i=7:d=0:p=title;{text}{terminator}\
+                 \x1b]99;i=7:p=body;{text} body{terminator}"
+            );
+            state
+                .apply_frame(&frame_of(8, 2, 0, sideband.as_bytes()))
+                .unwrap();
+            assert_eq!(
+                state.take_notifications(),
+                [
+                    Notification {
+                        title: None,
+                        body: text.to_owned()
+                    },
+                    Notification {
+                        title: Some(text.to_owned()),
+                        body: format!("{text} body")
+                    },
+                ]
+            );
+            assert_eq!(state.take_bells(), 0, "{text}");
+        }
+    }
+}
+
 #[test]
 fn an_empty_title_resets_it() {
     let mut state = TerminalState::new(2, 8);

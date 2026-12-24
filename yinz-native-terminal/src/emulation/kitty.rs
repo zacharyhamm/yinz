@@ -287,7 +287,9 @@ impl ApcFilter {
                     self.state = FilterState::OscForwardEsc;
                     Step::forward(&[])
                 },
-                0x07 | 0x9c => {
+                // The server sends UTF-8, where 0x9C is part of a character such as ✳ and
+                // never the C1 string terminator.
+                0x07 => {
                     self.state = FilterState::Ground;
                     self.finish_osc(&[byte])
                 },

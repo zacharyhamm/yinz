@@ -290,7 +290,7 @@ fn clipboard_updates_preserve_large_ascii_and_unicode_selections() {
 fn osc_limits_reject_overflow_and_recover_at_the_terminator() {
     for (prefix, limit) in [("2;", MAX_OSC_LEN), ("52;c;", MAX_CLIPBOARD_OSC_LEN)] {
         for extra in [0, 1] {
-            for terminator in [b"\x07".as_slice(), b"\x1b\\", b"\x9c"] {
+            for terminator in [b"\x07".as_slice(), b"\x1b\\"] {
                 let mut parser = ApcFilter::new();
                 for byte in b"\x1b]".iter().copied().chain(prefix.bytes()) {
                     parser.advance(byte);
@@ -319,6 +319,28 @@ fn osc_limits_reject_overflow_and_recover_at_the_terminator() {
                     ))
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn an_overflowing_osc_ends_at_its_terminator_and_not_inside_a_character() {
+    // The limit falls on every byte of the character in turn.
+    for padding in 0..3 {
+        for terminator in ["\x07", "\x1b\\"] {
+            let text = "✳".repeat(MAX_OSC_LEN);
+            let content = format!("\x1b]2;{}{text}{terminator}", "a".repeat(padding));
+            let mut parser = ApcFilter::new();
+            let kinds: Vec<_> = content
+                .bytes()
+                .map(|byte| parser.advance(byte).kind)
+                .filter(|kind| *kind != Kind::Forward)
+                .collect();
+            assert_eq!(kinds, [Kind::Boundary], "{padding} {terminator:?}");
+            let title = "\x1b]2;✳\x07";
+            let last = title.bytes().map(|byte| parser.advance(byte).kind).last();
+            let expected = OscSignal::Title(Some("✳".into()));
+            assert_eq!(last, Some(Kind::Signal(expected)));
         }
     }
 }
