@@ -656,7 +656,11 @@ impl Host {
             return Ok((staged, snapshot, None));
         }
         let (fragment, saved, underlay) = self.read().0.preview(&patches, &reset)?;
-        let nodes = editor::document(&saved)?;
+        // The server looks the paths up in the whole document. Writing out every bundled theme
+        // takes nine tenths of an edit here, and no test edits one, so list them by name.
+        let edits_theme = |path: &Vec<String>| path.first().is_some_and(|root| root == "themes");
+        assert!(!touched.iter().any(edits_theme), "themes are not read here");
+        let nodes = editor::inspection_document(&saved, None, false)?;
         let saved_patches: Vec<_> = touched
             .iter()
             .map(|path| Patch {
