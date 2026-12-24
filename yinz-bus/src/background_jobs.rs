@@ -307,7 +307,11 @@ fn background_jobs_with_runtime(
                 }
                 let info = current_session_info.lock().unwrap().clone();
                 let layout = current_session_layout.lock().unwrap().clone();
-                session_checkpoint.write(name, info, &layout).non_fatal();
+                let written = session_checkpoint.write(name, info, &layout);
+                if session_checkpoint.is_closed() {
+                    break;
+                }
+                written.non_fatal();
                 // An overdue tick can be ready immediately; let abort stop catch-up writes.
                 tokio::task::yield_now().await;
             }
@@ -1470,6 +1474,8 @@ pub struct SessionCheckpointWriter {
     /// The session-info dir (`RuntimePaths::session_info_dir`); `None` for a disabled writer.
     cache_dir: Option<PathBuf>,
     name: Mutex<Option<SessionName>>,
+    /// Set once the session has saved what it ends with, or has stopped waiting for that.
+    closed: AtomicBool,
     progress: Mutex<CheckpointProgress>,
     #[cfg(test)]
     before_write: Option<Box<dyn Fn() + Send + Sync>>,
@@ -1502,6 +1508,7 @@ impl SessionCheckpointWriter {
         Self {
             cache_dir,
             name: Mutex::new(None),
+            closed: AtomicBool::new(false),
             progress: Mutex::default(),
             #[cfg(test)]
             before_write: None,
@@ -1533,11 +1540,43 @@ impl SessionCheckpointWriter {
                 .map(|(phase, since)| (phase, since.elapsed()))
         )
     }
+
+    /// Refuse every write that has not begun, so that a session that has ended is not saved
+    /// again.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     pub fn write(
+        &self,
+        session_name: SessionName,
+        session_info: SessionInfo,
+        layout: &(String, BTreeMap<String, String>),
+    ) -> Result<()> {
+        self.publish(session_name, session_info, layout, false)
+    }
+
+    /// Write the checkpoint a session ends with, and close the writer. The periodic writer can
+    /// be waiting for this write with an older layout, which must not replace this one.
+    pub fn write_last(
+        &self,
+        session_name: SessionName,
+        session_info: SessionInfo,
+        layout: &(String, BTreeMap<String, String>),
+    ) -> Result<()> {
+        self.publish(session_name, session_info, layout, true)
+    }
+
+    fn publish(
         &self,
         session_name: SessionName,
         mut session_info: SessionInfo,
         layout: &(String, BTreeMap<String, String>),
+        last: bool,
     ) -> Result<()> {
         #[cfg(test)]
         if let Some(before_write) = &self.before_write {
@@ -1553,6 +1592,7 @@ impl SessionCheckpointWriter {
             .unwrap_or_else(|error| error.into_inner())
             .waiting -= 1;
         let mut name = name.map_err(|_| anyhow!("checkpoint lock poisoned"))?;
+        anyhow::ensure!(!self.is_closed(), "the session has already ended");
         let name = name.get_or_insert(session_name);
         session_info.name = name.clone();
         let result = yinz_runtime::session_checkpoint::write_checkpoint_with_progress(
@@ -1571,6 +1611,9 @@ impl SessionCheckpointWriter {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .phase = None;
+        if last && result.is_ok() {
+            self.close();
+        }
         result
     }
 

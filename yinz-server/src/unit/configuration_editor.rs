@@ -509,6 +509,7 @@ fn session(
 ) {
     let (screen_tx, screen_rx) = channels::unbounded();
     let session = SessionMetaData {
+        final_save: Default::default(),
         shutdown: Default::default(),
         senders: ThreadSenders {
             context: Some(crate::test_context()),

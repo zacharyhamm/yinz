@@ -17,16 +17,16 @@ fn noninteractive_connections() -> (SessionState, [ClientId; 5]) {
 #[test]
 fn only_interactive_clients_keep_the_session_active() {
     let (mut session, [cli, pipe, events, pane_renders, watcher]) = noninteractive_connections();
-    assert!(!session.active_clients_are_connected());
+    assert!(!session.has_interactive_clients());
 
     let first = session.new_client().unwrap();
     let second = session.new_client().unwrap();
     session.interactive_clients.extend([first, second]);
-    assert!(session.active_clients_are_connected());
+    assert!(session.has_interactive_clients());
     session.remove_client(first);
-    assert!(session.active_clients_are_connected());
+    assert!(session.has_interactive_clients());
     session.remove_client(second);
-    assert!(!session.active_clients_are_connected());
+    assert!(!session.has_interactive_clients());
     assert_eq!(session.clients, [cli, pipe, events, pane_renders].into());
     assert_eq!(session.watcher_client_ids(), vec![watcher]);
 }

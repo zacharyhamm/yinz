@@ -213,3 +213,135 @@ fn agent_gone_from_a_clean_session_leaves_the_saved_layout() {
     });
     yinz.quit();
 }
+
+/// A session that automatic saves cover, none of which comes due while a test runs.
+fn start_session_between_saves(extra_config: &str) -> TestSession {
+    start_serializing_session(&format!("disable_session_metadata false\n{extra_config}"))
+}
+
+fn session_folder(yinz: &TestSession) -> std::path::PathBuf {
+    yinz_integration_tests::test_env::paths().session_info_folder(
+        &yinz_types::internal_ids::SessionName::new(yinz.session_name()),
+    )
+}
+
+/// The layout an ended session left behind, if any. Read once: ending it has finished.
+fn saved_layout(yinz: &TestSession) -> Option<String> {
+    let checkpoint =
+        yinz_runtime::session_checkpoint::SessionCheckpoint::read(&session_folder(yinz)).unwrap();
+    std::fs::read_to_string(checkpoint.layout_path()).ok()
+}
+
+fn open_pane_running(yinz: &TestSession, command: &str) -> yinz_integration_tests::FakePtyHandle {
+    yinz.run_suspended_command(&[command]);
+    yinz.wait_until("suspended pane opened", |screen| screen.contains(command));
+    yinz.send_stdin(b"\r");
+    yinz.expect_pty_spawn()
+}
+
+/// Saves a session, replaces one of its panes and ends it, then restores it.
+fn check_final_layout(end: impl FnOnce(&TestSession)) {
+    let mut yinz = start_session_between_saves("");
+    wait_for_layout_loaded(&yinz);
+    for _ in 0..2 {
+        yinz.expect_pty_spawn();
+    }
+    let earlier = open_pane_running(&yinz, "earlier-command");
+    yinz.save_session();
+    // What changes after a save must not wait for the next one, in either direction.
+    earlier.exit(Some(0));
+    yinz.wait_until("earlier command exited", |screen| {
+        screen.contains("EXIT CODE: 0")
+    });
+    yinz.send_stdin(&keys::ctrl('c'));
+    yinz.wait_until("earlier pane closed", |screen| {
+        !screen.contains("earlier-command")
+    });
+    open_pane_running(&yinz, "latest-command");
+
+    end(&yinz);
+    yinz.wait_for_exit();
+
+    let layout = saved_layout(&yinz).expect("the session's layout was saved");
+    assert!(layout.contains("latest-command"), "{layout}");
+    assert!(!layout.contains("earlier-command"), "{layout}");
+    // Only an attached client has a focused tab to record.
+    assert!(
+        layout
+            .lines()
+            .any(|line| line.contains(r#"tab name="beta""#) && line.contains("focus=true")),
+        "{layout}"
+    );
+    yinz.resurrect(TERMINAL_SIZE);
+    yinz.wait_until("restored command waits to be run", |screen| {
+        screen.contains("latest-command") && screen.contains("beta")
+    });
+    yinz.quit();
+}
+
+#[test]
+fn quitting_saves_the_layout_the_session_ended_with() {
+    check_final_layout(|yinz| {
+        let (exit_code, reported) =
+            yinz.run_actions_reporting(vec![yinz_types::input::actions::Action::Quit]);
+        assert_eq!(exit_code, 0, "{reported}");
+    });
+}
+
+#[test]
+fn killing_a_session_saves_the_layout_it_ended_with() {
+    check_final_layout(|yinz| {
+        yinz_session::sessions::kill_session(
+            &yinz_integration_tests::test_env::paths(),
+            &yinz_types::internal_ids::SessionName::new(yinz.session_name()),
+        )
+        .unwrap();
+    });
+}
+
+#[test]
+fn ending_a_session_saves_nothing_it_would_not_save_while_running() {
+    for config in [
+        "session_serialization false\ndisable_session_metadata false",
+        "session_serialization true\ndisable_session_metadata true",
+    ] {
+        let mut yinz = TestRunner::new(TERMINAL_SIZE)
+            .with_config(config)
+            .with_layout(LayoutInfo::Stringified(RESURRECT_LAYOUT.to_string()))
+            .start();
+        wait_for_layout_loaded(&yinz);
+        for _ in 0..2 {
+            yinz.expect_pty_spawn();
+        }
+        open_pane_running(&yinz, "unsaved-command");
+        yinz.quit();
+        assert_eq!(saved_layout(&yinz), None, "{config}");
+    }
+
+    // Nothing sets this session apart from the layout it opened with.
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config("session_serialization true\ndisable_session_metadata false")
+        .start();
+    yinz.expect_pty_spawn();
+    yinz.wait_for_app_load();
+    yinz.quit();
+    assert_eq!(saved_layout(&yinz), None);
+}
+
+#[test]
+fn a_session_killed_to_be_deleted_leaves_nothing_behind() {
+    let mut yinz = start_session_between_saves("");
+    wait_for_layout_loaded(&yinz);
+    for _ in 0..2 {
+        yinz.expect_pty_spawn();
+    }
+    open_pane_running(&yinz, "discarded-command");
+    yinz_session::sessions::delete_session(
+        &yinz_integration_tests::test_env::paths(),
+        &yinz_types::internal_ids::SessionName::new(yinz.session_name()),
+        true,
+    )
+    .unwrap();
+    yinz.wait_for_exit();
+    assert!(!session_folder(&yinz).exists());
+}

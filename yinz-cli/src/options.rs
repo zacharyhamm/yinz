@@ -206,7 +206,8 @@ pub struct CliOptions {
     #[serde(default)]
     pub styled_underlines: Option<bool>,
 
-    /// The interval at which to serialize sessions for resurrection (in seconds)
+    /// The interval at which to serialize sessions for resurrection (in seconds). A session is
+    /// also serialized as it ends.
     #[clap(long, value_parser)]
     pub serialization_interval: Option<u64>,
 

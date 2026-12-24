@@ -1913,6 +1913,9 @@ pub(super) fn dispatch(
         ScreenInstruction::SaveSession(_client_id, completion_tx) => {
             screen.save_session(completion_tx)?;
         },
+        ScreenInstruction::SaveEndingSession(completion) => {
+            screen.save_ending_session(completion)?;
+        },
         ScreenInstruction::Notify(text, pane_id, on_click, completion) => {
             screen.receive_toast(text, pane_id, on_click, None, completion)?;
         },

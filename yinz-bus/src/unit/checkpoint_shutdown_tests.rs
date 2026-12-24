@@ -40,6 +40,7 @@ fn checkpoint_task_finishes_before_background_thread_on_exit_and_receive_error()
         bus.senders.session_checkpoint = Arc::new(SessionCheckpointWriter {
             cache_dir: Some(root.path().to_owned()),
             name: Mutex::new(None),
+            closed: AtomicBool::new(false),
             progress: Mutex::default(),
             before_write: Some(write_barrier(started, released)),
             after_abort: None,
@@ -96,6 +97,7 @@ fn checkpoint_shutdown_does_not_start_overdue_writes_after_cancellation() {
     bus.senders.session_checkpoint = Arc::new(SessionCheckpointWriter {
         cache_dir: Some(root.path().to_owned()),
         name: Mutex::new(None),
+        closed: AtomicBool::new(false),
         progress: Mutex::default(),
         before_write: Some(Box::new(move || {
             observed.fetch_add(1, Ordering::SeqCst);

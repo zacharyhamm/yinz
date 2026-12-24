@@ -312,6 +312,9 @@ pub enum ScreenInstruction {
     DumpLayout(Option<PathBuf>, ClientId, Option<NotificationEnd>), // PathBuf is the default configured
     // shell
     SaveSession(ClientId, Option<NotificationEnd>),
+    /// Save the layout of a session that is ending, unless the periodic save would skip it too.
+    /// The handle drops when the save has finished or was skipped.
+    SaveEndingSession(NotificationEnd),
     DumpLayoutToPlugin {
         plugin_id: PluginId,
         tab_index: Option<TabId>,

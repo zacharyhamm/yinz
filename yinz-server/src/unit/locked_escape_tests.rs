@@ -22,6 +22,7 @@ fn key(value: &str) -> KeyWithModifier {
 
 fn session() -> SessionMetaData {
     SessionMetaData {
+        final_save: Default::default(),
         keyboards: HashMap::new(),
         shutdown: Default::default(),
         senders: ThreadSenders {

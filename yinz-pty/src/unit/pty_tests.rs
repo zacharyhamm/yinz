@@ -6717,6 +6717,7 @@ fn save_session_reports_whether_its_checkpoint_was_published() {
                 session_name: SessionName::new("saved"),
                 session_info: Default::default(),
                 session_layout_metadata: Default::default(),
+                ending: false,
                 completion_tx: Some(completion),
             })
             .unwrap();

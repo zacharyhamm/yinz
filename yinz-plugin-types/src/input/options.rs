@@ -374,7 +374,8 @@ pub struct Options {
     #[serde(default)]
     pub styled_underlines: Option<bool>,
 
-    /// The interval at which to serialize sessions for resurrection (in seconds)
+    /// The interval at which to serialize sessions for resurrection (in seconds). A session is
+    /// also serialized as it ends.
     pub serialization_interval: Option<ElapsedSeconds>,
 
     /// If true, will disable writing session metadata to disk

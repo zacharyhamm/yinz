@@ -18,6 +18,7 @@ fn session_with(
         ..Default::default()
     };
     SessionMetaData {
+        final_save: Default::default(),
         senders,
         data_access: std::sync::Arc::new(yinz_storage::data_access::DataAccess::sqlite(
             std::path::Path::new("/unused"),
@@ -1295,4 +1296,43 @@ fn native_refusal_prefix_route() {
     );
     assert!(drains.is_empty());
     assert!(os.refused.lock().is_none());
+}
+
+/// The saved layout records the focus of the clients the screen knows, so the screen must hear
+/// of the save before it hears that the last of them has gone.
+#[test]
+fn the_final_save_is_asked_for_before_the_last_client_is_removed() {
+    for (departure, other_client, saves) in [
+        (Departure::Quit, false, true),
+        (Departure::Quit, true, false),
+        (Departure::AttachFailed, false, false),
+    ] {
+        let AttachingClient {
+            session,
+            state,
+            client,
+            screen_rx,
+            ..
+        } = detached_session_with_attaching_client();
+        with_session_mut(&session, |session| session.final_save.enabled = true).unwrap();
+        if other_client {
+            let mut state = state.write().unwrap();
+            let other = state.new_client().unwrap();
+            state.attach_interactive(other, true);
+        }
+        let mut os: Box<dyn ServerOsApi> = Box::new(crate::capturing_os::CapturingOs::default());
+        let ends = retire_departing_client(client, departure, &mut os, &state, &session).unwrap();
+        assert_eq!(ends, saves);
+        let received: Vec<&'static str> = screen_rx
+            .try_iter()
+            .map(|(instruction, _)| (&instruction).into())
+            .filter(|name| ["SaveEndingSession", "RemoveClient"].contains(name))
+            .collect();
+        let expected: &[_] = if saves {
+            &["SaveEndingSession", "RemoveClient"]
+        } else {
+            &["RemoveClient"]
+        };
+        assert_eq!(received, expected);
+    }
 }

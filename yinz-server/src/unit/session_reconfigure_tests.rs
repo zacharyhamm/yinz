@@ -203,6 +203,7 @@ fn background_reconfiguration_validation_and_enqueue_failures_complete_synchrono
 
 fn reconfiguration_session(senders: ThreadSenders) -> SessionMetaData {
     SessionMetaData {
+        final_save: Default::default(),
         shutdown: Default::default(),
         senders,
         data_access: std::sync::Arc::new(yinz_storage::data_access::DataAccess::sqlite(

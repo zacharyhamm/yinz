@@ -84,6 +84,7 @@ fn shutdown_keeps_workers_available_until_the_screen_finishes() {
     });
 
     drop(SessionMetaData {
+        final_save: Default::default(),
         shutdown,
         senders,
         data_access: std::sync::Arc::new(yinz_storage::data_access::DataAccess::sqlite(
@@ -245,6 +246,7 @@ fn failed_worker_spawns_preserve_partial_startup_until_the_server_queue_disconne
 
 pub(crate) fn empty_session() -> SessionMetaData {
     SessionMetaData {
+        final_save: Default::default(),
         shutdown: Shutdown::default(),
         senders: ThreadSenders {
             context: Some(crate::test_context()),
@@ -443,4 +445,78 @@ fn a_kill_confirms_to_every_requester_already_queued_behind_it() {
         expected.extend([(ClientId::new(2), true), (ClientId::new(3), false)]);
         assert_eq!(confirmed_kill_requests(first, &server_receiver), expected);
     }
+}
+
+/// Threads that never answer, in place of a session's screen and pty threads. Each holds what it
+/// was sent, so nothing it was asked for completes, until the returned sender drops.
+fn session_with_stuck_threads() -> (SessionMetaData, channels::Sender<()>) {
+    let mut session = empty_session();
+    session.final_save.enabled = true;
+    let (release, released) = channels::bounded::<()>(0);
+    let (to_screen, screen_rx) = channels::unbounded();
+    let (to_pty, pty_rx) = channels::unbounded();
+    session.senders.to_screen = Some(session.shutdown.sender(to_screen));
+    session.senders.to_pty = Some(session.shutdown.sender(to_pty));
+    session.screen_thread = Some(thread::spawn({
+        let released = released.clone();
+        move || {
+            let _ = released.recv();
+            drop(screen_rx);
+        }
+    }));
+    session.pty_thread = Some(thread::spawn(move || {
+        let _ = released.recv();
+        drop(pty_rx);
+    }));
+    (session, release)
+}
+
+#[test]
+fn a_stuck_thread_does_not_keep_an_ended_session_alive() {
+    let (mut session, release) = session_with_stuck_threads();
+    let checkpoint = session.senders.session_checkpoint.clone();
+    session.queue_final_save();
+    let (finished, end) = channels::bounded(1);
+    let shutdown = thread::spawn(move || {
+        let mut reports = 0;
+        session.finish_final_save(Duration::from_millis(1500), || reports += 1);
+        drop(session);
+        finished.send(reports).unwrap();
+    });
+    // Without limits on the joins this never arrives.
+    let reports = end
+        .recv_timeout(yinz_test_support::default_timeout())
+        .expect("the session ended while its threads were stuck");
+    assert_eq!(
+        reports, 2,
+        "whoever waits for the end hears that it goes on"
+    );
+    assert!(checkpoint.is_closed(), "a late save must not follow");
+    drop(release);
+    shutdown.join().unwrap();
+}
+
+#[test]
+fn a_session_that_saves_nothing_does_not_wait_to_end() {
+    let (mut session, release) = session_with_stuck_threads();
+    session.final_save.enabled = false;
+    session.queue_final_save();
+    session.finish_final_save(Duration::MAX, || panic!("waited for a save"));
+    assert!(!session.final_save.timed_out);
+    drop(release);
+}
+
+#[test]
+fn a_screen_that_has_gone_does_not_delay_the_end() {
+    let mut session = empty_session();
+    session.final_save.enabled = true;
+    // As after a panic: the receiver is gone, so the request never reaches anyone.
+    let (to_screen, screen_rx) = channels::unbounded();
+    session.senders.to_screen = Some(SenderWithContext::new(to_screen));
+    drop(screen_rx);
+    session.queue_final_save();
+    session.finish_final_save(Duration::MAX, || {
+        panic!("waited for a screen that has gone")
+    });
+    assert!(!session.final_save.timed_out);
 }

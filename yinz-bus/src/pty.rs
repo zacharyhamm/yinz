@@ -443,6 +443,8 @@ pub enum PtyInstruction {
         session_name: SessionName,
         session_info: SessionInfo,
         session_layout_metadata: SessionLayoutMetadata,
+        /// The session is ending: save only what the periodic save would, as the last save.
+        ending: bool,
         completion_tx: Option<NotificationEnd>,
     },
     ResolveOverlayTabCwd {

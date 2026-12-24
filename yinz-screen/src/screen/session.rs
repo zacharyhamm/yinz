@@ -163,8 +163,40 @@ impl Screen {
         Ok(())
     }
 
+    /// Saves the layout the session ends with, so that restoring it brings back what was open
+    /// rather than what the last periodic save found.
+    ///
+    /// Skipped, leaving any earlier save as it is, when the panes here do not make up the
+    /// session: a live update has moved them to another server, which now saves under this name,
+    /// or some tabs have yet to open.
+    pub(super) fn save_ending_session(&mut self, completion: NotificationEnd) -> Result<()> {
+        if !self.core.session_serialization
+            || self.transfer.migration.is_some()
+            || self.migration_blocks_normal_work()
+            || self.core.tabs.is_empty()
+            || self.has_pending_tabs()
+            || self
+                .core
+                .bus
+                .senders
+                .initial_tabs_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        self.send_session_save(Some(completion), true)
+    }
+
     /// Collects the session's current shape and hands it to the pty thread to write to disk.
     pub(super) fn save_session(&mut self, completion_tx: Option<NotificationEnd>) -> Result<()> {
+        self.send_session_save(completion_tx, false)
+    }
+
+    fn send_session_save(
+        &mut self,
+        completion_tx: Option<NotificationEnd>,
+        ending: bool,
+    ) -> Result<()> {
         let err_context = || "Failed to save session";
         let context = self
             .core
@@ -234,6 +266,7 @@ impl Screen {
                 session_name: self.core.session_name.clone(),
                 session_info,
                 session_layout_metadata,
+                ending,
                 completion_tx,
             })
             .with_context(err_context)?;

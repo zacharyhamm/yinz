@@ -9,6 +9,7 @@ fn checkpoint_rename_redirects_queued_saves_and_metadata() {
     let writer = Arc::new(SessionCheckpointWriter {
         cache_dir: Some(root.path().to_owned()),
         name: Mutex::new(None),
+        closed: AtomicBool::new(false),
         progress: Mutex::default(),
         #[cfg(test)]
         before_write: None,
@@ -65,6 +66,7 @@ fn checkpoint_rename_before_first_save_and_failed_rename_keep_the_right_owner() 
     let writer = SessionCheckpointWriter {
         cache_dir: Some(root.path().to_owned()),
         name: Mutex::new(None),
+        closed: AtomicBool::new(false),
         progress: Mutex::default(),
         #[cfg(test)]
         before_write: None,
@@ -387,4 +389,73 @@ fn recovery_acknowledgement_follows_checkpoint_rename_in_both_orders() {
             .join(format!("recovery-ack-{run}"))
             .exists());
     }
+}
+
+/// The checkpoint task copies the last reported layout and then waits for the writer. The last
+/// save can hold the writer meanwhile, and the copy is older than what it writes.
+#[test]
+fn a_checkpoint_waiting_for_the_last_save_does_not_replace_it() {
+    let root = tempdir().unwrap();
+    let writer = Arc::new(SessionCheckpointWriter::new(root.path().to_owned()));
+    let name = SessionName::new("ending");
+    let info = SessionInfo::new(name.clone());
+    let layout = |contents: &str| (contents.to_owned(), BTreeMap::new());
+
+    // A failed last save leaves the writer open, so the checkpoint task can still save.
+    fs::write(root.path().join(&name), "in the way").unwrap();
+    assert!(writer
+        .write_last(name.clone(), info.clone(), &layout("failed"))
+        .is_err());
+    assert!(!writer.is_closed());
+    fs::remove_file(root.path().join(&name)).unwrap();
+    writer
+        .write(name.clone(), info.clone(), &layout("earlier"))
+        .unwrap();
+
+    let held = writer.name.lock().unwrap();
+    let queued = std::thread::spawn({
+        let (writer, name, info) = (writer.clone(), name.clone(), info.clone());
+        move || writer.write(name, info, &("earlier".to_owned(), BTreeMap::new()))
+    });
+    // The write is past everything it does before waiting for the lock.
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    while writer.progress.lock().unwrap().waiting == 0 {
+        assert!(Instant::now() < deadline, "the write never waited");
+        std::thread::yield_now();
+    }
+    // What the last save does while it holds the lock.
+    let session_dir = root.path().join(&name);
+    yinz_runtime::session_checkpoint::write_checkpoint(
+        &session_dir,
+        &yinz_session::metadata::session_info::to_string(&info).unwrap(),
+        &layout("last"),
+    )
+    .unwrap();
+    writer.close();
+    drop(held);
+    assert!(queued.join().unwrap().is_err());
+
+    let saved = yinz_runtime::session_checkpoint::SessionCheckpoint::read(&session_dir).unwrap();
+    assert_eq!(fs::read_to_string(saved.layout_path()).unwrap(), "last");
+}
+
+#[test]
+fn the_last_save_is_not_followed_by_another() {
+    let root = tempdir().unwrap();
+    let writer = SessionCheckpointWriter::new(root.path().to_owned());
+    let name = SessionName::new("ending");
+    let info = SessionInfo::new(name.clone());
+    writer
+        .write_last(
+            name.clone(),
+            info.clone(),
+            &("last".into(), BTreeMap::new()),
+        )
+        .unwrap();
+    // As `delete-session --force` does once the session has confirmed that it ended.
+    fs::remove_dir_all(root.path().join(&name)).unwrap();
+    assert!(writer
+        .write(name.clone(), info, &("late".into(), BTreeMap::new()))
+        .is_err());
+    assert!(!root.path().join(&name).exists());
 }

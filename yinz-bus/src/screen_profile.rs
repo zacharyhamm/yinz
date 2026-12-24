@@ -179,6 +179,8 @@ impl ScreenInstruction {
             // The handoff itself, output, rendering, and the queries a plugin can ask while
             // the session moves.
             I::SessionMigration(_)
+            // The session is ending: it saves or skips now, since nothing held is replayed.
+            | I::SaveEndingSession(_)
             | I::Exit
             | I::PtyBytes(..)
             | I::Render

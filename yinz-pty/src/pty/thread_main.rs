@@ -654,9 +654,14 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 session_name,
                 session_info,
                 mut session_layout_metadata,
+                ending,
                 mut completion_tx, // Dropped at end to signal completion
             } => {
                 pty.populate_session_layout_metadata(&mut session_layout_metadata);
+                // As for `LogLayoutToHd`: a session that was never changed is not worth restoring.
+                if ending && !session_layout_metadata.is_dirty() && !pty.layout_reported {
+                    continue;
+                }
                 // The requester learns whether the checkpoint was published, or why not.
                 let report_failure = |completion: &mut Option<yinz_bus::route::NotificationEnd>,
                                       error: String| {
@@ -669,11 +674,13 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 ) {
                     Ok(kdl_and_files) => {
                         pty.layout_reported = true;
-                        match pty.bus.senders.session_checkpoint.write(
-                            session_name,
-                            session_info,
-                            &kdl_and_files,
-                        ) {
+                        let checkpoint = &pty.bus.senders.session_checkpoint;
+                        let written = if ending {
+                            checkpoint.write_last(session_name, session_info, &kdl_and_files)
+                        } else {
+                            checkpoint.write(session_name, session_info, &kdl_and_files)
+                        };
+                        match written {
                             Ok(()) => {
                                 if let Some(completion) = completion_tx.as_mut() {
                                     completion.confirm();

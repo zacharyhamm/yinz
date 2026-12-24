@@ -1778,6 +1778,13 @@ mod admission {
                 EVERY_STAGE,
             ),
             (I::Exit, true, EVERY_STAGE),
+            (
+                I::SaveEndingSession(yinz_bus::route::NotificationEnd::new(
+                    tokio::sync::oneshot::channel().0,
+                )),
+                true,
+                EVERY_STAGE,
+            ),
             (I::PtyBytes(TERMINAL, vec![]), true, EVERY_STAGE),
             (I::Render, true, EVERY_STAGE),
             (I::RenderToClients, true, EVERY_STAGE),
@@ -2315,4 +2322,60 @@ mod admission {
             }
         }
     }
+}
+
+/// A server whose panes are moving, or have moved, to another one ends too. That other server
+/// saves under the same name, so what is left here must not replace its layout.
+#[test]
+fn only_a_whole_session_is_saved_as_it_ends() {
+    use crate::screen::migration::Stage;
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_bus::route::NotificationEnd;
+
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+    let (to_pty, pty) = channels::unbounded();
+    screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+    screen.core.session_serialization = true;
+    let mut state = EventLoopState::default();
+    // Whether the pty thread is asked to save. Either way nobody is left waiting.
+    let mut saves = |screen: &mut Screen| {
+        let (sender, mut finished) = tokio::sync::oneshot::channel();
+        assert!(process_instruction(
+            screen,
+            &mut state,
+            ScreenInstruction::SaveEndingSession(NotificationEnd::new(sender)),
+        )
+        .unwrap()
+        .is_continue());
+        let saved = pty.try_iter().any(|(instruction, _)| {
+            matches!(
+                instruction,
+                PtyInstruction::SaveSessionToDisk { ending: true, .. }
+            )
+        });
+        assert!(finished.try_recv().is_ok(), "the save was left waiting");
+        saved
+    };
+
+    assert!(!saves(&mut screen), "no tab has opened yet");
+    new_tab(&mut screen, 1, TabId::new(0));
+    assert!(saves(&mut screen));
+
+    let senders = screen.core.bus.senders.clone();
+    for incomplete in [
+        &senders.initial_tabs_pending,
+        &senders.session_update_quiesced,
+    ] {
+        incomplete.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!saves(&mut screen));
+        incomplete.store(false, std::sync::atomic::Ordering::Release);
+    }
+    screen
+        .transfer
+        .enter_migration_stage_for_test(Some(Stage::Released));
+    assert!(!saves(&mut screen));
+    screen.transfer.enter_migration_stage_for_test(None);
+
+    screen.core.session_serialization = false;
+    assert!(!saves(&mut screen));
 }

@@ -254,6 +254,7 @@ fn paused_session() -> (SessionMetaData, PausedThreads) {
     let (to_pty_writer, pty_writer_receiver) = channels::unbounded();
     let (to_background_jobs, background_jobs_receiver) = channels::unbounded();
     let session = SessionMetaData {
+        final_save: Default::default(),
         shutdown: Default::default(),
         senders: ThreadSenders {
             launches: Default::default(),

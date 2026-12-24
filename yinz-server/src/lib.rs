@@ -66,6 +66,14 @@ const FIRST_CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 /// behind the join. Past this the thread is abandoned and the exit goes on.
 const PLUGIN_THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long session shutdown waits for the layout the session ends with to be saved. The save
+/// passes through the screen and pty threads. When either is stuck the session ends without it,
+/// and the previously saved layout stays.
+const FINAL_SAVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long shutdown waits for each thread that may be what held up the final save.
+const STUCK_THREAD_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// How many client connections the server will serve at once.
 ///
 /// Every accepted connection costs two threads — the router that reads it and
@@ -177,6 +185,7 @@ pub(crate) struct SessionMetaData {
     pty_thread: Option<thread::JoinHandle<()>>,
     plugin_thread: Option<thread::JoinHandle<()>>,
     pty_writer_thread: Option<thread::JoinHandle<()>>,
+    final_save: FinalSave,
     background_jobs_thread: Option<thread::JoinHandle<()>>,
     config_file_path: Option<PathBuf>,
     /// The session's `--config-dir` / `YINZ_CONFIG_DIR`, kept so that a config reload can
@@ -396,9 +405,78 @@ impl SessionMetaData {
     }
 }
 
+/// The save of the layout a session ends with. Periodic saves are a minute apart by default,
+/// so without it a restored session would miss everything since the last of them.
+#[derive(Default)]
+struct FinalSave {
+    /// Whether this session writes its layout to disk at all.
+    enabled: bool,
+    pending: Option<tokio::sync::oneshot::Receiver<yinz_bus::route::ActionCompletionResult>>,
+    timed_out: bool,
+}
+
+impl SessionMetaData {
+    /// Ask for the final save. The screen handles it in order, so asking before the clients are
+    /// removed keeps the focus they had.
+    fn queue_final_save(&mut self) {
+        if !self.final_save.enabled || self.final_save.pending.is_some() {
+            return;
+        }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.final_save.pending = Some(receiver);
+        self.senders
+            .send_to_screen(ScreenInstruction::SaveEndingSession(NotificationEnd::new(
+                sender,
+            )))
+            .context("saving the layout of the ending session")
+            .non_fatal();
+    }
+
+    /// Wait for the final save, if one was asked for, calling `progress` about once a second.
+    ///
+    /// Must not run while the server's instruction receiver is connected and unread: the
+    /// threads that save could be blocked sending to it.
+    fn finish_final_save(&mut self, timeout: Duration, mut progress: impl FnMut()) {
+        let Some(mut pending) = self.final_save.pending.take() else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        while let Some(remaining) = timeout
+            .checked_sub(started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+        {
+            let slice = remaining.min(Duration::from_secs(1));
+            let finished = global_async_runtime::get_tokio_runtime()
+                .block_on(async { tokio::time::timeout(slice, &mut pending).await });
+            if finished.is_ok() {
+                log::info!("shutdown: final save finished at {:?}", started.elapsed());
+                return;
+            }
+            progress();
+        }
+        log::error!(
+            "the session's final layout was not saved within {timeout:?}; the previously saved \
+             one stays (checkpoint {})",
+            self.senders.session_checkpoint.progress()
+        );
+        self.senders.session_checkpoint.close();
+        self.final_save.timed_out = true;
+    }
+}
+
 impl Drop for SessionMetaData {
     fn drop(&mut self) {
         let started = std::time::Instant::now();
+        // The final save shows which sessions have a stuck thread. Waiting for one without a
+        // limit would keep the session's process, and its name, for as long as it stays stuck.
+        let timed_out = self.final_save.timed_out;
+        let join = |handle: thread::JoinHandle<()>, name: &str| {
+            if timed_out {
+                join_with_timeout(handle, STUCK_THREAD_EXIT_TIMEOUT, name);
+            } else {
+                let _ = handle.join();
+            }
+        };
         log::info!("shutdown: worker joins starting");
         self.shutdown.begin();
         drop(self.web_server.take());
@@ -408,7 +486,7 @@ impl Drop for SessionMetaData {
             || {
                 if let Some(screen_thread) = screen_thread {
                     log::info!("shutdown: joining screen at {:?}", started.elapsed());
-                    let _ = screen_thread.join();
+                    join(screen_thread, "screen");
                     log::info!("shutdown: joined screen at {:?}", started.elapsed());
                 }
             },
@@ -422,12 +500,12 @@ impl Drop for SessionMetaData {
         );
         if let Some(pty_thread) = self.pty_thread.take() {
             log::info!("shutdown: joining pty at {:?}", started.elapsed());
-            let _ = pty_thread.join();
+            join(pty_thread, "pty");
             log::info!("shutdown: joined pty at {:?}", started.elapsed());
         }
         if let Some(pty_writer_thread) = self.pty_writer_thread.take() {
             log::info!("shutdown: joining pty_writer at {:?}", started.elapsed());
-            let _ = pty_writer_thread.join();
+            join(pty_writer_thread, "pty_writer");
             log::info!("shutdown: joined pty_writer at {:?}", started.elapsed());
         }
         if let Some(background_jobs_thread) = self.background_jobs_thread.take() {
@@ -435,7 +513,7 @@ impl Drop for SessionMetaData {
                 "shutdown: joining background_jobs at {:?}",
                 started.elapsed()
             );
-            let _ = background_jobs_thread.join();
+            join(background_jobs_thread, "background_jobs");
             log::info!(
                 "shutdown: joined background_jobs at {:?}",
                 started.elapsed()
@@ -738,6 +816,9 @@ enum Departure {
 /// interactive client. A rejected attachment never joined the session, which was running before
 /// it arrived, perhaps detached, so removing it leaves the session as it was. The client counted
 /// as interactive from `AttachClient` on, which is why the count alone cannot decide this.
+///
+/// The final save is queued before the client is removed, while the screen still knows its focus.
+/// The outcome is settled at that point, since nothing is saved after the final save.
 fn retire_departing_client(
     client_id: ClientId,
     departure: Departure,
@@ -771,13 +852,17 @@ fn retire_departing_client(
         remove_watcher_client(client_id, os_input, session_state, session_data)?;
         return Ok(false);
     }
-    remove_client_and_flush_forwards(client_id, os_input, session_state, session_data).non_fatal();
-    Ok(departure == Departure::Quit
+    let ends_session = departure == Departure::Quit
         && !session_state
             .read()
             .to_anyhow()
             .context("access server session state")?
-            .active_clients_are_connected())
+            .has_interactive_clients_besides(client_id);
+    if ends_session {
+        with_session_mut(session_data, SessionMetaData::queue_final_save)?;
+    }
+    remove_client_and_flush_forwards(client_id, os_input, session_state, session_data).non_fatal();
+    Ok(ends_session)
 }
 
 /// The live session, if there is one. `None` from server start until `FirstClientConnected`
@@ -1328,8 +1413,10 @@ impl SessionState {
     pub fn get_pipe(&self, pipe_name: &str) -> Option<ClientId> {
         self.pipes.get(pipe_name).copied()
     }
-    pub fn active_clients_are_connected(&self) -> bool {
-        self.has_interactive_clients()
+    fn has_interactive_clients_besides(&self, client_id: ClientId) -> bool {
+        self.interactive_clients
+            .iter()
+            .any(|client| *client != client_id)
     }
     pub fn convert_client_to_watcher(&mut self, client_id: ClientId) {
         self.clients.remove(&client_id);
@@ -2719,6 +2806,8 @@ fn run_server(
                             .non_fatal();
                     }
                     log::info!("shutdown: KillSession received");
+                    // Before any client goes, as in `retire_departing_client`.
+                    with_session_mut(&session_data, SessionMetaData::queue_final_save).non_fatal();
                     for (client_id, report_progress) in
                         confirmed_kill_requests(instruction, &server_receiver)
                     {
@@ -3677,12 +3766,21 @@ fn run_server(
     ownership.shutdown().non_fatal();
     progress();
 
+    let mut session_metadata = take_session_for_shutdown(&session_data);
+    log::info!(
+        "shutdown: session data taken at {:?}",
+        shutdown_started.elapsed()
+    );
+    if let Some(session) = &mut session_metadata {
+        session.finish_final_save(FINAL_SAVE_TIMEOUT, &mut progress);
+    }
+
     // Drop cached session data before exit. This joins the pty thread, which
     // drops `Pty` and closes every pane — which is what terminates each pane's
     // supervisor, via `clear_terminal_id`.
     //
-    // Taken out under the lock and dropped outside it: those joins must not run with the write
-    // lock held, or route threads still blocked on `session_data.read()` stay
+    // Taken out under the lock above and dropped outside it: those joins must not run with the
+    // write lock held, or route threads still blocked on `session_data.read()` stay
     // blocked for the whole shutdown instead of seeing the socket close.
     let tracking = if !kill_completion_clients.is_empty() {
         os_input.begin_confirmed_pty_host_shutdown()
@@ -3690,15 +3788,6 @@ fn run_server(
         Ok(())
     };
     progress();
-    log::info!(
-        "shutdown: acquiring session-data lock at {:?}",
-        shutdown_started.elapsed()
-    );
-    let session_metadata = take_session_for_shutdown(&session_data);
-    log::info!(
-        "shutdown: acquired session-data lock at {:?}",
-        shutdown_started.elapsed()
-    );
     drop(starting_session);
     drop(session_metadata);
     progress();
@@ -4056,6 +4145,10 @@ fn init_session(
     let agent_reports_sealed = Arc::new(std::sync::Mutex::new(false));
     let render_pacing = Arc::new(yinz_bus::render_pacing::RenderPacing::default());
     let session = starting_session.insert(SessionMetaData {
+        final_save: FinalSave {
+            enabled: !disable_session_metadata,
+            ..Default::default()
+        },
         shutdown: shutdown.clone(),
         data_access: data_access.clone(),
         senders: ThreadSenders {

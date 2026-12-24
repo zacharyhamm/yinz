@@ -169,7 +169,8 @@ Options:
           [possible values: true, false]
 
       --serialization-interval <SERIALIZATION_INTERVAL>
-          The interval at which to serialize sessions for resurrection (in seconds)
+          The interval at which to serialize sessions for resurrection (in seconds). A session is
+          also serialized as it ends
 
       --disable-session-metadata <DISABLE_SESSION_METADATA>
           If true, will disable writing session metadata to disk

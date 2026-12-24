@@ -28,7 +28,7 @@ impl ScreenInstruction {
             | Self::ApplyLayout(..)
             | Self::OverrideLayoutComplete(..) => Delivery::Required,
             // A save must not be acknowledged when the screen never received it.
-            Self::SaveSession(..) => Delivery::Required,
+            Self::SaveSession(..) | Self::SaveEndingSession(..) => Delivery::Required,
             // A report is acknowledged to its client only once queued, even during shutdown.
             Self::AgentReport(..) => Delivery::Required,
             Self::NativeRenderRequest(..)
