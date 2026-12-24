@@ -14,7 +14,8 @@ fn cannot_float_only_embedded_pane() {
         Vec::from("\n\n\n                   I am an embedded pane".as_bytes()),
     )
     .unwrap();
-    tab.toggle_pane_embed_or_floating(client_id).unwrap();
+    let refusal = tab.toggle_pane_embed_or_floating(client_id).unwrap_err();
+    assert_eq!(refusal.to_string(), "cannot float the last tiled pane");
     tab.render(&mut output, None).unwrap();
     let snapshot = take_snapshot(
         output.serialize().unwrap().get(&client_id).unwrap(),
@@ -494,7 +495,8 @@ fn suppress_tiled_pane_float_it_and_close() {
         Vec::from("\n\n\nI am the original pane".as_bytes()),
     )
     .unwrap();
-    tab.toggle_pane_embed_or_floating(client_id).unwrap();
+    let refusal = tab.toggle_pane_embed_or_floating(client_id).unwrap_err();
+    assert_eq!(refusal.to_string(), "cannot float the last tiled pane");
     tab.close_pane(new_pane_id, false, None);
     tab.render(&mut output, None).unwrap();
     let snapshot = take_snapshot(
