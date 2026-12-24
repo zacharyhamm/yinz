@@ -1,6 +1,6 @@
 use super::*;
 use super::{
-    journal::{Journal, Participant, Phase, Route, Store},
+    journal::{same_installation, Journal, Participant, Phase, Route, Store},
     transport::Connection,
 };
 use std::{process::Command as Process, time::Instant};
@@ -786,10 +786,16 @@ fn inventory_update_clients(
             continue;
         }
         if !client.supports_update || (release.source.is_some() && !client.supports_source_update) {
-            source.request(
+            let disconnected = source.request(
                 &operation,
                 Command::DisconnectUpdateClient { client: client.id },
-            )?;
+            );
+            // One that has just left on its own is as good as disconnected.
+            if let Err(error) = disconnected
+                && !client_left(source, &operation, client.id)?
+            {
+                return Err(error);
+            }
             if !store.journal.disconnected_clients.contains(&client.id) {
                 store.journal.disconnected_clients.push(client.id);
             }
@@ -801,17 +807,15 @@ fn inventory_update_clients(
                 let installation: Installation =
                     serde_json::from_value(value).context("decode client installation")?;
                 require_prerelease_support(release, &installation)?;
+                let state = store.journal.join_state(&installation);
                 store.journal.participants.push(Participant {
                     installation,
                     route: Route::Client(client.id),
-                    state: "inventoried".into(),
+                    state,
                 });
             },
             Err(error) => {
-                let current: Inventory =
-                    serde_json::from_value(source.request(&operation, Command::Inventory)?)
-                        .context("check disconnected client")?;
-                if current.clients.iter().any(|c| c.id == client.id) {
+                if !client_left(source, &operation, client.id)? {
                     return Err(error);
                 }
                 store.journal.disconnected_clients.push(client.id);
@@ -876,67 +880,188 @@ fn inventory_update_hosts(
     Ok(())
 }
 
+/// Whether `client` is no longer attached. A server can report a failed request just before it
+/// removes the client, so allow for that.
+fn client_left(source: &mut Connection, operation: &str, client: ClientId) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let current: Inventory =
+            serde_json::from_value(source.request(operation, Command::Inventory)?)
+                .context("check whether an update client is still attached")?;
+        if !current.clients.iter().any(|current| current.id == client) {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
+}
+
+/// Continue without the clients that have left. Only one whose installation may have been
+/// published stays.
+fn release_departed_clients(
+    store: &mut Store,
+    attached: &[yinz_types::session_update::Client],
+) -> Result<()> {
+    let departed: Vec<_> = store
+        .journal
+        .participants
+        .iter()
+        .filter_map(|participant| match participant.route {
+            Route::Client(id) if !attached.iter().any(|client| client.id == id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    if departed.is_empty() {
+        return Ok(());
+    }
+    for client in departed {
+        store.journal.release_client(client);
+    }
+    store.save()
+}
+
+/// Stage every installation that is not staged yet, and return whether there was any.
 fn prepare_update_participants(
     paths: &yinz_runtime::RuntimePaths,
     store: &mut Store,
     source: &mut Connection,
     release: &update::Release,
+) -> Result<bool> {
+    let operation = store.journal.operation.clone();
+    let mut staged = false;
+    while let Some(index) = unique_participants(&store.journal)
+        .into_iter()
+        .find(|index| store.journal.participants[*index].state != "prepared")
+    {
+        match stage_participant(paths, store, source, release, index) {
+            Ok(()) => {
+                set_installation_state(&mut store.journal, index, "prepared");
+                staged = true;
+            },
+            Err(error) => {
+                // The session stays open meanwhile, so a client can detach. The others do not
+                // depend on it. Another client of the same installation takes its place.
+                let Route::Client(client) = store.journal.participants[index].route else {
+                    return Err(error);
+                };
+                if !client_left(source, &operation, client).unwrap_or(false)
+                    || !store.journal.release_client(client)
+                {
+                    return Err(error);
+                }
+                log::info!("client {client} left while its installation was staged: {error:#}");
+            },
+        }
+        store.save()?;
+    }
+    Ok(staged)
+}
+
+fn stage_participant(
+    paths: &yinz_runtime::RuntimePaths,
+    store: &mut Store,
+    source: &mut Connection,
+    release: &update::Release,
+    index: usize,
 ) -> Result<()> {
     let operation = store.journal.operation.clone();
-    for index in unique_participants(&store.journal) {
-        if store.journal.participants[index].state == "prepared" {
-            continue;
+    let Participant {
+        installation,
+        route,
+        state,
+    } = store.journal.participants[index].clone();
+    require_prerelease_support(release, &installation)?;
+    if state == "inventoried"
+        && let Route::Client(client) = route
+    {
+        clear_left_behind(store, source, client, &installation)
+            .context("clear what an earlier update left with a client")
+            .non_fatal();
+    }
+    if let Some(source_release) = &release.source {
+        anyhow::ensure!(
+            installation.capabilities.source_update,
+            "participant does not support source artifacts; update it first"
+        );
+        let artifact = source_release
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.target == installation.target)
+            .context("a participant requires an unbuilt source target; retry a new update")?;
+        transfer_source_artifact(paths, store, source, index, artifact)?;
+    }
+    set_installation_state(&mut store.journal, index, "preparing");
+    store.save()?;
+    let request = ParticipantRequest::Prepare {
+        operation,
+        release: store
+            .journal
+            .release
+            .clone()
+            .context("missing pinned release")?,
+    };
+    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+    loop {
+        match participant(paths, source, &store.journal, index, request.clone()) {
+            // The client came back while the helper of its last connection still stages this.
+            Err(error)
+                if state == "preparing"
+                    && format!("{error:#}").contains("is busy")
+                    && Instant::now() < deadline =>
+            {
+                std::thread::park_timeout(Duration::from_secs(1));
+            },
+            result => return result.map(|_| ()),
         }
-        require_prerelease_support(release, &store.journal.participants[index].installation)?;
-        if let Some(source_release) = &release.source {
-            anyhow::ensure!(
-                store.journal.participants[index]
-                    .installation
-                    .capabilities
-                    .source_update,
-                "participant does not support source artifacts; update it first"
-            );
-            let artifact = source_release
-                .artifacts
-                .iter()
-                .find(|artifact| {
-                    artifact.target == store.journal.participants[index].installation.target
-                })
-                .context("a participant requires an unbuilt source target; retry a new update")?;
-            transfer_source_artifact(paths, store, source, index, artifact)?;
-        }
-        set_installation_state(&mut store.journal, index, "preparing");
-        store.save()?;
-        participant(
-            paths,
+    }
+}
+
+/// An earlier update of this data directory may have ended without a client that had already
+/// staged it. Older helpers refuse every later update until that operation is rolled back, and
+/// only they can do it.
+fn clear_left_behind(
+    store: &Store,
+    source: &mut Connection,
+    client: ClientId,
+    installation: &Installation,
+) -> Result<()> {
+    let updates = store
+        .directory
+        .parent()
+        .context("update journal has no parent")?;
+    for (path, mut journal) in journal::updates_that_left_behind(updates, installation)? {
+        client_participant(
             source,
-            &store.journal,
-            index,
-            ParticipantRequest::Prepare {
-                operation: operation.clone(),
-                release: store
-                    .journal
-                    .release
-                    .clone()
-                    .context("missing pinned release")?,
+            &store.journal.operation,
+            client,
+            ParticipantRequest::Rollback {
+                operation: journal.operation.clone(),
+                // Nothing was published there, so another owner means nothing is left.
+                prepare_unconfirmed: true,
             },
         )?;
-        set_installation_state(&mut store.journal, index, "prepared");
-        store.save()?;
+        journal
+            .left_behind
+            .retain(|left| !same_installation(&left.installation, installation));
+        journal::atomic_json(&path, &journal)?;
     }
     Ok(())
 }
 
+/// Returns whether an installation had to be staged.
 fn reconcile_update_participants(
     paths: &yinz_runtime::RuntimePaths,
     store: &mut Store,
     source: &mut Connection,
     release: &update::Release,
     migration: &yinz_types::session_migration::SessionMigrationInventory,
-) -> Result<()> {
+) -> Result<bool> {
     let current: Inventory =
         serde_json::from_value(source.request(&store.journal.operation, Command::Inventory)?)
             .context("refresh update participants")?;
+    release_departed_clients(store, &current.clients)?;
     inventory_update_clients(store, source, &current, release)?;
     let config = decode_configuration(paths.config(), &current.configuration)?;
     inventory_update_hosts(store, release, migration.remote_hosts.clone(), &config)?;
@@ -952,7 +1077,6 @@ fn stage_new_participants(
     release: &update::Release,
 ) -> Result<()> {
     loop {
-        let known = store.journal.participants.len();
         // A refusal here can be momentary. The pause that follows waits for it or reports it.
         if let Ok(migration) = check_transfer(store, source) {
             store.journal.migration = Some(migration);
@@ -962,8 +1086,7 @@ fn stage_new_participants(
             .migration
             .clone()
             .context("missing migration inventory")?;
-        reconcile_update_participants(paths, store, source, release, &migration)?;
-        if store.journal.participants.len() == known {
+        if !reconcile_update_participants(paths, store, source, release, &migration)? {
             return Ok(());
         }
     }
@@ -1166,6 +1289,8 @@ pub(super) fn execute_release(
                 store.journal.disconnected_clients.push(client.id);
             }
         }
+        // A client can also have joined after that inventory and left again.
+        release_departed_clients(store, &frozen.clients)?;
         store
             .journal
             .restart_required
@@ -1393,8 +1518,25 @@ pub(super) fn publish_participants(
     source: &mut Connection,
 ) -> Result<()> {
     let operation = store.journal.operation.clone();
-    let unique = unique_participants(&store.journal);
-    for &index in &unique {
+    let mut acknowledged = Vec::new();
+    while let Some(index) = unique_participants(&store.journal)
+        .into_iter()
+        .find(|index| store.journal.participants[*index].state != "published")
+    {
+        let route = store.journal.participants[index].route.clone();
+        if let Route::Client(client) = route {
+            // Once it is asked to publish, a client that leaves keeps the update from ending.
+            let current: Inventory =
+                serde_json::from_value(source.request(&operation, Command::Inventory)?)
+                    .context("check a client before its publication")?;
+            if !current.clients.iter().any(|current| current.id == client)
+                && store.journal.release_client(client)
+            {
+                store.save()?;
+                continue;
+            }
+            acknowledged.push(client);
+        }
         set_installation_state(&mut store.journal, index, "publishing");
         store.save()?;
         participant(
@@ -1412,21 +1554,36 @@ pub(super) fn publish_participants(
     // Shared installations prepare once, but each client must acknowledge its
     // own published operation before it accepts a restart request. A client
     // that published its own installation above has already acknowledged it.
-    for index in 0..store.journal.participants.len() {
-        if !unique.contains(&index)
-            && matches!(store.journal.participants[index].route, Route::Client(id)
-            if !store.journal.disconnected_clients.contains(&id))
-        {
-            participant(
-                paths,
-                source,
-                &store.journal,
-                index,
-                ParticipantRequest::Publish {
-                    operation: operation.clone(),
-                },
-            )?;
-            set_installation_state(&mut store.journal, index, "published");
+    let sharing: Vec<_> = store
+        .journal
+        .participants
+        .iter()
+        .filter_map(|participant| match participant.route {
+            Route::Client(id)
+                if !acknowledged.contains(&id)
+                    && !store.journal.disconnected_clients.contains(&id) =>
+            {
+                Some(id)
+            },
+            _ => None,
+        })
+        .collect();
+    for client in sharing {
+        let published = client_participant(
+            source,
+            &operation,
+            client,
+            ParticipantRequest::Publish {
+                operation: operation.clone(),
+            },
+        );
+        if let Err(error) = published {
+            // Its installation is published either way, so nothing depends on this client.
+            if !client_left(source, &operation, client).unwrap_or(false)
+                || !store.journal.release_client(client)
+            {
+                return Err(error);
+            }
             store.save()?;
         }
     }
@@ -2171,6 +2328,26 @@ fn initialize_recovery_source(store: &Store, source: &mut Connection) -> Result<
     Ok(())
 }
 
+/// Finish without a client installation that could not be rolled back, if nothing in it ever
+/// changed. Returns false if it may have been published, which only its rollback can settle.
+fn leave_behind(journal: &mut Journal, index: usize, error: &anyhow::Error) -> bool {
+    let participant = journal.participants[index].clone();
+    if !matches!(participant.route, Route::Client(_)) || !participant.unpublished() {
+        return false;
+    }
+    journal
+        .participants
+        .retain(|other| !same_installation(&other.installation, &participant.installation));
+    journal.errors.push(format!(
+        "The installation {} on {} was not changed, but may still hold files staged for this \
+         update, which its next update discards: {error:#}",
+        participant.installation.executable.display(),
+        participant.installation.host,
+    ));
+    journal.left_behind.push(participant);
+    true
+}
+
 /// Roll back what can be reached without the source session, and record the rest as errors.
 fn roll_back_without_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<()> {
     let operation = store.journal.operation.clone();
@@ -2212,6 +2389,7 @@ fn roll_back_without_source(paths: &yinz_runtime::RuntimePaths, store: &mut Stor
         };
         match result {
             Ok(_) => set_installation_state(&mut store.journal, index, "rolled_back"),
+            Err(error) if leave_behind(&mut store.journal, index, &error) => {},
             Err(error) => failures.push(format!("{error:#}")),
         }
         store.save()?;
@@ -2241,7 +2419,7 @@ fn source_exited(store: &Store) -> bool {
 
 /// End the update of a session that was quit, or whose server died, while installations were
 /// staged. Nothing was published, so an installation that only its lost client could reach
-/// still runs its old release and does not keep the update open.
+/// still has its old release and does not keep the update open.
 fn abandon_exited_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<()> {
     store.phase(Phase::Recovering)?;
     let result = (|| {
@@ -2251,7 +2429,6 @@ fn abandon_exited_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) 
                 .journal
                 .participants
                 .iter()
-                .filter(|participant| !matches!(participant.route, Route::Client(_)))
                 .all(|participant| matches!(
                     participant.state.as_str(),
                     "inventoried" | "rolled_back"
@@ -2549,10 +2726,6 @@ fn set_installation_state(journal: &mut Journal, index: usize, state: &str) {
             participant.state = state.to_owned();
         }
     }
-}
-
-fn same_installation(a: &Installation, b: &Installation) -> bool {
-    a.host == b.host && a.executable == b.executable && a.data_dir == b.data_dir
 }
 
 pub(super) fn manual_commit_matches(
@@ -3154,6 +3327,7 @@ fn recover(
             }
             match rollback_participant(paths, source, store, index) {
                 Ok(_) => set_installation_state(&mut store.journal, index, "rolled_back"),
+                Err(error) if leave_behind(&mut store.journal, index, &error) => {},
                 Err(error) => failures.push(format!(
                     "Installation {} recovery: {error:#}",
                     store.journal.participants[index]

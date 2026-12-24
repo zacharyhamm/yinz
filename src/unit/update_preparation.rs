@@ -137,6 +137,10 @@ impl Server {
                                         client_reply(client, request.request)
                                             .map(|reply| serde_json::to_value(reply).unwrap())
                                     },
+                                    // No test has a client that is still there to disconnect.
+                                    Command::DisconnectUpdateClient { .. } => {
+                                        Err("update participant has disconnected".into())
+                                    },
                                     Command::Notify { .. }
                                     | Command::AbortMigration
                                     | Command::FinishMigration => Ok(serde_json::Value::Null),
@@ -554,6 +558,287 @@ fn quitting_a_session_before_any_installation_is_known_ends_its_update() {
     assert!(reason.contains("session exited"), "{reason}");
 }
 
+const CLIENT_BUSY: &str = "Participant for operation 1 is busy. Wait for preparation to finish.";
+
+/// Clients of one separate installation that attach and detach while it is staged.
+struct Separate {
+    /// How many of the clients, numbered from 1, have attached and how many have left.
+    attached: Arc<std::sync::atomic::AtomicU32>,
+    left: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Separate {
+    fn new() -> Self {
+        Self {
+            attached: Arc::new(1.into()),
+            left: Arc::new(0.into()),
+        }
+    }
+
+    fn inventory(&self, base: Inventory) -> impl Fn() -> Inventory + Send + Sync + 'static {
+        let (attached, left) = (self.attached.clone(), self.left.clone());
+        move || {
+            let mut current = base.clone();
+            let present = left.load(Ordering::Acquire) + 1..=attached.load(Ordering::Acquire);
+            current
+                .clients
+                .extend(present.map(|id| update_client(ClientId::new(id))));
+            current
+        }
+    }
+
+    fn installation() -> Installation {
+        Installation {
+            host: "client-host".into(),
+            executable: "/client/yinz".into(),
+            data_dir: "/client/data".into(),
+            running_version: "1.0.0".into(),
+            installed_version: "1.0.0".into(),
+            target: "target".into(),
+            capabilities: capabilities(),
+        }
+    }
+}
+
+/// Runs an update of a session that cannot be paused, so it stops right after staging. Returns
+/// its journal and what the session was asked.
+fn stage_separate(
+    separate: &Separate,
+    prepare: impl Fn(ClientId) -> Result<ClientReply, String> + Send + Sync + 'static,
+    earlier: impl FnOnce(&Path),
+) -> (Journal, Vec<Command>) {
+    stage_with(separate, |current| current, prepare, earlier)
+}
+
+/// As [`stage_separate`], for a session that reports `listed` of its inventory.
+fn stage_with(
+    separate: &Separate,
+    listed: impl Fn(Inventory) -> Inventory + Send + Sync + 'static,
+    prepare: impl Fn(ClientId) -> Result<ClientReply, String> + Send + Sync + 'static,
+    earlier: impl FnOnce(&Path),
+) -> (Journal, Vec<Command>) {
+    let root = tempfile::tempdir().unwrap();
+    earlier(root.path());
+    let socket = root.path().join("session");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let installation = StagedInstallation::new(root.path(), &operation);
+    let mut store = Store::open(&socket, root.path(), &operation).unwrap();
+    let current = separate.inventory(installation.inventory());
+    let inventory = current();
+    let (attached, left) = (separate.attached.clone(), separate.left.clone());
+    let server = Server::with_clients(
+        socket.clone(),
+        move || listed(current()),
+        Terminals {
+            preflight: || Ok(transferable()),
+            ..UNSETTLED
+        },
+        move |client, request| {
+            let present = |id: u32| {
+                id > left.load(Ordering::Acquire) && id <= attached.load(Ordering::Acquire)
+            };
+            let ClientRequest::Participant(request) = request else {
+                panic!("unexpected client request: {request:?}");
+            };
+            if !present(client.get()) {
+                return Err(yinz_types::update_client::DISCONNECTED_CLIENT.into());
+            }
+            match request {
+                ParticipantRequest::Inventory => Ok(ClientReply::Participant(
+                    serde_json::to_value(Separate::installation()).unwrap(),
+                )),
+                ParticipantRequest::Prepare { .. } => prepare(client),
+                ParticipantRequest::Rollback { .. } => {
+                    Ok(ClientReply::Participant(serde_json::json!("rolled_back")))
+                },
+                request => panic!("unexpected participant request: {request:?}"),
+            }
+        },
+    );
+    let mut source = Connection::connect(&socket).unwrap();
+    let old_timeout = PREPARATION_TIMEOUT.replace(Duration::from_secs(1));
+    let error = execute_release(
+        &isolated_paths(root.path()),
+        &mut store,
+        &mut source,
+        inventory,
+        installation.release.clone(),
+    )
+    .unwrap_err();
+    PREPARATION_TIMEOUT.set(old_timeout);
+    assert!(
+        format!("{error:#}").contains("preparation timed out"),
+        "staging did not finish: {error:#}"
+    );
+    let commands = server.commands.lock().clone();
+    (store.journal.clone(), commands)
+}
+
+/// The operations rolled back through clients, with the client that was asked.
+fn client_rollbacks(commands: &[Command]) -> Vec<(ClientId, String)> {
+    commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::Client {
+                client,
+                request:
+                    Request {
+                        request:
+                            ClientRequest::Participant(ParticipantRequest::Rollback {
+                                operation, ..
+                            }),
+                        ..
+                    },
+            } => Some((*client, operation.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn client_that_detaches_while_it_is_staged_is_left_out_of_the_update() {
+    let separate = Separate::new();
+    let left = separate.left.clone();
+    let (journal, _) = stage_separate(
+        &separate,
+        move |_| {
+            left.store(1, Ordering::Release);
+            Err(yinz_types::update_client::DISCONNECTED_CLIENT.into())
+        },
+        |_| {},
+    );
+    // The update went on to pause the session, and nothing was left for recovery to do.
+    assert_eq!(journal.phase, Phase::Failed);
+    assert_eq!(journal.disconnected_clients, [ClientId::new(1)]);
+    assert_eq!(journal.left_behind.len(), 1);
+    assert_eq!(journal.left_behind[0].state, "preparing");
+}
+
+#[test]
+fn unsupported_client_that_leaves_before_it_is_disconnected_does_not_fail_staging() {
+    let separate = Separate::new();
+    separate.attached.store(0, Ordering::Release);
+    let seen = AtomicBool::new(false);
+    let (journal, commands) = stage_with(
+        &separate,
+        move |mut current| {
+            // It is listed once, and has left when the update acts on that.
+            if !seen.swap(true, Ordering::AcqRel) {
+                current.clients.push(yinz_types::session_update::Client {
+                    supports_update: false,
+                    ..update_client(ClientId::new(9))
+                });
+            }
+            current
+        },
+        |client| panic!("client {client} has nothing to stage"),
+        |_| {},
+    );
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        Command::DisconnectUpdateClient { client } if *client == ClientId::new(9)
+    )));
+    assert_eq!(journal.phase, Phase::Failed);
+    assert_eq!(journal.disconnected_clients, [ClientId::new(9)]);
+}
+
+#[test]
+fn client_that_detaches_after_it_is_staged_does_not_keep_a_failed_update_open() {
+    let separate = Separate::new();
+    let left = separate.left.clone();
+    let (journal, _) = stage_separate(
+        &separate,
+        move |_| {
+            // The reply still arrives, and nobody asks this client again before the rollback.
+            left.store(1, Ordering::Release);
+            Ok(ClientReply::Participant(serde_json::json!("prepared")))
+        },
+        |_| {},
+    );
+    assert_eq!(journal.phase, Phase::Failed);
+    assert_eq!(journal.left_behind.len(), 1);
+    assert_eq!(journal.left_behind[0].state, "prepared");
+}
+
+#[test]
+fn client_that_comes_back_waits_for_the_helper_of_its_last_connection() {
+    let separate = Separate::new();
+    let (attached, left) = (separate.attached.clone(), separate.left.clone());
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let (journal, commands) = stage_separate(
+        &separate,
+        move |client| {
+            if client == ClientId::new(1) {
+                left.store(1, Ordering::Release);
+                attached.store(2, Ordering::Release);
+                return Err(yinz_types::update_client::DISCONNECTED_CLIENT.into());
+            }
+            if asked.fetch_add(1, Ordering::AcqRel) == 0 {
+                return Err(CLIENT_BUSY.into());
+            }
+            Ok(ClientReply::Participant(serde_json::json!("prepared")))
+        },
+        |_| {},
+    );
+    assert_eq!(journal.phase, Phase::Failed);
+    // The client is staged and back, so the failed update rolls it back like any other.
+    assert!(journal.left_behind.is_empty(), "{:?}", journal.left_behind);
+    assert_eq!(
+        client_rollbacks(&commands),
+        [(ClientId::new(2), journal.operation.clone())]
+    );
+}
+
+/// An older client's helper cannot discard what an update of another host staged. Only a
+/// rollback of that same operation frees its installation.
+#[test]
+fn next_update_first_rolls_back_what_an_abandoned_one_left_with_a_client() {
+    let abandoned = uuid::Uuid::new_v4().to_string();
+    let earlier = |root: &Path| {
+        let mut store = Store::open(&root.join("quit"), root, &abandoned).unwrap();
+        let mut source = source_inventory(root.join("yinz"));
+        let mut exited = Process::new("/usr/bin/true").spawn().unwrap();
+        source.server_pid = exited.id();
+        assert!(exited.wait().unwrap().success());
+        store.journal.source = Some(source);
+        store.journal.participants = vec![
+            Participant {
+                installation: Installation {
+                    host: "host".into(),
+                    ..Separate::installation()
+                },
+                route: Route::Server,
+                state: "inventoried".into(),
+            },
+            Participant {
+                installation: Separate::installation(),
+                route: Route::Client(ClientId::new(7)),
+                state: "prepared".into(),
+            },
+        ];
+        store.phase(Phase::Prepare).unwrap();
+        let journal = run_store(&isolated_paths(root), store).unwrap();
+        assert_eq!(journal.phase, Phase::Failed);
+    };
+    let (journal, commands) = stage_separate(
+        &Separate::new(),
+        |_| Ok(ClientReply::Participant(serde_json::json!("prepared"))),
+        earlier,
+    );
+    assert_eq!(
+        client_rollbacks(&commands),
+        [
+            (ClientId::new(1), abandoned.clone()),
+            (ClientId::new(1), journal.operation.clone())
+        ]
+    );
+    let first_rollback = commands
+        .iter()
+        .position(|command| !client_rollbacks(std::slice::from_ref(command)).is_empty());
+    let staged = commands.iter().position(|command| is_prepare(command, 1));
+    assert!(first_rollback < staged, "{commands:?}");
+}
+
 #[test]
 fn restored_update_reports_prepare_phase_write_failure() {
     let root = tempfile::tempdir().unwrap();
@@ -928,7 +1213,8 @@ mod session_rollback_feedback {
         store.journal.participants.push(Participant {
             installation: installation.clone(),
             route: Route::Client(ClientId::new(1)),
-            state: "preparing".into(),
+            // It was asked to publish, so only its own rollback can settle it.
+            state: "publishing".into(),
         });
         store.phase(Phase::RecoveryRequired).unwrap();
 

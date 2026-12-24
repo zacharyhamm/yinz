@@ -47,6 +47,9 @@ mod retry;
 #[path = "client_update_native.rs"]
 mod native;
 
+#[path = "client_update_staging.rs"]
+mod staging;
+
 #[path = "native_restart.rs"]
 mod native_restart;
 
@@ -525,21 +528,42 @@ fn publication_skips_disconnected_shared_client_but_acknowledges_connected_clien
         .unwrap_err();
     assert!(error.contains("restart target must name"), "{error}");
 
-    // A disconnected client with its own installation still needs publication.
-    // Skipping its acknowledgement must never label that installation published.
+    // A disconnected client with its own installation leaves the update unchanged there.
+    // Continuing without it must never label that installation published.
     let mut separate = installation;
     separate.data_dir = fixture.root.path().join("separate-data");
     store.journal.participants.push(Participant {
-        installation: separate,
+        installation: separate.clone(),
         route: Route::Client(departed),
         state: "prepared".into(),
     });
+    coordinator::publish_participants(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &mut store,
+        &mut source,
+    )
+    .unwrap();
+    assert!(!store
+        .journal
+        .participants
+        .iter()
+        .any(|participant| participant.installation == separate));
+    assert_eq!(store.journal.left_behind.len(), 1);
+    assert_eq!(store.journal.left_behind[0].installation, separate);
+    assert_eq!(store.journal.left_behind[0].state, "prepared");
+
+    // One that was asked to publish and then left may have done so. Only that installation can
+    // tell, so the update must not go on, or end, as if nothing had happened there.
+    let mut asked = store.journal.left_behind.remove(0);
+    asked.state = "publishing".into();
+    store.journal.participants.push(asked);
     assert!(coordinator::publish_participants(
         &yinz_runtime::RuntimePaths::from_process().unwrap(),
         &mut store,
         &mut source
     )
     .is_err());
+    assert!(store.journal.left_behind.is_empty());
     assert_eq!(
         store.journal.participants.last().unwrap().state,
         "publishing"

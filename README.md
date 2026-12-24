@@ -264,8 +264,14 @@ input is paused.
 A session stays usable while its update checks, downloads and stages every
 installation. Input pauses only while terminals move to the new server; anything typed
 then is discarded, and the session says so. If the update process dies before that move,
-the session takes input again and names the recovery command. If you quit the session
-while its update is staged, the update ends and nothing is installed.
+the session takes input again and names the recovery command.
+
+You can rename or quit the session and detach clients in the meantime. If you quit
+the session, the update ends and nothing is installed. A client with its own installation that
+detaches before the transfer keeps its old release, and the update continues without it.
+The files staged for it are discarded by the next update on its host, or by
+`yinz update --recover` there. If that client is Yinz 0.1.2 or older, it cannot discard
+them itself: attach it to a session on the same server host and update that session.
 
 Failures before session handoff restore the previous installation. After handoff,
 recovery finishes the committed update to preserve work entered in the new session.

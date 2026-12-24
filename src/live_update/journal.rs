@@ -39,6 +39,21 @@ pub struct Participant {
     pub state: String,
 }
 
+impl Participant {
+    /// Whether this installation was never asked to publish. The request is recorded first, so
+    /// nothing in the installation can have changed.
+    pub fn unpublished(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "inventoried" | "preparing" | "prepared"
+        )
+    }
+}
+
+pub(super) fn same_installation(a: &Installation, b: &Installation) -> bool {
+    a.host == b.host && a.executable == b.executable && a.data_dir == b.data_dir
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteHelper {
     pub host: String,
@@ -73,6 +88,10 @@ pub struct Journal {
     pub migration: Option<yinz_types::session_migration::SessionMigrationInventory>,
     pub release: Option<serde_json::Value>,
     pub participants: Vec<Participant>,
+    /// Client installations that left this update before it published them, and that can still
+    /// hold what it staged. Nothing there took effect, so they never keep the update open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_behind: Vec<Participant>,
     #[serde(default)]
     pub remote_helpers: Vec<RemoteHelper>,
     pub snapshot: PathBuf,
@@ -104,6 +123,90 @@ impl Journal {
         self.native_records.retain(|(id, _)| *id != original);
         self.native_records.push((original, record));
     }
+
+    /// Take a client out of the update. Returns false, changing nothing, if its installation may
+    /// have been published and no other participant can finish or roll back that installation.
+    pub fn release_client(&mut self, client: yinz_types::data::ClientId) -> bool {
+        if let Some(index) = self
+            .participants
+            .iter()
+            .position(|participant| matches!(participant.route, Route::Client(id) if id == client))
+        {
+            let shared = self
+                .participants
+                .iter()
+                .enumerate()
+                .any(|(other, participant)| {
+                    other != index
+                        && same_installation(
+                            &participant.installation,
+                            &self.participants[index].installation,
+                        )
+                });
+            if !shared && !self.participants[index].unpublished() {
+                return false;
+            }
+            let participant = self.participants.remove(index);
+            if !shared && participant.state != "inventoried" {
+                self.left_behind.push(participant);
+            }
+        }
+        if !self.disconnected_clients.contains(&client) {
+            self.disconnected_clients.push(client);
+        }
+        true
+    }
+
+    /// The state that this update already reached in `installation`, for a client that joins it.
+    /// A client that comes back continues where its last connection stopped.
+    pub fn join_state(&mut self, installation: &Installation) -> String {
+        if let Some(sharing) = self
+            .participants
+            .iter()
+            .find(|participant| same_installation(&participant.installation, installation))
+        {
+            return sharing.state.clone();
+        }
+        match self
+            .left_behind
+            .iter()
+            .position(|participant| same_installation(&participant.installation, installation))
+        {
+            Some(index) => self.left_behind.remove(index).state,
+            None => "inventoried".into(),
+        }
+    }
+}
+
+/// Finished updates that left `installation` behind, with the paths of their journals.
+pub(super) fn updates_that_left_behind(
+    updates: &Path,
+    installation: &Installation,
+) -> Result<Vec<(PathBuf, Journal)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(updates).context("read recorded updates")? {
+        let path = entry
+            .context("read recorded update")?
+            .path()
+            .join("journal.json");
+        // Journals of other sessions are only consulted. One that cannot be read is theirs to
+        // report.
+        let Some(journal) = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Journal>(&bytes).ok())
+        else {
+            continue;
+        };
+        if matches!(journal.phase, Phase::Complete | Phase::Failed)
+            && journal
+                .left_behind
+                .iter()
+                .any(|participant| same_installation(&participant.installation, installation))
+        {
+            found.push((path, journal));
+        }
+    }
+    Ok(found)
 }
 
 // These prefixes identify the update failure in format-1 journals, including
@@ -286,6 +389,7 @@ impl Store {
                 migration: None,
                 release: None,
                 participants: Vec::new(),
+                left_behind: Vec::new(),
                 remote_helpers: Vec::new(),
                 snapshot: directory.join("snapshot.json"),
                 mapping: None,
