@@ -124,6 +124,9 @@ impl App {
         if !showing_splash && notice.is_none_or(|scene| !scene.rects.is_empty()) {
             self.recovery_frame_presented(now);
         }
+        if !showing_splash {
+            self.remember_host();
+        }
         if let Some(splash) = &mut self.splash {
             if showing_splash {
                 splash.presented(now);

@@ -29,6 +29,14 @@ report ambiguous choices and exit.
 Bare `yinz terminal` includes remembered hosts in its [session picker](native-terminal.md).
 It only lists their sessions until you select one.
 
+Yinz remembers HOST once a native window shows the session's first frame, or once
+`yinz attach --remote HOST` renders. A connection that fails before that adds nothing, and
+neither do runs with `--headless` or `--duration-secs`. If the host cannot be saved, the error
+goes to the client log and the window carries on.
+
+With any host remembered, bare `yinz attach` on a terminal also opens a picker and queries the
+remembered hosts over SSH, instead of attaching directly to the only local session.
+
 - **Authentication.** SSH runs without prompts (`BatchMode=yes`), so the host needs key or
   agent authentication. Accept a new host key once with `ssh HOST` in a terminal; a host-key
   failure says so.

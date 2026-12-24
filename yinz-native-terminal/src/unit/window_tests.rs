@@ -128,6 +128,17 @@ fn switch_peer() -> (
     (AttachedSender(Arc::new(Mutex::new(local))), peer)
 }
 
+/// Paths under a directory of the test's own, removed when it drops. A window that presents a
+/// frame over a named forward saves that host, and a bare `cargo test` would otherwise save it in
+/// the developer's own list.
+#[cfg(unix)]
+fn own_paths() -> (tempfile::TempDir, Arc<yinz_runtime::RuntimePaths>) {
+    let root = tempfile::tempdir().unwrap();
+    let inputs = yinz_runtime::PathInputs::for_root(root.path());
+    let paths = yinz_runtime::RuntimePaths::resolve(&inputs).unwrap();
+    (root, Arc::new(paths))
+}
+
 #[cfg(unix)]
 fn switch_app(opts: CliArgs) -> App {
     let mut app = startup_app(opts, None, Options::default());
@@ -9234,7 +9245,9 @@ fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
     const TEST: &str =
         "window::tests::remote_recovery_adopts_a_replacement_after_its_full_first_repaint";
     let replacements = Replacements::default();
-    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    let (_root, paths) = own_paths();
+    let (mut window, _) =
+        RemoteWindow::attach_configured(TEST, true, &replacements, |app| app.paths = paths);
     let key = |app: &mut App, physical, logical, state, repeat| {
         app.dispatch_key(
             PhysicalKey::Code(physical),
@@ -11557,8 +11570,10 @@ fn quic_contact_notice_waits_for_the_first_live_presentation() {
     if stub_ssh() {
         return;
     }
+    let (_root, paths) = own_paths();
     let (mut window, _) =
         RemoteWindow::attach_over(Mode::Tunnel, TEST, true, &Replacements::default(), |app| {
+            app.paths = paths;
             app.splash = splash::Splash::configured(&Config::default(), &Options::default());
             app.awaiting_live_presentation = true;
         });
@@ -12636,6 +12651,9 @@ mod mixed_cell_sizes;
 #[path = "window_tests/prediction.rs"]
 mod prediction;
 #[cfg(unix)]
+#[path = "window_tests/remembered_host.rs"]
+mod remembered_host;
+#[cfg(unix)]
 #[path = "window_tests/remote_restart.rs"]
 mod remote_restart;
 #[cfg(all(unix, feature = "attachment-test-support"))]
@@ -13051,7 +13069,9 @@ fn check_splash_presentation(hold_alt: bool) {
 #[cfg(unix)]
 #[test]
 fn startup_splash_waits_for_replacement_presentation() {
+    let (_root, paths) = own_paths();
     let mut app = startup_app(Default::default(), None, Options::default());
+    app.paths = paths;
     app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
     app.recovery = Some(Recovery::new(
         "host".into(),
@@ -13093,6 +13113,8 @@ fn startup_splash_waits_for_replacement_presentation() {
         replacement.recv_client_msg().msg().unwrap().0,
         ClientToServerMsg::RequestSessionList
     ));
+    // The window saves its host in this test's own directory, which goes away here.
+    app.finish_remembering_host();
 }
 
 #[cfg(unix)]

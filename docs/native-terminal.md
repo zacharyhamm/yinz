@@ -11,6 +11,11 @@ shows local sessions immediately and adds remote results as they arrive. If no
 local session is running, choose **Local / Start a new session** to create one.
 Browsing remembered hosts never creates a remote session.
 
+`yinz terminal --remote HOST` adds HOST to the remembered hosts once its window shows the
+session. From then on, bare `yinz terminal` opens the picker instead of attaching directly to
+the only local session, and so does bare `yinz attach` on a terminal. See
+[Remote sessions](REMOTE_SESSIONS.md#native-window).
+
 Use `yinz terminal --remote HOST` to limit selection to one host. It creates a
 session there if the host reports no sessions. A name or local index bypasses
 the picker. Local session overrides keep selection local. Headless and
@@ -1782,7 +1787,10 @@ only running session or attaches to, explicitly creates, or newly starts a named
 and stops at the caller's deadline or cancellation token without prompting or
 installing signal handlers. `run_prepared` attaches through the returned forward and
 releases it, killing its ssh and removing its local socket, when that attachment ends
-or fails. Each prepared attachment owns its forward apart from every other. The native
+or fails. Each prepared attachment owns its forward apart from every other. Through either
+function, a graphical window without a duration limit remembers its host name for the session
+pickers once it shows the session, if the name is a valid SSH destination. Pass `None` as the
+host of `run_forwarded` to opt out. The native
 CLI opens remote sessions with `yinz terminal --remote HOST [NAME] [--create]`, which
 prepares the forward off the window loop and shows a connecting window until it opens. A
 graphical window without a duration limit opens a fresh forward to the same session

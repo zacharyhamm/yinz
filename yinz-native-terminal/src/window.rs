@@ -307,6 +307,9 @@ struct App {
     restart_recovery: Option<restart::FailedRestart>,
     /// Forwards and attempts recovery gave up, still being released.
     teardowns: recovery::Teardowns,
+    /// Set once this window started saving its SSH host, see [`App::remember_host`]. The
+    /// worker sends nothing: it drops its sender when the write has ended.
+    remembering_host: Option<Receiver<()>>,
     #[cfg(test)]
     recovery_observer: Option<recovery::RecoveryObserver>,
     /// The loss a failed write on a recoverable attachment recorded, acted on in the same loop
@@ -348,6 +351,17 @@ const _: () = {
         i += 1;
     }
 };
+
+/// How long a closing window waits for its SSH host to be saved. Below
+/// [`crate::remote::SIGNAL_GRACE`], so a signal still ends the run with its own status.
+const REMEMBER_HOST_LIMIT: Duration = Duration::from_secs(1);
+
+/// Add `host` to the remembered SSH hosts in `cache`. A failure is only logged.
+fn save_host(cache: &std::path::Path, host: &str) {
+    yinz_runtime::remote_hosts::remember(cache, host)
+        .with_context(|| format!("remember the SSH host {host}"))
+        .non_fatal();
+}
 
 type Prepared = Result<(
     yinz_client::remote_sessions::PreparedRemote,
@@ -2421,6 +2435,7 @@ impl App {
             cancelled: None,
             recovery: None,
             teardowns: Default::default(),
+            remembering_host: None,
             #[cfg(test)]
             recovery_observer: None,
             remote_updates: None,
@@ -2635,6 +2650,47 @@ impl App {
         self.connecting = None;
         self.release_attachment();
         self.teardowns.join();
+        self.finish_remembering_host();
+    }
+
+    /// Save the SSH host of the session on screen, for the lists that offer remembered hosts.
+    /// Called for every presented session frame; one window saves its host once. The write takes
+    /// a file lock and syncs, so it runs on its own thread.
+    fn remember_host(&mut self) {
+        if self.remembering_host.is_some()
+            || !self.connection_geometry.received_frame
+            || self.sender.is_none()
+            || self.args.duration_secs.is_some()
+        {
+            return;
+        }
+        let yinz_types::session_destination::Destination::Remote(host) = self.endpoint.machine()
+        else {
+            return;
+        };
+        let (done, remembering) = mpsc::channel();
+        // Set even if the thread does not start, so a failure is not retried on every redraw.
+        self.remembering_host = Some(remembering);
+        let cache = self.paths.cache_dir().to_owned();
+        std::thread::Builder::new()
+            .name("native-remember-host".into())
+            .spawn(move || {
+                save_host(&cache, &host);
+                drop(done);
+            })
+            .context("save the SSH host off the window thread")
+            .map(drop)
+            .non_fatal();
+    }
+
+    /// Let a window that closes right after its first frame still save its host: the process
+    /// exits without waiting for threads. Bounded, because another process can hold the lock.
+    fn finish_remembering_host(&mut self) {
+        if let Some(remembering) = self.remembering_host.take()
+            && remembering.recv_timeout(REMEMBER_HOST_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            log::warn!("closing before the SSH host was saved: its list is still locked or slow");
+        }
     }
 
     /// Detach, then release the forward: the session hears the detach before it goes away.
@@ -5788,6 +5844,7 @@ impl ApplicationHandler<u64> for App {
         self.discard_native_record();
         self.release_attachment();
         self.teardowns.join();
+        self.finish_remembering_host();
     }
 }
 

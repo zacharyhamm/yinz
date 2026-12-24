@@ -431,6 +431,9 @@ fn admit_remote(
 pub mod host_reply;
 
 /// Attach over an established Yinz forward. The transport owner supplies the stream and its origin.
+///
+/// A graphical window without a duration limit adds `host` to the user's remembered SSH hosts
+/// once it shows the session, if `host` is a valid SSH destination. Pass `None` to opt out.
 pub fn run_forwarded(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
