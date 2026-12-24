@@ -170,7 +170,7 @@ impl Grid {
         if row.continues_url == Some(false) {
             return false;
         }
-        if !row.is_canonical {
+        if !row.starts_line() {
             return !above.is_cut_within(self.width);
         }
         // Full-screen applications also wrap text themselves. Two rows that are full only show
@@ -193,13 +193,13 @@ impl Grid {
     /// Whether text at the start of the viewport row `y`, which the terminal wrapped, would go on
     /// a URL that begins above it.
     pub(super) fn url_reaches_end_of_row_above(&self, y: usize) -> bool {
-        let mut goes_on = self.viewport.get(y).is_some_and(|row| !row.is_canonical);
+        let mut goes_on = self.viewport.get(y).is_some_and(|row| !row.starts_line());
         let mut text: Vec<char> = self
             .viewport
             .range(..y.min(self.viewport.len()))
             .rev()
-            .chain(self.lines_above.back())
-            .take_while(|row| std::mem::replace(&mut goes_on, !row.is_canonical))
+            .chain(self.lines_above.iter().rev())
+            .take_while(|row| std::mem::replace(&mut goes_on, !row.starts_line()))
             .flat_map(|row| row.columns.iter().rev())
             .map(|cell| cell.character)
             .take_while(|c| !ends_url(*c))
@@ -221,24 +221,30 @@ impl Grid {
 
     /// Refresh the links of the viewport rows that hold one line of text.
     fn refresh_links_of_line(&mut self, rows: Range<usize>) {
-        // The line can begin in the scrollback, which keeps it as one row, and go on below a
-        // viewport that is scrolled up.
+        // The line can begin in the scrollback, which keeps a very long one as several rows, and
+        // go on below a viewport that is scrolled up.
+        let first = &self.viewport[0];
+        let mut goes_on =
+            rows.start == 0 && !first.starts_line() && first.continues_url != Some(false);
+        let mut first_above = self.lines_above.len();
+        let mut cells_above = 0;
+        while goes_on && cells_above < MAX_URL_CELLS && first_above > 0 {
+            first_above -= 1;
+            let row = &self.lines_above[first_above];
+            cells_above += row.columns.len();
+            goes_on = !row.starts_line();
+        }
         let above = self
             .lines_above
-            .back()
-            .filter(|_| {
-                let first = &self.viewport[0];
-                rows.start == 0 && !first.is_canonical && first.continues_url != Some(false)
-            })
-            .map(|row| {
-                let skipped = row.columns.len().saturating_sub(MAX_URL_CELLS);
-                row.columns.range(skipped..)
-            });
+            .range(first_above..)
+            .flat_map(|row| &row.columns)
+            .skip(cells_above.saturating_sub(MAX_URL_CELLS));
+        let cells_above = cells_above.min(MAX_URL_CELLS);
         let below = self
             .lines_below
             .iter()
             .filter(|_| rows.end == self.viewport.len())
-            .take_while(|row| !row.is_canonical)
+            .take_while(|row| !row.starts_line())
             .flat_map(|row| &row.columns)
             .take(MAX_URL_CELLS);
         // A pane that became narrower keeps the cells beyond its edge, but does not show them.
@@ -246,8 +252,6 @@ impl Grid {
         let cells = |with_hidden: bool| {
             above
                 .clone()
-                .into_iter()
-                .flatten()
                 .chain(self.viewport.range(rows.clone()).flat_map(move |row| {
                     let end = if with_hidden {
                         row.columns.len()
@@ -278,7 +282,7 @@ impl Grid {
 
         let handler = self.link_handler.clone();
         let mut handler = handler.borrow_mut();
-        let first = above.as_ref().map_or(0, ExactSizeIterator::len);
+        let first = cells_above;
         let shown = self
             .viewport
             .range(rows.clone())

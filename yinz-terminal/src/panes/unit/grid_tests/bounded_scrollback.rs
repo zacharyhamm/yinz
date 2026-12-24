@@ -1,6 +1,7 @@
 //! How much a pane keeps of output with few or no line breaks.
 use super::*;
 use crate::panes::scrollback;
+use yinz_types::internal_ids::PluginId;
 
 /// The longest row in the scrollback, and all of them together for a limit of `LIMIT` lines.
 const MAX_LINE: usize = 32 * 1024;
@@ -180,6 +181,132 @@ fn a_search_finds_a_match_where_an_endless_line_was_split() {
     grid.set_search_string("needle");
     grid.search_up();
     assert_eq!(grid.search_results.selections.len(), 1);
+}
+
+/// The cells in front of the first split of an endless line: 409 rows of `WIDTH` cells.
+const SPLIT: usize = MAX_LINE / WIDTH * WIDTH;
+
+/// A line that is kept in parts, with `text` starting `before` cells in front of the first split.
+fn line_with(text: &str, before: usize) -> String {
+    let mut line = "w ".repeat(MAX_LINE);
+    line.replace_range(SPLIT - before..SPLIT - before + text.len(), text);
+    line
+}
+
+/// Scrolls until the row after the first split is the viewport row `row`.
+fn show_split_at(grid: &mut Grid, row: usize) {
+    grid.move_viewport_up(grid.scrollback_buffer_lines + row - SPLIT / WIDTH);
+    let split = grid.viewport.iter().position(|row| row.continues_line);
+    assert_eq!(split, Some(row), "the split is on screen");
+}
+
+#[test]
+fn a_url_across_a_split_is_one_link() {
+    let url = format!("https://example.com/{}", "abcdefghij".repeat(30));
+    let mut grid = grid_with(&line_with(&format!(" {url} "), 101));
+    // 100 characters of the URL are in front of the split and 220 behind it.
+    let is_linked = |grid: &mut Grid, rows: &[(i32, std::ops::Range<u16>)], context: &str| {
+        grid.read_changes(0, 0);
+        for row in 0..HEIGHT as i32 {
+            let linked = rows.iter().find(|(linked, _)| *linked == row);
+            for column in 0..WIDTH as u16 {
+                let expected = linked.filter(|(_, columns)| columns.contains(&column));
+                assert_eq!(
+                    grid.link_at(&Position::new(row, column)).as_deref(),
+                    expected.map(|_| url.as_str()),
+                    "{context}, {row}:{column}"
+                );
+            }
+        }
+    };
+    show_split_at(&mut grid, 2);
+    let rows = [(0, 60..80), (1, 0..80), (2, 0..80), (3, 0..80), (4, 0..60)];
+    is_linked(&mut grid, &rows, "all of it is on screen");
+    grid.move_viewport_down(1);
+    let rows = [(0, 0..80), (1, 0..80), (2, 0..80), (3, 0..60)];
+    is_linked(&mut grid, &rows, "it begins above the viewport");
+    grid.move_viewport_down(2);
+    let rows = [(0, 0..80), (1, 0..60)];
+    is_linked(&mut grid, &rows, "the split is above the viewport");
+    grid.move_viewport_up(7);
+    let rows = [(4, 60..80), (5, 0..80)];
+    is_linked(&mut grid, &rows, "the split is below the viewport");
+}
+
+#[test]
+fn a_click_selects_the_word_and_the_line_across_a_split() {
+    let word = "word".repeat(10);
+    let mut grid = grid_with(&line_with(&format!(" {word} "), 21));
+    show_split_at(&mut grid, 2);
+    let viewport_text: String = grid
+        .viewport
+        .iter()
+        .flat_map(|row| row.columns.iter().map(|cell| cell.character))
+        .collect();
+    for position in [Position::new(1, 70), Position::new(2, 5)] {
+        let (start, end) = grid.word_around_position(&position).unwrap();
+        assert_eq!(
+            grid.text_in_range(start, end),
+            Some(word.clone()),
+            "{position:?}"
+        );
+        let (start, end) = grid.canonical_line_around_position(&position).unwrap();
+        assert_eq!(
+            grid.text_in_range(start, end),
+            Some(viewport_text.clone()),
+            "{position:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plugin_highlight_matches_across_a_split() {
+    let mut grid = grid_with(&line_with("NEEDLE", 3));
+    // At the bottom, where the program can still change the text.
+    grid.force_change_size(500, WIDTH);
+    let split = grid.viewport.iter().position(|row| row.continues_line);
+    let split = split.expect("the split is on screen");
+    let highlight = create_highlight("NEEDLE", false, true, false, false, HighlightLayer::Hint);
+    grid.set_plugin_regex_highlights(PluginId::new(1), vec![highlight], &Style::default());
+    let before = Position::new(split as i32 - 1, 78);
+    let after = Position::new(split as i32, 1);
+    for position in [before, after] {
+        assert!(
+            grid.plugin_highlight_at(&position).is_some(),
+            "{position:?}"
+        );
+    }
+    grid.read_changes(0, 0);
+
+    // Erasing one side of the split repaints the other one.
+    feed_bytes(&mut grid, format!("\x1b[{split};78H\x1b[K").as_bytes());
+    assert!(grid.plugin_highlight_at(&after).is_none());
+    let (chunks, _, _) = grid.read_changes(0, 0);
+    assert!(chunks.iter().any(|chunk| chunk.y == split));
+}
+
+#[test]
+fn a_changed_row_before_a_split_is_sent_again_with_the_rest_of_its_line() {
+    let mut grid = grid_with(&line_with("", 0));
+    grid.force_change_size(500, WIDTH);
+    feed_bytes(&mut grid, b"\x1b[500;1H\r\nother\r\nlines");
+    let split = grid.viewport.iter().position(|row| row.continues_line);
+    let split = split.expect("the split is on screen");
+    grid.read_changes(0, 0);
+
+    // The row before the split changes, and everything moves up by one.
+    feed_bytes(&mut grid, format!("\x1b[{split};78Hx").as_bytes());
+    feed_bytes(&mut grid, b"\x1b[500;1H\n");
+    let (chunks, _, _) = grid.read_changes(0, 0);
+    assert!(grid.viewport[split - 1].continues_line);
+    let is_resent = |row: usize| {
+        let chunk = chunks.iter().find(|chunk| chunk.y == row).unwrap();
+        !chunk.row_shift.expect("a shifted render").moved
+    };
+    assert!(is_resent(split - 2), "the row that changed");
+    assert!(is_resent(split - 1), "the row after the split");
+    let other = viewport_position_of(&grid, "other").line.get() as usize;
+    assert!(!is_resent(other), "another line");
 }
 
 #[test]

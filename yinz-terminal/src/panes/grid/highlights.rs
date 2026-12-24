@@ -20,8 +20,8 @@ use yinz_types::style::Style;
 /// byte-offset boundaries)`.
 type LogicalLine = (usize, usize, String, Vec<(usize, usize)>);
 
-/// Find the canonical root row for a logical line group containing `row_idx`,
-/// collect the non-canonical tail rows, and build the concatenated text with
+/// Find the row that starts the logical line containing `row_idx`,
+/// collect the rows that continue it, and build the concatenated text with
 /// a byte-offset boundary table.
 ///
 /// Returns `(canonical_idx, group_len, text, boundaries)` where `group_len`
@@ -31,21 +31,21 @@ fn collect_and_build_logical_line(viewport: &VecDeque<Row>, row_idx: usize) -> O
     if row_idx >= viewport.len() {
         return None;
     }
-    // Walk backward to find the canonical root.
+    // Walk backward to find the start of the line.
     let mut canonical = row_idx;
     while canonical > 0 {
         match viewport.get(canonical) {
-            Some(r) if !r.is_canonical => canonical -= 1,
+            Some(r) if !r.starts_line() => canonical -= 1,
             _ => break,
         }
     }
     let canonical_row = viewport.get(canonical)?;
-    // Collect non-canonical tail rows.
+    // Collect the rows that continue it.
     let mut tail_count = 0;
     loop {
         let tail_idx = canonical + tail_count + 1;
         match viewport.get(tail_idx) {
-            Some(r) if !r.is_canonical => tail_count += 1,
+            Some(r) if !r.starts_line() => tail_count += 1,
             _ => break,
         }
     }

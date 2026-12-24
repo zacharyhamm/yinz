@@ -2770,7 +2770,7 @@ impl Default for OutputBuffer {
 
 /// Mark every row of a wrapped logical line fresh when any of its rows is.
 fn spread_to_wrapped_lines(fresh: &mut [bool], viewport: &[Row]) {
-    let continues = |line: usize| viewport.get(line).is_some_and(|row| !row.is_canonical);
+    let continues = |line: usize| viewport.get(line).is_some_and(|row| !row.starts_line());
     let mut line = 0;
     while line < fresh.len() {
         let mut end = line + 1;

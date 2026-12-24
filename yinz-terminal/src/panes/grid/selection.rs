@@ -384,9 +384,9 @@ impl Grid {
 
         let mut position_start = Position::new(position.line.get() as i32, index_start as u16);
         let mut position_end = Position::new(position.line.get() as i32, index_end as u16);
-        let mut position_row_is_canonical = position_row.is_canonical;
+        let mut found_line_start = position_row.starts_line();
 
-        while !position_row_is_canonical && position_start.column.get() == 0 {
+        while !found_line_start && position_start.column.get() == 0 {
             if let Some(position_row_above) = self
                 .viewport
                 .get(position_start.line.get().saturating_sub(1) as usize)
@@ -397,7 +397,7 @@ impl Grid {
                     position_start.line.get().saturating_sub(1) as i32,
                     new_start_index as u16,
                 );
-                position_row_is_canonical = position_row_above.is_canonical;
+                found_line_start = position_row_above.starts_line();
             } else {
                 break;
             }
@@ -408,7 +408,7 @@ impl Grid {
             if let Some(position_row_below) =
                 self.viewport.get(position_end.line.get() as usize + 1)
             {
-                if position_row_below.is_canonical {
+                if position_row_below.starts_line() {
                     break;
                 }
                 let new_end_index =
@@ -433,24 +433,24 @@ impl Grid {
         let mut position_end =
             Position::new(position.line.get() as i32, position_row.width() as u16);
 
-        let mut found_canonical_row_start = position_row.is_canonical;
-        while !found_canonical_row_start {
+        let mut found_line_start = position_row.starts_line();
+        while !found_line_start {
             if let Some(row_above) = self
                 .viewport
                 .get(position_start.line.get().saturating_sub(1) as usize)
             {
                 position_start.change_line(position_start.line.get().saturating_sub(1));
-                found_canonical_row_start = row_above.is_canonical;
+                found_line_start = row_above.starts_line();
             } else {
                 break;
             }
         }
 
-        let mut found_canonical_row_end = false;
-        while !found_canonical_row_end {
+        let mut found_line_end = false;
+        while !found_line_end {
             if let Some(row_below) = self.viewport.get(position_end.line.get() as usize + 1) {
-                if row_below.is_canonical {
-                    found_canonical_row_end = true;
+                if row_below.starts_line() {
+                    found_line_end = true;
                 } else {
                     position_end =
                         Position::new(position_end.line.get() as i32 + 1, row_below.width() as u16);

@@ -3427,7 +3427,7 @@ impl Grid {
             above.edge = RowEdge::Unknown;
         }
         if let Some(row) = self.viewport.get_mut(y)
-            && (!row.is_canonical || row.continues_url.is_some())
+            && (!row.starts_line() || row.continues_url.is_some())
         {
             row.continues_url = Some(false);
         }
@@ -3840,7 +3840,7 @@ impl Grid {
     fn clear_lines_above(&mut self) {
         self.invalidate_scroll_offset();
         self.lines_above.clear();
-        if self.viewport.front().is_some_and(|row| !row.is_canonical) {
+        if self.viewport.front().is_some_and(|row| !row.starts_line()) {
             // The start of its line is gone, and with it the link of a URL that began there.
             self.output_buffer.update_line(0);
         }
