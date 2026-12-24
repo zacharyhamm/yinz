@@ -899,9 +899,9 @@ fn client_that_is_silent_from_the_start_does_not_fail_staging() {
     assert!(journal.left_behind.is_empty(), "{:?}", journal.left_behind);
 }
 
-/// The build waits for nobody who is away, and it has to know the platforms of all others.
+/// The build waits for nobody who is away or leaves, and has to know the platforms of all others.
 #[test]
-fn client_that_is_silent_before_a_source_build_does_not_fail_it() {
+fn client_that_is_lost_before_a_source_build_does_not_fail_it() {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
@@ -914,17 +914,28 @@ fn client_that_is_silent_before_a_source_build_does_not_fail_it() {
         inventory.clients.push(client);
     }
     let current = inventory.clone();
-    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let asking = asked.clone();
+    let left = Arc::new(AtomicBool::new(false));
+    let leaving = left.clone();
     let server = Server::with_clients(
         socket.clone(),
-        move || current.clone(),
+        move || {
+            let mut current = current.clone();
+            if left.load(Ordering::Acquire) {
+                current
+                    .clients
+                    .retain(|client| client.id != ClientId::new(2));
+            }
+            current
+        },
         // The step after the clients. It stops the update before the build.
         UNSETTLED,
         Arc::new(std::sync::Mutex::new(vec![ClientId::new(1)])),
-        move |client, _| {
-            asking.lock().unwrap().push(client);
-            Err("the second client was asked".into())
+        move |client, request| {
+            assert_eq!(client, ClientId::new(2));
+            if !matches!(request, ClientRequest::Poll { .. }) {
+                leaving.store(true, Ordering::Release);
+            }
+            Err("the client is leaving".into())
         },
     );
     let mut source = Connection::connect(&socket).unwrap();
@@ -936,8 +947,7 @@ fn client_that_is_silent_before_a_source_build_does_not_fail_it() {
     )
     .err()
     .unwrap();
-    assert_eq!(error.to_string(), "the second client was asked");
-    assert!(!asked.lock().unwrap().contains(&ClientId::new(1)));
+    assert_eq!(error.to_string(), "a pane transfer is already active");
     assert!(server.commands.lock().iter().any(|command| matches!(
         command,
         Command::DisconnectUpdateClient { client } if *client == ClientId::new(1)

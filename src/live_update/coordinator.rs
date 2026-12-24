@@ -523,13 +523,20 @@ fn build_source_release(
         if detach_silent_client(store, source, client.id)? {
             continue;
         }
-        let installation: Installation = serde_json::from_value(client_participant(
-            source,
-            &operation,
-            client.id,
-            ParticipantRequest::Inventory,
-        )?)
-        .context("inventory source-update client")?;
+        let reply =
+            client_participant(source, &operation, client.id, ParticipantRequest::Inventory);
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                if client_lost(store, source, client.id).unwrap_or(false) {
+                    log::info!("client {} was lost before the build: {error:#}", client.id);
+                    continue;
+                }
+                return Err(error);
+            },
+        };
+        let installation: Installation =
+            serde_json::from_value(reply).context("inventory source-update client")?;
         anyhow::ensure!(
             installation.capabilities.source_update,
             "client {} does not support source artifacts; upgrade it first",
@@ -1139,6 +1146,10 @@ fn clear_left_behind(
         journal
             .left_behind
             .retain(|left| !same_installation(&left.installation, installation));
+        // The write below changes the file time.
+        journal.finished_at = journal
+            .finished_at
+            .or_else(|| yinz_runtime::session_update::file_time(&path));
         journal::atomic_json(&path, &journal)?;
     }
     Ok(())
