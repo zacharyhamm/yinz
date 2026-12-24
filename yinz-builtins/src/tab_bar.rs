@@ -1484,13 +1484,9 @@ impl TabBar {
             let names = (strip.height > 1 && strip.ends.left.stacked())
                 .then(|| self.names(strip.height, strip.ends.heading))
                 .flatten();
-            self.prefix(
-                &mut row,
-                limit,
-                strip.ends.heading,
-                names.as_ref(),
-                &|_| MIN_TAB_WIDTH,
-            );
+            self.prefix(&mut row, limit, strip.ends.heading, names.as_ref(), &|_| {
+                MIN_TAB_WIDTH
+            });
         }
         row.names = row.len;
         if limit.checked_sub(row.cols)? < MIN_TAB_WIDTH {

@@ -385,7 +385,8 @@ mode to take effect.
 `tall_tabs true` gives every fullscreen window the tab bar of notch mode. Where `notch_mode`
 applies, nothing changes: the bar is laid out around the notch. In any other fullscreen window,
 such as one on an external monitor, the same bar covers the whole width: the tabs share it evenly
-between the names and the new-tab button. Windows that are not fullscreen keep the normal bar.
+between the names and the new-tab button. The `SSH` mark and the click on the host name work there
+as they do beside a notch. Windows that are not fullscreen keep the normal bar.
 `tall_tabs` takes one plain boolean and defaults to `false`.
 
 The bar is as high as the notch: `notch_height`, or else the height in the device tree. On another

@@ -3792,11 +3792,13 @@ fn cutout_host_name_opens_the_session_list_in_its_own_rows() {
                 (&named, "(a-session)"),
                 (&nested(mode(false)), "(parent ▸ child)"),
             ] {
-                for over_ssh in [false, true] {
+                for (over_ssh, gap) in [false, true].into_iter().flat_map(|over_ssh| {
+                    [tall_cutout(60, 77, height), tall(height)].map(|mode| (over_ssh, mode))
+                }) {
                     let mut bar = Bar::on("zeus");
                     bar.mode(&ModeInfo {
                         over_ssh: Some(over_ssh),
-                        top_cutout: tall_cutout(60, 77, height).top_cutout,
+                        top_cutout: gap.top_cutout,
                         ..info.clone()
                     });
                     bar.tabs(&[
@@ -3805,8 +3807,10 @@ fn cutout_host_name_opens_the_session_list_in_its_own_rows() {
                     ]);
                     let rows = height.max(if groups { 2 } else { 1 });
                     let drawn = bar.render(rows, 140);
-                    let case =
-                        format!("{height}, groups {groups}, {session:?}, {over_ssh}: {drawn:?}");
+                    let case = format!(
+                        "{:?}, groups {groups}, {session:?}, {over_ssh}: {drawn:?}",
+                        gap.top_cutout
+                    );
                     let line = drawn.iter().position(|row| row.contains(" zeus "));
                     let line = line.unwrap_or_else(|| panic!("{case}"));
                     let label = columns_of(&drawn[line], " zeus ");
@@ -3919,6 +3923,7 @@ fn tab_bar_host_name_highlights_like_a_tab() {
     let long = "h".repeat(40);
     let wide = |height| (140, Some((60, 77, height)), height);
     let narrow = |height| (60, Some((20, 40, height)), height);
+    let tall = |height| (140, Some((0, 0, height)), height);
     for (host, session, (columns, gap, rows), highlighted) in [
         ("zeus", None, (140, None, 1), 1),
         ("zeus", Some("yinz"), (140, None, 1), 1),
@@ -3927,6 +3932,9 @@ fn tab_bar_host_name_highlights_like_a_tab() {
         ("zeus", None, wide(3), 3),
         ("zeus", Some("a-session"), wide(2), 1),
         ("zeus", Some("a-session"), wide(3), 1),
+        ("zeus", None, tall(1), 1),
+        ("zeus", None, tall(3), 3),
+        ("zeus", Some("a-session"), tall(3), 1),
         (&long, None, narrow(2), 2),
         (&long, None, narrow(3), 3),
         (&long, Some("yinz"), narrow(3), 3),
@@ -4195,6 +4203,59 @@ fn tall_tabs_without_a_notch_fit_every_width() {
                 }
                 assert!(bar.timer());
             }
+        }
+    }
+}
+
+/// At every width the label opens the list in all of its rows, also when it is shortened, and the
+/// SSH mark after it does not.
+#[test]
+fn tall_host_name_without_a_notch_opens_the_session_list() {
+    let host = "workstation";
+    for height in 1..=3 {
+        for over_ssh in [false, true] {
+            let mut bar = Bar::on(host);
+            bar.mode(&ModeInfo {
+                over_ssh: Some(over_ssh),
+                session_name: None,
+                ..tall(height)
+            });
+            bar.tabs(&[tab(0, "main", true), tab(1, "other", false)]);
+            let (mut whole, mut shortened, mut marked) = (0, 0, 0);
+            for columns in 1..100 {
+                let drawn = bar.render(height, columns);
+                let row = drawn.get((height - 1) / 2).cloned().unwrap_or_default();
+                let case = format!("{height} rows, {columns} columns, {over_ssh}: {drawn:?}");
+                let label = (2..=host.len())
+                    .rev()
+                    .map(|budget| format!(" {} ", ellipsize(host, budget)))
+                    .find(|label| row.starts_with(label));
+                let Some(label) = label else {
+                    assert_eq!(bar.host_name(), [], "{case}");
+                    continue;
+                };
+                let end = width(&label);
+                if label.contains('…') {
+                    shortened += 1;
+                } else {
+                    whole += 1;
+                }
+                let expected: Vec<_> = (0..height).map(|row| (row, 0..end)).collect();
+                assert_eq!(bar.host_name(), expected, "{case}");
+                let has_mark = row.starts_with(&format!("{label}SSH "));
+                marked += usize::from(has_mark);
+                assert!(!has_mark || over_ssh, "{case}");
+                for row in 0..height {
+                    for column in 0..end {
+                        bar.click((row, column), run(Action::OpenSessions));
+                    }
+                    for column in (end..end + "SSH ".len()).filter(|_| has_mark) {
+                        bar.click_does_nothing((row, column));
+                    }
+                }
+            }
+            assert!(whole > 0 && shortened > 0, "{height} rows, {over_ssh}");
+            assert_eq!(marked > 0, over_ssh, "{height} rows");
         }
     }
 }

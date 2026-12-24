@@ -21,6 +21,8 @@ enum Notch {
     Centered(usize),
     /// From this column, over this many rows.
     From(usize, usize),
+    /// Tall rows that hide nothing.
+    Tall(usize),
 }
 
 impl Notch {
@@ -29,6 +31,7 @@ impl Notch {
             Self::None => return None,
             Self::Centered(rows) => (columns.saturating_sub(NOTCH_WIDTH) / 2, rows),
             Self::From(start, rows) => (start, rows),
+            Self::Tall(rows) => return Some(CutoutColumns::tall(rows)),
         };
         Some(CutoutColumns {
             start,
@@ -559,6 +562,37 @@ fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_with_group
     variants_beside(Notch::Centered(3), true);
 }
 
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_in_a_tall_row() {
+    layouts_beside(Notch::Tall(1), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_in_two_tall_rows() {
+    layouts_beside(Notch::Tall(2), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_in_two_tall_rows() {
+    variants_beside(Notch::Tall(2), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_in_two_tall_rows() {
+    layouts_beside(Notch::Tall(2), true);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_in_three_tall_rows() {
+    layouts_beside(Notch::Tall(3), true);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_with_groups_in_three_tall_rows(
+) {
+    variants_beside(Notch::Tall(3), true);
+}
+
 /// The frames of `tab_bar_flows_its_parts_around_a_top_row_cutout` and
 /// `top_row_cutout_applies_to_groups_only`.
 #[test]
@@ -905,6 +939,20 @@ fn over_ssh_mark_stays_while_a_scroll_position_shows_beside_a_notch_of_three_row
 #[test]
 fn over_ssh_mark_stays_while_a_scroll_position_shows_with_groups_beside_a_notch_of_three_rows() {
     check_passing(Passing::Scroll, Notch::Centered(3), 3, true);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_hint_or_scroll_position_shows_in_two_tall_rows() {
+    for passing in [Passing::Hint, Passing::Scroll] {
+        check_passing(passing, Notch::Tall(2), 2, false);
+    }
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_hint_or_scroll_position_shows_with_groups_in_three_tall_rows() {
+    for passing in [Passing::Hint, Passing::Scroll] {
+        check_passing(passing, Notch::Tall(3), 3, true);
+    }
 }
 
 #[test]
