@@ -2096,6 +2096,10 @@ struct SharedViewer {
     /// assertions about this attachment's leases use these rather than frame counts.
     received: Vec<PathBuf>,
     last: u64,
+    /// The last frame that named a shared file, and the highest sequence acknowledged. While
+    /// the first is above the second, this viewer holds files.
+    leased: u64,
+    acked: u64,
 }
 
 impl SharedViewer {
@@ -2114,6 +2118,8 @@ impl SharedViewer {
             _probe: probe,
             received: Vec::new(),
             last: 0,
+            leased: 0,
+            acked: 0,
         };
         viewer.send(Client::NativeRenderRequest(caps::Request::Offer(offer)));
         let first = viewer.frame();
@@ -2126,7 +2132,16 @@ impl SharedViewer {
     }
 
     fn ack(&mut self, seq: u64) {
+        self.acked = self.acked.max(seq);
         self.send(Client::RenderFrameAck { seq });
+    }
+
+    /// Acknowledge a frame, unless this viewer holds files. An ACK covers every earlier frame
+    /// too, so one for a later frame without files would release them.
+    fn ack_unless_leased(&mut self, seq: u64) {
+        if self.leased <= self.acked {
+            self.ack(seq);
+        }
     }
 
     fn packet(&mut self) -> wire::ServerToClientMsg {
@@ -2176,6 +2191,9 @@ impl SharedViewer {
                 self.state.apply_frame(&frame).unwrap();
                 self.received.extend(seen.shared.iter().cloned());
                 self.last = self.last.max(seen.seq);
+                if !seen.shared.is_empty() {
+                    self.leased = seen.seq;
+                }
                 return Some(Event::Frame(seen));
             },
             Server::Exit {
@@ -2205,19 +2223,27 @@ impl SharedViewer {
     }
 
     /// Frames up to the one showing `marker`. Each is acknowledged until one names a shared
-    /// file: that frame and those after it stay outstanding, so its files stay leased.
+    /// file: that frame and those after it stay outstanding, in later calls too, so its files
+    /// stay leased until the test acknowledges them.
     fn frames_until(&mut self, marker: &str) -> Vec<Seen> {
         let mut frames = Vec::new();
-        let mut leased = false;
         while !self.shows(marker) {
             let frame = self.frame();
-            leased |= !frame.shared.is_empty();
-            if !leased {
-                self.ack(frame.seq);
-            }
+            self.ack_unless_leased(frame.seq);
             frames.push(frame);
         }
         frames
+    }
+
+    /// Read until the image pane is titled after its program, not its command line. The session
+    /// finds the program about a second after the start, which brings a frame that no test asks
+    /// for. It checks only panes that print, and reports a program once, so afterwards every
+    /// frame is the test's, and those fit in the window of a viewer that holds files.
+    fn settle(&mut self) {
+        while self.shows("[0] /") {
+            let frame = self.frame();
+            self.ack_unless_leased(frame.seq);
+        }
     }
 
     /// The files of the first frame that names any, which is left outstanding. Text written
@@ -2230,7 +2256,7 @@ impl SharedViewer {
             if !frame.shared.is_empty() {
                 return frame.shared;
             }
-            self.ack(frame.seq);
+            self.ack_unless_leased(frame.seq);
         }
     }
 
@@ -2276,6 +2302,7 @@ fn native_media_budget_defers_withheld_acks_and_releases_on_resume() {
     viewer.ack(first.seq);
     show(&fixture, 1, NO_IMAGES);
     viewer.frames_until(&shown(1));
+    viewer.settle();
     // Two small frames hold the whole budget, and the second also has one image too many.
     let half = per_viewer / 2;
     let over = half + 1..=per_viewer + 1;
@@ -2298,6 +2325,12 @@ fn native_media_budget_defers_withheld_acks_and_releases_on_resume() {
         assert_eq!(shared.len(), half, "update {n}");
         assert_eq!(viewer.image_shades().len(), half, "update {n}");
         held.extend(shared);
+        if n == 2 {
+            // A frame without files between the updates must not release those already held.
+            fixture.action(SESSION, &["rename-pane", "RETITLED"]);
+            let between = viewer.frames_until("RETITLED");
+            assert!(between.iter().all(|f| f.shared.is_empty()), "{between:?}");
+        }
     }
     // The images shown before were taken down, so no stale one remains.
     let latest: Vec<_> = over.map(|image| image as u8).collect();
@@ -2499,6 +2532,7 @@ fn native_media_reattach_keeps_leases_apart() {
     a.ack(a_first.seq);
     show(&fixture, 1, NO_IMAGES);
     a.frames_until(&shown(1));
+    a.settle();
     // Two small frames hold A's leases and leave its window open for the sealing frame.
     let mut leased = |n| {
         show(&fixture, n, n..=n);
