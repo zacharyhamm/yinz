@@ -1863,17 +1863,6 @@ impl TiledPanes {
         self.resize(display_area).non_fatal();
     }
 
-    /// The builtin tab bar that covers the rows of a display cutout.
-    pub fn top_tab_bar(&self) -> Option<PaneId> {
-        self.panes
-            .iter()
-            .find(|(_, pane)| {
-                let geom = pane.position_and_size();
-                pane.is_builtin_tab_bar() && !geom.is_stacked() && geom.y == 0
-            })
-            .map(|(id, _)| *id)
-    }
-
     fn tab_bar_resizes(&self, wanted: TabBarRows) -> impl Iterator<Item = (PaneId, PaneGeom)> + '_ {
         self.panes.iter().filter_map(move |(id, pane)| {
             let mut geom = pane.position_and_size();

@@ -1313,6 +1313,178 @@ fn compact_tab_bar_in_a_new_tab_includes_the_group_row_before_rendering() {
     }
 }
 
+/// A fullscreen window with tall tabs, which gives the bar two rows and one more for tab groups. It
+/// shows a tab with a bar above two terminals. Another tab has one terminal and no bar.
+struct TallTabs {
+    scene: Scene,
+    /// The rows the window last reported.
+    rows: usize,
+}
+
+impl TallTabs {
+    const BARE: TabId = TabId::new(1);
+
+    fn new() -> Self {
+        let mut screen = create_non_mirrored_screen(SIZE);
+        let (sender, to_plugins) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+        super::super::tab_groups::tab_with_bar(&mut screen, 0, 1, false);
+        let second = PaneId::Terminal(TerminalId::new(50));
+        add_pane_to_tab(&mut screen, TAB, second, false);
+        new_tab(&mut screen, 60, Self::BARE);
+        screen.go_to_tab(TabNumber::new(1), NATIVE).unwrap();
+        let receiver = screen_wired_to_server(&mut screen);
+        enable_grid_with(&mut screen, NATIVE, caps::TALL_TABS);
+        let scene = Scene {
+            screen,
+            receiver,
+            to_plugins,
+            windows: vec![Window::new(NATIVE)],
+            silent: vec![],
+            ansi: None,
+        };
+        let mut tall = TallTabs { scene, rows: 0 };
+        tall.scene.screen.force_client_repaint(NATIVE);
+        tall.settle();
+        tall
+    }
+
+    fn told_of_groups(&self) -> bool {
+        let panes = &self.scene.windows[0].grids.panes;
+        panes.iter().any(|pane| pane.tab_groups)
+    }
+
+    /// The first row and the rows of the terminals below the bar.
+    fn terminals(&mut self) -> Vec<(usize, usize)> {
+        let tab = self.scene.tab();
+        [1, 50]
+            .map(|id| {
+                let pane = PaneId::Terminal(TerminalId::new(id));
+                let geom = tab.get_pane_with_id(pane).unwrap().position_and_size();
+                (geom.y, geom.rows.as_usize())
+            })
+            .to_vec()
+    }
+
+    /// Render, with the window's answers, until nothing changes. Returns the terminals' places
+    /// after each pass.
+    fn settle(&mut self) -> Vec<Vec<(usize, usize)>> {
+        let mut places = vec![self.terminals()];
+        for _ in 0..12 {
+            let frames = self.scene.step();
+            places.push(self.terminals());
+            let rows = 2 + usize::from(self.told_of_groups());
+            if rows != self.rows {
+                self.rows = rows;
+                let cutout = Some(yinz_types::data::CutoutColumns::tall(rows));
+                let screen = &mut self.scene.screen;
+                screen.update_top_row_cutout(NATIVE, cutout).unwrap();
+                places.push(self.terminals());
+            } else if frames == 0 {
+                return places;
+            }
+        }
+        panic!("the window and the session keep answering each other");
+    }
+
+    /// The same where none of it may move or resize a terminal, or change what the window reports.
+    fn settle_in_place(&mut self, what: &str) {
+        let (rows, expected) = (self.rows, self.terminals());
+        for places in self.settle() {
+            assert_eq!(places, expected, "{what}");
+        }
+        assert_eq!(self.rows, rows, "{what}");
+    }
+
+    fn go_to(&mut self, tab: u32) {
+        let screen = &mut self.scene.screen;
+        screen.go_to_tab(TabNumber::new(tab), NATIVE).unwrap();
+    }
+}
+
+/// Neither covering the bar nor a tab without one takes the row for the groups back, which would
+/// resize every pane of the tab twice.
+#[test]
+fn the_window_keeps_the_group_row_while_no_tab_bar_is_shown() {
+    for grouped in [false, true] {
+        let mut tall = TallTabs::new();
+        if grouped {
+            let screen = &mut tall.scene.screen;
+            screen.start_tab_group(1, TallTabs::BARE, None);
+            screen.schedule_render().unwrap();
+            tall.settle();
+        }
+        assert_eq!(tall.told_of_groups(), grouped);
+        assert_eq!(tall.rows, 2 + usize::from(grouped));
+        let terminals = tall.terminals();
+        assert!(terminals.iter().any(|(y, _)| *y == tall.rows));
+
+        for _ in 0..2 {
+            // The covered terminal keeps its size, the other is as high as the window.
+            let first = PaneId::Terminal(TerminalId::new(1));
+            tall.scene.tab().toggle_pane_no_ui_fullscreen(first);
+            assert!(tall.scene.tab().fullscreen_covers_ui());
+            tall.scene.screen.schedule_render().unwrap();
+            tall.settle_in_place("the bar is covered");
+            assert_eq!(tall.told_of_groups(), grouped);
+            tall.scene.tab().toggle_pane_no_ui_fullscreen(first);
+            tall.scene.screen.schedule_render().unwrap();
+            assert_eq!(tall.terminals(), terminals);
+            tall.settle_in_place("the bar is back");
+
+            tall.go_to(2);
+            tall.settle_in_place("a tab without a bar");
+            assert_eq!(tall.told_of_groups(), grouped);
+            tall.go_to(1);
+            tall.settle_in_place("the tab with the bar again");
+            assert_eq!(tall.terminals(), terminals);
+        }
+    }
+}
+
+/// No cell changes with the number of groups if the tab has no bar, but the window has to know
+/// before the user goes back to a tab with one. A window that is behind hears of it afterwards.
+#[test]
+fn the_window_hears_of_groups_in_a_tab_without_a_bar() {
+    for behind in [false, true] {
+        let mut tall = TallTabs::new();
+        tall.go_to(2);
+        tall.settle();
+        assert_eq!((tall.told_of_groups(), tall.rows), (false, 2));
+        if behind {
+            tall.scene.silent.push(NATIVE);
+            let state = |tall: &TallTabs| {
+                let clients = &tall.scene.screen.core.native_render_clients;
+                clients[&NATIVE].window_is_full()
+            };
+            for _ in 0..64 {
+                if state(&tall) {
+                    break;
+                }
+                tall.scene.screen.force_client_repaint(NATIVE);
+                tall.scene.step();
+            }
+            assert!(state(&tall));
+        }
+        let screen = &mut tall.scene.screen;
+        screen.start_tab_group(1, TAB, None);
+        screen.schedule_render().unwrap();
+        tall.scene.step();
+        assert_eq!(tall.told_of_groups(), !behind);
+        if behind {
+            tall.scene.silent.clear();
+            let seq = tall.scene.windows[0].viewer.seq.unwrap();
+            let screen = &mut tall.scene.screen;
+            screen.acknowledge_native_frame(NATIVE, seq).unwrap();
+        }
+        tall.settle();
+        assert_eq!((tall.told_of_groups(), tall.rows), (true, 3));
+        tall.go_to(1);
+        tall.settle_in_place("the tab with the bar");
+        assert!(tall.terminals().iter().any(|(y, _)| *y == 3));
+    }
+}
+
 /// The bar gets its compact size with the switch, not from the first frame, which would show it
 /// blank: only then can the plugin draw what fits. Frames wait for that and not for less.
 #[test]

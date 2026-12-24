@@ -33,8 +33,8 @@ pub const PANE_TITLES: u32 = 4096;
 /// version 4.
 pub const INPUT_ACKS: u32 = 8192;
 /// With `PANE_GRIDS`: the server takes a cutout without columns, the top rows that a window without
-/// a notch draws as a tall tab bar, and says which bar needs one more for its groups with
-/// `structured_render::PaneGrid::group_row`.
+/// a notch draws as a tall tab bar, and says with `structured_render::PaneGrid::tab_groups` that it
+/// needs one more for the groups.
 pub const TALL_TABS: u32 = 16384;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;

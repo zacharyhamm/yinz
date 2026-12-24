@@ -389,13 +389,16 @@ between the names and the new-tab button. Windows that are not fullscreen keep t
 
 The bar is as high as the notch: `notch_height`, or else the height in the device tree. On another
 monitor the latter counts in the logical pixels of the built-in panel, which must be on for Yinz to
-know its scale. Without a known height, or with `notch_height 0`, the bar has two rows of normal
+know its scale. On Wayland the compositor must also offer `xdg-output`, because `wl_output` rounds a
+fractional scale up. Without a known height, or with `notch_height 0`, the bar has two rows of normal
 height. As beside a notch, as many rows go in that height as fit. With a large font that can
 be one.
 
 While there are several tab groups, the bar is one cell higher and has a row more for them, so that
-the tabs keep their rows. The panes below move down by that row. The row is left out if compact
-letters would be cut for it; the groups then take the first of the bar's rows, as in notch mode.
+the tabs keep their rows. The panes below move down by that row. The window keeps the row while a
+pane covers the bar and in a tab without a bar at the top, so that panes are not resized on the way
+back. The row is left out if compact letters would be cut for it; the groups then take the first of
+the bar's rows, as in notch mode.
 
 Other content in the top rows is drawn there as in notch mode, with its rows closer together if
 the bar's are. With `tall_tabs` alone on a panel with a notch, the middle of the bar is behind the
@@ -2078,7 +2081,7 @@ already has in the same epoch. An entry also has these fields:
 | Flag 1 | The grid has other cells than normal ones: compact ones, unless the tail says otherwise |
 | Flag 2 | This client can choose the pane's text size |
 | Flag 4 | A builtin tab, status or compact bar, whose rows the window places. Only with flag 1, and only for windows that agreed to `COMPACT_TAB_BAR` (1024) |
-| Flag 8 | The builtin tab bar at the top of the tab, while there are several tab groups. With or without a grid, and only for windows that agreed to `TALL_TABS` (16384) |
+| Flag 8 | There are several tab groups. On every entry with a token, whether or not the tab shows a tab bar. With or without a grid, and only for windows that agreed to `TALL_TABS` (16384) |
 | Header rows | Rows at the top of the pane's content (a subtitle or pane tab bar) that belong to the frame. The grid starts below them |
 
 **Every text size.** `PANE_TEXT_SCALES` (bit 2048) needs `PANE_GRIDS`. A window with it
@@ -2093,7 +2096,7 @@ Smaller and Larger choices, and the window rejects a record that has the tail.
 **Tall tabs.** `TALL_TABS` (bit 16384) needs `PANE_GRIDS`. With it the window can report a
 top-row cutout with the columns `0..0`, which hides nothing: its rows are the tall tab bar of a
 window without a notch. Flag 8 tells the window to add a row for the groups. It follows the number of
-groups, not the height the bar has. Without the bit the window keeps its normal bar.
+groups, not the height the bar has or whether the tab shows one. Without the bit the window keeps its normal bar.
 
 **Pane titles.** `PANE_TITLES` (bit 4096) needs `PANE_GRIDS`. The frame's own cells always
 have every title at normal size. With the bit, record 15 also has them laid out for smaller

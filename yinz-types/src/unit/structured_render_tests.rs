@@ -2090,12 +2090,12 @@ mod compact_panes {
         assert!(bar.unchanged().bar && !bar.token_only().bar);
         assert!(!bar.same_binding(&grid(&framed(), 0)));
         assert_eq!(decoded((20, 10), framed(), bar.clone()), Some(bar));
-        // The bar has groups whether or not it has cells of its own.
+        // A pane says that there are groups whether or not it has cells of its own.
         let groups = PaneGrid {
-            group_row: true,
+            tab_groups: true,
             ..grid(&framed(), 0)
         };
-        assert!(groups.unchanged().group_row && groups.token_only().group_row);
+        assert!(groups.unchanged().tab_groups && groups.token_only().tab_groups);
         assert!(!groups.same_binding(&grid(&framed(), 0)));
         for groups in [groups.token_only(), groups] {
             assert_eq!(decoded((20, 10), framed(), groups.clone()), Some(groups));

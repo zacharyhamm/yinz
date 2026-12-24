@@ -1217,15 +1217,16 @@ impl Screen {
                 .collect(),
         );
         if render.agreement.features & yinz_types::render_negotiation::TALL_TABS != 0
-            && let Some(bar) = tab.group_row_bar()
+            && tab.shows_tab_groups()
         {
-            output.set_group_row_bar(client, bar);
+            output.set_tab_groups_shown(client);
         }
         output.set_native_geometry(client, geometry, scroll);
     }
 
     /// Whether a native client has to be told something about its panes that has no row to make
-    /// the output dirty: a pane grid's cursor or size, or what a pane does with the mouse.
+    /// the output dirty: a pane grid's cursor or size, what a pane does with the mouse, or that tab
+    /// groups came or went while no bar shows them.
     fn native_panes_differ(&self, output: &Output) -> bool {
         self.core
             .native_render_clients
@@ -1240,7 +1241,7 @@ impl Screen {
                         .is_some_and(|tab| {
                             output.pane_source_differs(*client, state, || {
                                 tab.native_geometry_with_scroll(*client, false)
-                            })
+                            }) || output.tab_groups_differ(*client, state, tab.shows_tab_groups())
                         })
             })
     }

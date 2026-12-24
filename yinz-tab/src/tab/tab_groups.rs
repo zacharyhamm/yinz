@@ -21,12 +21,11 @@ impl Tab {
         }
     }
 
-    /// The builtin tab bar at the top that has a row of groups, or gets one once it has two rows.
-    /// This does not depend on the rows it has now: a window makes a tall bar higher for it.
-    pub fn group_row_bar(&self) -> Option<PaneId> {
-        (self.tab_bar_rows().groups > 1)
-            .then(|| self.tiled_panes.top_tab_bar())
-            .flatten()
+    /// Whether tab bars show a row of groups, or get one once they have two rows. This is the same
+    /// for every tab, also for one whose bar is covered or that has none: a window that makes a
+    /// tall bar higher for the groups must not take that back while such a tab is shown.
+    pub fn shows_tab_groups(&self) -> bool {
+        self.tab_bar_rows().groups > 1
     }
 
     /// Records how many top rows the viewers' display cutouts cross and grows or shrinks the tab

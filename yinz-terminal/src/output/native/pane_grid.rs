@@ -207,6 +207,8 @@ pub(super) struct GridState {
     presentation: Option<Presentation>,
     metrics: PaneMetrics,
     binding: Option<PaneGrids>,
+    /// Whether the last frame said that there are several tab groups.
+    pub(super) tab_groups: bool,
     /// The panes' own cells, sizes and cursor as of the last pass, recorded before anything
     /// decides whether that frame can carry them.
     pub(super) panes: HashMap<PaneId, RetainedGrid>,
@@ -446,9 +448,10 @@ impl GridState {
         seq: u64,
         image_panes: &HashSet<PaneId>,
         changeable: &HashSet<PaneId>,
-        group_row: Option<PaneId>,
+        tab_groups: bool,
         bars: &HashSet<PaneId>,
     ) {
+        self.tab_groups = tab_groups;
         let old = self.binding.take();
         let Some(g) = geometry.filter(|g| {
             g.panes.len() <= 4096
@@ -484,7 +487,7 @@ impl GridState {
             let mut entry = PaneGrid {
                 token,
                 changeable: changeable.contains(&pane),
-                group_row: group_row == Some(pane),
+                tab_groups,
                 ..Default::default()
             };
             if let Some(grid) = self.panes.get(&pane) {
@@ -799,7 +802,21 @@ impl Output {
     pub fn set_changeable_panes(&mut self, client: ClientId, panes: HashSet<PaneId>) {
         self.changeable_panes.insert(client, panes);
     }
-    pub fn set_group_row_bar(&mut self, client: ClientId, bar: PaneId) {
-        self.group_row_bars.insert(client, bar);
+    /// Tell `client`'s window that there are several tab groups.
+    pub fn set_tab_groups_shown(&mut self, client: ClientId) {
+        self.tab_groups_shown.insert(client);
+    }
+    /// Whether `client`'s window was last told otherwise about the tab groups. No row says so if the
+    /// tab shows no tab bar. As in `pane_source_differs`, only a client that this pass can send a
+    /// frame counts.
+    pub fn tab_groups_differ(
+        &self,
+        client: ClientId,
+        state: &NativeRenderState,
+        shown: bool,
+    ) -> bool {
+        state.agreement.features & caps::TALL_TABS != 0
+            && self.client_character_chunks.contains_key(&client)
+            && state.grid.tab_groups != shown
     }
 }

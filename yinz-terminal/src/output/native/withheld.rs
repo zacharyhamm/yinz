@@ -102,7 +102,7 @@ impl Output {
         self.native_scroll.remove(&client);
         self.overlay_kitty_tags.remove(&client);
         self.changeable_panes.remove(&client);
-        self.group_row_bars.remove(&client);
+        let tab_groups = self.tab_groups_shown.remove(&client);
 
         let mut stale = changed || state.skipped.is_some();
         let mut skipped = state.skipped.unwrap_or_default();
@@ -143,6 +143,7 @@ impl Output {
                     local.has_rows()
                         || (features & caps::PANE_GRIDS != 0 && state.grid.differs(local))
                 })
+                || (features & caps::TALL_TABS != 0 && state.grid.tab_groups != tab_groups)
                 || (features & caps::SIXEL != 0
                     && sixels.iter().any(|group| !group.chunks.is_empty()))
                 || (kitty

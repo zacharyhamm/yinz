@@ -71,6 +71,8 @@ mod blur;
 use blur::BlurState;
 
 mod notch;
+#[cfg(target_os = "linux")]
+mod output_scale;
 mod placement;
 mod reader_queue;
 pub(crate) mod reopen;
@@ -246,6 +248,10 @@ struct App {
     scale: f64,
     /// The built-in panel's notch as the device tree describes it, read once.
     detected_notch: notch::DetectedNotch,
+    /// On Wayland, the scales of outputs that the window may not be on, as of the last turn of the
+    /// event loop.
+    #[cfg(target_os = "linux")]
+    output_scales: output_scale::OutputScales,
     /// The band the last published geometry was laid out with.
     published_band: Option<notch::NotchBand>,
     zoom: f32,
@@ -2473,6 +2479,8 @@ impl App {
             drawn_contact: None,
             scale: 1.0,
             detected_notch: notch::DetectedNotch::detect(),
+            #[cfg(target_os = "linux")]
+            output_scales: Default::default(),
             published_band: None,
             zoom: 1.0,
             startup_mode,
@@ -3462,6 +3470,7 @@ impl App {
     /// Wayland window learns its output only after its first frame, and moving a fullscreen
     /// window between outputs of one size and scale sends no resize.
     fn follow_notch_band(&mut self) -> Result<()> {
+        self.follow_output_scales();
         if self.top_band() == self.published_band {
             // The output can also turn out to have no notch.
             return if self.connection_geometry.cutout_reported {
@@ -3471,6 +3480,19 @@ impl App {
             };
         }
         self.refresh_geometry()
+    }
+
+    /// Only here, so that a layout and the band published with it have the same scale.
+    fn follow_output_scales(&mut self) {
+        #[cfg(target_os = "linux")]
+        if !self.x11
+            && self.settings.tall_tabs_enabled()
+            && self.measures_built_in_panel()
+            && let Some(surfaces) = &self.surfaces
+            && surfaces.window.fullscreen().is_some()
+        {
+            self.output_scales.refresh();
+        }
     }
 
     fn publish_geometry(&mut self, geometry: Geometry) -> Result<()> {
@@ -3660,7 +3682,7 @@ impl App {
                 .state
                 .pane_grids
                 .as_ref()
-                .is_some_and(|grids| grids.panes.iter().any(|pane| pane.group_row)),
+                .is_some_and(|grids| grids.panes.iter().any(|pane| pane.tab_groups)),
             ..self.band(
                 notch::NotchBand::tall(height.unwrap_or(two_rows)),
                 window_width,
@@ -3679,10 +3701,9 @@ impl App {
                 pixel_ratio: f64::from(size.width) / f64::from(monitor.size().width.max(1)),
             };
         }
-        // Only a detected height is measured in the other panel's pixels.
-        let measured = self.detected_notch.height.is_some() && self.settings.notch_height.is_none();
         notch::Panel::Other {
-            built_in_scale: measured
+            built_in_scale: self
+                .measures_built_in_panel()
                 .then(|| {
                     window.available_monitors().find(|monitor| {
                         let name = monitor.name();
@@ -3690,8 +3711,23 @@ impl App {
                     })
                 })
                 .flatten()
-                .map(|monitor| monitor.scale_factor()),
+                .and_then(|monitor| self.output_scale(&monitor)),
         }
+    }
+
+    /// Whether the notch's height is in the pixels of the built-in panel, as a detected one is.
+    fn measures_built_in_panel(&self) -> bool {
+        self.detected_notch.height.is_some() && self.settings.notch_height.is_none()
+    }
+
+    /// The scale of a monitor that the window need not be on. winit has only a whole number for it
+    /// on Wayland.
+    fn output_scale(&self, monitor: &winit::monitor::MonitorHandle) -> Option<f64> {
+        #[cfg(target_os = "linux")]
+        if !self.x11 {
+            return self.output_scales.of(&monitor.name()?);
+        }
+        Some(monitor.scale_factor())
     }
 
     /// The notch, while notch mode is on and the fullscreen window covers a whole panel that has a

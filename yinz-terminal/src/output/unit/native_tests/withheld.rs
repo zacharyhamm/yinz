@@ -129,6 +129,35 @@ fn a_withheld_pass_is_a_change_only_if_the_client_would_see_one() {
     }
 }
 
+/// No cell or pane changes with the tab groups in a tab that shows no bar.
+#[test]
+fn a_withheld_pass_is_a_change_if_tab_groups_came_or_went() {
+    for (features, told) in [(0, false), (caps::PANE_GRIDS | caps::TALL_TABS, true)] {
+        for before in [false, true] {
+            for after in [false, true] {
+                let compose = |groups: bool| {
+                    let mut output = pass(&[CLIENT]);
+                    if groups {
+                        output.set_tab_groups_shown(CLIENT);
+                    }
+                    output
+                };
+                let mut states = HashMap::from([(CLIENT, NativeRenderState::default())]);
+                let state = states.get_mut(&CLIENT).unwrap();
+                state.agreement.version = 4;
+                state.agreement.features |= caps::GEOMETRY | features;
+                assert_eq!(send(&mut compose(before), &mut states).len(), 1);
+                let state = states.get_mut(&CLIENT).unwrap();
+                assert_eq!(
+                    withhold(&mut compose(after), state),
+                    told && before != after,
+                    "{features}: {before} {after}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_withheld_resize_or_change_outside_the_output_is_a_change() {
     let presentation = Presentation {

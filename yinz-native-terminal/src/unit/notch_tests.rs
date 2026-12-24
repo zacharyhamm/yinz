@@ -372,6 +372,7 @@ fn tall_tabs_are_as_high_as_the_notch_where_that_is_known() {
         // The same logical height on another monitor, if the panel's scale is known.
         (&none, 1.0, other(Some(2.0)), Some(32)),
         (&none, 1.5, other(Some(2.0)), Some(48)),
+        (&none, 1.0, other(Some(1.5)), Some(43)),
         (&none, 1.0, other(None), None),
         (&none, 1.0, other(Some(0.0)), None),
         (&set(30.0), 1.5, built_in(1.0), Some(45)),

@@ -2645,8 +2645,7 @@ fn tall_rows_without_a_notch_size_the_bar_and_groups_are_known_at_any_height() {
             assert_bar_height(screen, 1, rows.max(1));
             let tab = &screen.core.tabs[&TabId::new(1)];
             assert_eq!(tab.plugin_top_cutout(bar, CLIENT), cutout);
-            let expected = group_row.then_some(PaneId::Plugin(bar));
-            assert_eq!(tab.group_row_bar(), expected, "{rows}");
+            assert_eq!(tab.shows_tab_groups(), group_row, "{rows}");
         }
     };
     show_every_height(&mut screen, false);
