@@ -532,7 +532,7 @@ impl Clipboard {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "attachment-test-support"))]
+    #[cfg(any(test, all(target_os = "linux", feature = "attachment-test-support")))]
     pub(crate) fn in_memory_mode(&self) -> bool {
         matches!(self.backend, Backend::Memory { .. })
     }

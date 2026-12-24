@@ -281,11 +281,14 @@ struct App {
     /// `sync_blur`.
     blur: BlurState,
     picker: Option<picker::Picker>,
+    /// How this window reaches SSH hosts, as its launcher handed it over. `None` for an
+    /// embedder's window and for one that only shows an error.
+    hooks: Option<crate::RemoteHooks>,
     /// Join discovery or connection work before the CLI can exit.
     picker_worker: Option<std::thread::JoinHandle<()>>,
     /// A remote forward still being prepared off the window loop, see [`run_remote`].
     connecting: Option<Connecting>,
-    /// The remote run's state, shared with its preparation worker and signal handler.
+    /// The run's state, shared with its signal handler and a remote preparation's worker.
     attachment: Option<Arc<crate::remote::Attachment>>,
     /// The installed remote forward. Released after the sender, so the session hears the
     /// detach before the forward goes away.
@@ -305,7 +308,7 @@ struct App {
     /// A remote window's failed native restart (#260) while recovery reconnects it to the
     /// restart target: adoption shows its notice, and a recovery that stops shows its way back.
     restart_recovery: Option<restart::FailedRestart>,
-    /// Forwards and attempts recovery gave up, still being released.
+    /// SSH connections recovery or a staged switch gave up, still being released.
     teardowns: recovery::Teardowns,
     /// Set once this window started saving its SSH host, see [`App::remember_host`]. The
     /// worker sends nothing: it drops its sender when the write has ended.
@@ -518,9 +521,12 @@ struct PendingSwitch {
     /// Set for the reconnect after a failed native restart (#257): Esc cannot cancel it, its
     /// failure opens an error window, and adoption leaves a recovery notice.
     restart: Option<restart::FailedRestart>,
-    /// The recovery attempt this stages; `None` for a local session switch. Declared last, so
-    /// the attempt's forward outlives the detach its sender sends when dropped.
+    /// The recovery attempt this stages; `None` for a switch. Declared after the sender, so
+    /// the attempt's forward outlives the detach that sender sends when dropped.
     attempt: Option<Attempt>,
+    /// The SSH opening of a switch to a session on another host; `None` for a local session and
+    /// a recovery attempt. Declared last, for the same reason.
+    remote: Option<recovery::StagedRemote>,
 }
 
 enum StagedUpdate {
@@ -622,21 +628,34 @@ impl PendingSwitch {
             reload: false,
             restart: None,
             attempt: None,
+            remote: None,
         })
     }
 
-    /// A local switch opens a local session; a recovery attempt, the forwarded one it prepared.
+    /// A local switch opens a local session; a recovery attempt or a switch to another host,
+    /// the forwarded one it prepared.
     fn endpoint(&self) -> session::Endpoint {
-        match &self.attempt {
+        match self.remote_opening() {
             None => session::Endpoint::Local,
-            Some(attempt) => session::Endpoint::Forwarded(Some(attempt.host.clone())),
+            Some(opening) => session::Endpoint::Forwarded(Some(opening.host.clone())),
+        }
+    }
+
+    /// How a switch's notices name its destination: with the host, if it is on another one.
+    fn label(&self) -> String {
+        match self
+            .remote
+            .as_ref()
+            .and_then(recovery::StagedRemote::opening)
+        {
+            None => self.destination.clone(),
+            Some(opening) => format!("{} / {}", opening.host, self.destination),
         }
     }
 
     /// The bound the destination's writes keep after the bounded opening exchange.
     fn write_timeout(&self) -> Option<Duration> {
-        self.attempt
-            .as_ref()
+        self.remote_opening()
             .map(|_| yinz_client::remote_recovery::WRITE_TIMEOUT)
     }
 
@@ -897,14 +916,79 @@ impl Startup {
     }
 }
 
+/// What drives a window's `App`: winit's event loop on the desktop or, for the tests of the
+/// graphical entries, the driver installed for this thread. An entry runs the same code before
+/// and after [`Self::run`] in both forms, so a test sees the entry's own hooks, signal
+/// subscription, release and outcome.
+enum Runner {
+    Desktop(EventLoop<u64>),
+    /// Opens no display, desktop clipboard or session, and starts neither `ssh` nor a server.
+    #[cfg(any(test, feature = "attachment-test-support"))]
+    Observed(local_entry_test::Observed),
+}
+
+impl Runner {
+    fn build() -> Result<Self> {
+        #[cfg(any(test, feature = "attachment-test-support"))]
+        if let Some(observed) = local_entry_test::Observed::take() {
+            return Ok(Self::Observed(observed));
+        }
+        EventLoop::<u64>::with_user_event()
+            .build()
+            .map(Self::Desktop)
+            .context("initialize native event loop")
+            .context(NO_DISPLAY)
+    }
+
+    /// Posts an event to the window's thread.
+    fn wake(&self) -> ReaderWake {
+        match self {
+            Self::Desktop(event_loop) => {
+                let proxy = event_loop.create_proxy();
+                Arc::new(move |id| proxy.send_event(id).is_ok())
+            },
+            #[cfg(any(test, feature = "attachment-test-support"))]
+            Self::Observed(observed) => observed.wake(),
+        }
+    }
+
+    fn clipboard(&self) -> fn() -> Clipboard {
+        match self {
+            Self::Desktop(_) => Clipboard::open,
+            #[cfg(any(test, feature = "attachment-test-support"))]
+            Self::Observed(_) => Clipboard::in_memory,
+        }
+    }
+
+    /// Open the window's session through `start`, which connects as `host`, then run the loop
+    /// until the window exits. The caller releases the window, whether this failed or not.
+    fn run(
+        self,
+        app: &mut App,
+        host: Host,
+        start: impl FnOnce(&mut App, Host) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Desktop(event_loop) => {
+                start(app, host)?;
+                event_loop.run_app(app).context("run native event loop")
+            },
+            #[cfg(any(test, feature = "attachment-test-support"))]
+            Self::Observed(observed) => observed.run(app, host),
+        }
+    }
+}
+
 /// Open a native window. `forwarded` is the result of opening an established forward; without
-/// one, the window connects to a local session itself.
+/// one, the window connects to a local session itself. `hooks` are a launcher's: with them the
+/// window can reach SSH hosts, and a signal closes it and ends the process through their exit.
+/// Without them, as for an embedder, signals keep the host application's handling.
 pub fn run(
     paths: Arc<yinz_runtime::RuntimePaths>,
     args: TerminalArgs,
     opts: CliArgs,
     forwarded: Option<Result<session::Connection>>,
-    cli_exit: Option<crate::remote::RemoteExit>,
+    hooks: Option<crate::RemoteHooks>,
     host: Host,
     validation: Result<()>,
 ) -> Result<()> {
@@ -913,7 +997,7 @@ pub fn run(
         args,
         opts,
         forwarded,
-        cli_exit,
+        hooks,
         host,
         validation,
         None,
@@ -922,8 +1006,10 @@ pub fn run(
     .map(|_| ())
 }
 
-/// [`run`], with `prepare` adjusting the window before its session starts. Only the
-/// real-process restart fixture (#428) passes anything but a no-op: it installs its exec seam.
+/// [`run`], choosing the session in a picker over the local sessions and those of `picker`'s
+/// hosts if it is given, and with `prepare` adjusting the window before its session starts. Only
+/// the real-process restart fixture (#428) passes anything but a no-op: it installs its exec
+/// seam.
 #[expect(
     clippy::too_many_arguments,
     reason = "run's inputs, passed through once, and the fixture's adjustment"
@@ -933,19 +1019,12 @@ fn run_with(
     args: TerminalArgs,
     opts: CliArgs,
     forwarded: Option<Result<session::Connection>>,
-    cli_exit: Option<crate::remote::RemoteExit>,
+    hooks: Option<crate::RemoteHooks>,
     host: Host,
     validation: Result<()>,
-    selection: Option<(Vec<String>, crate::RemoteHooks)>,
+    picker: Option<Vec<String>>,
     prepare: impl FnOnce(&mut App),
 ) -> Result<crate::Ended> {
-    #[cfg(any(test, feature = "attachment-test-support"))]
-    if let Some(observer) = crate::local_entry_test::OBSERVER.take() {
-        observer
-            .send(host)
-            .map_err(|_| anyhow!("local window observer dropped"))?;
-        return Ok(crate::Ended::Normally);
-    }
     use std::io::IsTerminal;
     let show_errors = shows_startup_errors(&args, std::io::stderr().is_terminal());
     let Startup {
@@ -955,25 +1034,11 @@ fn run_with(
     } = Startup::prepare(&paths, &args, &opts, forwarded, show_errors, validation)?;
     #[cfg(target_os = "linux")]
     let display_env = crate::input::clipboard_context::DisplayEnv::capture();
-    let event_loop = match EventLoop::<u64>::with_user_event().build() {
-        Ok(event_loop) => event_loop,
-        Err(error) => {
-            let error = anyhow::Error::from(error)
-                .context("initialize native event loop")
-                .context(NO_DISPLAY);
-            return Err(root_cause(startup_error, error));
-        },
+    let runner = match Runner::build() {
+        Ok(runner) => runner,
+        Err(error) => return Err(root_cause(startup_error, error)),
     };
-    let proxy = event_loop.create_proxy();
-    let signal_proxy = proxy.clone();
-    let mut app = match App::new(
-        paths,
-        args,
-        opts,
-        config,
-        Arc::new(move |id| proxy.send_event(id).is_ok()),
-        Clipboard::open,
-    ) {
+    let mut app = match App::new(paths, args, opts, config, runner.wake(), runner.clipboard()) {
         Ok(app) => app,
         Err(error) => return Err(root_cause(startup_error, error)),
     };
@@ -981,23 +1046,10 @@ fn run_with(
     {
         app.display_env = Some(display_env);
     }
-    let _signals = if let Some(exit) = cli_exit {
-        let attachment = Arc::new(crate::remote::Attachment::default());
-        if selection.is_none() {
-            attachment.attach();
-        }
-        app.requests.shutdown = attachment.shutdown.clone();
-        app.attachment = Some(attachment.clone());
-        Some(crate::remote::graphical_signals(
-            attachment,
-            exit,
-            Box::new(move || {
-                let _ = signal_proxy.send_event(REMOTE_WAKE);
-            }),
-        )?)
-    } else {
-        None
-    };
+    app.hooks = hooks;
+    let _signals = hooks
+        .map(|hooks| app.route_signals(hooks.exit, picker.is_none()))
+        .transpose()?;
     app.show_errors = show_errors;
     if let Some(error) = startup_error {
         app.enter_startup_error(error);
@@ -1005,33 +1057,26 @@ fn run_with(
     prepare(&mut app);
     // A bounded queue holds at most two messages between IPC and the window thread.
     // The event proxy only wakes the loop; frames remain in this bounded queue.
-    if let Some((hosts, hooks)) = selection {
+    let ran = runner.run(&mut app, host, |app, host| {
+        let Some(hosts) = picker else {
+            return app.start_session(forwarded, host);
+        };
         if app.startup_error.is_none()
-            && let Err(error) = app.start_picker(hosts, hooks)
+            && let Err(error) = app.start_picker(hosts)
         {
-            if !show_errors {
+            if !app.show_errors {
                 return Err(error);
             }
             app.enter_startup_error(error);
         }
-    } else {
-        app.start_session(forwarded, host)?;
-    }
-    let ran = event_loop
-        .run_app(&mut app)
-        .context("run native event loop");
-    if let Some(worker) = app.picker_worker.take()
-        && let Some(attachment) = app.attachment.clone()
-    {
-        app.finish_remote(&attachment, Some(worker));
-    }
-    ran?;
-    app.outcome()
+        Ok(())
+    });
+    app.finish_run(ran)
 }
 
 /// Open a native window that prepares its remote forward off the window loop, showing that it
 /// is connecting until the attachment opens. `start_signals` receives the hook that wakes the
-/// loop, once one exists.
+/// loop, once one exists. `hooks` reach other hosts than the one `prepare` and `reattach` do.
 #[expect(
     clippy::too_many_arguments,
     reason = "the launcher's inputs, passed through once"
@@ -1043,6 +1088,7 @@ pub(crate) fn run_remote(
     host: String,
     prepare: crate::remote::Prepare,
     reattach: crate::remote::Reattach,
+    hooks: crate::RemoteHooks,
     attachment: Arc<crate::remote::Attachment>,
     limit: Option<Instant>,
     start_signals: crate::remote::StartSignals,
@@ -1057,28 +1103,15 @@ pub(crate) fn run_remote(
     } = Startup::prepare(&paths, &args, &opts, None, show_errors, Ok(()))?;
     #[cfg(target_os = "linux")]
     let display_env = crate::input::clipboard_context::DisplayEnv::capture();
-    let event_loop = match EventLoop::<u64>::with_user_event().build() {
-        Ok(event_loop) => event_loop,
-        Err(error) => {
-            let error = anyhow::Error::from(error)
-                .context("initialize native event loop")
-                .context(NO_DISPLAY);
-            return Err(root_cause(startup_error, error));
-        },
+    let runner = match Runner::build() {
+        Ok(runner) => runner,
+        Err(error) => return Err(root_cause(startup_error, error)),
     };
-    let proxy = event_loop.create_proxy();
-    let signal_proxy = proxy.clone();
+    let wake = runner.wake();
     let _signals = start_signals(Box::new(move || {
-        let _ = signal_proxy.send_event(REMOTE_WAKE);
+        wake(REMOTE_WAKE);
     }))?;
-    let mut app = match App::new(
-        paths,
-        args,
-        opts,
-        config,
-        Arc::new(move |id| proxy.send_event(id).is_ok()),
-        Clipboard::open,
-    ) {
+    let mut app = match App::new(paths, args, opts, config, runner.wake(), runner.clipboard()) {
         Ok(app) => app,
         Err(error) => return Err(root_cause(startup_error, error)),
     };
@@ -1086,27 +1119,67 @@ pub(crate) fn run_remote(
     {
         app.display_env = Some(display_env);
     }
+    app.hooks = Some(hooks);
     app.requests.shutdown = attachment.shutdown.clone();
+    // Signals end the run while a startup error is shown too.
+    app.attachment = Some(attachment.clone());
     app.show_errors = show_errors;
     app.remote_updates = updates.map(|updates| updates.settings);
-    let worker = match startup_error {
-        Some(error) => {
-            // Signals still end the run while the error is shown.
-            app.attachment = Some(attachment.clone());
-            app.enter_startup_error(error);
-            None
-        },
-        None => Some(app.start_remote(host, prepare, attachment.clone(), limit, Some(reattach))?),
-    };
-    let ran = event_loop
-        .run_app(&mut app)
-        .context("run native event loop");
-    app.finish_remote(&attachment, worker);
-    ran?;
-    app.outcome()
+    if let Some(error) = startup_error {
+        app.enter_startup_error(error);
+    }
+    let ran = runner.run(&mut app, Host::YinzCli, |app, _| {
+        if app.startup_error.is_none() {
+            let worker = app.start_remote(host, prepare, attachment, limit, Some(reattach))?;
+            app.picker_worker = Some(worker);
+        }
+        Ok(())
+    });
+    app.finish_run(ran)
 }
 
 impl App {
+    /// Handle the run's signals: the first one closes the window, which ends the process through
+    /// `exit` if closing outlasts the grace. `attached` is false while a picker still has to
+    /// choose a session, so a signal then stops its discovery and connection.
+    fn route_signals(
+        &mut self,
+        exit: crate::RemoteExit,
+        attached: bool,
+    ) -> Result<crate::remote::Subscription> {
+        let attachment = Arc::new(crate::remote::Attachment::default());
+        if attached {
+            attachment.attach();
+        }
+        self.requests.shutdown = attachment.shutdown.clone();
+        self.attachment = Some(attachment.clone());
+        let wake = self.wake_reader.clone();
+        crate::remote::graphical_signals(
+            attachment,
+            exit,
+            Box::new(move || {
+                wake(REMOTE_WAKE);
+            }),
+        )
+    }
+
+    /// After the loop, whether it `ran` or failed: release everything the window holds, then
+    /// report how the run ended.
+    fn finish_run(&mut self, ran: Result<()>) -> Result<crate::Ended> {
+        let worker = self.picker_worker.take();
+        match self.attachment.clone() {
+            Some(attachment) => {
+                self.finish_remote(&attachment, worker);
+                // The loop can end on an error the signal caused before it reads the signal's
+                // wake. The signal is still how the run ended.
+                self.cancelled = self.cancelled.or(attachment.cancelled_status());
+            },
+            None => self.release_run(),
+        }
+        ran?;
+        self.outcome()
+    }
+
     fn outcome(&mut self) -> Result<crate::Ended> {
         match (self.cancelled, self.error.take()) {
             (Some(status), error) => {
@@ -2428,6 +2501,7 @@ impl App {
             warned_opaque: false,
             blur: BlurState::default(),
             picker: None,
+            hooks: None,
             picker_worker: None,
             connecting: None,
             attachment: None,
@@ -2635,7 +2709,7 @@ impl App {
     }
 
     /// After the loop: stop a preparation still running, wait for it, and drop a late result
-    /// with its forward, then release the attachment.
+    /// with its forward, then release the rest of the run.
     fn finish_remote(
         &mut self,
         attachment: &crate::remote::Attachment,
@@ -2648,6 +2722,24 @@ impl App {
             let _ = worker.join();
         }
         self.connecting = None;
+        self.release_run();
+    }
+
+    /// Release what the run still holds, in order: a reopen before its promotion, an unlaunched
+    /// restart's record, the attachments with their forwards, and the connections still being
+    /// torn down. Waiting for the host save comes last. Every step takes what it releases, so a
+    /// second call does nothing. winit's `exiting` and the end of every entry call this.
+    ///
+    /// After a signal this has to fit [`crate::remote::SIGNAL_GRACE`] (2 s), or `terminate` ends
+    /// the process with the same status. It takes up to 100 ms for each stalled sender, then up
+    /// to 1.5 s to close the attached session's QUIC tunnel, while a staged switch's closes in
+    /// parallel on its teardown thread. The host save then gets up to [`REMEMBER_HOST_LIMIT`]
+    /// (1 s). It began at the first frame, so only another process holding the list's lock or a
+    /// slow disk uses that up. A run that overruns the grace has released every forward, socket
+    /// and worker by then and loses only the save.
+    fn release_run(&mut self) {
+        self.cancel_reopen();
+        self.discard_native_record();
         self.release_attachment();
         self.teardowns.join();
         self.finish_remembering_host();
@@ -4387,6 +4479,7 @@ impl App {
         }
     }
 
+    /// The grid a staged attachment opens at: `measured`, or the last one measured.
     fn switch_grid(&self, measured: Option<Geometry>) -> Size {
         self.connection_geometry
             .switch_grid(measured.or(self.last_measured_geometry))
@@ -4504,7 +4597,7 @@ impl App {
         self.exit_requested = true;
     }
 
-    /// Make a staged destination, a local switch or a recovery attempt, the active attachment
+    /// Make a staged destination, a switch or a recovery attempt, the active attachment
     /// once its full first frame was applied and confirmed.
     fn adopt_pending(
         &mut self,
@@ -4526,6 +4619,9 @@ impl App {
             // the session closed the attachment, so the forward carries the detach rather
             // than ending with it unsent.
             self.release_source(Instant::now() + restart::FORWARD_RELEASE_LIMIT);
+        }
+        if let Some(staged) = &pending.remote {
+            self.adopt_remote(staged);
         }
         self.connection_id = pending.id;
         self.endpoint = pending.endpoint();
@@ -4595,6 +4691,7 @@ impl App {
         self.drawn_recovery.clone_from(&recovery);
         let contact = self.contact_overlay(now);
         self.drawn_contact.clone_from(&contact);
+        let destination = self.pending_switch.as_ref().map(PendingSwitch::label);
         let notice = if let Some(text) = self.startup_error.as_deref() {
             match &mut self.error_screen {
                 ErrorScreen::RecoveryStopped { scroll, .. } => Notice::Stopped(text, scroll),
@@ -4629,9 +4726,9 @@ impl App {
             })
         {
             Notice::Text(&failed.overlay)
-        } else if let Some(pending) = &self.pending_switch {
+        } else if let Some(destination) = &destination {
             Notice::Pending {
-                destination: &pending.destination,
+                destination,
                 input_source: self.connection_geometry.received_frame.then_some(
                     self.args
                         .session_name
@@ -5196,8 +5293,10 @@ impl App {
             if !repeat {
                 self.canceled_switch_escape = false;
                 // A failed restart's reconnect is the window's only way back to a live
-                // attachment, so Esc never cancels it.
+                // attachment, so Esc never cancels it. Under a contact notice nobody sees that
+                // a switch is opening, so Esc is for the pane.
                 if press.modifiers.is_empty()
+                    && self.contact_overlay(now).is_none()
                     && self
                         .pending_switch
                         .as_ref()
@@ -5840,11 +5939,7 @@ impl ApplicationHandler<u64> for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        self.cancel_reopen();
-        self.discard_native_record();
-        self.release_attachment();
-        self.teardowns.join();
-        self.finish_remembering_host();
+        self.release_run();
     }
 }
 
@@ -5926,6 +6021,10 @@ fn paints_for(config: &Config, options: &Options) -> Paints {
 #[cfg(test)]
 #[path = "unit/window_tests.rs"]
 mod tests;
+
+#[cfg(any(test, feature = "attachment-test-support"))]
+#[path = "unit/local_entry.rs"]
+pub(crate) mod local_entry_test;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "unit/resume_desktop.rs"]

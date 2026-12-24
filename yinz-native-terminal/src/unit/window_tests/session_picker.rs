@@ -6,7 +6,8 @@ use yinz_client::remote_sessions::Discovered;
 use yinz_client::session_discovery::Discovery;
 use yinz_types::input::native_terminal::RemoteTransport;
 
-const HOOKS: crate::RemoteHooks = crate::RemoteHooks {
+/// Hooks of a window that must reach no host and get no signal.
+pub(super) const HOOKS: crate::RemoteHooks = crate::RemoteHooks {
     reattach: |_, _, _| panic!("unexpected SSH connection"),
     prepare: |_, _, _, _, _, _| panic!("unexpected SSH connection"),
     exit: crate::RemoteExit {
@@ -38,6 +39,7 @@ fn picker_app() -> App {
     app.args.session_name = None;
     app.connection_geometry.received_frame = false;
     app.attachment = Some(Arc::new(crate::remote::Attachment::default()));
+    app.hooks = Some(HOOKS);
     app
 }
 
@@ -58,7 +60,6 @@ fn remote_choices_filter_resize_and_cancel_without_connecting() {
         notice: String::new(),
         results,
         deadline: Instant::now(),
-        hooks: HOOKS,
     });
     app.remote_wake(|| panic!("expected a picker"));
     assert!(!app.first_frame_overdue(Instant::now() + Duration::from_secs(120)));
@@ -96,7 +97,6 @@ fn picker_filters_complete_key_and_ime_text_without_executing_controls() {
     app.picker = Some(Picker::Choosing {
         state: PickerState::new(vec![row("box", "one"), row("box", "café東京")], "attach"),
         mixed: None,
-        hooks: HOOKS,
     });
     app.picker_key(&Key::Character("café".into()), || panic!())
         .unwrap();
@@ -136,7 +136,6 @@ fn closing_local_connection_joins_pending_discovery() {
     app.picker = Some(Picker::Choosing {
         state: PickerState::new(discovery.rows(&local), "attach"),
         mixed: Some((discovery, local)),
-        hooks: HOOKS,
     });
     assert_eq!(rx.recv_timeout(default_timeout()), Ok("started"));
     app.picker_key(&Key::Named(NamedKey::Enter), || panic!())
@@ -195,7 +194,6 @@ fn mixed_discovery_keeps_the_selected_local_session_and_enter_attaches() {
     app.picker = Some(Picker::Choosing {
         state: PickerState::new(discovery.rows(&local), "attach"),
         mixed: Some((discovery, local)),
-        hooks: HOOKS,
     });
     app.picker_key(&Key::Named(NamedKey::ArrowDown), || {
         panic!("unexpected exit")
@@ -339,11 +337,12 @@ fn explicit_host_discovers_once_and_bootstraps_only_the_chosen_target() {
         listing_ssh(root.path(), &names);
         let mut app = picker_app();
         app.opts.remote = Some("box".into());
+        app.hooks = Some(QUIC_HOOKS);
         app.inventory_env = Arc::new(path_env(root.path()));
         app.settings.remote_transport = Some(RemoteTransport::Quic);
         let (tx, rx) = mpsc::channel();
         app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
-        app.start_picker(vec![], QUIC_HOOKS).unwrap();
+        app.start_picker(vec![]).unwrap();
         assert_eq!(rx.recv_timeout(default_timeout()), Ok(REMOTE_WAKE));
         app.remote_wake(|| panic!("discovery failed"));
         if names.len() > 1 {
@@ -389,6 +388,7 @@ fn remote_transport_reload_keeps_the_attached_windows_capture() {
         .unwrap();
     };
     let mut app = picker_app();
+    app.hooks = Some(QUIC_HOOKS);
     app.opts.config = Some(config.clone());
     app.opts.config_dir = Some(root.path().to_owned());
     app.opts.remote = Some("box".into());
@@ -403,7 +403,7 @@ fn remote_transport_reload_keeps_the_attached_windows_capture() {
     reload(&mut app);
     let (tx, rx) = mpsc::channel();
     app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
-    app.start_picker(vec![], QUIC_HOOKS).unwrap();
+    app.start_picker(vec![]).unwrap();
     assert_eq!(rx.recv_timeout(default_timeout()), Ok(REMOTE_WAKE));
     app.remote_wake(|| panic!("discovery failed"));
     let launched = crate::RemoteSettings {

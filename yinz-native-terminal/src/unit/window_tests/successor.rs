@@ -3,9 +3,7 @@
 //! and fall back to an ordinary attachment before promotion.
 use super::*;
 use crate::window::successor::Stage;
-use yinz_client::update::resume::{
-    open_input, BoundRecord, Direction, ExecutableIdentity, Executables,
-};
+use yinz_client::update::resume::{BoundRecord, Direction};
 use yinz_types::update_client::{
     ClientReply, NativeClaim, NativeTransition, NativeTransitionDecision, NativeTransitionRefusal,
     NativeTransitionRequest,
@@ -69,50 +67,14 @@ fn with_bound_over(
 ) {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let paths = Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../src/unit/fixtures/client-resume-native-v3.json"
-    ))
-    .unwrap();
-    let mut state: NativeResume = serde_json::from_value(fixture["state"].clone()).unwrap();
+    let mut state = route::resume_state();
     state.grant = None;
-    state.clipboard.memory = true;
-    state.settings.system_fonts = Some(false);
-    state.fonts = effective_font_options(&state.settings, state.zoom, state.scale);
-    let running = ExecutableIdentity::current().unwrap();
-    let records = root.path().join("records");
-    std::fs::create_dir(&records).unwrap();
-    std::fs::set_permissions(
-        &records,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .unwrap();
-    let copy: NativeResume = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
-    let mut record = copy
-        .write_bound_in(
-            &records,
-            Executables {
-                forward: running,
-                rollback: running,
-            },
-        )
-        .unwrap();
-    let claim = NativeClaim {
-        attempt: uuid::Uuid::new_v4(),
-        generation: 3,
-        destination: yinz_types::session_update::ServerIdentity {
-            server_pid: 1,
-            server_instance: "successor-test-destination".into(),
-        },
-    };
-    let ticket = record.authorize(Direction::Forward, &claim).unwrap();
-    let path = record.path();
-    let input = open_input(&path, &ticket).unwrap();
-    let grant = NativeGrant {
-        revision: yinz_types::update_client::NATIVE_RESUME_REVISION,
-        operation: state.operation.to_string(),
-        source_client: state.source_client,
-        claim: input.grant().clone(),
-    };
+    let route::BoundRoute {
+        record,
+        path,
+        grant,
+        input,
+    } = route::bound_route(root.path(), &state);
     let socket = root.path().join("session");
     let listener = UnixListener::bind(&socket).unwrap();
     let (wake, wakes) = mpsc::channel();
@@ -633,4 +595,172 @@ fn native_successor_remote_admission_failure_falls_back_to_the_recorded_host() {
             assert_eq!(*names.lock().unwrap(), ["active"]);
         },
     );
+}
+
+/// Paths for a route test, short enough for a socket and removed with the directory.
+fn route_paths() -> (tempfile::TempDir, Arc<RuntimePaths>) {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
+    (root, paths)
+}
+
+fn bound_state() -> NativeResume {
+    let mut state = route::resume_state();
+    state.grant = None;
+    state
+}
+
+#[test]
+fn native_hooks_reach_a_local_successor_and_end_it_before_promotion() {
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    for ending in route::Ending::ALL {
+        let (root, paths) = route_paths();
+        let state = bound_state();
+        let _session = route::answer_probe(&paths, &state);
+        let bound = route::bound_route(root.path(), &state);
+        let ended = route::enter(
+            || crate::admit_native_input_with(paths, bound.input, route::HOOKS),
+            move |app, wakes| {
+                route::assert_hooked(app);
+                assert!(app.reopen.is_some());
+                ending.drive(app, wakes);
+            },
+        );
+        ending.assert_reported(ended);
+        assert!(bound.path.exists(), "{ending:?} spent the record");
+    }
+}
+
+#[test]
+fn native_hooks_reach_a_remote_successor_and_end_it_before_promotion() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    const TEST: &str = "window::reopen::tests::successor::native_hooks_reach_a_remote_successor_and_end_it_before_promotion";
+    if stub_ssh() || yinz_test_support::reexec_test() {
+        return;
+    }
+    for ending in route::Ending::ALL {
+        let (root, paths) = route_paths();
+        let settings = crate::RemoteSettings {
+            env: yinz_types::envs::EnvironmentVariables::from_data(
+                [("SSH_AUTH_SOCK".into(), "/agent.sock".into())].into(),
+            ),
+            ..Default::default()
+        };
+        let mut state = bound_state();
+        state.remote = Some(crate::resume::RemoteResumeTarget::new(
+            "box.example".into(),
+            settings.clone(),
+        ));
+        let bound = route::bound_route(root.path(), &state);
+        let (fixture, prepared) = Fixture::start(TEST, Mode::Relay);
+        route::answer_with(route::forward_after(prepared, || {}));
+        let ended = route::enter(
+            || crate::admit_native_input_with(paths, bound.input, route::HOOKS),
+            move |app, wakes| {
+                assert_eq!(route::asked(), [("box.example".to_owned(), settings)]);
+                route::assert_hooked(app);
+                assert!(app.reopen.is_some());
+                ending.drive(app, wakes);
+            },
+        );
+        ending.assert_reported(ended);
+        assert!(bound.path.exists(), "{ending:?} spent the record");
+        assert!(fixture.reaped() && !fixture.socket().exists());
+    }
+}
+
+/// The driver releases nothing, so only the end of the entry can release the switch.
+#[test]
+fn native_hooks_let_a_signal_release_a_promoted_successor_and_its_switch() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    const TEST: &str = "window::reopen::tests::successor::native_hooks_let_a_signal_release_a_promoted_successor_and_its_switch";
+    if stub_ssh() || yinz_test_support::reexec_test() {
+        return;
+    }
+    let (root, paths) = route_paths();
+    let state = bound_state();
+    let listener = route::answer_probe(&paths, &state);
+    let route::BoundRoute {
+        record,
+        path,
+        grant,
+        input,
+    } = route::bound_route(root.path(), &state);
+    let bound = Bound {
+        _root: root,
+        record,
+        path,
+        grant,
+        operation: state.operation,
+        original: state.source_client,
+    };
+    let (fixture, prepared) = Fixture::start(TEST, Mode::Relay);
+    let fixture = Arc::new(fixture);
+    let staged = fixture.clone();
+    let (keep, kept) = mpsc::channel();
+    let ended = route::enter(
+        || crate::admit_native_input_with(paths, input, route::HOOKS),
+        move |app, wakes| {
+            app.last_measured_geometry = Some(Geometry {
+                cell: SizeInPixels {
+                    width: 8,
+                    height: 18,
+                },
+                grid: Size { cols: 30, rows: 10 },
+            });
+            let provisional = Server::new(listener.accept().unwrap().0);
+            let mut ordinary = promote(app, provisional, &listener, &bound, wakes);
+            requested(app, &mut ordinary, &bound, NativeTransition::Consume);
+            assert!(app.reopen.is_none() && app.sender.is_some());
+            route::stage_remote(app, route::forward_after(prepared, || {}));
+            let peer = staged.accept_peer();
+            route::signal(app, wakes);
+            assert!(app.pending_switch.is_some() && staged.alive());
+            keep.send((ordinary, peer, bound)).unwrap();
+        },
+    );
+    assert_eq!(ended.unwrap(), route::SIGTERM_STATUS);
+    assert_eq!(route::published(), [route::SIGTERM_STATUS]);
+    assert!(fixture.reaped() && !fixture.socket().exists());
+    let (mut ordinary, _peer, _bound) = kept.try_recv().unwrap();
+    // A signal shuts the active socket down, which a stalled session could not refuse.
+    while let IpcRecv::Msg(..) = ordinary.rx.recv_client_msg() {}
+    assert!(ordinary.rx.recv_client_msg().is_eof());
+}
+
+/// A refusal opens a window that only shows its error, and a fixture admits without hooks.
+#[test]
+fn native_hooks_stay_out_of_refused_and_hookless_successors() {
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let (root, paths) = route_paths();
+    let refused = route::bound_route(root.path(), &bound_state());
+    let error = route::enter(
+        || crate::admit_native_input_with(paths, refused.input, route::HOOKS),
+        |app, _| {
+            route::assert_unhooked(app);
+            assert!(app.startup_error.is_some() && app.reopen.is_none());
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("is not available"),
+        "{error:#}"
+    );
+
+    let (root, paths) = route_paths();
+    let state = bound_state();
+    let _session = route::answer_probe(&paths, &state);
+    let hookless = route::bound_route(root.path(), &state);
+    let ended = route::enter(
+        || crate::admit_native_input(paths, hookless.input),
+        |app, _| {
+            route::assert_unhooked(app);
+            assert!(app.reopen.is_some());
+        },
+    );
+    assert_eq!(ended.unwrap(), 0);
 }

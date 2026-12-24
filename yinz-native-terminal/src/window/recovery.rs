@@ -10,6 +10,11 @@
 //! A QUIC tunnel that loses contact is not lost yet, because it resumes. Meanwhile the window
 //! stays attached, takes input and shows how long the [`Silence`] has lasted. Recovery starts only
 //! once the tunnel's helper exits or a write stalls.
+//!
+//! A switch to a session on another SSH host opens the same way, as a [`RemoteOpening`], but
+//! beside the session on screen, which keeps its input and its frames. Its owner is a
+//! [`StagedRemote`], which releases it off the window thread wherever the switch ends. Such a
+//! switch is not a recovery: it is tried once, and its failure leaves the window where it was.
 use super::*;
 use crate::remote::Reattach;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -175,34 +180,92 @@ impl Recovery {
     }
 }
 
-/// A recovery attempt staged in a [`PendingSwitch`]: its worker, and the replacement forward,
-/// which this slot alone owns until adoption moves it into the window.
-pub(super) struct Attempt {
-    pub(super) number: usize,
+/// An attachment being opened over SSH beside whatever the window shows: its worker, and the
+/// forward it prepared, which this slot alone owns until adoption moves it into the window.
+pub(super) struct RemoteOpening {
     pub(super) host: String,
     cancelled: Arc<AtomicBool>,
     forward: Arc<Mutex<Option<yinz_client::remote_sessions::PreparedRemote>>>,
     /// The grid the attachment opens at, kept current until the worker opens it.
-    pub(super) grid: Arc<Mutex<Size>>,
+    grid: Arc<Mutex<Size>>,
     worker: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
     worker_joined: Option<Box<dyn FnOnce() + Send>>,
 }
 
-/// Threads that release what recovery leaves behind while its overlay is up. A QUIC tunnel whose
-/// path is dead takes over a second to close, which would freeze the window. Nothing waits for
-/// them but the end of the run and an exec: a retry has a forward of its own.
-#[derive(Default)]
-pub(super) struct Teardowns(Vec<std::thread::JoinHandle<()>>);
+/// What [`RemoteOpening::start`] hands the [`PendingSwitch`] that stages it.
+struct StartedOpening {
+    opening: RemoteOpening,
+    /// The opened connection, or why there is none.
+    opened: Receiver<Result<(String, AttachedSender)>>,
+    messages: ReaderMessages,
+    handshake: session::Handshake,
+}
+
+/// A recovery attempt staged in a [`PendingSwitch`].
+pub(super) struct Attempt {
+    pub(super) number: usize,
+    pub(super) opening: RemoteOpening,
+}
+
+/// The opening of a switch to a session on an SSH host, staged in a [`PendingSwitch`]. Dropping
+/// it cancels the opening at once and releases it on a teardown thread, so whatever ends the
+/// switch never waits for its `ssh` or worker on the window thread. The end of the run and an
+/// exec wait for them in [`Teardowns::join`].
+pub(super) struct StagedRemote {
+    /// Taken only when this drops.
+    opening: Option<RemoteOpening>,
+    teardowns: Teardowns,
+    #[cfg(test)]
+    observer: Option<RecoveryObserver>,
+}
+
+impl StagedRemote {
+    pub(super) fn opening(&self) -> Option<&RemoteOpening> {
+        self.opening.as_ref()
+    }
+}
+
+impl Drop for StagedRemote {
+    fn drop(&mut self) {
+        let Some(opening) = self.opening.take() else {
+            return;
+        };
+        opening.cancel();
+        self.teardowns.start(
+            opening,
+            #[cfg(test)]
+            self.observer.take(),
+        );
+    }
+}
+
+/// What a test runs when [`Teardowns::join`] starts to wait.
+#[cfg(test)]
+type JoinHook = Box<dyn Fn() + Send>;
+
+/// Threads that release SSH connections the window gave up while it goes on: what recovery leaves
+/// behind while its overlay is up, and a switch that ended before its adoption. A QUIC tunnel
+/// whose path is dead takes over a second to close, which would freeze the window. Nothing waits
+/// for them but the end of the run and an exec: a retry has a forward of its own.
+///
+/// A cheap handle: clones share the threads, so a [`StagedRemote`] can hand its opening over from
+/// its own drop.
+#[derive(Clone, Default)]
+pub(super) struct Teardowns {
+    threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    /// Called when [`Self::join`] starts to wait for a thread.
+    #[cfg(test)]
+    pub(super) joining: Arc<Mutex<Option<JoinHook>>>,
+}
 
 impl Teardowns {
     /// Drop `released` on a thread, or here if none starts.
     fn start(
-        &mut self,
+        &self,
         released: impl Send + 'static,
         #[cfg(test)] observer: Option<RecoveryObserver>,
     ) {
-        self.0.retain(|teardown| !teardown.is_finished());
         // A failed spawn drops the closure, and with it `released`.
         let started = std::thread::Builder::new()
             .name("native-forward-teardown".into())
@@ -213,67 +276,54 @@ impl Teardowns {
                 }
                 drop(released);
             })
-            .context("release a lost forward off the window thread");
+            .context("release an SSH connection off the window thread");
         match started {
-            Ok(teardown) => self.0.push(teardown),
+            Ok(teardown) => {
+                let mut threads = self.threads();
+                threads.retain(|teardown| !teardown.is_finished());
+                threads.push(teardown);
+            },
             Err(error) => Err::<(), _>(error).non_fatal(),
         }
     }
 
-    /// Wait until everything handed over is released: no child, no local socket.
+    fn threads(&self) -> std::sync::MutexGuard<'_, Vec<std::thread::JoinHandle<()>>> {
+        self.threads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Wait until everything handed over is released: no child, no local socket. The handles are
+    /// taken first, so the lock is never held while waiting.
     pub(super) fn join(&mut self) {
-        for teardown in self.0.drain(..) {
+        let threads = std::mem::take(&mut *self.threads());
+        #[cfg(test)]
+        if !threads.is_empty()
+            && let Some(joining) = &*self.joining.lock().unwrap()
+        {
+            joining();
+        }
+        for teardown in threads {
             if teardown.join().is_err() {
-                log::error!("releasing a lost forward panicked");
+                log::error!("releasing an SSH connection panicked");
             }
         }
     }
 }
 
-impl Attempt {
-    /// Move the replacement forward out, for the window to own once it adopts the attempt.
-    pub(super) fn take_forward(&self) -> Option<yinz_client::remote_sessions::PreparedRemote> {
-        self.forward
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-    }
-}
-
-impl Drop for Attempt {
-    /// Cancel the worker, kill the forward (which also unblocks an opening stalled on it), then
-    /// join the worker, so a superseded attempt can install nothing and keep no forward. The
-    /// worker never holds the slot's lock while connecting or opening.
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        drop(self.take_forward());
-        if let Some(worker) = self.worker.take()
-            && worker.join().is_err()
-        {
-            log::error!("native reconnect worker panicked");
-        }
-        #[cfg(test)]
-        if let Some(joined) = self.worker_joined.take() {
-            joined();
-        }
-    }
-}
-
-impl PendingSwitch {
-    /// Start recovery attempt `number`: prepare a replacement forward to the session `name`
-    /// through `reattach`, open the attachment at the window's grid with bounded writes, seed
-    /// the palette, and start its reader with `id`. Everything must finish by `deadline`. The
-    /// opening keeps the window's update participation (#260), so a recovered remote window
-    /// is still a participant.
-    pub(super) fn stage_recovery(
+impl RemoteOpening {
+    /// Prepare a forward to the running session `name` on `host` through `reattach`, open the
+    /// attachment at the window's grid with bounded writes, seed the palette, and start its reader
+    /// with `id`. Everything must finish by `deadline`. The opening keeps the window's update
+    /// participation (#260).
+    fn start(
         app: &App,
         reattach: Reattach,
         host: String,
-        id: u64,
-        number: usize,
-        deadline: Instant,
         name: String,
-    ) -> Result<Self> {
+        id: u64,
+        deadline: Instant,
+    ) -> Result<StartedOpening> {
         let destination = session::Endpoint::Forwarded(Some(host.clone()));
         let handshake = app.opening_handshake(&destination);
         let participation = session::Participation::of(&handshake);
@@ -295,28 +345,27 @@ impl PendingSwitch {
             let cancelled = cancelled.clone();
             let forward = forward.clone();
             let grid = grid.clone();
-            let destination = name.clone();
             std::thread::Builder::new()
-                .name("native-remote-reconnect".into())
+                .name("native-remote-open".into())
                 .spawn(move || {
                     let opened = (|| -> Result<(
                         String,
                         AttachedSender,
                         yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
                     )> {
-                        let prepared = reattach(&destination, &cancelled, deadline)?;
+                        let prepared = reattach(&name, &cancelled, deadline)?;
                         let host = prepared.host().to_owned();
                         let session = prepared.session().as_str().to_owned();
                         let socket = prepared.socket().to_owned();
                         *forward.lock().unwrap_or_else(|error| error.into_inner()) = Some(prepared);
                         anyhow::ensure!(
                             !cancelled.load(Ordering::Acquire),
-                            "the reconnect attempt was cancelled"
+                            "opening the SSH connection was cancelled"
                         );
                         let stream = yinz_ipc::consts::ipc_connect(&socket).with_context(|| {
                             format!(
                                 "connect to remote session {session:?} on {host} through its \
-                                 replacement forward"
+                                 forward"
                             )
                         })?;
                         let size = *grid.lock().unwrap_or_else(|error| error.into_inner());
@@ -344,7 +393,7 @@ impl PendingSwitch {
                         ))
                     })();
                     // Post the opened result, and its wake, before the reader can post any, as
-                    // a local switch does. A window that dropped the attempt drops the result,
+                    // a local switch does. A window that dropped the opening drops the result,
                     // and its sender, here.
                     let receiver = match opened {
                         Ok((name, sender, receiver)) => {
@@ -361,7 +410,7 @@ impl PendingSwitch {
                         },
                     };
                     let reader_wake = wake_reader.clone();
-                    // A reader that cannot start drops `tx`, so the attempt reads a loss.
+                    // A reader that cannot start drops `tx`, so the window reads a loss.
                     let reader = std::thread::Builder::new()
                         .name("native-session-reader".into())
                         .spawn(move || {
@@ -387,21 +436,10 @@ impl PendingSwitch {
                         wake_reader(id);
                     }
                 })
-                .context("start native reconnect attempt")?
+                .context("start opening the SSH connection")?
         };
-        Ok(Self {
-            handshake,
-            id,
-            deadline,
-            destination: name,
-            opening: Some(opened_rx),
-            sender: None,
-            messages,
-            mouse_mode: true,
-            reload: false,
-            restart: None,
-            attempt: Some(Attempt {
-                number,
+        Ok(StartedOpening {
+            opening: Self {
                 host,
                 cancelled,
                 forward,
@@ -409,8 +447,163 @@ impl PendingSwitch {
                 worker: Some(worker),
                 #[cfg(test)]
                 worker_joined,
+            },
+            opened: opened_rx,
+            messages,
+            handshake,
+        })
+    }
+
+    /// Tell the worker to stop. It prepares and opens nothing further.
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Move the forward out, for the window to own once it adopts the attachment.
+    pub(super) fn take_forward(&self) -> Option<yinz_client::remote_sessions::PreparedRemote> {
+        self.forward
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+}
+
+impl Drop for RemoteOpening {
+    /// Cancel the worker, kill the forward (which also unblocks an opening stalled on it), then
+    /// join the worker, so a superseded opening can install nothing and keep no forward. The
+    /// worker never holds the slot's lock while connecting or opening.
+    fn drop(&mut self) {
+        self.cancel();
+        drop(self.take_forward());
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            log::error!("native SSH connection worker panicked");
+        }
+        #[cfg(test)]
+        if let Some(joined) = self.worker_joined.take() {
+            joined();
+        }
+    }
+}
+
+impl PendingSwitch {
+    /// Start recovery attempt `number`: open an attachment to the session `name` over a
+    /// replacement forward through `reattach`, by `deadline`, see [`RemoteOpening::start`]. A
+    /// recovered remote window is still an update participant (#260).
+    pub(super) fn stage_recovery(
+        app: &App,
+        reattach: Reattach,
+        host: String,
+        id: u64,
+        number: usize,
+        deadline: Instant,
+        name: String,
+    ) -> Result<Self> {
+        let started = RemoteOpening::start(app, reattach, host, name.clone(), id, deadline)?;
+        Ok(Self {
+            handshake: started.handshake,
+            id,
+            deadline,
+            destination: name,
+            opening: Some(started.opened),
+            sender: None,
+            messages: started.messages,
+            mouse_mode: true,
+            reload: false,
+            restart: None,
+            attempt: Some(Attempt {
+                number,
+                opening: started.opening,
+            }),
+            remote: None,
+        })
+    }
+
+    /// Open the running session `name` on the SSH host `host` beside the session on screen, with
+    /// the SSH environment and transport this window's configuration has now. It only attaches:
+    /// a session that has ended is an error, and nothing is created on the host. The whole
+    /// switch, up to its first frame, gets as long as the terminal client gives a connection.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "#1126 adds the request that stages an SSH switch")
+    )]
+    pub(super) fn stage_remote(app: &App, id: u64, host: String, name: String) -> Result<Self> {
+        let hooks = app
+            .hooks
+            .context("this window was opened without a way to reach SSH hosts")?;
+        let deadline = Instant::now() + yinz_client::remote_sessions::CONNECT_BUDGET;
+        let reattach = (hooks.reattach)(&app.paths, host.clone(), app.remote_settings());
+        let started = RemoteOpening::start(app, reattach, host, name.clone(), id, deadline)?;
+        Ok(Self {
+            handshake: started.handshake,
+            id,
+            deadline,
+            destination: name,
+            opening: Some(started.opened),
+            sender: None,
+            messages: started.messages,
+            mouse_mode: true,
+            reload: false,
+            restart: None,
+            attempt: None,
+            remote: Some(StagedRemote {
+                opening: Some(started.opening),
+                teardowns: app.teardowns.clone(),
+                #[cfg(test)]
+                observer: app.recovery_observer.clone(),
             }),
         })
+    }
+
+    /// The SSH opening this stages, as a recovery attempt or as a switch; `None` for a local
+    /// session.
+    pub(super) fn remote_opening(&self) -> Option<&RemoteOpening> {
+        match &self.attempt {
+            Some(attempt) => Some(&attempt.opening),
+            None => self.remote.as_ref()?.opening(),
+        }
+    }
+
+    /// What the attachment was waiting for, for the message that its deadline passed.
+    fn phase(&self) -> &'static str {
+        if self.opening.is_some() {
+            return "preparing its forward";
+        }
+        match self.handshake {
+            session::Handshake::Opening
+            | session::Handshake::GraphicalOpening { .. }
+            | session::Handshake::CaptureOpening { .. } => "waiting for the session to answer",
+            session::Handshake::Offered(..) => "negotiating native rendering",
+            session::Handshake::Selected(..) => "waiting for the first repaint",
+        }
+    }
+
+    /// The error of a switch, not a recovery attempt, whose deadline passed. An SSH opening that
+    /// already published why it failed keeps that reason.
+    fn expired(&self) -> anyhow::Error {
+        if let Some(error) = self.published_error() {
+            return error;
+        }
+        match &self.remote {
+            Some(_) => anyhow!(
+                "opening {} timed out after {}s while {}",
+                self.label(),
+                yinz_client::remote_sessions::CONNECT_BUDGET.as_secs(),
+                self.phase()
+            ),
+            None => anyhow!(
+                "timed out waiting for destination: {}",
+                self.handshake
+                    .timeout(&session::Endpoint::Local, &self.destination)
+            ),
+        }
+    }
+
+    /// Why an SSH opening failed, if its worker published that and no wake delivered it yet.
+    fn published_error(&self) -> Option<anyhow::Error> {
+        self.remote_opening()?;
+        self.opening.as_ref()?.try_recv().ok()?.err()
     }
 }
 
@@ -592,7 +785,7 @@ impl App {
     }
 
     /// Release `released` off the window thread, see [`Teardowns`].
-    pub(super) fn tear_down(&mut self, released: impl Send + 'static) {
+    pub(super) fn tear_down(&self, released: impl Send + 'static) {
         self.teardowns.start(
             released,
             #[cfg(test)]
@@ -601,11 +794,11 @@ impl App {
     }
 
     /// Drop a staged switch. Its detach is sent here, before a recovery attempt's forward and
-    /// worker go to a teardown thread.
+    /// worker go to a teardown thread. A [`StagedRemote`] goes there by itself.
     fn tear_down_switch(&mut self, mut pending: PendingSwitch) {
         let attempt = pending.attempt.take();
         if let Some(attempt) = &attempt {
-            attempt.cancelled.store(true, Ordering::Release);
+            attempt.opening.cancel();
         }
         drop(pending);
         if let Some(attempt) = attempt {
@@ -744,8 +937,8 @@ impl App {
     }
 
     /// The loop's recovery work, which the display-free harness drives with explicit clocks:
-    /// pending write losses, suspends and tunnel reports, the staged attempt's grid and deadline,
-    /// and the next attempt once its backoff delay has passed.
+    /// pending write losses, suspends and tunnel reports, the deadline of any staged switch, the
+    /// grid of any staged SSH opening, and the next attempt once its backoff delay has passed.
     pub(crate) fn recovery_tick(&mut self, now: Instant, wall: SystemTime) {
         if self.stop_if_recovery_cancelled() {
             return;
@@ -756,6 +949,18 @@ impl App {
         self.expire_pending(now);
         if self.exit_requested || self.stop_if_recovery_cancelled() {
             return;
+        }
+        // Before the returns below: a window without a recovery, or one still attached, can have
+        // an SSH switch staged, which opens at the grid of that moment.
+        if let Some(opening) = self
+            .pending_switch
+            .as_ref()
+            .and_then(PendingSwitch::remote_opening)
+        {
+            *opening
+                .grid
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = self.switch_grid(None);
         }
         let Some(recovery) = &mut self.recovery else {
             return;
@@ -770,19 +975,6 @@ impl App {
             }
             return;
         };
-        if let Some(attempt) = self
-            .pending_switch
-            .as_ref()
-            .and_then(|pending| pending.attempt.as_ref())
-        {
-            let grid = self
-                .connection_geometry
-                .switch_grid(self.last_measured_geometry);
-            *attempt
-                .grid
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = grid;
-        }
         if self.pending_switch.is_some() || reconnecting.next_retry.is_none_or(|at| now < at) {
             return;
         }
@@ -828,12 +1020,7 @@ impl App {
             return true;
         };
         if let Some(failed) = pending.restart.take() {
-            let error = anyhow!(
-                "timed out waiting for destination: {}",
-                pending
-                    .handshake
-                    .timeout(&session::Endpoint::Local, &pending.destination)
-            );
+            let error = pending.expired();
             drop(pending);
             self.restart_reconnect_failed(failed, error);
             return true;
@@ -841,11 +1028,7 @@ impl App {
         if let Some(attempt) = &pending.attempt {
             let number = attempt.number;
             let diagnostic = Self::attempt_timeout(&pending, attempt);
-            let opening_error = pending
-                .opening
-                .as_ref()
-                .and_then(|opening| opening.try_recv().ok())
-                .and_then(Result::err);
+            let opening_error = pending.published_error();
             self.tear_down_switch(pending);
             if let Some(error) = opening_error {
                 self.attempt_failed(number, error, now);
@@ -853,13 +1036,7 @@ impl App {
                 self.retry_attempt(number, &diagnostic, now);
             }
         } else {
-            let error = anyhow!(
-                "timed out waiting for destination: {}",
-                pending
-                    .handshake
-                    .timeout(&session::Endpoint::Local, &pending.destination)
-            );
-            self.show_switch_notice(&pending.destination, &error);
+            self.show_switch_notice(&pending.label(), &pending.expired());
         }
         true
     }
@@ -909,7 +1086,7 @@ impl App {
             return;
         }
         match &pending.attempt {
-            None => self.show_switch_notice(&pending.destination, &error),
+            None => self.show_switch_notice(&pending.label(), &error),
             Some(attempt) => {
                 let number = attempt.number;
                 self.tear_down_switch(pending);
@@ -950,23 +1127,13 @@ impl App {
 
     /// The deadline message of a recovery attempt, naming the attempt deadline and its phase.
     pub(super) fn attempt_timeout(pending: &PendingSwitch, attempt: &Attempt) -> String {
-        let phase = if pending.opening.is_some() {
-            "preparing its forward"
-        } else {
-            match pending.handshake {
-                session::Handshake::Opening
-                | session::Handshake::GraphicalOpening { .. }
-                | session::Handshake::CaptureOpening { .. } => "waiting for the session to answer",
-                session::Handshake::Offered(..) => "negotiating native rendering",
-                session::Handshake::Selected(..) => "waiting for the first repaint",
-            }
-        };
         format!(
-            "reconnect attempt {} to {} / {} timed out after {}s while {phase}",
+            "reconnect attempt {} to {} / {} timed out after {}s while {}",
             attempt.number,
-            attempt.host,
+            attempt.opening.host,
             pending.destination,
-            ATTEMPT_TIMEOUT.as_secs()
+            ATTEMPT_TIMEOUT.as_secs(),
+            pending.phase()
         )
     }
 
@@ -1173,11 +1340,17 @@ impl App {
         Some(wake)
     }
 
-    /// The notice over an attached window whose tunnel has lost contact. A staged switch, such as
-    /// a restart's reconnect, has a notice of its own. Before the first live presentation this
-    /// would hold back pane input, which waits for a draw without any notice.
+    /// The notice over an attached window whose tunnel has lost contact. A failed restart's
+    /// reconnect, staged beside its source, has a notice of its own that Esc cannot dismiss. A
+    /// plain switch gives way to this one until contact returns, because the window still types
+    /// into the silent session. Before the first live presentation this would hold back pane
+    /// input, which waits for a draw without any notice.
     pub(super) fn contact_overlay(&self, now: Instant) -> Option<ContactNotice> {
-        if self.sender.is_none() || !self.pane_ready() || self.pending_switch.is_some() {
+        let reconnecting = self
+            .pending_switch
+            .as_ref()
+            .is_some_and(|pending| pending.attempt.is_some() || pending.restart.is_some());
+        if self.sender.is_none() || !self.pane_ready() || reconnecting {
             return None;
         }
         let recovery = self.recovery.as_ref()?;
@@ -1204,19 +1377,38 @@ impl App {
     /// Adoption of a recovery attempt: the forward moves into the window, writes stay bounded,
     /// and the backoff counts the attachment healthy from now.
     pub(super) fn adopted_recovery(&mut self, attempt: &Attempt, now: Instant) {
-        self.prepared = attempt.take_forward();
+        self.prepared = attempt.opening.take_forward();
         self.write_timeout = Some(WRITE_TIMEOUT);
-        self.endpoint = session::Endpoint::Forwarded(Some(attempt.host.clone()));
+        self.endpoint = session::Endpoint::Forwarded(Some(attempt.opening.host.clone()));
         if let Some(recovery) = &mut self.recovery {
             recovery.healthy_since = Some(now);
             recovery.silence = Silence::default();
         }
         log::info!(
             "Remote attachment to {} / {} recovered on attempt {}",
-            attempt.host,
+            attempt.opening.host,
             self.session_label(),
             attempt.number
         );
+    }
+
+    /// Adoption of a switch to a session on an SSH host: the source's attachment is detached,
+    /// then its own forward, if it had one, is released off the window thread, and the new
+    /// forward moves into the window. The old host's recovery goes with it, so a later loss
+    /// cannot reconnect to the wrong machine. Until #1127 installs the new host's recovery, such a
+    /// loss ends the window with its connection-lost notice.
+    pub(super) fn adopt_remote(&mut self, staged: &StagedRemote) {
+        // The sender writes the detach as it drops, through the forward released after it.
+        self.sender = None;
+        self.messages = None;
+        if let Some(forward) = self.prepared.take() {
+            self.tear_down(forward);
+        }
+        self.recovery = None;
+        self.remote_updates = None;
+        // A write that failed on the source says nothing about the new attachment.
+        self.lost.borrow_mut().take();
+        self.prepared = staged.opening().and_then(RemoteOpening::take_forward);
     }
 }
 

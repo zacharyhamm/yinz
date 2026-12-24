@@ -37,9 +37,9 @@ pub type Reattach =
     Arc<dyn Fn(&str, &AtomicBool, Instant) -> anyhow::Result<PreparedRemote> + Send + Sync>;
 
 /// What a remote window's connections use from the Yinz configuration of the machine it runs
-/// on, read together at launch or when a host is picked. Recovery and a restart's successor
-/// reuse the captured value rather than reading the configuration again. The remote host's
-/// configuration never supplies it.
+/// on, read together at launch, or when a host is picked or switched to. Recovery and a restart's
+/// successor reuse the captured value rather than reading the configuration again. The remote
+/// host's configuration never supplies it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteSettings {
     /// The environment of every SSH invocation.
@@ -68,12 +68,15 @@ pub type PreparePicked = fn(
     &AtomicBool,
 ) -> anyhow::Result<PreparedRemote>;
 
-/// How a window reaches a host that its launcher did not prepare. `reattach` builds the launcher's
-/// attach-only [`Reattach`] to a host with the captured settings, which never creates or resurrects
-/// a session: a remote window's successor (#260) and a picked session's recovery use it. `prepare`
-/// makes the picker's first connection. Only the launcher knows which executable is `yinz`, so it
-/// acts on the settings' transport. `exit` ends the process for a signal, as the launcher's window
-/// does.
+/// How a window reaches a host that its launcher did not prepare, and how a signal ends it. Every
+/// graphical window of the `yinz` command has them, whether launched, picked, remote or an update's
+/// successor. An embedder's window and one that only shows an error have none.
+///
+/// `reattach` builds the launcher's attach-only [`Reattach`] to a host with the given settings,
+/// which never creates or resurrects a session: a remote window's successor (#260), a picked
+/// session's recovery and a switch to a session on another host use it. `prepare` makes the
+/// picker's first connection. Only the launcher knows which executable is `yinz`, so it acts on
+/// the settings' transport. `exit` ends the process for a signal.
 #[derive(Clone, Copy)]
 pub struct RemoteHooks {
     pub reattach: fn(&yinz_runtime::RuntimePaths, String, RemoteSettings) -> Reattach,
@@ -231,6 +234,22 @@ impl LateWake {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Replaces [`SIGNAL_GRACE`] for the subscriptions this thread starts, so a loaded machine
+    /// cannot run it out in a test of something else.
+    pub(crate) static TEST_SIGNAL_GRACE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn signal_grace() -> Duration {
+    #[cfg(test)]
+    if let Some(grace) = TEST_SIGNAL_GRACE.get() {
+        return grace;
+    }
+    SIGNAL_GRACE
+}
+
 fn watch_signals(
     attachment: Arc<Attachment>,
     exit: RemoteExit,
@@ -241,6 +260,7 @@ fn watch_signals(
     let handle = signals.handle();
     let finished = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let released = finished.clone();
+    let grace = signal_grace();
     let worker = std::thread::Builder::new()
         .name("native-remote-signals".into())
         .spawn(move || {
@@ -257,7 +277,7 @@ fn watch_signals(
                     attachment.shutdown.drain(true);
                     wake();
                 },
-                Some(SIGNAL_GRACE),
+                Some(grace),
                 |duration| {
                     let done = released.0.lock().unwrap_or_else(|e| e.into_inner());
                     drop(
@@ -282,6 +302,7 @@ fn watch_signals(
 /// SIGINT, SIGTERM, SIGHUP and SIGQUIT are handled for the whole run. The forward is released
 /// when the attachment ends, however it ends. A window that loses its forward after its first
 /// frame replaces it through `reattach`; headless and duration-limited captures end on loss.
+/// `hooks` give the window its way to other hosts, and end the process for a signal.
 ///
 /// With `updates`, an interactive window takes part in in-place updates and restarts in place
 /// (#260); recording, duration-limited and headless runs still decline.
@@ -296,10 +317,11 @@ pub fn run_remote(
     host: String,
     prepare: Prepare,
     reattach: Reattach,
-    exit: RemoteExit,
+    hooks: RemoteHooks,
     updates: Option<RemoteUpdates>,
 ) -> Result<Ended> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    let exit = hooks.exit;
     let started = Instant::now();
     // Registered first: a signal before the handler thread starts stays pending for it.
     let signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT])
@@ -335,6 +357,7 @@ pub fn run_remote(
         host,
         prepare,
         reattach,
+        hooks,
         attachment.clone(),
         limit,
         Box::new(move |wake| watch_signals(attachment, exit, wake, signals)),

@@ -234,9 +234,10 @@ pub(crate) fn reattach(
     )
 }
 
-/// A remote window successor's [`Reattach`] (#260): attach-only, to the recorded host with the
-/// recorded settings, which it never reads again.
-pub(crate) fn successor_reattach(
+/// The [`Reattach`] to a host with settings the window already holds, which it never reads again:
+/// a remote successor's recorded host (#260), a picked one or one a window switches to. It only
+/// attaches.
+fn attach_host(
     paths: &yinz_runtime::RuntimePaths,
     host: String,
     settings: RemoteSettings,
@@ -269,10 +270,11 @@ fn prepare_picked(
     )
 }
 
-/// How the leased entry reaches a remote window's recorded host (#260), and the picker a chosen one.
-pub(crate) fn successor_hooks() -> RemoteHooks {
+/// What every graphical window of this command gets, on each launch route and as an update's
+/// successor: how it reaches SSH hosts, and how a signal ends the process.
+pub(crate) fn remote_hooks() -> RemoteHooks {
     RemoteHooks {
-        reattach: successor_reattach,
+        reattach: attach_host,
         prepare: prepare_picked,
         exit: RemoteExit {
             publish: crate::remote_commands::publish_exit_signal,
@@ -329,7 +331,7 @@ pub(crate) fn run_cli(
                 args.clone(),
                 opts.clone(),
                 hosts,
-                successor_hooks(),
+                remote_hooks(),
             ))
         },
         Launch::Managed(host) => finish(run(paths, args.clone(), opts.clone(), host.into())),
@@ -338,10 +340,7 @@ pub(crate) fn run_cli(
                 Arc::new(paths.clone()),
                 args.clone(),
                 opts.clone(),
-                RemoteExit {
-                    publish: crate::remote_commands::publish_exit_signal,
-                    terminate: crate::remote_commands::exit,
-                },
+                remote_hooks(),
             )
             .map(|()| Ended::Normally),
         ),
@@ -393,10 +392,7 @@ pub(crate) fn run(
         host,
         launch,
         reattach,
-        RemoteExit {
-            publish: crate::remote_commands::publish_exit_signal,
-            terminate: crate::remote_commands::exit,
-        },
+        remote_hooks(),
         // The interactive window takes part in in-place updates (#260).
         Some(RemoteUpdates { settings }),
     )

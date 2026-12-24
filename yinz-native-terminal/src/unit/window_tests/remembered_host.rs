@@ -1,6 +1,7 @@
 //! A window saves its SSH host for the session lists once it has presented a session frame.
 use super::*;
 use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+use crate::window::local_entry_test::route;
 use mpsc::{RecvTimeoutError, TryRecvError};
 use yinz_types::session_destination::Destination;
 
@@ -237,4 +238,68 @@ fn a_failed_write_is_logged_once_and_changes_nothing_else() {
             && errors[0].contains("decode remembered SSH hosts"),
         "{errors:?}"
     );
+}
+
+/// Every entry that can show a remote session waits for the save, not only winit's `exiting`. The
+/// driver releases nothing, and a locked list cannot be saved early.
+#[test]
+fn every_remote_route_waits_for_its_host_to_be_saved() {
+    type Launch = fn(Arc<yinz_runtime::RuntimePaths>) -> Result<()>;
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let remote: Launch = |paths| remote_switch::launch_remote(paths).map(drop);
+    let picker: Launch = |paths| remote_switch::launch_picker(paths).map(drop);
+    let successor: Launch = |paths| {
+        let mut state = route::resume_state();
+        state.grant = None;
+        state.remote = Some(crate::resume::RemoteResumeTarget::new(
+            "host".into(),
+            Default::default(),
+        ));
+        let records = tempfile::tempdir().unwrap();
+        let bound = route::bound_route(records.path(), &state);
+        crate::admit_native_input_with(paths, bound.input, route::HOOKS).map(drop)
+    };
+    for (name, launch) in [
+        ("remote", remote),
+        ("picker", picker),
+        ("successor", successor),
+    ] {
+        let (_root, paths) = own_paths();
+        let lock = lock_hosts(&paths);
+        let (report, reported) = mpsc::channel();
+        let warnings = logged_during(log::Level::Warn, || {
+            route::enter(
+                || launch(paths.clone()),
+                move |app, _| {
+                    let (sender, peer) = switch_peer();
+                    app.sender = Some(sender);
+                    app.endpoint = named_forward();
+                    app.connection_geometry.received_frame = true;
+                    present(app);
+                    let write = app.remembering_host.as_ref().expect("no save was started");
+                    assert_eq!(write.try_recv(), Err(TryRecvError::Empty));
+                    report.send((peer, Instant::now())).unwrap();
+                },
+            )
+            .unwrap();
+        });
+        let (_peer, returned) = reported.try_recv().unwrap();
+        let waited = returned.elapsed();
+        let unsaved = warnings
+            .iter()
+            .filter(|line| line.contains("closing before the SSH host was saved"))
+            .count();
+        assert_eq!(unsaved, 1, "{name}: {warnings:?}");
+        assert!(waited >= REMEMBER_HOST_LIMIT, "{name}: {waited:?}");
+        assert!(hosts(&paths).is_empty(), "{name}");
+
+        drop(lock);
+        let limit = Instant::now() + yinz_test_support::default_timeout();
+        while hosts(&paths) != ["host"] {
+            assert!(Instant::now() < limit, "{name}: the save never ended");
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    }
 }

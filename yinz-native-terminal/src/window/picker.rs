@@ -23,10 +23,10 @@ pub fn run_session_picker(
         args,
         opts,
         None,
-        Some(hooks.exit),
+        Some(hooks),
         Host::YinzCli,
         validation,
-        Some((hosts, hooks)),
+        Some(hosts),
         |_| {},
     )
 }
@@ -38,12 +38,10 @@ pub(super) enum Picker {
         notice: String,
         results: Receiver<Result<Discovered>>,
         deadline: Instant,
-        hooks: RemoteHooks,
     },
     Choosing {
         state: PickerState,
         mixed: Option<(Discovery, Vec<PickerRow>)>,
-        hooks: RemoteHooks,
     },
 }
 
@@ -60,7 +58,7 @@ impl Picker {
 }
 
 impl App {
-    pub(super) fn start_picker(&mut self, hosts: Vec<String>, hooks: RemoteHooks) -> Result<()> {
+    pub(super) fn start_picker(&mut self, hosts: Vec<String>) -> Result<()> {
         let wake = self.wake_reader.clone();
         let env = self.inventory_env.clone();
         if let Some(host) = self.opts.remote.clone() {
@@ -89,7 +87,6 @@ impl App {
                 host,
                 results,
                 deadline,
-                hooks,
             });
             return Ok(());
         }
@@ -130,7 +127,6 @@ impl App {
         self.picker = Some(Picker::Choosing {
             state: PickerState::new(discovery.rows(&local), "attach"),
             mixed: Some((discovery, local)),
-            hooks,
         });
         Ok(())
     }
@@ -179,10 +175,9 @@ impl App {
                 host,
                 results,
                 deadline,
-                hooks,
                 ..
             } => {
-                let (host, hooks, deadline) = (host.clone(), *hooks, *deadline);
+                let (host, deadline) = (host.clone(), *deadline);
                 let result = results
                     .try_recv()
                     .context("receive remote session discovery")??;
@@ -191,19 +186,13 @@ impl App {
                         self.picker = Some(Picker::Choosing {
                             state: PickerState::new(rows, "attach"),
                             mixed: None,
-                            hooks,
                         });
                         Ok(())
                     },
-                    Discovered::Only(name) => self.pick_remote(
-                        host,
-                        RemoteTarget::Attach(name.into_string()),
-                        hooks,
-                        deadline,
-                    ),
-                    Discovered::Empty => {
-                        self.pick_remote(host, RemoteTarget::New(None), hooks, deadline)
+                    Discovered::Only(name) => {
+                        self.pick_remote(host, RemoteTarget::Attach(name.into_string()), deadline)
                     },
+                    Discovered::Empty => self.pick_remote(host, RemoteTarget::New(None), deadline),
                 }
             },
         }
@@ -219,7 +208,7 @@ impl App {
     }
 
     pub(super) fn picker_key(&mut self, key: &Key, exit: impl FnOnce()) -> Result<()> {
-        let Some(Picker::Choosing { state, hooks, .. }) = &mut self.picker else {
+        let Some(Picker::Choosing { state, .. }) = &mut self.picker else {
             self.connecting_key(key, exit);
             return Ok(());
         };
@@ -233,7 +222,6 @@ impl App {
             return Ok(());
         };
         self.pacer.schedule();
-        let hooks = *hooks;
         match state.handle(key) {
             Outcome::Continue => Ok(()),
             Outcome::Cancelled(_) | Outcome::Interrupted => {
@@ -243,7 +231,6 @@ impl App {
             Outcome::Picked(Destination::Remote { host, name }) => self.pick_remote(
                 host,
                 RemoteTarget::Attach(name.into_string()),
-                hooks,
                 Instant::now() + remote_sessions::CONNECT_BUDGET,
             ),
             Outcome::Picked(local) => self.pick_local(local),
@@ -294,24 +281,26 @@ impl App {
         Ok(())
     }
 
-    fn pick_remote(
-        &mut self,
-        host: String,
-        target: RemoteTarget,
-        hooks: RemoteHooks,
-        deadline: Instant,
-    ) -> Result<()> {
+    /// The SSH environment and transport this window's configuration has now. A configuration
+    /// reload replaces both together.
+    pub(super) fn remote_settings(&self) -> crate::RemoteSettings {
+        crate::RemoteSettings {
+            env: (*self.inventory_env).clone(),
+            transport: self.settings.remote_transport_or_default(),
+        }
+    }
+
+    fn pick_remote(&mut self, host: String, target: RemoteTarget, deadline: Instant) -> Result<()> {
+        let hooks = self
+            .hooks
+            .context("the session picker needs a way to reach SSH hosts")?;
         self.picker = None;
         self.opts.remote = Some(host.clone());
         let attachment = self
             .attachment
             .clone()
             .context("remote connection needs cancellation")?;
-        // A configuration reload replaces both of these together.
-        let settings = crate::remote::RemoteSettings {
-            env: (*self.inventory_env).clone(),
-            transport: self.settings.remote_transport_or_default(),
-        };
+        let settings = self.remote_settings();
         let reattach = (hooks.reattach)(&self.paths, host.clone(), settings.clone());
         self.remote_updates = Some(Arc::new(std::sync::OnceLock::from(settings.clone())));
         let paths = self.paths.clone();

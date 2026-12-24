@@ -363,6 +363,54 @@ fn cli_web_status_ports_and_generated_completion() {
     }
 }
 
+/// Paths under a directory of the test's own: a window entry reads its configuration from them.
+#[cfg(feature = "native-terminal")]
+fn window_paths() -> (tempfile::TempDir, yinz_runtime::RuntimePaths) {
+    let root = tempfile::tempdir().unwrap();
+    let inputs = yinz_runtime::paths::PathInputs::for_root(root.path());
+    let paths = yinz_runtime::RuntimePaths::resolve(&inputs).unwrap();
+    (root, paths)
+}
+
+/// A local window, a picker and a remote window can all reach SSH hosts, and a signal ends each
+/// one through this process's exit.
+#[cfg(feature = "native-terminal")]
+#[test]
+fn terminal_command_hands_every_window_the_remote_hooks() {
+    use std::{sync::atomic::AtomicBool, time::Instant};
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let (_root, paths) = window_paths();
+    for argv in [
+        &["yinz", "terminal", "example"][..],
+        &["yinz", "terminal"],
+        &["yinz", "terminal", "--remote", "box", "example"],
+    ] {
+        let opts = try_parse_cli(argv.iter().copied()).unwrap();
+        let Some(Command::Terminal(args)) = &opts.command else {
+            panic!("expected a terminal command");
+        };
+        let hooks = yinz_native_terminal::exercise_cli_window_hooks(|| {
+            crate::native_remote::run_cli(&paths, args, &opts, |result| {
+                assert_eq!(result?, yinz_native_terminal::Ended::Normally);
+                Ok(())
+            })
+        })
+        .unwrap()
+        .unwrap_or_else(|| panic!("{argv:?} opened a window without hooks"));
+        // The launcher's own hook, which validates the host before it starts any ssh.
+        let reattach = (hooks.reattach)(&paths, "-invalid".into(), Default::default());
+        let error = reattach("example", &AtomicBool::new(false), Instant::now()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("validate SSH host"),
+            "{argv:?}: {error:#}"
+        );
+        (hooks.exit.publish)(143);
+        assert_eq!(crate::remote_commands::exit_signal(), Some(143), "{argv:?}");
+    }
+}
+
 #[cfg(feature = "native-terminal")]
 #[test]
 fn terminal_command_selects_the_update_capable_graphical_entry() {
@@ -370,16 +418,12 @@ fn terminal_command_selects_the_update_capable_graphical_entry() {
     let Some(Command::Terminal(args)) = &opts.command else {
         panic!("expected a terminal command");
     };
+    let (_root, paths) = window_paths();
     yinz_native_terminal::exercise_cli_window_entry(|| {
-        crate::native_remote::run_cli(
-            &yinz_runtime::RuntimePaths::from_process().unwrap(),
-            args,
-            &opts,
-            |result| {
-                assert_eq!(result?, yinz_native_terminal::Ended::Normally);
-                Ok(())
-            },
-        )
+        crate::native_remote::run_cli(&paths, args, &opts, |result| {
+            assert_eq!(result?, yinz_native_terminal::Ended::Normally);
+            Ok(())
+        })
     })
     .unwrap();
 }

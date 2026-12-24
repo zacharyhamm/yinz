@@ -756,3 +756,122 @@ fn native_restart_completed_reconnect_accepts_input_and_explains_recovery() {
         }
     }
 }
+
+/// The staged session asked this window's helper for work. Its job goes with the switch, and not
+/// only when the reconnect finds the switch still there.
+#[test]
+fn native_restart_launch_retires_the_staged_switch_updates() {
+    use crate::window::tests::{begin_test_switch, switch_peer};
+    let mut fixture = fixture();
+    fixture.prepared_record();
+    let (opened, staged) = begin_test_switch(&mut fixture.app, Some("peer"), Instant::now());
+    let (sender, mut peer) = switch_peer();
+    opened.send(Ok(("peer".into(), sender))).unwrap();
+    let id = fixture.app.pending_switch.as_ref().unwrap().id;
+    let mut request = |app: &mut App, token: &str, request| {
+        staged
+            .send(Ok(ServerToClientMsg::UpdateRequest(
+                update_client::Request {
+                    token: token.into(),
+                    request,
+                },
+            )))
+            .unwrap();
+        app.receive_switch(id, Instant::now()).unwrap();
+        match peer.recv_client_msg().msg().expect("a reply").0 {
+            ClientToServerMsg::UpdateReply(reply) => reply.result,
+            other => panic!("unexpected message {other:?}"),
+        }
+    };
+    let poll = || ClientRequest::Poll {
+        token: "job".into(),
+    };
+    let publish = ParticipantRequest::Publish {
+        operation: fixture.operation.clone(),
+    };
+    assert_eq!(
+        request(&mut fixture.app, "job", ClientRequest::Participant(publish)),
+        Ok(ClientReply::Pending)
+    );
+    let end = Instant::now() + yinz_test_support::default_timeout();
+    let finished = loop {
+        let polled = request(&mut fixture.app, "poll", poll());
+        if polled != Ok(ClientReply::Pending) {
+            break polled;
+        }
+        assert!(Instant::now() < end, "the staged job never finished");
+        std::thread::park_timeout(Duration::from_millis(5));
+    };
+    assert!(finished.is_ok(), "{finished:?}");
+    let asked = |app: &mut App| {
+        let mut answer = None;
+        app.updates
+            .as_mut()
+            .unwrap()
+            .reply_to(
+                id,
+                update_client::Request {
+                    token: "after".into(),
+                    request: poll(),
+                },
+                |reply| {
+                    answer = Some(reply.result);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        answer.unwrap()
+    };
+    assert_eq!(asked(&mut fixture.app), finished);
+
+    fixture.app.exec = refuse_exec;
+    assert_eq!(
+        fixture.launch(fixture.grant(1)),
+        Ok(ClientReply::Restarting)
+    );
+    fixture.detached();
+    let error = asked(&mut fixture.app).unwrap_err();
+    assert!(error.contains("unknown update request token"), "{error}");
+    fixture.reconnecting();
+}
+
+/// The new image could not reap the `ssh` of a switch the old one had staged.
+#[test]
+fn native_restart_exec_finds_a_staged_ssh_switch_released() {
+    use crate::prepared_tests::{stub_ssh, Fixture as Forward, Mode};
+    use crate::window::local_entry_test::route;
+    const TEST: &str =
+        "window::restart::tests::native_restart_exec_finds_a_staged_ssh_switch_released";
+    thread_local! {
+        static FORWARD: RefCell<Option<Forward>> = const { RefCell::new(None) };
+    }
+    fn exec(
+        record: &BoundRecord,
+        executable: &PinnedExecutable,
+        ticket: &AttemptTicket,
+        grant: &NativeGrant,
+    ) -> anyhow::Error {
+        let forward = FORWARD.take().expect("exec ran once");
+        assert!(forward.reaped() && !forward.socket().exists());
+        refuse_exec(record, executable, ticket, grant)
+    }
+    if stub_ssh() {
+        return;
+    }
+    let mut fixture = fixture();
+    fixture.prepared_record();
+    let (forward, prepared) = Forward::start(TEST, Mode::Relay);
+    fixture.app.hooks = Some(route::HOOKS);
+    route::stage_remote(&mut fixture.app, route::forward_after(prepared, || {}));
+    let _peer = forward.accept_peer();
+    assert!(forward.alive());
+    FORWARD.set(Some(forward));
+    fixture.app.exec = exec;
+    assert_eq!(
+        fixture.launch(fixture.grant(1)),
+        Ok(ClientReply::Restarting)
+    );
+    assert!(FORWARD.take().is_none(), "the exec was never reached");
+    fixture.detached();
+    fixture.reconnecting();
+}

@@ -1824,6 +1824,16 @@ host whose raw inventory response exceeds 4 MiB shows a size error in its row. T
 native palette uses the current-server fallback until graphical clients also
 support preparing and committing a destination.
 
+A graphical window of the `yinz` command can open a running session on another SSH
+host beside the one it shows. The second attachment has its own forward and never
+creates or resurrects a session. The source keeps its input and rendering until the
+destination's first frame. A cancelled, failed or expired opening is released on another
+thread, so a slow `ssh` or tunnel does not hold up the window. If the source's tunnel
+[loses contact](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent), that notice replaces the
+opening notice until the link returns, and Escape goes to the pane. Nothing requests such
+an opening yet, so the palette still uses its fallback. Windows opened through the library
+cannot make one.
+
 | Forwarded AttachClient fields | Values |
 |---|---|
 | Terminal assets | Reported size, host-terminal environment, timezone and requested tab/pane focus. `over_ssh` is true, also on the QUIC tunnel. |
@@ -3072,6 +3082,8 @@ An in-place update restarts a native window in two phases, so the destination's
    fresh window, the successor captures its display environment before its event loop,
    so the claim carries the desktop identity its clipboard binds to. The
    promoted attachment is a participant and answers readiness (pending, then resumed).
+   A signal ends the successor as it ends a launched window, with status 128+N. Before
+   promotion that keeps the record.
 5. **Consume and activate.** After the promoted first frame the successor asks the
    destination to authorize consuming its record, and, when leased, to authorize
    activating the lease. It consumes, then activates, only after each authorized

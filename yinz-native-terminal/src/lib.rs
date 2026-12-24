@@ -84,7 +84,7 @@ fn run_local(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
     opts: yinz_cli::args::CliArgs,
-    cli_exit: Option<RemoteExit>,
+    hooks: Option<RemoteHooks>,
     host: Host,
 ) -> anyhow::Result<()> {
     let validation = args
@@ -95,42 +95,43 @@ fn run_local(
         let connection = session::connect(&paths, &args, &opts, args.opening_size())?;
         session::headless(connection, &args)
     } else {
-        window::run(paths, args, opts, None, cli_exit, host, validation)
+        window::run(paths, args, opts, None, hooks, host, validation)
     }
 }
 
-/// The local graphical CLI owns process signals through its exit handler.
+/// Open the CLI's graphical window on a local session. The launcher's `hooks` end the process for
+/// a signal and let the window reach sessions on SSH hosts.
 pub fn run_graphical_cli(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
     opts: yinz_cli::args::CliArgs,
-    exit: RemoteExit,
+    hooks: RemoteHooks,
 ) -> anyhow::Result<()> {
-    graphical_cli(paths, args, opts, exit, Host::Embedding)
+    graphical_cli(paths, args, opts, hooks, Host::Embedding)
 }
 
-/// Open a graphical CLI window whose executable provides the Yinz update helper.
+/// [`run_graphical_cli`] for an executable that provides the Yinz update helper.
 pub fn run_graphical_cli_with_updates(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
     opts: yinz_cli::args::CliArgs,
-    exit: RemoteExit,
+    hooks: RemoteHooks,
 ) -> anyhow::Result<()> {
-    graphical_cli(paths, args, opts, exit, Host::YinzCli)
+    graphical_cli(paths, args, opts, hooks, Host::YinzCli)
 }
 
 fn graphical_cli(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
     opts: yinz_cli::args::CliArgs,
-    exit: RemoteExit,
+    hooks: RemoteHooks,
     host: Host,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         !args.headless && opts.remote.is_none(),
         "expected a local graphical window"
     );
-    run_local(paths, args, opts, Some(exit), host)
+    run_local(paths, args, opts, Some(hooks), host)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -159,10 +160,12 @@ pub fn clipboard_publisher_main() -> anyhow::Result<()> {
 /// its existing socket: it never spawns, creates or resurrects a session. Until the window
 /// presents the record's claim, a failure keeps the record and releases the claim. The
 /// failure appears in an error window when stderr is not a terminal, because the
-/// reopened process has no terminal of its own.
+/// reopened process has no terminal of its own. The window gets the launcher's `hooks` and
+/// handles signals through them, as a launched one does.
 pub fn reopen_native(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     claim: yinz_client::update::resume::NativeClaim,
+    hooks: RemoteHooks,
 ) -> anyhow::Result<i32> {
     use yinz_runtime::errors::prelude::*;
     let state = resume::NativeResume::decode(&claim)?;
@@ -217,6 +220,7 @@ pub fn reopen_native(
         window::reopen::Record::Claim(claim),
         window::reopen::Transport::Local { stream, socket },
         None,
+        Some(hooks),
     )
 }
 
@@ -228,7 +232,7 @@ pub fn reopen_native(
 /// decisions. An invalid state is refused before anything is consumed.
 ///
 /// A record naming a remote target is refused here: only [`admit_native_input_with`], given the
-/// launcher's [`RemoteHooks`], reaches a remote host.
+/// launcher's [`RemoteHooks`], reaches a remote host and handles signals.
 pub fn admit_native_input(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     input: yinz_client::update::resume::NativeInput,
@@ -236,10 +240,11 @@ pub fn admit_native_input(
     admit(paths, input, Surface::Window, None)
 }
 
-/// [`admit_native_input`] that also admits a remote window's successor (#260): it prepares an
-/// attach-only forward to the recorded host with the recorded remote settings through
-/// `hooks.reattach`, inside the successor's budget, and never touches a local session of the
-/// same name. Signals end it through `hooks.exit`, as they end the launched remote window.
+/// [`admit_native_input`] for the launcher's successors, local and remote. Signals end them
+/// through `hooks.exit`, as they end a launched window, and the window keeps `hooks` to reach SSH
+/// hosts. A remote window's successor (#260) prepares an attach-only forward to the recorded host
+/// with the recorded remote settings through `hooks.reattach`, inside the successor's budget, and
+/// never touches a local session of the same name.
 pub fn admit_native_input_with(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     input: yinz_client::update::resume::NativeInput,
@@ -334,7 +339,9 @@ fn admit(
     let record = window::reopen::Record::Bound(input);
     let transport = window::reopen::Transport::Local { stream, socket };
     match surface {
-        Surface::Window => window::reopen::run_resume(paths, state, grant, record, transport, None),
+        Surface::Window => {
+            window::reopen::run_resume(paths, state, grant, record, transport, None, hooks)
+        },
         #[cfg(feature = "attachment-test-support")]
         Surface::Free => {
             window::live_restart::run_resume_surface_free(paths, state, grant, record, transport)
@@ -418,6 +425,7 @@ fn admit_remote(
             record,
             transport,
             Some((attachment, wake)),
+            Some(hooks),
         ),
         #[cfg(feature = "attachment-test-support")]
         Surface::Free => {
@@ -550,9 +558,5 @@ pub mod clipboard_fixture {
     pub use crate::window::live_clipboard::LiveClipboard;
 }
 
-#[cfg(any(test, feature = "attachment-test-support"))]
-#[path = "unit/local_entry.rs"]
-mod local_entry_test;
-
 #[cfg(feature = "attachment-test-support")]
-pub use local_entry_test::exercise_cli_window_entry;
+pub use window::local_entry_test::{exercise_cli_window_entry, exercise_cli_window_hooks};

@@ -116,7 +116,7 @@ fn normal_exit_is_forwarded_to_the_window() {
 }
 
 #[cfg(unix)]
-fn switch_peer() -> (
+pub(super) fn switch_peer() -> (
     AttachedSender,
     yinz_ipc::ipc::IpcReceiverWithContext<ClientToServerMsg>,
 ) {
@@ -132,7 +132,7 @@ fn switch_peer() -> (
 /// frame over a named forward saves that host, and a bare `cargo test` would otherwise save it in
 /// the developer's own list.
 #[cfg(unix)]
-fn own_paths() -> (tempfile::TempDir, Arc<yinz_runtime::RuntimePaths>) {
+pub(super) fn own_paths() -> (tempfile::TempDir, Arc<yinz_runtime::RuntimePaths>) {
     let root = tempfile::tempdir().unwrap();
     let inputs = yinz_runtime::PathInputs::for_root(root.path());
     let paths = yinz_runtime::RuntimePaths::resolve(&inputs).unwrap();
@@ -197,6 +197,7 @@ fn stage_test_switch(
         reload: false,
         restart: None,
         attempt: None,
+        remote: None,
     });
     tx
 }
@@ -254,7 +255,7 @@ fn destination_frame() -> ServerToClientMsg {
 }
 
 #[cfg(unix)]
-fn begin_test_switch(
+pub(super) fn begin_test_switch(
     app: &mut App,
     name: Option<&str>,
     now: Instant,
@@ -279,6 +280,7 @@ fn begin_test_switch(
                 reload: false,
                 restart: None,
                 attempt: None,
+                remote: None,
             })
         },
     );
@@ -4320,7 +4322,7 @@ fn cursor_trail_cleared_frame_resets_without_cross_screen_streak() {
     assert!(!trail.sample(start + Duration::from_millis(20), &mut mesh));
 }
 
-fn advertisement(revision: Option<u32>) -> ServerToClientMsg {
+pub(super) fn advertisement(revision: Option<u32>) -> ServerToClientMsg {
     ServerToClientMsg::Connected {
         native_render_revision: revision,
         warp_companions: false,
@@ -12658,6 +12660,9 @@ mod remembered_host;
 #[cfg(unix)]
 #[path = "window_tests/remote_restart.rs"]
 mod remote_restart;
+#[cfg(unix)]
+#[path = "window_tests/remote_switch.rs"]
+mod remote_switch;
 #[cfg(all(unix, feature = "attachment-test-support"))]
 #[path = "session_inventory.rs"]
 mod session_inventory;

@@ -54,8 +54,9 @@ remembered hosts over SSH, instead of attaching directly to the only local sessi
   remote host.
 - **Forward lifetime.** Each attachment owns its SSH process and local forwarding socket.
   Losing the connection releases both before the first retry. Detaching, session exit,
-  closing the window, a startup failure or a signal also releases them. Closing the forward
-  leaves the remote session running.
+  closing the window, a startup failure or a signal also releases them. A signal also releases
+  a connection the window is opening in the background. Closing the forward leaves the remote
+  session running.
 - **Reconnecting.** After its first frame, a graphical window without a duration limit keeps the
   last screen visible and marks it stale if the forward closes, a socket write fails or stalls
   for 3 seconds, or the machine wakes from sleep. Over a QUIC tunnel, an

@@ -1,4 +1,5 @@
 use super::*;
+use crate::window::local_entry_test::route;
 use interprocess::os::unix::uds_local_socket::Stream as UdsStream;
 use std::os::unix::net::{UnixListener, UnixStream};
 use yinz_client::update::resume::dispatch_resume;
@@ -119,15 +120,7 @@ fn with_reopened(
 ) {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let paths = Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../src/unit/fixtures/client-resume-native-v3.json"
-    ))
-    .unwrap();
-    let mut state: NativeResume = serde_json::from_value(fixture["state"].clone()).unwrap();
-    state.clipboard.memory = true;
-    state.settings.system_fonts = Some(false);
-    state.fonts = effective_font_options(&state.settings, state.zoom, state.scale);
-    let record = state.write(&paths).unwrap();
+    let record = route::resume_state().write(&paths).unwrap();
     let path = record.path();
     // The capturing window hands the record to the reopened process.
     std::mem::forget(record);
@@ -372,6 +365,37 @@ fn native_resume_window_closed_after_presenting_cancels_and_consumes() {
         assert_eq!(provisional.control(), NativeControlKind::Cancel);
         assert!(!record.exists());
     });
+}
+
+#[test]
+fn native_hooks_reach_a_v3_reopen_and_end_it_before_promotion() {
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    for ending in route::Ending::ALL {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
+        let state = route::resume_state();
+        let _session = route::answer_probe(&paths, &state);
+        let record = state.write(&paths).unwrap();
+        let path = record.path();
+        // The capturing window hands the record to the reopened process.
+        std::mem::forget(record);
+        let ended = route::enter(
+            || {
+                dispatch_resume(paths, &path, |paths, claim| {
+                    crate::reopen_native(paths, claim, route::HOOKS)
+                })
+            },
+            move |app, wakes| {
+                route::assert_hooked(app);
+                assert!(app.reopen.is_some());
+                ending.drive(app, wakes);
+            },
+        );
+        ending.assert_reported(ended);
+        assert!(path.exists(), "{ending:?} spent the record");
+    }
 }
 
 /// Bound successors (#257) reuse this module's provisional-server harness.

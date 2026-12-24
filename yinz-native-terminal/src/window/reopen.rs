@@ -651,12 +651,15 @@ impl App {
         self.fail_with(error.context(guidance), exit);
     }
 
-    /// Closing the window before promotion withdraws the claim.
+    /// Closing the window before promotion withdraws the claim and ends the run with 130,
+    /// unless a signal or an error ended it already and says how.
     pub(super) fn cancel_reopen(&mut self) -> bool {
         match self.reopen.take() {
             Some(reopen) if !reopen.promoted || !self.connection_geometry.received_frame => {
                 reopen.abandon();
-                self.cancelled = Some(yinz_client::INTERRUPTED_EXIT_STATUS);
+                if self.cancelled.is_none() && self.error.is_none() {
+                    self.cancelled = Some(yinz_client::INTERRUPTED_EXIT_STATUS);
+                }
                 true
             },
             Some(reopen) => {
@@ -678,8 +681,9 @@ impl App {
 /// Open the reopened window and drive it until it closes. `stream` is already connected
 /// to the live session's socket; nothing here can spawn, create or resurrect a session.
 ///
-/// A remote successor (#260) handles signals as the launched remote window does: `signals`
-/// carries its cancellation and exit, and a signal closes the window and ends the process.
+/// With the launcher's `hooks` a signal closes the window and ends the process, as for a launched
+/// window, and the window can reach SSH hosts. A remote successor (#260) brings the route its
+/// signals already have in `signals`, because it prepared its forward under it.
 pub(crate) fn run_resume(
     paths: Arc<yinz_runtime::RuntimePaths>,
     state: NativeResume,
@@ -687,6 +691,7 @@ pub(crate) fn run_resume(
     record: Record,
     transport: Transport,
     signals: Option<(Arc<crate::remote::Attachment>, crate::remote::LateWake)>,
+    hooks: Option<crate::RemoteHooks>,
 ) -> Result<i32> {
     use std::io::IsTerminal;
     let args = TerminalArgs {
@@ -710,50 +715,39 @@ pub(crate) fn run_resume(
     // (#428). Without it the claim is refused and copies fall back to the in-process clipboard.
     #[cfg(target_os = "linux")]
     let display_env = crate::input::clipboard_context::DisplayEnv::capture();
-    let event_loop = EventLoop::<u64>::with_user_event()
-        .build()
-        .map_err(|error| anyhow::Error::from(error).context(NO_DISPLAY))?;
-    let proxy = event_loop.create_proxy();
-    if let Some((_, wake)) = &signals {
-        let signal_proxy = proxy.clone();
-        wake.install(Box::new(move || {
-            let _ = signal_proxy.send_event(REMOTE_WAKE);
+    let runner = Runner::build()?;
+    if let Some((_, late)) = &signals {
+        let wake = runner.wake();
+        late.install(Box::new(move || {
+            wake(REMOTE_WAKE);
         }));
     }
-    let mut app = App::new(
-        paths,
-        args,
-        opts,
-        config,
-        Arc::new(move |id| proxy.send_event(id).is_ok()),
-        Clipboard::open,
-    )?;
+    let mut app = App::new(paths, args, opts, config, runner.wake(), runner.clipboard())?;
     #[cfg(target_os = "linux")]
     {
         app.display_env = Some(display_env);
     }
     app.show_errors = show_errors;
-    if let Some((attachment, _)) = &signals {
-        app.requests.shutdown = attachment.shutdown.clone();
-        app.attachment = Some(attachment.clone());
-    }
+    app.hooks = hooks;
+    let _signals = match (&signals, hooks) {
+        (Some((attachment, _)), _) => {
+            app.requests.shutdown = attachment.shutdown.clone();
+            app.attachment = Some(attachment.clone());
+            None
+        },
+        (None, Some(hooks)) => Some(app.route_signals(hooks.exit, true)?),
+        (None, None) => None,
+    };
     app.install_reopen(state, grant, record, transport);
-    let ran = event_loop
-        .run_app(&mut app)
-        .context("run native event loop");
+    // The loop opens the recorded session itself, once it has a window.
+    let ran = runner.run(&mut app, Host::YinzCli, |_, _| Ok(()));
     if let Some(reopen) = app.reopen.take() {
         reopen.abandon();
     }
-    if signals.is_some() {
-        // Detach before the forward goes, so the session hears it.
-        app.release_attachment();
-    }
-    ran?;
-    match (app.error, app.cancelled) {
-        (Some(error), _) => Err(error),
-        (None, Some(status)) => Ok(status),
-        (None, None) => Ok(0),
-    }
+    Ok(match app.finish_run(ran)? {
+        crate::Ended::Normally => 0,
+        crate::Ended::Cancelled(status) => status,
+    })
 }
 
 #[cfg(test)]

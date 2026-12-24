@@ -101,23 +101,18 @@ impl Peer {
     }
 }
 
-const TEST_EXIT: crate::RemoteExit = crate::RemoteExit {
-    publish: |_| panic!("unexpected signal"),
-    terminate: |_| panic!("unexpected exit"),
-};
-
 fn cli_window(
     paths: Arc<yinz_runtime::RuntimePaths>,
     args: TerminalArgs,
     opts: CliArgs,
 ) -> Result<()> {
-    crate::run_graphical_cli_with_updates(paths, args, opts, TEST_EXIT)
+    crate::run_graphical_cli_with_updates(paths, args, opts, session_picker::HOOKS)
 }
 
 #[test]
 fn native_update_route_signal_handler_alone_keeps_updates_disabled() {
     let (mut app, mut peer) = open_local(CliArgs::default(), |paths, args, opts| {
-        crate::run_graphical_cli(paths, args, opts, TEST_EXIT)
+        crate::run_graphical_cli(paths, args, opts, session_picker::HOOKS)
     });
     assert!(app.updates.is_none());
     assert_eq!(
@@ -135,14 +130,10 @@ fn open_local(
     opts: CliArgs,
     entry: fn(Arc<yinz_runtime::RuntimePaths>, TerminalArgs, CliArgs) -> Result<()>,
 ) -> (App, Peer) {
-    let host = crate::local_entry_test::capture_host(|| {
-        entry(
-            crate::testing::paths(),
-            TerminalArgs::default(),
-            opts.clone(),
-        )
-    })
-    .unwrap();
+    let (_root, paths) = own_paths();
+    let host =
+        local_entry_test::capture_host(|| entry(paths, TerminalArgs::default(), opts.clone()))
+            .unwrap();
     open(switch_app(opts), host, session::Endpoint::Local)
 }
 

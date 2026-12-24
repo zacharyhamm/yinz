@@ -116,12 +116,14 @@ fn main() {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         #[cfg(feature = "native-terminal")]
         let native = Some(yinz_client::update::resume::NativeCallbacks {
-            reopen: Box::new(yinz_native_terminal::reopen_native),
+            reopen: Box::new(|paths, claim| {
+                yinz_native_terminal::reopen_native(paths, claim, native_remote::remote_hooks())
+            }),
             admit: Box::new(|paths, input| {
                 yinz_native_terminal::admit_native_input_with(
                     paths,
                     input,
-                    native_remote::successor_hooks(),
+                    native_remote::remote_hooks(),
                 )
             }),
         });

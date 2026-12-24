@@ -364,13 +364,13 @@ fn every_native_route_connects_with_the_captured_transport() {
             reattach("demo", &AtomicBool::new(false), deadline()).map(drop)
         }),
         ("successor", |paths, _, settings| {
-            let reattach = (successor_hooks().reattach)(paths, "box".into(), settings);
+            let reattach = (remote_hooks().reattach)(paths, "box".into(), settings);
             reattach("demo", &AtomicBool::new(false), deadline()).map(drop)
         }),
         ("picker", |paths, _, settings| {
             let target = RemoteTarget::Attach("demo".into());
             let cancelled = AtomicBool::new(false);
-            (successor_hooks().prepare)(paths, "box", target, &settings, deadline(), &cancelled)
+            (remote_hooks().prepare)(paths, "box", target, &settings, deadline(), &cancelled)
                 .map(drop)
         }),
     ];
@@ -440,6 +440,48 @@ echo $kind >> '{}/calls'
         assert_eq!(error.contains("find this Yinz"), quic, "{error}");
         assert_eq!(calls().is_empty(), quic);
     }
+}
+
+/// The windows' hook asks the host for the session as it is. A host that does not have it answers
+/// with an error, and is never asked to create it.
+#[test]
+fn remote_hooks_attach_without_creating() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let paths = yinz_runtime::RuntimePaths::resolve(&yinz_runtime::paths::PathInputs::for_root(
+        &root.join("r"),
+    ))
+    .unwrap();
+    yinz_test_support::write_warm_script(
+        &root.join("ssh"),
+        &format!(
+            "echo \"$*\" >> '{}/calls'\necho 'Error: Session \"demo\" was not found' >&2\nexit 1",
+            root.display()
+        ),
+    );
+    let settings = RemoteSettings {
+        env: yinz_types::envs::EnvironmentVariables::from_data(
+            [("PATH".into(), root.to_str().unwrap().into())].into(),
+        ),
+        ..Default::default()
+    };
+    let reattach = (remote_hooks().reattach)(&paths, "box".into(), settings);
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    let error = reattach("demo", &AtomicBool::new(false), deadline).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Session \"demo\" was not found"),
+        "{error:#}"
+    );
+    let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(
+        calls.contains("'remote-session'") && calls.trim_end().ends_with("'--' 'demo'"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("--create") && !calls.contains("--new"),
+        "{calls}"
+    );
 }
 
 /// The replacement completes bootstrap and loses the probe reply through its new forward.
