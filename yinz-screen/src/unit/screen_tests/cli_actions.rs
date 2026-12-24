@@ -1327,6 +1327,44 @@ pub fn send_cli_toggle_active_tab_sync_action() {
     assert_snapshot!(format!("{:?}", received_write_instructions));
 }
 
+/// Blocks until the screen has reported the active pane of its startup to the pty thread.
+///
+/// The screen thread sends these reports, but `route_action` sends the request for a new terminal
+/// from the test's own thread. Nothing orders the two, so a test that snapshots the whole pty log
+/// must wait for the reports before it sends its action.
+///
+/// Applying the layout asks for two render passes, and each reports the active pane. The mock
+/// background jobs thread answers every request with one pass, so the count is fixed.
+fn wait_for_startup_active_pane_reports(received_pty_instructions: &Watched<Vec<PtyInstruction>>) {
+    received_pty_instructions.wait_until_described(
+        "both startup render passes to report the active pane",
+        yinz_test_support::default_timeout(),
+        |instructions| {
+            let reports = instructions
+                .iter()
+                .filter(|instruction| matches!(instruction, PtyInstruction::UpdateActivePane(..)))
+                .count();
+            (reports >= 2).then_some(())
+        },
+        |instructions| format!("{instructions:?}"),
+    );
+}
+
+/// Blocks until the pty thread has been asked for the action's new terminal.
+fn wait_for_terminal_request(received_pty_instructions: &Watched<Vec<PtyInstruction>>) {
+    received_pty_instructions.wait_until_described(
+        "the action to ask for the new terminal",
+        yinz_test_support::default_timeout(),
+        |instructions| {
+            instructions
+                .iter()
+                .any(|instruction| matches!(instruction, PtyInstruction::SpawnTerminal(..)))
+                .then_some(())
+        },
+        |instructions| format!("{instructions:?}"),
+    );
+}
+
 #[test]
 pub fn send_cli_new_pane_action_with_default_parameters() {
     let size = Size {
@@ -1349,6 +1387,7 @@ pub fn send_cli_new_pane_action_with_default_parameters() {
         PtyInstruction::Exit,
         pty_receiver
     );
+    wait_for_startup_active_pane_reports(&received_pty_instructions);
     let cli_new_pane_action = CliAction::NewPane {
         remote_host: None,
 
@@ -1385,7 +1424,7 @@ pub fn send_cli_new_pane_action_with_default_parameters() {
         tab_id: None,
     };
     send_cli_action_to_server(&session_metadata, cli_new_pane_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for actions to be
+    wait_for_terminal_request(&received_pty_instructions);
     mock_screen.teardown(vec![pty_thread, screen_thread]);
     assert_snapshot!(format!("{:?}", *received_pty_instructions.lock()));
 }
@@ -1461,6 +1500,7 @@ pub fn send_cli_new_pane_action_with_split_direction() {
         PtyInstruction::Exit,
         pty_receiver
     );
+    wait_for_startup_active_pane_reports(&received_pty_instructions);
     let cli_new_pane_action = CliAction::NewPane {
         remote_host: None,
 
@@ -1497,7 +1537,7 @@ pub fn send_cli_new_pane_action_with_split_direction() {
         tab_id: None,
     };
     send_cli_action_to_server(&session_metadata, cli_new_pane_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for actions to be
+    wait_for_terminal_request(&received_pty_instructions);
     mock_screen.teardown(vec![pty_thread, screen_thread]);
     assert_snapshot!(format!("{:?}", *received_pty_instructions.lock()));
 }
@@ -1594,20 +1634,7 @@ pub fn send_cli_new_pane_action_with_floating_pane_and_coordinates() {
         PtyInstruction::Exit,
         pty_receiver
     );
-    // Applying the layout asks for two render passes, and each reports the active pane. The mock
-    // background jobs thread answers every request with one pass, so the count is fixed.
-    received_pty_instructions.wait_until_described(
-        "both startup render passes to report the active pane",
-        yinz_test_support::default_timeout(),
-        |instructions| {
-            let reports = instructions
-                .iter()
-                .filter(|instruction| matches!(instruction, PtyInstruction::UpdateActivePane(..)))
-                .count();
-            (reports >= 2).then_some(())
-        },
-        |instructions| format!("{instructions:?}"),
-    );
+    wait_for_startup_active_pane_reports(&received_pty_instructions);
     let cli_new_pane_action = CliAction::NewPane {
         remote_host: None,
 
@@ -1644,17 +1671,7 @@ pub fn send_cli_new_pane_action_with_floating_pane_and_coordinates() {
         tab_id: None,
     };
     send_cli_action_to_server(&session_metadata, cli_new_pane_action, client_id);
-    received_pty_instructions.wait_until_described(
-        "the action to ask for the new terminal",
-        yinz_test_support::default_timeout(),
-        |instructions| {
-            instructions
-                .iter()
-                .any(|instruction| matches!(instruction, PtyInstruction::SpawnTerminal(..)))
-                .then_some(())
-        },
-        |instructions| format!("{instructions:?}"),
-    );
+    wait_for_terminal_request(&received_pty_instructions);
     mock_screen.teardown(vec![pty_thread, screen_thread]);
     assert_snapshot!(format!("{:?}", *received_pty_instructions.lock()));
 }
@@ -1681,6 +1698,7 @@ pub fn send_cli_edit_action_with_default_parameters() {
         PtyInstruction::Exit,
         pty_receiver
     );
+    wait_for_startup_active_pane_reports(&received_pty_instructions);
     let cli_edit_action = CliAction::Edit {
         file: PathBuf::from("/file/to/edit"),
         direction: None,
@@ -1702,7 +1720,7 @@ pub fn send_cli_edit_action_with_default_parameters() {
         tab_id: None,
     };
     send_cli_action_to_server(&session_metadata, cli_edit_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for actions to be
+    wait_for_terminal_request(&received_pty_instructions);
     mock_screen.teardown(vec![pty_thread, screen_thread]);
     assert_snapshot!(format!("{:?}", *received_pty_instructions.lock()));
 }
@@ -1729,6 +1747,7 @@ pub fn send_cli_edit_action_with_line_number() {
         PtyInstruction::Exit,
         pty_receiver
     );
+    wait_for_startup_active_pane_reports(&received_pty_instructions);
     let cli_edit_action = CliAction::Edit {
         file: PathBuf::from("/file/to/edit"),
         direction: None,
@@ -1750,7 +1769,7 @@ pub fn send_cli_edit_action_with_line_number() {
         tab_id: None,
     };
     send_cli_action_to_server(&session_metadata, cli_edit_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for actions to be
+    wait_for_terminal_request(&received_pty_instructions);
     mock_screen.teardown(vec![pty_thread, screen_thread]);
     assert_snapshot!(format!("{:?}", *received_pty_instructions.lock()));
 }
@@ -1777,6 +1796,7 @@ pub fn send_cli_edit_action_with_split_direction() {
         PtyInstruction::Exit,
         pty_receiver
     );
+    wait_for_startup_active_pane_reports(&received_pty_instructions);
     let cli_edit_action = CliAction::Edit {
         file: PathBuf::from("/file/to/edit"),
         direction: Some(Direction::Down),
@@ -1798,7 +1818,7 @@ pub fn send_cli_edit_action_with_split_direction() {
         tab_id: None,
     };
     send_cli_action_to_server(&session_metadata, cli_edit_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for actions to be
+    wait_for_terminal_request(&received_pty_instructions);
     mock_screen.teardown(vec![pty_thread, screen_thread]);
     assert_snapshot!(format!("{:?}", *received_pty_instructions.lock()));
 }
