@@ -39,6 +39,8 @@ remembered hosts over SSH, instead of attaching directly to the only local sessi
 
 To undo this, remove the host from `remote-hosts.json` in Yinz's cache directory. The file is a
 JSON list of strings, one for each host. Remove one entry, or the whole file to forget every host.
+Keep the file valid JSON, for example without a comma after the last entry, because otherwise Yinz
+lists no remembered host and saves none until the file is corrected or deleted.
 The directory is usually `~/.cache/yinz` on Linux and
 `~/Library/Caches/org.Yinz-Contributors.Yinz` on macOS, and `yinz setup --check` prints it as
 `CACHE DIR`. Attaching to the host again adds it again.

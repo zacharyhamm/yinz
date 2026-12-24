@@ -764,6 +764,9 @@ fn over_ssh_tab_bar_mark_shortens_a_long_session_name_in_its_columns() {
     let notebooks = ("workstation", "notebooks", "SSH (note…) ");
     // The ellipsis leaves a column that is too narrow for the next character.
     let wide = ("mbp", "開発機の作業場", "SSH (開発機の…)  ");
+    // The heart is wider as text than in the grid, and the shortened name leaves it out. The layout
+    // still has to measure the label like the whole name.
+    let heart = ("mbp", "dashboard-❤\u{fe0f}", "SSH (dashbo…) ");
     // The shortest name that is still shown, and the longest that is not.
     let seven = ("workstation", "gardens", "SSH (ga…) ");
     let six = ("workstation", "garden", "SSH      ");
@@ -774,6 +777,7 @@ fn over_ssh_tab_bar_mark_shortens_a_long_session_name_in_its_columns() {
         (notebooks, Notch::Centered(3), 3),
         (notebooks, Notch::Tall(2), 2),
         (wide, Notch::None, 1),
+        (heart, Notch::None, 1),
         (seven, Notch::None, 1),
     ] {
         let (hostname, name, short) = bar;

@@ -811,7 +811,7 @@ keybinds {
 }
 ```
 
-The command fails and says why if no client is attached or a plugin permission request is open.
+The command fails and says why if no client is attached.
 A click on the host name in the tab bar or the compact bar runs the action too, for the client that
 clicked.
 
