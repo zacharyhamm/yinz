@@ -154,6 +154,25 @@ fn resizing_to_the_same_size_does_not_move_the_screen() {
 }
 
 #[test]
+fn resizing_to_the_same_size_does_not_move_the_rest_of_a_wrapped_line() {
+    // The top row is the end of a line of 50 characters, and a menu below the prompt was erased.
+    let line = "0123456789".repeat(5);
+    let menu = "\r\n1\r\n2\r\n3\r\n4\r\n5\x1b[4A\r\x1b[J\x1b[A\x1b[4C";
+    let content = format!("{line}\r\nx\r\n$ ls{menu}");
+    let mut grid = create_grid_with_size_and_raw(8, 20, content.as_bytes());
+    let before = (viewport_texts(&grid), scrollback_texts(&grid));
+    assert_eq!(before.0[..3], ["0123456789", "x", "$ ls"]);
+    let cursor = (grid.cursor.y, grid.cursor.x);
+    for round in 0..3 {
+        grid.force_change_size(8, 20);
+        feed_bytes(&mut grid, b"\x1b[?1049hvi\x1b[?1049l");
+        let after = (viewport_texts(&grid), scrollback_texts(&grid));
+        assert_eq!(after, before, "round {round}");
+        assert_eq!((grid.cursor.y, grid.cursor.x), cursor, "round {round}");
+    }
+}
+
+#[test]
 fn a_shorter_pane_keeps_rows_that_show_something() {
     for (what, below) in [
         ("a background", "\x1b[8;1H\x1b[44m\x1b[K\x1b[0m"),

@@ -1820,16 +1820,11 @@ impl Grid {
         }
         scrolled
     }
+    /// [`Self::change_size`] for a viewport that may not fit the size the grid has already, such
+    /// as the one that a full-screen program hid while the pane was resized. It wraps the text
+    /// again even if the width stays the same.
     pub fn force_change_size(&mut self, new_rows: usize, new_columns: usize) {
-        // this is an ugly hack - it's here because sometimes we need to change_size to the
-        // existing size (eg. when resizing an alternative_grid to the current height/width) and
-        // the change_size method is a no-op in that case. Should be fixed by making the
-        // change_size method atomic
-        if new_columns == self.width {
-            // Another width is enough to wrap every row again and to fit them to the height.
-            self.change_size(new_rows, new_columns + 1);
-        }
-        self.change_size(new_rows, new_columns);
+        self.resize(new_rows, new_columns, true);
     }
     /// Empty image grids with this grid's cells, for another screen or a fresh start.
     fn new_image_grids(&self) -> (SixelGrid, KittyGrid) {
@@ -1898,6 +1893,9 @@ impl Grid {
     /// there are none it pulls rows back from the scrollback, but not from above a screen that
     /// the program cleared.
     pub fn change_size(&mut self, new_rows: usize, new_columns: usize) {
+        self.resize(new_rows, new_columns, false);
+    }
+    fn resize(&mut self, new_rows: usize, new_columns: usize, wrap_again: bool) {
         // Do nothing if this pane hasn't been given a proper size yet
         if new_columns == 0 || new_rows == 0 {
             return;
@@ -1920,7 +1918,7 @@ impl Grid {
         // change.
         self.kitty_ensure_anchors();
         let unused_rows = self.unused_rows_at_bottom();
-        let cursors = if new_columns != self.width {
+        let cursors = if new_columns != self.width || wrap_again {
             self.horizontal_tabstops = create_horizontal_tabstops(new_columns);
             // Erasing scrollback can leave the viewport starting in a wrapped line. Its
             // visible remainder is now a new line, including for cursor bookkeeping.
@@ -1941,12 +1939,14 @@ impl Grid {
                 .as_ref()
                 .map(|cursor| self.cursor_index_in_canonical_line(cursor));
             let mut viewport_canonical_lines = vec![];
+            let mut cells_from_above = 0;
             for mut row in self.viewport.drain(..) {
                 if row.is_canonical {
                     viewport_canonical_lines.push(row);
                 } else if let Some(last_line) = viewport_canonical_lines.last_mut() {
                     last_line.append(&mut row);
                 } else if let Some(mut first_line_above) = self.lines_above.pop_back() {
+                    cells_from_above = first_line_above.columns.len();
                     first_line_above.append(&mut row);
                     viewport_canonical_lines.push(first_line_above);
                 }
@@ -1977,12 +1977,26 @@ impl Grid {
             }
 
             let mut new_viewport_rows = vec![];
+            let mut rows_from_above = 0;
             for mut canonical_line in viewport_canonical_lines {
                 let mut canonical_line_parts = canonical_line.split_to_rows_of_length(new_columns);
                 // If a character is wider than the grid, split_to_rows_of_length returns an empty
                 // vec — skip the line, matching the old `break` behavior
                 if canonical_line_parts.is_empty() {
                     continue;
+                }
+                if cells_from_above > 0 {
+                    // The viewport began in this line, the first one.
+                    let mut cells = 0;
+                    rows_from_above = canonical_line_parts[1..]
+                        .iter()
+                        .zip(&canonical_line_parts)
+                        .take_while(|(_, part)| {
+                            cells += part.columns.len();
+                            cells <= cells_from_above
+                        })
+                        .count();
+                    cells_from_above = 0;
                 }
                 new_viewport_rows.append(&mut canonical_line_parts);
             }
@@ -2026,6 +2040,21 @@ impl Grid {
                 },
                 _ => None,
             };
+            if rows_from_above > 0 {
+                // The part of the first line that was above the viewport goes back there.
+                let rows = self.viewport.drain(..rows_from_above).collect();
+                bounded_push(
+                    &mut self.lines_above,
+                    &mut self.sixel_grid,
+                    &mut self.kitty.grid,
+                    Row::from_rows(rows),
+                    new_columns,
+                );
+            }
+            new_cursor_y = new_cursor_y.saturating_sub(rows_from_above);
+            if let Some(y) = saved_cursor_y_coordinates.as_mut() {
+                *y = y.saturating_sub(rows_from_above);
+            }
             Some((
                 new_cursor_y,
                 saved_cursor_y_coordinates,
@@ -2077,7 +2106,10 @@ impl Grid {
                             at_bottom,
                         );
                     }
-                    let rows_pulled = self.viewport.len() - current_viewport_row_count;
+                    let rows_pulled = self
+                        .viewport
+                        .len()
+                        .saturating_sub(current_viewport_row_count);
                     if at_bottom && !self.lines_above.is_empty() {
                         // Scrolling needs a full viewport.
                         while self.viewport.len() < new_rows {
