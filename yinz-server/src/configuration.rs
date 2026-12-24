@@ -2944,14 +2944,19 @@ fn keybinds_by_slot(
         .collect()
 }
 
-/// The plugin wire drops some native-only action metadata, so actions that differ only there
-/// are the same binding to a plugin.
+/// The plugin wire drops some native-only action metadata and what JSON cannot carry, so actions
+/// that differ only there are the same binding to a plugin.
 fn same_actions(ours: &[Action], theirs: &[Action]) -> bool {
+    let wire = |action: &Action| serde_json::to_value(action.for_plugin_event());
     ours == theirs
-        || match (serde_json::to_value(ours), serde_json::to_value(theirs)) {
-            (Ok(ours), Ok(theirs)) => ours == theirs,
-            _ => false,
-        }
+        || (ours.len() == theirs.len()
+            && ours
+                .iter()
+                .zip(theirs)
+                .all(|(ours, theirs)| match (wire(ours), wire(theirs)) {
+                    (Ok(ours), Ok(theirs)) => ours == theirs,
+                    _ => false,
+                }))
 }
 
 struct GuardedSave {

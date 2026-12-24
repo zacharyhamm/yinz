@@ -1425,6 +1425,14 @@ A later `ModeUpdate` carries the answer. A client that draws natively reports
 `true`. A terminal client reports `false` while `support_kitty_keyboard_protocol`
 is `false`, whatever its terminal supports.
 
+The actions in `ModeUpdate`, `InitialKeybinds`, `UserAction` and `ActionComplete`
+omit what JSON cannot carry. `swap_tiled_layouts` or `swap_floating_layouts` of a
+`NewTab` or `OverrideLayout` is null when any of its layouts depends on a pane
+count. The action that Yinz runs keeps them. An action that still has no JSON
+form, such as one with a path that is not UTF-8, arrives as `"NoOp"`, and its key
+stays bound. `yinz plugins keys` names that action. `RebindKeysGuarded` accepts
+the received form as `expected`.
+
 In a `RunCommand`, `require_cwd: true` makes the launch fail when `cwd` is not an
 available directory. Without it, the command starts in the directory inherited from
 the session. It applies to one launch, and saved layouts drop it.

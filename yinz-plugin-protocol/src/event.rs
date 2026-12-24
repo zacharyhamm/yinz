@@ -1,12 +1,13 @@
 //! Bare plugin events, including the host's compact byte and pane ID projections.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use yinz_types::{
     compact_bytes::MAX_BYTES,
-    data::{Event, PaneContents, PaneId},
+    data::{Event, ModeInfo, PaneContents, PaneId},
+    input::actions::Action,
 };
 
 use crate::{
@@ -79,9 +80,37 @@ fn encode(event: &Event) -> Result<Value> {
                 .map(|panes| json!({"PaneRenderReport": panes}))
                 .context("projecting pane render report");
         },
-        _ => return serde_json::to_value(event).context("projecting event"),
+        _ => {
+            return serde_json::to_value(event)
+                .or_else(|error| match project_actions(event) {
+                    Some(event) => serde_json::to_value(event),
+                    None => Err(error),
+                })
+                .context("projecting event")
+        },
     };
     insert(scaffold, EVENT_SLOTS, buffers, false)
+}
+
+/// The event with its actions in the form that JSON can carry. One key binding must not cost
+/// its plugin every other binding.
+fn project_actions(event: &Event) -> Option<Event> {
+    let mut event = event.clone();
+    let project = |action: &mut Action| {
+        if let Cow::Owned(projected) = action.for_plugin_event() {
+            *action = projected;
+        }
+    };
+    match &mut event {
+        Event::UserAction(action, ..) | Event::ActionComplete(action, ..) => project(action),
+        Event::InitialKeybinds(keybinds) | Event::ModeUpdate(ModeInfo { keybinds, .. }) => keybinds
+            .iter_mut()
+            .flat_map(|(_, bindings)| bindings)
+            .flat_map(|(_, actions)| actions)
+            .for_each(project),
+        _ => return None,
+    }
+    Some(event)
 }
 
 /// Decode an owned bare event with compact markers or legacy arrays in typed fields.

@@ -3,8 +3,8 @@ use crate::internal_ids::SessionName;
 
 pub use super::command::{OpenFilePayload, RunCommandAction};
 use super::layout::{
-    FloatingPaneLayout, RunPluginOrAlias, SwapFloatingLayout, SwapTiledLayout, TabLayoutInfo,
-    TiledPaneLayout,
+    FloatingPaneLayout, LayoutConstraint, RunPluginOrAlias, SwapFloatingLayout, SwapTiledLayout,
+    TabLayoutInfo, TiledPaneLayout,
 };
 use crate::data::InputMode;
 use crate::data::{
@@ -22,6 +22,7 @@ use crate::{
     geometry::{Direction, Resize},
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use std::path::PathBuf;
@@ -943,6 +944,54 @@ impl Action {
             (Action::LaunchPlugin { .. }, Action::LaunchPlugin { .. }) => true,
             (Action::OverrideLayout { .. }, Action::OverrideLayout { .. }) => true,
             _ => self == other_action,
+        }
+    }
+
+    /// The action as plugin events carry it. JSON object keys cannot name a pane count, so each
+    /// set of swap layouts that depends on one is left out. An action that JSON still refuses,
+    /// such as one with a path that is not UTF-8, becomes [`Action::NoOp`], so that it cannot
+    /// stop the event that carries it. Never run the result in place of the action.
+    pub fn for_plugin_event(&self) -> Cow<'_, Action> {
+        let encodes = |action: &Action| serde_json::to_writer(std::io::sink(), action).is_ok();
+        if encodes(self) {
+            return Cow::Borrowed(self);
+        }
+        let mut action = self.clone();
+        action.drop_pane_count_swaps();
+        Cow::Owned(if encodes(&action) {
+            action
+        } else {
+            Action::NoOp
+        })
+    }
+
+    fn drop_pane_count_swaps(&mut self) {
+        type Swap<T> = (BTreeMap<LayoutConstraint, T>, Option<String>);
+        fn drop_from<T>(swaps: &mut Option<Vec<Swap<T>>>) {
+            swaps.take_if(|swaps| {
+                swaps
+                    .iter()
+                    .flat_map(|(layouts, _)| layouts.keys())
+                    .any(|constraint| *constraint != LayoutConstraint::NoConstraint)
+            });
+        }
+        match self {
+            Action::SkipConfirm { action } => action.drop_pane_count_swaps(),
+            Action::NewTab {
+                swap_tiled_layouts,
+                swap_floating_layouts,
+                ..
+            } => {
+                drop_from(swap_tiled_layouts);
+                drop_from(swap_floating_layouts);
+            },
+            Action::OverrideLayout { tabs, .. } => {
+                for tab in tabs {
+                    drop_from(&mut tab.swap_tiled_layouts);
+                    drop_from(&mut tab.swap_floating_layouts);
+                }
+            },
+            _ => {},
         }
     }
 

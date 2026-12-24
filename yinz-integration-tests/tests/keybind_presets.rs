@@ -168,3 +168,24 @@ fn switching_keybind_presets_updates_the_status_bar_without_a_new_tab() {
     drop(peer);
     yinz.quit();
 }
+
+/// The bars receive every binding. A tab binding that names a layout, or anything that loads the
+/// default one, also holds swap layouts whose pane counts have no JSON form.
+#[test]
+fn bindings_that_load_a_layout_leave_the_bars_working() {
+    let yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(
+            r#"keybinds { normal {
+                bind "Alt o" { NewTab { name "bound-tab"; }; }
+                bind "Alt u" { OverrideLayout { layout "compact"; }; }
+            }; }"#,
+        )
+        .start_with_plugin_server("printf '$ '; exec cat");
+    yinz.wait_until("the shell's prompt", |grid| grid.contains("$ "));
+    wait_for_default_status_bar(&yinz);
+    yinz.send_stdin(b"\x1bo");
+    let grid = yinz.wait_until("both bars show the bound tab", |grid| {
+        grid.contains("bound-tab") && grid.contains("PANE") && grid.contains("Ctrl +")
+    });
+    assert!(!grid.contains("ERROR IN PLUGIN"), "{grid:?}");
+}

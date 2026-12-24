@@ -8963,6 +8963,92 @@ plugin_runners { sibling "R"; }"#,
     }
 
     #[test]
+    fn guarded_rebind_accepts_received_bindings_whose_swap_layouts_were_left_out() {
+        // `name` loads the default layout, whose swap layouts depend on the pane count.
+        let named = Config::from_kdl(
+            r#"keybinds { normal { bind "Ctrl Alt o" { NewTab { name "x"; }; }; bind "Ctrl Alt u" { OverrideLayout { layout "compact"; }; }; }; }"#,
+            None,
+        )
+        .unwrap()
+        .keybinds;
+        let f = Fixture::new(&[CLIENT]);
+        let bind = |chord| {
+            let slot = (InputMode::Normal, key(chord));
+            let actions = bound(&named, InputMode::Normal, chord).unwrap();
+            assert!(serde_json::to_value(&actions).is_err(), "{actions:?}");
+            (slot.0, slot.1, actions)
+        };
+        f.rebind(
+            CLIENT,
+            vec![bind("Ctrl Alt o"), bind("Ctrl Alt u")],
+            vec![],
+            false,
+        )
+        .unwrap();
+        f.drain();
+
+        // The form that `encode_event` gives them.
+        let received = || {
+            let mut expected = f.expected(CLIENT);
+            let bindings = expected.keybinds.iter_mut().flat_map(|(_, keys)| keys);
+            for action in bindings.flat_map(|(_, actions)| actions) {
+                match action {
+                    Action::NewTab {
+                        swap_tiled_layouts,
+                        swap_floating_layouts,
+                        ..
+                    } => (*swap_tiled_layouts, *swap_floating_layouts) = (None, None),
+                    Action::OverrideLayout { tabs, .. } => {
+                        for tab in tabs {
+                            (tab.swap_tiled_layouts, tab.swap_floating_layouts) = (None, None);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            let wire = serde_json::to_value(expected).unwrap();
+            serde_json::from_value::<yinz_types::data::ExpectedBindings>(wire).unwrap()
+        };
+        let before = f.untouched();
+        // A change that the plugin did see is still a conflict.
+        for field in 0..3 {
+            let mut stale = received();
+            let mut bindings = stale.keybinds.iter_mut().flat_map(|(_, keys)| keys);
+            let (_, actions) = bindings
+                .find(|(chord, _)| *chord == key("Ctrl Alt o"))
+                .unwrap();
+            let Action::NewTab {
+                tab_name,
+                cwd,
+                tiled_layout,
+                ..
+            } = &mut actions[0]
+            else {
+                panic!("{actions:?}")
+            };
+            match field {
+                0 => *tab_name = Some("y".into()),
+                1 => *cwd = Some("/elsewhere".into()),
+                _ => *tiled_layout = None,
+            }
+            assert_conflict(f.guarded(CLIENT, quit_edit(), false, stale), "bindings");
+            assert_eq!(f.untouched(), before);
+        }
+        assert_eq!(
+            f.guarded(CLIENT, quit_edit(), false, received()),
+            RebindOutcome::Applied
+        );
+        // The bindings that run keep their swap layouts.
+        let live = f.client_config(CLIENT).keybinds;
+        for chord in ["Ctrl Alt o", "Ctrl Alt u"] {
+            assert_eq!(
+                bound(&live, InputMode::Normal, chord),
+                bound(&named, InputMode::Normal, chord)
+            );
+        }
+    }
+
+    #[test]
     fn guarded_rebind_refuses_a_masked_slot() {
         // A plugin default: refills a cleared key, and is hidden by the client's own binding.
         let f = Fixture::new(&[CLIENT]);

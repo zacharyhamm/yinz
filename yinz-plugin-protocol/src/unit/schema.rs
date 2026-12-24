@@ -1,6 +1,6 @@
 use crate::{
     command_validation_tests as fixtures, decode_event, encode_event,
-    event_tests::{changed, direct_event, DIRECT},
+    event_tests::{action_events, changed, direct_event, projected_actions, DIRECT},
     schema, v1,
 };
 use jsonschema::{Draft, JSONSchema};
@@ -799,6 +799,15 @@ fn plugin_schema_event_keys_and_actions() {
             for bad in [json!({MARKER:"AA=="}), json!([256]), json!([-1])] {
                 event(&replace(&wire, &path, bad), false);
             }
+        }
+    }
+}
+
+#[test]
+fn actions_without_their_swap_layouts_match_the_schema() {
+    for (action, _) in projected_actions() {
+        for value in action_events(&action) {
+            event(&encode_event(&value).unwrap(), true);
         }
     }
 }

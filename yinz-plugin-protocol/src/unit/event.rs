@@ -3,7 +3,13 @@ use serde_json::{json, Value};
 use yinz_types::{
     compact_bytes::{MARKER, MAX_BYTES},
     data::{ContextMenuContext, ContextMenuItem, Event, InputMode, ModeInfo, PaneContents, PaneId},
-    input::actions::Action,
+    input::{
+        actions::Action,
+        layout::{
+            FloatingPaneLayout, LayoutConstraint, SwapFloatingLayout, SwapTiledLayout,
+            TabLayoutInfo, TiledPaneLayout,
+        },
+    },
     internal_ids::{ClientId, ContextMenuItemId, ContextMenuRequestId, DataRowId, DataWatchId},
     plugin_data::{DataRows, DataValue},
 };
@@ -293,6 +299,168 @@ fn unit_tags_and_action_containers_retain_their_serde_forms() {
         assert_eq!(decode_event(wire.clone()).unwrap(), event);
         *wire.pointer_mut(path).unwrap() = marker(255, 1);
         assert!(decode_event(wire).is_err(), "{path}");
+    }
+}
+
+type Swaps = (
+    Option<Vec<SwapTiledLayout>>,
+    Option<Vec<SwapFloatingLayout>>,
+);
+
+/// Tiled and floating swap layouts, one entry for each constraint after an unconstrained one.
+fn swaps(constraints: &[LayoutConstraint]) -> Swaps {
+    let constraints = [&[LayoutConstraint::NoConstraint], constraints].concat();
+    let tiled = constraints.iter().map(|constraint| {
+        let layouts = [(constraint.clone(), TiledPaneLayout::default())];
+        (layouts.into(), Some("tiled".into()))
+    });
+    let floating = constraints.iter().map(|constraint| {
+        let layouts = [(constraint.clone(), vec![FloatingPaneLayout::default()])];
+        (layouts.into(), Some("floating".into()))
+    });
+    (Some(tiled.collect()), Some(floating.collect()))
+}
+
+fn new_tab((swap_tiled_layouts, swap_floating_layouts): Swaps) -> Action {
+    Action::NewTab {
+        layout_source: Some("compact".into()),
+        tiled_layout: Some(TiledPaneLayout {
+            name: Some("pane".into()),
+            ..Default::default()
+        }),
+        floating_layouts: vec![FloatingPaneLayout::default()],
+        swap_tiled_layouts,
+        swap_floating_layouts,
+        tab_name: Some("work".into()),
+        should_change_focus_to_new_tab: true,
+        cwd: Some("/tmp".into()),
+        initial_panes: None,
+        first_pane_unblock_condition: None,
+    }
+}
+
+fn override_layout(tabs: Vec<Swaps>) -> Action {
+    let tab = |(swap_tiled_layouts, swap_floating_layouts)| TabLayoutInfo {
+        tab_index: Default::default(),
+        tab_name: Some("work".into()),
+        tiled_layout: TiledPaneLayout::default(),
+        floating_layouts: vec![FloatingPaneLayout::default()],
+        swap_tiled_layouts,
+        swap_floating_layouts,
+    };
+    Action::OverrideLayout {
+        tabs: tabs.into_iter().map(tab).collect(),
+        retain_existing_terminal_panes: true,
+        retain_existing_plugin_panes: false,
+        apply_only_to_active_tab: true,
+    }
+}
+
+pub(super) fn confirmed(action: Action) -> Action {
+    Action::SkipConfirm {
+        action: Box::new(action),
+    }
+}
+
+/// Every event that carries actions. The bindings keep a neighbor on each side of `action`.
+pub(super) fn action_events(action: &Action) -> [Event; 4] {
+    let quit = |key: &str| (key.parse().unwrap(), vec![Action::Quit]);
+    let keybinds = vec![
+        (
+            InputMode::Normal,
+            vec![
+                quit("a"),
+                ("b".parse().unwrap(), vec![Action::Copy, action.clone()]),
+                quit("c"),
+            ],
+        ),
+        (InputMode::Tab, vec![quit("d")]),
+    ];
+    [
+        Event::UserAction(action.clone(), ClientId::new(2), None, None),
+        Event::ActionComplete(action.clone(), None, Default::default()),
+        Event::InitialKeybinds(keybinds.clone()),
+        Event::ModeUpdate(ModeInfo {
+            keybinds,
+            ..Default::default()
+        }),
+    ]
+}
+
+/// Actions that plain JSON cannot carry, each with the action that plugins receive.
+pub(super) fn projected_actions() -> Vec<(Action, Action)> {
+    use LayoutConstraint::{ExactPanes, MaxPanes, MinPanes};
+    let mut cases = vec![];
+    for constraint in [MaxPanes(5), MinPanes(0), ExactPanes(usize::MAX)] {
+        let counted = || swaps(std::slice::from_ref(&constraint));
+        let actions = [
+            (new_tab(counted()), new_tab((None, None))),
+            // Each set of swap layouts is kept or left out as a whole.
+            (
+                new_tab((counted().0, swaps(&[]).1)),
+                new_tab((None, swaps(&[]).1)),
+            ),
+            (
+                new_tab((swaps(&[]).0, counted().1)),
+                new_tab((swaps(&[]).0, None)),
+            ),
+            (
+                override_layout(vec![counted(), swaps(&[]), (None, None)]),
+                override_layout(vec![(None, None), swaps(&[]), (None, None)]),
+            ),
+        ];
+        for (action, expected) in actions {
+            cases.push((
+                confirmed(confirmed(action.clone())),
+                confirmed(confirmed(expected.clone())),
+            ));
+            cases.push((action, expected));
+        }
+    }
+    cases
+}
+
+#[test]
+fn actions_with_pane_count_swap_layouts_reach_plugins_without_them() {
+    for (action, expected) in projected_actions() {
+        for (event, expected) in action_events(&action).iter().zip(action_events(&expected)) {
+            let wire = encode_event(event).unwrap_or_else(|error| panic!("{error:#}: {event:?}"));
+            assert_eq!(wire, serde_json::to_value(&expected).unwrap());
+            assert_eq!(decode_event(wire).unwrap(), expected);
+        }
+    }
+    // Swap layouts that JSON can carry are not left out.
+    for action in [
+        new_tab(swaps(&[])),
+        confirmed(override_layout(vec![swaps(&[]), swaps(&[])])),
+    ] {
+        for event in action_events(&action) {
+            let wire = encode_event(&event).unwrap();
+            assert_eq!(wire, serde_json::to_value(&event).unwrap());
+            assert_eq!(decode_event(wire).unwrap(), event);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_action_that_json_refuses_reaches_plugins_as_no_op_beside_the_others() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut action = new_tab(swaps(&[LayoutConstraint::MaxPanes(5)]));
+    let Action::NewTab { cwd, .. } = &mut action else {
+        unreachable!()
+    };
+    *cwd = Some(std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec()).into());
+    for action in [action.clone(), confirmed(action)] {
+        for (event, expected) in action_events(&action)
+            .iter()
+            .zip(action_events(&Action::NoOp))
+        {
+            assert_eq!(
+                decode_event(encode_event(event).unwrap()).unwrap(),
+                expected
+            );
+        }
     }
 }
 
