@@ -60,13 +60,19 @@ pub(crate) fn recover_session(
     yinz_runtime::shared::ensure_secure_dir(paths.socket_dir())
         .context("restore session update socket directory")?;
     let data_dir = data_dir.unwrap_or(paths.data_dir());
-    let mut store = journal::Store::open_active(
-        &yinz_runtime::session_update::recorded_socket(
-            data_dir,
-            &paths.socket_dir().join(session),
-        )?,
-        data_dir,
-    )?;
+    let (socket, recorded) =
+        yinz_runtime::session_update::latest_update(data_dir, &paths.socket_dir().join(session))?
+            .context("this session has no recorded update to recover")?;
+    let recorded = recorded["operation"]
+        .as_str()
+        .context("update journal has no operation")?;
+    let mut store = journal::Store::open(&socket, data_dir, recorded)?;
+    anyhow::ensure!(
+        store.journal.operation == recorded,
+        "another session has started update {} under this session's earlier name; finish that \
+         update first, then try again",
+        store.journal.operation
+    );
     let operation = &store.journal.operation;
     let journal = match store.journal.phase {
         journal::Phase::Complete | journal::Phase::Failed => store.journal,
@@ -147,10 +153,7 @@ pub(crate) fn resume_client_update(
         .unwrap_or_else(|| paths.data_dir().to_path_buf());
     coordinator::resume_client(
         paths,
-        &yinz_runtime::session_update::recorded_socket(
-            &data_dir,
-            &paths.socket_dir().join(session),
-        )?,
+        &paths.socket_dir().join(session),
         &data_dir,
         yinz_types::data::ClientId::new(original),
         yinz_types::data::ClientId::new(current),

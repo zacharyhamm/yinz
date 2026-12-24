@@ -267,7 +267,8 @@ then is discarded, and the session says so. If the update process dies before th
 the session takes input again and names the recovery command.
 
 You can rename or quit the session and detach clients in the meantime. Recovery keeps
-using the name that the session had when the update started. If you quit the session,
+using the name that the session had when the update started. Once the terminals have
+moved, the new name works too. If you quit the session,
 the update ends and nothing is installed. A client with its own installation that
 detaches before the transfer keeps its old release, and the update continues without it.
 A client that no longer answers, for example because its machine is asleep, is detached

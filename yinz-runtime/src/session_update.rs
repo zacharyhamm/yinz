@@ -50,22 +50,66 @@ pub fn read_active(data_dir: &Path, socket: &Path) -> Result<Option<serde_json::
     read_journal(&data_dir.join("updates").join(operation)).map(Some)
 }
 
-/// The endpoint that keys the unfinished update of the session at `socket`. That is `socket`,
-/// unless the session took this name while its update was staged: the update keeps the name it
-/// started under.
+/// The endpoint that keys the unfinished update of the session at `socket`, or `socket` itself,
+/// which keys its next one.
 pub fn recorded_socket(data_dir: &Path, socket: &Path) -> Result<PathBuf> {
-    let unfinished = |journal: &serde_json::Value| {
-        !matches!(journal["phase"].as_str(), Some("Complete" | "Failed"))
-    };
-    let socket = canonical_socket(socket)?;
-    if read_active(data_dir, &socket)?.is_some_and(|journal| unfinished(&journal)) {
-        return Ok(socket);
+    match unfinished_update(data_dir, socket)? {
+        Some((started_as, _)) => Ok(started_as),
+        None => canonical_socket(socket),
     }
+}
+
+/// The unfinished update of the session at `socket`, with the endpoint that keys it. That is
+/// `socket`, unless the session took this name while its update was staged: the update keeps the
+/// name it started under.
+pub fn unfinished_update(
+    data_dir: &Path,
+    socket: &Path,
+) -> Result<Option<(PathBuf, serde_json::Value)>> {
+    let socket = canonical_socket(socket)?;
+    if let Some(journal) = read_active(data_dir, &socket)?.filter(|journal| !finished(journal)) {
+        return Ok(Some((socket, journal)));
+    }
+    Ok(updates_moved_to(data_dir, &socket)?
+        .into_iter()
+        .find(|(_, journal)| !finished(journal)))
+}
+
+/// The update to show or recover for the session at `socket`, with the endpoint that keys it:
+/// the unfinished one, or the last to finish. A new update must not be keyed by that endpoint,
+/// which another session can have taken since.
+pub fn latest_update(
+    data_dir: &Path,
+    socket: &Path,
+) -> Result<Option<(PathBuf, serde_json::Value)>> {
+    if let Some(unfinished) = unfinished_update(data_dir, socket)? {
+        return Ok(Some(unfinished));
+    }
+    let socket = canonical_socket(socket)?;
+    let mut updates = updates_moved_to(data_dir, &socket)?;
+    updates.extend(read_active(data_dir, &socket)?.map(|journal| (socket, journal)));
+    Ok(updates.into_iter().max_by_key(|(_, journal)| {
+        let path = data_dir
+            .join("updates")
+            .join(journal["operation"].as_str()?)
+            .join("journal.json");
+        std::fs::metadata(path).ok()?.modified().ok()
+    }))
+}
+
+fn finished(journal: &serde_json::Value) -> bool {
+    matches!(journal["phase"].as_str(), Some("Complete" | "Failed"))
+}
+
+/// Every recorded update whose session was last known at `socket`, with the endpoint that it
+/// started at.
+fn updates_moved_to(data_dir: &Path, socket: &Path) -> Result<Vec<(PathBuf, serde_json::Value)>> {
     let entries = match std::fs::read_dir(data_dir.join("updates")) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(socket),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).context("read recorded updates"),
     };
+    let mut updates = Vec::new();
     for entry in entries {
         // Another session's journal that cannot be read must not hide this session's own.
         let Ok(journal) = read_journal(&entry.context("read recorded update")?.path()) else {
@@ -73,13 +117,12 @@ pub fn recorded_socket(data_dir: &Path, socket: &Path) -> Result<PathBuf> {
         };
         if let Some(started_as) = journal["source_socket"].as_str().map(PathBuf::from)
             && let Some(session) = journal["source"]["session"].as_str()
-            && unfinished(&journal)
             && started_as.with_file_name(session) == socket
         {
-            return Ok(started_as);
+            updates.push((started_as, journal));
         }
     }
-    Ok(socket)
+    Ok(updates)
 }
 
 pub fn read_journal(directory: &Path) -> Result<serde_json::Value> {

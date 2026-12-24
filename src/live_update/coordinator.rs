@@ -42,12 +42,12 @@ pub(super) fn resume_client(
     original: ClientId,
     current: ClientId,
 ) -> Result<()> {
-    let active = yinz_runtime::session_update::read_active(data_dir, socket)?
+    let (socket, active) = yinz_runtime::session_update::latest_update(data_dir, socket)?
         .context("this session has no recorded update to recover")?;
     let operation = active["operation"]
         .as_str()
         .context("update journal has no operation")?;
-    let mut store = Store::open(socket, data_dir, operation)?;
+    let mut store = Store::open(&socket, data_dir, operation)?;
     anyhow::ensure!(
         store.journal.operation == operation,
         "the active update changed; inspect its status before retrying"

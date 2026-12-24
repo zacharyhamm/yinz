@@ -266,6 +266,83 @@ fn named_recovery_retires_unidentified_discovery_without_contacting_the_socket_o
     assert_eq!(store.journal.phase, Phase::Discover);
 }
 
+/// Records an update that was started in the session `started_as`, which was called `session` when
+/// it completed and whose client `original` restarted. `age` orders the updates.
+fn completed_update(
+    paths: &yinz_runtime::RuntimePaths,
+    started_as: &str,
+    session: &str,
+    original: u32,
+    age: u64,
+) -> String {
+    let operation = uuid::Uuid::new_v4().to_string();
+    let socket = paths.socket_dir().join(started_as);
+    let mut store = Store::open(&socket, paths.data_dir(), &operation).unwrap();
+    let original = yinz_types::data::ClientId::new(original);
+    let journal = &mut store.journal;
+    journal.source = Some(yinz_types::session_update::Inventory {
+        session: session.into(),
+        server_pid: std::process::id(),
+        server_instance: "source".into(),
+        executable: "/installed/yinz".into(),
+        running_version: "1.0.0".into(),
+        running_binary_sha256: None,
+        assets: Default::default(),
+        configuration: serde_json::json!(""),
+        themes: None,
+        clients: vec![],
+    });
+    journal.handoff_committed = true;
+    journal.restart_attempted = vec![original];
+    journal.restarted_clients = vec![original];
+    store.phase(Phase::Complete).unwrap();
+    std::fs::File::open(store.directory.join("journal.json"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
+        .unwrap();
+    operation
+}
+
+/// The window's notice gives the command with the session's current name, and the update is filed
+/// under the one it started with. Both name it, before and after it completes.
+#[test]
+fn finished_update_is_found_under_either_name_of_its_session() {
+    use yinz_runtime::{PathInputs, RuntimePaths};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap();
+    std::fs::create_dir_all(paths.socket_dir()).unwrap();
+    let resume = |session: &str, original| {
+        super::super::resume_client_update(&paths, session, None, original, 99)
+    };
+    let active = |session: &str| {
+        yinz_runtime::session_update::read_active(
+            paths.data_dir(),
+            &paths.socket_dir().join(session),
+        )
+        .unwrap()
+        .unwrap()["operation"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // An earlier session had the later name, and completed an update of its own.
+    completed_update(&paths, "renamed", "renamed", 6, 300);
+    completed_update(&paths, "started", "renamed", 7, 200);
+    resume("started", 7).unwrap();
+    resume("renamed", 7).unwrap();
+    super::super::recover_session(&paths, "renamed", None).unwrap();
+    let error = resume("renamed", 6).unwrap_err().to_string();
+    assert!(error.contains("no recorded replacement attempt"), "{error}");
+    let error = resume("other", 7).unwrap_err().to_string();
+    assert!(error.contains("no recorded update"), "{error}");
+
+    // A later session took the first name. The updates of both stay reachable.
+    let later = completed_update(&paths, "started", "started", 8, 100);
+    resume("renamed", 7).unwrap();
+    assert_eq!(active("started"), later);
+    resume("started", 8).unwrap();
+}
+
 #[test]
 fn old_journals_default_to_stable_and_reject_prerelease_starts() {
     use yinz_types::session_update::ReleaseChannel;

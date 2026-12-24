@@ -863,7 +863,7 @@ pub(crate) fn active_status(
         .map(Ok)
         .unwrap_or_else(|| session_paths(data).map(|paths| paths.data_dir().to_path_buf()))?;
     let socket = control_socket(&inventory.session, &data_dir, state, data)?;
-    let Some(active) = yinz_runtime::session_update::read_active(&data_dir, &socket)? else {
+    let Some((_, active)) = yinz_runtime::session_update::latest_update(&data_dir, &socket)? else {
         return Ok("No Yinz update has been started for this session".into());
     };
     let operation = active["operation"]

@@ -243,6 +243,7 @@ impl Store {
         Self::open_inner(socket, data_dir, Some(operation), None)
     }
 
+    #[cfg(test)]
     pub fn open_active(socket: &Path, data_dir: &Path) -> Result<Self> {
         Self::open_inner(socket, data_dir, None, None)
     }
@@ -408,7 +409,12 @@ impl Store {
             _lock: lock,
         };
         store.save()?;
-        atomic_json(&active_path, &actual_operation)?;
+        // Reopening a finished update must not hide the one that another session has since
+        // started under this name.
+        if !matches!(store.journal.phase, Phase::Complete | Phase::Failed) || !active_path.exists()
+        {
+            atomic_json(&active_path, &actual_operation)?;
+        }
         Ok(store)
     }
     pub fn save(&self) -> Result<()> {

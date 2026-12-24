@@ -829,6 +829,21 @@ fn native_window_is_replaced_in_a_session_renamed_while_its_update_is_staged() {
     let journal = scenario.journal();
     assert_eq!(journal.phase, crate::live_update::journal::Phase::Complete);
     assert!(journal.restarted_clients.contains(&scenario.native));
+    // The scripted successor never retires its record, so the window can still be recovered. Its
+    // notice names the session as it is called now.
+    let output = scenario
+        .fixture
+        .command()
+        .args(["update", "--resume-client"])
+        .arg(scenario.native.to_string())
+        .args(["--client", "999", "--session", "renamed"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("selected replacement client is no longer attached"),
+        "{output:?}"
+    );
     scenario.assert_healthy(0);
 }
 

@@ -3408,8 +3408,10 @@ pinned source predates native source updates. See
 
 The same command recovers a record that Complete kept (see above). Readiness then
 requires a resumed client other than the stale successor. Once a successor has retired
-the record, `--resume-client` reports success without a launch. After a session rename
-it is refused, because the recorded replacement no longer serves the session.
+the record, `--resume-client` reports success without a launch. A session that was renamed
+while its update was staged is found by its current name and by the one it started the
+update with. If it is renamed after the update, the command is refused, because the
+recorded replacement no longer serves the session.
 
 #### Real-process acceptance
 

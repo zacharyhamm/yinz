@@ -111,6 +111,53 @@ fn coordinator_exit_leaves_terminals_that_may_have_moved_to_recovery() {
     }
 }
 
+/// The update stays filed under the name that the session had when it started, also once it has
+/// ended and the session starts its next one under its own name.
+#[test]
+fn renamed_session_reports_its_finished_update() {
+    let root = tempfile::tempdir().unwrap();
+    let session = crate::session_shutdown_tests::empty_session();
+    let name = session.senders.session.current().to_string();
+    let data = Arc::new(RwLock::new(Some(session)));
+    let sockets = session_paths(&data).unwrap().socket_dir().to_path_buf();
+    std::fs::create_dir_all(&sockets).unwrap();
+    let started = sockets.join("started");
+    let mut state = SessionState::new();
+    state.update_startup_assets = Some(CliAssets {
+        data_dir: Some(root.path().to_path_buf()),
+        ..Default::default()
+    });
+    state.update_executable = Some("/installed/yinz".into());
+    let state = Arc::new(RwLock::new(state));
+    let status = || active_status(ClientId::new(1), &state, &data).unwrap();
+    assert!(status().contains("No Yinz update"), "{}", status());
+
+    let operation = uuid::Uuid::new_v4().to_string();
+    let directory = root.path().join("updates").join(&operation);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        yinz_runtime::session_update::record(root.path(), &started).unwrap(),
+        serde_json::to_vec(&operation).unwrap(),
+    )
+    .unwrap();
+    for phase in ["Transfer", "Complete", "Failed"] {
+        std::fs::write(
+            directory.join("journal.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "operation": operation, "phase": phase, "source_socket": started,
+                "source": {"session": name}, "release": {"tag_name": "v9.9.9"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            status().contains(&format!("Yinz update {operation}: {phase}")),
+            "{phase}: {}",
+            status()
+        );
+    }
+}
+
 #[test]
 fn renamed_session_keeps_the_update_it_started() {
     let root = tempfile::tempdir().unwrap();
