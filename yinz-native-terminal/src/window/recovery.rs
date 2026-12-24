@@ -12,11 +12,12 @@
 //! once the tunnel's helper exits or a write stalls.
 //!
 //! A switch to a session on an SSH host opens the same way, as a [`RemoteOpening`], but beside
-//! the session on screen, which keeps its input and its frames. Its owner is a [`StagedRemote`],
-//! which releases it off the window thread wherever the switch ends. Such a switch is not a
-//! recovery: it is tried once, and its failure leaves the window where it was. If the session on
-//! screen is lost meanwhile, the switch is dropped, and the window says so once it has
-//! reconnected or ended.
+//! the session on screen, which keeps its input and its frames. A `SwitchSession` stages one on
+//! the window's own host, and a session request one on any host, see [`session_requests`]. Its
+//! owner is a [`StagedRemote`], which releases it off the window thread wherever the switch ends.
+//! Such a switch is not a recovery: it is tried once, and its failure leaves the window where it
+//! was. If the session on screen is lost meanwhile, the switch is dropped, and the window says so
+//! once it has reconnected or ended.
 use super::*;
 use crate::remote::Reattach;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -524,23 +525,20 @@ impl PendingSwitch {
                 opening: started.opening,
             }),
             remote: None,
+            prepare: None,
         })
     }
 
-    /// Open the running session `name` on the SSH host `host` beside the session on screen, with
-    /// the SSH environment and transport this window's configuration has now. It only attaches:
+    /// Open the running session `name` on the SSH host `host`, the window's own or another one,
+    /// beside the session on screen, with the settings of [`App::settings_for`]. It only attaches:
     /// a session that has ended is an error, and nothing is created on the host. The whole
     /// switch, up to its first frame, gets as long as the terminal client gives a connection.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#1126 adds the request that stages an SSH switch")
-    )]
     pub(super) fn stage_remote(app: &App, id: u64, host: String, name: String) -> Result<Self> {
         let hooks = app
             .hooks
             .context("this window was opened without a way to reach SSH hosts")?;
         let deadline = Instant::now() + CONNECT_BUDGET;
-        let reattach = (hooks.reattach)(&app.paths, host.clone(), app.remote_settings());
+        let reattach = (hooks.reattach)(&app.paths, host.clone(), app.settings_for(&host));
         let session = name.clone();
         let prepare =
             move |cancelled: &AtomicBool, deadline| reattach(&session, cancelled, deadline);
@@ -551,9 +549,8 @@ impl PendingSwitch {
     /// Open the session `target` names on `host`, the window's own SSH host, beside the session on
     /// screen, at the tab and pane it asks for. As in the terminal client, the host creates or
     /// restores a session that is not running, and a switch without a name or with a layout or a
-    /// directory is refused. The SSH environment and transport are those the window connected
-    /// with, which its later reconnects and its restart record use too. The whole switch gets as
-    /// long as [`Self::stage_remote`] gives one.
+    /// directory is refused. The settings are those of [`App::settings_for`]. The whole switch gets
+    /// as long as [`Self::stage_remote`] gives one.
     pub(super) fn stage_on_host(
         app: &App,
         id: u64,
@@ -580,11 +577,7 @@ impl PendingSwitch {
             .hooks
             .context("this window was opened without a way to reach SSH hosts")?;
         let deadline = Instant::now() + CONNECT_BUDGET;
-        let settings = app
-            .remote_updates
-            .as_ref()
-            .and_then(|settings| settings.get().cloned())
-            .unwrap_or_else(|| app.remote_settings());
+        let settings = app.settings_for(&host);
         let paths = app.paths.clone();
         let alias = host.clone();
         let session = RemoteTarget::Create(name.clone());
@@ -622,6 +615,7 @@ impl PendingSwitch {
                 #[cfg(test)]
                 observer: app.recovery_observer.clone(),
             }),
+            prepare: None,
         }
     }
 
@@ -676,6 +670,16 @@ impl PendingSwitch {
     fn expired(&self) -> anyhow::Error {
         if let Some(error) = self.published_error() {
             return error;
+        }
+        if self
+            .prepare
+            .as_ref()
+            .is_some_and(session_requests::Preparation::ready)
+        {
+            return anyhow!(
+                "the switch to {} was ready, but was not committed in time",
+                self.label()
+            );
         }
         match &self.remote {
             Some(_) => anyhow!(
@@ -768,13 +772,27 @@ pub(super) fn definitive_native_fault(error: &anyhow::Error) -> bool {
             .is_some_and(|error| error.category == BootstrapCategory::Compatibility)
 }
 
-/// What a window that reconnected says about a switch the loss dropped.
+/// What a window that reconnected says about a switch the loss dropped, also about a prepared one
+/// that was ready but not committed.
 const SWITCH_LOST: &str =
     "The connection to the current session was lost while the switch was opening.";
 
 impl App {
-    /// The staged switch the user is waiting for. A recovery attempt and a failed restart's
-    /// reconnect are the window's own.
+    /// The SSH environment and transport for a new connection to `host`. For the window's own host
+    /// they are those the window connected with, which its later reconnects and its restart record
+    /// use too. For any other they are those its configuration has now.
+    fn settings_for(&self, host: &str) -> crate::RemoteSettings {
+        let own = matches!(&self.endpoint,
+            session::Endpoint::Forwarded(Some(current)) if current == host);
+        self.remote_updates
+            .as_ref()
+            .filter(|_| own)
+            .and_then(|settings| settings.get().cloned())
+            .unwrap_or_else(|| self.remote_settings())
+    }
+
+    /// The staged switch the user is waiting for, requested by the server or prepared for a
+    /// palette. A recovery attempt and a failed restart's reconnect are the window's own.
     fn requested_switch(&self) -> Option<&PendingSwitch> {
         self.pending_switch
             .as_ref()
@@ -1169,7 +1187,8 @@ impl App {
                 self.retry_attempt(number, &diagnostic, now);
             }
         } else {
-            self.show_switch_notice(&pending.label(), &pending.expired());
+            let error = pending.expired();
+            self.switch_failed(pending, &error);
         }
         true
     }
@@ -1219,12 +1238,25 @@ impl App {
             return;
         }
         match &pending.attempt {
-            None => self.show_switch_notice(&pending.label(), &error),
+            None => self.switch_failed(pending, &error),
             Some(attempt) => {
                 let number = attempt.number;
                 self.tear_down_switch(pending);
                 self.attempt_failed(number, error, now);
             },
+        }
+    }
+
+    /// Release a switch that failed or expired, and say why: a prepared one in the answer to its
+    /// next status request, any other in a notice.
+    fn switch_failed(&mut self, pending: PendingSwitch, error: &anyhow::Error) {
+        let label = pending.label();
+        match &pending.prepare {
+            Some(preparation) => {
+                log::error!("could not prepare a switch to {label}: {error:#}");
+                self.requests.preparation_failed(preparation, error);
+            },
+            None => self.show_switch_notice(&label, error),
         }
     }
 
@@ -1477,8 +1509,9 @@ impl App {
     /// The notice over an attached window whose tunnel has lost contact. A failed restart's
     /// reconnect, staged beside its source, has a notice of its own that Esc cannot dismiss. A
     /// plain switch gives way to this one until contact returns, because the window still types
-    /// into the silent session, but this notice says that one is opening. Before the first live
-    /// presentation this would hold back pane input, which waits for a draw without any notice.
+    /// into the silent session, but this notice says that one is opening. It says so for a prepared
+    /// switch too, which shows no notice of its own. Before the first live presentation this would
+    /// hold back pane input, which waits for a draw without any notice.
     pub(super) fn contact_overlay(&self, now: Instant) -> Option<ContactNotice> {
         let switching = self.requested_switch().is_some();
         let reconnecting = self.pending_switch.is_some() && !switching;

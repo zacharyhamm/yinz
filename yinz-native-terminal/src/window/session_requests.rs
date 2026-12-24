@@ -1,8 +1,18 @@
+//! What a session's palette asks of the window: an inventory of sessions, and the preparation of
+//! a switch to one of them.
+//!
 //! Inventory belongs to one reader incarnation. The only value shared with
 //! the UI is the bounded reply for that request. A retired coordinator never
 //! owns the IPC sender and its completion only releases scan capacity.
-use super::{ReaderWake, INVENTORY_WAKE};
-use anyhow::{Context, Result};
+//!
+//! A prepared switch is a [`PendingSwitch`] with a [`Preparation`]. It attaches to a running
+//! session, on this machine or over SSH, beside the one on screen, and holds the first frame
+//! until a commit, which #1127 adds. A cancel, a lost source, an error window, the end of the run
+//! and the switch's own deadline release it. The session on screen keeps its input, Esc
+//! included, and its frames, and learns of a failure only by asking for the status. Its loss takes
+//! the palette with it, so the window itself then reports the switch, as it does for any other.
+use super::{App, PendingSwitch, ReaderWake, SwitchFrame, INVENTORY_WAKE};
+use anyhow::{bail, ensure, Context, Result};
 use std::{
     io::{self, Write},
     sync::{
@@ -258,6 +268,22 @@ impl Scan {
     }
 }
 
+/// The request that a [`PendingSwitch`] is staged for, and the first frame it holds once ready.
+pub(super) struct Preparation {
+    id: String,
+    first: Option<Box<SwitchFrame>>,
+}
+
+impl Preparation {
+    pub(super) fn ready(&self) -> bool {
+        self.first.is_some()
+    }
+
+    pub(super) fn hold(&mut self, first: Box<SwitchFrame>) {
+        self.first = Some(first);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Requests {
     #[cfg(test)]
@@ -267,6 +293,8 @@ pub(super) struct Requests {
     pending: Option<Scan>,
     // Set only after the coordinator has dropped Discovery and joined its workers.
     retired: Option<Arc<AtomicBool>>,
+    /// The request whose preparation failed, and why, until it is cancelled or replaced.
+    failed: Option<(String, String)>,
 }
 
 impl Requests {
@@ -281,9 +309,30 @@ impl Requests {
     }
 
     pub(super) fn cancel(&mut self) {
+        self.cancel_search();
+        self.failed = None;
+    }
+
+    fn cancel_search(&mut self) {
         self.shutdown.cancel();
         self.pending = None;
         self.current = None;
+    }
+
+    /// Retire the search or the failure that belongs to the request `id`.
+    fn cancel_request(&mut self, id: &str) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|(current, _)| current == id)
+        {
+            self.cancel_search();
+        }
+        self.failed.take_if(|(failed, _)| failed == id);
+    }
+
+    pub(super) fn preparation_failed(&mut self, preparation: &Preparation, error: &anyhow::Error) {
+        self.failed = Some((preparation.id.clone(), format!("{error:#}")));
     }
 
     pub(super) fn advance(&mut self, wake: &ReaderWake) {
@@ -328,66 +377,162 @@ impl Requests {
         }
     }
 
-    pub(super) fn dispatch(
+    fn inventory(
         &mut self,
-        request: ClientRequest,
+        id: String,
         source: &Source,
         paths: &Arc<RuntimePaths>,
         env: &Arc<EnvironmentVariables>,
         wake: &ReaderWake,
     ) -> Outcome {
-        match request {
-            ClientRequest::Inventory(id) => {
-                if let Some((current, slot)) = &self.current
-                    && *current == id
-                {
-                    let snapshot = lock(slot).clone();
-                    return snapshot.as_ref().clone();
-                }
-                self.cancel();
-                let cancelled = self
-                    .shutdown
-                    .generation()
-                    .map_err(|error| error.to_string())?;
-                let initial = source.initial.clone();
-                let snapshot = Arc::new(Mutex::new(initial.clone()));
-                self.current = Some((id, snapshot.clone()));
-                self.pending = Some(Scan {
-                    #[cfg(test)]
-                    hooks: self.hooks.clone(),
-                    paths: paths.clone(),
-                    machine: source.machine.clone(),
-                    env: env.clone(),
-                    cancelled,
-                    snapshot: snapshot.clone(),
-                });
-                self.advance(wake);
-                initial.as_ref().clone()
-            },
-            ClientRequest::CancelAll => {
-                self.cancel();
-                Ok(ClientReply::Complete)
-            },
-            ClientRequest::Switch(SwitchRequest::Cancel(id)) => {
-                if self
-                    .current
-                    .as_ref()
-                    .is_some_and(|(current, _)| *current == id)
-                {
-                    self.cancel();
-                }
-                Ok(ClientReply::Complete)
-            },
-            ClientRequest::Switch(_) => {
-                Err("Native session switch preparation is unavailable".into())
-            },
+        if let Some((current, slot)) = &self.current
+            && *current == id
+        {
+            let snapshot = lock(slot).clone();
+            return snapshot.as_ref().clone();
         }
+        self.cancel_search();
+        let cancelled = self
+            .shutdown
+            .generation()
+            .map_err(|error| error.to_string())?;
+        let initial = source.initial.clone();
+        let snapshot = Arc::new(Mutex::new(initial.clone()));
+        self.current = Some((id, snapshot.clone()));
+        self.pending = Some(Scan {
+            #[cfg(test)]
+            hooks: self.hooks.clone(),
+            paths: paths.clone(),
+            machine: source.machine.clone(),
+            env: env.clone(),
+            cancelled,
+            snapshot: snapshot.clone(),
+        });
+        self.advance(wake);
+        initial.as_ref().clone()
     }
 }
 
 impl Drop for Requests {
     fn drop(&mut self) {
         self.shutdown.drain(false);
+    }
+}
+
+impl App {
+    pub(super) fn answer_session_request(&mut self, request: ClientRequest) -> Outcome {
+        match request {
+            ClientRequest::Inventory(id) => self.requests.inventory(
+                id,
+                &self.inventory_source,
+                &self.paths,
+                &self.inventory_env,
+                &self.wake_reader,
+            ),
+            ClientRequest::CancelAll => {
+                self.release_preparation(None);
+                self.requests.cancel();
+                Ok(ClientReply::Complete)
+            },
+            ClientRequest::Switch(SwitchRequest::Cancel(id)) => {
+                self.release_preparation(Some(&id));
+                self.requests.cancel_request(&id);
+                Ok(ClientReply::Complete)
+            },
+            ClientRequest::Switch(SwitchRequest::Prepare { id, target }) => self
+                .prepare_switch(id, target)
+                .map(|()| ClientReply::Pending)
+                .map_err(|error| format!("{error:#}")),
+            ClientRequest::Switch(SwitchRequest::Status(id)) => self.preparation_status(&id),
+            ClientRequest::Switch(SwitchRequest::Commit(_)) => {
+                Err("This window cannot commit a session switch yet".into())
+            },
+        }
+    }
+
+    /// Stage a switch to the running session `target` for the request `id`.
+    fn prepare_switch(&mut self, id: String, target: SwitchTarget) -> Result<()> {
+        // Before the refusal of a saved session, which makes the palette request the switch from
+        // the server: the window would ignore that one too.
+        ensure!(
+            self.pending_switch.is_none(),
+            "A session switch is already pending"
+        );
+        yinz_client::remote_sessions::validate_name(&target.name)?;
+        if target.saved {
+            bail!(UNSUPPORTED_CLIENT);
+        }
+        let current = self.endpoint.machine();
+        let machine = match target.destination {
+            Destination::CurrentServer => current.clone(),
+            Destination::Local => Destination::Local,
+            Destination::Remote(host) => {
+                ensure!(
+                    session_discovery::remembered_hosts(&self.paths, &current).contains(&host),
+                    "SSH host {host:?} is not remembered by this window"
+                );
+                Destination::Remote(host)
+            },
+        };
+        ensure!(
+            machine != Destination::CurrentServer,
+            "This window does not know the SSH host of its session, so it cannot connect to that \
+             host again"
+        );
+        ensure!(
+            machine != current || self.args.session_name.as_ref() != Some(&target.name),
+            "Already attached to this session"
+        );
+        let connection = self.next_connection_id;
+        self.next_connection_id += 1;
+        let mut pending = match machine {
+            Destination::Remote(host) => {
+                PendingSwitch::stage_remote(self, connection, host, target.name)
+            },
+            _ => PendingSwitch::stage_running(self, connection, target.name),
+        }?;
+        pending.prepare = Some(Preparation { id, first: None });
+        self.requests.failed = None;
+        // As for a switch the server requests. An earlier notice would take the next Esc from
+        // the session.
+        self.capture_pending = None;
+        self.dismiss_switch_notice();
+        self.pending_switch = Some(pending);
+        Ok(())
+    }
+
+    fn preparation_status(&self, id: &str) -> Outcome {
+        if let Some(preparation) = self
+            .pending_switch
+            .as_ref()
+            .and_then(|pending| pending.prepare.as_ref())
+            .filter(|preparation| preparation.id == id)
+        {
+            return Ok(if preparation.ready() {
+                ClientReply::Ready
+            } else {
+                ClientReply::Pending
+            });
+        }
+        Err(match &self.requests.failed {
+            Some((failed, reason)) if failed == id => reason.clone(),
+            _ => "Session switch is no longer pending".into(),
+        })
+    }
+
+    /// Release the switch prepared for the request `id`, or for any request. A switch that the
+    /// server requested and a recovery attempt stay: a palette cancels everything as it closes,
+    /// right after it had the server switch.
+    fn release_preparation(&mut self, id: Option<&str>) {
+        let prepared = self.pending_switch.take_if(|pending| {
+            pending
+                .prepare
+                .as_ref()
+                .is_some_and(|preparation| id.is_none_or(|id| preparation.id == id))
+        });
+        if let Some(pending) = prepared {
+            self.retire_updates(pending.id);
+        }
     }
 }
 

@@ -536,6 +536,9 @@ struct PendingSwitch {
     /// Set for the reconnect after a failed native restart (#257): Esc cannot cancel it, its
     /// failure opens an error window, and adoption leaves a recovery notice.
     restart: Option<restart::FailedRestart>,
+    /// Set for a switch that a session request prepares: it holds its first frame instead of
+    /// being adopted, shows no notice and leaves Esc to the session.
+    prepare: Option<session_requests::Preparation>,
     /// The recovery attempt this stages; `None` for a switch. Declared after the sender, so
     /// the attempt's forward outlives the detach that sender sends when dropped.
     attempt: Option<Attempt>,
@@ -591,7 +594,55 @@ fn reply_to_update(
 }
 
 impl PendingSwitch {
+    /// Open the local session `target` names, or create it.
     fn stage(app: &App, id: u64, target: SessionConnection, destination: String) -> Result<Self> {
+        Self::stage_local(
+            app,
+            id,
+            destination,
+            move |paths, args, opts, size, deadline, participation| {
+                session::connect_to(
+                    paths,
+                    args,
+                    opts,
+                    size,
+                    Some(&target),
+                    Some(deadline),
+                    participation,
+                )
+            },
+        )
+    }
+
+    /// Open the running local session `name`. It only attaches, see [`session::attach_running`].
+    fn stage_running(app: &App, id: u64, name: String) -> Result<Self> {
+        Self::stage_local(
+            app,
+            id,
+            name.clone(),
+            move |paths, args, opts, size, deadline, participation| {
+                session::attach_running(paths, args, opts, size, &name, deadline, participation)
+            },
+        )
+    }
+
+    /// Stage the local attachment that `connect` opens on the switch's reader thread. The whole
+    /// switch, up to its first frame, gets [`FIRST_FRAME_TIMEOUT`].
+    fn stage_local(
+        app: &App,
+        id: u64,
+        destination: String,
+        connect: impl FnOnce(
+                &yinz_runtime::RuntimePaths,
+                &TerminalArgs,
+                &CliArgs,
+                Size,
+                Instant,
+                session::Participation,
+            ) -> Result<session::Connection>
+            + Send
+            + 'static,
+    ) -> Result<Self> {
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
         let (tx, messages) = reader_queue();
@@ -608,15 +659,7 @@ impl PendingSwitch {
             .name("native-switch-reader".into())
             .spawn(move || {
                 let wake = || wake_reader(id);
-                match session::connect_to(
-                    &paths,
-                    &args,
-                    &opts,
-                    size,
-                    Some(&target),
-                    Some(deadline),
-                    participation,
-                ) {
+                match connect(&paths, &args, &opts, size, deadline, participation) {
                     Ok(connection) => {
                         let opened = Ok((connection.name, AttachedSender(connection.sender)));
                         if opened_tx.send(opened).is_ok() && wake() {
@@ -644,6 +687,7 @@ impl PendingSwitch {
             restart: None,
             attempt: None,
             remote: None,
+            prepare: None,
         })
     }
 
@@ -4330,13 +4374,7 @@ impl App {
         }
         match message {
             ServerToClientMsg::SessionRequest(request) => {
-                let outcome = self.requests.dispatch(
-                    request.request,
-                    &self.inventory_source,
-                    &self.paths,
-                    &self.inventory_env,
-                    &self.wake_reader,
-                );
+                let outcome = self.answer_session_request(request.request);
                 if !request.token.is_empty() && self.lost.borrow().is_none() {
                     #[cfg(test)]
                     if let Some(observe) = &self.requests.hooks.encoder {
@@ -4641,26 +4679,31 @@ impl App {
         target: SessionConnection,
         stage: impl FnOnce(&Self, u64, SessionConnection, String) -> Result<PendingSwitch>,
     ) {
-        if self.pending_switch.is_some() {
+        let on_host = match &self.endpoint {
+            session::Endpoint::Forwarded(Some(host)) if self.hooks.is_some() => Some(host.clone()),
+            _ => None,
+        };
+        let destination = match (&target.name, &on_host) {
+            (Some(name), Some(host)) => format!("{host} / {name}"),
+            (Some(name), None) => name.to_string(),
+            (None, Some(host)) => format!("a new session on {host}"),
+            (None, None) => "a new session".to_owned(),
+        };
+        if let Some(pending) = &self.pending_switch {
+            // A prepared switch shows no notice, so only the log can say why nothing happened.
+            log::warn!(
+                "ignoring a switch to {destination}: one to {} is pending",
+                pending.label()
+            );
             return;
         }
         let id = self.next_connection_id;
         self.next_connection_id += 1;
-        let mut destination = target
-            .name
-            .as_ref()
-            .map_or_else(|| "a new session".to_owned(), ToString::to_string);
-        let staged = match &self.endpoint {
-            session::Endpoint::Local => stage(self, id, target, destination.clone()),
-            session::Endpoint::Forwarded(Some(host)) if self.hooks.is_some() => {
-                destination = match &target.name {
-                    Some(name) => format!("{host} / {name}"),
-                    None => format!("a new session on {host}"),
-                };
-                PendingSwitch::stage_on_host(self, id, host.clone(), target)
-            },
+        let staged = match (&self.endpoint, on_host) {
+            (_, Some(host)) => PendingSwitch::stage_on_host(self, id, host, target),
+            (session::Endpoint::Local, None) => stage(self, id, target, destination.clone()),
             // Without the host or a way to reach it, this window cannot prepare another forward.
-            session::Endpoint::Forwarded(_) => Err(match &target.name {
+            (session::Endpoint::Forwarded(_), None) => Err(match &target.name {
                 Some(name) => anyhow!(
                     "Open a fresh forward to the destination on the same remote host, or use {}.",
                     self.endpoint.ansi_attach(name.as_str())
@@ -4723,6 +4766,17 @@ impl App {
         if (recovering && self.stop_if_recovery_cancelled()) || self.expire_pending(now) {
             return Ok(());
         }
+        // A held first frame waits for its commit. Nothing more is read meanwhile, so the reader
+        // blocks once its queue is full. The wakes of what it queued end here and do not come
+        // again: a commit has to read the queue itself (#1127).
+        if self
+            .pending_switch
+            .as_ref()
+            .and_then(|pending| pending.prepare.as_ref())
+            .is_some_and(session_requests::Preparation::ready)
+        {
+            return Ok(());
+        }
         let geometry = match self.live_geometry()? {
             // A recovery reports the geometry last measured when no surface can be measured,
             // so the session always learns the window's grid and cell size.
@@ -4737,7 +4791,14 @@ impl App {
             .context("poll pending native switch")?;
         let was_opening = pending.opening.is_some();
         let first = match pending.poll(size, cell, &self.paints, self.updates.as_mut()) {
-            Ok(StagedUpdate::Frame(first)) => *first,
+            // The destination hears nothing of a held frame: no acknowledgement, focus or geometry.
+            Ok(StagedUpdate::Frame(first)) => match &mut pending.prepare {
+                Some(preparation) => {
+                    preparation.hold(first);
+                    return Ok(());
+                },
+                None => *first,
+            },
             Ok(StagedUpdate::Renamed(name)) => {
                 pending.destination.clone_from(&name);
                 self.args.session_name = Some(name);
@@ -4937,7 +4998,11 @@ impl App {
             })
         {
             Notice::Text(&failed.overlay)
-        } else if let Some(pending) = &self.pending_switch {
+        } else if let Some(pending) = self
+            .pending_switch
+            .as_ref()
+            .filter(|pending| pending.prepare.is_none())
+        {
             Notice::Pending {
                 destination: pending.named(),
                 input_source: self
@@ -5512,15 +5577,15 @@ impl App {
             if !repeat {
                 self.canceled_switch_escape = false;
                 // A failed restart's reconnect is the window's only way back to a live
-                // attachment, so Esc never cancels it. Under a contact notice all input is for the
-                // silent session, Esc too, although the notice says that a switch is opening. Esc
-                // cancels it once contact returns and the opening notice shows again.
+                // attachment, so Esc never cancels it. A prepared switch shows no notice and leaves
+                // Esc to the session. Under a contact notice all input is for the silent session,
+                // Esc too, although the notice says that a switch is opening. Esc cancels it once
+                // contact returns and the opening notice shows again.
                 if press.modifiers.is_empty()
                     && self.contact_overlay(now).is_none()
-                    && self
-                        .pending_switch
-                        .as_ref()
-                        .is_some_and(|pending| pending.restart.is_none())
+                    && self.pending_switch.as_ref().is_some_and(|pending| {
+                        pending.restart.is_none() && pending.prepare.is_none()
+                    })
                     && self.reconnecting_beside_source().is_none()
                     && let Some(pending) = self.pending_switch.take()
                 {

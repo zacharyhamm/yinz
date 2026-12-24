@@ -195,22 +195,27 @@ fn native_session_inventory_dispatch_correlates_polls_and_controls() {
             }
             assert!(Instant::now() < deadline);
         }
-        for operation in [
-            SwitchRequest::Status("id".into()),
-            SwitchRequest::Commit("id".into()),
-            SwitchRequest::Prepare {
-                id: "id".into(),
-                target: SwitchTarget {
-                    destination: Destination::Local,
-                    name: "other".into(),
-                    saved: false,
-                },
+        let prepare = |saved| SwitchRequest::Prepare {
+            id: "id".into(),
+            target: SwitchTarget {
+                destination: Destination::CurrentServer,
+                name: "other".into(),
+                saved,
             },
+        };
+        let unreachable = if matches!(machine, Destination::Remote(_)) {
+            "without a way to reach SSH hosts"
+        } else {
+            "does not know the SSH host"
+        };
+        for (operation, reason) in [
+            (SwitchRequest::Status("id".into()), "no longer pending"),
+            (SwitchRequest::Commit("id".into()), "cannot commit"),
+            (prepare(true), UNSUPPORTED_CLIENT),
+            (prepare(false), unreachable),
         ] {
-            assert!(peer
-                .request(ClientRequest::Switch(operation))
-                .unwrap_err()
-                .contains("unavailable"));
+            let refusal = peer.request(ClientRequest::Switch(operation)).unwrap_err();
+            assert!(refusal.contains(reason), "{refusal}");
         }
         for id in ["stale", "id"] {
             assert_eq!(
@@ -526,7 +531,8 @@ fn native_session_inventory_reply_policy_refuses_large_snapshots_and_restores_no
         peer.window.app.write_timeout = timeout;
         peer.socket.set_write_timeout(timeout).unwrap();
         let host = "a".repeat(256 * 1024);
-        peer.window.app.inventory_source = session_requests::Source::new(Destination::Remote(host));
+        peer.window.app.inventory_source =
+            crate::window::session_requests::Source::new(Destination::Remote(host));
         for _ in 0..2 {
             let error = peer
                 .request(ClientRequest::Inventory("loading".into()))
@@ -534,7 +540,8 @@ fn native_session_inventory_reply_policy_refuses_large_snapshots_and_restores_no
             assert!(error.contains("256 KiB"), "{error}");
             assert_eq!(peer.socket.write_timeout().unwrap(), timeout);
         }
-        peer.window.app.inventory_source = session_requests::Source::new(Destination::Local);
+        peer.window.app.inventory_source =
+            crate::window::session_requests::Source::new(Destination::Local);
         peer.window.app.requests.hooks.local = Some(Arc::new(|_| {
             use yinz_cli::session_picker::{Destination as Pick, PickerRow};
             Ok(vec![PickerRow {

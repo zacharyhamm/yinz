@@ -14,10 +14,10 @@ use yinz_types::input::native_terminal::RemoteTransport;
 use yinz_types::internal_ids::TabNumber;
 
 /// A window attached to its source, and that session's end of the attachment.
-struct Source {
-    app: App,
-    wakes: Receiver<u64>,
-    peer: RemotePeer,
+pub(super) struct Source {
+    pub(super) app: App,
+    pub(super) wakes: Receiver<u64>,
+    pub(super) peer: RemotePeer,
     /// The sequence number of the last frame the source sent.
     drawn: u64,
     remote: Option<(Fixture, Arc<crate::remote::Attachment>)>,
@@ -56,7 +56,7 @@ fn attach_local(app: &mut App, wakes: &Receiver<u64>) -> RemotePeer {
     peer
 }
 
-fn frame(seq: u64) -> ServerToClientMsg {
+pub(super) fn frame(seq: u64) -> ServerToClientMsg {
     use yinz_types::structured_render::{FrameBuilder, WireCell};
     let mut frame = FrameBuilder::new(18, 2, seq);
     frame.set_full_repaint(true);
@@ -78,7 +78,7 @@ fn drawn_char(seq: u64) -> char {
 }
 
 impl Source {
-    fn local() -> Self {
+    pub(super) fn local() -> Self {
         let (root, paths) = own_paths();
         let mut app = switch_app(CliArgs::default());
         let (wake, wakes) = mpsc::channel();
@@ -98,13 +98,13 @@ impl Source {
 
     /// A window on the session "work" of "host", over a forward in `mode` that recovery
     /// replaces from `replacements`.
-    fn remote(test: &str, mode: Mode, replacements: &Replacements) -> Self {
+    pub(super) fn remote(test: &str, mode: Mode, replacements: &Replacements) -> Self {
         Self::attach(test, mode, replacements, |_| {})
     }
 
     /// The same for the session "old", in a window that takes part in updates and whose
     /// configuration has changed since its launch read [`launch_settings`].
-    fn on_host(test: &str, mode: Mode, replacements: &Replacements) -> Self {
+    pub(super) fn on_host(test: &str, mode: Mode, replacements: &Replacements) -> Self {
         let mut source = Self::attach(test, mode, replacements, |app| {
             let settings = std::sync::OnceLock::from(launch_settings());
             app.remote_updates = Some(Arc::new(settings));
@@ -164,7 +164,7 @@ impl Source {
     }
 
     /// Lose the source and recover it over a new forward, whose session end becomes the source's.
-    fn reconnect(&mut self, test: &str, replacements: &Replacements) -> Fixture {
+    pub(super) fn reconnect(&mut self, test: &str, replacements: &Replacements) -> Fixture {
         self.app.lose_connection("lost".into(), Instant::now());
         assert!(self.app.recovering() && self.app.pending_switch.is_none());
         let (fixture, prepared) = Fixture::start(test, Mode::Relay);
@@ -180,11 +180,13 @@ impl Source {
         self.app.recovery_frame_presented(Instant::now());
         while !matches!(peer.recv(), ClientToServerMsg::TerminalResize { .. }) {}
         self.peer = peer;
+        // The new attachment counts its frames from its own first one.
+        self.drawn = 9;
         fixture
     }
 
     /// Have the source's tunnel report `line`, and wait until the window has read it.
-    fn report(&mut self, line: &str) {
+    pub(super) fn report(&mut self, line: &str) {
         self.remote.as_ref().unwrap().0.tell(line);
         let lost = line == "contact-lost";
         tick_until(&mut self.app, line, |app| {
@@ -192,17 +194,17 @@ impl Source {
         });
     }
 
-    fn pump(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+    pub(super) fn pump(&mut self, what: &str, done: impl Fn(&App) -> bool) {
         pump_wakes(&mut self.app, &self.wakes, what, done);
     }
 
-    fn key(&mut self, key: Key) {
+    pub(super) fn key(&mut self, key: Key) {
         self.app
             .key_pressed(&keyboard::Press::new(key, ModifiersState::empty()), false)
             .unwrap();
     }
 
-    fn assert_received(&mut self, expected: BareKey) {
+    pub(super) fn assert_received(&mut self, expected: BareKey) {
         let message = self.peer.recv();
         assert!(
             matches!(&message, ClientToServerMsg::Key { key, .. } if key.bare_key == expected),
@@ -211,7 +213,7 @@ impl Source {
     }
 
     /// A key reaches the source, and the window draws what the source sends.
-    fn assert_live(&mut self) {
+    pub(super) fn assert_live(&mut self) {
         self.key(Key::Character("k".into()));
         self.assert_received(BareKey::Char('k'));
         self.drawn += 1;
@@ -228,11 +230,11 @@ impl Source {
     }
 
     /// What the next draw shows over the pane.
-    fn overlay(&mut self) -> Option<RowScene> {
+    pub(super) fn overlay(&mut self) -> Option<RowScene> {
         self.app.switch_overlay((768, 384), (0, 0))
     }
 
-    fn assert_notice(&mut self, text: &str) {
+    pub(super) fn assert_notice(&mut self, text: &str) {
         let expected = notice_scene(
             Notice::Text(text),
             &mut self.app.cache,
@@ -243,18 +245,28 @@ impl Source {
         assert_eq!(self.overlay(), Some(expected), "expected {text:?}");
     }
 
-    fn escape(&mut self) {
+    /// The notice about the silent source is on screen, with `hint` about the typing.
+    pub(super) fn assert_contact_notice(&mut self, hint: &str) {
+        assert!(self.overlay().is_some());
+        let drawn = self.app.drawn_contact.clone().expect("a contact notice");
+        assert_eq!(drawn.host, "host");
+        let text = drawn.text(100, 12);
+        assert_eq!(text.lines().nth(1), Some(hint), "{text}");
+        self.assert_notice(&text);
+    }
+
+    pub(super) fn escape(&mut self) {
         self.key(Key::Named(NamedKey::Escape));
     }
 
     /// The switch is gone and left its source attached, with no error on it.
-    fn assert_unswitched(&mut self) {
+    pub(super) fn assert_unswitched(&mut self) {
         assert!(self.app.pending_switch.is_none());
         assert!(self.app.error.is_none() && self.app.startup_error.is_none());
         self.assert_live();
     }
 
-    fn finish(mut self) {
+    pub(super) fn finish(mut self) {
         match self.remote.take() {
             Some((_, attachment)) => self.app.finish_remote(&attachment, None),
             None => self.app.release_run(),
@@ -263,7 +275,7 @@ impl Source {
 }
 
 /// What a window's launch read, unlike what its configuration says later.
-fn launch_settings() -> crate::RemoteSettings {
+pub(super) fn launch_settings() -> crate::RemoteSettings {
     crate::RemoteSettings {
         env: yinz_types::envs::EnvironmentVariables::from_data(
             [("SSH_AUTH_SOCK".into(), "/launch/agent.sock".into())].into(),
@@ -281,15 +293,15 @@ fn named(name: &str) -> SessionConnection {
 }
 
 /// A forward to "work", staged but held until [`Held::release`].
-struct Held {
+pub(super) struct Held {
     fixture: Fixture,
     release: mpsc::Sender<()>,
-    id: u64,
+    pub(super) id: u64,
 }
 
 impl Held {
-    /// Stage a switch to "other" with `stage`, which gets the held forward and returns its id.
-    fn over(test: &str, stage: impl FnOnce(crate::remote::Reattach) -> u64) -> Self {
+    /// Stage a switch with `stage`, which gets the held forward and returns its id.
+    pub(super) fn over(test: &str, stage: impl FnOnce(crate::remote::Reattach) -> u64) -> Self {
         let (fixture, prepared) = Fixture::start(test, Mode::Relay);
         let (release, held) = mpsc::channel();
         let id = stage(route::forward_after(prepared, move || {
@@ -322,12 +334,12 @@ impl Held {
         })
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.release.send(()).unwrap();
     }
 
     /// Let the forward come up and take the session's end of the attachment it carries.
-    fn open(&self, source: &mut Source) -> (RemotePeer, Size) {
+    pub(super) fn open(&self, source: &mut Source) -> (RemotePeer, Size) {
         let (peer, assets, _) = self.open_at(source);
         (peer, assets.terminal_window_size)
     }
@@ -345,13 +357,13 @@ impl Held {
         (peer, assets, focus)
     }
 
-    fn assert_released(&self) {
+    pub(super) fn assert_released(&self) {
         assert!(self.fixture.reaped(), "the switch left its ssh running");
         assert!(!self.fixture.socket().exists());
     }
 }
 
-fn negotiate(app: &mut App, wakes: &Receiver<u64>, staged: &mut RemotePeer) {
+pub(super) fn negotiate(app: &mut App, wakes: &Receiver<u64>, staged: &mut RemotePeer) {
     staged.send(advertisement(Some(
         yinz_types::render_negotiation::REVISION,
     )));
@@ -373,7 +385,7 @@ fn negotiate(app: &mut App, wakes: &Receiver<u64>, staged: &mut RemotePeer) {
 /// The next message ends the attachment: the session got nothing else, no input above all. Its
 /// forward's teardown has to be held meanwhile, because an `ssh` killed right after the detach
 /// was written may not have relayed it. A session treats the bare close it sees then the same.
-fn assert_detached_silently(teardown: &Teardown, peer: &mut RemotePeer) {
+pub(super) fn assert_detached_silently(teardown: &Teardown, peer: &mut RemotePeer) {
     assert!(!teardown.gate.0.lock().1, "the forward may be gone already");
     let message = peer.recv();
     assert!(
@@ -383,14 +395,14 @@ fn assert_detached_silently(teardown: &Teardown, peer: &mut RemotePeer) {
 }
 
 /// What a window's openings report, and a gate that holds their teardown threads.
-struct Teardown {
-    gate: TeardownGate,
+pub(super) struct Teardown {
+    pub(super) gate: TeardownGate,
     events: Watched<Vec<RecoveryEvent>>,
 }
 
 impl Teardown {
     /// Watch the openings `app` stages from now on.
-    fn hold(app: &mut App) -> Self {
+    pub(super) fn hold(app: &mut App) -> Self {
         let gate = TeardownGate::install(app);
         let held: RecoveryObserver = app.recovery_observer.take().unwrap();
         let events = Watched::new(Vec::new());
@@ -402,20 +414,20 @@ impl Teardown {
         Self { gate, events }
     }
 
-    fn open(app: &mut App) -> Self {
+    pub(super) fn open(app: &mut App) -> Self {
         let teardown = Self::hold(app);
         teardown.gate.open();
         teardown
     }
 
-    fn wait(&self, event: RecoveryEvent) {
+    pub(super) fn wait(&self, event: RecoveryEvent) {
         self.events
             .wait_until(&format!("{event:?}"), default_timeout(), |events| {
                 events.contains(&event).then_some(())
             });
     }
 
-    fn saw(&self, event: RecoveryEvent) -> bool {
+    pub(super) fn saw(&self, event: RecoveryEvent) -> bool {
         self.events.lock().contains(&event)
     }
 }
@@ -865,15 +877,6 @@ fn lost_contact_with_the_source_outranks_the_switch() {
     const TEST: &str =
         "window::tests::remote_switch::lost_contact_with_the_source_outranks_the_switch";
     const OPENING: &str = "Esc cancels\nOpening: other / work\nInput: host / work";
-    fn assert_contact_notice(source: &mut Source, hint: &str) {
-        let scene = source.overlay();
-        let drawn = source.app.drawn_contact.clone().expect("a contact notice");
-        assert_eq!(drawn.host, "host");
-        let text = drawn.text(100, 12);
-        assert_eq!(text.lines().nth(1), Some(hint), "{text}");
-        source.assert_notice(&text);
-        assert!(scene.is_some());
-    }
     const SWITCHING: &str = "Typing may be lost: a switch is opening.";
     if stub_ssh() {
         return;
@@ -882,7 +885,7 @@ fn lost_contact_with_the_source_outranks_the_switch() {
     let held = Held::stage(&mut source, TEST);
     source.assert_notice(OPENING);
     source.report("contact-lost");
-    assert_contact_notice(&mut source, SWITCHING);
+    source.assert_contact_notice(SWITCHING);
     source.key(Key::Character("k".into()));
     source.escape();
     source.assert_received(BareKey::Char('k'));
@@ -899,7 +902,7 @@ fn lost_contact_with_the_source_outranks_the_switch() {
     // A recovery attempt beside a connected source is a failed restart's reconnect, whose own
     // notice Esc cannot dismiss.
     source.report("contact-lost");
-    assert_contact_notice(&mut source, "Typing will be sent when the link returns.");
+    source.assert_contact_notice("Typing will be sent when the link returns.");
     let (never, waiting) = mpsc::channel::<()>();
     let waiting = Mutex::new(waiting);
     let attempt = PendingSwitch::stage_recovery(
@@ -926,7 +929,7 @@ fn lost_contact_with_the_source_outranks_the_switch() {
     source.app.pacer.drawn(Instant::now());
     source.app.schedule_due_redraws(Instant::now());
     assert_ne!(source.app.pacer.decide(Instant::now()), Decision::Idle);
-    assert_contact_notice(&mut source, SWITCHING);
+    source.assert_contact_notice(SWITCHING);
     source.key(Key::Character("k".into()));
     source.remote.as_ref().unwrap().0.tell("exit");
     tick_until(&mut source.app, "the helper's exit", App::recovering);

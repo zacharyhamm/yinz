@@ -1187,6 +1187,46 @@ fn a_saved_session_is_resurrected_by_the_client_or_else_by_the_server() {
     t.fails(&found, "row:1", &[], reason);
 }
 
+/// A native window prepares running sessions and refuses saved ones with this reason.
+#[test]
+fn a_saved_session_in_the_switch_list_is_resurrected_by_the_server_if_the_client_refuses() {
+    let mut t = Test::start();
+    let (view, found) = t.switcher();
+    let prepare = |serial, target| SwitchRequest::Prepare {
+        id: inventory_id(serial),
+        target,
+    };
+    t.poll(1);
+    t.refuse(
+        change(prepare(2, target("saved", true))),
+        UNSUPPORTED_CLIENT,
+    );
+    t.unit(C::SwitchSession(connect("saved")));
+    t.run(&found, "row:3", &[], done("Session switch requested"));
+
+    // The server is not asked after any other failure, or for a running session.
+    let failures = [
+        (
+            "row:3",
+            target("saved", true),
+            "client did not answer session request",
+        ),
+        ("row:2", target("other", false), UNSUPPORTED_CLIENT),
+    ];
+    let (mut discovery, mut serial, mut found) = (1, 3, found);
+    for (row, target, reason) in failures {
+        t.poll(discovery);
+        t.refuse(change(prepare(serial, target)), reason);
+        t.cancels(serial);
+        t.cancels(discovery);
+        t.fails(&found, row, &[], reason);
+        // A new discovery starts, and the next switch comes after it.
+        (discovery, serial) = (serial + 1, serial + 2);
+        t.poll(discovery);
+        found = t.find(&view, "", switchable());
+    }
+}
+
 #[test]
 fn discarded_refresh_keeps_the_restored_panes_callback_id() {
     let mut current = session("current", true);

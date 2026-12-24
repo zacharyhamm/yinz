@@ -335,8 +335,7 @@ fn activate(
         },
         Intent::ServerSwitch(destination) => server_switch(host, destination),
         Intent::PrepareCandidate(target) => {
-            let saved = picker.picker.kind == Kind::Saved;
-            switch::start(host, request, pickers, selection, target, saved)
+            switch::start(host, request, pickers, selection, target)
         },
         Intent::DiscoverAgain(message) => {
             discover_again(host, pickers, selection);

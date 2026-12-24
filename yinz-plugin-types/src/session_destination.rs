@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 
 /// The server's reply to a session request for a client that did not advertise
 /// `CliAssets::supports_session_requests`. Such a client would discard the request unread.
+///
+/// A native window also answers it to a request to prepare a saved session, which only the server
+/// can restore. The palette then has the server switch. Both sides compare the whole text, and it
+/// crosses the connection between builds, so it must not change.
 pub const UNSUPPORTED_CLIENT: &str = "This Yinz client cannot switch sessions across machines. \
      Reattach with a current Yinz build to use the session switcher";
 

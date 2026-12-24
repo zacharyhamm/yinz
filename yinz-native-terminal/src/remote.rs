@@ -74,10 +74,10 @@ pub type PreparePicked = fn(
 ///
 /// `reattach` builds the launcher's attach-only [`Reattach`] to a host with the given settings,
 /// which never creates or resurrects a session: a remote window's successor (#260), a picked
-/// session's recovery and a switch to a session on another host use it. `prepare` makes the
-/// picker's first connection and that of a switch on the window's own host, which may create or
-/// restore the session. Only the launcher knows which executable is `yinz`, so it acts on the
-/// settings' transport. `exit` ends the process for a signal.
+/// session's recovery and a switch that a session request prepares, on any host, use it.
+/// `prepare` makes the picker's first connection and that of a `SwitchSession` on the window's own
+/// host, which may create or restore the session. Only the launcher knows which executable is
+/// `yinz`, so it acts on the settings' transport. `exit` ends the process for a signal.
 #[derive(Clone, Copy)]
 pub struct RemoteHooks {
     pub reattach: fn(&yinz_runtime::RuntimePaths, String, RemoteSettings) -> Reattach,

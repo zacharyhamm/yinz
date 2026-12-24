@@ -168,8 +168,8 @@ pub enum Intent {
     FocusTab(TabId),
     FocusPane(PaneId),
     ServerSwitch(ConnectToSession),
-    /// Dispatch Prepare before handing off. For the saved-only picker, activation
-    /// may fall back to a server switch after an explicit unsupported-client reply.
+    /// Dispatch Prepare before handing off. For a saved session, activation may fall
+    /// back to a server switch after an explicit unsupported-client reply.
     PrepareCandidate(SwitchTarget),
     /// The machine could not be asked. Call [Pickers::restart_discovery] and show this message.
     DiscoverAgain(String),

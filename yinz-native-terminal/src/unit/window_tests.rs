@@ -198,6 +198,7 @@ fn stage_test_switch(
         restart: None,
         attempt: None,
         remote: None,
+        prepare: None,
     });
     tx
 }
@@ -281,6 +282,7 @@ pub(super) fn begin_test_switch(
                 restart: None,
                 attempt: None,
                 remote: None,
+                prepare: None,
             })
         },
     );
@@ -12810,6 +12812,9 @@ mod remote_switch;
 mod session_inventory;
 #[path = "window_tests/session_picker.rs"]
 mod session_picker;
+#[cfg(unix)]
+#[path = "window_tests/session_requests.rs"]
+mod session_requests;
 #[path = "window_tests/updates.rs"]
 mod updates;
 

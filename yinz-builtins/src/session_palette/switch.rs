@@ -28,15 +28,14 @@ struct Switch {
     selection: Selection,
 }
 
-/// Prepare `target`. A client that cannot prepare one resurrects a saved session the server's
-/// way if `server_fallback` is set.
+/// Prepare `target`. If the client cannot prepare a saved session, the server resurrects it,
+/// whichever list it was chosen from.
 pub(super) fn start(
     host: &mut Host<'_>,
     request: &Request,
     pickers: &Model,
     selection: &Selection,
     target: SwitchTarget,
-    server_fallback: bool,
 ) -> Response {
     let id = pickers.borrow_mut().next_request();
     let cancelled = id.clone();
@@ -50,11 +49,9 @@ pub(super) fn start(
         pickers: pickers.clone(),
         selection: selection.clone(),
     });
-    let name = SessionName::new(&target.name);
+    let (name, saved) = (SessionName::new(&target.name), target.saved);
     let reply = send(host, SwitchRequest::Prepare { id, target });
-    if server_fallback
-        && matches!(&reply, Err(Error::Host(reason)) if reason.contains(UNSUPPORTED_CLIENT))
-    {
+    if saved && matches!(&reply, Err(Error::Host(reason)) if reason.contains(UNSUPPORTED_CLIENT)) {
         switch.forget(host);
         return server_switch(
             host,

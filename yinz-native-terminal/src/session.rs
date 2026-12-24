@@ -278,6 +278,37 @@ pub(crate) fn connect_listed(
     }
 }
 
+/// Attach to the running local session `name` and to nothing else: one that has ended is an error,
+/// and no server is started and no checkpoint restored in its place.
+pub(crate) fn attach_running(
+    paths: &yinz_runtime::RuntimePaths,
+    args: &TerminalArgs,
+    opts: &CliArgs,
+    size: Size,
+    name: &str,
+    deadline: Instant,
+    participation: Participation,
+) -> Result<Connection> {
+    let target = yinz_types::data::SessionConnection {
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    let PreparedConnection { name, opening, .. } = prepare_selected(
+        paths,
+        args,
+        opts,
+        size,
+        Some(&target),
+        &[],
+        Some(false),
+        participation,
+    )?;
+    let path = paths.socket_dir().join(&name);
+    let stream = yinz_ipc::consts::ipc_connect(&path)
+        .map_err(|error| connect_error(&name, &path, &error))?;
+    open(stream, name, Endpoint::Local, opening, Some(deadline), None)
+}
+
 pub(crate) fn local_startup_name<'a>(
     paths: &yinz_runtime::RuntimePaths,
     args: &'a TerminalArgs,

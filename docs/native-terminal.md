@@ -1861,18 +1861,51 @@ saved rows. Replacing or cancelling a search retires its results. A snapshot
 larger than 256 KiB returns an explicit inventory error for that poll. An SSH
 host whose raw inventory response exceeds 4 MiB shows a size error in its row. The
 native palette uses the current-server fallback until graphical clients also
-support preparing and committing a destination.
+support committing a prepared destination.
 
 A graphical window of the `yinz` command can open a session on an SSH host beside the one
 it shows. The second attachment has its own forward. The source keeps its input and rendering
-until the destination's first frame. A cancelled, failed or expired opening is released on
-another thread, so a slow `ssh` or tunnel does not hold up the window. If the source's tunnel
-[loses contact](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent), that notice replaces the
-opening notice until the link returns. Escape goes to the pane meanwhile, so it cannot cancel
-the opening until then. On the window's own host, a `SwitchSession` request makes such an
-opening, which creates or restores the session if necessary. On another host, an opening only
-attaches to a running session, and nothing requests one yet, so the palette still uses its
-fallback. Windows opened through the library cannot make either.
+until the window switches. A cancelled, failed or expired opening is released on another
+thread, so a slow `ssh` or tunnel does not hold up the window. Windows opened through the
+library cannot make such an opening. Two requests lead to one:
+
+- `SwitchSession` opens a session on the window's own host, which creates or restores the
+  session if necessary. The window switches on the destination's first frame.
+- A session request prepares a switch to a running session, on the window's own host or on
+  another one. It only attaches, and does not switch by itself.
+
+Either way, an opening on the window's own host uses the SSH environment and transport that
+the window connected with. An opening on another host uses those that the window's
+configuration has now.
+
+If the source's tunnel [loses contact](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent) while a
+switch is opening or prepared, its notice says that typing may be lost, because the switch can
+replace the source before the link returns. It takes the place of the opening notice, and
+Escape goes to the pane, so it cannot cancel a `SwitchSession` until contact returns.
+
+A session request can name a running session on this machine, on the server the window is
+attached to, or on a remembered SSH host. The window attaches to that session beside the one
+it shows, so a session that has ended is reported as a failure and is not started again. The
+status is pending until the destination's full first frame has been applied, then ready. The
+window holds that frame, sends the destination nothing and stops reading from it. Meanwhile
+the current session keeps its input, Escape included, and its rendering. No opening notice is
+shown: the palette that asked shows the progress, and gets the reason for a failure from the
+status. A notice left by an earlier switch or restart is taken down when the preparation starts.
+
+The window prepares one switch at a time. It refuses an invalid name, a host it does not
+remember, the session it already shows, and the server behind a forward without a valid host
+label, which it cannot reach again. It refuses a saved session with the reason on which the
+palette lets the server switch. A switch that the server requests during a preparation is
+ignored and logged.
+
+A cancelled request, a closed palette, a lost source connection, an error window and the end
+of the run release the prepared session and its SSH connection. So does the deadline, which
+covers the opening and the wait for a commit together: 10 seconds for a session on this
+machine and 85 seconds over SSH. The palette is gone with a lost source, so the window itself
+says that the switch was dropped, after it has reconnected or in the error that it ends with.
+
+Committing is not available yet. Windows therefore do not advertise session requests, and the
+palette still uses its fallback.
 
 | Forwarded AttachClient fields | Values |
 |---|---|
