@@ -51,22 +51,57 @@ struct ConsumerChildrenNode {
 
 impl ConsumerChildrenNode {
     /// The same place counted in the template's panes, once the consumer's panes are among
-    /// them. `None` when it lies deeper in the template or between the consumer's own panes:
-    /// the pane that holds it then records it.
+    /// them. `None` when it lies deeper in the template or among the consumer's own panes: the
+    /// pane that holds it then records it.
+    ///
+    /// `stacked` tells whether the template's panes end up in a stack, where only the expanded
+    /// member has room for panes of its own.
     fn index_in_template(
         &self,
         template: &TiledPaneLayout,
         template_slot: Option<usize>,
+        stacked: bool,
     ) -> Option<usize> {
-        match template_slot {
-            // With panes, a `children` node written first goes before them.
-            Some(slot) if self.index == 0 => Some(slot),
-            Some(slot) if self.index == self.pane_count => Some(slot + 1),
+        let members = &template.children;
+        let Some(slot) = template_slot else {
+            if self.pane_count > 0 {
+                return None;
+            }
             // A template without a `children` node takes its consumer's.
-            None if self.pane_count == 0 && template.children_block_count() == 0 => Some(0),
+            let Some(holder) = members
+                .iter()
+                .position(|member| member.children_block_count() > 0)
+            else {
+                return Some(0);
+            };
+            return (stacked && !is_expanded_member(members, holder)).then_some(holder + 1);
+        };
+        if stacked
+            && let Some(own_panes) = members.get(slot).filter(|_| self.pane_count > 0)
+            // The consumer's panes are a stack as well, so new panes join it. Next to it, they
+            // would be members of a stack in which none can be expanded.
+            && (own_panes.children_split_direction == SplitDirection::Horizontal
+                // New panes after the last member would expand in its place.
+                || self.index > 0 && !own_panes.is_expanded_in_stack)
+        {
+            return None;
+        }
+        match self.index {
+            // With panes, a `children` node written first goes before them.
+            0 => Some(slot),
+            index if index == self.pane_count => Some(slot + 1),
             _ => None,
         }
     }
+}
+
+/// Whether `index` is the expanded one of a stack's `members`: the first that is marked so, or
+/// else the last.
+fn is_expanded_member(members: &[TiledPaneLayout], index: usize) -> bool {
+    let marked = members
+        .iter()
+        .position(|member| member.is_expanded_in_stack);
+    marked.map_or(index + 1 == members.len(), |marked| marked == index)
 }
 
 pub struct KdlLayoutParser<'a> {
@@ -1149,7 +1184,11 @@ impl<'a> KdlLayoutParser<'a> {
                 let external_children_index = children_node
                     .filter(|_| should_mark_external_children_index)
                     .and_then(|children_node| {
-                        children_node.index_in_template(&pane_template, template_slot)
+                        children_node.index_in_template(
+                            &pane_template,
+                            template_slot,
+                            children_are_stacked.unwrap_or(pane_template.children_are_stacked),
+                        )
                     });
                 if external_children_index.is_none()
                     && let Some(index_of_children) = pane_template.external_children_index

@@ -2852,6 +2852,80 @@ fn swap_layout_children_in_a_pane_template_consumer_keep_their_order() {
     }
 }
 
+/// Only the expanded member of a stack has room for panes of its own, so new panes must neither
+/// take its place nor go into another member.
+#[test]
+fn swap_layout_children_in_a_stacked_pane_template_consumer_fit_any_pane_count() {
+    let bar = r#"pane name="bar""#;
+    for (template, consumer, before, after) in [
+        ("children", r#"pane name="a"; children"#, "a", ""),
+        ("children", r#"children; pane name="a""#, "", "a"),
+        (
+            "children",
+            r#"pane name="a"; children; pane name="b""#,
+            "a",
+            "b",
+        ),
+        (&format!("{bar}; children"), "children", "bar", ""),
+        (
+            &format!("{bar}; children"),
+            r#"pane name="a"; children"#,
+            "bar a",
+            "",
+        ),
+        (
+            &format!("{bar}; children"),
+            r#"pane name="a"; pane name="b"; children"#,
+            "bar a b",
+            "",
+        ),
+        (
+            &format!("{bar}; children"),
+            r#"children; pane name="a""#,
+            "bar",
+            "a",
+        ),
+        (
+            &format!("{bar}; pane {{ children; }}"),
+            "children",
+            "bar",
+            "",
+        ),
+        (
+            &format!("pane {{ children; }}; {bar}"),
+            "children",
+            "",
+            "bar",
+        ),
+    ] {
+        for (template_stacked, consumer_stacked) in [
+            ("", "stacked=true"),
+            ("stacked=true", ""),
+            ("stacked=true", "stacked=true"),
+        ] {
+            let raw_layout = format!(
+                "layout {{ pane_template name=\"t\" {template_stacked} {{ {template}; }}; pane;
+                 swap_tiled_layout {{ tab {{ t {consumer_stacked} {{ {consumer}; }}; }}; }}; }}"
+            );
+            let layout = parse_children_layout(&raw_layout);
+            let layout = first_swap_tiled_layout(&layout);
+            let [before, after]: [Vec<&str>; 2] =
+                [before, after].map(|names| names.split_whitespace().collect());
+            let named = before.len() + after.len();
+            for pane_count in named + 1..=6 {
+                let mut expected = before.clone();
+                expected.resize(pane_count - after.len(), "-");
+                expected.extend(&after);
+                assert_eq!(
+                    swap_pane_names(layout, pane_count),
+                    expected,
+                    "{raw_layout}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_second_children_node_in_one_block_is_a_layout_error() {
     for layout in [
