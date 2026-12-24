@@ -299,6 +299,9 @@ fn inventory(executable: &Path, data_dir: &Path) -> Result<Installation> {
 // Raw release objects are the original on-disk format. Older helpers also
 // refuse to prepare when this value differs from the release they were given.
 const ROLLED_BACK_RECEIPT: &str = "rolled_back";
+/// Another update released what this operation had staged. Unlike [`ROLLED_BACK_RECEIPT`], it
+/// also answers for a rollback that arrives once the other update owns the installation.
+const DISCARDED_RECEIPT: &str = "discarded";
 
 struct ParticipantReceipt {
     path: PathBuf,
@@ -351,15 +354,26 @@ impl ParticipantReceipt {
 
     fn pinned_release(&self) -> Result<Option<serde_json::Value>> {
         let pinned: Option<serde_json::Value> = update::transaction::read_json(&self.path)?;
+        let decision = pinned.as_ref().and_then(serde_json::Value::as_str);
         anyhow::ensure!(
-            pinned.as_ref().and_then(serde_json::Value::as_str) != Some(ROLLED_BACK_RECEIPT),
+            decision != Some(ROLLED_BACK_RECEIPT),
             "this operation was rolled back; begin a new update"
+        );
+        anyhow::ensure!(
+            decision != Some(DISCARDED_RECEIPT),
+            "another update took over this installation; begin a new update"
         );
         Ok(pinned)
     }
 
-    fn record_rollback(&self) -> Result<()> {
-        journal::atomic_json(&self.path, &ROLLED_BACK_RECEIPT)?;
+    /// A receipt that cannot be read proves nothing, and a rollback replaces it.
+    fn discarded(&self) -> bool {
+        update::transaction::read_json::<serde_json::Value>(&self.path)
+            .is_ok_and(|receipt| receipt.is_some_and(|receipt| receipt == DISCARDED_RECEIPT))
+    }
+
+    fn record(&self, decision: &str) -> Result<()> {
+        journal::atomic_json(&self.path, &decision)?;
         // atomic_json synced the participants directory. Its own entry and
         // ancestors can still be new, even if a previous attempt made them.
         let directory = self
@@ -407,6 +421,37 @@ fn sync_receipt_parents(
             .with_context(|| format!("sync participant directory {}", parent.display()))?;
     }
     Ok(())
+}
+
+/// Release what `operation` staged here if its session journal is on another host, or finished
+/// without this installation. The caller holds the installation locks and has established that
+/// the operation published nothing. Returns false if the operation is unfinished on this host,
+/// whose coordinator then decides.
+pub(crate) fn discard_foreign_staging(
+    executable: &Path,
+    data_dir: &Path,
+    operation: &str,
+    discard: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    let receipt = ParticipantReceipt::new(executable, data_dir, operation)?;
+    let session = data_dir.join("updates").join(operation);
+    if session
+        .join("journal.json")
+        .try_exists()
+        .context("inspect interrupted session update")?
+    {
+        let journal = yinz_runtime::session_update::read_journal(&session)?;
+        if !matches!(journal["phase"].as_str(), Some("Complete" | "Failed")) {
+            return Ok(false);
+        }
+    }
+    // A helper that still works for the operation holds this lock.
+    let _guard = receipt.lock(operation)?;
+    // The operation can still be running, and must neither publish nor require recovery. Record
+    // that first: if this helper dies in between, the staged files are found and discarded again.
+    receipt.record(DISCARDED_RECEIPT)?;
+    discard().context("discard an update that never took effect here")?;
+    Ok(true)
 }
 
 pub(crate) fn participate(
@@ -521,16 +566,20 @@ pub(crate) fn participate(
         } => {
             let receipt = ParticipantReceipt::new(&executable, &data_dir, &operation)?;
             let _guard = receipt.lock(&operation)?;
+            let discarded = receipt.discarded();
             update::transaction::Transaction::lookup_for_rollback(
                 &executable,
                 &data_dir,
                 &operation,
-                prepare_unconfirmed,
+                prepare_unconfirmed || discarded,
                 |mut transaction| {
                     if let Some(transaction) = &mut transaction {
-                        transaction.rollback_participant(prepare_unconfirmed)?;
+                        transaction.rollback_participant(prepare_unconfirmed || discarded)?;
                     }
-                    receipt.record_rollback()
+                    if discarded {
+                        return Ok(());
+                    }
+                    receipt.record(ROLLED_BACK_RECEIPT)
                 },
             )
             .context("roll back participant installation")?;
@@ -541,6 +590,9 @@ pub(crate) fn participate(
             let operation = request
                 .operation()
                 .context("participant operation is missing")?;
+            if matches!(request, ParticipantRequest::Publish { .. }) {
+                ParticipantReceipt::new(&executable, &data_dir, operation)?.pinned_release()?;
+            }
             let mut transaction =
                 update::transaction::Transaction::open(&executable, &data_dir, operation)?;
             match request {

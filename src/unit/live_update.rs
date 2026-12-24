@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "client_update_real.rs"]
 mod client_update_real;
+#[path = "live_update_discard.rs"]
+mod discard_tests;
 #[path = "live_update_journal.rs"]
 mod journal_tests;
 

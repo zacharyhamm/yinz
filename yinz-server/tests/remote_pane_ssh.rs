@@ -3104,6 +3104,15 @@ mod live_update {
     ) -> anyhow::Result<()> {
         anyhow::bail!("the SSH transaction fixture cannot recover session updates")
     }
+
+    pub(crate) fn discard_foreign_staging(
+        _executable: &std::path::Path,
+        _data_dir: &std::path::Path,
+        _operation: &str,
+        _discard: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Session CLI requests use the far server while their file inputs remain on this machine.

@@ -432,6 +432,11 @@ impl Transaction {
         self.rollback()
     }
 
+    /// Whether this record proves that the installation never began to change.
+    fn unpublished(&self) -> bool {
+        matches!(self.journal.status, Status::Staging | Status::Prepared)
+    }
+
     pub(crate) fn rollback(&mut self) -> Result<()> {
         anyhow::ensure!(
             self.journal.status != Status::Committed,
@@ -442,11 +447,10 @@ impl Transaction {
         }
         self.location.check_claim(&self.journal.operation)?;
         self.verify_roots()?;
-        let was_staging = self.journal.status == Status::Staging;
-        self.set_status(Status::RollingBack)?;
-        // Staging cannot have published either resource. The optional identities
-        // also make an interrupted staging rollback safe to repeat.
-        if !was_staging {
+        // Publishing is recorded before the first exchange, so until then neither resource has
+        // changed. Leave the installed files alone, even if someone has replaced them since.
+        if !self.unpublished() {
+            self.set_status(Status::RollingBack)?;
             if let Some(new) = self.journal.new_binary {
                 transition(
                     &self.location.executable,
@@ -848,8 +852,22 @@ fn recover_journal(
 ) -> Result<()> {
     if !journal.status.terminal() && !journal.operation.starts_with("standalone-") {
         let operation = journal.operation.clone();
+        let mut transaction = Transaction { location, journal };
+        // The coordinator that staged this can run on another host, and it leaves the files here
+        // when it cannot reach this one any more. No recovery on this host can ask it, so rely
+        // on the record of what happened here. Anything that may have been published stays.
+        if transaction.unpublished()
+            && crate::live_update::discard_foreign_staging(
+                executable,
+                data_dir,
+                &operation,
+                || transaction.rollback(),
+            )?
+        {
+            return Ok(());
+        }
         // The coordinator invokes participant helpers which acquire these locks.
-        drop(location);
+        drop(transaction);
         crate::live_update::recover_operation(paths, data_dir, &operation)
             .context("recover interrupted session update; retry with `yinz update --recover` (using the original --data-dir)")?;
         let location = Location::lock(executable, data_dir)?;
