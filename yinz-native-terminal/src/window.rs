@@ -803,12 +803,7 @@ impl PendingSwitch {
             ServerToClientMsg::Exit { exit_reason } if self.attempt.is_some() => {
                 Ok(StagedUpdate::Exit(exit_reason))
             },
-            ServerToClientMsg::Exit {
-                exit_reason: ExitReason::Error(message),
-            } => Err(session::exit_error(message)),
-            ServerToClientMsg::Exit { exit_reason } => {
-                anyhow::bail!("the destination exited before rendering: {exit_reason}")
-            },
+            ServerToClientMsg::Exit { exit_reason } => Err(session::switch_exit_error(exit_reason)),
             ServerToClientMsg::SetMouseMode { enabled } => {
                 self.mouse_mode = enabled;
                 Ok(StagedUpdate::Waiting)
@@ -3441,11 +3436,7 @@ impl App {
     /// Whether a local opening for `host` takes part in in-place update: the CLI window's own
     /// interactive opening, as [`Self::opening_handshake`] decides once it is attached.
     fn local_participation(&self, host: Host) -> session::Participation {
-        if matches!(host, Host::YinzCli)
-            && self.args.record.is_none()
-            && self.args.duration_secs.is_none()
-            && !self.args.headless
-        {
+        if matches!(host, Host::YinzCli) && session::interactive(&self.args) {
             session::Participation::Participant
         } else {
             session::Participation::Declined
@@ -3459,9 +3450,7 @@ impl App {
     fn remote_participation(&self) -> session::Participation {
         if self.remote_updates.is_some()
             && self.recovery.is_some()
-            && self.args.record.is_none()
-            && self.args.duration_secs.is_none()
-            && !self.args.headless
+            && session::interactive(&self.args)
         {
             session::Participation::Participant
         } else {

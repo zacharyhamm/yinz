@@ -671,6 +671,14 @@ fn shell_path(path: &Path) -> String {
     argument
 }
 
+/// Whether a run with `args` is an interactive window rather than a capture: neither headless, nor
+/// recorded, nor limited in duration. Only an interactive window advertises session requests. A
+/// palette waits seconds for a client that advertises them and, as a headless capture, never
+/// answers.
+pub(crate) fn interactive(args: &TerminalArgs) -> bool {
+    !args.headless && args.record.is_none() && args.duration_secs.is_none()
+}
+
 /// Open an attachment over a forward. A participant opening is a remote CLI window's (#260):
 /// it advertises the native participant revision and source updates, and marks itself remote,
 /// so its restart record carries the forward's host. It never advertises the terminal client's
@@ -700,6 +708,7 @@ pub(crate) fn forwarded(
             timezone: yinz_runtime::client_time::capture_timezone(),
             retains_source_on_switch: !args.headless,
             supports_open_url: true,
+            supports_session_requests: interactive(args),
             native_participant: participant
                 .then_some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION),
             supports_source_update: participant,
@@ -1129,6 +1138,11 @@ fn prepare_selected(
         participation.participant() && !args.headless,
         cwd,
     );
+    if let ClientToServerMsg::FirstClientConnected { cli_assets }
+    | ClientToServerMsg::AttachClient { cli_assets, .. } = &mut opening
+    {
+        cli_assets.supports_session_requests = interactive(args);
+    }
     if let (
         Some(target),
         ClientToServerMsg::AttachClient {
@@ -1411,6 +1425,16 @@ pub(crate) fn exit_error(message: String) -> anyhow::Error {
         anyhow!("{message}\nRetry with --rows or --cols to give the initial layout more room.")
     } else {
         anyhow!("{message}")
+    }
+}
+
+/// Why a window cannot switch to a session that sent `reason` first. Only an error says what
+/// failed. The other reasons address a client that was attached, and the session may still run, as
+/// after a detach.
+pub(crate) fn switch_exit_error(reason: ExitReason) -> anyhow::Error {
+    match reason {
+        ExitReason::Error(message) => exit_error(message),
+        _ => anyhow!("the destination closed before the switch"),
     }
 }
 

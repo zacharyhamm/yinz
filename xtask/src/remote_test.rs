@@ -141,9 +141,7 @@ fn build_update_fixture(sh: &Shell, native: bool) -> anyhow::Result<()> {
     let host_checkout = remote_test_dir().join("update-release-host");
     let guest_checkout = remote_test_dir().join("update-release");
     let current = yinz_runtime::consts::VERSION;
-    // A prerelease extension sorts after the running alpha, using the real
-    // prerelease-inclusive release decision in the coordinator.
-    let next = format!("{current}.update-fixture");
+    let next = update_fixture_version(current)?;
     let mut checkouts = vec![host_checkout.as_path()];
     if !native {
         checkouts.push(&guest_checkout);
@@ -261,6 +259,60 @@ fn build_update_fixture(sh: &Shell, native: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A version that sorts right after `current` in the coordinator's real, prerelease-inclusive
+/// release decision: an extension of a prerelease, or a prerelease of the next patch.
+fn update_fixture_version(current: &str) -> anyhow::Result<String> {
+    if current.contains('-') {
+        return Ok(format!("{current}.update-fixture"));
+    }
+    let (minor, patch) = current
+        .rsplit_once('.')
+        .with_context(|| format!("version {current:?} has no patch number"))?;
+    let patch: u64 = patch
+        .parse()
+        .with_context(|| format!("read the patch number of version {current:?}"))?;
+    Ok(format!("{minor}.{}-update-fixture", patch + 1))
+}
+
+/// `manifest`, a `Cargo.toml` or `Cargo.lock` of the workspace, with its own packages at `next`
+/// instead of `current`. A package of a registry can have the version `current` too, and keeps it.
+fn stamp_update_fixture(manifest: &str, current: &str, next: &str) -> String {
+    manifest
+        .split_inclusive("\n\n")
+        .map(|block| {
+            let locked = block.starts_with("[[package]]");
+            if locked && block.lines().any(|line| line.starts_with("source = ")) {
+                return block.to_owned();
+            }
+            block
+                .split_inclusive('\n')
+                .map(|line| stamp_line(line, current, next))
+                .collect()
+        })
+        .collect()
+}
+
+/// One line of [`stamp_update_fixture`]: the version of a package, or a dependency on a path. The
+/// requirement of the latter may name an earlier prerelease of `current`, which `current` meets and
+/// a prerelease of the next patch does not.
+fn stamp_line(line: &str, current: &str, next: &str) -> String {
+    const VERSION: &str = "version = \"";
+    let release = current.split('-').next().unwrap_or(current);
+    let of_a_path = line.contains("path = ");
+    if !of_a_path && !line.starts_with(VERSION) {
+        return line.to_owned();
+    }
+    let stamped = line.split_once(VERSION).and_then(|(before, rest)| {
+        let (version, after) = rest.split_once('"')?;
+        let earlier = version
+            .strip_prefix(release)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+        (version == current || of_a_path && earlier)
+            .then(|| format!("{before}{VERSION}{next}\"{after}"))
+    });
+    stamped.unwrap_or_else(|| line.to_owned())
+}
+
 fn copy_update_fixture_sources(
     root: &Path,
     checkouts: &[&Path],
@@ -293,10 +345,8 @@ fn copy_update_fixture_sources(
             .file_name()
             .is_some_and(|name| name == "Cargo.toml" || name == "Cargo.lock")
         {
-            std::fs::read_to_string(&source)
-                .context("read fixture manifest")?
-                .replace(current, next)
-                .into_bytes()
+            let manifest = std::fs::read_to_string(&source).context("read fixture manifest")?;
+            stamp_update_fixture(&manifest, current, next).into_bytes()
         } else {
             std::fs::read(&source).context("read update fixture source")?
         };
@@ -596,3 +646,7 @@ fn wait_for_sshd() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(200));
     }
 }
+
+#[cfg(test)]
+#[path = "unit/remote_test.rs"]
+mod tests;

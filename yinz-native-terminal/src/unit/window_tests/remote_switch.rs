@@ -716,7 +716,8 @@ fn a_switch_that_fails_shows_why_and_stays_on_its_source() {
     source.pump("the ended session", |app| app.pending_switch.is_none());
     let notice = source.app.switch_notice.take().unwrap();
     assert!(
-        notice.contains("other / work") && notice.contains("exited before rendering"),
+        notice.contains("other / work")
+            && notice.ends_with("\nthe destination closed before the switch"),
         "{notice}"
     );
     source.assert_unswitched();
@@ -1019,6 +1020,7 @@ fn a_switch_on_its_host_adopts_the_session_and_keeps_the_host() {
     let (mut staged, assets, asked) = held.open_at(&mut source);
     assert_eq!(asked, focus);
     assert!(assets.native_remote && assets.native_participant.is_some());
+    assert!(assets.supports_session_requests);
     assert_eq!(assets.over_ssh, Some(true));
     let created = RemoteTarget::Create("work".into());
     assert_eq!(
@@ -1125,8 +1127,8 @@ fn a_switch_on_its_host_refuses_what_it_cannot_pass_on() {
     }
     let mut source = Source::on_host(TEST, Mode::Relay, &Replacements::default());
     let unnamed = "Could not switch to a new session on host. Esc dismisses.\n\
-                   A switch on an SSH host needs a session name. To start a session there, run \
-                   `yinz terminal --remote host NAME --create`.";
+                   A switch on an SSH host needs a session name. Enter a name and try again, or \
+                   start a session there with `yinz terminal --remote host NAME --create`.";
     let overridden = "Could not switch to host / work. Esc dismisses.\n\
                       A switch on an SSH host cannot change the layout or directory. Switch to \
                       the session by its name alone.";

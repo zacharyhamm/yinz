@@ -113,7 +113,16 @@ pub(crate) mod hooks {
     static GATE: AtomicU8 = AtomicU8::new(UNARMED);
     static HOLD: Mutex<Option<fn(HoldPoint)>> = Mutex::new(None);
     static OBSERVER: Mutex<Option<fn(&Observed)>> = Mutex::new(None);
-    static TYPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static INPUT: Mutex<Vec<Input>> = Mutex::new(Vec::new());
+
+    /// What the surface-free fixture driver gives its window, as a user would.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Input {
+        /// Text through the production typed-text path, as an IME commit (#258).
+        Text(String),
+        /// A press of this key without modifiers.
+        Key(winit::keyboard::NamedKey),
+    }
 
     /// Defer every later successor's Consume request until [`open_consume_gate`].
     pub fn arm_consume_gate() {
@@ -161,17 +170,16 @@ pub(crate) mod hooks {
             .is_some()
     }
 
-    /// Queue `text` for the surface-free fixture driver to type into its window through the
-    /// production typed-text path, as an IME commit would (#258).
-    pub fn type_text(text: String) {
-        TYPED
+    /// Queue `input` for the surface-free fixture driver, which gives it to its window in order.
+    pub fn queue_input(input: Input) {
+        INPUT
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .push(text);
+            .push(input);
     }
 
-    pub(in crate::window) fn take_typed() -> Vec<String> {
-        std::mem::take(&mut *TYPED.lock().unwrap_or_else(|error| error.into_inner()))
+    pub(in crate::window) fn take_input() -> Vec<Input> {
+        std::mem::take(&mut *INPUT.lock().unwrap_or_else(|error| error.into_inner()))
     }
 }
 

@@ -3,13 +3,16 @@ use std::{
     ffi::OsString,
     io::Write,
     os::unix::process::CommandExt,
-    sync::{Arc, OnceLock},
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, Arc, OnceLock},
+    time::{Duration, Instant},
 };
+use yinz_client::remote_sessions::{self, PreparedRemote, RemoteTarget};
 use yinz_client::update::resume::{
     self, ExecutableIdentity, NativeCallbacks, NativeClaim, NativeInput,
 };
-use yinz_native_terminal::restart_fixture::{self as fx, HoldPoint, Launch, Observed};
+use yinz_native_terminal::restart_fixture::{self as fx, HoldPoint, Input, Launch, Observed};
+use yinz_native_terminal::{Reattach, RemoteSettings};
 use yinz_runtime::RuntimePaths;
 use yinz_types::input::native_terminal::RemoteTransport;
 use yinz_types::update_client::{
@@ -251,8 +254,8 @@ fn children() -> Vec<u32> {
 
 /// The settings of a remote source, which its successor takes from the record: this process's
 /// `PATH`, which names the fixture's ssh, as the launcher's configured environment would.
-fn remote_settings(transport: RemoteTransport) -> yinz_native_terminal::RemoteSettings {
-    yinz_native_terminal::RemoteSettings {
+fn remote_settings(transport: RemoteTransport) -> RemoteSettings {
+    RemoteSettings {
         env: yinz_types::envs::EnvironmentVariables::from_data(std::collections::HashMap::from([
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
         ])),
@@ -260,36 +263,54 @@ fn remote_settings(transport: RemoteTransport) -> yinz_native_terminal::RemoteSe
     }
 }
 
-/// The launcher's attach-only reattachment (#260), as `yinz terminal --remote` builds it:
-/// each attempt prepares a forward to the existing session with the recorded settings.
-fn remote_reattach(
-    paths: &RuntimePaths,
-    host: String,
-    settings: yinz_native_terminal::RemoteSettings,
-) -> yinz_native_terminal::Reattach {
-    let sockets = paths.socket_dir().to_owned();
+/// A forward to `target` on `host` with a window's settings, as `yinz terminal` prepares every one.
+fn connect(
+    sockets: &Path,
+    host: &str,
+    target: RemoteTarget,
+    settings: &RemoteSettings,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> anyhow::Result<PreparedRemote> {
     // This process is not `yinz`, which runs its own image as the tunnel's helper.
     let helper = match settings.transport {
         RemoteTransport::Ssh => None,
-        RemoteTransport::Quic => std::env::var_os(YINZ_ENV).map(std::path::PathBuf::from),
+        RemoteTransport::Quic => std::env::var_os(YINZ_ENV).map(PathBuf::from),
     };
+    remote_sessions::prepare_remote(
+        sockets,
+        host,
+        target,
+        helper.as_deref(),
+        &settings.env,
+        deadline,
+        cancelled,
+    )
+}
+
+/// The launcher's attach-only reattachment (#260), as `yinz terminal --remote` builds it:
+/// each attempt prepares a forward to the existing session with the recorded settings.
+fn remote_reattach(paths: &RuntimePaths, host: String, settings: RemoteSettings) -> Reattach {
+    let sockets = paths.socket_dir().to_owned();
     Arc::new(move |name, cancelled, deadline| {
-        yinz_client::remote_sessions::prepare_remote(
-            &sockets,
-            &host,
-            yinz_client::remote_sessions::RemoteTarget::Attach(name.to_owned()),
-            helper.as_deref(),
-            &settings.env,
-            deadline,
-            cancelled,
-        )
+        let target = RemoteTarget::Attach(name.to_owned());
+        connect(&sockets, &host, target, &settings, deadline, cancelled)
     })
 }
 
 fn remote_hooks() -> yinz_native_terminal::RemoteHooks {
     yinz_native_terminal::RemoteHooks {
         reattach: remote_reattach,
-        prepare: |_, _, _, _, _, _| anyhow::bail!("the fixture has no session picker"),
+        prepare: |paths, host, target, settings, deadline, cancelled| {
+            connect(
+                paths.socket_dir(),
+                host,
+                target,
+                settings,
+                deadline,
+                cancelled,
+            )
+        },
         exit: yinz_native_terminal::RemoteExit {
             publish: |_| {},
             terminate: |status| std::process::exit(status),
@@ -328,13 +349,17 @@ fn source(args: &[OsString]) -> anyhow::Result<i32> {
     let paths = process_paths()?;
     // The source window's screens, so a case sees pane content before the update (#258).
     fx::set_observer(observed);
-    HOLDS.get_or_init(|| Holds::from_env(None));
+    let holds = HOLDS.get_or_init(|| Holds::from_env(None));
     fx::set_hold(hold_point);
+    if holds.points.is_empty() && !desktop() {
+        std::thread::spawn(read_input);
+    }
     let options = fx::SourceOptions {
         installation: None,
         failures,
         real_exec: true,
         on_launch: Some(launched),
+        hooks: (!desktop()).then(remote_hooks),
     };
     if let Some(host) = host {
         anyhow::ensure!(!desktop(), "a remote source window runs surface-free");
@@ -388,22 +413,31 @@ fn desktop_source(
     Ok(0)
 }
 
-/// Type each stdin line `type:<text>` into the successor's window as `<text>` and a newline,
-/// through the production typed-text path, until end of input. Reads are unbuffered, as for
-/// held points.
-fn type_lines() {
+/// Give the window the input that each stdin line names, until end of input: `type:<text>` types
+/// `<text>` and a newline through the production typed-text path, and `key:enter` and `key:escape`
+/// press that key. Reads are unbuffered, as for held points, so what is written after an exec is
+/// the successor's.
+fn read_input() {
     let mut line = Vec::new();
     loop {
         let mut byte = [0u8; 1];
         match nix::unistd::read(std::io::stdin(), &mut byte) {
             Ok(1) if byte[0] == b'\n' => {
-                let text = String::from_utf8_lossy(&std::mem::take(&mut line)).into_owned();
-                match text.strip_prefix("type:") {
-                    Some(text) => {
-                        fx::type_text(format!("{text}\n"));
+                let line = String::from_utf8_lossy(&std::mem::take(&mut line)).into_owned();
+                match line.split_once(':') {
+                    Some(("type", text)) => {
+                        fx::queue_input(Input::Text(format!("{text}\n")));
                         report(serde_json::json!({ "event": "typed", "text": text }));
                     },
-                    None => report(serde_json::json!({ "event": "ignored-line", "line": text })),
+                    Some(("key", key @ ("enter" | "escape"))) => {
+                        let named = match key {
+                            "enter" => fx::NamedKey::Enter,
+                            _ => fx::NamedKey::Escape,
+                        };
+                        fx::queue_input(Input::Key(named));
+                        report(serde_json::json!({ "event": "pressed", "key": key }));
+                    },
+                    _ => report(serde_json::json!({ "event": "ignored-line", "line": line })),
                 }
             },
             Ok(1) => line.push(byte[0]),
@@ -448,9 +482,9 @@ fn resume_entry(args: &[OsString]) -> i32 {
     fx::set_hold(hold_point);
     fx::set_observer(observed);
     if holds.points.is_empty() && !desktop() {
-        // Held points own stdin bytes, and only the surface-free driver types queued text:
-        // an unheld headless successor takes typed lines (#258).
-        std::thread::spawn(type_lines);
+        // Held points own stdin bytes, and only the surface-free driver takes queued input:
+        // an unheld headless successor reads input lines (#258).
+        std::thread::spawn(read_input);
     }
     let paths = match process_paths() {
         Ok(paths) => Arc::new(paths),

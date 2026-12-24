@@ -135,6 +135,7 @@ impl Participant {
             Some(update_client::NATIVE_PARTICIPANT_REVISION)
         );
         assert!(assets.supports_source_update && assets.native_remote);
+        assert!(assets.supports_session_requests);
         let dir = tempfile::tempdir().unwrap();
         let executable = installation(dir.path());
         window
@@ -367,6 +368,7 @@ impl Participant {
             Some(update_client::NATIVE_PARTICIPANT_REVISION),
             "the reconnect opens as a participant"
         );
+        assert!(assets.supports_session_requests);
         assert_eq!(assets.over_ssh, Some(true));
         peer.send(advertisement(Some(
             yinz_types::render_negotiation::REVISION,
@@ -680,6 +682,7 @@ fn remote_native_restart_refused_before_exec_stays_attached_until_the_reconnect_
         Some(update_client::NATIVE_PARTICIPANT_REVISION),
         "the reconnect opens as a participant"
     );
+    assert!(assets.supports_session_requests);
     peer.send(advertisement(Some(
         yinz_types::render_negotiation::REVISION,
     )));
@@ -1054,6 +1057,7 @@ fn remote_duration_limited_window_declines_updates() {
     });
     assert!(assets.native_participant.is_none());
     assert!(!assets.supports_source_update && !assets.native_remote);
+    assert!(!assets.supports_session_requests);
     assert!(window.app.updates.is_none());
     window.finish();
 }

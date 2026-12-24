@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{SendError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
-use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
+use yinz_ipc::ipc::ServerToClientMsg;
 
 pub(super) const READER_QUEUE_CAPACITY: usize = 2;
 
@@ -170,11 +170,8 @@ impl ReaderMessages {
             let messages = state.messages.as_ref();
             let said = messages.into_iter().flatten().find_map(|message| {
                 Some(match message {
-                    Ok(ServerToClientMsg::Exit {
-                        exit_reason: ExitReason::Error(message),
-                    }) => crate::session::exit_error(message.clone()),
                     Ok(ServerToClientMsg::Exit { exit_reason }) => {
-                        anyhow::anyhow!("the session ended: {exit_reason}")
+                        crate::session::switch_exit_error(exit_reason.clone())
                     },
                     Ok(_) => return None,
                     Err(error) => anyhow::anyhow!("{error:#}"),

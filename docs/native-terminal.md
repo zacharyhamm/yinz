@@ -885,13 +885,24 @@ such as `./layouts/default` to select an extensionless file directly. For a
 new native session, the server checks the same selected file, swap and pane
 contents as it opens them, and reports any unusable input.
 
-In the command palette, **Switch session** lists the current server’s running
-and saved sessions. The `OpenSessions` action opens that list directly. So does
-a click on the host name in the tab bar or the compact bar. A click on the
-session name does nothing, and one on the path of a nested session still goes to
-the session around it. To reach a session on a different machine, open a new
-window with `yinz terminal --remote HOST -- NAME`. To open a client-local
-session from a forwarded window, run `yinz terminal -- NAME` on the client.
+In the command palette, **Switch session** lists the running sessions of this
+machine and of every remembered SSH host, and the saved sessions of the server
+that the window is on. Choose one to move the window there, also from one
+machine to another. A host is remembered once a native window or
+`yinz attach --remote HOST` has shown a session there, so open the first window
+on a new host with `yinz terminal --remote HOST`. Another machine offers only
+its running sessions. A saved session is restored on the machine that the window
+is on. To restore one on another machine, first switch to a running session
+there, or use `yinz terminal --remote HOST NAME --create`.
+
+While the destination opens, the window stays on its session, and Esc stops the
+switch. If the switch fails, the palette shows the reason and the window stays
+where it is.
+
+The `OpenSessions` action opens the list directly. So does a click on the host
+name in the tab bar or the compact bar. A click on the session name does
+nothing, and one on the path of a nested session still goes to the session
+around it.
 
 A `SwitchSession` keybinding gets tab metadata from the primary layout when
 available. Its swap is read only when that layout
@@ -1859,9 +1870,7 @@ labeled forward identifies its source by alias, and an unlabeled forward
 identifies it as the current server. The server supplies its own running and
 saved rows. Replacing or cancelling a search retires its results. A snapshot
 larger than 256 KiB returns an explicit inventory error for that poll. An SSH
-host whose raw inventory response exceeds 4 MiB shows a size error in its row. The
-native palette uses the current-server fallback until graphical clients advertise
-session requests.
+host whose raw inventory response exceeds 4 MiB shows a size error in its row.
 
 A graphical window of the `yinz` command can open a session on an SSH host beside the one
 it shows. The second attachment has its own forward. The source keeps its input and rendering
@@ -1907,7 +1916,9 @@ says that the switch was dropped, after it has reconnected or in the error that 
 
 A commit makes the prepared session the one on screen. The window first checks that the
 session is still connected and tells it the window's current size. If that fails, the commit
-is refused with the reason, the prepared session is released and the current one stays. A
+is refused with the reason, the prepared session is released and the current one stays. For a
+session that ended or detached the window meanwhile, the reason is `the destination closed before
+the switch`. A
 commit that comes before the status is ready is refused too, and the preparation goes on.
 Otherwise the window answers on the current connection, detaches from it and shows the held
 frame, followed by what the session has sent since. Input goes only to the new session from
@@ -1921,13 +1932,19 @@ machine there is no recovery, so nothing reconnects to the host that the window 
 SSH connection is released on another thread once the old session has closed the attachment, or
 after half a second. The end of the run cuts that wait short.
 
-Windows do not advertise session requests yet, so the palette still uses its fallback.
+An interactive window advertises session requests in every opening: a new, attached or restored
+session, a forwarded one, each session that it switches or reconnects to, and the promoted
+successor of an in-place update. A window opened through the library does too, and refuses a
+session on an SSH host with the reason. Runs with `--headless`, `--record` or `--duration-secs` do
+not advertise them. For those, and for clients of older builds, the palette lists the sessions of
+the current server only and lets that server switch.
 
 | Forwarded AttachClient fields | Values |
 |---|---|
 | Terminal assets | Reported size, host-terminal environment, timezone and requested tab/pane focus. `over_ssh` is true, also on the QUIC tunnel. |
 | Source retention | True for graphical switching, false for headless capture. |
-| Session requests, in-place update, source update, checked native layout | False. Update and bootstrap fields are empty, and no forwarded window advertises the terminal client's in-place update. Only the interactive `yinz terminal --remote` window, over the forward its own process prepared, advertises the native participant revision, source updates and `native_remote_participant` (#260); embedded forwards (`run_forwarded`), recordings, duration-limited runs and headless captures never do. Local CLI windows advertise the revision and source updates (see [Native restart](#native-restart) and [SOURCE_UPDATES.md](SOURCE_UPDATES.md#native-windows)). |
+| Session requests | True for an interactive window, false for headless captures, recordings and duration-limited runs. |
+| In-place update, source update, checked native layout | False. Update and bootstrap fields are empty, and no forwarded window advertises the terminal client's in-place update. Only the interactive `yinz terminal --remote` window, over the forward its own process prepared, advertises the native participant revision, source updates and `native_remote_participant` (#260); embedded forwards (`run_forwarded`), recordings, duration-limited runs and headless captures never do. Local CLI windows advertise the revision and source updates (see [Native restart](#native-restart) and [SOURCE_UPDATES.md](SOURCE_UPDATES.md#native-windows)). |
 | Config, config directory, clean, layout, data directory, maximum panes, cwd, debug and other local options | Wire defaults. The destination server supplies its session settings. |
 
 ### Frame features and image media
@@ -3204,8 +3221,9 @@ window reconnects to the restart target, the replacement, as a participant, neve
 staying on the retired source. Esc cannot cancel that reconnect: after a failed exec
 the window has no attachment left, and before one it is still on the source that commit
 retires. Its overlay says the window was not updated and that input resumes when the
-session appears. The reconnect only attaches, on the machine of the session on screen and at
-the tab and pane that the update asked for. It never starts a session or restores a saved
+session appears. The reconnect only attaches, on the machine of the session on screen. For a
+session on this machine it returns to the tab and pane that the update asked for. Over SSH it
+attaches by the session's name, and the server chooses the focus. It never starts a session or restores a saved
 one, so a local target that has ended fails it. If the reconnect fails or times out, the
 window shows an error window with `yinz terminal -- SESSION` and the `--resume-client`
 recovery instead of silently dropping input. Unlike the reconnect, that command restores the
@@ -3476,13 +3494,18 @@ ordering points: a non-blocking consume deferral, holds after Consume and after 
 an interruption between the consumption marker and the unlink, and the shim's own
 pre-admission hold. The surface-free driver also reports each window's visible text
 when it changes, so a case can see a source window's and a successor's pane content. A
-headless successor with no armed ordering point types lines from the test through the
-production typed-text path. Those hooks compile only with `attachment-test-support`, and only
+headless source or successor with no armed ordering point takes input from the test, one line at
+a time: `type:TEXT` goes through the production typed-text path, and `key:enter` and `key:escape`
+through the production key path. Those hooks compile only with `attachment-test-support`, and only
 test code arms them. The shipped binary has no environment or argv switch that reaches
 them. A case that acts after readiness defers the successor at the consume gate and runs
 the coordinator to completion first: the worker has exited with the journal Complete
 and the original restarted, so its session update lock is free for a later
 `--resume-client`.
+
+`src/unit/native_switch.rs` (#1130) drives the same shim, without an update, through the real
+session palette: the window moves between this machine and two stub SSH hosts, restores a saved
+session on the machine it is on, and stays on its session after a cancelled or failed switch.
 
 The `native_restart_remote_*` cases need no Docker. Their window reaches the session through a stub
 `ssh`, a real relay and a real tunnel helper. They check that the helper is gone when the successor
@@ -3502,6 +3525,7 @@ acceptance is tracked as #432.
 
 ```sh
 cargo x test -- -p yinz -E 'binary(yinz) & test(/^live_update::tests::client_update_real::native_restart::/)' --no-tests fail
+cargo x test -- -p yinz -E 'test(/^live_update::tests::client_update_real::native_switch::/)' --no-tests fail
 # Linux with sway, Xwayland and wl-clipboard:
 cargo x test -- -p yinz --run-ignored only -j 2 -E 'binary(yinz) & test(/^live_update::tests::client_update_real::restart_desktop::/)' --no-tests fail
 ```

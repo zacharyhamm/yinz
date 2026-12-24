@@ -111,7 +111,10 @@ remembered hosts over SSH, instead of attaching directly to the only local sessi
   The host may have created the session by then. If the switch fails, the window shows the reason
   and stays on the current session. A switch without a session name, or with a layout or a
   directory, is refused. The window never opens a session of that name on this machine instead. To
-  reach another machine, open a new window with `yinz terminal --remote HOST -- NAME`.
+  move the window to another machine, choose a session from
+  [**Switch session**](native-terminal.md) in the command palette. It lists the running sessions of
+  this machine and of every remembered host. A new host must first be remembered: open a window
+  there with `yinz terminal --remote HOST`.
 
 Run the terminal client on your machine and keep the session server on an SSH host:
 
@@ -469,7 +472,7 @@ The remote host resolves session configuration, layouts, plugins, working direct
 
 Remote attach rejects `--index`, `--create-background`, `--force-run-commands`, layout overrides, data-directory overrides, and the `options` subcommand. Configure session behavior on the remote host before attaching.
 
-A named session switch stays on the same SSH host, in the terminal client and in a native window opened with `--remote`. The client creates or restores that named session if necessary. Unnamed switch/create requests and switch requests with layout or directory overrides fail with an error.
+A named `SwitchSession` request, from a keybinding or `yinz action switch-session`, stays on the same SSH host, in the terminal client and in a native window opened with `--remote`. The command palette can also [switch to another machine](#local-sessions-from-other-builds). For a named request the client creates or restores that named session if necessary. Unnamed switch/create requests and switch requests with layout or directory overrides fail with an error.
 
 ## The SSH mark
 
@@ -501,7 +504,7 @@ A client or a session from an older build shows no mark.
 
 Local sessions share one socket directory per client/server contract version (`…/yinz/cv1/`). Builds with the same contract version list, attach to, and warp panes between each other's sessions. A build that only adds messages keeps the contract version, and gates the new messages on a capability each peer advertises.
 
-Switching sessions across machines from the session palette needs a client that advertises session requests. A client from an older build can still open the palette. It lists the current server's running and saved sessions and switches between them in place. Reattach with a current Yinz build to see local and remote destinations.
+Switching sessions across machines from the session palette needs a client that advertises session requests. The terminal client and interactive native windows of this build do. Native runs with `--headless`, `--record` or `--duration-secs` do not. A client from an older build can still open the palette. It lists the current server's running and saved sessions and switches between them in place. Reattach with a current Yinz build to see local and remote destinations.
 
 If a switch to another machine fails, the palette stays open with the reason and asks every machine for its sessions again. Until a machine answers, its earlier sessions stay listed as **Not confirmed** and cannot be chosen. If the machine cannot be reached, choosing one of them asks again.
 
@@ -782,6 +785,25 @@ receipts using the production installation transaction, then request the product
 coordinator through each running server. Release discovery and downloading are excluded;
 running/installed version decisions, client reexec, SSH reconnection, retained
 builtins, readiness, commit, and installation claim cleanup are exercised.
+
+### Switching between machines in a native window
+
+These cases move one window between machines from the command palette. The window runs without a
+display, from the `native_restart` example. The second host is a second alias for the same container
+with its own home, cache and sockets. They cover a switch from a local session to an SSH host and
+back, two hosts with the same session name, a switch that is cancelled or that fails because the
+link is down, and an in-place update of the host that the window moved to:
+
+```sh
+cargo build --example native_restart
+cargo x remote-test --build --update-fixtures
+cargo x remote-test --test -- --exact live_update::tests::client_update_real::sequential_ssh::native_switch::switches_from_local_to_remote_and_back
+cargo x remote-test --test -- --exact live_update::tests::client_update_real::sequential_ssh::native_switch::switches_between_hosts_with_one_session_name
+cargo x remote-test --test -- --exact live_update::tests::client_update_real::sequential_ssh::native_switch::cancelled_and_failed_switches_keep_the_current_session
+cargo x remote-test --test -- --exact live_update::tests::client_update_real::sequential_ssh::native_switch::update_after_a_switch_restarts_in_place_on_the_new_host
+```
+
+`src/unit/native_switch.rs` has the cases that need no container.
 
 ### Sleep and wake
 

@@ -30,9 +30,13 @@
 //! consumed early. The hooks it arms are compiled only with `attachment-test-support`.
 //!
 //! Headless source windows and successors report their visible text as `screen` lines whenever it
-//! changes (#258). A headless successor with no armed point reads stdin lines `type:<text>`
-//! and types `<text>` and a newline into its window through the production typed-text path;
-//! with an armed point, stdin belongs to the holds and no line reader runs.
+//! changes (#258). One with no armed point reads stdin lines: `type:<text>` types `<text>` and a
+//! newline into its window through the production typed-text path, and `key:enter` and
+//! `key:escape` press that key, so a case can choose from the session's palette (#1130). With an
+//! armed point, stdin belongs to the holds and no line reader runs.
+//!
+//! A headless source window reaches SSH hosts as one of the `yinz` command does, so it can switch to
+//! their sessions. Its `ssh` is the first in the `PATH` of its configured environment.
 #[cfg(unix)]
 mod unix;
 

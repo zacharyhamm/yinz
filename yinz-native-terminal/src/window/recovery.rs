@@ -632,8 +632,8 @@ impl PendingSwitch {
             .take()
             .with_context(|| {
                 format!(
-                    "A switch on an SSH host needs a session name. To start a session there, run \
-                     `yinz terminal --remote {} NAME --create`.",
+                    "A switch on an SSH host needs a session name. Enter a name and try again, or \
+                     start a session there with `yinz terminal --remote {} NAME --create`.",
                     yinz_runtime::session_checkpoint::shell_argument(&host)
                 )
             })?

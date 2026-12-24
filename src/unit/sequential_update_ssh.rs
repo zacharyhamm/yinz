@@ -11,6 +11,7 @@ const HOST: &str = "yinz-remote-pane";
 const WORKER: &str = "live_update::tests::client_update_real::sequential_ssh::prepare_worker";
 const OLD_PLUGIN: &str = "(define (load config) (yinz-log \"SEQUENTIAL_BUILTIN_OLD\"))";
 const NEW_PLUGIN: &str = "(define (load config) (yinz-log \"SEQUENTIAL_BUILTIN_NEW\"))";
+const NO_PLUGINS: &str = "load_plugins clear-defaults=true";
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -52,6 +53,62 @@ fn write_remote(path: &Path, text: &str) {
 }
 fn mounted(path: &Path) -> PathBuf {
     Path::new("/usr/src/yinz").join(path.strip_prefix(repo().join("target")).unwrap())
+}
+
+/// The environment of the machine that `root` is in the container: its own home, cache, sockets and
+/// sessions.
+fn far_environment(root: &Path) -> String {
+    format!("HOME={f}/home TMPDIR={f}/tmp XDG_CONFIG_HOME={f}/config XDG_DATA_HOME={f}/data XDG_CACHE_HOME={f}/cache XDG_RUNTIME_DIR={f}/runtime YINZ_TEST_CACHE_DIR={f}/cache YINZ_SOCKET_DIR={f}/sockets", f=root.display())
+}
+/// Install the served executable at `root` in the container, as a machine with these `plugins`.
+fn install_far(root: &Path, plugins: &str) {
+    remote(&format!("mkdir -p {f}/home {f}/tmp {f}/sockets {f}/cache {f}/config {f}/runtime {f}/data {f}/bin; cp {} {f}/yinz; cp -R /usr/src/yinz/remote-test/data/plugins {f}/data/", quote("/usr/src/yinz/remote-test/yinz"), f=root.display()));
+    write_remote(
+        &root.join("config.kdl"),
+        &format!("detachable_panes true\n{plugins}\ndefault_mode \"locked\"\n"),
+    );
+    write_remote(
+        &root.join("bin/yinz"),
+        &format!(
+            "#!/bin/sh\nexec env {} {f}/yinz --config {f}/config.kdl --data-dir {f}/data \"$@\"\n",
+            far_environment(root),
+            f = root.display()
+        ),
+    );
+    remote(&format!("chmod +x {}/bin/yinz", root.display()));
+}
+/// Run the `yinz` of the machine at `root` in the container.
+fn far_yinz(root: &Path, args: &[&str]) -> Vec<u8> {
+    let command = args
+        .iter()
+        .map(|arg| quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    remote(&format!("{}/bin/yinz {command}", root.display())).into_bytes()
+}
+/// The whole machine at `root` in the container belongs to one test, including replacement
+/// and retired endpoints after a failure. Never kill by the shared name.
+fn remove_far(root: &Path) {
+    let script = format!("for s in {f}/sockets/cv*/*; do [ -S \"$s\" ] || continue; {f}/bin/yinz kill-session \"${{s##*/}}\" >/dev/null 2>&1 || true; done; rm -rf {f}", f=root.display());
+    let _ = Command::new("docker")
+        .args([
+            "exec",
+            "--user",
+            "test",
+            "yinz-remote-pane",
+            "sh",
+            "-c",
+            &script,
+        ])
+        .output();
+}
+/// One pane that prints `READY-<marker>`, records its input below `root` and echoes it.
+fn session_layout(root: &Path, marker: &str) -> String {
+    let script = format!("echo $$ > {root}/pane.pid; n=0; trap 'n=$((n+1)); printf \"REPLAY-%s\\n\" \"$n\"' USR1; printf 'READY-{marker}\\n'; while :; do IFS= read -r line || continue; printf '%s\\n' \"$line\" >> {root}/input; printf 'ECHO-{marker}:%s\\n' \"$line\"; done", root=root.display());
+    format!(
+        "layout {{ pane command=\"/bin/sh\" {{ args \"-c\" {}; }}; }}",
+        serde_json::to_string(&script).unwrap()
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -165,6 +222,10 @@ struct Sessions {
 }
 impl Sessions {
     fn new() -> Self {
+        Self::with_plugins(NO_PLUGINS)
+    }
+    /// Both servers load these `plugins`.
+    fn with_plugins(plugins: &str) -> Self {
         // Executable generations and runtime logs live on disk. Keep the
         // socket/home root short even when the worktree has a long absolute path.
         let installation = tempfile::Builder::new()
@@ -193,21 +254,11 @@ impl Sessions {
             crate::live_update::artifacts::digest_file(&local.binary).unwrap(),
             crate::live_update::artifacts::digest_file(&newer).unwrap()
         );
-        fs::write(
-            local.root.path().join("config.kdl"),
-            "detachable_panes true\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\n",
-        )
-        .unwrap();
-        remote(&format!("mkdir -p {f}/home {f}/tmp {f}/sockets {f}/cache {f}/config {f}/runtime {f}/data {f}/bin {f}/candidate; cp {} {f}/yinz; cp {} {f}/candidate/yinz; cp -R /usr/src/yinz/remote-test/data/plugins {f}/data/; cp -R {f}/data/plugins {f}/candidate/", quote("/usr/src/yinz/remote-test/yinz"), quote(mounted(&fixtures.remote_binary).to_str().unwrap()), f=far.display()));
-        write_remote(
-            &far.join("config.kdl"),
-            "detachable_panes true\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\n",
-        );
+        install_far(&far, plugins);
+        remote(&format!("mkdir -p {f}/candidate; cp {} {f}/candidate/yinz; cp -R {f}/data/plugins {f}/candidate/", quote(mounted(&fixtures.remote_binary).to_str().unwrap()), f=far.display()));
         write_remote(&far.join("data/plugins/builtins/web.scm"), OLD_PLUGIN);
         write_remote(&far.join("candidate/plugins/builtins/web.scm"), NEW_PLUGIN);
-        let remote_environment = format!("HOME={f}/home TMPDIR={f}/tmp XDG_CONFIG_HOME={f}/config XDG_DATA_HOME={f}/data XDG_CACHE_HOME={f}/cache XDG_RUNTIME_DIR={f}/runtime YINZ_TEST_CACHE_DIR={f}/cache YINZ_SOCKET_DIR={f}/sockets", f=far.display());
-        write_remote(&far.join("bin/yinz"), &format!("#!/bin/sh\nexec env {remote_environment} {f}/yinz --config {f}/config.kdl --data-dir {f}/data \"$@\"\n", f=far.display()));
-        remote(&format!("chmod +x {}/bin/yinz", far.display()));
+        let remote_environment = far_environment(&far);
         let ssh_bin = local.root.path().join("ssh-bin");
         fs::create_dir(&ssh_bin).unwrap();
         // Only bootstrap commands get a disposable remote environment. Forwarding
@@ -215,7 +266,10 @@ impl Sessions {
         yinz_test_support::write_warm_script(&ssh_bin.join("ssh"), &format!("#!/bin/sh\nfor arg do\n shift\n case \"$arg\" in \"'yinz' \"*|\"yinz \"*) arg={}\"$arg\" ;; esac\n set -- \"$@\" \"$arg\"\ndone\nexec /usr/bin/ssh -F {} \"$@\"\n", quote(&format!("env {remote_environment} PATH={}/bin:/usr/local/bin:/usr/bin:/bin ", far.display())), quote(repo().join("target/remote-test/ssh_config").to_str().unwrap())));
         let local_path = format!("{}:{}", ssh_bin.display(), std::env::var("PATH").unwrap());
         // Both clients and the local server inherit this PATH through their config.
-        let config = format!("detachable_panes true\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\nenv {{ PATH {}; }}\n", serde_json::to_string(&local_path).unwrap());
+        let config = format!(
+            "detachable_panes true\n{plugins}\ndefault_mode \"locked\"\nenv {{ PATH {}; }}\n",
+            serde_json::to_string(&local_path).unwrap()
+        );
         fs::write(local.root.path().join("config.kdl"), config).unwrap();
         let remote_socket = far
             .join("sockets")
@@ -237,12 +291,7 @@ impl Sessions {
     }
     fn command(&self, far: bool, args: &[&str]) -> Vec<u8> {
         if far {
-            let command = args
-                .iter()
-                .map(|arg| quote(arg))
-                .collect::<Vec<_>>()
-                .join(" ");
-            remote(&format!("{}/bin/yinz {command}", self.far.display())).into_bytes()
+            far_yinz(&self.far, args)
         } else {
             self.local.success(args)
         }
@@ -255,12 +304,7 @@ impl Sessions {
         }
     }
     fn start_session(&self, far: bool) {
-        let root = self.root(far);
-        let script = format!("echo $$ > {}/pane.pid; n=0; trap 'n=$((n+1)); printf \"REPLAY-%s\\n\" \"$n\"' USR1; printf 'READY-{}\\n'; while :; do IFS= read -r line || continue; printf '%s\\n' \"$line\" >> {}/input; printf 'ECHO-{}:%s\\n' \"$line\"; done", root.display(), if far {"REMOTE"} else {"LOCAL"}, root.display(), if far {"REMOTE"} else {"LOCAL"});
-        let layout = format!(
-            "layout {{ pane command=\"/bin/sh\" {{ args \"-c\" {}; }}; }}",
-            serde_json::to_string(&script).unwrap()
-        );
+        let layout = session_layout(self.root(far), if far { "REMOTE" } else { "LOCAL" });
         self.command(
             far,
             &[
@@ -505,20 +549,7 @@ impl Sessions {
 }
 impl Drop for Sessions {
     fn drop(&mut self) {
-        // The entire far environment belongs to this test, including replacement
-        // and retired endpoints after a failure. Never kill by the shared name.
-        let script = format!("for s in {f}/sockets/cv*/*; do [ -S \"$s\" ] || continue; {f}/bin/yinz kill-session \"${{s##*/}}\" >/dev/null 2>&1 || true; done; rm -rf {f}", f=self.far.display());
-        let _ = Command::new("docker")
-            .args([
-                "exec",
-                "--user",
-                "test",
-                "yinz-remote-pane",
-                "sh",
-                "-c",
-                &script,
-            ])
-            .output();
+        remove_far(&self.far);
     }
 }
 
@@ -987,3 +1018,6 @@ fn sequence(remote_first: bool) {
 
 #[path = "sequential_update_ssh_native.rs"]
 mod native_window;
+
+#[path = "native_switch_ssh.rs"]
+mod native_switch;

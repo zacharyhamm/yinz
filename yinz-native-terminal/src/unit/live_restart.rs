@@ -13,7 +13,8 @@
 //!
 //! For the release-update acceptance (#258) the driver reports each window's visible text to
 //! an installed observer when it changes, and types queued fixture text through the production
-//! typed-text path, as an IME commit does.
+//! typed-text path, as an IME commit does. Queued keys go through the production key path, so a
+//! case can choose from the session's palette (#1130).
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use yinz_client::update::resume::{
@@ -37,7 +38,7 @@ pub struct Launch {
 }
 
 /// How a source window launches.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SourceOptions {
     /// The prepared installation the window reports, when not its own executable.
     pub installation: Option<std::path::PathBuf>,
@@ -47,6 +48,9 @@ pub struct SourceOptions {
     pub real_exec: bool,
     /// Called with each launch on the window thread, before any exec.
     pub on_launch: Option<fn(&Launch)>,
+    /// How a surface-free window reaches other SSH hosts, as the launcher's hooks let a window
+    /// of the `yinz` command. Without them it reaches none.
+    pub hooks: Option<crate::RemoteHooks>,
 }
 
 /// One participant per test process: the exec seam is a function pointer.
@@ -111,6 +115,10 @@ pub fn run_desktop_source(
     anyhow::ensure!(
         options.installation.is_none(),
         "a desktop source window installs from its own executable"
+    );
+    anyhow::ensure!(
+        options.hooks.is_none(),
+        "a desktop source window has no way to reach SSH hosts"
     );
     install_seam(&options);
     super::run_with(
@@ -320,7 +328,11 @@ impl NativeParticipant {
         let (send, launches) = mpsc::channel();
         *LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()) = Some(send);
         install_seam(&options);
-        let installation = options.installation;
+        let SourceOptions {
+            installation,
+            hooks,
+            ..
+        } = options;
         let stop = Arc::new(AtomicBool::new(false));
         let (attached, ready) = mpsc::channel();
         let session = session.to_owned();
@@ -352,6 +364,7 @@ impl NativeParticipant {
                     )?;
                     app.splash = None;
                     app.exec = exec;
+                    app.hooks = hooks;
                     app.last_measured_geometry = Some(fixture_geometry());
                     connect(&mut app)?;
                     let updates = app
@@ -428,7 +441,7 @@ fn visible_text(app: &App) -> String {
 }
 
 /// The fixture's view and hands (#258): report the visible text to an installed observer when
-/// it changed, and type the queued text through the production typed-text path.
+/// it changed, and give the window the queued input through the production paths.
 fn observe_and_type(app: &mut App, shown: &mut Option<String>) -> Result<()> {
     use super::successor::hooks;
     if hooks::observed() {
@@ -438,8 +451,15 @@ fn observe_and_type(app: &mut App, shown: &mut Option<String>) -> Result<()> {
             *shown = Some(text);
         }
     }
-    for text in hooks::take_typed() {
-        app.type_text(text).context("type fixture text")?;
+    for input in hooks::take_input() {
+        match input {
+            hooks::Input::Text(text) => app.type_text(text).context("type fixture text")?,
+            hooks::Input::Key(key) => {
+                let press = keyboard::Press::new(Key::Named(key), ModifiersState::empty());
+                app.key_pressed(&press, false)
+                    .context("press a fixture key")?;
+            },
+        }
     }
     Ok(())
 }

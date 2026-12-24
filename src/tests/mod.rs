@@ -21,4 +21,4 @@ mod native_remote_prepare_ssh;
 /// `cargo x remote-test`.
 #[cfg(feature = "native-terminal")]
 #[path = "../unit/native_terminal_remote_ssh.rs"]
-mod native_terminal_remote_ssh;
+pub(crate) mod native_terminal_remote_ssh;

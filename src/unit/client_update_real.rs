@@ -50,6 +50,9 @@ mod native;
 #[path = "native_restart.rs"]
 mod native_restart;
 
+#[path = "native_switch.rs"]
+mod native_switch;
+
 #[cfg(target_os = "linux")]
 #[path = "native_terminal/restart_desktop.rs"]
 mod restart_desktop;
@@ -62,6 +65,9 @@ mod real_fixture;
 
 #[path = "settled_session.rs"]
 mod settled_session;
+
+#[path = "stub_ssh_host.rs"]
+mod stub_ssh_host;
 
 #[cfg(target_os = "linux")]
 #[path = "sequential_update_ssh.rs"]

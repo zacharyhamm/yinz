@@ -524,8 +524,10 @@ pub mod restart_fixture {
         run_desktop_source, Launch, NativeParticipant, SourceOptions,
     };
     pub use crate::window::successor::hooks::{
-        arm_consume_gate, open_consume_gate, set_hold, set_observer, type_text, HoldPoint, Observed,
+        arm_consume_gate, open_consume_gate, queue_input, set_hold, set_observer, HoldPoint, Input,
+        Observed,
     };
+    pub use winit::keyboard::NamedKey;
 
     /// Admit a verified bound input exactly as [`crate::admit_native_input`] does, then run
     /// the production successor without a surface: reopen, provisional attachment, promotion,

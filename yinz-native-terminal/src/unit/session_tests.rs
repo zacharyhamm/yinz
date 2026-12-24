@@ -767,6 +767,7 @@ fn dead_named_sessions_prepare_a_resurrection_handshake_before_spawning() {
             );
             assert!(!cli_assets.force_run_layout_commands);
             assert!(!cli_assets.checked_native_layout);
+            assert!(cli_assets.supports_session_requests);
             // The logical path must resolve the published checkpoint, not a flat layout file.
             let (_, layout) = yinz_config::cli_assets::load_config_and_layout(
                 &cli_assets,
@@ -1414,6 +1415,107 @@ fn over_ssh_is_set_by_every_native_opening() {
             panic!("unexpected native opening");
         };
         assert_eq!(cli_assets.over_ssh, Some(false));
+    }
+}
+
+/// A palette waits for the answer of a client that advertises session requests, so only the runs
+/// that answer them may.
+#[test]
+fn only_interactive_openings_advertise_session_requests() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    let running = sessions(&["source", "running"]);
+    let switch = |name: &str| SessionConnection {
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    let interactive = TerminalArgs::default();
+    let headless = TerminalArgs {
+        headless: true,
+        ..Default::default()
+    };
+    let recorded = TerminalArgs {
+        record: Some(root.path().join("frames")),
+        ..Default::default()
+    };
+    let limited = TerminalArgs {
+        duration_secs: Some(60),
+        ..Default::default()
+    };
+    for (run, args, expected) in [
+        ("interactive", interactive, true),
+        ("headless", headless, false),
+        ("recorded", recorded, false),
+        ("duration-limited", limited, false),
+    ] {
+        for (opening, name, target, new) in [
+            ("new", "missing", None, true),
+            ("attached", "running", None, false),
+            ("switched", "source", Some(switch("running")), false),
+            ("switched to a new", "source", Some(switch("missing")), true),
+        ] {
+            let args = TerminalArgs {
+                session_name: Some(name.into()),
+                create: true,
+                ..args.clone()
+            };
+            // An embedder's window answers them too, and takes no part in updates.
+            for participation in [Participation::Participant, Participation::Declined] {
+                let prepared = prepare_participant_connection(
+                    &paths,
+                    &args,
+                    &CliArgs::default(),
+                    SIZE,
+                    target.as_ref(),
+                    &running,
+                    participation,
+                )
+                .unwrap();
+                let assets = match prepared.opening {
+                    ClientToServerMsg::FirstClientConnected { cli_assets } if new => cli_assets,
+                    ClientToServerMsg::AttachClient { cli_assets, .. } if !new => cli_assets,
+                    other => panic!("{run}, {opening}: unexpected opening {other:?}"),
+                };
+                assert_eq!(
+                    assets.supports_session_requests, expected,
+                    "{run}, {opening} session, {participation:?}"
+                );
+            }
+        }
+        for (host, participation) in [
+            (Some("box"), Participation::Participant),
+            (Some("box"), Participation::Declined),
+            (None, Participation::Declined),
+        ] {
+            let (local, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let _connection = forwarded(
+                Stream::from(local).into(),
+                host.map(str::to_owned),
+                "work".into(),
+                &args,
+                &Default::default(),
+                SIZE,
+                Limits::default(),
+                participation,
+            )
+            .unwrap();
+            let mut peer =
+                IpcReceiverWithContext::<ClientToServerMsg>::new(Stream::from(peer).into());
+            peer.set_recv_timeout(Some(yinz_test_support::default_timeout()))
+                .unwrap();
+            let Some((ClientToServerMsg::AttachClient { cli_assets, .. }, _)) =
+                peer.recv_client_msg().msg()
+            else {
+                panic!("{run}: expected a forwarded AttachClient");
+            };
+            assert_eq!(
+                cli_assets.supports_session_requests, expected,
+                "{run}, forwarded from {host:?}, {participation:?}"
+            );
+        }
     }
 }
 

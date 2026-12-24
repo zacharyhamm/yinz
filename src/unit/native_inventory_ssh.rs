@@ -88,8 +88,8 @@ impl Peer {
             anyhow::bail!("expected AttachClient")
         };
         ensure!(
-            !cli_assets.supports_session_requests,
-            "graphical client advertised switching"
+            cli_assets.supports_session_requests,
+            "graphical client did not advertise session requests"
         );
         Ok(())
     }

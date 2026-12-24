@@ -37,6 +37,7 @@
 use super::native::{
     channel_release, run_coordinator, update_journal, wait_for_native, write_receipt,
 };
+use super::stub_ssh_host::StubHost;
 use super::*;
 use crate::live_update::journal::{Journal, Phase};
 use serde_json::Value;
@@ -51,10 +52,6 @@ use yinz_client::update::resume::{
     ExecutableIdentity,
 };
 use yinz_types::session_update::ReleaseChannel;
-
-#[path = "stub_ssh_host.rs"]
-mod stub_ssh_host;
-use stub_ssh_host::StubHost;
 
 /// The real `yinz` the shim forwards everything else to.
 pub(super) const YINZ_ENV: &str = "YINZ_TEST_NATIVE_RESTART_YINZ";
@@ -171,14 +168,21 @@ impl Proc {
         self.nth(name, 0, |_| true)
     }
 
-    /// Type `text` and a newline into an unheld successor's window through the production
-    /// typed-text path (the shim's `type:` stdin line).
+    /// Type `text` and a newline into an unheld window through the production typed-text path.
     pub(super) fn type_text(&mut self, text: &str) {
         assert!(!text.contains('\n'), "one line: {text:?}");
+        self.input(&format!("type:{text}"));
+    }
+
+    /// Press `key`, `enter` or `escape`, in an unheld window through the production key path.
+    pub(super) fn press(&mut self, key: &str) {
+        self.input(&format!("key:{key}"));
+    }
+
+    /// Write an input line of the shim.
+    fn input(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().expect("the process has a stdin");
-        stdin
-            .write_all(format!("type:{text}\n").as_bytes())
-            .unwrap();
+        stdin.write_all(format!("{line}\n").as_bytes()).unwrap();
         stdin.flush().unwrap();
     }
 
@@ -209,6 +213,20 @@ impl Proc {
                             })
                     })
                     .cloned()
+            },
+            |events| describe_events(events),
+        )
+    }
+
+    /// Wait until the window's screen, as it is now, satisfies `accept`. The shim reports every
+    /// change, so that is the last report.
+    pub(super) fn screen_until(&self, what: &str, accept: impl Fn(&str) -> bool) {
+        self.events.wait_until_described(
+            &format!("{} to show {what}", self.name),
+            TIMEOUT,
+            |events| {
+                let screen = events.iter().rfind(|event| event.name() == "screen")?;
+                accept(screen.value["text"].as_str()?).then_some(())
             },
             |events| describe_events(events),
         )
@@ -304,6 +322,16 @@ pub(super) struct ShimInstall {
     data: PathBuf,
 }
 
+/// The data directory that a process with this `XDG_DATA_HOME` and the HOME of the fixture at `root`
+/// uses unless it is given one. macOS has no `XDG_DATA_HOME`, so there HOME decides.
+pub(super) fn default_data(root: &Path, xdg: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        root.join("home/Library/Application Support/org.Yinz-Contributors.Yinz")
+    } else {
+        xdg.join("yinz")
+    }
+}
+
 impl ShimInstall {
     /// Install the shim with its own data directory and nothing prepared, as a source update
     /// finds it: the coordinator must stream the source artifact to it and prepare it (#259).
@@ -313,16 +341,8 @@ impl ShimInstall {
         let executable = directory.join("yinz");
         yinz_test_support::copy_executable(&shim_binary(), &executable);
         let xdg = fixture.root.path().join("window-xdg");
-        // macOS has no XDG_DATA_HOME: the default is below the HOME that all processes of the fixture
-        // share. Those of the server's installation name their own with `--data-dir`.
-        let data = if cfg!(target_os = "macos") {
-            fixture
-                .root
-                .path()
-                .join("home/Library/Application Support/org.Yinz-Contributors.Yinz")
-        } else {
-            xdg.join("yinz")
-        };
+        // The processes of the server's installation name their own with `--data-dir`.
+        let data = default_data(fixture.root.path(), &xdg);
         yinz_runtime::builtin_generation::install(&data).unwrap();
         Self {
             executable: executable.canonicalize().unwrap(),

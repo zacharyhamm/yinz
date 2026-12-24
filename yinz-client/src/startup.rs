@@ -366,6 +366,8 @@ pub fn native_first_message(
     // them exactly when it participates. Headless, forwarded and remote openings never do.
     cli_assets.supports_in_place_update = false;
     cli_assets.supports_source_update = participant;
+    // The terminal client answers session requests by itself. A caller whose window answers them
+    // sets this on the returned message.
     cli_assets.supports_session_requests = false;
     cli_assets.native_participant =
         participant.then_some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION);

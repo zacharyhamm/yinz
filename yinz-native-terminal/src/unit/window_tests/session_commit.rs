@@ -371,21 +371,30 @@ fn a_commit_to_a_session_that_ended_fails_and_the_current_one_stays() {
         source.app.requests.hooks.commit_check = Some(default_timeout());
         let connection = source.app.connection_id;
         let mut local = LocalSession::start(&source, "work");
-        for end in ["exit", "exit behind a full queue", "closed"] {
+        for (end, exit_reason) in [
+            ("exit", ExitReason::Normal),
+            ("exit", ExitReason::NormalDetached),
+            ("exit", ExitReason::Error("no space for a session".into())),
+            ("exit behind a full queue", ExitReason::Normal),
+            ("closed", ExitReason::Normal),
+        ] {
             let mut next = Next::prepare_beside(&mut source, to, TEST, local);
-            let exit = ServerToClientMsg::Exit {
-                exit_reason: ExitReason::Normal,
+            // The session may still run after a detach. Only an error says what failed.
+            let said = match &exit_reason {
+                ExitReason::Error(message) => message.clone(),
+                _ => "the destination closed before the switch".into(),
             };
+            let exit = ServerToClientMsg::Exit { exit_reason };
             let expected = match end {
                 "closed" => {
                     next.peer.raw.shutdown(std::net::Shutdown::Both).unwrap();
                     Next::wait_ended(&source);
-                    "the session closed the connection"
+                    "the session closed the connection".into()
                 },
                 "exit" => {
                     next.peer.send(exit);
                     Next::wait_ended(&source);
-                    "the session ended"
+                    said
                 },
                 _ => {
                     // The reader cannot queue the last message until the commit makes room.
@@ -395,12 +404,13 @@ fn a_commit_to_a_session_that_ended_fails_and_the_current_one_stays() {
                     wait_held(&source, "the queue to fill", |messages| {
                         messages.queued() == READER_QUEUE_CAPACITY
                     });
-                    "the session ended"
+                    said
                 },
             };
             let refusal = commit(&mut source, "a").unwrap_err();
             assert!(
-                refusal.contains("the window cannot switch to") && refusal.contains(expected),
+                refusal.starts_with("the window cannot switch to ")
+                    && refusal.ends_with(&format!(": {expected}")),
                 "{to:?}, {end}: {refusal}"
             );
             assert_eq!(status(&mut source, "a"), Err(refusal));
@@ -831,6 +841,7 @@ fn an_update_after_a_commit_returns_to_the_machine_and_session_on_screen() {
         } else {
             let (mut peer, assets) = next.local.open(&mut source);
             assert!(assets.native_participant.is_some() && !assets.native_remote);
+            assert!(assets.supports_session_requests);
             negotiate_local(&mut source, &mut peer);
             peer.send(destination_frame());
             source.pump("the reconnect", |app| app.pending_switch.is_none());

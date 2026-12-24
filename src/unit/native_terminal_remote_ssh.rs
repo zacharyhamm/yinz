@@ -11,7 +11,7 @@
 //!
 //! The `sequential_ssh` module name routes the tests to the root binary's remote suite.
 
-pub(super) mod sequential_ssh {
+pub(crate) mod sequential_ssh {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     use std::os::unix::process::CommandExt;
@@ -1071,7 +1071,7 @@ while True:
 
     /// Switch the proxy on or off. Disabling closes every open connection at once, as a
     /// pulled cable does, and refuses new ones until it is enabled again.
-    fn proxy_set_enabled(enabled: bool) {
+    pub(crate) fn proxy_set_enabled(enabled: bool) {
         use std::io::{Read, Write};
         let body = format!("{{\"enabled\":{enabled}}}");
         let request = format!(
@@ -1095,7 +1095,7 @@ while True:
     }
 
     /// Cut the link while `body` runs, restoring it afterwards even if `body` panics.
-    fn with_link_down<T>(body: impl FnOnce() -> T) -> T {
+    pub(crate) fn with_link_down<T>(body: impl FnOnce() -> T) -> T {
         struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {

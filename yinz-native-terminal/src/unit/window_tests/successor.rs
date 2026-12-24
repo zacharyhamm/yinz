@@ -156,6 +156,10 @@ fn promote_with(
         "the successor presents the current attempt's claim"
     );
     let over_ssh = cli_assets.over_ssh;
+    assert!(
+        !cli_assets.supports_session_requests,
+        "the provisional attachment is not interactive"
+    );
     provisional.send(ServerToClientMsg::NativeUpdateGrant(bound.grant.clone()));
     let measurement = wake_until(app, wakes, "measurement", |app| {
         app.reopen
@@ -198,6 +202,7 @@ fn promote_with(
         cli_assets.over_ssh, over_ssh,
         "both openings describe the same connection"
     );
+    assert!(cli_assets.supports_session_requests);
     ordinary.send(connected());
     let offer = ordinary.pump_until(app, "the render offer", |message| match message {
         ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer)) => Some(offer),

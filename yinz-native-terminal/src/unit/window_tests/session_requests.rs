@@ -283,7 +283,7 @@ fn a_prepared_switch_waits_on_its_first_frame_beside_a_working_session() {
                 let (mut staged, assets) = session.open(&mut source);
                 // A session on this machine is not a remote window's, whatever the window shows.
                 assert_eq!(assets.native_participant.is_some(), remote_window);
-                assert!(!assets.native_remote && !assets.supports_session_requests);
+                assert!(!assets.native_remote && assets.supports_session_requests);
                 assert_undisturbed(&mut source, "a", ClientReply::Pending);
                 negotiate_local(&mut source, &mut staged);
                 staged
@@ -367,7 +367,20 @@ fn a_failed_preparation_gives_its_reason_to_a_status_and_shows_no_notice() {
     staged.send(ServerToClientMsg::Exit {
         exit_reason: ExitReason::Normal,
     });
-    assert_failed(&mut source, "ended", "exited before rendering");
+    // Not the server's farewell: the session may still run.
+    let closed = "the destination closed before the switch";
+    assert_failed(&mut source, "ended", closed);
+    assert_eq!(status(&mut source, "ended"), Err(closed.into()));
+    source.app.teardowns.join();
+    held.assert_released();
+
+    // An error says what failed.
+    let held = prepare_held(&mut source, TEST, "broken", other());
+    let (mut staged, _) = held.open(&mut source);
+    staged.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Error("no space for a session".into()),
+    });
+    assert_failed(&mut source, "broken", "no space for a session");
     source.app.teardowns.join();
     held.assert_released();
 

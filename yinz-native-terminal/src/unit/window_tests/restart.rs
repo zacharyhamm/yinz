@@ -774,6 +774,7 @@ fn native_restart_reconnect_attaches_at_the_targets_tab_and_pane() {
     };
     assert_eq!((tab_number_to_focus, pane_to_focus), (tab, pane));
     assert!(cli_assets.native_participant.is_some() && cli_assets.supports_source_update);
+    assert!(cli_assets.supports_session_requests);
 }
 
 #[test]

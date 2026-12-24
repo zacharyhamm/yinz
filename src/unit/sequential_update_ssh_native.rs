@@ -15,7 +15,7 @@ use super::*;
 use yinz_types::session_update::Command as SessionCommand;
 
 /// A remote window over the shim installation, and the sessions it lives beside.
-struct RemoteWindow {
+pub(super) struct RemoteWindow {
     sessions: Sessions,
     /// The window's installed executable, which Publish replaces.
     executable: PathBuf,
@@ -49,7 +49,39 @@ impl RemoteWindow {
         holds: &str,
         failures: usize,
     ) -> Self {
-        let sessions = Sessions::new();
+        let mut window = Self::staged(Sessions::new(), transport, channel);
+        window.source = window.spawn_source(holds, failures);
+        window.source.event("attached");
+        window.native = window.remote_native(|client| client.resumed.is_none());
+        window
+    }
+
+    /// Attach the window to the local session of `sessions`, then let `switch` move it to the
+    /// remote one. An update on `channel` is staged for its new host.
+    pub(super) fn switched(
+        sessions: Sessions,
+        channel: ReleaseChannel,
+        switch: impl FnOnce(&Sessions, &mut Proc),
+    ) -> Self {
+        let mut window = Self::staged(sessions, "ssh", channel);
+        let mut command = native_switch::window(&window.sessions, &window.executable);
+        command.env("XDG_DATA_HOME", &window.xdg);
+        let log = window.sessions.local.root.path().join("source.log");
+        window.source = Proc::spawn("source", command, log);
+        switch(&window.sessions, &mut window.source);
+        window.native = window.remote_native(|client| client.resumed.is_none());
+        // The local session and the connections of the palette's list leave after the switch.
+        observe("the window to have only its new session", || {
+            let local = window.sessions.peer(false).0.inventory(&window.operation);
+            let forwards = Self::forwards_of(window.source.pid()).len();
+            (local.clients.is_empty() && forwards == 1).then_some(())
+        });
+        window
+    }
+
+    /// Stage an update on `channel` for the remote server of `sessions` and for a window's shim
+    /// installation, before that window opens.
+    fn staged(sessions: Sessions, transport: &'static str, channel: ReleaseChannel) -> Self {
         let executable = {
             let directory = sessions.local.executables().join("window");
             fs::create_dir(&directory).unwrap();
@@ -84,9 +116,6 @@ impl RemoteWindow {
             staged: 0,
         };
         window.stage();
-        window.source = window.spawn_source(holds, failures);
-        window.source.event("attached");
-        window.native = window.remote_native(|client| client.resumed.is_none());
         window
     }
 
@@ -229,6 +258,8 @@ impl RemoteWindow {
             after.clients
         );
         self.sessions.alive(false, self.sessions.pid(false));
+        let input = self.sessions.local.root.path().join("input");
+        assert!(!input.exists(), "input reached the local session");
     }
 
     /// The successor really replaced the window's image, promoted under the original client,
@@ -307,10 +338,12 @@ impl RemoteWindow {
     }
 }
 
-/// The full in-place update on `channel` over `transport`, then a repeat update of the promoted
-/// successor.
 fn restarts_remote_window_in_place(transport: &'static str, channel: ReleaseChannel) {
-    let mut window = RemoteWindow::start_over(transport, channel, "", 0);
+    restarts_in_place(RemoteWindow::start_over(transport, channel, "", 0));
+}
+
+/// The full in-place update of `window`, then a repeat update of the promoted successor.
+pub(super) fn restarts_in_place(mut window: RemoteWindow) {
     let forward = window.forward();
     assert_eq!(
         window.local_before.clients.len(),

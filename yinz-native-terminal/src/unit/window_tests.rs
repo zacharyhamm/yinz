@@ -9473,6 +9473,7 @@ fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
     let opening = peer.opened_assets(&window.app.paints);
     assert_eq!(opening.terminal_window_size, offline.grid);
     assert_eq!(opening.over_ssh, Some(true));
+    assert!(opening.supports_session_requests);
     assert_eq!(*replacements.names.lock().unwrap(), ["renamed"]);
     window.pump("the attempt to open", |app| {
         app.pending_switch
@@ -12977,7 +12978,7 @@ fn native_resurrection_staged_switch_prepares_its_own_held_checkpoint() {
         app.begin_switch(connection, |app,_id,target,_| {
             let prepared=session::prepare_connection(&app.paths,&app.args,&app.opts,app.connection_geometry.seed,Some(&target),&[])?;
             let ClientToServerMsg::FirstClientConnected {cli_assets}=prepared.opening else {panic!("expected restore");};
-            assert!(!cli_assets.force_run_layout_commands);
+            assert!(!cli_assets.force_run_layout_commands && cli_assets.supports_session_requests);
             assert!(matches!(cli_assets.layout, Some(yinz_types::data::LayoutInfo::File(path,_)) if std::path::Path::new(&path)==directory.join("session-layout.kdl")));
             Err(anyhow!("destination preparation interrupted"))
         });

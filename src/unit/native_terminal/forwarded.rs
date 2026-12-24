@@ -544,8 +544,9 @@ fn headless_consumer(
 }
 
 /// The opening a forwarded consumer sends: terminal assets only, with no local config,
-/// layout or working directory.
-fn assert_forwarded_opening(opening: &Client, size: Size, retains_source: bool) {
+/// layout or working directory. Only a `window` keeps its source on a switch and answers session
+/// requests. A headless consumer does neither.
+fn assert_forwarded_opening(opening: &Client, size: Size, window: bool) {
     let Client::AttachClient {
         cli_assets,
         tab_number_to_focus,
@@ -566,7 +567,8 @@ fn assert_forwarded_opening(opening: &Client, size: Size, retains_source: bool) 
             &Default::default(),
         ),
         timezone: yinz_runtime::client_time::capture_timezone(),
-        retains_source_on_switch: retains_source,
+        retains_source_on_switch: window,
+        supports_session_requests: window,
         ..Default::default()
     };
     assert_eq!(*cli_assets, expected);
