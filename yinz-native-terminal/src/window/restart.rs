@@ -11,7 +11,9 @@
 //!
 //! The window never acknowledges a replacement it could not start. On any failure it ends
 //! its lease (held copies go out in their order), keeps the record when a newer attempt can
-//! still use it, and reconnects to the restart target through the ordinary switch path. That
+//! still use it, and reconnects to the restart target. A window on a session of this machine only
+//! attaches to the target, at the tab and pane that the coordinator asked for, and never starts one
+//! that has ended; a window on an SSH host reconnects through recovery, which only attaches too. That
 //! opening advertises the native participant revision, so the reconnected window stays an
 //! update participant and a valid CURRENT for `yinz update --resume-client`. Esc cannot
 //! cancel that reconnect; a failed one opens an error window, and a landed one leaves a
@@ -50,6 +52,11 @@ pub(super) const FORWARD_RELEASE_LIMIT: Duration = Duration::from_secs(2);
 /// late is better than a launch request that is never answered.
 const DETACH_FLOOR: Duration = Duration::from_secs(1);
 
+/// How long the detach may take to write. It only blocks on a link that has stalled.
+pub(super) const DETACH_WRITE_LIMIT: Duration = Duration::from_millis(100);
+/// How often a wait for a departed session looks whether it still has to wait.
+const DEPARTURE_POLL: Duration = Duration::from_millis(10);
+
 /// What a remote window's reconnect reports after an exec failed, once its forward was
 /// released for that exec: a neutral line that names no SSH failure.
 const FORWARD_RELEASED: &str = "the forward was released for the native restart";
@@ -70,6 +77,54 @@ const RETRYABLE: [&str; 5] = [
     "busy",
     "authorize-busy",
 ];
+
+/// An attachment that the window has left, with the forward that still carries what was written on
+/// it last.
+pub(super) struct Departing {
+    sender: Option<session::Sender>,
+    messages: Option<ReaderMessages>,
+    /// Whether the detach was written, so that the session will close the attachment.
+    detached: bool,
+    forward: yinz_client::remote_sessions::PreparedRemote,
+}
+
+impl Departing {
+    /// Wait for the session to close the attachment, until `limit` or until `hurry` says so, then
+    /// release the forward. What still arrives is discarded.
+    pub(super) fn release(self, limit: Instant, hurry: impl Fn() -> bool) {
+        if self.detached
+            && let Some(messages) = &self.messages
+        {
+            let closed = loop {
+                if messages.wait_closed(limit.min(Instant::now() + DEPARTURE_POLL)) {
+                    break true;
+                }
+                if hurry() || Instant::now() >= limit {
+                    break false;
+                }
+            };
+            if !closed {
+                log::warn!(
+                    "the session did not close the detached attachment before its forward was \
+                     released"
+                );
+            }
+        }
+        if let Some(sender) = &self.sender
+            && let Ok(sender) = sender.lock()
+        {
+            sender
+                .shutdown()
+                .context("close native connection")
+                .non_fatal();
+        }
+        drop(self.messages);
+        let reported = self.forward.release();
+        if !reported.trim().is_empty() {
+            log::info!("the released forward reported: {}", reported.trim_end());
+        }
+    }
+}
 
 /// Execs the pinned image; returns only on failure. Tests inject a failure here, or hand the
 /// attempt's grant to a test-played successor.
@@ -895,12 +950,11 @@ impl App {
         }
         let id = self.next_connection_id;
         self.next_connection_id += 1;
-        let destination = failed.session.clone();
         let staged = match &failed.host {
             Some(host) => Err(anyhow!(
                 "the window cannot replace its forward to {host} to reconnect"
             )),
-            None => PendingSwitch::stage(self, id, target, destination),
+            None => PendingSwitch::stage_running(self, id, target),
         };
         match staged {
             Ok(mut pending) => {
@@ -1144,46 +1198,33 @@ impl App {
     /// adoption calls this after installing its destination's interrupt. Without a forward,
     /// the attachment is dropped, which detaches it.
     pub(super) fn release_source(&mut self, deadline: Instant) {
+        let limit = deadline.min(Instant::now() + FORWARD_RELEASE_LIMIT);
+        if let Some(source) = self.detach_source(limit) {
+            source.release(limit, || false);
+        }
+    }
+
+    /// Write the detach on the current attachment, by `limit` and within [`DETACH_WRITE_LIMIT`], and
+    /// take the attachment out of the window. Its forward still has to carry what was written, so
+    /// the caller releases both. Without a forward the attachment is dropped, which detaches it.
+    pub(super) fn detach_source(&mut self, limit: Instant) -> Option<Departing> {
         let messages = self.messages.take();
         let sender = self.sender.take();
-        let Some(prepared) = self.prepared.take() else {
-            drop(messages);
-            drop(sender);
-            return;
-        };
-        let limit = deadline.min(Instant::now() + FORWARD_RELEASE_LIMIT);
-        if let Some(sender) = sender.map(AttachedSender::into_inner) {
-            let detached = session::send(
-                &sender,
-                ClientToServerMsg::ClientExited,
-                Some(limit.min(Instant::now() + Duration::from_millis(100))),
-            );
-            match (detached, &messages) {
-                (Ok(()), Some(messages)) => {
-                    if !messages.wait_closed(limit) {
-                        log::warn!(
-                            "the session did not close the detached attachment before its \
-                             forward was released"
-                        );
-                    }
-                },
-                (Ok(()), None) => {},
-                (Err(error), _) => Err::<(), _>(error)
-                    .context("detach the native client before exec")
-                    .non_fatal(),
-            }
-            if let Ok(sender) = sender.lock() {
-                sender
-                    .shutdown()
-                    .context("close native connection")
-                    .non_fatal();
-            }
-        }
-        drop(messages);
-        let reported = prepared.release();
-        if !reported.trim().is_empty() {
-            log::info!("the released forward reported: {}", reported.trim_end());
-        }
+        let forward = self.prepared.take()?;
+        let sender = sender.map(AttachedSender::into_inner);
+        let detached = sender.as_ref().is_some_and(|sender| {
+            let by = limit.min(Instant::now() + DETACH_WRITE_LIMIT);
+            session::send(sender, ClientToServerMsg::ClientExited, Some(by))
+                .context("detach the native client from its source")
+                .to_log()
+                .is_ok()
+        });
+        Some(Departing {
+            sender,
+            messages,
+            detached,
+            forward,
+        })
     }
 
     /// After a failed exec: claim the released publisher back for the attempt this window

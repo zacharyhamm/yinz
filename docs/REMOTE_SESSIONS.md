@@ -79,9 +79,12 @@ remembered hosts over SSH, instead of attaching directly to the only local sessi
   from a held key, release it and press it again after the repaint. Each replacement releases
   the forward it replaces. Hiding, minimizing
   or throttling a window is not mistaken for a loss, and a hidden window whose forward drops still
-  reconnects. Retries reuse the original host argument, and the environment settings and
-  [`remote_transport`](native-terminal.md#remote-transport) read from this machine's Yinz
-  configuration at launch. With `remote_transport "quic"`, each retry prepares a new
+  reconnects. Retries reuse the host argument, and the environment settings and
+  [`remote_transport`](native-terminal.md#remote-transport) from this machine's Yinz
+  configuration, that the connection on screen was opened with: those read at launch, or, after
+  the window has moved to another host, those read for that
+  switch. Recovery always follows the host of the session on screen, and does not run once the
+  window has switched to a session on this machine. With `remote_transport "quic"`, each retry prepares a new
   [tunnel](#quic-tunnel). A tunnel that loses contact is given up to 10 minutes to resume, and
   until then the window [shows a notice](#when-the-tunnel-goes-silent) instead of this overlay. Each new SSH process reads the current OpenSSH configuration, so changes to a host alias or
   its identity file setting can affect the next attempt.
@@ -103,7 +106,7 @@ remembered hosts over SSH, instead of attaching directly to the only local sessi
   chosen in another session switch the window to that session on the same host, at the requested
   tab and pane. As with `yinz attach --remote`, the host creates or restores a session that is not
   running, so a mistyped name starts a new one. The session opens over a connection of its own,
-  with the settings that the window read at launch. Until it has drawn its first frame, the window
+  with the settings that the current connection was opened with. Until it has drawn its first frame, the window
   keeps the current session on screen and sends your input there. Press Esc to cancel the switch.
   The host may have created the session by then. If the switch fails, the window shows the reason
   and stays on the current session. A switch without a session name, or with a layout or a

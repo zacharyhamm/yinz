@@ -1849,7 +1849,7 @@ if it loses the connection after its first frame. It also carries out a request 
 another session on that host. A window opened through the library cannot prepare another
 forward, so it refuses such a request and keeps the active attachment, as does any window
 over a forward without a known host. Open a new forward to reach the other session. No forwarded
-window opens a local session that has the requested name. See
+window opens a local session in place of one that its server requested. See
 [Remote sessions](REMOTE_SESSIONS.md#native-window).
 
 On Linux and macOS a graphical window can answer internal inventory requests
@@ -1860,8 +1860,8 @@ identifies it as the current server. The server supplies its own running and
 saved rows. Replacing or cancelling a search retires its results. A snapshot
 larger than 256 KiB returns an explicit inventory error for that poll. An SSH
 host whose raw inventory response exceeds 4 MiB shows a size error in its row. The
-native palette uses the current-server fallback until graphical clients also
-support committing a prepared destination.
+native palette uses the current-server fallback until graphical clients advertise
+session requests.
 
 A graphical window of the `yinz` command can open a session on an SSH host beside the one
 it shows. The second attachment has its own forward. The source keeps its input and rendering
@@ -1872,11 +1872,12 @@ library cannot make such an opening. Two requests lead to one:
 - `SwitchSession` opens a session on the window's own host, which creates or restores the
   session if necessary. The window switches on the destination's first frame.
 - A session request prepares a switch to a running session, on the window's own host or on
-  another one. It only attaches, and does not switch by itself.
+  another one. It only attaches, and the window switches when a second request commits it.
 
-Either way, an opening on the window's own host uses the SSH environment and transport that
-the window connected with. An opening on another host uses those that the window's
-configuration has now.
+Either way, an opening on the host of the session on screen uses the SSH environment and
+transport that the window connected to that host with. An opening on another host uses those
+that the window's configuration has at that time, and the window keeps them for that host
+once it has switched.
 
 If the source's tunnel [loses contact](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent) while a
 switch is opening or prepared, its notice says that typing may be lost, because the switch can
@@ -1904,8 +1905,23 @@ covers the opening and the wait for a commit together: 10 seconds for a session 
 machine and 85 seconds over SSH. The palette is gone with a lost source, so the window itself
 says that the switch was dropped, after it has reconnected or in the error that it ends with.
 
-Committing is not available yet. Windows therefore do not advertise session requests, and the
-palette still uses its fallback.
+A commit makes the prepared session the one on screen. The window first checks that the
+session is still connected and tells it the window's current size. If that fails, the commit
+is refused with the reason, the prepared session is released and the current one stays. A
+commit that comes before the status is ready is refused too, and the preparation goes on.
+Otherwise the window answers on the current connection, detaches from it and shows the held
+frame, followed by what the session has sent since. Input goes only to the new session from
+then on, and frames that the old one still sends are ignored. A mouse button held across the
+commit is not released in the new session. If the answer cannot be written, the window
+switches all the same.
+
+The window takes over the machine with the session. Recovery, updates and the commands shown
+for either name the new SSH host, and a lost connection reconnects there. On a session of this
+machine there is no recovery, so nothing reconnects to the host that the window left. The old
+SSH connection is released on another thread once the old session has closed the attachment, or
+after half a second. The end of the run cuts that wait short.
+
+Windows do not advertise session requests yet, so the palette still uses its fallback.
 
 | Forwarded AttachClient fields | Values |
 |---|---|
@@ -2930,11 +2946,12 @@ advertise the native participant revision (`native_participant`); a remote windo
 also advertise `native_remote_participant`. Embedded forwards, provisional, headless,
 recording and duration-limited openings never do. A participant answers update
 requests, and a restart captures it. A remote window's record also names its SSH host
-and the SSH environment and [transport](#remote-transport) its launch read, so the
+and the SSH environment and [transport](#remote-transport) it connected with, so the
 successor reattaches to that host with those settings, attach-only. An `ssh` transport is
-left out of the record's target, and a target without one is `ssh`. After a switch to
-another session on its host, a remote window still takes part, and its record names that
-session.
+left out of the record's target, and a target without one is `ssh`. After a switch the
+window still takes part, and its record names the session on screen and its machine: the new
+SSH host, with the settings its connection was prepared with, or no host for a session on
+this machine.
 
 The internal native record describes the active local graphical attachment,
 including its session name, original client ID, operation, applied colors and fonts,
@@ -3187,9 +3204,12 @@ window reconnects to the restart target, the replacement, as a participant, neve
 staying on the retired source. Esc cannot cancel that reconnect: after a failed exec
 the window has no attachment left, and before one it is still on the source that commit
 retires. Its overlay says the window was not updated and that input resumes when the
-session appears. If the reconnect fails or times out, the window shows an error window
-with `yinz terminal -- SESSION` and the `--resume-client` recovery instead of silently
-dropping input. Once it lands, a notice says the window was not updated and gives
+session appears. The reconnect only attaches, on the machine of the session on screen and at
+the tab and pane that the update asked for. It never starts a session or restores a saved
+one, so a local target that has ended fails it. If the reconnect fails or times out, the
+window shows an error window with `yinz terminal -- SESSION` and the `--resume-client`
+recovery instead of silently dropping input. Unlike the reconnect, that command restores the
+session if a checkpoint of it was saved, and otherwise refuses. Once the reconnect lands, a notice says the window was not updated and gives
 `yinz update --resume-client ORIGINAL --client CURRENT --session SESSION` with the
 original filled in; Esc dismisses it. Closing a window discards a record no launch
 claimed. Complete follows the successor's readiness, so it can land before the successor

@@ -278,27 +278,28 @@ pub(crate) fn connect_listed(
     }
 }
 
-/// Attach to the running local session `name` and to nothing else: one that has ended is an error,
-/// and no server is started and no checkpoint restored in its place.
+/// Attach to the running local session that `target` names, at the tab and pane it asks for, and to
+/// nothing else: one that has ended is an error, and no server is started and no checkpoint restored
+/// in its place.
 pub(crate) fn attach_running(
     paths: &yinz_runtime::RuntimePaths,
     args: &TerminalArgs,
     opts: &CliArgs,
     size: Size,
-    name: &str,
+    target: &yinz_types::data::SessionConnection,
     deadline: Instant,
     participation: Participation,
 ) -> Result<Connection> {
-    let target = yinz_types::data::SessionConnection {
-        name: Some(name.into()),
-        ..Default::default()
-    };
+    ensure!(
+        target.name.is_some(),
+        "attaching to a running session needs its name"
+    );
     let PreparedConnection { name, opening, .. } = prepare_selected(
         paths,
         args,
         opts,
         size,
-        Some(&target),
+        Some(target),
         &[],
         Some(false),
         participation,

@@ -1,5 +1,5 @@
-//! What a session's palette asks of the window: an inventory of sessions, and the preparation of
-//! a switch to one of them.
+//! What a session's palette asks of the window: an inventory of sessions, and a switch to one of
+//! them, which it prepares first and then commits.
 //!
 //! Inventory belongs to one reader incarnation. The only value shared with
 //! the UI is the bounded reply for that request. A retired coordinator never
@@ -7,22 +7,41 @@
 //!
 //! A prepared switch is a [`PendingSwitch`] with a [`Preparation`]. It attaches to a running
 //! session, on this machine or over SSH, beside the one on screen, and holds the first frame
-//! until a commit, which #1127 adds. A cancel, a lost source, an error window, the end of the run
-//! and the switch's own deadline release it. The session on screen keeps its input, Esc
-//! included, and its frames, and learns of a failure only by asking for the status. Its loss takes
-//! the palette with it, so the window itself then reports the switch, as it does for any other.
-use super::{App, PendingSwitch, ReaderWake, SwitchFrame, INVENTORY_WAKE};
-use anyhow::{bail, ensure, Context, Result};
+//! until a commit. A cancel, a lost source, an error window, the end of the run and the switch's
+//! own deadline release it. The session on screen keeps its input, Esc included, and its frames, and
+//! learns of a failure only by asking for the status. Its loss takes the palette with it, so the
+//! window itself then reports the switch, as it does for any other.
+//!
+//! A commit makes the prepared session the one on screen, see [`App::commit_switch`]. Until the
+//! prepared session has confirmed that it is still there, a failure leaves the current one as it
+//! was. The answer goes out on the connection that is then left.
+use super::{
+    session, App, AttachedSender, Geometry, PendingSwitch, ReaderMessages, ReaderWake, SwitchFrame,
+    INVENTORY_WAKE,
+};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     io::{self, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex, MutexGuard,
     },
+    time::{Duration, Instant},
 };
 use yinz_client::session_discovery::{self, Discovery};
-use yinz_runtime::RuntimePaths;
-use yinz_types::{envs::EnvironmentVariables, session_destination::*};
+use yinz_ipc::ipc::ClientToServerMsg;
+use yinz_runtime::{errors::prelude::FatalError as _, RuntimePaths};
+use yinz_types::{
+    data::SessionConnection, envs::EnvironmentVariables, pane_size::Size, session_destination::*,
+};
+
+/// How long the answer to a commit may take to write on the connection it leaves. That only blocks
+/// if the link has stalled. Below the bound of any other answer, because it counts towards the
+/// grace of a signal, see [`App::release_run`].
+pub(super) const COMMIT_REPLY_LIMIT: Duration = Duration::from_millis(150);
+/// How long a commit waits for a reader whose queue is full to say whether its stream has ended, as
+/// long as the terminal client's commit looks for that.
+const COMMIT_CHECK_LIMIT: Duration = Duration::from_millis(100);
 
 const LIMIT: usize = 256 * 1024;
 const TOO_LARGE: &str = "Session inventory exceeds the 256 KiB native reply limit";
@@ -55,7 +74,7 @@ fn bounded(inventory: Inventory) -> Outcome {
 /// The active connection supplies the machine once. Each new search can then
 /// publish its known-source reply before the host cache has been read.
 pub(super) struct Source {
-    machine: Arc<Destination>,
+    pub(super) machine: Arc<Destination>,
     initial: Arc<Outcome>,
 }
 
@@ -207,6 +226,8 @@ pub(in crate::window) struct Hooks {
     pub(in crate::window) encoder: Option<EncoderObserver>,
     pub(in crate::window) local: Option<LocalQuery>,
     pub(in crate::window) before_host: Option<Arc<dyn Fn(usize) -> io::Result<()> + Send + Sync>>,
+    /// Replaces [`COMMIT_CHECK_LIMIT`], so a loaded machine cannot outlast it.
+    pub(in crate::window) commit_check: Option<Duration>,
 }
 
 struct Scan {
@@ -420,8 +441,42 @@ impl Drop for Requests {
 }
 
 impl App {
-    pub(super) fn answer_session_request(&mut self, request: ClientRequest) -> Outcome {
-        match request {
+    /// Carry out a session request and answer it on the connection it came over.
+    pub(super) fn handle_session_request(&mut self, request: Request) -> Result<()> {
+        let Request { token, request } = request;
+        let Some(outcome) = self.answer_session_request(request, &token)? else {
+            return Ok(());
+        };
+        if token.is_empty() || self.lost.borrow().is_some() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(observe) = &self.requests.hooks.encoder {
+            observe(&outcome);
+        }
+        let sender = &self
+            .sender
+            .as_ref()
+            .context("missing session reply sender")?
+            .0;
+        let reply = ClientToServerMsg::SessionReply(Reply {
+            token,
+            result: outcome,
+        });
+        match session::send_reply(sender, reply, self.write_timeout) {
+            Ok(()) => Ok(()),
+            Err(error) => self.write_failed(error),
+        }
+    }
+
+    /// The answer to `request`, or `None` for a commit that has moved the window to another
+    /// session: it answers `token` itself, on the connection that it leaves.
+    fn answer_session_request(
+        &mut self,
+        request: ClientRequest,
+        token: &str,
+    ) -> Result<Option<Outcome>> {
+        Ok(Some(match request {
             ClientRequest::Inventory(id) => self.requests.inventory(
                 id,
                 &self.inventory_source,
@@ -444,10 +499,13 @@ impl App {
                 .map(|()| ClientReply::Pending)
                 .map_err(|error| format!("{error:#}")),
             ClientRequest::Switch(SwitchRequest::Status(id)) => self.preparation_status(&id),
-            ClientRequest::Switch(SwitchRequest::Commit(_)) => {
-                Err("This window cannot commit a session switch yet".into())
+            ClientRequest::Switch(SwitchRequest::Commit(id)) => {
+                match self.commit_switch(&id, token)? {
+                    Some(refusal) => Err(refusal),
+                    None => return Ok(None),
+                }
             },
-        }
+        }))
     }
 
     /// Stage a switch to the running session `target` for the request `id`.
@@ -489,7 +547,13 @@ impl App {
             Destination::Remote(host) => {
                 PendingSwitch::stage_remote(self, connection, host, target.name)
             },
-            _ => PendingSwitch::stage_running(self, connection, target.name),
+            _ => {
+                let target = SessionConnection {
+                    name: Some(target.name.into()),
+                    ..Default::default()
+                };
+                PendingSwitch::stage_running(self, connection, target)
+            },
         }?;
         pending.prepare = Some(Preparation { id, first: None });
         self.requests.failed = None;
@@ -499,6 +563,130 @@ impl App {
         self.dismiss_switch_notice();
         self.pending_switch = Some(pending);
         Ok(())
+    }
+
+    /// Make the session prepared for the request `id` the one on screen. `None` once it is, and
+    /// otherwise why it is not. A refusal leaves the current session as it was, and releases the
+    /// preparation unless that is only not ready yet.
+    ///
+    /// The destination is confirmed first, because nothing after that can keep the window where it
+    /// is. Then the answer goes out on the current connection, before the adoption detaches it, so
+    /// the session that asked reads the two in that order.
+    fn commit_switch(&mut self, id: &str, token: &str) -> Result<Option<String>> {
+        let now = Instant::now();
+        let requested = self
+            .pending_switch
+            .as_ref()
+            .and_then(|pending| pending.prepare.as_ref())
+            .is_some_and(|preparation| preparation.id == id);
+        if requested {
+            self.expire_pending(now);
+        }
+        match self.preparation_status(id) {
+            Ok(ClientReply::Ready) => {},
+            Ok(_) => return Ok(Some("The session is not ready yet".into())),
+            Err(reason) => return Ok(Some(reason)),
+        }
+        let geometry = match self.confirm_prepared() {
+            Ok(geometry) => geometry,
+            Err(error) => {
+                let reason = format!("{error:#}");
+                self.pending_failed(error, now);
+                return Ok(Some(reason));
+            },
+        };
+        let mut pending = self
+            .pending_switch
+            .take()
+            .context("finish the prepared switch")?;
+        let mut first = pending
+            .prepare
+            .take()
+            .and_then(|preparation| preparation.first)
+            .context("the prepared switch has no first frame")?;
+        // The window may have been resized or zoomed while it held the frame. The frame keeps its
+        // own grid until the session, which knows the current one now, draws again.
+        let cell = self.cache.metrics();
+        first.state.set_cell_size(cell.width, cell.height);
+        let held = first.state.size();
+        let grid = Size {
+            rows: held.rows,
+            cols: held.cols,
+        };
+        self.answer_commit(token);
+        self.adopt_pending(pending, *first, geometry, grid, now)?;
+        // The wakes of what the session sent since its first frame ended while it was held.
+        let queued = self.messages.as_ref().map_or(0, ReaderMessages::queued);
+        for _ in 0..queued {
+            (self.wake_reader)(self.connection_id);
+        }
+        Ok(None)
+    }
+
+    /// Check that the prepared session is still connected, and tell it that the window shows its
+    /// first frame, at the grid it has now. From then on a signal interrupts this connection.
+    /// Returns the geometry it was told.
+    fn confirm_prepared(&self) -> Result<Option<Geometry>> {
+        let geometry = self.live_geometry()?.or(self.last_measured_geometry);
+        let pending = self
+            .pending_switch
+            .as_ref()
+            .context("confirm the prepared switch")?;
+        let first = pending
+            .prepare
+            .as_ref()
+            .and_then(|preparation| preparation.first.as_ref())
+            .context("the prepared switch has no first frame")?;
+        let wait = COMMIT_CHECK_LIMIT;
+        #[cfg(test)]
+        let wait = self.requests.hooks.commit_check.unwrap_or(wait);
+        match pending.messages.ended(wait) {
+            Some(error) => Err(error),
+            None => pending
+                .report_ready(geometry, self.focused, first.applied.seq)
+                .and_then(|sender| self.requests.shutdown.install(sender)),
+        }
+        .with_context(|| format!("the window cannot switch to {}", pending.label()))?;
+        Ok(geometry)
+    }
+
+    /// Answer the commit on the connection it leaves. If that fails, or a write there failed
+    /// before, the switch still stands: its destination has been told, and the server ends the
+    /// request with the connection. A message may be half written then, so the connection is closed
+    /// without a detach.
+    fn answer_commit(&mut self, token: &str) {
+        let written = match &*self.lost.borrow() {
+            Some(error) => Err(anyhow!("an earlier write failed: {error:#}")),
+            None => self.write_complete(token),
+        };
+        let Err(error) = written else {
+            return;
+        };
+        log::warn!("could not answer a session switch on the connection it leaves: {error:#}");
+        if let Some(sender) = self.sender.take().map(AttachedSender::into_inner)
+            && let Ok(sender) = sender.lock()
+        {
+            sender
+                .shutdown()
+                .context("close the connection that a switch leaves")
+                .non_fatal();
+        }
+    }
+
+    fn write_complete(&self, token: &str) -> Result<()> {
+        let Some(sender) = self.sender.as_ref().filter(|_| !token.is_empty()) else {
+            return Ok(());
+        };
+        let outcome = Ok(ClientReply::Complete);
+        #[cfg(test)]
+        if let Some(observe) = &self.requests.hooks.encoder {
+            observe(&outcome);
+        }
+        let reply = ClientToServerMsg::SessionReply(Reply {
+            token: token.to_owned(),
+            result: outcome,
+        });
+        session::send(&sender.0, reply, Some(Instant::now() + COMMIT_REPLY_LIMIT))
     }
 
     fn preparation_status(&self, id: &str) -> Outcome {

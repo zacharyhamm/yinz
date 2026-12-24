@@ -12807,6 +12807,9 @@ mod remote_restart;
 #[cfg(unix)]
 #[path = "window_tests/remote_switch.rs"]
 mod remote_switch;
+#[cfg(unix)]
+#[path = "window_tests/session_commit.rs"]
+mod session_commit;
 #[cfg(all(unix, feature = "attachment-test-support"))]
 #[path = "session_inventory.rs"]
 mod session_inventory;

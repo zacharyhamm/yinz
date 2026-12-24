@@ -210,7 +210,7 @@ fn native_session_inventory_dispatch_correlates_polls_and_controls() {
         };
         for (operation, reason) in [
             (SwitchRequest::Status("id".into()), "no longer pending"),
-            (SwitchRequest::Commit("id".into()), "cannot commit"),
+            (SwitchRequest::Commit("id".into()), "no longer pending"),
             (prepare(true), UNSUPPORTED_CLIENT),
             (prepare(false), unreachable),
         ] {

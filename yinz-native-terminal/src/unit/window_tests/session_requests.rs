@@ -1,6 +1,6 @@
 //! A switch that the session's palette has the window prepare: opened beside the session on
-//! screen, held on its first frame, and released by everything but a commit. Requests and answers
-//! cross the source's socket.
+//! screen, held on its first frame, and released by everything but a commit, which
+//! [`super::session_commit`] tests. Requests and answers cross the source's socket.
 use super::remote_switch::{
     assert_detached_silently, frame, launch_settings, negotiate, Held, Source, Teardown,
 };
@@ -18,13 +18,13 @@ use yinz_types::session_destination::{
     UNSUPPORTED_CLIENT,
 };
 
-type Answer = Result<ClientReply, String>;
+pub(super) type Answer = Result<ClientReply, String>;
 
 const GONE: &str = "Session switch is no longer pending";
 const PENDING: &str = "A session switch is already pending";
 
 /// Send `request` as the source does, and return the window's answer.
-fn ask(source: &mut Source, request: ClientRequest) -> Answer {
+pub(super) fn ask(source: &mut Source, request: ClientRequest) -> Answer {
     let answered = Arc::new(AtomicBool::new(false));
     let seen = answered.clone();
     source.app.requests.hooks.encoder =
@@ -44,7 +44,7 @@ fn ask(source: &mut Source, request: ClientRequest) -> Answer {
     }
 }
 
-fn target(destination: Destination, name: &str) -> SwitchTarget {
+pub(super) fn target(destination: Destination, name: &str) -> SwitchTarget {
     SwitchTarget {
         destination,
         name: name.into(),
@@ -52,7 +52,7 @@ fn target(destination: Destination, name: &str) -> SwitchTarget {
     }
 }
 
-fn prepare(source: &mut Source, id: &str, target: SwitchTarget) -> Answer {
+pub(super) fn prepare(source: &mut Source, id: &str, target: SwitchTarget) -> Answer {
     let id = id.into();
     ask(
         source,
@@ -60,14 +60,14 @@ fn prepare(source: &mut Source, id: &str, target: SwitchTarget) -> Answer {
     )
 }
 
-fn status(source: &mut Source, id: &str) -> Answer {
+pub(super) fn status(source: &mut Source, id: &str) -> Answer {
     ask(
         source,
         ClientRequest::Switch(SwitchRequest::Status(id.into())),
     )
 }
 
-fn cancel(source: &mut Source, id: &str) {
+pub(super) fn cancel(source: &mut Source, id: &str) {
     let answer = ask(
         source,
         ClientRequest::Switch(SwitchRequest::Cancel(id.into())),
@@ -80,7 +80,7 @@ fn cancel_all(source: &mut Source) {
     assert_eq!(answer, Ok(ClientReply::Complete));
 }
 
-fn gone() -> Answer {
+pub(super) fn gone() -> Answer {
     Err(GONE.into())
 }
 
@@ -94,11 +94,11 @@ fn prepare_held(source: &mut Source, test: &str, id: &str, destination: Destinat
     })
 }
 
-fn other() -> Destination {
+pub(super) fn other() -> Destination {
     Destination::Remote("other".into())
 }
 
-fn remember_other(source: &Source) {
+pub(super) fn remember_other(source: &Source) {
     yinz_runtime::remote_hosts::remember(source.app.paths.cache_dir(), "other").unwrap();
 }
 
@@ -116,10 +116,12 @@ fn request_switch(source: &mut Source, name: &str) {
 
 /// A session running on this machine. It answers probes, so nothing takes it for a stale socket,
 /// and hands over the attachments it gets. Its thread accepts until the test process ends.
-struct LocalSession(Receiver<(RemotePeer, yinz_types::input::cli_assets::CliAssets)>);
+pub(super) struct LocalSession(
+    pub(super) Receiver<(RemotePeer, yinz_types::input::cli_assets::CliAssets)>,
+);
 
 impl LocalSession {
-    fn start(source: &Source, name: &str) -> Self {
+    pub(super) fn start(source: &Source, name: &str) -> Self {
         let socket = source.app.paths.socket_dir().join(name);
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -140,7 +142,10 @@ impl LocalSession {
     }
 
     /// Take the session's end of the attachment the window staged.
-    fn open(&self, source: &mut Source) -> (RemotePeer, yinz_types::input::cli_assets::CliAssets) {
+    pub(super) fn open(
+        &self,
+        source: &mut Source,
+    ) -> (RemotePeer, yinz_types::input::cli_assets::CliAssets) {
         source.pump("the switch to open", |app| {
             app.pending_switch
                 .as_ref()
@@ -153,7 +158,7 @@ impl LocalSession {
 }
 
 /// [`negotiate`] for a local session, to which the window also offers shared media.
-fn negotiate_local(source: &mut Source, staged: &mut RemotePeer) {
+pub(super) fn negotiate_local(source: &mut Source, staged: &mut RemotePeer) {
     staged.send(advertisement(Some(caps::REVISION)));
     source.pump("the switch's offer", |app| {
         matches!(
@@ -177,7 +182,7 @@ fn negotiate_local(source: &mut Source, staged: &mut RemotePeer) {
 }
 
 /// Send the destination's first frame and wait until the window holds it.
-fn draw(source: &mut Source, staged: &mut RemotePeer) {
+pub(super) fn draw(source: &mut Source, staged: &mut RemotePeer) {
     staged.send(destination_frame());
     source.pump("the held frame", ready);
 }
@@ -191,7 +196,7 @@ fn ready(app: &App) -> bool {
 }
 
 /// Prepare "next" on this machine until it is ready.
-fn local_ready(source: &mut Source, session: &LocalSession, id: &str) -> RemotePeer {
+pub(super) fn local_ready(source: &mut Source, session: &LocalSession, id: &str) -> RemotePeer {
     let answer = prepare(source, id, target(Destination::Local, "next"));
     assert_eq!(answer, Ok(ClientReply::Pending));
     let (mut staged, _) = session.open(source);
@@ -213,7 +218,7 @@ fn ssh_ready(source: &mut Source, test: &str, id: &str) -> (Held, RemotePeer) {
 
 /// The preparation `id` has come as far as `reply` says, and the source has the window to itself:
 /// its keys, Esc among them, its frames, and nothing drawn over them.
-fn assert_undisturbed(source: &mut Source, id: &str, reply: ClientReply) {
+pub(super) fn assert_undisturbed(source: &mut Source, id: &str, reply: ClientReply) {
     assert_eq!(status(source, id), Ok(reply));
     assert_eq!(source.overlay(), None);
     source.escape();
@@ -223,7 +228,7 @@ fn assert_undisturbed(source: &mut Source, id: &str, reply: ClientReply) {
 }
 
 /// No notice says how the preparation ended, and the source goes on.
-fn assert_released(source: &mut Source) {
+pub(super) fn assert_released(source: &mut Source) {
     assert_eq!(source.app.switch_notice, None);
     source.assert_unswitched();
     assert_eq!(source.overlay(), None);
@@ -300,9 +305,6 @@ fn a_prepared_switch_waits_on_its_first_frame_beside_a_working_session() {
         if held.is_some() {
             teardown.wait(RecoveryEvent::ReaderWaitingForSpace(id));
         }
-        let commit = ClientRequest::Switch(SwitchRequest::Commit("a".into()));
-        let refusal = ask(&mut source, commit).unwrap_err();
-        assert!(refusal.contains("cannot commit"), "{refusal}");
         assert_undisturbed(&mut source, "a", ClientReply::Ready);
         assert_eq!(source.app.connection_id, connection);
         assert_eq!(source.app.args.session_name, name);

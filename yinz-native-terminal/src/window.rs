@@ -310,12 +310,15 @@ struct App {
     prepared: Option<yinz_client::remote_sessions::PreparedRemote>,
     /// How a cancelled remote run ends: 130 for a close or Esc, 128+N for a signal.
     cancelled: Option<i32>,
-    /// A remote window's recovery of a lost forward; `None` when a loss ends the window.
+    /// The recovery of a lost forward to the host of the session on screen; `None` when a loss ends
+    /// the window, as for every local session.
     recovery: Option<Recovery>,
-    /// The SSH environment and transport a remote CLI window that takes part in updates read at
-    /// launch, or a remote successor's recorded ones (#260). Its restart record carries them
-    /// with the host, so the successor reattaches with them. A configuration reload never
-    /// changes them. `None` for every other window.
+    /// The SSH environment and transport that the forward of the session on screen was prepared
+    /// with: those a remote CLI window that takes part in updates read at launch, a remote
+    /// successor's recorded ones (#260), or those of a switch to another host. The window's restart
+    /// record carries them with the host, so the successor reattaches with them. A configuration
+    /// reload never changes them; an adopted switch to another machine does, see
+    /// [`App::adopt_machine`]. `None` for every other window, and on a local session.
     remote_updates: Option<Arc<std::sync::OnceLock<crate::remote::RemoteSettings>>>,
     /// What the next adopted recovery attempt shows until Esc: a remote successor's fallback
     /// explains the update it could not restore (#260).
@@ -323,7 +326,8 @@ struct App {
     /// A remote window's failed native restart (#260) while recovery reconnects it to the
     /// restart target: adoption shows its notice, and a recovery that stops shows its way back.
     restart_recovery: Option<restart::FailedRestart>,
-    /// SSH connections recovery or a staged switch gave up, still being released.
+    /// SSH connections that recovery or a staged switch gave up, or that an adopted switch left,
+    /// still being released.
     teardowns: recovery::Teardowns,
     /// Set once this window started saving its SSH host, see [`App::remember_host`]. The
     /// worker sends nothing: it drops its sender when the write has ended.
@@ -614,14 +618,20 @@ impl PendingSwitch {
         )
     }
 
-    /// Open the running local session `name`. It only attaches, see [`session::attach_running`].
-    fn stage_running(app: &App, id: u64, name: String) -> Result<Self> {
+    /// Open the running local session `target` names, at the tab and pane it asks for. It only
+    /// attaches, see [`session::attach_running`].
+    fn stage_running(app: &App, id: u64, target: SessionConnection) -> Result<Self> {
+        let destination = target
+            .name
+            .as_ref()
+            .context("attaching to a running session needs its name")?
+            .to_string();
         Self::stage_local(
             app,
             id,
-            name.clone(),
+            destination,
             move |paths, args, opts, size, deadline, participation| {
-                session::attach_running(paths, args, opts, size, &name, deadline, participation)
+                session::attach_running(paths, args, opts, size, &target, deadline, participation)
             },
         )
     }
@@ -2796,11 +2806,18 @@ impl App {
     /// After a signal this has to fit [`crate::remote::SIGNAL_GRACE`] (2 s), or `terminate` ends
     /// the process with the same status. It takes up to 100 ms for each stalled sender, then up
     /// to 1.5 s to close the attached session's QUIC tunnel, while a staged switch's closes in
-    /// parallel on its teardown thread. The host save then gets up to [`REMEMBER_HOST_LIMIT`]
-    /// (1 s). It began at the first frame, so only another process holding the list's lock or a
-    /// slow disk uses that up. A run that overruns the grace has released every forward, socket
-    /// and worker by then and loses only the save.
+    /// parallel on its teardown thread, as does the tunnel that an adopted switch left. That thread
+    /// stops waiting for the session it left as soon as the run ends. A signal can also arrive
+    /// while a commit leaves a stalled source, once the interrupt is the new session's: the answer
+    /// and the detach on the source then take up to 250 ms together
+    /// ([`session_requests::COMMIT_REPLY_LIMIT`] and [`restart::DETACH_WRITE_LIMIT`]), which makes
+    /// about 1.85 s in all.
+    ///
+    /// The host save then gets up to [`REMEMBER_HOST_LIMIT`] (1 s). It began at the first frame, so
+    /// only another process holding the list's lock or a slow disk uses that up. A run that overruns
+    /// the grace has released every forward, socket and worker by then and loses only the save.
     fn release_run(&mut self) {
+        self.teardowns.end_run();
         self.cancel_reopen();
         self.discard_native_record();
         self.release_attachment();
@@ -4373,28 +4390,7 @@ impl App {
             Err(error) => return self.opening_writes.retain(error, self.session_label()),
         }
         match message {
-            ServerToClientMsg::SessionRequest(request) => {
-                let outcome = self.answer_session_request(request.request);
-                if !request.token.is_empty() && self.lost.borrow().is_none() {
-                    #[cfg(test)]
-                    if let Some(observe) = &self.requests.hooks.encoder {
-                        observe(&outcome);
-                    }
-                    let sender = &self
-                        .sender
-                        .as_ref()
-                        .context("missing session reply sender")?
-                        .0;
-                    let message =
-                        ClientToServerMsg::SessionReply(yinz_types::session_destination::Reply {
-                            token: request.token,
-                            result: outcome,
-                        });
-                    if let Err(error) = session::send_reply(sender, message, self.write_timeout) {
-                        self.write_failed(error)?;
-                    }
-                }
-            },
+            ServerToClientMsg::SessionRequest(request) => self.handle_session_request(request)?,
             ServerToClientMsg::UpdateRequest(request) => {
                 if let Some(request) = self.route_native_update(request)? {
                     reply_to_update(
@@ -4767,8 +4763,8 @@ impl App {
             return Ok(());
         }
         // A held first frame waits for its commit. Nothing more is read meanwhile, so the reader
-        // blocks once its queue is full. The wakes of what it queued end here and do not come
-        // again: a commit has to read the queue itself (#1127).
+        // blocks once its queue is full. The wakes of what it queued end here, so a commit posts
+        // them again.
         if self
             .pending_switch
             .as_ref()
@@ -4864,7 +4860,7 @@ impl App {
     /// once its full first frame was applied and confirmed.
     fn adopt_pending(
         &mut self,
-        pending: PendingSwitch,
+        mut pending: PendingSwitch,
         first: SwitchFrame,
         geometry: Option<Geometry>,
         size: Size,
@@ -4882,9 +4878,8 @@ impl App {
             // the session closed the attachment, so the forward carries the detach rather
             // than ending with it unsent.
             self.release_source(Instant::now() + restart::FORWARD_RELEASE_LIMIT);
-        }
-        if let Some(staged) = &pending.remote {
-            self.adopt_remote(staged);
+        } else {
+            self.adopt_machine(&mut pending, now);
         }
         self.connection_id = pending.id;
         self.endpoint = pending.endpoint();

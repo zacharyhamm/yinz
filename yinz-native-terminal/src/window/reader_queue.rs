@@ -2,6 +2,8 @@ use super::ReaderResult;
 use std::collections::VecDeque;
 use std::sync::mpsc::{SendError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
 
 pub(super) const READER_QUEUE_CAPACITY: usize = 2;
 
@@ -9,6 +11,8 @@ struct State {
     // Taking the queue closes admission and hands the receiver its final batch atomically.
     messages: Option<VecDeque<ReaderResult>>,
     sender_open: bool,
+    /// How many messages may wait. Only [`ReaderMessages::ended`] lifts it, for a moment.
+    capacity: usize,
 }
 
 struct Queue {
@@ -33,6 +37,7 @@ pub(super) fn reader_queue() -> (ReaderSender, ReaderMessages) {
         state: Mutex::new(State {
             messages: Some(VecDeque::with_capacity(READER_QUEUE_CAPACITY)),
             sender_open: true,
+            capacity: READER_QUEUE_CAPACITY,
         }),
         space: Condvar::new(),
         changed: Condvar::new(),
@@ -56,7 +61,7 @@ impl ReaderSender {
             state
                 .messages
                 .as_ref()
-                .is_some_and(|messages| messages.len() == READER_QUEUE_CAPACITY)
+                .is_some_and(|messages| messages.len() >= state.capacity)
         };
         if full(&mut state) {
             // The receiver needs this mutex to cancel or free a slot. Once the observer
@@ -150,6 +155,52 @@ impl ReaderMessages {
                 .unwrap_or_else(|error| error.into_inner())
                 .0;
         }
+    }
+
+    /// How many messages wait to be taken.
+    pub(super) fn queued(&self) -> usize {
+        self.0.lock().messages.as_ref().map_or(0, VecDeque::len)
+    }
+
+    /// Why the stream is over, if a queued message or the reader says so. Every message stays
+    /// queued, in its order. A full queue can hold the reader back in front of the message that
+    /// says it, so the reader may then queue what it has, for at most `wait`.
+    pub(super) fn ended(&self, wait: Duration) -> Option<anyhow::Error> {
+        let over = |state: &State| {
+            let messages = state.messages.as_ref();
+            let said = messages.into_iter().flatten().find_map(|message| {
+                Some(match message {
+                    Ok(ServerToClientMsg::Exit {
+                        exit_reason: ExitReason::Error(message),
+                    }) => crate::session::exit_error(message.clone()),
+                    Ok(ServerToClientMsg::Exit { exit_reason }) => {
+                        anyhow::anyhow!("the session ended: {exit_reason}")
+                    },
+                    Ok(_) => return None,
+                    Err(error) => anyhow::anyhow!("{error:#}"),
+                })
+            });
+            said.or_else(|| {
+                (!state.sender_open).then(|| anyhow::anyhow!("the session closed the connection"))
+            })
+        };
+        let mut state = self.0.lock();
+        let full = state
+            .messages
+            .as_ref()
+            .is_some_and(|messages| messages.len() >= state.capacity);
+        if !full {
+            return over(&state);
+        }
+        state.capacity = usize::MAX;
+        self.0.space.notify_one();
+        let (mut state, _) = self
+            .0
+            .changed
+            .wait_timeout_while(state, wait, |state| over(state).is_none())
+            .unwrap_or_else(|error| error.into_inner());
+        state.capacity = READER_QUEUE_CAPACITY;
+        over(&state)
     }
 
     pub(super) fn retire(&self) -> VecDeque<ReaderResult> {

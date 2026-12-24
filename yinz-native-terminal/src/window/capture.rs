@@ -90,7 +90,8 @@ impl App {
     }
 
     /// Where a remote window's successor reattaches (#260): the host this window's forward
-    /// reaches and the settings it was prepared with. A local window has none.
+    /// reaches and the settings it was prepared with, also after a switch to another machine. A
+    /// window on a local session has none.
     pub(super) fn remote_target(&self) -> Result<Option<RemoteResumeTarget>> {
         match &self.endpoint {
             session::Endpoint::Local => Ok(None),
@@ -100,8 +101,8 @@ impl App {
                     .as_ref()
                     .and_then(|settings| settings.get())
                     .context(
-                        "the SSH configuration read at launch is unavailable to the restart \
-                         record",
+                        "the SSH configuration of this connection is unavailable to the \
+                         restart record",
                     )?;
                 Ok(Some(RemoteResumeTarget::new(
                     host.clone(),

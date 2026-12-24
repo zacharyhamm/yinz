@@ -31,7 +31,7 @@ fn launch_settings() -> crate::remote::RemoteSettings {
 
 /// A prepared installation that answers the native and remote-target support probes and the
 /// participant helpers.
-fn installation(dir: &Path) -> PathBuf {
+pub(super) fn installation(dir: &Path) -> PathBuf {
     let path = dir.join("yinz");
     write_installation(&path, true);
     path
@@ -67,7 +67,7 @@ esac
     );
 }
 
-fn refuse_exec(
+pub(super) fn refuse_exec(
     _: &BoundRecord,
     _: &PinnedExecutable,
     _: &AttemptTicket,
@@ -415,14 +415,14 @@ impl Participant {
 }
 
 /// The bound record's state.
-fn recorded_state(record: &Path) -> serde_json::Value {
+pub(super) fn recorded_state(record: &Path) -> serde_json::Value {
     let envelope: serde_json::Value =
         serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
     envelope["state"].clone()
 }
 
 /// The update replies a session end read, by token, and the end itself.
-type SessionEnd = (
+pub(super) type SessionEnd = (
     Vec<(String, std::result::Result<ClientReply, String>)>,
     RemotePeer,
 );
@@ -430,7 +430,10 @@ type SessionEnd = (
 /// Read what the window writes through the forward until it detaches, then, when `close`, close
 /// the session end as a server does once the client exited. Returns the update reply tokens
 /// and whether the detach came after them.
-fn session_end(mut peer: RemotePeer, close: bool) -> std::thread::JoinHandle<SessionEnd> {
+pub(super) fn session_end(
+    mut peer: RemotePeer,
+    close: bool,
+) -> std::thread::JoinHandle<SessionEnd> {
     std::thread::spawn(move || {
         let mut replies = Vec::new();
         loop {

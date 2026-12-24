@@ -15,6 +15,7 @@ struct Fixture {
     operation: String,
     app: App,
     peer: IpcReceiverWithContext<ClientToServerMsg>,
+    target: SessionConnection,
 }
 
 /// A prepared installation that answers the native support probe and participant helpers.
@@ -109,10 +110,20 @@ fn attach(app: &mut App, executable: &Path) -> IpcReceiverWithContext<ClientToSe
     peer
 }
 
+fn target() -> SessionConnection {
+    SessionConnection {
+        name: Some("local".into()),
+        ..Default::default()
+    }
+}
+
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let executable = installation(dir.path());
     let mut app = window();
+    // A failed restart reconnects to "local", which must not be the session of another test.
+    let inputs = yinz_runtime::PathInputs::for_root(dir.path());
+    app.paths = Arc::new(yinz_runtime::RuntimePaths::resolve(&inputs).unwrap());
     let peer = attach(&mut app, &executable);
     let mut fixture = Fixture {
         _dir: dir,
@@ -120,6 +131,7 @@ fn fixture() -> Fixture {
         operation: uuid::Uuid::new_v4().to_string(),
         app,
         peer,
+        target: target(),
     };
     fixture.publish();
     fixture
@@ -190,10 +202,7 @@ impl Fixture {
             operation: self.operation.clone(),
             source_client: ORIGINAL,
             executable: self.executable.clone(),
-            target: SessionConnection {
-                name: Some("local".into()),
-                ..Default::default()
-            },
+            target: self.target.clone(),
         }
     }
 
@@ -303,6 +312,17 @@ impl Fixture {
         assert_eq!(self.launch(self.grant(1)), Ok(ClientReply::Restarting));
         self.detached();
         self.reconnecting();
+    }
+
+    /// Poll the staged reconnect until `done`.
+    fn reconnect_until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+        let id = self.app.pending_switch.as_ref().unwrap().id;
+        let limit = Instant::now() + yinz_test_support::default_timeout();
+        while !done(&self.app) {
+            assert!(Instant::now() < limit, "timed out waiting for {what}");
+            self.app.receive_switch(id, Instant::now()).unwrap();
+            std::thread::park_timeout(Duration::from_millis(2));
+        }
     }
 
     /// The window shows the way back instead of dropping input.
@@ -565,6 +585,7 @@ fn native_restart_updates_disabled_windows_refuse_before_dispatch() {
         operation: uuid::Uuid::new_v4().to_string(),
         app,
         peer,
+        target: target(),
     };
     let request = fixture.restart(None);
     let reply = fixture.request("disabled", request);
@@ -697,6 +718,62 @@ fn native_restart_expired_reconnect_opens_an_error_window() {
         .app
         .expire_pending(Instant::now() + FIRST_FRAME_TIMEOUT + Duration::from_secs(1)));
     fixture.assert_reconnect_failed("timed out waiting for destination");
+}
+
+/// The replacement has ended meanwhile. A server started in its place, or one that restores the
+/// checkpoint, would be another session.
+#[test]
+fn native_restart_reconnect_to_an_ended_target_creates_nothing() {
+    let mut fixture = fixture();
+    let paths = fixture.app.paths.clone();
+    let saved = paths.session_layout_cache_file(&"local".into());
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(&saved, "layout { pane; }\n").unwrap();
+    fixture.failed_exec();
+    fixture.reconnect_until("the error window", |app| app.startup_error.is_some());
+    fixture.assert_reconnect_failed("could not connect to session \"local\"");
+    assert!(!paths.socket_dir().join("local").exists());
+}
+
+/// The coordinator asked for the tab and pane that the window showed, and the session still takes
+/// it for one that can be updated.
+#[test]
+fn native_restart_reconnect_attaches_at_the_targets_tab_and_pane() {
+    let mut fixture = fixture();
+    let (tab, pane) = (
+        Some(yinz_types::internal_ids::TabNumber::new(3)),
+        Some(yinz_types::data::PaneId::Terminal(
+            yinz_types::internal_ids::TerminalId::new(5),
+        )),
+    );
+    fixture.target.tab_position = tab;
+    fixture.target.pane_id = pane;
+    let socket = fixture.app.paths.socket_dir().join("local");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (attach, attached) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut peer =
+            IpcReceiverWithContext::<ClientToServerMsg>::new(UdsStream::from(stream).into());
+        let opening = peer.recv_client_msg().msg().map(|(message, _)| message);
+        // The window keeps the connection until the test ends.
+        let _ = attach.send((opening, peer));
+    });
+    fixture.failed_exec();
+    let (opening, _peer) = attached
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    let Some(ClientToServerMsg::AttachClient {
+        cli_assets,
+        tab_number_to_focus,
+        pane_to_focus,
+    }) = opening
+    else {
+        panic!("expected an attachment, got {opening:?}");
+    };
+    assert_eq!((tab_number_to_focus, pane_to_focus), (tab, pane));
+    assert!(cli_assets.native_participant.is_some() && cli_assets.supports_source_update);
 }
 
 #[test]

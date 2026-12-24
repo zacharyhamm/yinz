@@ -17,7 +17,9 @@
 //! owner is a [`StagedRemote`], which releases it off the window thread wherever the switch ends.
 //! Such a switch is not a recovery: it is tried once, and its failure leaves the window where it
 //! was. If the session on screen is lost meanwhile, the switch is dropped, and the window says so
-//! once it has reconnected or ended.
+//! once it has reconnected or ended. Once it is adopted, recovery belongs to the host of the session
+//! on screen, or is gone if that session is local, see [`App::adopt_machine`].
+use super::restart::DETACH_WRITE_LIMIT;
 use super::*;
 use crate::remote::Reattach;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +58,10 @@ const SUSPEND_THRESHOLD: Duration = Duration::from_secs(5);
 /// status while otherwise idle. It bounds how soon after a resume a stale SSH forward is noticed,
 /// and how old a tunnel's report can be.
 pub(super) const SUSPEND_POLL: Duration = Duration::from_millis(500);
+
+/// How long the session that an adopted switch left gets to close its attachment before the forward
+/// goes. On a slower link the session sees the connection drop, which it treats as a detach.
+const SWITCH_RELEASE_LIMIT: Duration = Duration::from_millis(500);
 
 /// Detects a machine sleep between two samples by comparing clocks, not by measuring the gap
 /// between event-loop wakes. [`Instant`] excludes sleep on Linux (`CLOCK_MONOTONIC`) and macOS
@@ -220,9 +226,19 @@ pub(super) struct Attempt {
 pub(super) struct StagedRemote {
     /// Taken only when this drops.
     opening: Option<RemoteOpening>,
+    /// How to reach the host again, for the window to take over with the attachment. `None` for a
+    /// switch that the server requested, which stays on the window's own host.
+    connection: Option<HostConnection>,
     teardowns: Teardowns,
     #[cfg(test)]
     observer: Option<RecoveryObserver>,
+}
+
+/// What a connection to an SSH host was opened with. A window that moves to that host recovers and
+/// restarts with exactly this, also if its configuration was reloaded since.
+struct HostConnection {
+    reattach: Reattach,
+    settings: crate::RemoteSettings,
 }
 
 impl StagedRemote {
@@ -250,15 +266,18 @@ impl Drop for StagedRemote {
 type JoinHook = Box<dyn Fn() + Send>;
 
 /// Threads that release SSH connections the window gave up while it goes on: what recovery leaves
-/// behind while its overlay is up, and a switch that ended before its adoption. A QUIC tunnel
-/// whose path is dead takes over a second to close, which would freeze the window. Nothing waits
-/// for them but the end of the run and an exec: a retry has a forward of its own.
+/// behind while its overlay is up, a switch that ended before its adoption, and the source that an
+/// adopted one left. A QUIC tunnel whose path is dead takes over a second to close, which would
+/// freeze the window. Nothing waits for them but the end of the run and an exec: a retry has a
+/// forward of its own.
 ///
 /// A cheap handle: clones share the threads, so a [`StagedRemote`] can hand its opening over from
 /// its own drop.
 #[derive(Clone, Default)]
 pub(super) struct Teardowns {
     threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    /// Set once the run is ending, see [`Self::end_run`].
+    ending: Arc<AtomicBool>,
     /// Called when [`Self::join`] starts to wait for a thread.
     #[cfg(test)]
     pub(super) joining: Arc<Mutex<Option<JoinHook>>>,
@@ -271,7 +290,19 @@ impl Teardowns {
         released: impl Send + 'static,
         #[cfg(test)] observer: Option<RecoveryObserver>,
     ) {
-        // A failed spawn drops the closure, and with it `released`.
+        self.run(
+            move || drop(released),
+            #[cfg(test)]
+            observer,
+        );
+    }
+
+    /// Run `release` on a thread. If none starts, it is dropped here with what it holds.
+    fn run(
+        &self,
+        release: impl FnOnce() + Send + 'static,
+        #[cfg(test)] observer: Option<RecoveryObserver>,
+    ) {
         let started = std::thread::Builder::new()
             .name("native-forward-teardown".into())
             .spawn(move || {
@@ -279,7 +310,7 @@ impl Teardowns {
                 if let Some(observer) = observer {
                     observer(RecoveryEvent::TearingDown);
                 }
-                drop(released);
+                release();
             })
             .context("release an SSH connection off the window thread");
         match started {
@@ -296,6 +327,28 @@ impl Teardowns {
         self.threads
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Release a detached source once its session closed the attachment, or after `wait`, or as
+    /// soon as the run ends.
+    fn release_departing(
+        &self,
+        source: restart::Departing,
+        wait: Duration,
+        #[cfg(test)] observer: Option<RecoveryObserver>,
+    ) {
+        let ending = self.ending.clone();
+        self.run(
+            move || source.release(Instant::now() + wait, || ending.load(Ordering::Acquire)),
+            #[cfg(test)]
+            observer,
+        );
+    }
+
+    /// The run is ending: nothing waits for a session to close its attachment any more. An exec
+    /// does not set this, because the window lives on if it fails.
+    pub(super) fn end_run(&self) {
+        self.ending.store(true, Ordering::Release);
     }
 
     /// Wait until everything handed over is released: no child, no local socket. The handles are
@@ -538,12 +591,24 @@ impl PendingSwitch {
             .hooks
             .context("this window was opened without a way to reach SSH hosts")?;
         let deadline = Instant::now() + CONNECT_BUDGET;
-        let reattach = (hooks.reattach)(&app.paths, host.clone(), app.settings_for(&host));
+        let settings = app.settings_for(&host);
+        let reattach = (hooks.reattach)(&app.paths, host.clone(), settings.clone());
+        let connection = HostConnection {
+            reattach: reattach.clone(),
+            settings,
+        };
         let session = name.clone();
         let prepare =
             move |cancelled: &AtomicBool, deadline| reattach(&session, cancelled, deadline);
         let started = RemoteOpening::start(app, prepare, host, Default::default(), id, deadline)?;
-        Ok(Self::over_ssh(app, id, deadline, name, started))
+        Ok(Self::over_ssh(
+            app,
+            id,
+            deadline,
+            name,
+            started,
+            Some(connection),
+        ))
     }
 
     /// Open the session `target` names on `host`, the window's own SSH host, beside the session on
@@ -586,16 +651,18 @@ impl PendingSwitch {
                 .map_err(|error| with_host_key_hint(error, &alias))
         };
         let started = RemoteOpening::start(app, prepare, host, target, id, deadline)?;
-        Ok(Self::over_ssh(app, id, deadline, name, started))
+        Ok(Self::over_ssh(app, id, deadline, name, started, None))
     }
 
-    /// The switch to the session `name` whose SSH opening has `started`.
+    /// The switch to the session `name` whose SSH opening has `started`, over `connection` if the
+    /// window may have to take that over.
     fn over_ssh(
         app: &App,
         id: u64,
         deadline: Instant,
         name: String,
         started: StartedOpening,
+        connection: Option<HostConnection>,
     ) -> Self {
         Self {
             handshake: started.handshake,
@@ -611,6 +678,7 @@ impl PendingSwitch {
             attempt: None,
             remote: Some(StagedRemote {
                 opening: Some(started.opening),
+                connection,
                 teardowns: app.teardowns.clone(),
                 #[cfg(test)]
                 observer: app.recovery_observer.clone(),
@@ -1558,37 +1626,69 @@ impl App {
         );
     }
 
-    /// Adoption of a switch to a session on an SSH host: the source's attachment is detached,
-    /// then its own forward, if it had one, is released off the window thread, and the new
-    /// forward moves into the window. On the same host the window keeps its recovery, which takes
-    /// the session's name for each attempt, and its part in updates. The link to the host has been
-    /// healthy, so the backoff stays, and only the old tunnel's silence goes. The recovery of
-    /// another host goes too, so a later loss cannot reconnect to the wrong machine. Until #1127
-    /// installs the new host's recovery, such a loss ends the window with its connection-lost
-    /// notice.
-    pub(super) fn adopt_remote(&mut self, staged: &StagedRemote) {
-        let same_host = match (&self.endpoint, staged.opening()) {
-            (session::Endpoint::Forwarded(Some(current)), Some(opening)) => {
-                *current == opening.host
-            },
-            _ => false,
-        };
-        // The sender writes the detach as it drops, through the forward released after it.
-        self.sender = None;
-        self.messages = None;
-        if let Some(forward) = self.prepared.take() {
-            self.tear_down(forward);
-        }
-        if !same_host {
+    /// Point everything tied to the machine at the one that `pending` opened its session on, for
+    /// every adoption but a recovery attempt's. The source is left first. The endpoint, the bound on
+    /// writes and the inventory's machine follow from `pending` right after this.
+    ///
+    /// A new SSH host brings its forward, and the recovery and the settings that belong to its
+    /// connection, so a loss, a restart record and the commands shown for either name that host. On
+    /// the same host the window keeps its recovery, which takes the session's name for each attempt,
+    /// and its settings. The link to the host has been healthy, so the backoff stays, and only the
+    /// old tunnel's silence goes. A session on this machine has none of these, so nothing can
+    /// reconnect to the host that the window left.
+    pub(super) fn adopt_machine(&mut self, pending: &mut PendingSwitch, now: Instant) {
+        self.leave_source(SWITCH_RELEASE_LIMIT);
+        // A write that failed on the source says nothing about the new attachment, which has not
+        // seen the presses on the source either.
+        self.lost.borrow_mut().take();
+        self.reset_pointer_state();
+        let session::Endpoint::Forwarded(Some(host)) = pending.endpoint() else {
+            self.opts.remote = None;
             self.recovery = None;
             self.remote_updates = None;
-        }
-        if let Some(recovery) = &mut self.recovery {
-            recovery.silence = Silence::default();
-        }
-        // A write that failed on the source says nothing about the new attachment.
-        self.lost.borrow_mut().take();
+            return;
+        };
+        let Some(staged) = &mut pending.remote else {
+            return;
+        };
         self.prepared = staged.opening().and_then(RemoteOpening::take_forward);
+        let same_host = matches!(&self.endpoint,
+            session::Endpoint::Forwarded(Some(current)) if *current == host);
+        if same_host {
+            if let Some(recovery) = &mut self.recovery {
+                recovery.silence = Silence::default();
+            }
+            return;
+        }
+        let (reattach, settings) = staged
+            .connection
+            .take()
+            .map(|connection| (connection.reattach, connection.settings))
+            .unzip();
+        self.recovery = reattach
+            .filter(|_| self.args.duration_secs.is_none())
+            .map(|reattach| Recovery {
+                healthy_since: Some(now),
+                ..Recovery::new(host.clone(), reattach)
+            });
+        self.remote_updates =
+            settings.map(|settings| Arc::new(std::sync::OnceLock::from(settings)));
+        self.opts.remote = Some(host);
+    }
+
+    /// Detach from the source of an adopted switch, and release its forward off the window thread
+    /// once the session closed the attachment, but at most `wait` after the detach. `ssh` or a
+    /// tunnel's helper can still hold what the window wrote last, a commit's answer among it, and
+    /// would lose that if it ended at once.
+    pub(super) fn leave_source(&mut self, wait: Duration) {
+        if let Some(source) = self.detach_source(Instant::now() + DETACH_WRITE_LIMIT) {
+            self.teardowns.release_departing(
+                source,
+                wait,
+                #[cfg(test)]
+                self.recovery_observer.clone(),
+            );
+        }
     }
 }
 

@@ -149,6 +149,18 @@ impl Source {
         }
     }
 
+    /// The window has moved to the session behind `peer`, which has drawn its first frame. Returns
+    /// the end of the session it left.
+    pub(super) fn follow(&mut self, peer: RemotePeer) -> RemotePeer {
+        self.drawn = 9;
+        std::mem::replace(&mut self.peer, peer)
+    }
+
+    /// The forward that the window was attached through first, unless that was a local session.
+    pub(super) fn forward(&self) -> Option<&Fixture> {
+        self.remote.as_ref().map(|(fixture, _)| fixture)
+    }
+
     fn stage(&mut self, reattach: crate::remote::Reattach) -> u64 {
         route::stage_remote(&mut self.app, reattach)
     }
@@ -166,6 +178,11 @@ impl Source {
     /// Lose the source and recover it over a new forward, whose session end becomes the source's.
     pub(super) fn reconnect(&mut self, test: &str, replacements: &Replacements) -> Fixture {
         self.app.lose_connection("lost".into(), Instant::now());
+        self.reconnect_lost(test, replacements)
+    }
+
+    /// Recover the source, which is lost, in the same way.
+    pub(super) fn reconnect_lost(&mut self, test: &str, replacements: &Replacements) -> Fixture {
         assert!(self.app.recovering() && self.app.pending_switch.is_none());
         let (fixture, prepared) = Fixture::start(test, Mode::Relay);
         replacements.push(Ok(prepared));
@@ -819,20 +836,34 @@ fn an_adopted_switch_brings_its_own_forward_and_leaves_the_old_host() {
         } else {
             Source::local()
         };
-        source.app.remote_updates = Some(Default::default());
         source.app.show_errors = true;
+        source.app.last_measured_geometry = Some(Geometry {
+            cell: SizeInPixels {
+                width: 8,
+                height: 16,
+            },
+            grid: Size { rows: 2, cols: 18 },
+        });
         source
             .app
             .attachment
             .get_or_insert_with(Default::default)
             .attach();
         let teardown = Teardown::hold(&mut source.app);
-        let held = Held::stage(&mut source, TEST);
-        let (mut staged, _) = held.open(&mut source);
+        let (fixture, prepared) = Fixture::start(TEST, Mode::Relay);
+        let forwards = Replacements::default();
+        forwards.push(Ok(prepared));
+        let id = source.stage(forwards.reattach());
+        let settings = source.app.remote_settings();
+        let mut staged = RemotePeer::new(fixture.accept_peer());
+        staged.opened(&source.app.paints);
+        source.pump("the switch to open", |app| {
+            app.pending_switch.as_ref().unwrap().opening.is_none()
+        });
         let Source { app, wakes, .. } = &mut source;
         negotiate(app, wakes, &mut staged);
         staged.send(destination_frame());
-        source.pump("the adoption", |app| app.connection_id == held.id);
+        source.pump("the adoption", |app| app.connection_id == id);
 
         assert_detached_silently(&teardown, &mut source.peer);
         teardown.gate.open();
@@ -845,28 +876,31 @@ fn an_adopted_switch_brings_its_own_forward_and_leaves_the_old_host() {
             app.write_timeout,
             Some(yinz_client::remote_recovery::WRITE_TIMEOUT)
         );
-        assert!(app.recovery.is_none() && app.remote_updates.is_none());
-        teardown.wait(RecoveryEvent::WorkerJoined(held.id));
+        assert_eq!(app.recovery.as_ref().unwrap().host, "other");
+        let recorded = app.remote_target().unwrap().expect("a remote target");
+        assert_eq!(recorded.host, "other");
+        assert_eq!(recorded.env, settings.env);
+        assert_eq!(recorded.transport, settings.transport);
+        teardown.wait(RecoveryEvent::WorkerJoined(id));
         app.teardowns.join();
         if let Some((old, _)) = &source.remote {
             assert!(old.reaped() && !old.socket().exists());
         }
-        assert!(held.fixture.alive());
-        assert_eq!(
-            app.prepared.as_ref().unwrap().socket(),
-            held.fixture.socket()
-        );
+        assert!(fixture.alive());
+        assert_eq!(app.prepared.as_ref().unwrap().socket(), fixture.socket());
         app.send(ClientToServerMsg::Paste("typed".into())).unwrap();
         while !matches!(staged.recv(), ClientToServerMsg::Paste(text) if text == "typed") {}
 
-        // Losing it must not reconnect to the host the window came from.
+        // Losing it reconnects to its own host, not to the one the window came from.
         drop(staged);
-        source.pump("the loss", |app| app.startup_error.is_some());
-        let app = &source.app;
-        assert_eq!(app.error_title, "Yinz: lost connection to other");
-        assert!(!app.recovering() && app.prepared.is_none());
+        source.pump("the loss", App::recovering);
+        source.app.teardowns.join();
+        assert!(fixture.reaped() && !fixture.socket().exists());
+        let _reconnected = source.reconnect_lost(TEST, &forwards);
+        assert_eq!(*forwards.names.lock().unwrap(), ["work", "work"]);
         assert!(replacements.names.lock().unwrap().is_empty());
-        held.assert_released();
+        assert!(matches!(&source.app.endpoint,
+            session::Endpoint::Forwarded(Some(host)) if host == "other"));
         source.finish();
     }
 }
