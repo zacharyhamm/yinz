@@ -1,5 +1,6 @@
 //! A native window's preparation and recovery with the real binary, session, relay and helper, over a
 //! stub `ssh`.
+use super::missed_server::{missed_server, with_every_server_responding};
 use super::remote_relay_process::{assert_session_answers, relays, wait_for};
 use super::stub_ssh_host::{processes, StubHost};
 use super::*;
@@ -70,7 +71,8 @@ impl Host {
         Self { stub, session }
     }
 
-    /// Replace how the stub runs the relay command. `relay` is a shell function.
+    /// Replace how the stub runs the relay command. `relay` is a shell function. It has to fail if
+    /// the command reports no endpoint, as when the session missed its probe.
     fn relay(&self, function: &str) {
         fs::write(self.root().join("relay"), function).unwrap();
     }
@@ -81,7 +83,7 @@ impl Host {
         self.relay(&format!(
             r#"relay() {{
   sh -c "$command" | {{
-    read -r line
+    read -r line || exit 1
     echo "$line" | sed 's/.*"port":\([0-9]*\).*/\1/' > "$dir/port.part"
     mv "$dir/port.part" "$dir/port"
     echo "$line" | sed 's/"port":[0-9]*/"port":{port}/'
@@ -92,20 +94,22 @@ impl Host {
     }
 
     pub(super) fn prepare(&self, cancelled: &AtomicBool) -> anyhow::Result<PreparedRemote> {
-        let deadline = Instant::now() + default_timeout();
-        prepare_through(&self.root(), NAME, deadline, cancelled)
+        prepare_answered(&self.root(), cancelled).1
     }
 
-    /// Prepare, and cancel it as soon as `begun`.
-    fn prepare_until(&self, begun: impl Fn() -> bool + Sync) -> String {
-        let cancelled = AtomicBool::new(false);
-        let error = std::thread::scope(|scope| {
-            let preparing = scope.spawn(|| self.prepare(&cancelled).map(drop));
-            wait_for("the stage to begin", || begun() || preparing.is_finished());
-            cancelled.store(true, Ordering::Release);
-            preparing.join().unwrap().unwrap_err()
+    /// Prepare, and cancel it as soon as `begun`. Returns when the attempt began, and its error.
+    fn prepare_until(&self, begun: impl Fn() -> bool + Sync) -> (Instant, String) {
+        let (started, prepared) = answered(|deadline| {
+            let cancelled = never();
+            std::thread::scope(|scope| {
+                let preparing = scope
+                    .spawn(|| prepare_through(&self.root(), NAME, deadline, &cancelled).map(drop));
+                wait_for("the stage to begin", || begun() || preparing.is_finished());
+                cancelled.store(true, Ordering::Release);
+                preparing.join().unwrap()
+            })
         });
-        format!("{error:#}")
+        (started, format!("{:#}", prepared.unwrap_err()))
     }
 
     /// The latest attempt's one-time fingerprint.
@@ -139,7 +143,41 @@ impl Host {
     }
 }
 
-/// Prepares as a native window with `remote_transport "quic"` does, over the stub in `root`.
+/// Repeats an attempt for as long as the session misses its probes. Returns when the last one began,
+/// and its result.
+fn answered<T>(
+    mut attempt: impl FnMut(Instant) -> anyhow::Result<T>,
+) -> (Instant, anyhow::Result<T>) {
+    let deadline = Instant::now() + default_timeout();
+    with_every_server_responding(deadline, || {
+        let started = Instant::now();
+        let result = attempt(deadline);
+        match missed(&result) {
+            Some(refusal) => Err(refusal),
+            None => Ok((started, result)),
+        }
+    })
+}
+
+/// The refusal of an attempt that the session did not answer in time.
+fn missed<T>(result: &anyhow::Result<T>) -> Option<String> {
+    let error = format!("{:#}", result.as_ref().err()?);
+    missed_server(&error).then_some(error)
+}
+
+/// Prepares a first attachment, which nothing else repeats. See [`answered`].
+fn prepare_answered(
+    root: &Path,
+    cancelled: &AtomicBool,
+) -> (Instant, anyhow::Result<PreparedRemote>) {
+    answered(|deadline| prepare_through(root, NAME, deadline, cancelled))
+}
+
+/// Prepares once, as a native window with `remote_transport "quic"` does, over the stub in `root`.
+///
+/// The stub forgets the `ssh` calls of an attempt that the session did not answer in time. What it
+/// has recorded is then the same whether or not the test's caller, or a window that recovers, had to
+/// try again. Such an attempt leaves no relay. Any other attempt that fails stays on record.
 fn prepare_through(
     root: &Path,
     name: &str,
@@ -148,7 +186,9 @@ fn prepare_through(
 ) -> anyhow::Result<PreparedRemote> {
     let env =
         EnvironmentVariables::from_data([("PATH".into(), root.to_str().unwrap().into())].into());
-    prepare_remote(
+    let calls = root.join("calls");
+    let recorded = fs::metadata(&calls).map_or(0, |calls| calls.len());
+    let prepared = prepare_remote(
         &root.join("sessions"),
         "box",
         RemoteTarget::Attach(name.into()),
@@ -156,7 +196,12 @@ fn prepare_through(
         &env,
         deadline,
         cancelled,
-    )
+    );
+    if missed(&prepared).is_some() {
+        let calls = fs::OpenOptions::new().write(true).open(&calls).unwrap();
+        calls.set_len(recorded).unwrap();
+    }
+    prepared
 }
 
 fn never() -> AtomicBool {
@@ -186,8 +231,8 @@ fn a_session_is_reached_through_the_tunnel_without_an_ssh_forward() {
 fn blocked_udp_falls_back_to_ssh_and_releases_the_relay() {
     // The relay does not listen there, so nothing answers.
     let host = Host::new("127.0.0.2");
-    let started = Instant::now();
-    let prepared = host.prepare(&never()).unwrap();
+    let (started, prepared) = prepare_answered(&host.root(), &never());
+    let prepared = prepared.unwrap();
     assert_eq!(
         host.kinds(),
         ["bootstrap", "configuration", "relay", "forward"]
@@ -221,14 +266,14 @@ fn another_certificate_than_the_reported_one_is_an_error() {
     host.relay(&format!(
         r#"relay() {{
   sh -c "$command" | {{
-    read -r line
+    read -r line || exit 1
     echo "$line" | sed 's/"fingerprint":"[0-9a-f]*"/"fingerprint":"{other}"/'
     cat
   }}
 }}"#
     ));
-    let started = Instant::now();
-    let error = format!("{:#}", host.prepare(&never()).unwrap_err());
+    let (started, prepared) = prepare_answered(&host.root(), &never());
+    let error = format!("{:#}", prepared.unwrap_err());
     assert!(
         error.contains("the QUIC tunnel to box at 127.0.0.1:") && error.contains("was refused"),
         "{error}"
@@ -245,12 +290,11 @@ fn cancelling_while_the_relay_starts_leaves_nothing() {
     // The relay runs, but its endpoint does not arrive.
     host.relay(
         r#"relay() {
-  sh -c "$command" | { read -r line; : > "$dir/held"; cat; }
+  sh -c "$command" | { read -r line || exit 1; : > "$dir/held"; cat; }
 }"#,
     );
     let held = host.root().join("held");
-    let started = Instant::now();
-    let error = host.prepare_until(|| held.exists());
+    let (started, error) = host.prepare_until(|| held.exists());
     assert!(error.contains("Interrupted while starting up"), "{error}");
     assert_eq!(host.kinds(), ["bootstrap", "configuration", "relay"]);
     host.assert_no_local_end();
@@ -262,13 +306,42 @@ fn cancelling_while_the_relay_starts_leaves_nothing() {
 fn cancelling_while_the_helper_connects_leaves_nothing() {
     // The helper tries for 3 s.
     let host = Host::new("127.0.0.2");
-    let started = Instant::now();
-    let error = host.prepare_until(|| !host.helpers().is_empty());
+    let (started, error) = host.prepare_until(|| !host.helpers().is_empty());
     assert!(error.contains("Interrupted while starting up"), "{error}");
     assert_eq!(host.kinds(), ["bootstrap", "configuration", "relay"]);
     host.assert_no_local_end();
     host.assert_relay_released(started);
     host.assert_session_remains();
+}
+
+/// The server is stopped while the next relay command runs, which then misses its probe.
+#[cfg(target_os = "linux")]
+fn miss_the_next_probe(host: &Host) {
+    let server = server_pid(&host.session).unwrap();
+    host.relay(&format!(
+        r#"relay() {{
+  [ ! -e "$dir/missed" ] || {{ sh -c "$command"; return; }}
+  kill -STOP {server}
+  sh -c "$command"
+  status=$?
+  kill -CONT {server}
+  : > "$dir/missed"
+  return $status
+}}"#
+    ));
+}
+
+/// The other tests here compare the `ssh` calls of one attempt, on a host that can stall at any time.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missed_probe_repeats_a_preparation_and_leaves_no_ssh_calls() {
+    let host = Host::new("127.0.0.1");
+    miss_the_next_probe(&host);
+    let prepared = host.prepare(&never()).unwrap();
+    assert!(host.root().join("missed").exists());
+    assert_eq!(host.kinds(), TUNNELLED);
+    drop(prepared);
+    host.assert_no_local_end();
 }
 
 /// Passes datagrams between a helper and the relay until the path is cut.
@@ -442,7 +515,7 @@ fn a_window_delivers_input_typed_during_a_cut_once_and_in_order() {
 }
 
 /// The production window without a surface, attached over QUIC to a pane that shows what is typed. It
-/// prepares its first attachment and every replacement as the launcher does.
+/// prepares every replacement as the launcher does, and its first attachment until the session answers.
 struct AttachedWindow {
     window: ForwardedWindow,
     host: Host,
@@ -477,9 +550,7 @@ impl AttachedWindow {
                 ..Default::default()
             },
             "box".into(),
-            Box::new(move |cancelled, _| {
-                prepare_through(&launch, NAME, Instant::now() + default_timeout(), cancelled)
-            }),
+            Box::new(move |cancelled, _| prepare_answered(&launch, cancelled).1),
             Some(Arc::new(move |name, cancelled, deadline| {
                 prepare_through(&recovery, name, deadline, cancelled)
             })),
@@ -514,7 +585,8 @@ impl AttachedWindow {
     }
 
     /// End the attachment with `lose`, and wait until the window has another one to the same
-    /// session, after one attempt that ran `expected`. Nothing of the old one is left here.
+    /// session, after one attempt that ran `expected`. The window itself repeats one that the session
+    /// did not answer in time, see [`prepare_through`]. Nothing of the old one is left here.
     fn recovers_from(&mut self, lose: impl FnOnce(&Host), expected: &[&str]) {
         let lost = self.window.forward_socket().unwrap();
         let before = self.host.kinds().len();
@@ -607,5 +679,21 @@ fn a_window_recovers_over_ssh_without_a_relay_and_returns_to_a_tunnel() {
         },
         &TUNNELLED,
     );
+    attached.close();
+}
+
+/// The window tries again by itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missed_probe_during_a_recovery_leaves_no_ssh_calls() {
+    let mut attached = AttachedWindow::open();
+    attached.recovers_from(
+        |host| {
+            miss_the_next_probe(host);
+            stop_relay(host);
+        },
+        &TUNNELLED,
+    );
+    assert!(attached.host.root().join("missed").exists());
     attached.close();
 }
