@@ -168,7 +168,11 @@ impl Holder {
 /// a session that has no place for the pane gives it back. The owner before must then still get it
 /// by itself, so it is replaced only once the new one has been heard from.
 #[derive(Default)]
-struct Owners(Vec<Owner>);
+struct Owners {
+    known: Vec<Owner>,
+    /// The one that was given the pane last. An older session names none.
+    latest: Option<String>,
+}
 
 struct Owner {
     id: String,
@@ -178,33 +182,34 @@ struct Owner {
 
 impl Owners {
     fn is_replaced(&self, id: &Option<String>) -> bool {
-        self.0
+        self.known
             .iter()
             .any(|owner| owner.replaced && Some(&owner.id) == id.as_ref())
     }
 
     fn claim(&mut self, id: &Option<String>) {
         if let Some(id) = id
-            && !self.0.iter().any(|owner| owner.id == *id)
+            && !self.known.iter().any(|owner| owner.id == *id)
         {
-            self.0.push(Owner {
+            self.known.push(Owner {
                 id: id.clone(),
                 replaced: false,
             });
         }
+        self.latest.clone_from(id);
     }
 
-    /// Whether another owner could still come back for the pane.
-    fn is_contested(&self, id: &Option<String>) -> bool {
-        self.0
+    /// Whether an owner before the latest could still come back for the pane.
+    fn is_contested(&self) -> bool {
+        self.known
             .iter()
-            .any(|owner| !owner.replaced && Some(&owner.id) != id.as_ref())
+            .any(|owner| !owner.replaced && Some(&owner.id) != self.latest.as_ref())
     }
 
-    /// The pane is this owner's. An older session, which names none, replaces the others too.
-    fn settle(&mut self, id: &Option<String>) {
-        for owner in &mut self.0 {
-            owner.replaced |= Some(&owner.id) != id.as_ref();
+    /// The pane is the latest owner's. An older session, which names none, replaces the others too.
+    fn settle(&mut self) {
+        for owner in &mut self.known {
+            owner.replaced |= Some(&owner.id) != self.latest.as_ref();
         }
     }
 }
@@ -405,12 +410,15 @@ impl PaneSession {
     }
 
     /// The owner behind a connection has been heard from, so nobody before it gets the pane back.
+    ///
+    /// That holds even if the connection has been detached since. A write that fails detaches it,
+    /// possibly before what the session had already sent is read.
     pub fn settle_owner(&self, generation: u64) {
-        if let Ok(slot) = self.wire.lock()
-            && let Some(holder) = slot.holder()
-            && holder.generation == generation
+        // Locked, so that nobody claims the pane in between.
+        if let Ok(_slot) = self.wire.lock()
+            && !self.is_superseded(generation)
         {
-            self.owners().settle(&holder.owner);
+            self.owners().settle();
         }
     }
 
@@ -421,9 +429,16 @@ impl PaneSession {
             slot.holder().is_some_and(|holder| {
                 holder.generation == generation
                     && holder.owner.is_some()
-                    && self.owners().is_contested(&holder.owner)
+                    && self.owners().is_contested()
             })
         })
+    }
+
+    /// Whether a connection has the pane, or is being brought up to date to have it.
+    pub fn is_held_by(&self, generation: u64) -> bool {
+        self.wire
+            .lock()
+            .is_ok_and(|slot| slot.generation() == Some(generation))
     }
 
     /// Whether a later connection has claimed the pane since `generation` did.

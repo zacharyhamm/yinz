@@ -1125,7 +1125,10 @@ fn stalled_remote_output_detaches_keeps_draining_and_replays_on_resume() {
     peer.set_read_timeout(Some(yinz_test_support::default_timeout()))
         .unwrap();
     let resuming = thread::spawn(move || {
-        resume_pane(&registry, &Arc::new(Mutex::new(socket)), "token", 0, None)
+        let wire = Arc::new(Mutex::new(socket));
+        let (session, generation) = claim_pane(&registry, &wire, "token", None)?;
+        catch_up_and_attach(&session, &wire, 0, generation)?;
+        anyhow::Ok((session, generation))
     });
     assert_eq!(
         protocol::read_frame(&mut peer)
@@ -1178,9 +1181,8 @@ fn an_overrun_during_catch_up_reports_the_gap_before_the_surviving_output() {
     assert!(session.append_output(&initial).is_none());
     let generation = session.try_begin_attach(&wire, None).unwrap();
     let broker_session = session.clone();
-    let broker = std::thread::spawn(move || {
-        catch_up_and_attach(&broker_session, &wire, "token", 0, generation)
-    });
+    let broker =
+        std::thread::spawn(move || catch_up_and_attach(&broker_session, &wire, 0, generation));
 
     let resumed = protocol::read_frame(&mut ours).unwrap().unwrap();
     assert_eq!(
@@ -1300,7 +1302,7 @@ fn a_resume_says_whether_waiting_could_help() {
     let (ours, theirs) = UnixStream::pair().expect("socketpair failed");
     let wire: Wire = Arc::new(Mutex::new(theirs));
 
-    let refused = resume_pane(&registry, &wire, "never-heard-of-it", 0, None);
+    let refused = claim_pane(&registry, &wire, "never-heard-of-it", None);
     assert!(refused.is_err());
     let mut ours = ours;
     match read_reply(&mut ours).expect("no refusal was sent") {
@@ -1336,7 +1338,7 @@ fn a_resume_for_a_pane_someone_still_holds_is_worth_waiting_for() {
     // A second server asking for the pane the pump is still speaking for.
     let (mut asker, asker_peer) = UnixStream::pair().expect("socketpair failed");
     let wire: Wire = Arc::new(Mutex::new(asker_peer));
-    let refused = resume_pane(&registry, &wire, "token", 0, None);
+    let refused = claim_pane(&registry, &wire, "token", None);
     assert!(refused.is_err());
     match read_reply(&mut asker).expect("no refusal was sent") {
         BrokerToServerMsg::ResumeRefused { kind, .. } => assert_eq!(
@@ -1723,6 +1725,7 @@ mod silent_link_loss {
     use super::*;
     use crate::pty_host::client::PtyHostHandle;
     use serde_json::Value;
+    use std::sync::mpsc;
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -1754,9 +1757,24 @@ mod silent_link_loss {
             }
         }
 
+        /// Have the session called "laptop" lose its link, after a lot of output.
+        fn lost_by_the_laptop() -> Self {
+            let broker = Self::holding_one_pane();
+            let (lost, _) = broker.resume(Some("laptop"));
+            lost.hang_up();
+            // More than the sockets hold, so that a replay takes as long as its reader does.
+            assert!(broker.session.append_output(&vec![b'x'; 2 << 20]).is_none());
+            broker
+        }
+
         /// Connect, ask for the pane and return the answer. The connection stays open, as sshd
         /// keeps it when a link has died in silence.
         fn ask(&self, request: Value) -> (Peer, Value) {
+            self.ask_and_send(request, None)
+        }
+
+        /// Ask, and send another message without waiting for the answer.
+        fn ask_and_send(&self, request: Value, message: Option<Value>) -> (Peer, Value) {
             let (socket, theirs) = UnixStream::pair().unwrap();
             socket
                 .set_read_timeout(Some(yinz_test_support::default_timeout()))
@@ -1770,31 +1788,70 @@ mod silent_link_loss {
                     None,
                 )
             });
-            let mut peer = Peer { socket, served };
+            let mut peer = Peer {
+                socket,
+                served,
+                pinged: false,
+            };
             peer.send(json!({"Hello": {
                 "protocol_version": REMOTE_PROTOCOL_VERSION,
                 "yinz_version": "0.0.0-test",
             }}));
             assert!(peer.receive()["HelloAck"].is_object());
             peer.send(request);
+            if let Some(message) = message {
+                peer.send(message);
+            }
             let answer = peer.receive();
             (peer, answer)
         }
 
+        /// Read what `peer` is sent, and have the pane print as much again each time, so that the
+        /// replay never catches up. Returns the messages in between.
+        fn outrun(&self, peer: &Peer) -> mpsc::Receiver<Value> {
+            let session = self.session.clone();
+            let mut socket = peer.socket.try_clone().unwrap();
+            let (messages, received) = mpsc::channel();
+            thread::spawn(move || {
+                while let Ok(Some(frame)) = protocol::read_frame(&mut socket) {
+                    match frame {
+                        Frame::Output(bytes) => drop(session.append_output(&bytes)),
+                        frame => drop(messages.send(frame.decode_control().unwrap())),
+                    }
+                }
+            });
+            received
+        }
+
+        /// Wait for a line of input to reach the pane.
+        fn read_line(&mut self) -> String {
+            use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+            use std::io::Read;
+            use std::os::fd::AsFd;
+
+            let mut ready = [PollFd::new(self.slave.as_fd(), PollFlags::POLLIN)];
+            let timeout = PollTimeout::try_from(yinz_test_support::default_timeout()).unwrap();
+            assert_eq!(poll(&mut ready, timeout), Ok(1), "no input arrived");
+            let mut line = [0; 64];
+            let read = self.slave.read(&mut line).unwrap();
+            String::from_utf8(line[..read].to_vec()).unwrap()
+        }
+
         /// Resume the pane. An accepted resume is followed until the pane is live again.
         fn resume(&self, owner: Option<&str>) -> (Peer, Value) {
-            let mut request = json!({"Resume": {"pane_token": "token", "received": 0}});
-            if let Some(owner) = owner {
-                request["Resume"]["owner"] = json!(owner);
-            }
-            let (mut peer, answer) = self.ask(request);
+            let (mut peer, answer) = self.ask(resume_request(owner));
             if answer["Resumed"].is_object() {
-                // The status is the last thing sent before the connection starts listening.
+                // The status is the last thing sent to bring the session up to date.
                 let status = loop {
                     let frame = peer.frame().unwrap();
-                    if matches!(frame, Frame::Control(_)) {
-                        break frame.decode_control::<Value>().unwrap();
+                    if !matches!(frame, Frame::Control(_)) {
+                        continue;
                     }
+                    let message = frame.decode_control::<Value>().unwrap();
+                    if message != json!("Ping") {
+                        break message;
+                    }
+                    peer.pinged = true;
                 };
                 assert!(status["StatusReport"].is_object(), "{status}");
                 assert!(self.session.wire().is_some());
@@ -1806,6 +1863,22 @@ mod silent_link_loss {
     struct Peer {
         socket: UnixStream,
         served: JoinHandle<Result<()>>,
+        /// Whether the broker has asked for an answer while it resumed the pane.
+        pinged: bool,
+    }
+
+    fn resume_request(owner: Option<&str>) -> Value {
+        let mut request = json!({"Resume": {"pane_token": "token", "received": 0}});
+        if let Some(owner) = owner {
+            request["Resume"]["owner"] = json!(owner);
+        }
+        request
+    }
+
+    fn resize() -> Value {
+        json!({"Resize": {
+            "cols": 80, "rows": 24, "width_in_pixels": 0, "height_in_pixels": 0,
+        }})
     }
 
     impl Peer {
@@ -1824,7 +1897,7 @@ mod silent_link_loss {
         /// Do what the session does once the pane is on its screen: start to read, which answers
         /// the broker. Returns when the broker has seen that.
         fn start_reading(&mut self) {
-            assert_eq!(self.receive(), json!("Ping"));
+            assert!(self.pinged);
             self.send(json!("Pong"));
             self.send(json!("ListPanes"));
             assert!(self.receive()["PaneList"].is_object());
@@ -1837,7 +1910,7 @@ mod silent_link_loss {
 
         /// Lose the link, and wait until the broker has noticed.
         fn hang_up(self) {
-            drop(self.socket);
+            self.socket.shutdown(std::net::Shutdown::Both).unwrap();
             // An error if there was something left to read, which the broker treats alike.
             let _ = self.served.join().unwrap();
         }
@@ -2059,15 +2132,139 @@ mod silent_link_loss {
 
         let (mut adopted, answer) = broker.resume(None);
         assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
-        adopted.send(json!({"Resize": {
-            "cols": 80, "rows": 24, "width_in_pixels": 0, "height_in_pixels": 0,
-        }}));
+        adopted.send(resize());
         adopted.hang_up();
         assert_eq!(
             refusal(&broker.resume(Some("laptop")).1),
             "AdoptedElsewhere"
         );
         let (_back, answer) = broker.resume(None);
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+    }
+
+    /// An adopter is sent all the output the broker has kept. The pane is on its screen from the
+    /// first of it, while the last may be long in coming, or never catch up with the pane.
+    #[test]
+    fn an_adopter_is_heard_before_it_has_caught_up() {
+        // An older session names no owner and is not asked, but it resizes the pane.
+        for (adopter, sign) in [(Some("desktop"), json!("Pong")), (None, resize())] {
+            let mut broker = Broker::lost_by_the_laptop();
+            let (mut adopted, answer) = broker.ask(resume_request(adopter));
+            assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+            let messages = broker.outrun(&adopted);
+            if adopter.is_some() {
+                let asked = messages.recv_timeout(yinz_test_support::default_timeout());
+                assert_eq!(asked, Ok(json!("Ping")));
+            }
+            adopted.send(sign);
+            protocol::write_input(&mut adopted.socket, b"typed\n").unwrap();
+            assert_eq!(broker.read_line(), "typed\n");
+            assert!(broker.session.wire().is_none(), "the replay has caught up");
+
+            let refused = || refusal(&broker.ask(resume_request(Some("laptop"))).1).to_owned();
+            assert_eq!(refused(), "AdoptedElsewhere", "{adopter:?}");
+            adopted.hang_up();
+            assert_eq!(refused(), "AdoptedElsewhere", "{adopter:?}");
+            let (_back, answer) = broker.ask(resume_request(adopter));
+            assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+        }
+    }
+
+    /// The write that fails says nothing about what the session had answered by then.
+    #[test]
+    fn an_adoption_cut_off_during_the_replay_holds_if_the_session_had_answered() {
+        for answered in [false, true] {
+            let broker = Broker::lost_by_the_laptop();
+            let pong = answered.then(|| json!("Pong"));
+            let (cut, answer) = broker.ask_and_send(resume_request(Some("desktop")), pong);
+            assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+            cut.hang_up();
+            assert!(!broker.session.is_attached());
+
+            let (_back, answer) = broker.ask(resume_request(Some("laptop")));
+            if answered {
+                assert_eq!(refusal(&answer), "AdoptedElsewhere");
+            } else {
+                assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+            }
+            let (_, answer) = broker.ask(resume_request(Some("desktop")));
+            assert_eq!(answer["Resumed"].is_object(), answered, "{answer}");
+        }
+    }
+
+    /// A session with no place for the pane gives it back at once, and does not wait for output that
+    /// it has no use for.
+    #[test]
+    fn a_pane_released_during_the_replay_is_free_at_once() {
+        let broker = Broker::lost_by_the_laptop();
+        let (mut failing, _) = broker.ask(resume_request(Some("desktop")));
+        let messages = broker.outrun(&failing);
+        let message = || {
+            messages
+                .recv_timeout(yinz_test_support::default_timeout())
+                .unwrap()
+        };
+        // Once it has let go of the pane, it is not asked any more.
+        assert_eq!(message(), json!("Ping"));
+        failing.send(json!("Release"));
+        assert_eq!(message(), json!("Released"));
+        let (_back, answer) = broker.ask(resume_request(Some("laptop")));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+        failing.served.join().unwrap().unwrap();
+        assert!(broker.session.is_attached());
+    }
+
+    #[test]
+    fn a_session_that_reconnects_during_the_replay_starts_another() {
+        let broker = Broker::lost_by_the_laptop();
+        let (dead, _) = broker.ask(resume_request(Some("laptop")));
+        broker.outrun(&dead);
+        let (_, answer) = broker.ask(resume_request(Some("desktop")));
+        assert_eq!(refusal(&answer), "AlreadyAttached");
+
+        let (_back, answer) = broker.resume(Some("laptop"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+        let _ = dead.served.join().unwrap();
+        assert!(
+            broker.session.wire().is_some(),
+            "the end of the replaced connection detached its successor"
+        );
+    }
+
+    #[test]
+    fn a_session_that_stops_reading_the_replay_loses_the_pane() {
+        let broker = Broker::lost_by_the_laptop();
+        let (stalled, answer) = broker.ask(resume_request(Some("desktop")));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+        let _ = stalled.served.join().unwrap();
+        assert!(!broker.session.is_attached());
+        let (_back, answer) = broker.ask(resume_request(Some("laptop")));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+    }
+
+    /// Input that the pane does not read holds up the thread that would notice the lost link.
+    #[test]
+    fn a_failed_replay_frees_a_pane_that_does_not_read_its_input() {
+        use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg};
+
+        let mut broker = Broker::lost_by_the_laptop();
+        let mut raw = tcgetattr(&broker.slave).unwrap();
+        cfmakeraw(&mut raw);
+        tcsetattr(&broker.slave, SetArg::TCSANOW, &raw).unwrap();
+        let (mut stuck, _) = broker.ask(resume_request(Some("laptop")));
+        broker.outrun(&stuck);
+        // More than a pty holds.
+        protocol::write_input(&mut stuck.socket, &[b'i'; MAX_STREAM_PAYLOAD]).unwrap();
+        assert!(broker.read_line().starts_with('i'));
+        stuck.socket.shutdown(std::net::Shutdown::Both).unwrap();
+
+        let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+        while broker.session.is_attached() {
+            assert!(std::time::Instant::now() < deadline, "the pane is stuck");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!stuck.served.is_finished(), "the input was not held up");
+        let (_adopted, answer) = broker.ask(resume_request(Some("desktop")));
         assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
     }
 

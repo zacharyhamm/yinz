@@ -433,6 +433,32 @@ mod attaching {
         assert_eq!(session.replay_from(8), (b"live".to_vec(), 0));
     }
 
+    /// The write that fails may detach the connection before what its session had sent is read.
+    #[test]
+    fn an_owner_heard_from_after_its_connection_was_detached_keeps_the_pane() {
+        for reclaimed in [false, true] {
+            let (session, _control, _master) = test_session();
+            let claim = |owner: &str| session.try_begin_attach(&wire(), Some(owner.to_owned()));
+            session.detach_if(claim("laptop").unwrap());
+            let adopted = claim("desktop").unwrap();
+            session.detach_if(adopted);
+            if reclaimed {
+                session.detach_if(claim("laptop").unwrap());
+            }
+            session.settle_owner(adopted);
+
+            // Too late if the pane has gone to somebody else by then.
+            let (first, second) = (claim("laptop"), claim("desktop"));
+            if reclaimed {
+                assert!(first.is_ok());
+                assert_eq!(second, Err(ResumeRefusal::AlreadyAttached));
+            } else {
+                assert_eq!(first, Err(ResumeRefusal::AdoptedElsewhere));
+                assert!(second.is_ok());
+            }
+        }
+    }
+
     /// A resume that lost the pane while catching up must be told, not left to
     /// write into a stream another connection now owns.
     #[test]

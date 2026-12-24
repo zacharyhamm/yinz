@@ -367,8 +367,9 @@ pub enum BrokerToServerMsg {
     },
     /// Asks the attached server to answer with a `Pong`.
     ///
-    /// Also sent after a resume that takes the pane from another owner. An adopted pane is not read
-    /// from before the session has a place for it, so the answer says that the adoption held.
+    /// Also sent right after the `Resumed` that takes the pane from another owner. An adopted pane is
+    /// not read from before the session has a place for it, so the answer says that the adoption
+    /// held. It does not wait for the replay, which can take long and may never catch up.
     Ping,
     HolderChecked {
         holder: HolderCheck,

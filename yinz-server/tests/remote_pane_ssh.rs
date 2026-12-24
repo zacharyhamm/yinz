@@ -2408,7 +2408,7 @@ fn an_adopted_pane_is_not_taken_back_by_the_session_that_lost_it() {
             .unwrap_or_else(|| panic!("not refused by the broker: {error:#}"))
             .kind
     };
-    // The answer that settles it follows the output.
+    // The answer that settles it may arrive after the output that has been waited for.
     wait_within("the laptop to be told", SETTLE, || {
         refused() == ResumeRefusal::AdoptedElsewhere
     });

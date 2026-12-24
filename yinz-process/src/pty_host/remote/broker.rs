@@ -201,6 +201,7 @@ pub fn serve_connection(
 
     let request = read_control(&mut reader)?
         .ok_or_else(|| anyhow!("peer closed before asking for a pane"))?;
+    let mut resumed_from = None;
     let (session, generation) = match request {
         ServerToBrokerMsg::Spawn {
             cmd,
@@ -222,7 +223,10 @@ pub fn serve_connection(
             pane_token,
             received,
             owner,
-        } => resume_pane(registry, &wire, &pane_token, received, owner)?,
+        } => {
+            resumed_from = Some(received);
+            claim_pane(registry, &wire, &pane_token, owner)?
+        },
         ServerToBrokerMsg::CheckHolder { pane_token } => {
             let holder = registry
                 .get(&pane_token)
@@ -258,13 +262,44 @@ pub fn serve_connection(
         other => return Err(anyhow!("expected a spawn or a resume, got {other:?}")),
     };
 
-    let outcome = pump_control(&mut reader, &session, generation, &wire, registry);
+    thread::scope(|scope| {
+        if let Some(received) = &resumed_from {
+            // Beside the control pump, because bringing a session up to date takes as long as its
+            // link needs for the output so far, and has no end while the pane prints faster than
+            // that. The session has the pane on screen meanwhile, and has to be heard.
+            let replay = || {
+                if let Err(e) = catch_up_and_attach(&session, &wire, *received, generation) {
+                    log::warn!("failed to replay remote pane {}: {e:#}", session.token);
+                    // Not left to the control pump, which may be held up by input that the pane
+                    // does not read.
+                    session.detach_if(generation);
+                }
+            };
+            thread::Builder::new()
+                .name("remote-pane-replay".to_owned())
+                .spawn_scoped(scope, replay)
+                .inspect_err(|_| session.detach_if(generation))
+                .context("failed to start a remote pane's replay")?;
+        }
+        serve_pane(&mut reader, &session, generation, &wire, registry)
+    })
+}
+
+/// Do what the session attached to a pane asks for, until its connection ends.
+fn serve_pane(
+    reader: &mut UnixStream,
+    session: &Arc<PaneSession>,
+    generation: u64,
+    wire: &Wire,
+    registry: &Arc<PaneRegistry>,
+) -> Result<()> {
+    let outcome = pump_control(reader, session, generation, wire, registry);
     match &outcome {
         // An explicit terminate is the *only* thing that ends a pane — dropping
         // the supervisor handle deliberately does not. Without this every closed
         // remote pane would leave its supervisor and its child running here.
         Ok(Outcome::Terminated) => {
-            terminate_session(&session, registry, &wire)?;
+            terminate_session(session, registry, wire)?;
         },
         // A connection that merely ended is not a teardown. The pane keeps
         // running and keeps buffering, so a reconnect can continue the stream;
@@ -643,11 +678,18 @@ fn start_pane(
     Ok((session, generation))
 }
 
-fn resume_pane(
+/// Give a pane to a resuming connection, which [`catch_up_and_attach`] then has to bring up to date.
+///
+/// Claimed before anything is sent, so a second resume is refused from here on — but not yet
+/// writable by the pumps, which would let new output overtake the catch-up.
+///
+/// From here the pane is spoken for, so nothing may return without either finishing the attach or
+/// giving the claim back. A pane abandoned mid-resume would refuse every later reconnect and,
+/// having had its orphan clock cleared, never be reclaimed either.
+fn claim_pane(
     registry: &Arc<PaneRegistry>,
     wire: &Wire,
     token: &str,
-    received: u64,
     owner: Option<String>,
 ) -> Result<(Arc<PaneSession>, u64)> {
     let session = match registry.get(token) {
@@ -670,8 +712,8 @@ fn resume_pane(
             return Err(anyhow!("refused a resume for unknown pane {token}"));
         },
     };
-    let generation = match session.try_begin_attach(wire, owner) {
-        Ok(generation) => generation,
+    match session.try_begin_attach(wire, owner) {
+        Ok(generation) => Ok((session, generation)),
         Err(kind) => {
             let reason = match kind {
                 ResumeRefusal::AlreadyAttached => {
@@ -685,22 +727,7 @@ fn resume_pane(
                 },
             };
             send(wire, &BrokerToServerMsg::ResumeRefused { kind, reason })?;
-            return Err(anyhow!("refused a resume for pane {token}: {kind:?}"));
-        },
-    };
-
-    // Claimed before anything is sent, so a second resume is refused from here
-    // on — but not yet writable by the pumps, which would let new output
-    // overtake the catch-up below.
-    // From here the pane is spoken for, so nothing may return without either
-    // finishing the attach or giving the claim back. A pane abandoned mid-resume
-    // would refuse every later reconnect and, having had its orphan clock
-    // cleared, never be reclaimed either.
-    match catch_up_and_attach(&session, wire, token, received, generation) {
-        Ok(()) => Ok((session, generation)),
-        Err(e) => {
-            session.detach_if(generation);
-            Err(e)
+            Err(anyhow!("refused a resume for pane {token}: {kind:?}"))
         },
     }
 }
@@ -708,14 +735,14 @@ fn resume_pane(
 /// Let a pane go without ending it, and say so once it is really gone.
 ///
 /// The ordering is the entire point, and it is the opposite of the disconnect
-/// path's. There, the detach happens in `serve_connection` *after* this
+/// path's. There, the detach happens in `serve_pane` *after* this
 /// connection's read has returned, which is the earliest the broker can know the
 /// connection is over. A server handing a pane to another session cannot wait on
 /// "the earliest the broker notices": it has to be able to give the token away
 /// and know the next `Resume` will not be refused as a double attach.
 ///
 /// So the detach happens here, before the ack, and `Outcome::Released` tells
-/// `serve_connection` not to do it again — `detach_if` is generation-guarded, so
+/// `serve_pane` not to do it again — `detach_if` is generation-guarded, so
 /// a second call would be harmless, but a resume that has already landed in
 /// between would have bumped the generation and the guard is the only thing
 /// stopping us from silencing it.
@@ -731,21 +758,24 @@ fn release_pane(session: &Arc<PaneSession>, generation: u64, wire: &Wire) -> Res
     send(wire, &BrokerToServerMsg::Released).context("failed to acknowledge a released remote pane")
 }
 
-/// Bring a resuming connection up to date and hand it the pane.
+/// Bring a resuming connection up to date and hand it the pane, unless it loses its claim meanwhile.
 fn catch_up_and_attach(
     session: &Arc<PaneSession>,
     wire: &Wire,
-    token: &str,
     received: u64,
     generation: u64,
 ) -> Result<()> {
     let (replay, dropped) = session.replay_from(received);
     send(wire, &BrokerToServerMsg::Resumed { dropped })?;
-    let mut sent_upto = received + dropped;
-    if !replay.is_empty() {
-        send_output(wire, &replay)?;
-        sent_upto += replay.len() as u64;
+    // Ahead of the replay: until the answer is in, the session before could still get the pane.
+    if session.owner_is_unsettled(generation) {
+        send(wire, &BrokerToServerMsg::Ping)?;
     }
+    let mut sent_upto = received + dropped;
+    if !send_replay(session, wire, &replay, generation)? {
+        return Ok(());
+    }
+    sent_upto += replay.len() as u64;
     // Whatever the pane produced while that was in flight, and so on until it
     // has nothing left to say. Each round is only what the previous round's
     // sending took, so this converges quickly; a pane that outruns it forever is
@@ -757,14 +787,12 @@ fn catch_up_and_attach(
                     send(wire, &BrokerToServerMsg::OutputGap { dropped })?;
                 }
                 sent_upto += dropped + bytes.len() as u64;
-                send_output(wire, &bytes)?;
+                if !send_replay(session, wire, &bytes, generation)? {
+                    return Ok(());
+                }
             },
             ResumeStep::Attached => break,
-            ResumeStep::Superseded => {
-                return Err(anyhow!(
-                    "another connection claimed pane {token} while this one was catching up"
-                ));
-            },
+            ResumeStep::Superseded => return Ok(()),
         }
     }
 
@@ -793,10 +821,20 @@ fn catch_up_and_attach(
     if let Some((git, refresh_token)) = session.git_probe() {
         send(wire, &git_report(&git, refresh_token))?;
     }
-    if session.owner_is_unsettled(generation) {
-        send(wire, &BrokerToServerMsg::Ping)?;
-    }
     Ok(())
+}
+
+/// Send output to a connection for as long as it holds the pane, and return whether it still does.
+/// One that has released it waits for the acknowledgement, which cannot get at the wire past a long
+/// replay.
+fn send_replay(session: &PaneSession, wire: &Wire, bytes: &[u8], generation: u64) -> Result<bool> {
+    for chunk in bytes.chunks(MAX_STREAM_PAYLOAD) {
+        if !session.is_held_by(generation) {
+            return Ok(false);
+        }
+        send_output(wire, chunk)?;
+    }
+    Ok(true)
 }
 
 fn git_report(git: &super::status::GitProbe, refresh_token: Option<String>) -> BrokerToServerMsg {
