@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, TryLockError,
 };
 use std::time::{Duration, Instant};
 
@@ -1468,6 +1468,9 @@ fn job_already_running(
     }
 }
 
+/// How long a rename waits for a checkpoint that is being written.
+const RENAME_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Serializes renames with both periodic checkpoints and explicit saves. A snapshot can wait
 /// on either thread after a rename, so its destination and metadata use the current name.
 pub struct SessionCheckpointWriter {
@@ -1627,11 +1630,23 @@ impl SessionCheckpointWriter {
         yinz_runtime::session_recovery::acknowledge(&self.session_dir(name)?, run)
     }
 
+    /// Fails if a checkpoint is still being written after `RENAME_TIMEOUT`. The caller holds the
+    /// session's socket meanwhile, and a session that ends has to give that up even if its disk
+    /// never answers.
     pub fn rename(&self, old: &SessionName, new: &SessionName) -> Result<()> {
-        let mut name = self
-            .name
-            .lock()
-            .map_err(|_| anyhow!("checkpoint lock poisoned"))?;
+        let started = Instant::now();
+        let mut name = loop {
+            match self.name.try_lock() {
+                Ok(name) => break name,
+                Err(TryLockError::Poisoned(_)) => return Err(anyhow!("checkpoint lock poisoned")),
+                Err(TryLockError::WouldBlock) => {},
+            }
+            anyhow::ensure!(
+                started.elapsed() < RENAME_TIMEOUT,
+                "the session is still being saved; try again later"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let old_dir = self.session_dir(old)?;
         // A session renamed before its first checkpoint has no folder yet.
         if old_dir

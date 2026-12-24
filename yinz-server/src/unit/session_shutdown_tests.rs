@@ -583,3 +583,57 @@ fn a_screen_that_has_gone_does_not_delay_the_end() {
     });
     assert!(!session.final_save.timed_out);
 }
+
+/// `Screen` holds the session's socket while it renames the checkpoint.
+#[test]
+fn a_rename_that_waits_for_a_stuck_checkpoint_does_not_keep_the_socket() {
+    let root = tempfile::tempdir().unwrap();
+    let name = SessionName::new("stuck");
+    let directory = root.path().join(&name);
+    let run = yinz_runtime::session_recovery::begin(&directory).unwrap();
+    let lock = std::fs::File::create(directory.join(".checkpoint.lock")).unwrap();
+    lock.lock().unwrap();
+    let checkpoint = Arc::new(background_jobs::SessionCheckpointWriter::new(
+        root.path().to_owned(),
+    ));
+    let write = thread::spawn({
+        let (checkpoint, name) = (checkpoint.clone(), name.clone());
+        move || checkpoint.write(name, SessionInfo::default(), &Default::default())
+    });
+    while !checkpoint.progress().contains("Some") {
+        thread::yield_now();
+    }
+    let sockets = tempfile::tempdir().unwrap();
+    let ownership = Arc::new(
+        yinz_ipc::session_ownership::SessionOwnership::acquire(&sockets.path().join("stuck"))
+            .unwrap()
+            .unwrap(),
+    );
+    let _listener = ownership.bind_for_startup(false).unwrap();
+    // As `Screen` renames a session.
+    let (entered, in_transaction) = channels::bounded::<()>(1);
+    let rename = thread::spawn({
+        let (ownership, checkpoint, name) = (ownership.clone(), checkpoint.clone(), name.clone());
+        let to = sockets.path().join("other");
+        move || {
+            ownership.rename(&to, || {
+                entered.send(()).unwrap();
+                checkpoint.rename(&name, &SessionName::new("other"))
+            })
+        }
+    });
+    in_transaction.recv().unwrap();
+    let _note = acknowledge_ended_run(&checkpoint, name, &run);
+    let shutdown = thread::spawn({
+        let ownership = ownership.clone();
+        move || ownership.shutdown().unwrap()
+    });
+    let ended = wait_until_finished(&shutdown, Duration::from_secs(15));
+    drop(lock);
+    write.join().unwrap().unwrap();
+    let _ = rename.join().unwrap();
+    assert!(
+        ended,
+        "the server waits for the checkpoint to give up its socket"
+    );
+}
