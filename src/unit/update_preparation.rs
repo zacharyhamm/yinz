@@ -536,6 +536,24 @@ fn quitting_a_session_while_its_update_is_staged_releases_the_installation() {
     assert!(reason.contains("session exited"), "{reason}");
 }
 
+/// Quitting is possible from the first check on, before any installation is known.
+#[test]
+fn quitting_a_session_before_any_installation_is_known_ends_its_update() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
+    let mut source = source_inventory(root.path().join("yinz"));
+    let mut exited = Process::new("/usr/bin/true").spawn().unwrap();
+    source.server_pid = exited.id();
+    assert!(exited.wait().unwrap().success());
+    store.journal.source = Some(source);
+    store.phase(Phase::Prepare).unwrap();
+    let journal = run_store(&isolated_paths(root.path()), store).unwrap();
+    assert_eq!(journal.phase, Phase::Failed);
+    let reason = journal.failed_update_reason().unwrap();
+    assert!(reason.contains("session exited"), "{reason}");
+}
+
 #[test]
 fn restored_update_reports_prepare_phase_write_failure() {
     let root = tempfile::tempdir().unwrap();

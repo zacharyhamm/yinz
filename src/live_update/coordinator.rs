@@ -2179,8 +2179,7 @@ fn roll_back_without_source(paths: &yinz_runtime::RuntimePaths, store: &mut Stor
         .participants
         .iter()
         .find(|participant| matches!(participant.route, Route::Server))
-        .map(|participant| participant.installation.host.clone())
-        .context("missing source installation")?;
+        .map(|participant| participant.installation.host.clone());
     let config = decode_configuration(
         paths.config(),
         &store
@@ -2208,7 +2207,7 @@ fn roll_back_without_source(paths: &yinz_runtime::RuntimePaths, store: &mut Stor
         let result=match &participant.route {
             Route::Remote{host,helper,..}=>transport::remote_participant(host,helper,&invocation,&config.env),
             Route::Server=>participate(paths, invocation),
-            Route::Client(_) if participant.installation.host==server_host=>participate(paths, invocation),
+            Route::Client(_) if server_host.as_ref()==Some(&participant.installation.host)=>participate(paths, invocation),
             Route::Client(_)=>Err(anyhow!("remote client installation {} on {} is disconnected; its rollback receipt remains pending",participant.installation.executable.display(),participant.installation.host)),
         };
         match result {
