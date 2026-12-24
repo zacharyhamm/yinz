@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::ops::Deref;
 
 use super::Row;
-use crate::panes::scrollback;
 
 /// The most cells one row of the scrollback holds. Scrolling into a line wraps all of it again, so
 /// this limits what a scroll can cost.
@@ -15,19 +14,43 @@ const CELLS_PER_LINE: usize = 512;
 ///
 /// It counts its cells, because the number of lines says little about memory when a program prints
 /// long ones. Reading goes through `Deref`; every change to the rows has to keep the count.
-#[derive(Default)]
 pub struct LinesAbove {
     rows: VecDeque<Row>,
     cells: usize,
+    /// How many rows it holds.
+    max_rows: usize,
 }
 
 impl LinesAbove {
+    pub(super) fn new(max_rows: usize) -> Self {
+        LinesAbove {
+            rows: VecDeque::new(),
+            cells: 0,
+            max_rows,
+        }
+    }
+
+    /// Takes all rows out and leaves the limits as they are.
+    pub(super) fn take(&mut self) -> Self {
+        let empty = LinesAbove::new(self.max_rows);
+        std::mem::replace(self, empty)
+    }
+
+    /// The same limits for other rows.
+    pub(super) fn with_rows(&self, rows: VecDeque<Row>) -> Self {
+        LinesAbove {
+            cells: rows.iter().map(|row| row.columns.len()).sum(),
+            rows,
+            max_rows: self.max_rows,
+        }
+    }
+
     /// Whether the oldest row has to go before a row of `cells` cells is added.
     #[inline]
     pub(super) fn is_full_for(&self, cells: usize) -> bool {
-        let max_rows = scrollback::limit();
-        let max_cells = max_rows.saturating_mul(CELLS_PER_LINE).max(MAX_LINE_CELLS);
-        self.rows.len() >= max_rows || self.cells + cells > max_cells
+        let max_cells = self.max_rows.saturating_mul(CELLS_PER_LINE);
+        let max_cells = max_cells.max(MAX_LINE_CELLS);
+        self.rows.len() >= self.max_rows || self.cells + cells > max_cells
     }
 
     #[inline]
@@ -86,13 +109,6 @@ impl LinesAbove {
     /// The width of every row, which each row remembers.
     pub(super) fn widths(&mut self) -> impl Iterator<Item = usize> + '_ {
         self.rows.iter_mut().map(Row::width_cached)
-    }
-}
-
-impl From<VecDeque<Row>> for LinesAbove {
-    fn from(rows: VecDeque<Row>) -> Self {
-        let cells = rows.iter().map(|row| row.columns.len()).sum();
-        LinesAbove { rows, cells }
     }
 }
 

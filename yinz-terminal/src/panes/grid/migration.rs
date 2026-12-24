@@ -618,7 +618,11 @@ impl Grid {
                 remap_styles(&mut alternate.cursor.pending_styles, &links)?;
                 let (sixel_grid, kitty_grid) = self.new_image_grids();
                 Ok(AlternateScreenState::new(
-                    restore_rows(alternate.lines_above, &palettes, &links)?.into(),
+                    self.lines_above.with_rows(restore_rows(
+                        alternate.lines_above,
+                        &palettes,
+                        &links,
+                    )?),
                     restore_rows(alternate.viewport, &palettes, &links)?,
                     alternate.cursor,
                     sixel_grid,
@@ -661,7 +665,7 @@ impl Grid {
         self.ui_component_bytes = state.ui_component_bytes;
         self.nested_frame_bytes = state.nested_frame_bytes;
         self.xtgettcap_bytes = state.xtgettcap_bytes;
-        self.lines_above = lines_above.into();
+        self.lines_above = self.lines_above.with_rows(lines_above);
         self.viewport = viewport;
         self.lines_below = lines_below;
         self.alternate_screen_state = alternate;

@@ -1,6 +1,6 @@
 //! How much a pane keeps of output with few or no line breaks.
 use super::*;
-use crate::panes::scrollback;
+use crate::panes::grid::LinesAbove;
 use yinz_types::internal_ids::PluginId;
 
 /// The longest row in the scrollback, and all of them together for a limit of `LIMIT` lines.
@@ -23,8 +23,10 @@ fn endless(length: usize) -> String {
 }
 
 fn grid_with(output: &str) -> Grid {
-    scrollback::configure(LIMIT);
-    create_grid_with_size_and_raw(HEIGHT, WIDTH, output.as_bytes())
+    let mut grid = create_grid_with_size_and_raw(HEIGHT, WIDTH, b"");
+    grid.lines_above = LinesAbove::new(LIMIT);
+    feed_bytes(&mut grid, output.as_bytes());
+    grid
 }
 
 fn cells_above(grid: &Grid) -> usize {
@@ -392,7 +394,7 @@ fn a_line_that_is_too_long_already_is_dropped_by_more_output() {
             .map(TerminalCharacter::new)
             .collect(),
     );
-    grid.lines_above = VecDeque::from([long.canonical()]).into();
+    grid.lines_above = grid.lines_above.with_rows([long.canonical()].into());
     grid.scrollback_buffer_lines = grid.recalculate_scrollback_buffer_count();
     grid.move_viewport_up(3);
     grid.move_viewport_down(3);
@@ -403,8 +405,8 @@ fn a_line_that_is_too_long_already_is_dropped_by_more_output() {
 
 #[test]
 fn images_stay_with_the_text_around_an_endless_line() {
-    scrollback::configure(LIMIT);
     let (mut grid, _store) = new_kitty_grid(HEIGHT, WIDTH);
+    grid.lines_above = LinesAbove::new(LIMIT);
     let mut parser = vte::Parser::new();
     let mut interceptor = KittyApcInterceptor::new();
     let mut feed = |grid: &mut Grid, bytes: &[u8]| {

@@ -586,7 +586,7 @@ fn colored_scrollback_snapshot_uses_compact_runs() {
     let character = original.viewport[0].columns[0].clone();
     let mut row = Row::new();
     row.columns = std::iter::repeat_n(character, 80).collect();
-    original.lines_above = VecDeque::from(vec![row; 10_000]).into();
+    original.lines_above = original.lines_above.with_rows(vec![row; 10_000].into());
     original.validate_migration().unwrap();
     let snapshot = original.migration_state().unwrap();
     assert!(serde_json::to_vec(&snapshot).unwrap().len() < 8_000_000);

@@ -473,7 +473,7 @@ impl Grid {
                             continue;
                         }
                         self.note_screen_replaced();
-                        let current_lines_above = std::mem::take(&mut self.lines_above);
+                        let current_lines_above = self.lines_above.take();
                         let current_viewport = std::mem::replace(
                             &mut self.viewport,
                             VecDeque::from(vec![Row::new().canonical()]),

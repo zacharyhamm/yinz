@@ -1303,7 +1303,7 @@ impl Grid {
         let sixel_grid = SixelGrid::new(character_cell_size.clone(), sixel_image_store);
         let kitty_grid = KittyGrid::new(character_cell_size.clone(), kitty_image_store);
         Grid {
-            lines_above: LinesAbove::default(),
+            lines_above: LinesAbove::new(super::scrollback::limit()),
             viewport: VecDeque::from(vec![Row::new().canonical()]),
             lines_below: VecDeque::new(),
             horizontal_tabstops: create_horizontal_tabstops(columns),
@@ -4266,7 +4266,7 @@ impl Grid {
         if let Some(alternate_screen_state) = self.alternate_screen_state.as_mut() {
             alternate_screen_state.kitty_grid.teardown();
         }
-        self.lines_above = LinesAbove::default();
+        self.lines_above.take();
         self.lines_below = VecDeque::new();
         self.is_scrolled = false;
         self.viewport = VecDeque::from(vec![Row::new().canonical()]);
@@ -4339,7 +4339,7 @@ impl Grid {
         // alternate screen was swapped back out: `lines_below` belongs to the primary screen
         // either way, because entering the alternate screen does not clear it.
         self.reset_viewport();
-        let mut preserved_lines = std::mem::take(&mut self.lines_above);
+        let mut preserved_lines = self.lines_above.take();
         let mut screen_rows = std::mem::take(&mut self.viewport);
         // Trailing untouched rows are screen padding, not output.
         while screen_rows.back().is_some_and(|row| row.is_empty()) {
