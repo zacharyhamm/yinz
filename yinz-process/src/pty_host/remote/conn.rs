@@ -75,6 +75,9 @@ pub struct Reconnected {
 
 /// How to get this pane's connection back.
 ///
+/// Belongs to one attachment of one pane, which the broker recognises it by: see
+/// `ServerToBrokerMsg::Resume::owner`.
+///
 /// A trait so `conn.rs` needs to know nothing about ssh — it holds a pane's
 /// state and speaks frames, and reconnecting is somebody else's transport
 /// problem.
@@ -391,6 +394,10 @@ impl RemoteConn {
         event: yinz_types::agent::theme::AgentThemeEvent,
     ) -> Result<()> {
         self.send_control(&ServerToBrokerMsg::AgentTheme(event))
+    }
+    /// Tell the broker that this session is still there.
+    pub(super) fn answer_ping(&self) -> Result<()> {
+        self.send_control(&ServerToBrokerMsg::Pong)
     }
     /// Ask the broker to end the pane. It owns termination and pty draining.
     pub fn terminate(&self) -> Result<()> {

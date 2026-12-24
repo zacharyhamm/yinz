@@ -32,7 +32,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_runtime::shared::ensure_secure_dir;
 
 use super::protocol::{
-    self, BrokerToServerMsg, ChildSignal, Frame, ResumeRefusal, ServerToBrokerMsg,
+    self, BrokerToServerMsg, ChildSignal, Frame, HolderCheck, ResumeRefusal, ServerToBrokerMsg,
     MAX_STREAM_PAYLOAD, REMOTE_PROTOCOL_VERSION,
 };
 use super::session::{orphan_timeout, PaneRegistry, PaneSession, ResumeStep};
@@ -55,6 +55,11 @@ const TERMINATION_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// on its own terms, rather than stalling every tool call until the agent kills the hook.
 const AGENT_REPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const WIRE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long an attached session has to answer a ping before `CheckHolder` calls it gone.
+///
+/// The question waits behind output that a slow link has not carried yet, so a live session can
+/// take a while. Its own ssh gives up on a silent link after 45 seconds.
+const HOLDER_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How often to look, given how long a pane is allowed to sit unclaimed.
 ///
@@ -202,6 +207,7 @@ pub fn serve_connection(
             initial_size,
             env,
             terminal_id,
+            owner,
         } => start_pane(
             host_bin,
             registry,
@@ -210,11 +216,22 @@ pub fn serve_connection(
             initial_size,
             env,
             TerminalId::new(terminal_id),
+            owner,
         )?,
         ServerToBrokerMsg::Resume {
             pane_token,
             received,
-        } => resume_pane(registry, &wire, &pane_token, received)?,
+            owner,
+        } => resume_pane(registry, &wire, &pane_token, received, owner)?,
+        ServerToBrokerMsg::CheckHolder { pane_token } => {
+            let holder = registry
+                .get(&pane_token)
+                .map_or(HolderCheck::Free, |session| {
+                    session.check_holder(HOLDER_ANSWER_TIMEOUT)
+                });
+            send(&wire, &BrokerToServerMsg::HolderChecked { holder })?;
+            return Ok(());
+        },
         // Answered without taking a pane, and then done. The panes worth asking
         // about are the ones no connection is speaking for, so requiring a pane
         // first would exclude exactly the case this serves.
@@ -330,6 +347,7 @@ fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<()> {
         &BrokerToServerMsg::HelloAck {
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
+            checks_holders: true,
         },
     )?;
 
@@ -460,6 +478,7 @@ fn start_pane(
     initial_size: Option<WireWinsize>,
     carried_env: Vec<(String, String)>,
     terminal_id: TerminalId,
+    owner: Option<String>,
 ) -> Result<(Arc<PaneSession>, u64)> {
     // One passwd lookup answers two different questions: which shell this user
     // has, and what a login on this machine is handed for an environment. They
@@ -599,11 +618,11 @@ fn start_pane(
                 PaneSlot::Pending(early) => *early,
                 PaneSlot::Live(_) => None,
             };
-            let generation = session.attach(wire.clone());
+            let generation = session.attach(wire.clone(), owner);
             *slot = PaneSlot::Live(session.clone());
             (early, generation)
         },
-        Err(_) => (None, session.attach(wire.clone())),
+        Err(_) => (None, session.attach(wire.clone(), owner)),
     };
     if let Some(status) = early_exit {
         session.set_child_exit(status);
@@ -629,6 +648,7 @@ fn resume_pane(
     wire: &Wire,
     token: &str,
     received: u64,
+    owner: Option<String>,
 ) -> Result<(Arc<PaneSession>, u64)> {
     let session = match registry.get(token) {
         Some(session) if !session.is_terminated() => session,
@@ -650,7 +670,7 @@ fn resume_pane(
             return Err(anyhow!("refused a resume for unknown pane {token}"));
         },
     };
-    let generation = match session.try_begin_attach() {
+    let generation = match session.try_begin_attach(wire, owner) {
         Ok(generation) => generation,
         Err(kind) => {
             let reason = match kind {
@@ -1043,6 +1063,12 @@ fn pump_control(
             Some(frame) => frame,
             None => return Ok(Outcome::Disconnected),
         };
+        // What a replaced connection still had in flight is older than what its successor has said
+        // since, and the successor's session was told that it did not arrive.
+        if session.is_superseded(generation) {
+            return Ok(Outcome::Disconnected);
+        }
+        session.note_heard(generation);
         match frame {
             Frame::Input(bytes) => {
                 // Blocking on purpose: if the pty is full, not reading the
@@ -1104,6 +1130,8 @@ fn pump_control(
                             },
                         )?;
                     },
+                    // Being heard is the whole answer.
+                    ServerToBrokerMsg::Pong => {},
                     // A second hello, spawn or resume on a live pane means the
                     // peer is confused, but the pane is fine; say so and carry on.
                     other => {

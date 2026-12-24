@@ -511,6 +511,10 @@ pub enum PtyHosts {
         host_id: String,
         /// Adopt a pane held by the yinz broker on this machine, rather than a
         /// supervisor on the local one.
+        ///
+        /// If a session is still attached to the pane, the broker first asks
+        /// whether that session is there, which can take 15 seconds. The pane is
+        /// adopted if there is no answer.
         #[clap(long)]
         host: Option<String>,
         /// Session to adopt the pane into. Defaults to the current session.

@@ -353,6 +353,19 @@ fn a_pane_someone_is_already_watching_is_not_offered_for_recovery() {
 }
 
 #[test]
+fn a_pane_listed_as_attached_is_recovered_only_when_its_session_is_gone() {
+    assert!(!is_still_held("build-box", "tok", HolderCheck::Free).unwrap());
+    assert!(is_still_held("build-box", "tok", HolderCheck::Attached).unwrap());
+    // Whoever reads this has to find the connection by hand, so it says what to look for.
+    let error = is_still_held("build-box", "tok", HolderCheck::CannotAsk)
+        .unwrap_err()
+        .to_string();
+    for part in ["tok", "build-box", "too old", "sshd"] {
+        assert!(error.contains(part), "{error}");
+    }
+}
+
+#[test]
 fn a_stranded_pane_is_addressed_by_its_broker_and_nothing_local() {
     let pane = warped_pane_from_entry("build-box", remote_entry("/usr/bin/cargo watch", false))
         .expect("an unattached pane is exactly what this command recovers");

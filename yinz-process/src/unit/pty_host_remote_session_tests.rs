@@ -289,12 +289,12 @@ mod attaching {
             scope.spawn(|| {
                 for _ in 0..2000 {
                     phase.wait();
-                    session.attach(recipient.clone());
+                    session.attach(recipient.clone(), None);
                     phase.wait();
                 }
             });
             for _ in 0..2000 {
-                old_generation.store(session.attach(recipient.clone()), Ordering::Release);
+                old_generation.store(session.attach(recipient.clone(), None), Ordering::Release);
                 phase.wait();
                 phase.wait();
                 orphaned_attachments += usize::from(session.orphaned_for().is_some());
@@ -315,8 +315,8 @@ mod attaching {
     #[test]
     fn a_stale_connection_cannot_detach_a_live_one() {
         let (session, _control, _master) = test_session();
-        let first = session.attach(wire());
-        let second = session.attach(wire());
+        let first = session.attach(wire(), None);
+        let second = session.attach(wire(), None);
 
         session.detach_if(first);
 
@@ -340,7 +340,9 @@ mod attaching {
     #[test]
     fn a_pane_being_caught_up_is_claimed_but_not_yet_writable() {
         let (session, _control, _master) = test_session();
-        let generation = session.try_begin_attach().expect("claim failed");
+        let generation = session
+            .try_begin_attach(&wire(), None)
+            .expect("claim failed");
 
         assert!(
             session.is_attached(),
@@ -366,7 +368,9 @@ mod attaching {
     #[test]
     fn output_produced_while_catching_up_is_replayed_not_dropped() {
         let (session, _control, _master) = test_session();
-        let generation = session.try_begin_attach().expect("claim failed");
+        let generation = session
+            .try_begin_attach(&wire(), None)
+            .expect("claim failed");
 
         // What a resume would send first.
         let (replay, _) = session.replay_from(0);
@@ -390,7 +394,9 @@ mod attaching {
     #[test]
     fn a_caught_up_connection_attaches_rather_than_replaying_forever() {
         let (session, _control, _master) = test_session();
-        let generation = session.try_begin_attach().expect("claim failed");
+        let generation = session
+            .try_begin_attach(&wire(), None)
+            .expect("claim failed");
         assert!(session.append_output(b"first").is_none());
 
         let sent = match session.resume_step(0, &wire(), generation) {
@@ -406,7 +412,7 @@ mod attaching {
     #[test]
     fn output_chooses_replay_or_live_delivery_before_a_reconnect_can_attach() {
         let (session, _control, _master) = test_session();
-        let generation = session.try_begin_attach().unwrap();
+        let generation = session.try_begin_attach(&wire(), None).unwrap();
         let recipient = wire();
         let replayed_recipient = session.append_output(b"replayed");
         assert!(matches!(
@@ -432,8 +438,10 @@ mod attaching {
     #[test]
     fn a_superseded_catch_up_is_told_so() {
         let (session, _control, _master) = test_session();
-        let generation = session.try_begin_attach().expect("claim failed");
-        let _newer = session.attach(wire());
+        let generation = session
+            .try_begin_attach(&wire(), None)
+            .expect("claim failed");
+        let _newer = session.attach(wire(), None);
 
         assert!(matches!(
             session.resume_step(0, &wire(), generation),
@@ -444,9 +452,9 @@ mod attaching {
     #[test]
     fn only_one_resume_can_claim_a_detached_pane() {
         let (session, _control, _master) = test_session();
-        assert!(session.try_begin_attach().is_ok());
+        assert!(session.try_begin_attach(&wire(), None).is_ok());
         assert_eq!(
-            session.try_begin_attach(),
+            session.try_begin_attach(&wire(), None),
             Err(ResumeRefusal::AlreadyAttached),
             "a second resume claimed a pane that was already being caught up"
         );
@@ -455,17 +463,17 @@ mod attaching {
     #[test]
     fn resume_and_reaping_are_mutually_exclusive() {
         let (resumed, _control, _master) = test_session();
-        let generation = resumed.attach(wire());
+        let generation = resumed.attach(wire(), None);
         resumed.detach_if(generation);
-        assert!(resumed.try_begin_attach().is_ok());
+        assert!(resumed.try_begin_attach(&wire(), None).is_ok());
         assert!(!resumed.try_claim_expired_orphan(Duration::ZERO));
 
         let (reaped, _control, _master) = test_session();
-        let generation = reaped.attach(wire());
+        let generation = reaped.attach(wire(), None);
         reaped.detach_if(generation);
         assert!(reaped.try_claim_expired_orphan(Duration::ZERO));
         assert_eq!(
-            reaped.try_begin_attach(),
+            reaped.try_begin_attach(&wire(), None),
             Err(ResumeRefusal::Unknown),
             "a reaper-claimed pane must not look transiently attached"
         );

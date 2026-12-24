@@ -11,7 +11,7 @@ use interprocess::local_socket::Stream as LocalSocketStream;
 use crate::os_input_output_unix::UnixPtyBackend as PtyBackendImpl;
 use crate::pty_host::client::{AgentReportCb, ChildStateCb, ReleasedPane};
 use crate::pty_host::remote::{
-    conn::{Reconnector, RemoteGitProbe},
+    conn::RemoteGitProbe,
     protocol::ChildSignal,
     ssh::{RemoteHosts, SshOptions},
     RemoteConn, RemoteStatus,
@@ -1259,7 +1259,8 @@ impl ServerOsInputOutput {
         let remote_hosts = self
             .remote_hosts()
             .map_err(|e| pane_start_failed(terminal_id, &handoff.host, e))?;
-        let resumed = remote_hosts
+        let reconnector = remote_hosts.adopting_reconnector(&handoff.host);
+        let resumed = reconnector
             .reconnect(&handoff.host, &handoff.pane_token, handoff.received)
             .map_err(|e| pane_start_failed(terminal_id, &handoff.host, e))?;
 
@@ -1269,7 +1270,7 @@ impl ServerOsInputOutput {
                 handoff.host.clone(),
                 handoff.pane_token.clone(),
                 handoff.cmd.clone(),
-                Some(remote_hosts.clone() as Arc<dyn Reconnector>),
+                Some(reconnector),
             )
             .context("failed to build a connection for an adopted remote pane")?,
         );
@@ -1837,9 +1838,10 @@ impl TerminalSupervision for ServerOsInputOutput {
     /// forward to the host rather than inheriting the releasing session's, which
     /// is what makes the two sessions independent afterwards.
     ///
-    /// `RemoteHosts::reconnect` is the same call the reader makes when a link
-    /// drops. From the broker's point of view a warp and an outage are the same
-    /// event, which is the reason this feature is small.
+    /// The resume is the same call the reader makes when a link drops, which is
+    /// the reason this feature is small. The broker tells the two apart by the
+    /// owner alone: this session is a new one, so it never takes a pane from a
+    /// connection that still holds it.
     #[cfg(not(windows))]
     fn adopt_remote_terminal(
         &self,

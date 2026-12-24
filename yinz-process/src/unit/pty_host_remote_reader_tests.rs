@@ -788,3 +788,27 @@ fn git_probe_target_changed_during_an_outage_is_restored_on_reconnect() {
         matches!(message, ServerToBrokerMsg::GetGitProbe { cwd, refresh_token } if cwd == "/agent" && refresh_token.as_deref() == Some("fresh"))
     );
 }
+
+#[tokio::test]
+async fn a_ping_is_answered_and_does_not_reach_the_screen() {
+    use crate::pty_host::remote::protocol::read_frame;
+    let (mut reader, _conn, mut peer) = reader_pair();
+    let mut framed = Vec::new();
+    write_control(&mut framed, &BrokerToServerMsg::Ping).unwrap();
+    write_output(&mut framed, b"output").unwrap();
+    send(&mut peer, &framed);
+
+    let mut buf = [0; 64];
+    let read = reader.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..read], b"output");
+    peer.set_read_timeout(Some(yinz_test_support::default_timeout()))
+        .unwrap();
+    assert_eq!(
+        read_frame(&mut peer)
+            .unwrap()
+            .unwrap()
+            .decode_control::<ServerToBrokerMsg>()
+            .unwrap(),
+        ServerToBrokerMsg::Pong
+    );
+}

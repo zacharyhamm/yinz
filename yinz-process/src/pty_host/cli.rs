@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use yinz_types::internal_ids::{SessionName, SupervisorId};
 use yinz_types::units::UnixSeconds;
 
+use super::remote::protocol::HolderCheck;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::input::command::RunCommand;
 use {yinz_types::data::RemotePaneHandoff, yinz_types::data::WarpedPane};
@@ -418,19 +419,19 @@ fn human_duration(secs: u64) -> String {
     }
 }
 
+/// A `RemoteHosts` of its own rather than a session's: this runs as a plain CLI
+/// command, and the whole point is to work when the session that had the pane is
+/// gone.
+fn remote_hosts(sockets: &Path) -> std::sync::Arc<super::remote::ssh::RemoteHosts> {
+    std::sync::Arc::new(super::remote::ssh::RemoteHosts::new(sockets.to_path_buf()))
+}
+
 /// The panes a host's broker is holding.
-///
-/// Builds a `RemoteHosts` of its own rather than borrowing a session's: this
-/// runs as a plain CLI command, and the whole point is to work when the session
-/// that had the pane is gone.
 fn remote_entries(
     sockets: &Path,
     host: &str,
 ) -> Result<Vec<super::remote::protocol::RemotePaneEntry>> {
-    use super::remote::ssh::RemoteHosts;
-    use std::sync::Arc;
-
-    Arc::new(RemoteHosts::new(sockets.to_path_buf()))
+    remote_hosts(sockets)
         .list_panes(host)
         .with_context(|| format!("failed to ask {host} what panes it is holding"))
 }
@@ -439,7 +440,7 @@ fn remote_entries(
 /// pane.
 ///
 /// The remote twin of [`adopt_request`], and resolved here for the same reason:
-/// a token that names nothing, or a pane someone else is already watching,
+/// a token that names nothing, or a pane that another session is still watching,
 /// should fail before a session is involved.
 pub fn remote_adopt_request(
     sockets: &Path,
@@ -464,7 +465,10 @@ pub fn remote_adopt_request(
 
 /// The remote pane a token names, ready to be adopted.
 pub fn remote_adopt_payload(sockets: &Path, host: &str, pane_token: &str) -> Result<WarpedPane> {
-    let entry = remote_entries(sockets, host)?
+    let hosts = remote_hosts(sockets);
+    let mut entry = hosts
+        .list_panes(host)
+        .with_context(|| format!("failed to ask {host} what panes it is holding"))?
         .into_iter()
         .find(|entry| entry.pane_token == pane_token)
         .ok_or_else(|| {
@@ -473,7 +477,30 @@ pub fn remote_adopt_payload(sockets: &Path, host: &str, pane_token: &str) -> Res
                  `yinz pty-host list --host {host}` says what it does have"
             )
         })?;
+    if entry.attached {
+        eprintln!("{pane_token} is attached to a session. Asking whether that session is there.");
+        let holder = hosts
+            .check_holder(host, pane_token)
+            .with_context(|| format!("failed to ask {host} about the session attached to it"))?;
+        entry.attached = is_still_held(host, pane_token, holder)?;
+    }
     warped_pane_from_entry(host, entry)
+}
+
+/// Whether a session is attached to a pane that is listed as attached.
+///
+/// A connection that died without a word is listed as well, which is the ordinary state of a pane
+/// whose session went away together with its network.
+fn is_still_held(host: &str, pane_token: &str, holder: HolderCheck) -> Result<bool> {
+    match holder {
+        HolderCheck::Free => Ok(false),
+        HolderCheck::Attached => Ok(true),
+        HolderCheck::CannotAsk => Err(anyhow!(
+            "{pane_token} has a session attached to it on {host}, and the yinz on {host} or the \
+             one that runs that session is too old to tell whether it is still there. If it is \
+             gone, end the sshd process on {host} that still holds its connection, then try again"
+        )),
+    }
 }
 
 /// Turn what a broker said about a pane into a pane a session can adopt.

@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use yinz_types::internal_ids::TerminalId;
 
 use tokio::io::unix::AsyncFd;
+use yinz_runtime::errors::prelude::{Context as _, FatalError as _};
 use yinz_types::input::command::RunCommand;
 
 use super::conn::{RemoteConn, RemoteGitProbe, RemoteStatus};
@@ -395,6 +396,13 @@ impl RemoteReader {
                         self.terminal_id
                     ),
                 }
+                false
+            },
+            BrokerToServerMsg::Ping => {
+                self.conn
+                    .answer_ping()
+                    .context("failed to answer a remote pane broker")
+                    .non_fatal();
                 false
             },
             // Handshake and spawn results are consumed before the pane is handed

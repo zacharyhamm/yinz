@@ -263,10 +263,7 @@ fn one_endpoint_with_different_ssh_options_gets_distinct_state() {
             .socket_dir()
             .to_path_buf(),
     ));
-    let reconnect = SshReconnector {
-        hosts,
-        target: first.clone(),
-    };
+    let reconnect = SshReconnector::new(hosts, first.clone());
     assert_eq!(reconnect.target, first);
 }
 
@@ -386,6 +383,7 @@ fn the_handshake_refuses_a_version_gap_and_names_both_sides() {
             &BrokerToServerMsg::HelloAck {
                 protocol_version: REMOTE_PROTOCOL_VERSION + 7,
                 yinz_version: "9.9.9".to_owned(),
+                checks_holders: true,
             },
         )
         .expect("write failed");
@@ -396,8 +394,16 @@ fn the_handshake_refuses_a_version_gap_and_names_both_sides() {
         command: std::path::PathBuf::from("/bin/sh"),
         ..Default::default()
     };
-    let err = handshake_and_spawn(&ours, "build-box", &cmd, None, TerminalId::new(0), &[])
-        .expect_err("a version gap must be refused");
+    let err = handshake_and_spawn(
+        &ours,
+        "build-box",
+        &cmd,
+        None,
+        TerminalId::new(0),
+        &[],
+        "owner",
+    )
+    .expect_err("a version gap must be refused");
     let msg = format!("{err:#}");
     assert!(msg.contains("build-box"), "should name the host: {msg}");
     assert!(
@@ -427,6 +433,7 @@ fn a_missing_remote_command_arrives_as_command_not_found() {
             &BrokerToServerMsg::HelloAck {
                 protocol_version: REMOTE_PROTOCOL_VERSION,
                 yinz_version: yinz_runtime::consts::VERSION.to_owned(),
+                checks_holders: true,
             },
         )
         .expect("write failed");
@@ -446,8 +453,16 @@ fn a_missing_remote_command_arrives_as_command_not_found() {
         command: std::path::PathBuf::from("definitely-not-a-command"),
         ..Default::default()
     };
-    let err = handshake_and_spawn(&ours, "build-box", &cmd, None, TerminalId::new(0), &[])
-        .expect_err("a missing command must be refused");
+    let err = handshake_and_spawn(
+        &ours,
+        "build-box",
+        &cmd,
+        None,
+        TerminalId::new(0),
+        &[],
+        "owner",
+    )
+    .expect_err("a missing command must be refused");
     assert!(
         matches!(
             err.downcast_ref::<YinzError>(),
@@ -477,6 +492,7 @@ fn a_confirmed_spawn_completes_the_handshake() {
             &BrokerToServerMsg::HelloAck {
                 protocol_version: REMOTE_PROTOCOL_VERSION,
                 yinz_version: yinz_runtime::consts::VERSION.to_owned(),
+                checks_holders: true,
             },
         )
         .expect("write failed");
@@ -510,6 +526,7 @@ fn a_confirmed_spawn_completes_the_handshake() {
         Some(requested),
         TerminalId::new(0),
         &[],
+        "owner",
     )
     .expect("handshake should succeed");
     let _ = peer.join();
@@ -531,6 +548,7 @@ fn a_default_shell_pane_ships_no_command_of_its_own() {
             &BrokerToServerMsg::HelloAck {
                 protocol_version: REMOTE_PROTOCOL_VERSION,
                 yinz_version: yinz_runtime::consts::VERSION.to_owned(),
+                checks_holders: true,
             },
         )
         .expect("write failed");
@@ -555,8 +573,16 @@ fn a_default_shell_pane_ships_no_command_of_its_own() {
         },
         ..Default::default()
     };
-    handshake_and_spawn(&ours, "build-box", &cmd, None, TerminalId::new(0), &[])
-        .expect("handshake should succeed");
+    handshake_and_spawn(
+        &ours,
+        "build-box",
+        &cmd,
+        None,
+        TerminalId::new(0),
+        &[],
+        "owner",
+    )
+    .expect("handshake should succeed");
 
     let (_theirs, spawn) = peer.join().expect("peer panicked");
     let body = match spawn {
@@ -720,7 +746,7 @@ fn a_resume_through_a_forward_that_never_answers_gives_up_and_rebuilds() {
     std::thread::spawn(move || {
         let started = Instant::now();
         let outcome = resuming
-            .try_resume_target(&resume_target, "tok", 0)
+            .try_resume_target(&resume_target, "tok", 0, "owner")
             .map(|_| ());
         let _ = done_tx.send((outcome, started.elapsed()));
     });
@@ -767,6 +793,7 @@ fn a_pane_carries_this_sides_terminal_and_its_own_id() {
             &BrokerToServerMsg::HelloAck {
                 protocol_version: REMOTE_PROTOCOL_VERSION,
                 yinz_version: yinz_runtime::consts::VERSION.to_owned(),
+                checks_holders: true,
             },
         )
         .expect("write failed");
@@ -802,6 +829,7 @@ fn a_pane_carries_this_sides_terminal_and_its_own_id() {
         None,
         TerminalId::new(42),
         &carried,
+        "owner",
     )
     .expect("handshake should succeed");
 
@@ -856,4 +884,123 @@ fn known_hosts_and_control_paths_reach_ssh_quoted() {
         control_path.starts_with('"') && control_path.ends_with('"'),
         "ControlPath value is not quoted: {control_path}"
     );
+}
+
+/// A broker that acknowledges a hello, answers one more request with `answer` if there is one, and
+/// returns the request.
+fn broker_answering(
+    checks_holders: bool,
+    answer: Option<BrokerToServerMsg>,
+) -> (
+    UnixStream,
+    std::thread::JoinHandle<Option<ServerToBrokerMsg>>,
+) {
+    let (ours, mut peer) = UnixStream::pair().unwrap();
+    let served = std::thread::spawn(move || {
+        protocol::read_frame(&mut peer).unwrap().unwrap();
+        protocol::write_control(
+            &mut peer,
+            &BrokerToServerMsg::HelloAck {
+                protocol_version: REMOTE_PROTOCOL_VERSION,
+                yinz_version: "0.0.0-test".to_owned(),
+                checks_holders,
+            },
+        )
+        .unwrap();
+        let request = protocol::read_frame(&mut peer)
+            .unwrap()
+            .map(|frame| frame.decode_control().unwrap());
+        if let Some(answer) = answer {
+            protocol::write_control(&mut peer, &answer).unwrap();
+        }
+        request
+    });
+    (ours, served)
+}
+
+#[test]
+fn an_older_broker_is_not_asked_about_a_holder() {
+    let (ours, served) = broker_answering(false, None);
+    assert_eq!(
+        check_holder_over(ours, "build-box", "tok").unwrap(),
+        HolderCheck::CannotAsk
+    );
+    assert_eq!(
+        served.join().unwrap(),
+        None,
+        "it would have been a message that it does not know"
+    );
+}
+
+#[test]
+fn a_broker_that_can_check_a_holder_is_asked() {
+    let (ours, served) = broker_answering(
+        true,
+        Some(BrokerToServerMsg::HolderChecked {
+            holder: HolderCheck::Free,
+        }),
+    );
+    assert_eq!(
+        check_holder_over(ours, "build-box", "tok").unwrap(),
+        HolderCheck::Free
+    );
+    assert_eq!(
+        served.join().unwrap(),
+        Some(ServerToBrokerMsg::CheckHolder {
+            pane_token: "tok".to_owned()
+        })
+    );
+}
+
+/// The id is what the broker tells a returning session from another one by, so it has to stay the
+/// same for one attachment and differ between two, even two of one server.
+#[test]
+fn every_attachment_of_a_pane_names_one_owner_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("forward.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let hosts = Arc::new(RemoteHosts::new(dir.path().to_path_buf()));
+    hosts.forwards.lock().unwrap().insert(
+        SshTarget::new("build-box", SshOptions::default()),
+        Arc::new(Mutex::new(Some(Arc::new(HostForward {
+            host: "build-box".to_owned(),
+            local_socket: socket,
+            // Stands in for the ssh, and is killed with the forward.
+            ssh: Command::new("sleep").arg("60").spawn().unwrap(),
+            stderr: None,
+            teardown: crate::ssh::Teardown::Kill,
+            tunnel: None,
+        })))),
+    );
+    let broker = std::thread::spawn(move || {
+        let mut owners = vec![];
+        while owners.len() < 3 {
+            let (mut peer, _) = listener.accept().unwrap();
+            protocol::read_frame(&mut peer).unwrap().unwrap();
+            protocol::write_control(
+                &mut peer,
+                &BrokerToServerMsg::HelloAck {
+                    protocol_version: REMOTE_PROTOCOL_VERSION,
+                    yinz_version: "0.0.0-test".to_owned(),
+                    checks_holders: true,
+                },
+            )
+            .unwrap();
+            let request = protocol::read_frame(&mut peer).unwrap().unwrap();
+            let ServerToBrokerMsg::Resume { owner, .. } = request.decode_control().unwrap() else {
+                panic!("expected a resume");
+            };
+            owners.push(owner.expect("a resume named no owner"));
+            protocol::write_control(&mut peer, &BrokerToServerMsg::Resumed { dropped: 0 }).unwrap();
+        }
+        owners
+    });
+    let first = hosts.adopting_reconnector("build-box");
+    let second = hosts.adopting_reconnector("build-box");
+    for reconnector in [&first, &first, &second] {
+        reconnector.reconnect("build-box", "tok", 0).unwrap();
+    }
+    let owners = broker.join().unwrap();
+    assert_eq!(owners[0], owners[1]);
+    assert_ne!(owners[0], owners[2]);
 }

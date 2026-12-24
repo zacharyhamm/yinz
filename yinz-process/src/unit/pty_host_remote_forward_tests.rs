@@ -127,6 +127,7 @@ fn serve_empty_broker(listener: UnixListener) {
                         ServerToBrokerMsg::Hello { .. } => BrokerToServerMsg::HelloAck {
                             protocol_version: REMOTE_PROTOCOL_VERSION,
                             yinz_version: "0.0.0-test".to_owned(),
+                            checks_holders: true,
                         },
                         ServerToBrokerMsg::ListPanes => {
                             BrokerToServerMsg::PaneList { entries: vec![] }
@@ -244,7 +245,9 @@ fn a_host_that_cannot_be_bootstrapped_is_tried_once_per_attempt() {
     let ssh = FakeSsh::install();
     let hosts = ssh.hosts();
     let target = SshTarget::new("refused", SshOptions::default());
-    let error = hosts.try_resume_target(&target, "token", 0).map(drop);
+    let error = hosts
+        .try_resume_target(&target, "token", 0, "owner")
+        .map(drop);
     assert!(format!("{:#}", error.unwrap_err()).contains("Connection refused"));
     assert_eq!(ssh.next_start().host, "refused");
     // Reported by its own start, so everything the attempt started has been reported before it.

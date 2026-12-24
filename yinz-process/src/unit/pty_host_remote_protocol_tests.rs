@@ -56,6 +56,7 @@ fn server_messages() -> Vec<ServerToBrokerMsg> {
                 width_in_pixels: 640,
                 height_in_pixels: 384,
             }),
+            owner: Some("owner".to_owned()),
         },
         ServerToBrokerMsg::Resize(WireWinsize {
             cols: 120,
@@ -70,7 +71,12 @@ fn server_messages() -> Vec<ServerToBrokerMsg> {
         ServerToBrokerMsg::Resume {
             pane_token: "abc123".to_owned(),
             received: 123_456,
+            owner: Some("owner".to_owned()),
         },
+        ServerToBrokerMsg::CheckHolder {
+            pane_token: "abc123".to_owned(),
+        },
+        ServerToBrokerMsg::Pong,
         ServerToBrokerMsg::Release,
         ServerToBrokerMsg::ListPanes,
     ]
@@ -81,6 +87,11 @@ fn broker_messages() -> Vec<BrokerToServerMsg> {
         BrokerToServerMsg::HelloAck {
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
+            checks_holders: true,
+        },
+        BrokerToServerMsg::Ping,
+        BrokerToServerMsg::HolderChecked {
+            holder: HolderCheck::CannotAsk,
         },
         BrokerToServerMsg::Spawned {
             pane_token: "abc123".to_owned(),
@@ -377,6 +388,7 @@ fn spawn_json_is_compatible_with_legacy_editor_fallback() {
         initial_size: None,
         env: vec![],
         terminal_id: 7,
+        owner: None,
     };
     let json = serde_json::to_value(&message).unwrap();
     assert!(json["Spawn"].get("failover_cmd").is_none());
@@ -418,6 +430,7 @@ fn a_remote_spawn_carries_no_termios() {
         initial_size: None,
         env: vec![],
         terminal_id: 0,
+        owner: None,
     };
     let encoded = serde_json::to_string(&spawn).expect("encode failed");
     assert!(
@@ -472,6 +485,7 @@ fn a_remote_spawn_carries_the_asking_sides_terminal_but_not_its_filesystem() {
             .map(|(name, value)| (name.into(), value.into())),
         ),
         terminal_id: 3,
+        owner: None,
     };
     let encoded = serde_json::to_string(&spawn).expect("encode failed");
 
@@ -512,4 +526,119 @@ fn legacy_spawn_frame_preserves_numeric_ids() {
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         expected
     );
+}
+
+/// The messages of the release that introduced v9, which has neither owners nor holder checks.
+/// Both ends of a connection may still be running it.
+mod first_v9_release {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum OldServerToBrokerMsg {
+        Spawn {
+            cmd: RunCommand,
+            initial_size: Option<WireWinsize>,
+            env: Vec<(String, String)>,
+            terminal_id: u32,
+        },
+        Resume {
+            pane_token: String,
+            received: u64,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum OldBrokerToServerMsg {
+        HelloAck {
+            protocol_version: u32,
+            yinz_version: String,
+        },
+    }
+
+    fn cross<T: serde::de::DeserializeOwned>(message: &impl Serialize) -> T {
+        let mut wire = Vec::new();
+        write_control(&mut wire, message).unwrap();
+        read_frame(&mut Cursor::new(wire))
+            .unwrap()
+            .unwrap()
+            .decode_control()
+            .unwrap()
+    }
+
+    #[test]
+    fn its_requests_are_understood_and_name_no_owner() {
+        assert_eq!(
+            cross::<ServerToBrokerMsg>(&OldServerToBrokerMsg::Resume {
+                pane_token: "token".to_owned(),
+                received: 7,
+            }),
+            ServerToBrokerMsg::Resume {
+                pane_token: "token".to_owned(),
+                received: 7,
+                owner: None,
+            }
+        );
+        let spawn: ServerToBrokerMsg = cross(&OldServerToBrokerMsg::Spawn {
+            cmd: sample_run_command(),
+            initial_size: None,
+            env: vec![],
+            terminal_id: 7,
+        });
+        assert!(matches!(
+            spawn,
+            ServerToBrokerMsg::Spawn { owner: None, .. }
+        ));
+    }
+
+    #[test]
+    fn it_understands_requests_that_name_an_owner() {
+        assert_eq!(
+            cross::<OldServerToBrokerMsg>(&ServerToBrokerMsg::Resume {
+                pane_token: "token".to_owned(),
+                received: 7,
+                owner: Some("owner".to_owned()),
+            }),
+            OldServerToBrokerMsg::Resume {
+                pane_token: "token".to_owned(),
+                received: 7,
+            }
+        );
+        assert!(matches!(
+            cross(&ServerToBrokerMsg::Spawn {
+                cmd: sample_run_command(),
+                initial_size: None,
+                env: vec![],
+                terminal_id: 7,
+                owner: Some("owner".to_owned()),
+            }),
+            OldServerToBrokerMsg::Spawn { terminal_id: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn a_hello_ack_works_both_ways_and_announces_holder_checks_only_from_here() {
+        let old = OldBrokerToServerMsg::HelloAck {
+            protocol_version: 9,
+            yinz_version: "old".to_owned(),
+        };
+        assert_eq!(
+            cross::<BrokerToServerMsg>(&old),
+            BrokerToServerMsg::HelloAck {
+                protocol_version: 9,
+                yinz_version: "old".to_owned(),
+                checks_holders: false,
+            }
+        );
+        let new = BrokerToServerMsg::HelloAck {
+            protocol_version: 9,
+            yinz_version: "old".to_owned(),
+            checks_holders: true,
+        };
+        assert_eq!(cross::<OldBrokerToServerMsg>(&new), old);
+        assert_eq!(
+            cross::<Value>(&new)["HelloAck"]["checks_holders"],
+            json!(true)
+        );
+    }
 }

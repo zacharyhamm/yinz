@@ -56,6 +56,16 @@ use crate::pty_host::protocol::{SpawnFailureKind, WireWinsize};
 /// v8 reports additional replay-buffer losses during catch-up with `OutputGap`, so later
 /// resumes include every lost byte in their stream offset.
 /// v9 carries detected palettes in status and retains palette observations on the broker.
+///
+/// Additions that an unaware peer can ignore do not bump it, because a bump cuts a client off from
+/// every host it has not been installed on yet. Since v9 was published:
+///
+///   * `Spawn` and `Resume` name their [`owner`](ServerToBrokerMsg::Resume::owner). An older
+///     broker ignores it and refuses the resume while it still holds the previous connection.
+///     The broker sends [`BrokerToServerMsg::Ping`] only to a connection that named one, because
+///     an older server ends its pane at a message it does not know.
+///   * [`ServerToBrokerMsg::CheckHolder`] may be sent only after a `HelloAck` that says
+///     `checks_holders`.
 pub const REMOTE_PROTOCOL_VERSION: u32 = 9;
 
 /// Frame kind tags. The tag is what lets pty bytes stay raw while everything
@@ -85,13 +95,13 @@ pub use yinz_process_api::ChildSignal;
 /// The remote counterpart of `AttachRefusal`, and split for the same reason: a
 /// supervisor holding a socket for a server that has died has not noticed yet,
 /// and neither has a broker whose old connection has not returned from its read.
-/// Both become free within a scheduling quantum. A pane that was never here, or
-/// has been reclaimed, never does.
+/// Both become free within a scheduling quantum if the connection was closed. A
+/// pane that was never here, or has been reclaimed, never does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResumeRefusal {
-    /// Some connection still holds the pane. Worth a brief retry: an explicit
-    /// `Release` makes this impossible, but a server that vanished without one
-    /// leaves the broker to notice in its own time.
+    /// The connection of another owner still holds the pane. Worth a brief retry:
+    /// an explicit `Release` makes this impossible, but a server that vanished
+    /// without one leaves the broker to notice in its own time.
     AlreadyAttached,
     /// This broker does not have that pane, and will not come to have it.
     Unknown,
@@ -161,6 +171,9 @@ pub enum ServerToBrokerMsg {
         /// This pane's id in the asking session, so the far side can set a
         /// truthful `YINZ_PANE_ID`.
         terminal_id: u32,
+        /// See [`Self::Resume::owner`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
     },
     Resize(WireWinsize),
     SignalChild(ChildSignal),
@@ -175,6 +188,16 @@ pub enum ServerToBrokerMsg {
     Resume {
         pane_token: String,
         received: u64,
+        /// Who is asking: an id made up once for each attachment of a pane to a session, and sent
+        /// again whenever that session reconnects the pane. Absent from older servers.
+        ///
+        /// A link can die without this machine hearing of it, and sshd then keeps the old
+        /// connection open for hours. The id is what tells the session that lost the link, which
+        /// takes the pane over from its own dead connection, from another session, which is
+        /// refused. A session that adopts a pane therefore uses an id of its own, even while a
+        /// warp may still be rolled back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
     },
     /// Give this pane up without ending it, so another server can `Resume` it.
     ///
@@ -205,6 +228,28 @@ pub enum ServerToBrokerMsg {
         kind: String,
         json: String,
     },
+    /// Ask whether the session attached to a pane is still there, and detach it if it does not
+    /// answer. Answered with `HolderChecked`, on a connection of its own.
+    ///
+    /// For recovering a pane whose session is gone while sshd still holds its connection. Nothing
+    /// asks unprompted: a laptop that sleeps does not answer either, and it must find its panes
+    /// attached and not reclaimed when it wakes up.
+    CheckHolder {
+        pane_token: String,
+    },
+    /// The answer to a `Ping`.
+    Pong,
+}
+
+/// What a broker found out about the session attached to a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HolderCheck {
+    /// The session answered, or its pane is about to be detached or closed in the ordinary way.
+    Attached,
+    /// Nobody holds the pane, or whoever did has been detached because it did not answer.
+    Free,
+    /// The session runs a Yinz that cannot be asked.
+    CannotAsk,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -212,22 +257,31 @@ pub enum BrokerToServerMsg {
     HelloAck {
         protocol_version: u32,
         yinz_version: String,
+        /// Whether this broker knows `CheckHolder`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        checks_holders: bool,
     },
     /// The child is running.
     ///
     /// Carries no pid, deliberately — see `ChildSignal`. The token is how the
     /// pane is named on a later `Resume`; it is meaningful only to the broker
     /// that issued it.
-    Spawned { pane_token: String },
+    Spawned {
+        pane_token: String,
+    },
     /// The pane has been picked back up.
     ///
     /// `dropped` is how many output bytes were lost before the buffer could hold
     /// them — non-zero means the replay has a hole in it, and the stream cannot
     /// simply be continued.
-    Resumed { dropped: u64 },
+    Resumed {
+        dropped: u64,
+    },
     /// Additional output lost while the initial replay was in flight. Sent before the
     /// surviving bytes; these missing bytes still advance the peer's resume offset.
-    OutputGap { dropped: u64 },
+    OutputGap {
+        dropped: u64,
+    },
     /// The named pane is not one this broker still holds: it was never known, or
     /// it was reclaimed while nobody was connected.
     ///
@@ -235,7 +289,10 @@ pub enum BrokerToServerMsg {
     /// is a discriminant rather than a matter of reading `reason` because the
     /// two outcomes are opposite: one is worth retrying for a moment, the other
     /// never becomes true.
-    ResumeRefused { kind: ResumeRefusal, reason: String },
+    ResumeRefused {
+        kind: ResumeRefusal,
+        reason: String,
+    },
     /// The pane has been let go and is free for another server to `Resume`.
     ///
     /// Sent *after* the detach has happened, never before: the whole value of
@@ -243,7 +300,9 @@ pub enum BrokerToServerMsg {
     /// refused as a double attach.
     Released,
     /// The panes this broker is holding, in answer to `ListPanes`.
-    PaneList { entries: Vec<RemotePaneEntry> },
+    PaneList {
+        entries: Vec<RemotePaneEntry>,
+    },
     SpawnFailed {
         kind: SpawnFailureKind,
         message: String,
@@ -251,7 +310,9 @@ pub enum BrokerToServerMsg {
     /// The child is gone. This is the *only* thing that means "this pane is
     /// over"; a transport failure must never be read that way, or a dropped
     /// packet closes a pane whose process is still perfectly alive.
-    ChildExited { status: Option<i32> },
+    ChildExited {
+        status: Option<i32>,
+    },
     /// What git says about the pane's working directory, unparsed.
     ///
     /// Base64 because git's `--null` config output is not text and would not
@@ -286,10 +347,20 @@ pub enum BrokerToServerMsg {
     /// A hook event from a coding agent in this pane, relayed from the hook's
     /// own connection to the broker. `json` is the event as the agent wrote
     /// it; `kind` names the agent.
-    AgentReport { kind: String, json: String },
+    AgentReport {
+        kind: String,
+        json: String,
+    },
     /// The answer to a hook's `AgentReport`: whether a pane with that token was
     /// attached to a server to relay it to.
-    AgentReported { delivered: bool },
+    AgentReported {
+        delivered: bool,
+    },
+    /// Asks the attached server to answer with a `Pong`.
+    Ping,
+    HolderChecked {
+        holder: HolderCheck,
+    },
 }
 
 /// A frame as it comes off the wire, before any control body is interpreted.

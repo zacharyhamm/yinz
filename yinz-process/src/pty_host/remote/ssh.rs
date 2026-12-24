@@ -45,14 +45,14 @@ use crate::ssh::{SshOutputCapture, SSH_OUTPUT_CAPACITY};
 use super::conn::{Reconnected, Reconnector, RemoteConn};
 use super::env;
 use super::protocol::{
-    self, BrokerToServerMsg, Frame, RemotePaneEntry, ResumeRefusal, ServerToBrokerMsg,
+    self, BrokerToServerMsg, Frame, HolderCheck, RemotePaneEntry, ResumeRefusal, ServerToBrokerMsg,
     REMOTE_PROTOCOL_VERSION,
 };
 use crate::pty_host::protocol::{
     check_socket_path_length, SpawnFailureKind, WireWinsize, SSH_CONTROL_PATH_RENAME_MARGIN,
 };
 
-/// How long to keep retrying a resume the broker refuses because someone is
+/// How long to keep retrying a resume the broker refuses because someone else is
 /// still attached. Deliberately the same as the supervisor's
 /// `ATTACH_RETRY_WINDOW`: it is the same situation, and the thing being waited
 /// for — a peer noticing its connection is over — is on the same timescale.
@@ -255,6 +255,19 @@ impl SshTarget {
 struct SshReconnector {
     hosts: Arc<RemoteHosts>,
     target: SshTarget,
+    /// See `ServerToBrokerMsg::Resume::owner`.
+    owner: String,
+}
+
+impl SshReconnector {
+    /// For a new attachment of a pane, whose previous owner, if any, has let go of it.
+    fn new(hosts: Arc<RemoteHosts>, target: SshTarget) -> Self {
+        Self {
+            hosts,
+            target,
+            owner: uuid::Uuid::new_v4().simple().to_string(),
+        }
+    }
 }
 
 impl RemoteHosts {
@@ -360,18 +373,23 @@ impl RemoteHosts {
             .try_clone()
             .context("failed to clone a remote pane's socket")?;
 
-        let pane_token =
-            handshake_and_spawn(&socket, &target.host, cmd, initial_size, terminal_id, env)?;
+        let reconnector = SshReconnector::new(self.clone(), target.clone());
+        let pane_token = handshake_and_spawn(
+            &socket,
+            &target.host,
+            cmd,
+            initial_size,
+            terminal_id,
+            env,
+            &reconnector.owner,
+        )?;
 
         let conn = Arc::new(RemoteConn::new(
             socket,
             target.host.clone(),
             pane_token,
             cmd.clone(),
-            Some(Arc::new(SshReconnector {
-                hosts: self.clone(),
-                target: target.clone(),
-            }) as Arc<dyn Reconnector>),
+            Some(Arc::new(reconnector) as Arc<dyn Reconnector>),
         )?);
         Ok((conn, reader_socket))
     }
@@ -507,6 +525,24 @@ impl RemoteHosts {
         }
     }
 
+    /// Ask a host's broker whether the session attached to a pane is still there, which frees the
+    /// pane if it is not. Takes as long as the broker waits for an answer.
+    pub fn check_holder(&self, host: &str, pane_token: &str) -> Result<HolderCheck> {
+        let socket = self
+            .connect(&SshTarget::new(host, SshOptions::default()))?
+            .socket;
+        check_holder_over(socket, host, pane_token)
+    }
+
+    /// The connection of a pane that this session is about to adopt from `host`, for its first
+    /// resume and for every reconnect after that.
+    pub fn adopting_reconnector(self: &Arc<Self>, host: &str) -> Arc<dyn Reconnector> {
+        Arc::new(SshReconnector::new(
+            self.clone(),
+            SshTarget::new(host, SshOptions::default()),
+        ))
+    }
+
     /// Drop every forward, on the way out.
     ///
     /// Does not wait for an ssh that is still connecting, which can take most of a minute. It is
@@ -542,11 +578,12 @@ impl RemoteHosts {
         target: &SshTarget,
         pane_token: &str,
         received: u64,
+        owner: &str,
     ) -> Result<Reconnected> {
         self.over_forward(
             target,
             |e| e.downcast_ref::<ResumeRefusedError>().is_some(),
-            |socket| resume_over(socket, &target.host, pane_token, received),
+            |socket| resume_over(socket, &target.host, pane_token, received, owner),
         )
     }
 
@@ -555,10 +592,11 @@ impl RemoteHosts {
         target: &SshTarget,
         pane_token: &str,
         received: u64,
+        owner: &str,
     ) -> Result<Reconnected> {
         let deadline = Instant::now() + RESUME_RETRY_WINDOW;
         loop {
-            match self.try_resume_target(target, pane_token, received) {
+            match self.try_resume_target(target, pane_token, received, owner) {
                 Ok(resumed) => return Ok(resumed),
                 Err(e) => {
                     let worth_waiting_for = matches!(
@@ -578,33 +616,25 @@ impl RemoteHosts {
     }
 }
 
-impl Reconnector for RemoteHosts {
+impl Reconnector for SshReconnector {
     /// Pick a pane back up, retrying briefly if the broker still thinks someone
-    /// has it.
+    /// else has it.
     ///
     /// The retry is the same one `pty_host_client::attach` does for a local
-    /// supervisor, for the same reason. A connection the broker has not noticed
-    /// is over still holds the pane, and "not noticed yet" resolves in a
-    /// scheduling quantum: after an outage, the old connection is a socket whose
-    /// read has not returned; after a warp with no `Release` — a server that
-    /// vanished mid-handoff — likewise.
+    /// supervisor, for the same reason. After a warp with no `Release` — a server
+    /// that vanished mid-handoff — the old connection still holds the pane until
+    /// its read returns, which takes a scheduling quantum once it is closed.
     ///
     /// `Release` makes this unnecessary in the ordinary warp, which is the
     /// point of having it: the pane is provably free before the token is handed
     /// over. This is what stops the *un*ordinary one from losing a pane outright.
-    fn reconnect(&self, host: &str, pane_token: &str, received: u64) -> Result<Reconnected> {
-        self.reconnect_target(
-            &SshTarget::new(host, SshOptions::default()),
-            pane_token,
-            received,
-        )
-    }
-}
-
-impl Reconnector for SshReconnector {
+    ///
+    /// After an outage nothing has to be waited for: the broker replaces the old
+    /// connection of the same owner, which it may never hear the end of. An older
+    /// broker refuses until it does.
     fn reconnect(&self, _host: &str, pane_token: &str, received: u64) -> Result<Reconnected> {
         self.hosts
-            .reconnect_target(&self.target, pane_token, received)
+            .reconnect_target(&self.target, pane_token, received, &self.owner)
     }
 }
 
@@ -744,6 +774,7 @@ fn handshake_and_spawn(
     initial_size: Option<WireWinsize>,
     terminal_id: TerminalId,
     env: &[(String, String)],
+    owner: &str,
 ) -> Result<String> {
     let mut write_half = socket
         .try_clone()
@@ -761,6 +792,7 @@ fn handshake_and_spawn(
             initial_size,
             env: env.to_vec(),
             terminal_id: terminal_id.get(),
+            owner: Some(owner.to_owned()),
         },
     )?;
     match read_broker_msg(&mut read_half)? {
@@ -783,8 +815,9 @@ fn handshake_and_spawn(
     }
 }
 
-/// The version handshake, shared by opening a pane and picking one back up.
-fn say_hello(write_half: &mut UnixStream, read_half: &mut UnixStream, host: &str) -> Result<()> {
+/// The version handshake, shared by opening a pane and picking one back up. Returns whether the
+/// broker knows `CheckHolder`.
+fn say_hello(write_half: &mut UnixStream, read_half: &mut UnixStream, host: &str) -> Result<bool> {
     protocol::write_control(
         write_half,
         &ServerToBrokerMsg::Hello {
@@ -794,11 +827,14 @@ fn say_hello(write_half: &mut UnixStream, read_half: &mut UnixStream, host: &str
     )?;
     match read_broker_msg(read_half)? {
         BrokerToServerMsg::HelloAck {
-            protocol_version, ..
-        } if protocol_version == REMOTE_PROTOCOL_VERSION => Ok(()),
+            protocol_version,
+            checks_holders,
+            ..
+        } if protocol_version == REMOTE_PROTOCOL_VERSION => Ok(checks_holders),
         BrokerToServerMsg::HelloAck {
             protocol_version,
             yinz_version,
+            ..
         } => Err(anyhow!(
             "remote pane protocol mismatch with {host}: it speaks v{protocol_version} \
              (yinz {yinz_version}), this yinz speaks v{REMOTE_PROTOCOL_VERSION}"
@@ -813,6 +849,7 @@ fn resume_over(
     host: &str,
     pane_token: &str,
     received: u64,
+    owner: &str,
 ) -> Result<Reconnected> {
     // Bounded, because `connect` does not prove anything past the forward's
     // local end. An ssh whose TCP session has silently died — the laptop
@@ -830,7 +867,7 @@ fn resume_over(
     let read_socket = socket
         .try_clone()
         .context("failed to clone a reconnected pane's socket")?;
-    let dropped = handshake_and_resume(&socket, host, pane_token, received)?;
+    let dropped = handshake_and_resume(&socket, host, pane_token, received, owner)?;
     socket
         .set_read_timeout(None)
         .context("failed to unbound a resumed pane's socket")?;
@@ -847,6 +884,7 @@ fn handshake_and_resume(
     host: &str,
     pane_token: &str,
     received: u64,
+    owner: &str,
 ) -> Result<u64> {
     let mut write_half = socket
         .try_clone()
@@ -861,6 +899,7 @@ fn handshake_and_resume(
         &ServerToBrokerMsg::Resume {
             pane_token: pane_token.to_owned(),
             received,
+            owner: Some(owner.to_owned()),
         },
     )?;
     match read_broker_msg(&mut read_half)? {
@@ -872,6 +911,32 @@ fn handshake_and_resume(
         .into()),
         other => Err(anyhow!(
             "expected a resume result from {host}, got {other:?}"
+        )),
+    }
+}
+
+fn check_holder_over(socket: UnixStream, host: &str, pane_token: &str) -> Result<HolderCheck> {
+    // Longer than the broker waits for the session, which is the slowest part of the answer.
+    socket
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .context("failed to bound a question to a broker")?;
+    let mut write_half = socket
+        .try_clone()
+        .context("failed to clone a broker socket")?;
+    let mut read_half = socket;
+    if !say_hello(&mut write_half, &mut read_half, host)? {
+        return Ok(HolderCheck::CannotAsk);
+    }
+    protocol::write_control(
+        &mut write_half,
+        &ServerToBrokerMsg::CheckHolder {
+            pane_token: pane_token.to_owned(),
+        },
+    )?;
+    match read_broker_msg(&mut read_half)? {
+        BrokerToServerMsg::HolderChecked { holder } => Ok(holder),
+        other => Err(anyhow!(
+            "expected {host} to say who holds a pane, got {other:?}"
         )),
     }
 }

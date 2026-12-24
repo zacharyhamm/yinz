@@ -443,7 +443,7 @@ fn pump_over_session(
     ));
     let registry = Arc::new(PaneRegistry::new());
     registry.insert(session.clone());
-    let generation = session.attach(wire.clone());
+    let generation = session.attach(wire.clone(), None);
     inspect(&session, &registry);
 
     let pump = std::thread::spawn(move || {
@@ -619,7 +619,7 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
     ));
     let registry = Arc::new(PaneRegistry::new());
     registry.insert(session.clone());
-    let _generation = session.attach(wire);
+    let _generation = session.attach(wire, None);
 
     let dir = tempfile::tempdir().expect("tempdir failed");
     let socket = broker_socket_path(dir.path());
@@ -1107,7 +1107,7 @@ fn stalled_remote_output_detaches_keeps_draining_and_replays_on_resume() {
     ));
     let registry = Arc::new(PaneRegistry::new());
     registry.insert(session.clone());
-    let old_generation = session.attach(Arc::new(Mutex::new(socket)));
+    let old_generation = session.attach(Arc::new(Mutex::new(socket)), None);
     start_output_pump(session.clone()).unwrap();
     let bytes = vec![b'x'; MAX_STREAM_PAYLOAD * 8];
     let output = bytes.clone();
@@ -1124,8 +1124,9 @@ fn stalled_remote_output_detaches_keeps_draining_and_replays_on_resume() {
     let (mut peer, socket) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(yinz_test_support::default_timeout()))
         .unwrap();
-    let resuming =
-        thread::spawn(move || resume_pane(&registry, &Arc::new(Mutex::new(socket)), "token", 0));
+    let resuming = thread::spawn(move || {
+        resume_pane(&registry, &Arc::new(Mutex::new(socket)), "token", 0, None)
+    });
     assert_eq!(
         protocol::read_frame(&mut peer)
             .unwrap()
@@ -1175,7 +1176,7 @@ fn an_overrun_during_catch_up_reports_the_gap_before_the_surviving_output() {
     ));
     let initial = vec![b'x'; MAX_STREAM_PAYLOAD];
     assert!(session.append_output(&initial).is_none());
-    let generation = session.try_begin_attach().unwrap();
+    let generation = session.try_begin_attach(&wire, None).unwrap();
     let broker_session = session.clone();
     let broker = std::thread::spawn(move || {
         catch_up_and_attach(&broker_session, &wire, "token", 0, generation)
@@ -1218,9 +1219,9 @@ fn an_overrun_during_catch_up_reports_the_gap_before_the_surviving_output() {
 
 // --- handing a pane to another server ---
 //
-// A warp is a resume by a *different* server, and the broker cannot tell the two
-// apart — which is the reason the feature is small. What it can tell apart is a
-// connection that ended from one that said it was handing the pane over, and
+// A warp is a resume by a *different* server, which is an outage as far as the
+// pane is concerned — the reason the feature is small. What the broker can tell
+// apart is a connection that ended from one that said it was handing the pane over, and
 // that distinction is the whole of what `Release` buys: the detach happens
 // before the ack rather than whenever the old connection's blocking read
 // happens to return, so the token can be given away and used immediately.
@@ -1299,7 +1300,7 @@ fn a_resume_says_whether_waiting_could_help() {
     let (ours, theirs) = UnixStream::pair().expect("socketpair failed");
     let wire: Wire = Arc::new(Mutex::new(theirs));
 
-    let refused = resume_pane(&registry, &wire, "never-heard-of-it", 0);
+    let refused = resume_pane(&registry, &wire, "never-heard-of-it", 0, None);
     assert!(refused.is_err());
     let mut ours = ours;
     match read_reply(&mut ours).expect("no refusal was sent") {
@@ -1335,7 +1336,7 @@ fn a_resume_for_a_pane_someone_still_holds_is_worth_waiting_for() {
     // A second server asking for the pane the pump is still speaking for.
     let (mut asker, asker_peer) = UnixStream::pair().expect("socketpair failed");
     let wire: Wire = Arc::new(Mutex::new(asker_peer));
-    let refused = resume_pane(&registry, &wire, "token", 0);
+    let refused = resume_pane(&registry, &wire, "token", 0, None);
     assert!(refused.is_err());
     match read_reply(&mut asker).expect("no refusal was sent") {
         BrokerToServerMsg::ResumeRefused { kind, .. } => assert_eq!(
@@ -1713,5 +1714,303 @@ mod git_probe_pump {
             .expect("back in the first folder, and it has not been looked at since");
         assert!(ran.changed, "the last answer described the other folder");
         assert_eq!(ran.probe.cwd, "/work");
+    }
+}
+
+/// Panes whose session has lost its connection without the broker hearing of it, spoken to in the
+/// JSON that crosses the wire.
+mod silent_link_loss {
+    use super::*;
+    use crate::pty_host::client::PtyHostHandle;
+    use serde_json::Value;
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    struct Broker {
+        registry: Arc<PaneRegistry>,
+        session: Arc<PaneSession>,
+        slave: std::fs::File,
+        _control_peer: UnixStream,
+    }
+
+    impl Broker {
+        fn holding_one_pane() -> Self {
+            let pty = nix::pty::openpty(None, None).unwrap();
+            let (control, control_peer) = UnixStream::pair().unwrap();
+            let session = Arc::new(PaneSession::new(
+                "token".to_owned(),
+                vec!["/bin/sh".to_owned()],
+                PtyHostHandle::for_test(control),
+                pty.master,
+                ProcessId::new(std::process::id()),
+            ));
+            let registry = Arc::new(PaneRegistry::new());
+            registry.insert(session.clone());
+            Self {
+                registry,
+                session,
+                slave: pty.slave.into(),
+                _control_peer: control_peer,
+            }
+        }
+
+        /// Connect, ask for the pane and return the answer. The connection stays open, as sshd
+        /// keeps it when a link has died in silence.
+        fn ask(&self, request: Value) -> (Peer, Value) {
+            let (socket, theirs) = UnixStream::pair().unwrap();
+            socket
+                .set_read_timeout(Some(yinz_test_support::default_timeout()))
+                .unwrap();
+            let registry = self.registry.clone();
+            let served = thread::spawn(move || {
+                serve_connection(
+                    theirs,
+                    std::path::Path::new("/nonexistent"),
+                    &registry,
+                    None,
+                )
+            });
+            let mut peer = Peer { socket, served };
+            peer.send(json!({"Hello": {
+                "protocol_version": REMOTE_PROTOCOL_VERSION,
+                "yinz_version": "0.0.0-test",
+            }}));
+            assert!(peer.receive()["HelloAck"].is_object());
+            peer.send(request);
+            let answer = peer.receive();
+            (peer, answer)
+        }
+
+        /// Resume the pane. An accepted resume is followed until the pane is live again.
+        fn resume(&self, owner: Option<&str>) -> (Peer, Value) {
+            let mut request = json!({"Resume": {"pane_token": "token", "received": 0}});
+            if let Some(owner) = owner {
+                request["Resume"]["owner"] = json!(owner);
+            }
+            let (mut peer, answer) = self.ask(request);
+            if answer["Resumed"].is_object() {
+                // The status is the last thing sent before the connection starts listening.
+                let status = loop {
+                    let frame = peer.frame().unwrap();
+                    if matches!(frame, Frame::Control(_)) {
+                        break frame.decode_control::<Value>().unwrap();
+                    }
+                };
+                assert!(status["StatusReport"].is_object(), "{status}");
+                assert!(self.session.wire().is_some());
+            }
+            (peer, answer)
+        }
+    }
+
+    struct Peer {
+        socket: UnixStream,
+        served: JoinHandle<Result<()>>,
+    }
+
+    impl Peer {
+        fn send(&mut self, message: Value) {
+            write_control(&mut self.socket, &message).unwrap();
+        }
+
+        fn frame(&mut self) -> Option<Frame> {
+            protocol::read_frame(&mut self.socket).unwrap()
+        }
+
+        fn receive(&mut self) -> Value {
+            self.frame().unwrap().decode_control().unwrap()
+        }
+    }
+
+    fn refusal(answer: &Value) -> &str {
+        answer["ResumeRefused"]["kind"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected a refusal, got {answer}"))
+    }
+
+    #[test]
+    fn a_session_takes_its_pane_back_from_its_own_dead_connection() {
+        let broker = Broker::holding_one_pane();
+        let (mut dead, answer) = broker.resume(Some("us"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+
+        let (mut back, answer) = broker.resume(Some("us"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+
+        assert_eq!(dead.frame(), None, "the replaced connection stayed open");
+        dead.served.join().unwrap().unwrap();
+        assert!(
+            broker.session.is_attached(),
+            "the end of the replaced connection detached its successor"
+        );
+        let (_, generation) = broker.session.append_output(b"live").unwrap();
+        assert!(!broker.session.is_superseded(generation));
+
+        // And again, after the first replacement.
+        let (_again, answer) = broker.resume(Some("us"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+        assert_eq!(back.frame(), None);
+    }
+
+    /// The write that notices a dead peer holds the wire until it times out. Taking the pane over
+    /// must not wait for it.
+    #[test]
+    fn a_stalled_write_to_the_dead_connection_does_not_delay_its_replacement() {
+        let broker = Broker::holding_one_pane();
+        let (_dead, _) = broker.resume(Some("us"));
+        let wire = broker.session.wire().unwrap();
+        let _stalled = wire.lock().unwrap();
+        let (_back, answer) = broker.resume(Some("us"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+    }
+
+    /// What was in flight on the dead connection is older than what the session has said since.
+    #[test]
+    fn requests_left_over_from_a_replaced_connection_are_ignored() {
+        use std::io::Read;
+
+        let broker = Broker::holding_one_pane();
+        let (theirs, mut dead) = UnixStream::pair().unwrap();
+        let old: Wire = Arc::new(Mutex::new(theirs.try_clone().unwrap()));
+        let old_generation = broker.session.attach(old.clone(), Some("us".to_owned()));
+        protocol::write_input(&mut dead, b"stale\n").unwrap();
+        write_control(&mut dead, &ServerToBrokerMsg::Terminate).unwrap();
+
+        let (_back, answer) = broker.resume(Some("us"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+        let outcome = pump_control(
+            &mut { theirs },
+            &broker.session,
+            old_generation,
+            &old,
+            &broker.registry,
+        )
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Disconnected));
+
+        let mut slave = &broker.slave;
+        let flags = nix::fcntl::OFlag::O_NONBLOCK;
+        nix::fcntl::fcntl(slave, nix::fcntl::FcntlArg::F_SETFL(flags)).unwrap();
+        let read = slave.read(&mut [0; 16]);
+        assert_eq!(
+            read.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the pane received input from a replaced connection"
+        );
+    }
+
+    #[test]
+    fn a_pane_is_not_given_to_another_owner() {
+        // The last one is an older session, which names no owner.
+        for (holder, asker) in [
+            (Some("us"), Some("them")),
+            (Some("us"), None),
+            (None, Some("them")),
+            (None, None),
+        ] {
+            let broker = Broker::holding_one_pane();
+            let (held, _) = broker.resume(holder);
+            let (_, answer) = broker.resume(asker);
+            assert_eq!(refusal(&answer), "AlreadyAttached", "{holder:?} {asker:?}");
+            assert!(broker.session.is_attached());
+
+            drop(held.socket);
+            held.served.join().unwrap().unwrap();
+            let (_, answer) = broker.resume(asker);
+            assert_eq!(
+                answer,
+                json!({"Resumed": {"dropped": 0}}),
+                "{holder:?} {asker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answering_holder_keeps_its_pane_and_a_silent_one_loses_it() {
+        let broker = Broker::holding_one_pane();
+        let (mut held, _) = broker.resume(Some("us"));
+
+        let session = broker.session.clone();
+        let check =
+            thread::spawn(move || session.check_holder(yinz_test_support::default_timeout()));
+        assert_eq!(held.receive(), json!("Ping"));
+        held.send(json!("Pong"));
+        assert_eq!(check.join().unwrap(), HolderCheck::Attached);
+        assert!(broker.session.is_attached());
+
+        // The pong before does not answer for this one.
+        assert_eq!(
+            broker.session.check_holder(Duration::from_millis(50)),
+            HolderCheck::Free
+        );
+        assert_eq!(held.receive(), json!("Ping"));
+        assert_eq!(held.frame(), None, "the silent connection stayed open");
+        assert!(!broker.session.is_attached());
+        let (_adopted, answer) = broker.resume(Some("them"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+
+        let (_, answer) = broker.resume(Some("us"));
+        assert_eq!(
+            refusal(&answer),
+            "AlreadyAttached",
+            "a session that comes back took its pane from the one that had adopted it"
+        );
+    }
+
+    /// A session that reconnects while it is being asked has answered.
+    #[test]
+    fn a_holder_that_reconnects_during_a_check_keeps_its_pane() {
+        let broker = Broker::holding_one_pane();
+        let (mut dead, _) = broker.resume(Some("us"));
+        let session = broker.session.clone();
+        let check =
+            thread::spawn(move || session.check_holder(yinz_test_support::default_timeout()));
+        assert_eq!(dead.receive(), json!("Ping"));
+        let (_back, answer) = broker.resume(Some("us"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+        assert_eq!(check.join().unwrap(), HolderCheck::Attached);
+        assert!(broker.session.is_attached());
+    }
+
+    #[test]
+    fn a_check_says_when_there_is_nobody_to_ask() {
+        let check = json!({"CheckHolder": {"pane_token": "token"}});
+        let broker = Broker::holding_one_pane();
+        assert_eq!(
+            broker.ask(check.clone()).1,
+            json!({"HolderChecked": {"holder": "Free"}})
+        );
+        assert_eq!(
+            broker
+                .ask(json!({"CheckHolder": {"pane_token": "unknown"}}))
+                .1,
+            json!({"HolderChecked": {"holder": "Free"}})
+        );
+        let (held, _) = broker.resume(None);
+        assert_eq!(
+            broker.ask(check).1,
+            json!({"HolderChecked": {"holder": "CannotAsk"}})
+        );
+        assert!(broker.session.is_attached());
+        // An older session ends its pane at a message it does not know.
+        held.socket.set_nonblocking(true).unwrap();
+        let unsent = std::io::Read::read(&mut &held.socket, &mut [0; 1]);
+        assert_eq!(
+            unsent.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "an older session was sent a ping"
+        );
+    }
+
+    #[test]
+    fn a_session_showing_an_exited_command_is_not_asked() {
+        let broker = Broker::holding_one_pane();
+        let (_held, _) = broker.resume(Some("us"));
+        broker.session.set_child_exit(Some(0));
+        assert_eq!(
+            broker.session.check_holder(Duration::ZERO),
+            HolderCheck::Attached
+        );
+        assert!(broker.session.is_attached());
     }
 }

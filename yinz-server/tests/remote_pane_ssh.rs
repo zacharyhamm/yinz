@@ -46,9 +46,10 @@ use std::time::{Duration, Instant};
 
 use yinz_server::os_input_output::AsyncReader;
 use yinz_server::pty_host::protocol::WireWinsize;
-use yinz_server::pty_host::remote::conn::{Reconnector, RemoteGitProbe, RemoteStatus};
+use yinz_server::pty_host::remote::conn::{RemoteGitProbe, RemoteStatus};
 use yinz_server::pty_host::remote::protocol::{
-    self, BrokerToServerMsg, ChildSignal, ResumeRefusal, ServerToBrokerMsg, REMOTE_PROTOCOL_VERSION,
+    self, BrokerToServerMsg, ChildSignal, HolderCheck, ResumeRefusal, ServerToBrokerMsg,
+    REMOTE_PROTOCOL_VERSION,
 };
 use yinz_server::pty_host::remote::ssh::{self, RemoteHosts};
 use yinz_server::pty_host::remote::{RemoteConn, RemoteReader};
@@ -1812,7 +1813,8 @@ fn release_for_warp(mut pane: Pane) -> (String, u64) {
 /// Pick a released pane up on a different `RemoteHosts`, as the adopting session
 /// does through its own ssh forward.
 fn adopt_elsewhere(hosts: &Arc<RemoteHosts>, token: &str, received: u64) -> (Pane, u64) {
-    let resumed = hosts
+    let reconnector = hosts.adopting_reconnector(HOST);
+    let resumed = reconnector
         .reconnect(HOST, token, received)
         .unwrap_or_else(|e| panic!("the second server could not resume {token}: {e:#}"));
     let conn = Arc::new(
@@ -1827,7 +1829,7 @@ fn adopt_elsewhere(hosts: &Arc<RemoteHosts>, token: &str, received: u64) -> (Pan
                 },
                 ..Default::default()
             },
-            Some(hosts.clone() as Arc<dyn Reconnector>),
+            Some(reconnector),
         )
         .expect("failed to build a connection for an adopted pane"),
     );
@@ -2291,6 +2293,92 @@ fn a_reconnect_gives_up_after_its_attempts_are_exhausted() {
     remote_sh(&format!("pkill -f {} || true", shell_quote(&marker)));
 }
 
+/// Make the far machine deaf to the connections it has, so it does not hear of their end.
+///
+/// The proxy cannot do this: whatever makes it silent also ends when it is taken away again. A
+/// stopped sshd is what the broker sees after a lost Wi-Fi or an expired NAT mapping, which TCP
+/// tells the far side nothing about. New connections get an sshd of their own.
+struct DeafSshd;
+
+impl DeafSshd {
+    fn stop_current() -> Self {
+        remote_exec(&["pkill", "-STOP", "-u", "test", "sshd"]);
+        assert!(
+            !remote_exec(&["pgrep", "-r", "T", "-u", "test", "sshd"]).is_empty(),
+            "no sshd was stopped"
+        );
+        Self
+    }
+}
+
+impl Drop for DeafSshd {
+    fn drop(&mut self) {
+        remote_exec(&["pkill", "-CONT", "-u", "test", "sshd"]);
+    }
+}
+
+/// The broker still has the old connection, and as far as it knows somebody is on it. The pane
+/// that lost it has to get past that.
+#[test]
+#[ignore]
+fn a_pane_comes_back_when_the_far_machine_did_not_hear_the_link_die() {
+    let hosts = start();
+    let marker = marker("silent");
+    let pane = open_pane(
+        &hosts,
+        &format!("echo {marker}-started; while read -r line; do echo got-$line; done"),
+    );
+    pane.wait_for_output(&format!("{marker}-started"));
+    let before = remote_pids(&marker);
+    assert_eq!(before.len(), 1);
+
+    let _deaf = DeafSshd::stop_current();
+    with_link_down(|| std::thread::sleep(Duration::from_millis(500)));
+    pane.wait_for_output_within("reconnected", Duration::from_secs(60));
+    pane.send_line("after");
+    pane.wait_for_output("got-after");
+    assert_eq!(
+        remote_pids(&marker),
+        before,
+        "the pane runs another process"
+    );
+    pane.close();
+}
+
+/// Recovering a pane from a session that is gone, whose connection the far machine still has.
+#[test]
+#[ignore]
+fn a_pane_of_a_silently_lost_session_can_be_adopted() {
+    let hosts = start();
+    let marker = marker("silent-adopt");
+    let pane = open_pane(&hosts, &idle_marked(&marker));
+    pane.wait_for_output(&format!("{marker}-started"));
+    let token = pane.conn.pane_token().to_owned();
+    let other = Arc::new(RemoteHosts::new(test_env().sockets.clone()));
+
+    assert_eq!(
+        other.check_holder(HOST, &token).unwrap(),
+        HolderCheck::Attached,
+        "a session that is still there lost its pane"
+    );
+
+    let _deaf = DeafSshd::stop_current();
+    with_link_down(|| {
+        pane.abandon();
+        hosts.shutdown();
+    });
+    assert!(other
+        .list_panes(HOST)
+        .unwrap()
+        .iter()
+        .any(|entry| entry.pane_token == token && entry.attached));
+    assert_eq!(other.check_holder(HOST, &token).unwrap(), HolderCheck::Free);
+    let (adopted, _) = adopt_elsewhere(&other, &token, 0);
+    adopted.wait_for_output(&format!("{marker}-started"));
+    adopted.close();
+    other.shutdown();
+}
+
 /// A server that crashed and never came back would otherwise leave a process and
 /// a supervisor running on the far machine forever, with nothing over there
 /// aware they had been abandoned.
@@ -2401,6 +2489,7 @@ fn a_resume_for_an_unknown_token_is_refused() {
         &ServerToBrokerMsg::Resume {
             pane_token: "a-pane-this-broker-never-had".to_owned(),
             received: 0,
+            owner: None,
         },
     )
     .expect("failed to send a resume");

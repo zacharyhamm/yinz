@@ -12,14 +12,18 @@
 //! precisely what the reconnect needs to know.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use yinz_types::internal_ids::ProcessId;
 
 use crate::pty_host::client::PtyHostHandle;
-use crate::pty_host::remote::protocol::{RemotePaneEntry, ResumeRefusal};
+use crate::pty_host::remote::protocol::{
+    BrokerToServerMsg, HolderCheck, RemotePaneEntry, ResumeRefusal,
+};
 
 /// How much output to keep for a pane whose server is not currently connected.
 ///
@@ -109,19 +113,49 @@ enum WireState {
         since: Option<Instant>,
     },
     /// Accepted, being brought up to date. `is_attached`, but not writable.
-    Attaching(u64),
-    Attached(super::broker::Wire, u64),
+    Attaching(Holder),
+    Attached(super::broker::Wire, Holder),
     /// Claimed by the orphan reaper, but not yet terminated.
     Terminating,
 }
 
 impl WireState {
-    fn generation(&self) -> Option<u64> {
+    fn holder(&self) -> Option<&Holder> {
         match self {
             WireState::Detached { .. } | WireState::Terminating => None,
-            WireState::Attaching(generation) | WireState::Attached(_, generation) => {
-                Some(*generation)
-            },
+            WireState::Attaching(holder) | WireState::Attached(_, holder) => Some(holder),
+        }
+    }
+
+    fn generation(&self) -> Option<u64> {
+        self.holder().map(|holder| holder.generation)
+    }
+}
+
+/// The connection that holds a pane.
+struct Holder {
+    generation: u64,
+    /// See `ServerToBrokerMsg::Resume::owner`.
+    owner: Option<String>,
+    /// The wire's socket, to end the connection without waiting for the wire: a write that a dead
+    /// peer has stalled keeps that locked for seconds.
+    socket: Option<UnixStream>,
+}
+
+impl Holder {
+    fn new(generation: u64, owner: Option<String>, wire: &super::broker::Wire) -> Self {
+        Self {
+            generation,
+            owner,
+            socket: wire.lock().ok().and_then(|socket| socket.try_clone().ok()),
+        }
+    }
+
+    /// End the connection, which also returns the read its control pump is blocked in.
+    fn hang_up(&self) {
+        if let Some(socket) = &self.socket {
+            // Fails only if the peer has already closed it.
+            let _ = socket.shutdown(Shutdown::Both);
         }
     }
 }
@@ -161,6 +195,9 @@ pub struct PaneSession {
     /// Bumped for every connection that claims the pane, so a connection that
     /// ended can be told from the one that replaced it.
     generation: AtomicU64,
+    /// The last connection a frame arrived on, and how many did.
+    heard: Mutex<(u64, u64)>,
+    heard_cv: Condvar,
     child_exit: Mutex<Option<Option<i32>>>,
     /// Set once the pty has been read to its end, so nothing the child wrote is
     /// still on its way here.
@@ -205,6 +242,8 @@ impl PaneSession {
             ring: Mutex::new(OutputRing::new(REPLAY_CAPACITY)),
             wire: Mutex::new(WireState::Detached { since: None }),
             generation: AtomicU64::new(0),
+            heard: Mutex::new((0, 0)),
+            heard_cv: Condvar::new(),
             child_exit: Mutex::new(None),
             output_drained: AtomicBool::new(false),
             output_drained_wait: Mutex::new(()),
@@ -241,7 +280,7 @@ impl PaneSession {
     pub fn wire_and_generation(&self) -> Option<(super::broker::Wire, u64)> {
         match self.wire.lock() {
             Ok(slot) => match &*slot {
-                WireState::Attached(wire, generation) => Some((wire.clone(), *generation)),
+                WireState::Attached(wire, holder) => Some((wire.clone(), holder.generation)),
                 WireState::Attaching(_) | WireState::Detached { .. } | WireState::Terminating => {
                     None
                 },
@@ -251,10 +290,11 @@ impl PaneSession {
     }
 
     /// Attach a connection that has nothing to catch up on.
-    pub fn attach(&self, wire: super::broker::Wire) -> u64 {
+    pub fn attach(&self, wire: super::broker::Wire, owner: Option<String>) -> u64 {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let holder = Holder::new(generation, owner, &wire);
         if let Ok(mut slot) = self.wire.lock() {
-            *slot = WireState::Attached(wire, generation);
+            *slot = WireState::Attached(wire, holder);
         }
         generation
     }
@@ -263,18 +303,115 @@ impl PaneSession {
     ///
     /// It counts as attached from here — a second resume must be refused — but
     /// the pumps stay quiet until `resume_step` says it is caught up.
-    pub fn try_begin_attach(&self) -> Result<u64, ResumeRefusal> {
+    ///
+    /// The exception is a second resume by the same `owner`. It has lost the connection that holds
+    /// the pane, whether or not this machine has heard of it, so that one is ended and replaced.
+    /// Its pumps may notice at any later time, but whatever they still do to the pane names their
+    /// own generation, and is ignored.
+    pub fn try_begin_attach(
+        &self,
+        wire: &super::broker::Wire,
+        owner: Option<String>,
+    ) -> Result<u64, ResumeRefusal> {
         let mut slot = self.wire.lock().map_err(|_| ResumeRefusal::Unknown)?;
         match &*slot {
             WireState::Detached { .. } => {},
             WireState::Terminating => return Err(ResumeRefusal::Unknown),
-            WireState::Attaching(_) | WireState::Attached(_, _) => {
-                return Err(ResumeRefusal::AlreadyAttached);
+            WireState::Attaching(holder) | WireState::Attached(_, holder) => {
+                if owner.is_none() || holder.owner != owner {
+                    return Err(ResumeRefusal::AlreadyAttached);
+                }
+                log::info!(
+                    "remote pane {} was picked up again by the session that already held it",
+                    self.token
+                );
+                holder.hang_up();
             },
         }
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *slot = WireState::Attaching(generation);
+        *slot = WireState::Attaching(Holder::new(generation, owner, wire));
+        // Asking for the pane is a sign of life, also to a check of the connection it replaces.
+        self.note_heard(generation);
         Ok(generation)
+    }
+
+    /// Whether a later connection has claimed the pane since `generation` did.
+    pub fn is_superseded(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) > generation
+    }
+
+    /// Record that a frame arrived on a connection, so its peer is alive.
+    pub fn note_heard(&self, generation: u64) {
+        if let Ok(mut heard) = self.heard.lock() {
+            if heard.0 < generation {
+                *heard = (generation, 0);
+            }
+            if heard.0 == generation {
+                heard.1 += 1;
+                self.heard_cv.notify_all();
+            }
+        }
+    }
+
+    fn heard_from(&self, generation: u64) -> u64 {
+        match self.heard.lock() {
+            Ok(heard) if heard.0 == generation => heard.1,
+            _ => 0,
+        }
+    }
+
+    /// Ask whoever holds the pane for a sign of life, and detach it if none comes in `timeout`.
+    /// See `ServerToBrokerMsg::CheckHolder`.
+    pub fn check_holder(&self, timeout: Duration) -> HolderCheck {
+        let (wire, generation) = match self.wire.lock().as_deref() {
+            Ok(WireState::Detached { .. }) => return HolderCheck::Free,
+            Ok(WireState::Attached(_, holder) | WireState::Attaching(holder))
+                if holder.owner.is_none() =>
+            {
+                return HolderCheck::CannotAsk;
+            },
+            Ok(WireState::Attached(wire, holder)) => (wire.clone(), holder.generation),
+            // Being resumed this moment, or reclaimed.
+            Ok(WireState::Attaching(_) | WireState::Terminating) | Err(_) => {
+                return HolderCheck::Attached;
+            },
+        };
+        // The session keeps the pane of an exited command on screen without reading from it.
+        if self.child_exit().is_some() {
+            return HolderCheck::Attached;
+        }
+        let before = self.heard_from(generation);
+        if super::broker::send(&wire, &BrokerToServerMsg::Ping).is_ok()
+            && let Ok(heard) = self.heard.lock()
+        {
+            // A connection that replaces this one is heard as well: the session came back.
+            let answered = self
+                .heard_cv
+                .wait_timeout_while(heard, timeout, |heard| *heard <= (generation, before))
+                .is_ok_and(|(_, wait)| !wait.timed_out());
+            if answered {
+                return HolderCheck::Attached;
+            }
+        }
+        let Ok(mut slot) = self.wire.lock() else {
+            return HolderCheck::Attached;
+        };
+        match slot.holder() {
+            Some(holder) if holder.generation != generation => HolderCheck::Attached,
+            holder => {
+                if let Some(holder) = holder {
+                    log::info!(
+                        "the session attached to remote pane {} did not answer; detaching it",
+                        self.token
+                    );
+                    holder.hang_up();
+                    *slot = WireState::Detached {
+                        since: Some(Instant::now()),
+                    };
+                }
+                HolderCheck::Free
+            },
+        }
     }
 
     /// The next thing a resuming connection owes, or the news that it is done.
@@ -303,7 +440,11 @@ impl PaneSession {
         match self.wire.lock() {
             Ok(mut slot) => match slot.generation() {
                 Some(current) if current == generation => {
-                    *slot = WireState::Attached(wire.clone(), generation);
+                    let claimed =
+                        std::mem::replace(&mut *slot, WireState::Detached { since: None });
+                    if let WireState::Attaching(holder) | WireState::Attached(_, holder) = claimed {
+                        *slot = WireState::Attached(wire.clone(), holder);
+                    }
                     ResumeStep::Attached
                 },
                 _ => ResumeStep::Superseded,
