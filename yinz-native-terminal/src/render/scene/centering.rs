@@ -31,8 +31,18 @@ struct Button {
 struct Colors {
     pane: PanePart,
     has_buttons: bool,
-    /// The colors beside the buttons, each as a cell that has it, and how many cells do.
-    beside: Vec<(WireCell, usize)>,
+    beside: Vec<Color>,
+}
+
+/// A color beside the buttons.
+struct Color {
+    /// A cell that has it.
+    cell: WireCell,
+    /// How many cells have it.
+    count: usize,
+    /// How many of them are in each of the runs of columns without a button.
+    in_runs: Vec<usize>,
+    in_rows: Vec<bool>,
 }
 
 /// A pane's content or its frame.
@@ -372,16 +382,29 @@ pub(super) fn faces_of(state: &TerminalState, row: usize) -> Vec<(usize, usize)>
 /// line, so its face is a cell above or below it that has the color of the bar. A color in all rows of
 /// a column is the bar's there. So is that of a row with nothing in the bar's color beside its buttons,
 /// such as a second line of a plugin.
+///
+/// Of the colors in a column, the bar's is the one that most cells between the same buttons have. The
+/// other end of the bar does not count: a host name under the pointer can have more cells there than
+/// the bar, and the color of a layout's name.
 pub(super) fn faces_in(state: &TerminalState, rows: Range<usize>) -> Vec<Vec<(usize, usize)>> {
     let mut faces: Vec<_> = rows.clone().map(|row| faces_of(state, row)).collect();
     if rows.len() < 2 {
         return faces;
     }
+    let cols = state.size().cols;
     let cell = |row, col| state.screen().cell(row, col);
+    let runs = runs(cols, |col| {
+        rows.clone().all(|row| cell(row, col).button().is_none())
+    });
+    let mut run_of = vec![None; cols];
+    for (index, run) in runs.iter().enumerate() {
+        run_of[run.clone()].fill(Some(index));
+    }
     let mut panes: Vec<Colors> = Vec::new();
-    let mut plain = Vec::new();
+    // The indexes of the pane and the color of each cell beside the buttons.
+    let mut beside = vec![vec![None; cols]; rows.len()];
     for row in rows.clone() {
-        for col in 0..state.size().cols {
+        for col in 0..cols {
             let Some(pane) = pane_at(state, row, col) else {
                 continue;
             };
@@ -394,52 +417,65 @@ pub(super) fn faces_in(state: &TerminalState, rows: Range<usize>) -> Vec<Vec<(us
                 });
                 panes.len() - 1
             });
-            let colors = &mut panes[index];
+            let Colors {
+                has_buttons,
+                beside: colors,
+                ..
+            } = &mut panes[index];
             let cell = cell(row, col);
             if cell.button().is_some() {
-                colors.has_buttons = true;
+                *has_buttons = true;
                 continue;
             }
-            plain.push((row, col, index));
-            match colors
-                .beside
-                .iter_mut()
-                .find(|(other, _)| same_background(*other, cell))
-            {
-                Some((_, count)) => *count += 1,
-                None => colors.beside.push((cell, 1)),
+            let color = colors
+                .iter()
+                .position(|color| same_background(color.cell, cell));
+            let color = color.unwrap_or_else(|| {
+                colors.push(Color {
+                    cell,
+                    count: 0,
+                    in_runs: vec![0; runs.len()],
+                    in_rows: vec![false; rows.len()],
+                });
+                colors.len() - 1
+            });
+            beside[row - rows.start][col] = Some((index, color));
+            let color = &mut colors[color];
+            color.count += 1;
+            color.in_rows[row - rows.start] = true;
+            if let Some(run) = run_of[col] {
+                color.in_runs[run] += 1;
             }
         }
     }
-    // Of colors that are equally common, the first.
-    let bars: Vec<_> = panes
-        .iter()
-        .map(|colors| {
-            let most = colors.beside.iter().rev().max_by_key(|(_, count)| *count);
-            most.filter(|_| colors.has_buttons).map(|(cell, _)| *cell)
-        })
-        .collect();
-    let mut in_bar_color = vec![vec![false; panes.len()]; rows.len()];
-    for (row, col, index) in &plain {
-        if bars[*index].is_some_and(|bar| same_background(cell(*row, *col), bar)) {
-            in_bar_color[*row - rows.start][*index] = true;
-        }
-    }
-    for (row, col, index) in plain {
-        let Some(bar) = bars[index].filter(|bar| !same_background(cell(row, col), *bar)) else {
-            continue;
-        };
-        if !in_bar_color[row - rows.start][index] {
-            continue;
-        }
-        let around = rows.clone().find(|other| {
-            let other_cell = cell(*other, col);
-            other_cell.button().is_none()
-                && same_background(other_cell, bar)
-                && pane_at(state, *other, col) == Some(panes[index].pane)
-        });
-        if let Some(around) = around {
-            faces[row - rows.start][col] = (around, col);
+    for (row, faces) in faces.iter_mut().enumerate() {
+        for (col, face) in faces.iter_mut().enumerate() {
+            let Some((pane, own)) = beside[row][col] else {
+                continue;
+            };
+            let Colors {
+                has_buttons: true,
+                beside: colors,
+                ..
+            } = &panes[pane]
+            else {
+                continue;
+            };
+            // Of colors that are equally common, the first.
+            let bar = (0..rows.len())
+                .rev()
+                .filter_map(|other| Some((other, beside[other][col]?)))
+                .filter(|(_, (other, _))| *other == pane)
+                .max_by_key(|(_, (_, color))| {
+                    let color = &colors[*color];
+                    (run_of[col].map(|run| color.in_runs[run]), color.count)
+                });
+            if let Some((around, (_, bar))) = bar
+                && bar != own
+                && colors[bar].in_rows[row]
+            {
+                *face = (rows.start + around, col);
+            }
         }
     }
     faces

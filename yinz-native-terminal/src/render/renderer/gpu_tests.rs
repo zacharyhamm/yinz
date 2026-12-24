@@ -3849,13 +3849,20 @@ fn layout_name_beside_a_notch_does_not_fill_the_band() {
         let cols = (14 * normal.width / compact.width) as usize;
         let (bar_colour, name) = ([10, 20, 30], [100, 120, 140]);
         let pack = |[r, g, b]: [u8; 3]| WireColor::Rgb(r, g, b).pack();
-        for rows in [2, 3] {
+        // A host name under the pointer is beside the button in all rows, in more cells than the bar
+        // has left. Its colour can be that of the layout's name.
+        let highlights = [None, Some([180, 190, 200]), Some(name)];
+        for (rows, highlight) in [2, 3]
+            .into_iter()
+            .flat_map(|rows| highlights.map(|h| (rows, h)))
+        {
+            let label = if highlight.is_some() { 9 } else { 0 };
             let count = (rows * normal.height / compact.height) as usize;
             let above = (count - 2) / 2;
             let bar = Painter::state(count, cols, |painter| {
                 for row in 0..count {
                     painter.styled(row, 0, &" ".repeat(cols), |cell| cell.bg = pack(bar_colour));
-                    painter.styled(row, 0, "    ", |cell| {
+                    painter.styled(row, label, "  ", |cell| {
                         cell.bg = pack([200, 0, 0]);
                         cell.attrs |= ButtonCell {
                             joined: row > 0,
@@ -3863,9 +3870,13 @@ fn layout_name_beside_a_notch_does_not_fill_the_band() {
                         }
                         .attrs();
                     });
+                    if let Some(highlight) = highlight {
+                        painter
+                            .styled(row, 0, &" ".repeat(label), |cell| cell.bg = pack(highlight));
+                    }
                 }
-                painter.styled(above, 6, "keys", |cell| cell.bg = pack(bar_colour));
-                painter.styled(above + 1, 6, " ab ", |cell| cell.bg = pack(name));
+                painter.styled(above, label + 3, "keys", |cell| cell.bg = pack(bar_colour));
+                painter.styled(above + 1, label + 3, " ab ", |cell| cell.bg = pack(name));
             });
             let height = rows * normal.height + 6;
             let band = Band {
@@ -3878,7 +3889,7 @@ fn layout_name_beside_a_notch_does_not_fill_the_band() {
             };
             let (picture, _) =
                 tab_bar_drawn(renderer, &mut scene, &bar, rows as u16, Some(band), false);
-            let x = 6 * compact.width + 1;
+            let x = (label as u32 + 3) * compact.width + 1;
             let shown: Vec<_> = (0..height)
                 .map(|y| {
                     let [r, g, b, _] = baseline_offset_atlas_retry_pixel(&picture, x, y);
@@ -3886,9 +3897,10 @@ fn layout_name_beside_a_notch_does_not_fill_the_band() {
                 })
                 .collect();
             let filled = shown.iter().filter(|colour| **colour == name).count();
-            assert_eq!(filled, compact.height as usize, "{rows} rows");
-            assert_eq!(shown[0], bar_colour, "{rows} rows");
-            assert_eq!(shown[height as usize - 1], bar_colour, "{rows} rows");
+            let of = format!("{rows} rows, highlight {highlight:?}, {cols} columns");
+            assert_eq!(filled, compact.height as usize, "{of}");
+            assert_eq!(shown[0], bar_colour, "{of}");
+            assert_eq!(shown[height as usize - 1], bar_colour, "{of}");
         }
     });
 }

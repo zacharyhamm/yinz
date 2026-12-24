@@ -251,6 +251,69 @@ fn a_color_in_one_row_beside_the_buttons_does_not_fill_the_bar() {
     assert_eq!(faces_in(&state, 0..2)[1][2], (1, 2));
 }
 
+/// A lone host name has its highlight in all rows, which can be more cells than the bar has beside the
+/// buttons. In most themes the name of a changed layout has the same color.
+#[test]
+fn a_highlighted_host_name_does_not_change_the_color_around_a_layouts_name() {
+    let highlight = |cell: &mut WireCell| cell.bg = WireColor::Rgb(90, 80, 70).pack();
+    let same = |cell: &mut WireCell| ribbon(cell);
+    for rows in 2..=4 {
+        let below = (rows - 2) / 2 + 1;
+        for label in [6, 12, 14, 22, 40] {
+            for color in [&highlight as &dyn Fn(&mut WireCell), &same] {
+                let (tabs, slot) = (label, label + 12);
+                // The slot has 15 columns, and the last one is free.
+                let cols = slot + 16;
+                let state = Painter::state(rows, cols, |painter| {
+                    for row in 0..rows {
+                        painter.styled(row, 0, &" ".repeat(label), color);
+                    }
+                    button(painter, 0, tabs, false, &vec![" tab    +   "; rows]);
+                    painter.text(below - 1, slot + 5, "keys");
+                    painter.styled(below, slot + 1, " a long name  ", ribbon);
+                });
+                let faces = faces_in(&state, 0..rows);
+                for (row, faces) in faces.iter().enumerate() {
+                    let own = |col: &usize| faces[*col] == (row, *col);
+                    assert!((0..label).all(|col| own(&col)), "{rows} rows, {label}");
+                    let name = slot + 1..slot + 15;
+                    let around = |col: usize| {
+                        if row == below && name.contains(&col) {
+                            (0, col)
+                        } else {
+                            (row, col)
+                        }
+                    };
+                    assert!(
+                        (slot..cols).all(|col| faces[col] == around(col)),
+                        "{rows} rows, {label}, {row}: {faces:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Above a session name the highlight is only one line's, also if that fills all columns up to the
+/// buttons.
+#[test]
+fn a_highlighted_host_name_above_another_line_is_in_its_own_row() {
+    for rows in 2..=4 {
+        let above = (rows - 2) / 2;
+        let state = Painter::state(rows, 48, |painter| {
+            painter.styled(above, 0, " a-long-host-name ", ribbon);
+            painter.text(above + 1, 5, "(name)");
+            button(painter, 0, 18, false, &vec![" tab    +   "; rows]);
+            painter.styled(above + 1, 34, "base", ribbon);
+        });
+        let faces = faces_in(&state, 0..rows);
+        let around = if above == 0 { 1 } else { 0 };
+        assert!((0..18).all(|col| faces[above][col] == (around, col)));
+        assert!((0..18).all(|col| faces[above + 1][col] == (above + 1, col)));
+        assert!((34..38).all(|col| faces[above + 1][col] == (0, col)));
+    }
+}
+
 /// Such as the second line of a plugin's bar, whose color goes on to the edges of the window.
 #[test]
 fn a_whole_row_in_another_color_keeps_it() {
