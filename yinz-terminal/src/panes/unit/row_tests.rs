@@ -667,6 +667,23 @@ fn fast_path_overwrite_agrees_with_the_reference_for_any_single_width_row(tc: he
     assert_caches_are_honest(&mut row, "generated fast path overwrite");
 }
 
+#[hegel::test]
+fn display_rows_are_the_rows_a_split_makes(tc: hegel::TestCase) {
+    let characters: Vec<char> = tc.draw(generators::vecs(character_generator()).max_size(40));
+    let columns = tc.draw(generators::integers::<usize>().min_value(1).max_value(12));
+    let warmth = tc.draw(generators::sampled_from(Warmth::ALL.to_vec()));
+    let mut row = Row::from_columns(characters.into_iter().map(character).collect());
+    warmth.apply(&mut row);
+
+    let displayed: Vec<String> = row
+        .display_rows(columns)
+        .map(|cells| row.columns.range(cells).map(|c| c.character).collect())
+        .collect();
+    assert_eq!(row.display_height(columns), displayed.len());
+    let split = row.split_to_rows_of_length(columns);
+    assert_eq!(displayed, split.iter().map(text_of).collect::<Vec<_>>());
+}
+
 /// A stateful model test: apply an arbitrary sequence of `Row` mutations and check after each one
 /// that neither cache has gone stale. This is the test most likely to catch a mutation that
 /// forgets to call `invalidate_width_cache`.

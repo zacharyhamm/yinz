@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::ops::Range;
 use std::rc::Rc;
 use std::str;
 
@@ -775,6 +776,37 @@ impl Row {
             None
         }
     }
+    /// The cells of each display row that this row takes in a pane `columns` wide, wrapped as
+    /// [`Self::split_to_rows_of_length`] wraps them. There is always at least one display row.
+    pub(super) fn display_rows(&self, columns: usize) -> impl Iterator<Item = Range<usize>> + '_ {
+        let cells = self.columns.len();
+        let single_width = self.all_single_width == Some(true) && columns > 0;
+        let mut next = Some(0);
+        let mut is_first = true;
+        std::iter::from_fn(move || {
+            let start = next?;
+            let end = if single_width {
+                cells.min(start + columns)
+            } else {
+                let mut width = 0;
+                let fits = |cell: &&TerminalCharacter| {
+                    width += cell.width();
+                    width <= columns
+                };
+                let fitting = self.columns.range(start..).take_while(fits).count();
+                // A character wider than the pane still gets a row, after an empty one if it is
+                // the first.
+                start + fitting.max(usize::from(!is_first))
+            };
+            is_first = false;
+            next = (end < cells).then_some(end);
+            Some(start..end)
+        })
+    }
+    /// How many display rows this row takes in a pane `columns` wide.
+    pub(super) fn display_height(&self, columns: usize) -> usize {
+        self.display_rows(columns).count()
+    }
     pub fn split_to_rows_of_length(&mut self, max_row_length: usize) -> Vec<Row> {
         let markers = std::mem::take(&mut self.osc133_markers);
         let marks = std::mem::take(&mut self.placeholder_marks);
@@ -846,7 +878,7 @@ impl Row {
     /// overwritten. Marks whose cell is gone are harmless - resolution only consults a mark when a
     /// placeholder character is actually sitting at that column - but leaving them would let a
     /// stale row/column reach a *later* placeholder printed at the same spot.
-    pub(super) fn discard_placeholder_marks_in(&mut self, columns: std::ops::Range<usize>) {
+    pub(super) fn discard_placeholder_marks_in(&mut self, columns: Range<usize>) {
         if self.placeholder_marks.is_empty() {
             return;
         }

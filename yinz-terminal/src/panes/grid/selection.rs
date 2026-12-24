@@ -1,12 +1,67 @@
 //! Text selection and shell-command navigation.
 
-use super::{calculate_row_display_height, Grid, Osc133MarkerKind, Row};
-use crate::panes::terminal_character::EMPTY_TERMINAL_CHARACTER;
+use super::{Grid, Osc133MarkerKind, Row};
+use crate::panes::terminal_character::TerminalCharacter;
 use crate::panes::Selection;
-use std::collections::VecDeque;
-use std::ops::Range;
+use std::collections::vec_deque;
+use std::ops::{Range, RangeInclusive};
 use yinz_types::geometry::Direction;
 use yinz_types::position::Position;
+
+/// A stored row, as [`Grid::row_at`] counts them, and a column in it. Unlike in a [`Position`],
+/// the column can be past the edge of the pane: outside of the viewport a row holds a whole
+/// logical line, or the rest of one.
+type StoredPosition = (isize, usize);
+
+/// Joins selected cells into logical lines.
+#[derive(Default)]
+struct SelectedText {
+    /// Each logical line, with the end of its last explicit character.
+    lines: Vec<(String, usize)>,
+}
+
+impl SelectedText {
+    /// Adds the cells of a row whose columns are in `selected`.
+    fn push_cells<'a>(
+        &mut self,
+        cells: impl Iterator<Item = &'a TerminalCharacter>,
+        selected: Range<usize>,
+        starts_line: bool,
+    ) {
+        if starts_line || self.lines.is_empty() {
+            self.lines.push((String::new(), 0));
+        }
+        let Some((line, explicit_end)) = self.lines.last_mut() else {
+            return;
+        };
+        let mut column = 0;
+        for cell in cells {
+            if column >= selected.end {
+                break;
+            }
+            if selected.contains(&column) {
+                cell.push_text_to(line);
+                if !cell.is_implicit_blank() {
+                    *explicit_end = line.len();
+                }
+            }
+            column += cell.width();
+        }
+    }
+
+    /// Trims padding only here, after joining wrapped rows, to preserve interior gaps.
+    fn finish(self) -> Option<String> {
+        let lines: Vec<_> = self
+            .lines
+            .into_iter()
+            .map(|(mut line, end)| {
+                line.truncate(end);
+                line
+            })
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
 
 impl Grid {
     pub fn start_selection(&mut self, start: &Position) {
@@ -202,86 +257,116 @@ impl Grid {
     /// resolves; and a non-canonical row is joined onto the previous one, so a wrapped logical
     /// line comes back as the single line it is on screen.
     pub fn text_for_selection(&self, selection: &Selection) -> Option<String> {
-        // Track the last explicit character's byte offset in each logical line.
-        let mut lines: Vec<(String, usize)> = vec![];
-
         let sorted_selection = selection.sorted();
         let (start, end) = (sorted_selection.start, sorted_selection.end);
-
-        for l in sorted_selection.line_indices() {
-            // on the first line of the selection, use the selection start column
-            // otherwise, start at the beginning of the line
-            let start_column = if l == start.line.get() {
+        let mut text = SelectedText::default();
+        for (line, cells, starts_line) in self.display_rows_at(sorted_selection.line_indices()) {
+            // A row between the first and the last one is selected up to the pane's edge.
+            let from = if line == start.line.get() {
                 start.column.get()
             } else {
                 0
             };
-
-            // same thing on the last line, but with the selection end column
-            let end_column = if l == end.line.get() {
+            let to = if line == end.line.get() {
                 end.column.get()
             } else {
                 self.width
             };
-
-            if start_column == end_column {
-                continue;
+            if from != to {
+                text.push_cells(cells, from..to, starts_line);
             }
+        }
+        text.finish()
+    }
 
-            let empty_row =
-                Row::from_columns(VecDeque::from(vec![EMPTY_TERMINAL_CHARACTER; self.width]));
+    /// The display rows at `lines`, counted from the top of the viewport as a selection counts
+    /// them: the number of each, its cells and whether a logical line starts with it. Lines
+    /// outside of the grid are left out.
+    ///
+    /// One stored row above or below the viewport can take several display rows, so its index is
+    /// not the number of a line.
+    fn display_rows_at(
+        &self,
+        lines: RangeInclusive<isize>,
+    ) -> impl Iterator<Item = (isize, vec_deque::Iter<'_, TerminalCharacter>, bool)> {
+        let (first, last) = lines.into_inner();
+        let mut line = 0;
+        let mut above = self.lines_above.len();
+        while line > first && above > 0 {
+            above -= 1;
+            line -= self.lines_above[above].display_height(self.width) as isize;
+        }
+        let wrap = |row| {
+            let display_rows = Row::display_rows(row, self.width).enumerate();
+            display_rows
+                .map(|(index, cells)| (row.columns.range(cells), index == 0 && row.is_canonical))
+        };
+        // A viewport row is one display row, even if it is wider than a pane that shrank since.
+        let viewport = self.viewport.iter();
+        let viewport = viewport.map(|row| (row.columns.iter(), row.is_canonical));
+        // The program has not written to these screen rows yet.
+        let missing_rows = self.height.saturating_sub(self.viewport.len());
+        let missing = (0..missing_rows).map(|_| (Default::default(), false));
+        let rows = self.lines_above.range(above..).flat_map(wrap);
+        let rows = rows.chain(viewport).chain(missing);
+        let rows = rows.chain(self.lines_below.iter().flat_map(wrap));
+        (line..=last)
+            .zip(rows)
+            .map(|(line, (cells, starts_line))| (line, cells, starts_line))
+            .skip_while(move |(line, ..)| *line < first)
+    }
 
-            // get the row from lines_above, viewport, or lines below depending on index
-            let row = if l < 0 && self.lines_above.len() >= l.unsigned_abs() {
-                let offset_from_end = l.abs();
-                &self.lines_above[self
-                    .lines_above
-                    .len()
-                    .saturating_sub(offset_from_end as usize)]
-            } else if l >= 0 && (l as usize) < self.viewport.len() {
-                &self.viewport[l as usize]
-            } else if (l as usize) < self.height {
-                // index is in viewport but there is no line
-                &empty_row
-            } else if self.lines_below.len() > (l as usize).saturating_sub(self.viewport.len()) {
-                &self.lines_below[(l as usize) - self.viewport.len()]
-            } else {
-                // can't find the line, this probably it's on the pane border
-                // is on the pane border
+    /// The display position of `column` in the stored row `row`, which [`Self::row_at`] resolves.
+    /// A column between two display rows belongs to the end of the first, where
+    /// `Row::split_to_rows_of_length` leaves a marker.
+    fn display_position(&self, (row, column): StoredPosition) -> Position {
+        let height = |row: &Row| row.display_height(self.width) as isize;
+        let viewport = self.viewport.len() as isize;
+        let mut line = if row < 0 {
+            let first = self.lines_above.len().saturating_sub(row.unsigned_abs());
+            -self.lines_above.range(first..).map(height).sum::<isize>()
+        } else {
+            let below = usize::try_from(row - viewport).unwrap_or(0);
+            let below = self.lines_below.iter().take(below);
+            row.min(viewport) + below.map(height).sum::<isize>()
+        };
+        let mut column = column;
+        if !(0..viewport).contains(&row)
+            && let Some(row) = self.row_at(row)
+        {
+            let mut display_rows = row.display_rows(self.width).peekable();
+            while let Some(cells) = display_rows.next() {
+                let width = row.columns.range(cells).map(|cell| cell.width()).sum();
+                if column <= width || display_rows.peek().is_none() {
+                    column = column.min(width);
+                    break;
+                }
+                column -= width;
+                line += 1;
+            }
+        }
+        Position::new(line as i32, column.min(u16::MAX as usize) as u16)
+    }
+
+    /// The text of the stored rows between two positions in them.
+    fn text_between(&self, start: StoredPosition, end: StoredPosition) -> Option<String> {
+        let mut text = SelectedText::default();
+        for line in start.0..=end.0 {
+            let Some(row) = self.row_at(line) else {
                 continue;
             };
-
-            if row.is_canonical || lines.is_empty() {
-                lines.push((String::new(), 0));
-            }
-            let (line, explicit_end) = lines.last_mut()?;
-            let mut terminal_col = 0;
-            for terminal_character in &row.columns {
-                if (start_column..end_column).contains(&terminal_col) {
-                    terminal_character.push_text_to(line);
-                    if !terminal_character.is_implicit_blank() {
-                        *explicit_end = line.len();
-                    }
-                }
-
-                terminal_col += terminal_character.width();
+            let from = if line == start.0 { start.1 } else { 0 };
+            let to = match line {
+                line if line == end.0 => end.1,
+                line if (0..self.viewport.len() as isize).contains(&line) => self.width,
+                _ => usize::MAX,
+            };
+            // The end is before the first column if the output ended with a line feed.
+            if to > 0 {
+                text.push_cells(row.columns.iter(), from..to, row.is_canonical);
             }
         }
-
-        // Trim padding only after joining wrapped rows, preserving interior gaps.
-        let lines: Vec<_> = lines
-            .into_iter()
-            .map(|(mut line, end)| {
-                line.truncate(end);
-                line
-            })
-            .collect();
-
-        if lines.is_empty() {
-            None
-        } else {
-            Some(lines.join("\n"))
-        }
+        text.finish()
     }
     pub fn absolute_position_in_scrollback(&self) -> usize {
         self.lines_above.len() + self.cursor.y
@@ -379,6 +464,8 @@ impl Grid {
         Some((position_start, position_end))
     }
 
+    /// The stored row `line` rows below the top of the viewport, or above it if negative. That is a
+    /// display row only within the viewport: a stored row elsewhere can take several.
     fn row_at(&self, line: isize) -> Option<&Row> {
         if line < 0 {
             let offset_from_end = line.unsigned_abs();
@@ -398,7 +485,8 @@ impl Grid {
     /// The command around `position`, from its `Input` (or `Output`) marker to the next marker.
     ///
     /// Not gated on `osc133_command_selection`: that option only opts out of triple-click grabbing
-    /// a command, and the explicit prompt/command keybindings stay usable.
+    /// a command, and the explicit prompt/command keybindings stay usable. `position` is in the
+    /// viewport, where a stored row is a display row.
     fn osc133_command_around_position(&self, position: &Position) -> Option<(Position, Position)> {
         if !self.osc133_markers_seen {
             return None;
@@ -407,7 +495,6 @@ impl Grid {
         let last_line = (self.viewport.len() + self.lines_below.len()) as isize - 1;
         let clicked_line = position.line.get();
         let clicked_column = position.column.get();
-        let marker_position = Self::osc133_marker_position;
 
         let mut latest_output = None;
         let mut selection_start = None;
@@ -422,12 +509,12 @@ impl Grid {
                 match marker.kind {
                     Osc133MarkerKind::Output => {
                         if latest_output.is_none() {
-                            latest_output = Some(marker_position(line, marker.column));
+                            latest_output = Some((line, marker.column));
                         }
                     },
                     Osc133MarkerKind::Input => {
                         latest_output?;
-                        selection_start = Some(marker_position(line, marker.column));
+                        selection_start = Some((line, marker.column));
                         break 'backward;
                     },
                     Osc133MarkerKind::Prompt | Osc133MarkerKind::End => {
@@ -448,17 +535,16 @@ impl Grid {
                 if line == clicked_line && marker.column <= clicked_column {
                     continue;
                 }
-                selection_end = Some(marker_position(line, marker.column));
+                selection_end = Some((line, marker.column));
                 break 'forward;
             }
         }
         let selection_end = selection_end?;
 
-        Some((selection_start, selection_end))
-    }
-
-    fn osc133_marker_position(line: isize, column: usize) -> Position {
-        Position::new(line as i32, column.min(u16::MAX as usize) as u16)
+        Some((
+            self.display_position(selection_start),
+            self.display_position(selection_end),
+        ))
     }
 
     /// How many display rows up the previous prompt is, or `None` when there is none above.
@@ -471,30 +557,28 @@ impl Grid {
             return None;
         }
         let first_line = -(self.lines_above.len() as isize);
-        let mut input_candidate: Option<usize> = None;
-        let mut display_delta = 0;
+        let mut input_candidate = None;
+        let delta_to =
+            |marker: StoredPosition| self.display_position(marker).line.get().unsigned_abs();
         for line in (first_line..0).rev() {
             let Some(row) = self.row_at(line) else {
                 continue;
             };
-            display_delta += calculate_row_display_height(row.width(), self.width);
             for marker in row.osc133_markers.iter().rev() {
                 match marker.kind {
-                    Osc133MarkerKind::Prompt => return Some(display_delta),
+                    Osc133MarkerKind::Prompt => return Some(delta_to((line, marker.column))),
                     Osc133MarkerKind::Input => {
-                        if input_candidate.is_none() {
-                            input_candidate = Some(display_delta);
-                        }
+                        input_candidate.get_or_insert((line, marker.column));
                     },
                     Osc133MarkerKind::Output | Osc133MarkerKind::End => {
                         if let Some(candidate) = input_candidate {
-                            return Some(candidate);
+                            return Some(delta_to(candidate));
                         }
                     },
                 }
             }
         }
-        input_candidate
+        input_candidate.map(delta_to)
     }
 
     /// How many rows down the next prompt is, capped at what `lines_below` can still scroll, and
@@ -511,9 +595,13 @@ impl Grid {
             for marker in row.osc133_markers.iter() {
                 match marker.kind {
                     Osc133MarkerKind::Prompt | Osc133MarkerKind::Input => {
-                        let reachable_delta = (line as usize).min(self.lines_below.len());
+                        let position = self.display_position((line, marker.column));
+                        let line = position.line.get().unsigned_abs();
+                        let heights = self.lines_below.iter();
+                        let rows_below = heights.map(|row| row.display_height(self.width)).sum();
+                        let reachable_delta = line.min(rows_below);
                         return (reachable_delta > 0)
-                            .then_some((reachable_delta, line as usize - reachable_delta));
+                            .then_some((reachable_delta, line - reachable_delta));
                     },
                     Osc133MarkerKind::Output | Osc133MarkerKind::End => {},
                 }
@@ -539,7 +627,7 @@ impl Grid {
     /// The command at the first of `rows`, or failing that the first command whose output starts
     /// in them. They are the viewport rows a client sees.
     fn osc133_command_in_rows(&self, rows: Range<usize>) -> Option<(Position, Position)> {
-        let top = Self::osc133_marker_position(rows.start as isize, 0);
+        let top = Position::new(rows.start as i32, 0);
         if let Some(command) = self.osc133_command_around_position(&top) {
             return Some(command);
         }
@@ -551,7 +639,7 @@ impl Grid {
                 if marker.kind != Osc133MarkerKind::Output {
                     continue;
                 }
-                let anchor = Self::osc133_marker_position(line, marker.column);
+                let anchor = self.display_position((line, marker.column));
                 if let Some(command) = self.osc133_command_around_position(&anchor) {
                     return Some(command);
                 }
@@ -576,8 +664,8 @@ impl Grid {
         true
     }
 
-    fn command_output_text(&self, start: Position, end: Position) -> Option<String> {
-        let output = self.text_in_range(start, end)?;
+    fn command_output_text(&self, start: StoredPosition, end: StoredPosition) -> Option<String> {
+        let output = self.text_between(start, end)?;
         let output = output
             .strip_prefix('\n')
             .map(String::from)
@@ -596,18 +684,19 @@ impl Grid {
         }
         let first_line = -(self.lines_above.len() as isize);
         let last_line = (self.viewport.len() + self.lines_below.len()) as isize - 1;
-        let mut command_boundary: Option<Position> = None;
+        let mut command_boundary: Option<StoredPosition> = None;
         for line in (first_line..=last_line).rev() {
             let Some(row) = self.row_at(line) else {
                 continue;
             };
             for marker in row.osc133_markers.iter().rev() {
-                let marker_position = Self::osc133_marker_position(line, marker.column);
+                let marker_position = (line, marker.column);
                 if marker.kind == Osc133MarkerKind::Output
                     && let Some(output_end) = command_boundary
                     && let Some(output) = self.command_output_text(marker_position, output_end)
                 {
-                    return Some((output, marker_position, output_end));
+                    let start = self.display_position(marker_position);
+                    return Some((output, start, self.display_position(output_end)));
                 }
                 command_boundary = Some(marker_position);
             }

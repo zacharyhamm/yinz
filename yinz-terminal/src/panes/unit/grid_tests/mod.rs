@@ -1354,6 +1354,7 @@ mod sixel_and_ui;
 mod synchronized_output;
 mod vttest;
 mod wide_chars;
+mod wrapped_scrollback;
 
 #[test]
 fn search_retries_overlapping_prefixes_in_rows_and_wrapped_tails() {
