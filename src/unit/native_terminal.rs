@@ -9,8 +9,11 @@ use std::{
 };
 use yinz_native_terminal::emulation::terminal::TerminalState;
 use yinz_types::structured_render::{decode, FrameHeader, GeometryRecord};
+#[path = "missed_server.rs"]
+mod missed_server;
 #[path = "real_fixture.rs"]
 mod real_fixture;
+use missed_server::{missed_server, with_every_server_responding};
 
 const CONTENT: &str = "native-frame-marker";
 
@@ -225,45 +228,6 @@ fn try_while_running<T>(
 
 fn wait_deadline() -> Instant {
     Instant::now() + yinz_test_support::default_timeout()
-}
-
-/// How a client refuses to attach when a running server misses the product's 500 ms liveness
-/// deadline, as any server can on a stalled host.
-const MISSED_SERVER: [&str; 4] = [
-    // A named local session, then one behind `--remote`.
-    "is not responding yet",
-    "is unresponsive; refusing to replace it",
-    // Discovery ranks and chooses among the sessions that responded.
-    "No local session at index",
-    "Choose a session on loopback",
-];
-
-fn missed_server(stderr: &str) -> bool {
-    MISSED_SERVER.iter().any(|refusal| stderr.contains(refusal))
-}
-
-/// Repeat a client command until its own discovery heard from every server it needs.
-///
-/// Waiting for the servers beforehand cannot rule out a stall during the command. `attempt`
-/// returns `Err` only with evidence that this command missed a server. Assert its result on the
-/// value returned here, so that a wrong answer from a complete discovery still fails at once.
-/// Each missed server has already cost the command its liveness deadline, which paces the loop.
-fn with_every_server_responding<T>(
-    deadline: Instant,
-    mut attempt: impl FnMut() -> Result<T, String>,
-) -> T {
-    loop {
-        match attempt() {
-            Ok(value) => return value,
-            Err(missed) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for every server to respond: {missed}"
-                );
-                eprintln!("a server missed its liveness deadline, trying again: {missed}");
-            },
-        }
-    }
 }
 
 /// Start a headless client and return once it records its first frame to `capture`. A client

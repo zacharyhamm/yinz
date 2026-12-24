@@ -34,6 +34,8 @@ mod session_update_real;
 #[path = "stub_ssh_host.rs"]
 mod stub_ssh_host;
 
+#[path = "missed_server.rs"]
+mod missed_server;
 #[path = "real_fixture.rs"]
 mod real_fixture;
 

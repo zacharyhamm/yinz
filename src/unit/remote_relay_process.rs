@@ -1,4 +1,5 @@
 //! `yinz remote-relay` with the real binary, a real session and a real QUIC client.
+use super::missed_server::{missed_server, with_every_server_responding};
 use super::stub_ssh_host::processes;
 use super::*;
 use nix::sys::signal::{kill, killpg, Signal};
@@ -46,11 +47,23 @@ pub(super) fn relays(fingerprint: &str) -> Vec<Pid> {
     processes(|arg| arg == fingerprint)
 }
 
-/// Runs a relay command as a client that keeps the relay, until the command ends.
-fn kept(mut command: Command) -> std::process::Output {
-    let mut launcher = command.stdin(Stdio::piped()).spawn().unwrap();
-    launcher.stdin.take().unwrap().write_all(b"keep\n").unwrap();
-    launcher.wait_with_output().unwrap()
+/// Runs a relay command for a running session as a client that keeps the relay, until the command
+/// ends. A command that the session did not answer in time leaves no relay, and is run again.
+fn kept(command: impl Fn() -> Command) -> std::process::Output {
+    with_every_server_responding(Instant::now() + default_timeout(), || {
+        let mut launcher = command().stdin(Stdio::piped()).spawn().unwrap();
+        launcher.stdin.take().unwrap().write_all(b"keep\n").unwrap();
+        answered(launcher.wait_with_output().unwrap())
+    })
+}
+
+/// The output of a relay command, or its refusal if the session did not answer it in time.
+fn answered(output: std::process::Output) -> Result<std::process::Output, String> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && missed_server(&stderr) {
+        return Err(stderr.into_owned());
+    }
+    Ok(output)
 }
 
 pub(super) fn wait_for(what: &str, condition: impl Fn() -> bool + Sync) {
@@ -114,9 +127,11 @@ fn the_relay_outlives_its_launcher_and_leaves_nothing_behind() {
         .unwrap();
     let group_id = Pid::from_raw(group.id() as i32);
     // Returns only when nothing holds the pipes, which is also what sshd waits for.
-    let mut command = session.remote_relay(&fingerprint, NAME);
-    command.process_group(group_id.as_raw());
-    let output = kept(command);
+    let output = kept(|| {
+        let mut command = session.remote_relay(&fingerprint, NAME);
+        command.process_group(group_id.as_raw());
+        command
+    });
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let line = String::from_utf8(output.stdout).unwrap();
@@ -207,43 +222,51 @@ fn a_client_that_goes_away_without_keeping_the_relay_ends_it() {
     let session = Session::new();
     session.success(&["attach", "--create-background", NAME]);
     session.wait_for_panes(false);
-    let ended = |fingerprint: &str, launcher: &mut std::process::Child, started: Instant| {
-        assert_eq!(launcher.wait().unwrap().code(), Some(1));
+    let deadline = Instant::now() + default_timeout();
+    let ended = |fingerprint: &str, launcher: std::process::Child, started: Instant| {
+        let output = answered(launcher.wait_with_output().unwrap())?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert_eq!(relays(fingerprint), []);
         let took = started.elapsed();
         assert!(took < Duration::from_secs(20), "{took:?}");
+        Ok(())
     };
 
     // Its input ends after it has read the endpoint.
-    let (fingerprint, started) = (new_fingerprint(), Instant::now());
-    let mut launcher = session
-        .remote_relay(&fingerprint, NAME)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(launcher.stdout.as_mut().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    serde_json::from_str::<RelayEndpoint>(&line).unwrap();
-    assert_eq!(relays(&fingerprint).len(), 2, "the launcher and the relay");
-    drop(launcher.stdin.take());
-    ended(&fingerprint, &mut launcher, started);
+    with_every_server_responding(deadline, || {
+        let (fingerprint, started) = (new_fingerprint(), Instant::now());
+        let mut launcher = session
+            .remote_relay(&fingerprint, NAME)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(launcher.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let running = relays(&fingerprint).len();
+        drop(launcher.stdin.take());
+        ended(&fingerprint, launcher, started)?;
+        serde_json::from_str::<RelayEndpoint>(&line).unwrap();
+        assert_eq!(running, 2, "the launcher and the relay");
+        Ok(())
+    });
 
     // Its input stays open, but nobody can read the endpoint.
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    let (fingerprint, started) = (new_fingerprint(), Instant::now());
-    let mut launcher = session
-        .remote_relay(&fingerprint, NAME)
-        .stdin(Stdio::piped())
-        .stdout(writer)
-        .spawn()
-        .unwrap();
-    // Taken, because `wait` would close it.
-    let input = launcher.stdin.take();
-    ended(&fingerprint, &mut launcher, started);
-    drop(input);
+    with_every_server_responding(deadline, || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let (fingerprint, started) = (new_fingerprint(), Instant::now());
+        let mut launcher = session
+            .remote_relay(&fingerprint, NAME)
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .spawn()
+            .unwrap();
+        // Taken, because waiting would close it.
+        let _input = launcher.stdin.take();
+        ended(&fingerprint, launcher, started)
+    });
     assert!(session.list_panes().is_some(), "the session is gone");
 }
 
@@ -262,7 +285,7 @@ impl Tunnel {
     fn start(session: &Session) -> Self {
         let identity = Identity::generate().unwrap();
         let fingerprint = identity.fingerprint().to_string();
-        let output = kept(session.remote_relay(&fingerprint, NAME));
+        let output = kept(|| session.remote_relay(&fingerprint, NAME));
         assert!(output.status.success(), "{output:?}");
         let endpoint: RelayEndpoint = serde_json::from_slice(&output.stdout).unwrap();
 
