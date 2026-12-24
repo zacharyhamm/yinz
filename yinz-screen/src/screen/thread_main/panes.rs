@@ -1047,7 +1047,12 @@ pub(super) fn toggle_focused_pane_embed_or_floating(
     mut completion_tx: Option<NotificationEnd>,
 ) -> Result<()> {
     let Some(client_id) = screen.client_to_act_for(client_id) else {
-        log::error!("No client ids in screen found");
+        let refusal = "Cannot float or embed the focused pane: no client is attached to this session. Target a pane explicitly with --pane-id.";
+        log::error!("{refusal}");
+        if let Some(completion) = completion_tx.as_mut() {
+            completion.set_error_message(refusal.to_owned());
+            completion.set_exit_status(1);
+        }
         return Ok(());
     };
     let tab = match screen.get_active_tab_mut(client_id) {

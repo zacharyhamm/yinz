@@ -11,6 +11,7 @@ use yinz_bus::{
     pty::PtyInstruction,
     screen::{Migrating, ScreenInstruction},
 };
+use yinz_ipc::ipc::ServerToClientMsg;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     data::{HeldTerminal, WarpedPane, WarpedTab},
@@ -918,8 +919,22 @@ impl Screen {
                         // supervisors retain the original logical session.
                         // Relabeling or enumerating detached panes here would
                         // alter ownership outside this migration snapshot.
-                        self.rename_session_with_pty_relabel(name.clone(), client, false)
+                        let refusal = self
+                            .rename_session_with_pty_relabel(name.clone(), false)
                             .context("rename migration session endpoint")?;
+                        if let Some(refusal) = refusal {
+                            if let Some(os_input) = &self.core.bus.os_input {
+                                os_input
+                                    .send_to_client(
+                                        client,
+                                        ServerToClientMsg::LogError {
+                                            lines: vec![refusal.clone()],
+                                        },
+                                    )
+                                    .non_fatal();
+                            }
+                            return Err(anyhow!(refusal));
+                        }
                     }
                     anyhow::ensure!(
                         self.core.session_name == name,

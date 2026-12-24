@@ -19001,7 +19001,9 @@ fn web_agents_snapshot_excludes_the_serving_sessions_former_self_after_rename() 
     );
     let _listener = ownership.bind().unwrap();
     screen.core.bus.senders.session_ownership = Some(std::sync::Arc::downgrade(&ownership));
-    screen.rename_session(renamed.clone(), CLIENT).unwrap();
+    screen
+        .rename_session(renamed.clone(), CLIENT, None)
+        .unwrap();
     assert_eq!(screen.core.session_name, renamed);
     assert!(screen.core.peer_sessions_cache.contains_key(&old));
 

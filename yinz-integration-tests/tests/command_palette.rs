@@ -1794,6 +1794,10 @@ fn command_palette_rejected_float_reports_failure_and_keeps_the_pane_tiled() {
         }),
         0
     );
+    let (status, message) =
+        yinz.run_cli_action_reporting(CliAction::TogglePaneEmbedOrFloating { pane_id: None });
+    assert_ne!(status, 0, "{message}");
+    assert!(message.contains("last tiled pane"), "{message}");
     yinz.quit();
 }
 

@@ -21,20 +21,35 @@ use yinz_types::pane_size::Size;
 use yinz_types::style::ThemeHue;
 
 impl Screen {
-    /// Renames the session, refusing a name another live or resurrectable session holds, and
-    /// tells every client the new name.
-    pub(super) fn rename_session(&mut self, name: SessionName, client_id: ClientId) -> Result<()> {
-        self.rename_session_with_pty_relabel(name, client_id, true)
-    }
-
-    pub(super) fn rename_session_with_pty_relabel(
+    /// Renames the session and tells every client the new name. A name another live or
+    /// resurrectable session holds is refused, and so is a rename while the session cannot be
+    /// saved. The refusal is reported on `completion` and shown to `client_id` if it is attached.
+    pub(super) fn rename_session(
         &mut self,
         name: SessionName,
         client_id: ClientId,
-        relabel_supervisors: bool,
+        mut completion: Option<NotificationEnd>,
     ) -> Result<()> {
+        if let Some(refusal) = self.rename_session_with_pty_relabel(name, true)? {
+            if let Some(completion) = completion.as_mut() {
+                completion.set_error_message(refusal.clone());
+                completion.set_exit_status(1);
+            }
+            if self.core.active_tab_ids.contains_key(&client_id) {
+                self.notify_of_refusal(&refusal);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns why the rename was refused, if it was. The session then keeps its name.
+    pub(super) fn rename_session_with_pty_relabel(
+        &mut self,
+        name: SessionName,
+        relabel_supervisors: bool,
+    ) -> Result<Option<String>> {
         if name == self.core.session_name {
-            return Ok(());
+            return Ok(None);
         }
         let context = self.core.bus.senders.context()?.clone();
         let sockets = context.paths.socket_dir();
@@ -117,20 +132,9 @@ impl Screen {
                 if epoch.is_some_and(|epoch| !epoch.live()) {
                     self.revoke_provisional_epoch();
                 }
-                if let Some(os_input) = &self.core.bus.os_input {
-                    os_input
-                        .send_to_client(
-                            client_id,
-                            ServerToClientMsg::LogError {
-                                lines: vec![format!("Failed to rename session: {error:#}")],
-                            },
-                        )
-                        .non_fatal();
-                }
-                Err::<(), _>(error)
-                    .context("Failed to rename session")
-                    .non_fatal();
-                return Ok(());
+                let refusal = format!("Failed to rename session: {error:#}");
+                log::error!("{refusal}");
+                return Ok(Some(refusal));
             }
 
             // update state
@@ -160,7 +164,7 @@ impl Screen {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Saves the layout the session ends with, so that restoring it brings back what was open

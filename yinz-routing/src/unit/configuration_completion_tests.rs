@@ -137,3 +137,54 @@ fn cli_saves_wait_for_the_disk_and_never_report_an_unconfirmed_save() {
         .contains("not confirmed in time"));
     drop(completion);
 }
+
+/// A rename that waits for a checkpoint fails after three seconds. Giving up on it after one
+/// used to read as renamed.
+#[test]
+fn a_cli_rename_waits_for_its_outcome_past_the_action_timeout() {
+    let (screen_tx, screen_rx) = unbounded();
+    let (result_tx, result_rx) = unbounded();
+    let route = std::thread::spawn(move || {
+        let result = route_action(
+            Action::RenameSession {
+                name: "renamed".into(),
+            },
+            ClientId::new(1),
+            Some(ClientId::new(2)),
+            None,
+            ThreadSenders {
+                to_screen: Some(SenderWithContext::new(screen_tx)),
+                ..Default::default()
+            }
+            .or_sink(),
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+        .1
+        .unwrap();
+        result_tx.send(result).unwrap();
+    });
+    let ScreenInstruction::RenameSession(_, _, Some(mut completion)) =
+        screen_rx.recv_timeout(Duration::from_secs(10)).unwrap().0
+    else {
+        panic!("expected a rename with a completion");
+    };
+    assert!(matches!(
+        result_rx.recv_timeout(ACTION_COMPLETION_TIMEOUT + Duration::from_millis(500)),
+        Err(RecvTimeoutError::Timeout)
+    ));
+    completion.set_exit_status(1);
+    completion.set_error_message("the session is still being saved".into());
+    drop(completion);
+    let result = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(result.exit_status, Some(1));
+    assert_eq!(
+        result.error_message.as_deref(),
+        Some("the session is still being saved")
+    );
+    route.join().unwrap();
+}

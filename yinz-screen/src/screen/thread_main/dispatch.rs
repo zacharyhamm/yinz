@@ -2003,8 +2003,8 @@ pub(super) fn dispatch(
         ScreenInstruction::AnimationTick => {
             screen.on_animation_tick(Instant::now())?;
         },
-        ScreenInstruction::RenameSession(name, client_id, _completion_tx) => {
-            screen.rename_session(name, client_id)?;
+        ScreenInstruction::RenameSession(name, client_id, completion) => {
+            screen.rename_session(name, client_id, completion)?;
         },
         ScreenInstruction::UpdateKeybinds(client_id, keybinds) => {
             screen.update_keybinds(client_id, keybinds).non_fatal();

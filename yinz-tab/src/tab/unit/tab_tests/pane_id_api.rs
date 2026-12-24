@@ -1350,6 +1350,19 @@ fn float_embed_rejects_last_tiled_missing_and_no_room_targets() {
         .to_string()
         .contains("last tiled pane"));
     assert!(!tab.pane_id_is_floating(&pane));
+    // The focused pane is refused the same way, and stays fullscreen.
+    tab.toggle_no_ui_fullscreen_by_pane_id(pane);
+    assert!(tab.tiled_panes.fullscreen_is_active());
+    assert!(tab
+        .toggle_pane_embed_or_floating(ClientId::new(1))
+        .unwrap_err()
+        .to_string()
+        .contains("last tiled pane"));
+    assert!(tab.tiled_panes.panes_contain(&pane));
+    assert!(!tab.floating_panes.panes_are_shown());
+    assert!(tab.tiled_panes.fullscreen_is_active());
+    tab.toggle_no_ui_fullscreen_by_pane_id(pane);
+    assert!(!tab.tiled_panes.fullscreen_is_active());
     assert!(tab
         .toggle_pane_embed_or_floating_for_pane_id(other, None)
         .is_err());

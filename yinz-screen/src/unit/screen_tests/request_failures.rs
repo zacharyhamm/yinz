@@ -5,6 +5,7 @@ use super::*;
 use crate::screen::thread_main::{process_instruction, EventLoopState};
 use crate::PluginId;
 use yinz_bus::route::{ActionCompletionResult, NotificationEnd};
+use yinz_types::internal_ids::SessionName;
 
 const FIRST: TabId = TabId::new(0);
 const SECOND: TabId = TabId::new(1);
@@ -282,4 +283,79 @@ fn the_screen_thread_survives_keys_typed_before_its_first_tab() {
             "{label}: {result:?}"
         );
     }
+}
+
+/// A rename that is refused used to be logged only, so its requester took the new name as in use.
+/// `requests` holds each requester, and how many notifications are up after its request.
+fn assert_rename_refused(
+    harness: &mut Harness,
+    name: &SessionName,
+    reason: &str,
+    requests: &[(ClientId, usize)],
+) {
+    let before = harness.screen.core.session_name.clone();
+    for &(requester, notifications) in requests {
+        let result = request(harness, |completion| {
+            ScreenInstruction::RenameSession(name.clone(), requester, completion)
+        });
+        assert_eq!(result.exit_status, Some(1), "{requester}: {result:?}");
+        let error = result.error_message.unwrap();
+        assert!(
+            error.starts_with("Failed to rename session: ") && error.contains(reason),
+            "{requester}: {error}"
+        );
+        assert_eq!(harness.screen.core.session_name, before);
+        let shown: Vec<_> = harness
+            .screen
+            .notices
+            .notifications
+            .iter()
+            .map(|notification| notification.text.as_str())
+            .collect();
+        assert_eq!(shown, vec![error.as_str(); notifications], "{requester}");
+    }
+}
+
+#[test]
+fn a_rename_to_a_name_in_use_is_reported_and_shown() {
+    let mut harness = Harness::new();
+    let taken = SessionName::new("taken");
+    harness.screen.core.peer_sessions_cache.insert(
+        taken.clone(),
+        yinz_types::data::SessionInfo::new(taken.clone()),
+    );
+    // A client that is not in the session, such as `yinz action`, has only the completion. A
+    // second try by an attached one, which is notified, does not stack another notification.
+    assert_rename_refused(
+        &mut harness,
+        &taken,
+        "already exists",
+        &[(UNREGISTERED, 0), (CLIENT, 1), (CLIENT, 1)],
+    );
+}
+
+#[test]
+fn a_rename_during_a_stuck_checkpoint_is_reported_and_shown() {
+    let mut harness = Harness::new();
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
+        root.path().to_owned(),
+    ));
+    harness.screen.core.bus.senders.session_checkpoint = checkpoint.clone();
+    let name = harness.screen.core.session_name.clone();
+    let directory = root.path().join(&name);
+    std::fs::create_dir_all(&directory).unwrap();
+    let lock = std::fs::File::create(directory.join(".checkpoint.lock")).unwrap();
+    lock.lock().unwrap();
+    let write = std::thread::spawn({
+        let checkpoint = checkpoint.clone();
+        move || checkpoint.write(name, Default::default(), &Default::default())
+    });
+    while !checkpoint.progress().contains("Some") {
+        std::thread::yield_now();
+    }
+    let target: SessionName = format!("rename-stuck-{}", uuid::Uuid::new_v4()).into();
+    assert_rename_refused(&mut harness, &target, "try again later", &[(CLIENT, 1)]);
+    drop(lock);
+    write.join().unwrap().unwrap();
 }

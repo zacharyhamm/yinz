@@ -3481,14 +3481,20 @@ impl Screen {
             .context("failed to show a refusal")
             .non_fatal();
         // Without a title to draw it on, such as in no-UI fullscreen or for a pane in another
-        // tab, a key would seem to do nothing. Trying again while the notification is up does not
-        // stack another.
+        // tab, a key would seem to do nothing.
+        if !drawn {
+            self.notify_of_refusal(refusal);
+        }
+    }
+
+    /// Trying again while the notification is up does not stack another.
+    pub(super) fn notify_of_refusal(&mut self, refusal: &str) {
         let notified = self
             .notices
             .notifications
             .iter()
             .any(|notification| notification.text == refusal && !notification.is_dismissing());
-        if !drawn && !notified {
+        if !notified {
             self.receive_toast(refusal.to_owned(), None, None, None, None)
                 .context("failed to notify of a refusal")
                 .non_fatal();

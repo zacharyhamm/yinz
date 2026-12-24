@@ -61,6 +61,32 @@ fn a_kill_session_after_rename_sweeps_the_new_name() {
 }
 
 #[test]
+fn a_rename_to_a_name_in_use_fails_and_tells_the_attached_client() {
+    let mut yinz = start_yinz();
+    let _pane = claim_first_terminal_and_wait_for_prompt(&yinz);
+    let taken = format!("{}-taken", yinz.session_name());
+    let socket = yinz_integration_tests::test_env::paths()
+        .socket_dir()
+        .join(&taken);
+    let _other = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+    let (code, output) =
+        yinz.run_actions_reporting(vec![yinz_types::input::actions::Action::RenameSession {
+            name: taken.into(),
+        }]);
+
+    assert_ne!(code, 0, "{output}");
+    assert!(output.contains("Failed to rename session"), "{output}");
+    yinz.wait_until("the refusal is shown", |screen| {
+        screen.contains("Failed to rename session")
+    });
+    std::fs::remove_file(&socket).unwrap();
+    let name = yinz.session_name().to_owned();
+    yinz.quit();
+    assert_eq!(yinz.orphan_sweeps(), vec![name]);
+}
+
+#[test]
 fn acknowledged_kill_replies_after_the_orphan_sweep() {
     let mut yinz = start_yinz();
     let _pane = claim_first_terminal_and_wait_for_prompt(&yinz);

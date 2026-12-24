@@ -1734,16 +1734,12 @@ impl Tab {
                 self.hide_floating_panes();
             }
         } else if let Some(focused_pane_id) = self.tiled_panes.focused_pane_id(client_id) {
-            let is_last_tiled_pane = self.is_last_tiled_pane(&focused_pane_id);
-            if !is_last_tiled_pane {
-                self.check_room_to_float(focused_pane_id)?;
+            if self.is_last_tiled_pane(&focused_pane_id) {
+                return Err(anyhow!("cannot float the last tiled pane"));
             }
+            self.check_room_to_float(focused_pane_id)?;
             if self.tiled_panes.fullscreen_is_active() {
                 self.tiled_panes.unset_fullscreen();
-            }
-            if is_last_tiled_pane {
-                // don't close the only pane on screen...
-                return Ok(());
             }
             if let Some(embedded_pane_to_float) = self.extract_pane(focused_pane_id, true) {
                 self.show_floating_panes();

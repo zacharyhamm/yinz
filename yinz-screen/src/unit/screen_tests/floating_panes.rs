@@ -404,6 +404,66 @@ fn a_focused_pane_without_room_to_float_stays_and_the_refusal_is_reported() {
     }
 }
 
+/// The refusal used to read as success, and the key seemed to do nothing.
+#[test]
+fn floating_the_focused_last_tiled_pane_is_refused_and_reported() {
+    const ONLY_PANE: PaneId = PaneId::Terminal(TerminalId::new(1));
+    for requester in [SHORT_TAB_CLIENT, ClientId::new(10)] {
+        let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+        let (to_jobs, jobs) = channels::unbounded();
+        screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(to_jobs));
+        new_tab(&mut screen, 1, SHORT_TAB);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        assert!(crate::screen::thread_main::process_instruction(
+            &mut screen,
+            &mut Default::default(),
+            ScreenInstruction::TogglePaneEmbedOrFloating {
+                target: PaneTarget::Focused(requester),
+                completion: Some(crate::route::NotificationEnd::new(tx)),
+            },
+        )
+        .unwrap()
+        .is_continue());
+
+        let answer = rx.try_recv().unwrap();
+        assert_eq!(answer.exit_status, Some(1), "{requester}");
+        assert_eq!(
+            answer.error_message.as_deref(),
+            Some("cannot float the last tiled pane"),
+            "{requester}"
+        );
+        assert!(!screen.core.tabs[&SHORT_TAB].pane_id_is_floating(&ONLY_PANE));
+        assert!(
+            drain_background_jobs(&jobs).iter().any(|job| matches!(
+                job,
+                BackgroundJob::DisplayPaneError(None, panes, message)
+                    if panes == &[ONLY_PANE] && message == "cannot float the last tiled pane"
+            )),
+            "{requester}: the refusal is drawn on the pane"
+        );
+    }
+}
+
+/// Only an attached client has a focused pane.
+#[test]
+fn floating_the_focused_pane_of_a_detached_session_is_reported() {
+    let mut short = ShortTab::new();
+    short.screen.remove_client(SHORT_TAB_CLIENT).unwrap();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    short.dispatch(ScreenInstruction::TogglePaneEmbedOrFloating {
+        target: PaneTarget::Focused(ClientId::new(10)),
+        completion: Some(crate::route::NotificationEnd::new(tx)),
+    });
+
+    let answer = rx.try_recv().unwrap();
+    assert_eq!(answer.exit_status, Some(1));
+    assert!(answer
+        .error_message
+        .is_some_and(|message| message.contains("no client is attached")));
+    let tab = &short.screen.core.tabs[&SHORT_TAB];
+    assert!(!tab.pane_id_is_floating(&FOCUSED_PANE));
+}
+
 #[test]
 fn selected_panes_without_room_to_float_are_not_reported_as_ejected() {
     let mut short = ShortTab::new();

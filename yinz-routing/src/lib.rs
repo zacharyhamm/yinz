@@ -190,6 +190,11 @@ pub fn route_action_with_key_origin(
     ) {
         wait_forever = cli_client_id.is_some();
     }
+    // A rename waits for a checkpoint that is being written, for longer than the ordinary timeout.
+    // Giving up before it fails would report the new name as taken into use.
+    if matches!(action, Action::RenameSession { .. }) {
+        wait_forever = cli_client_id.is_some();
+    }
     // A CLI save reports whether it was saved. A key binding has nobody to tell, and must not
     // hold its client's input for the disk.
     let reports_save = matches!(action, Action::SaveSession) && cli_client_id.is_some();

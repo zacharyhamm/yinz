@@ -1444,6 +1444,21 @@ fn a_reconciled_client_lands_in_a_tab_that_knows_it_is_visible() {
     );
 }
 
+/// Asks `screen` for the rename and returns the error its requester is answered with.
+fn rename_session(
+    screen: &mut Screen,
+    name: &yinz_types::internal_ids::SessionName,
+    client: ClientId,
+) -> Option<String> {
+    let (completion, answered) = super::paneless_plugins::completion();
+    screen
+        .rename_session(name.clone(), client, Some(completion))
+        .unwrap();
+    let result = super::paneless_plugins::answer(answered);
+    assert_eq!(result.exit_status, result.error_message.as_ref().map(|_| 1));
+    result.error_message
+}
+
 #[test]
 fn rename_session_rejects_unlisted_socket_cache_and_lookup_errors_without_mutation() {
     use std::os::unix::net::UnixListener;
@@ -1475,19 +1490,19 @@ fn rename_session_rejects_unlisted_socket_cache_and_lookup_errors_without_mutati
     let destination_claim = yinz_ipc::session_ownership::SessionOwnership::acquire(&target_socket)
         .unwrap()
         .unwrap();
-    screen.rename_session(target.clone(), client).unwrap();
+    assert!(rename_session(&mut screen, &target, client).is_some());
     assert_eq!(screen.core.session_name, old);
     assert!(!target_socket.exists());
     drop(destination_claim);
     let _target = UnixListener::bind(&target_socket).unwrap();
-    screen.rename_session(target.clone(), client).unwrap();
+    assert!(rename_session(&mut screen, &target, client).is_some());
     assert_eq!(screen.core.session_name, old);
     assert!(target_socket.exists());
     std::fs::remove_file(&target_socket).unwrap();
     std::fs::create_dir_all(&target_cache).unwrap();
     std::fs::write(target_cache.join("sentinel"), "target").unwrap();
     drop(UnixListener::bind(&target_socket).unwrap());
-    screen.rename_session(target.clone(), client).unwrap();
+    assert!(rename_session(&mut screen, &target, client).is_some());
     assert_eq!(screen.core.session_name, old);
     assert!(yinz_ipc::consts::ipc_connect(&old_socket).is_ok());
     assert_eq!(
@@ -1497,13 +1512,13 @@ fn rename_session_rejects_unlisted_socket_cache_and_lookup_errors_without_mutati
     std::fs::remove_dir_all(&target_cache).unwrap();
     // A self-referential link produces ELOOP instead of an absent path.
     std::os::unix::fs::symlink(&target_socket, &target_socket).unwrap();
-    screen.rename_session(target.clone(), client).unwrap();
+    assert!(rename_session(&mut screen, &target, client).is_some());
     assert_eq!(screen.core.session_name, old);
     std::fs::remove_file(&target_socket).unwrap();
     std::os::unix::fs::symlink(&target_cache, &target_cache).unwrap();
-    screen.rename_session(target.clone(), client).unwrap();
+    assert!(rename_session(&mut screen, &target, client).is_some());
     assert_eq!(screen.core.session_name, old);
-    screen.rename_session(old.clone(), client).unwrap();
+    assert!(rename_session(&mut screen, &old, client).is_none());
     assert_eq!(
         std::fs::read_to_string(cache.join("sentinel")).unwrap(),
         "old"
@@ -1530,7 +1545,7 @@ fn rename_session_rejects_unlisted_socket_cache_and_lookup_errors_without_mutati
         .provisional_text(0..12, 3, &mut remaining)
         .is_some());
     // Fail after moving the checkpoint: the missing source socket forces rollback.
-    screen.rename_session(target, client).unwrap();
+    assert!(rename_session(&mut screen, &target, client).is_some());
     assert_eq!(screen.core.session_name, old);
     assert!(!epoch.live());
     assert!(screen.transfer.native_epoch.is_none());
@@ -1585,7 +1600,7 @@ fn rename_session_reclaims_stale_destination_despite_cached_live_entry() {
     std::fs::write(cache.join("sentinel"), "preserved").unwrap();
     drop(std::os::unix::net::UnixListener::bind(&target_socket).unwrap());
     // Without a claim, even a stale socket must be left alone.
-    screen.rename_session(target.clone(), client).unwrap();
+    assert!(rename_session(&mut screen, &target, client).is_some());
     assert_eq!(screen.core.session_name, old);
     assert!(target_socket.exists());
     screen.core.bus.senders.session_ownership = Some(std::sync::Arc::downgrade(&ownership));
@@ -1593,7 +1608,7 @@ fn rename_session_reclaims_stale_destination_despite_cached_live_entry() {
         target.clone(),
         yinz_types::data::SessionInfo::new(target.clone()),
     );
-    screen.rename_session(target.clone(), client).unwrap();
+    assert!(rename_session(&mut screen, &target, client).is_none());
     assert_eq!(screen.core.session_name, target);
     assert!(!old_socket.exists());
     assert!(yinz_ipc::consts::ipc_connect(&target_socket).is_ok());
