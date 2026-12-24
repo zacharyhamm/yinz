@@ -1675,6 +1675,9 @@ fn legacy_remote_bootstrap_signals_restore_the_terminal_and_clean_up_children() 
 case " $* " in
     *" -L "*) export {PHASE}=forward; exec "$YINZ_TEST_RECONNECT_EXE" --exact {TEST} --nocapture ;;
 esac
+# Ctrl-C also reaches this process. Here the client waits for it off the main thread, where the
+# signal handler runs, so it could see SSH end before the handler reports the interruption.
+trap '' INT
 printf '%s\n' "$$" > "$YINZ_TEST_RECONNECT_ROOT/bootstrap.pid"
 printf 'ready\n' > "$YINZ_TEST_RECONNECT_ROOT/ready"
 exec sleep 60
