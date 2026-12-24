@@ -205,21 +205,25 @@ fn serialize_tiled_pane(
         serialize_args(args, &mut tiled_pane_node_children);
         serialize_start_suspended(&command, &mut tiled_pane_node_children);
         serialize_plugin(plugin, plugin_config, &mut tiled_pane_node_children);
-        if layout.children.is_empty() && layout.external_children_index.is_some() {
-            tiled_pane_node_children
-                .nodes_mut()
-                .push(KdlNode::new("children"));
-        }
+        // The slot is a position among the panes, not one of them: `children` is written as an
+        // extra node before the pane at that position, or after the last pane.
+        let slot = layout
+            .external_children_index
+            .map(|index| index.min(layout.children.len()));
         for (i, pane) in layout.children.iter().enumerate() {
-            if Some(i) == layout.external_children_index {
+            if Some(i) == slot {
                 tiled_pane_node_children
                     .nodes_mut()
                     .push(KdlNode::new("children"));
-            } else {
-                let ignore_size = layout.children_are_stacked;
-                let child_pane_node = serialize_tiled_pane(pane, ignore_size, pane_contents);
-                tiled_pane_node_children.nodes_mut().push(child_pane_node);
             }
+            let ignore_size = layout.children_are_stacked;
+            let child_pane_node = serialize_tiled_pane(pane, ignore_size, pane_contents);
+            tiled_pane_node_children.nodes_mut().push(child_pane_node);
+        }
+        if Some(layout.children.len()) == slot {
+            tiled_pane_node_children
+                .nodes_mut()
+                .push(KdlNode::new("children"));
         }
         tiled_pane_node.set_children(tiled_pane_node_children);
     }

@@ -1765,3 +1765,111 @@ fn a_fixed_height_stack_keeps_its_height_when_serialized() {
         kdl.0
     );
 }
+
+/// Save the swap layouts of `layout` with a session and read the saved text back.
+fn save_and_reload(layout: &Layout) -> (String, Layout) {
+    let (saved, _) = serialize_session_layout(GlobalLayoutManifest {
+        default_layout: Box::new(Layout {
+            swap_tiled_layouts: layout.swap_tiled_layouts.clone(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let reloaded = yinz_config::kdl::layout::from_kdl(&saved, None, None, None)
+        .unwrap_or_else(|error| panic!("{saved}: {error}"));
+    (saved, reloaded)
+}
+
+fn swap_layout_with(panes: &str) -> Layout {
+    let raw = format!("layout {{ swap_tiled_layout name=\"main\" {{ tab {{ {panes} }}; }}; }}");
+    yinz_config::kdl::layout::from_kdl(&raw, None, None, None)
+        .unwrap_or_else(|error| panic!("{raw}: {error}"))
+}
+
+#[test]
+fn swap_layouts_keep_the_children_slot_and_every_sibling_pane() {
+    for panes in [
+        r#"pane split_direction="vertical" { pane size="60%"; children; };"#,
+        r#"pane split_direction="vertical" { children; pane size="30%" name="side"; };"#,
+        r#"pane { pane name="a"; pane name="b"; children; pane name="c"; };"#,
+        r#"pane { children; };"#,
+        r#"pane size=1 borderless=true; pane split_direction="vertical" { pane; pane size="40%" { pane name="top"; children; }; };"#,
+        r#"pane stacked=true { pane name="first"; children; };"#,
+        r#"pane stacked=true { children; };"#,
+        r#"pane { pane { children; }; pane { pane; children; pane; }; };"#,
+    ] {
+        let layout = swap_layout_with(panes);
+        let (saved, reloaded) = save_and_reload(&layout);
+        assert_eq!(
+            layout.swap_tiled_layouts, reloaded.swap_tiled_layouts,
+            "{panes} was saved as\n{saved}"
+        );
+        // A resurrected session saves again.
+        assert_eq!(save_and_reload(&reloaded).0, saved);
+    }
+}
+
+#[test]
+fn a_saved_children_slot_stands_between_its_sibling_panes() {
+    let layout = swap_layout_with(
+        r#"pane split_direction="vertical" { pane size="60%" name="main"; children; pane command="htop"; };"#,
+    );
+    let (saved, _) = save_and_reload(&layout);
+    expect![[r#"
+        layout {
+            swap_tiled_layout name="main" {
+                tab {
+                    pane split_direction="vertical" {
+                        pane name="main" size="60%"
+                        children
+                        pane command="htop" {
+                            start_suspended true
+                        }
+                    }
+                }
+            }
+        }
+    "#]]
+    .assert_eq(&saved);
+}
+
+/// Any arrangement of nested splits, panes and one slot survives a save.
+#[hegel::test]
+fn generated_swap_layouts_survive_a_save(tc: hegel::TestCase) {
+    use hegel::generators;
+
+    fn block(tc: &hegel::TestCase, depth: usize, panes: &mut usize) -> String {
+        let siblings = tc.draw(generators::integers::<usize>().max_value(3));
+        let slot = tc.draw(generators::integers::<usize>().max_value(siblings + 1));
+        let mut text = String::new();
+        for index in 0..=siblings {
+            if index == slot {
+                text.push_str("children; ");
+            }
+            if index == siblings {
+                break;
+            }
+            *panes += 1;
+            text.push_str(&format!("pane name=\"{panes}\""));
+            if depth > 0 && tc.draw(generators::booleans()) {
+                if tc.draw(generators::booleans()) {
+                    text.push_str(" split_direction=\"vertical\"");
+                }
+                let nested = block(tc, depth - 1, panes);
+                if !nested.is_empty() {
+                    text.push_str(&format!(" {{ {nested} }}"));
+                }
+            }
+            text.push_str("; ");
+        }
+        text
+    }
+    let panes = block(&tc, 2, &mut 0);
+    let layout = swap_layout_with(&format!("pane {{ {panes} }};"));
+    let (saved, reloaded) = save_and_reload(&layout);
+    assert_eq!(
+        layout.swap_tiled_layouts, reloaded.swap_tiled_layouts,
+        "{panes} was saved as\n{saved}"
+    );
+}
