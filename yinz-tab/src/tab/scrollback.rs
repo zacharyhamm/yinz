@@ -505,9 +505,8 @@ impl Tab {
     pub fn scroll_to_top_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         if let Some(term) = self.get_terminal_mut(pane_id) {
             term.clear_scroll();
-            if let Some(size) = term.get_line_number() {
-                term.scroll_up(size);
-            }
+            // Stops at the top.
+            term.scroll_up(usize::MAX);
         }
         // Without history the top is the bottom.
         self.feed_queue_at_bottom(pane_id)

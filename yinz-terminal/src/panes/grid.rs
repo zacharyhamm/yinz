@@ -66,7 +66,6 @@ use yinz_types::position::Position;
 use yinz_types::style::Palette;
 use yinz_types::style::Styling;
 
-use super::scrollback;
 use yinz_host_protocol::nested_session::NestedSessionMessage;
 use yinz_types::data::PaletteColor;
 use yinz_types::input::options::DEFAULT_WORD_SEPARATORS;
@@ -2923,11 +2922,11 @@ impl Grid {
         self.output_buffer.update_all_lines();
     }
     pub fn reset_viewport(&mut self) {
-        let max_lines_to_scroll = scrollback::limit() * 2; // while not very elegant, this can prevent minor bugs from becoming showstoppers by sticking the whole app display in an endless loop
         let should_clear_output_buffer = self.is_scrolled;
         if self.is_scrolled {
-            // Stops at the bottom, where scrolling down clears is_scrolled.
-            self.scroll_down_rows(max_lines_to_scroll, false);
+            // Stops at the bottom, where scrolling down clears is_scrolled. No limit on the lines
+            // of the scrollback bounds the rows that they take in a narrow pane.
+            self.scroll_down_rows(usize::MAX, false);
         }
         if should_clear_output_buffer {
             self.output_buffer.update_all_lines();

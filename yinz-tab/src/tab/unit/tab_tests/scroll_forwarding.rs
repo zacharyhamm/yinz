@@ -383,66 +383,45 @@ fn suspended_input_resumes_only_the_addressed_terminal() {
     );
 }
 
-/// One viewport reset moves at most twice the scroll buffer size in rows, and deeply wrapped
-/// history can be further away than that. Every return-to-bottom action must leave queued output
-/// queued until the viewport arrives: parsing it into the scrolled viewport consumes it there and
-/// it never reaches the live one.
+/// The lines of the scrollback can take many more rows than their number, and every action that
+/// goes to the top or to the bottom has to arrive. Output that waits is shown at the bottom.
 #[test]
-fn bottom_actions_keep_output_queued_until_a_bounded_reset_reaches_the_bottom() {
-    let terminal_id = crate::TerminalId::new(1);
-    let pane_id = PaneId::Terminal(terminal_id);
+fn actions_to_the_top_and_to_the_bottom_cross_more_rows_than_the_scrollback_has_lines() {
     for action in ["active pane", "terminal ID", "pane ID", "clear scroll"] {
-        let scroll_to_bottom = |tab: &mut Tab| match action {
-            "active pane" => tab
-                .scroll_active_terminal_to_bottom(ClientId::new(1))
-                .unwrap(),
-            "terminal ID" => tab.scroll_terminal_to_bottom(terminal_id),
-            "pane ID" => tab.scroll_to_bottom_by_pane_id(pane_id).unwrap(),
-            _ => assert!(tab.clear_active_terminal_scroll(ClientId::new(1)).unwrap()),
-        };
         let mut tab = create_new_tab(Size { cols: 22, rows: 6 }, true);
-        let (cols, rows) = tab
-            .get_pane_with_id(pane_id)
-            .map(|pane| (pane.get_content_columns(), pane.get_content_rows()))
-            .unwrap();
-        // The grid caps a single scroll at twice the process-wide scrollback limit.
-        let reset_limit = yinz_terminal::panes::scrollback::limit() * 2;
-        // The buffer holds logical lines, so wrapping each over three rows keeps it deep enough.
-        let wrapped_line = [vec![b'X'; cols * 3], b"\r\n".to_vec()].concat();
-        tab.handle_pty_bytes(terminal_id, wrapped_line.repeat(reset_limit / 3 + rows + 4))
-            .unwrap();
-        let excess = 3;
-        tab.get_terminal_mut(pane_id)
+        let cols = tab
+            .get_pane_with_id(QUEUE_PANE)
             .unwrap()
-            .scroll_up(reset_limit + excess);
-        tab.handle_pty_bytes(terminal_id, b"queued output".to_vec())
+            .get_content_columns();
+        // Three rows for each line.
+        let lines = yinz_terminal::panes::scrollback::limit() - 100;
+        let wrapped_line = [vec![b'X'; cols * 3], b"\r\n".to_vec()].concat();
+        let output = [b"FIRST\r\n".to_vec(), wrapped_line.repeat(lines)].concat();
+        tab.handle_pty_bytes(QUEUE_TERMINAL, output).unwrap();
+
+        match action {
+            "active pane" | "clear scroll" => {
+                tab.scroll_active_terminal_to_top(QUEUE_CLIENT).unwrap()
+            },
+            "terminal ID" => tab.scroll_terminal_to_top(QUEUE_TERMINAL),
+            _ => tab.scroll_to_top_by_pane_id(QUEUE_PANE).unwrap(),
+        }
+        let viewport = tab.get_dump_terminal_screen(QUEUE_PANE, false).unwrap();
+        assert!(viewport.starts_with("FIRST\n"), "{action}: {viewport}");
+        tab.handle_pty_bytes(QUEUE_TERMINAL, b"queued output".to_vec())
             .unwrap();
-        assert!(tab.pending_vte_events.contains_key(&terminal_id));
+        assert_queued(&tab, action);
 
-        scroll_to_bottom(&mut tab);
-        let pane = tab.get_pane_with_id(pane_id).unwrap();
-        assert!(
-            pane.terminal().unwrap().is_scrolled(),
-            "{action}: one reset must stop {excess} rows short of the bottom"
-        );
-        assert!(
-            tab.pending_vte_events.contains_key(&terminal_id)
-                && !pane.dump_screen(true, None).contains("queued output"),
-            "{action}: output was fed into a scrolled viewport"
-        );
-
-        scroll_to_bottom(&mut tab);
-        let pane = tab.get_pane_with_id(pane_id).unwrap();
-        assert!(
-            !pane.terminal().unwrap().is_scrolled(),
-            "{action}: a second reset reaches the bottom"
-        );
-        assert!(!tab.pending_vte_events.contains_key(&terminal_id));
-        let viewport = pane.dump_screen(false, None);
-        assert!(
-            viewport.lines().last() == Some("queued output"),
-            "{action}: queued output is missing from the live viewport: {viewport:?}"
-        );
+        match action {
+            "active pane" => tab.scroll_active_terminal_to_bottom(QUEUE_CLIENT).unwrap(),
+            "terminal ID" => tab.scroll_terminal_to_bottom(QUEUE_TERMINAL),
+            "pane ID" => tab.scroll_to_bottom_by_pane_id(QUEUE_PANE).unwrap(),
+            _ => assert!(tab.clear_active_terminal_scroll(QUEUE_CLIENT).unwrap()),
+        }
+        assert!(!queue_pane_is_scrolled(&tab), "{action}");
+        assert!(!tab.terminal_output_paused(QUEUE_PANE), "{action}");
+        let viewport = tab.get_dump_terminal_screen(QUEUE_PANE, false).unwrap();
+        assert_eq!(viewport.lines().last(), Some("queued output"), "{action}");
     }
 }
 

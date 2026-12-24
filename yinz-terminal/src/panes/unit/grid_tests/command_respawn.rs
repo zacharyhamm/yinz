@@ -105,6 +105,21 @@ fn preserved_history_can_be_scrolled_and_searched_after_repeated_resets() {
     }
 }
 
+/// The rows below a pane that is scrolled to the top can be many more than the lines that the
+/// scrollback is limited to.
+#[test]
+fn a_preserving_reset_keeps_everything_below_a_pane_that_is_scrolled_to_the_top() {
+    let mut grid = create_grid_with_size_and_raw(5, 10, b"");
+    let lines: Vec<String> = (0..6000).map(|line| format!("{line:040}")).collect();
+    feed_bytes(&mut grid, lines.join("\r\n").as_bytes());
+    grid.move_viewport_up(usize::MAX);
+    assert!(grid.lines_above.is_empty());
+    grid.reset_terminal_state_preserving_scrollback();
+    assert_clean_viewport(&grid);
+    assert!(!grid.is_scrolled);
+    assert_eq!(scrollback_texts(&grid), lines);
+}
+
 #[test]
 fn a_preserving_reset_appends_to_history_already_there() {
     let mut grid = create_grid_with_content("step one\r\n");
