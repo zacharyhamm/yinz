@@ -4178,10 +4178,16 @@ impl App {
         let metrics = self.cache.metrics();
         (x, self.padding_layout().grid_y(y, origin, metrics))
     }
-    /// The same, but over the tab bar where the bar's rows have it; see [`App::bar_pointer`].
+    /// The same, but over the tab bar where the bar's rows have it; see [`App::bar_pointer`] and
+    /// [`App::to_line`].
     fn grid_pointer(&self, origin: (i32, i32)) -> (f64, f64) {
         let (x, y) = self.whole_grid_pointer(origin);
-        (x, self.bar_pointer((x, y), origin).unwrap_or(y))
+        let y = self.bar_pointer((x, y), origin).unwrap_or_else(|| {
+            let metrics = self.cache.metrics();
+            let cell = pointer_cell((x, y), origin, metrics, self.state.size());
+            y + self.to_line(None, cell, metrics)
+        });
+        (x, y)
     }
     fn cell_at(&self, window: (u32, u32)) -> (usize, usize) {
         let origin = self.content_origin(window);

@@ -1191,7 +1191,9 @@ impl TabBar {
                 headings.push(Heading::LOCAL);
             }
             headings.push(heading(Mark::AfterHost, false));
-            headings.push(Heading::MARK_FOR_SESSION);
+            if !self.session_label(Heading::LOCAL).is_empty() {
+                headings.push(Heading::MARK_FOR_SESSION);
+            }
         } else {
             headings.push(Heading::LOCAL);
         }

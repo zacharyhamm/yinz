@@ -1185,3 +1185,35 @@ fn over_ssh_mark_stays_beside_a_long_host_name_and_a_notch() {
         }
     }
 }
+
+/// Without a session name there are no columns that the mark could take instead.
+#[test]
+fn over_ssh_tab_bar_shortens_the_host_name_for_the_mark_beside_a_notch_without_a_session_name() {
+    let mut hidden = session(InputMode::Normal);
+    hidden.style.hide_session_name = true;
+    let mut unnamed = session(InputMode::Normal);
+    unnamed.session_name = None;
+    for mode in [hidden, unnamed] {
+        for height in 1..=3 {
+            for groups in [false, true] {
+                let mut tabs = tabs(1, None, None);
+                if groups {
+                    tabs = in_groups(tabs);
+                }
+                let rows = height.max(1 + usize::from(groups));
+                let (mut whole, mut shortened) = (0, 0);
+                // From the first of these columns on, a part of the host name fits before the mark.
+                for start in 27..=60 {
+                    let notch = Notch::From(start, height);
+                    let mut pair =
+                        Pair::new("workstation", mode.clone(), tabs.clone(), notch, rows);
+                    let shown = pair.draw(SSH, start + NOTCH_WIDTH + 60);
+                    assert!(shown.marked(), "{start}: {:#?}", shown.rows);
+                    whole += usize::from(shown.has(" workstation SSH "));
+                    shortened += usize::from(shown.has("… SSH "));
+                }
+                assert!(whole > 0 && shortened > 0);
+            }
+        }
+    }
+}

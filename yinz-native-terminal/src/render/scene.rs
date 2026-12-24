@@ -1366,6 +1366,10 @@ pub(crate) fn text_row(
     cell: (usize, usize),
     y: i32,
 ) -> usize {
+    // Pointers ask this wherever they are, and nothing moves outside these places.
+    if places.iter().all(|place| place.row != cell.0) {
+        return cell.0;
+    }
     Centering::of(state, places, text).text_row(places, cell, y)
 }
 

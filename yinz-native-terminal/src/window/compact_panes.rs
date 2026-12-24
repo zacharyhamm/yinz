@@ -680,11 +680,39 @@ impl App {
             let band = self.padding_layout().band_origin(origin, normal);
             let bar = self.bar_rows(surface, &held, window, origin, band)?;
             let top = f64::from(origin.1) + f64::from(held.content.pixels(normal).top);
-            let y = top + bar.pixel(self.pointer.1, row)?;
+            let pixel = bar.pixel(self.pointer.1, row)?;
+            let own = self.pane_glyphs(surface.scale())?.cache.metrics();
+            let cell = pointer_cell(
+                (pointer.0, pixel),
+                (bar.left, 0),
+                own,
+                surface.state().size(),
+            );
+            let y = top + pixel + self.to_line(Some(surface.id()), cell, own);
             // A popup over another row of the bar must not take this one's clicks.
             let (row, col) = pointer_cell((pointer.0, y), origin, normal, size);
             held.holds(row, col).then_some(y)
         })
+    }
+
+    /// How far below a pointer in this cell the row is whose text it is on, in the cells of a surface
+    /// or of the frame. The window moves the lines beside the tabs between their rows, and each can
+    /// have a target of its own. A button takes the pointer in all its rows, so nothing changes there.
+    pub(super) fn to_line(
+        &self,
+        surface: Option<u64>,
+        (row, col): (usize, usize),
+        metrics: CellMetrics,
+    ) -> f64 {
+        let state = match surface {
+            Some(id) => self.surface(id).map(PaneSurface::state),
+            None => Some(&self.state),
+        };
+        if state.is_none_or(|state| state.screen().cell(row, col).button().is_some()) {
+            return 0.0;
+        }
+        let line = self.text_row(surface, row, col);
+        (line as f64 - row as f64) * f64::from(metrics.height)
     }
 
     /// The input method area of a cursor in a pane surface.
