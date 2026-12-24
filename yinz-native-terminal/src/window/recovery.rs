@@ -11,19 +11,23 @@
 //! stays attached, takes input and shows how long the [`Silence`] has lasted. Recovery starts only
 //! once the tunnel's helper exits or a write stalls.
 //!
-//! A switch to a session on another SSH host opens the same way, as a [`RemoteOpening`], but
-//! beside the session on screen, which keeps its input and its frames. Its owner is a
-//! [`StagedRemote`], which releases it off the window thread wherever the switch ends. Such a
-//! switch is not a recovery: it is tried once, and its failure leaves the window where it was.
+//! A switch to a session on an SSH host opens the same way, as a [`RemoteOpening`], but beside
+//! the session on screen, which keeps its input and its frames. Its owner is a [`StagedRemote`],
+//! which releases it off the window thread wherever the switch ends. Such a switch is not a
+//! recovery: it is tried once, and its failure leaves the window where it was. If the session on
+//! screen is lost meanwhile, the switch is dropped, and the window says so once it has
+//! reconnected or ended.
 use super::*;
 use crate::remote::Reattach;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use yinz_client::remote_failure::{
-    BootstrapCategory, BootstrapError, ConnectionFailure, FailureKind,
+    with_host_key_hint, BootstrapCategory, BootstrapError, ConnectionFailure, FailureKind,
 };
 use yinz_client::remote_recovery::{Backoff, ATTEMPT_TIMEOUT, WRITE_TIMEOUT};
-use yinz_client::remote_sessions::{TunnelStatus, CONTACT_LOST_AFTER};
+use yinz_client::remote_sessions::{
+    PreparedRemote, RemoteTarget, TunnelStatus, CONNECT_BUDGET, CONTACT_LOST_AFTER,
+};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,9 +138,9 @@ pub(super) struct Recovery {
     pub(super) healthy_since: Option<Instant>,
     suspend: SuspendDetector,
     pub(super) silence: Silence,
-    /// Whether a loss since the last presented attachment ended a contact notice, which had
-    /// promised to send the input typed under it, or removed typed text that was drawn before
-    /// the session showed it.
+    /// Whether a loss since the last presented attachment ended a contact notice, under which
+    /// input may have been typed that nobody can deliver any more, or removed typed text that was
+    /// drawn before the session showed it.
     typing_lost: bool,
     /// From loss until the replacement has been presented, including after adoption.
     pub(super) reconnecting: Option<Reconnecting>,
@@ -185,7 +189,7 @@ impl Recovery {
 pub(super) struct RemoteOpening {
     pub(super) host: String,
     cancelled: Arc<AtomicBool>,
-    forward: Arc<Mutex<Option<yinz_client::remote_sessions::PreparedRemote>>>,
+    forward: Arc<Mutex<Option<PreparedRemote>>>,
     /// The grid the attachment opens at, kept current until the worker opens it.
     grid: Arc<Mutex<Size>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -312,15 +316,15 @@ impl Teardowns {
 }
 
 impl RemoteOpening {
-    /// Prepare a forward to the running session `name` on `host` through `reattach`, open the
-    /// attachment at the window's grid with bounded writes, seed the palette, and start its reader
-    /// with `id`. Everything must finish by `deadline`. The opening keeps the window's update
-    /// participation (#260).
+    /// Prepare a forward to a session on `host` through `prepare`, open the attachment at the
+    /// window's grid and on the tab and pane of `focus` with bounded writes, seed the palette, and
+    /// start its reader with `id`. Everything must finish by `deadline`. The opening keeps the
+    /// window's update participation (#260).
     fn start(
         app: &App,
-        reattach: Reattach,
+        prepare: impl FnOnce(&AtomicBool, Instant) -> Result<PreparedRemote> + Send + 'static,
         host: String,
-        name: String,
+        focus: SessionConnection,
         id: u64,
         deadline: Instant,
     ) -> Result<StartedOpening> {
@@ -353,7 +357,7 @@ impl RemoteOpening {
                         AttachedSender,
                         yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
                     )> {
-                        let prepared = reattach(&name, &cancelled, deadline)?;
+                        let prepared = prepare(&cancelled, deadline)?;
                         let host = prepared.host().to_owned();
                         let session = prepared.session().as_str().to_owned();
                         let socket = prepared.socket().to_owned();
@@ -374,7 +378,7 @@ impl RemoteOpening {
                             Some(host),
                             session,
                             &args,
-                            &Default::default(),
+                            &focus,
                             size,
                             session::Limits {
                                 write_timeout: Some(WRITE_TIMEOUT),
@@ -460,7 +464,7 @@ impl RemoteOpening {
     }
 
     /// Move the forward out, for the window to own once it adopts the attachment.
-    pub(super) fn take_forward(&self) -> Option<yinz_client::remote_sessions::PreparedRemote> {
+    pub(super) fn take_forward(&self) -> Option<PreparedRemote> {
         self.forward
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -500,7 +504,10 @@ impl PendingSwitch {
         deadline: Instant,
         name: String,
     ) -> Result<Self> {
-        let started = RemoteOpening::start(app, reattach, host, name.clone(), id, deadline)?;
+        let session = name.clone();
+        let prepare =
+            move |cancelled: &AtomicBool, deadline| reattach(&session, cancelled, deadline);
+        let started = RemoteOpening::start(app, prepare, host, Default::default(), id, deadline)?;
         Ok(Self {
             handshake: started.handshake,
             id,
@@ -532,10 +539,72 @@ impl PendingSwitch {
         let hooks = app
             .hooks
             .context("this window was opened without a way to reach SSH hosts")?;
-        let deadline = Instant::now() + yinz_client::remote_sessions::CONNECT_BUDGET;
+        let deadline = Instant::now() + CONNECT_BUDGET;
         let reattach = (hooks.reattach)(&app.paths, host.clone(), app.remote_settings());
-        let started = RemoteOpening::start(app, reattach, host, name.clone(), id, deadline)?;
-        Ok(Self {
+        let session = name.clone();
+        let prepare =
+            move |cancelled: &AtomicBool, deadline| reattach(&session, cancelled, deadline);
+        let started = RemoteOpening::start(app, prepare, host, Default::default(), id, deadline)?;
+        Ok(Self::over_ssh(app, id, deadline, name, started))
+    }
+
+    /// Open the session `target` names on `host`, the window's own SSH host, beside the session on
+    /// screen, at the tab and pane it asks for. As in the terminal client, the host creates or
+    /// restores a session that is not running, and a switch without a name or with a layout or a
+    /// directory is refused. The SSH environment and transport are those the window connected
+    /// with, which its later reconnects and its restart record use too. The whole switch gets as
+    /// long as [`Self::stage_remote`] gives one.
+    pub(super) fn stage_on_host(
+        app: &App,
+        id: u64,
+        host: String,
+        mut target: SessionConnection,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            target.layout.is_none() && target.cwd.is_none(),
+            "A switch on an SSH host cannot change the layout or directory. Switch to the session \
+             by its name alone."
+        );
+        let name = target
+            .name
+            .take()
+            .with_context(|| {
+                format!(
+                    "A switch on an SSH host needs a session name. To start a session there, run \
+                     `yinz terminal --remote {} NAME --create`.",
+                    yinz_runtime::session_checkpoint::shell_argument(&host)
+                )
+            })?
+            .into_string();
+        let hooks = app
+            .hooks
+            .context("this window was opened without a way to reach SSH hosts")?;
+        let deadline = Instant::now() + CONNECT_BUDGET;
+        let settings = app
+            .remote_updates
+            .as_ref()
+            .and_then(|settings| settings.get().cloned())
+            .unwrap_or_else(|| app.remote_settings());
+        let paths = app.paths.clone();
+        let alias = host.clone();
+        let session = RemoteTarget::Create(name.clone());
+        let prepare = move |cancelled: &AtomicBool, deadline| {
+            (hooks.prepare)(&paths, &alias, session, &settings, deadline, cancelled)
+                .map_err(|error| with_host_key_hint(error, &alias))
+        };
+        let started = RemoteOpening::start(app, prepare, host, target, id, deadline)?;
+        Ok(Self::over_ssh(app, id, deadline, name, started))
+    }
+
+    /// The switch to the session `name` whose SSH opening has `started`.
+    fn over_ssh(
+        app: &App,
+        id: u64,
+        deadline: Instant,
+        name: String,
+        started: StartedOpening,
+    ) -> Self {
+        Self {
             handshake: started.handshake,
             id,
             deadline,
@@ -553,7 +622,30 @@ impl PendingSwitch {
                 #[cfg(test)]
                 observer: app.recovery_observer.clone(),
             }),
-        })
+        }
+    }
+
+    /// How a notice names what this switch opens: with the host, if it is an SSH switch.
+    pub(super) fn named(&self) -> NamedSession<'_> {
+        let opening = self.remote.as_ref().and_then(StagedRemote::opening);
+        NamedSession {
+            host: opening.map(|opening| opening.host.as_str()),
+            session: &self.destination,
+        }
+    }
+
+    /// The same as one string, for the messages that wrap.
+    pub(super) fn label(&self) -> String {
+        match self.named() {
+            NamedSession {
+                host: Some(host),
+                session,
+            } => format!("{host} / {session}"),
+            NamedSession {
+                host: None,
+                session,
+            } => session.to_owned(),
+        }
     }
 
     /// The SSH opening this stages, as a recovery attempt or as a switch; `None` for a local
@@ -589,7 +681,7 @@ impl PendingSwitch {
             Some(_) => anyhow!(
                 "opening {} timed out after {}s while {}",
                 self.label(),
-                yinz_client::remote_sessions::CONNECT_BUDGET.as_secs(),
+                CONNECT_BUDGET.as_secs(),
                 self.phase()
             ),
             None => anyhow!(
@@ -676,7 +768,42 @@ pub(super) fn definitive_native_fault(error: &anyhow::Error) -> bool {
             .is_some_and(|error| error.category == BootstrapCategory::Compatibility)
 }
 
+/// What a window that reconnected says about a switch the loss dropped.
+const SWITCH_LOST: &str =
+    "The connection to the current session was lost while the switch was opening.";
+
 impl App {
+    /// The staged switch the user is waiting for. A recovery attempt and a failed restart's
+    /// reconnect are the window's own.
+    fn requested_switch(&self) -> Option<&PendingSwitch> {
+        self.pending_switch
+            .as_ref()
+            .filter(|pending| pending.attempt.is_none() && pending.restart.is_none())
+    }
+
+    /// Add to `error`, which ends the window, that it also ended the switch the user was waiting
+    /// for: one that is still staged, or that an earlier loss dropped. Without one, `error` stays
+    /// as it is. A context keeps the types that classify `error`.
+    pub(super) fn with_dropped_switch(&mut self, error: anyhow::Error) -> anyhow::Error {
+        let dropped = self.dropped_switch.take();
+        match self
+            .requested_switch()
+            .map(PendingSwitch::label)
+            .or(dropped)
+        {
+            Some(label) => error.context(format!(
+                "the switch to {label} was dropped because the connection to its source was lost"
+            )),
+            None => error,
+        }
+    }
+
+    /// The notice after a reconnect about the switch that the loss before it dropped.
+    pub(super) fn take_dropped_switch_notice(&mut self) -> Option<String> {
+        let label = self.dropped_switch.take()?;
+        Some(switch_notice(&label, &anyhow!(SWITCH_LOST)))
+    }
+
     /// Whether the window is between losing its attachment and adopting a replacement.
     pub(super) fn recovering(&self) -> bool {
         self.sender.is_none() && self.recovery_blocks_input()
@@ -721,6 +848,12 @@ impl App {
     pub(super) fn lose_connection(&mut self, mut diagnostic: String, now: Instant) {
         if self.stop_if_recovery_cancelled() || !self.recoverable() {
             return;
+        }
+        // Before anything below can drop it. A switch that an earlier loss dropped stays recorded
+        // until the window has reconnected or ended.
+        if let Some(label) = self.requested_switch().map(PendingSwitch::label) {
+            log::warn!("The switch to {label} is dropped with the connection to its source");
+            self.dropped_switch = Some(label);
         }
         // Never cleared here: a replacement lost before it was presented keeps it.
         let lost = self.contact_overlay(now).is_some() || self.has_prediction();
@@ -1143,6 +1276,7 @@ impl App {
         if self.stop_if_recovery_cancelled() {
             return;
         }
+        let error = self.with_dropped_switch(error);
         let diagnostic = format!("{error:#}");
         let host = self
             .recovery
@@ -1343,13 +1477,11 @@ impl App {
     /// The notice over an attached window whose tunnel has lost contact. A failed restart's
     /// reconnect, staged beside its source, has a notice of its own that Esc cannot dismiss. A
     /// plain switch gives way to this one until contact returns, because the window still types
-    /// into the silent session. Before the first live presentation this would hold back pane
-    /// input, which waits for a draw without any notice.
+    /// into the silent session, but this notice says that one is opening. Before the first live
+    /// presentation this would hold back pane input, which waits for a draw without any notice.
     pub(super) fn contact_overlay(&self, now: Instant) -> Option<ContactNotice> {
-        let reconnecting = self
-            .pending_switch
-            .as_ref()
-            .is_some_and(|pending| pending.attempt.is_some() || pending.restart.is_some());
+        let switching = self.requested_switch().is_some();
+        let reconnecting = self.pending_switch.is_some() && !switching;
         if self.sender.is_none() || !self.pane_ready() || reconnecting {
             return None;
         }
@@ -1357,6 +1489,7 @@ impl App {
         Some(ContactNotice {
             host: recovery.host.clone(),
             seconds: recovery.silence.duration(now)?.as_secs(),
+            switching,
         })
     }
 
@@ -1394,18 +1527,32 @@ impl App {
 
     /// Adoption of a switch to a session on an SSH host: the source's attachment is detached,
     /// then its own forward, if it had one, is released off the window thread, and the new
-    /// forward moves into the window. The old host's recovery goes with it, so a later loss
-    /// cannot reconnect to the wrong machine. Until #1127 installs the new host's recovery, such a
-    /// loss ends the window with its connection-lost notice.
+    /// forward moves into the window. On the same host the window keeps its recovery, which takes
+    /// the session's name for each attempt, and its part in updates. The link to the host has been
+    /// healthy, so the backoff stays, and only the old tunnel's silence goes. The recovery of
+    /// another host goes too, so a later loss cannot reconnect to the wrong machine. Until #1127
+    /// installs the new host's recovery, such a loss ends the window with its connection-lost
+    /// notice.
     pub(super) fn adopt_remote(&mut self, staged: &StagedRemote) {
+        let same_host = match (&self.endpoint, staged.opening()) {
+            (session::Endpoint::Forwarded(Some(current)), Some(opening)) => {
+                *current == opening.host
+            },
+            _ => false,
+        };
         // The sender writes the detach as it drops, through the forward released after it.
         self.sender = None;
         self.messages = None;
         if let Some(forward) = self.prepared.take() {
             self.tear_down(forward);
         }
-        self.recovery = None;
-        self.remote_updates = None;
+        if !same_host {
+            self.recovery = None;
+            self.remote_updates = None;
+        }
+        if let Some(recovery) = &mut self.recovery {
+            recovery.silence = Silence::default();
+        }
         // A write that failed on the source says nothing about the new attachment.
         self.lost.borrow_mut().take();
         self.prepared = staged.opening().and_then(RemoteOpening::take_forward);

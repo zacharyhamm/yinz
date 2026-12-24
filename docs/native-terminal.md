@@ -874,14 +874,21 @@ retrying. A graphical native window connected to a server from the same build
 keeps its source session active until the destination supplies its first
 structured frame. While you wait, the notice names the destination. If the
 source has already shown its first repaint, the notice names it as the session
-receiving input. Otherwise, pane input waits for the first repaint. A second
-switch request leaves the current attempt in progress. Press Escape without
-modifiers to cancel the pending attachment and keep the source open. A
-destination session that has already started opening may still be available
-later. Use the same switch action to try again.
+receiving input. Otherwise, pane input waits for the first repaint. A session on
+an SSH host is named `HOST / NAME`. A line that is too narrow for both leaves out
+the host. A second switch request leaves the current attempt in progress. Press
+Escape without modifiers to cancel the pending attachment and keep the source
+open. A destination session that has already started opening may still be
+available later. Use the same switch action to try again.
 
 If the destination fails to open or render, the window shows the error and
-keeps the source available. Press Escape to dismiss the error notice.
+keeps the source available. Press Escape to dismiss the error notice. If the
+connection to the source is lost first, the switch is dropped. The window says so
+after it has reconnected, or in the error that it ends with.
+
+A window opened with `yinz terminal --remote` switches in the same way, to a
+session on its own host. See [Remote sessions](REMOTE_SESSIONS.md#native-window)
+for what it refuses.
 
 If the window cannot read its configuration on reload, it keeps its
 current settings and reports the error in the client log. After repairing a
@@ -1811,9 +1818,11 @@ host of `run_forwarded` to opt out. The native
 CLI opens remote sessions with `yinz terminal --remote HOST [NAME] [--create]`, which
 prepares the forward off the window loop and shows a connecting window until it opens. A
 graphical window without a duration limit opens a fresh forward to the same session
-if it loses the connection after its first frame. A request to switch to a different
-session leaves the active attachment in place, even if a local session has the requested
-name. Open a new forward to reach the other session. See
+if it loses the connection after its first frame. It also carries out a request to switch to
+another session on that host. A window opened through the library cannot prepare another
+forward, so it refuses such a request and keeps the active attachment, as does any window
+over a forward without a known host. Open a new forward to reach the other session. No forwarded
+window opens a local session that has the requested name. See
 [Remote sessions](REMOTE_SESSIONS.md#native-window).
 
 On Linux and macOS a graphical window can answer internal inventory requests
@@ -1827,15 +1836,16 @@ host whose raw inventory response exceeds 4 MiB shows a size error in its row. T
 native palette uses the current-server fallback until graphical clients also
 support preparing and committing a destination.
 
-A graphical window of the `yinz` command can open a running session on another SSH
-host beside the one it shows. The second attachment has its own forward and never
-creates or resurrects a session. The source keeps its input and rendering until the
-destination's first frame. A cancelled, failed or expired opening is released on another
-thread, so a slow `ssh` or tunnel does not hold up the window. If the source's tunnel
+A graphical window of the `yinz` command can open a session on an SSH host beside the one
+it shows. The second attachment has its own forward. The source keeps its input and rendering
+until the destination's first frame. A cancelled, failed or expired opening is released on
+another thread, so a slow `ssh` or tunnel does not hold up the window. If the source's tunnel
 [loses contact](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent), that notice replaces the
-opening notice until the link returns, and Escape goes to the pane. Nothing requests such
-an opening yet, so the palette still uses its fallback. Windows opened through the library
-cannot make one.
+opening notice until the link returns. Escape goes to the pane meanwhile, so it cannot cancel
+the opening until then. On the window's own host, a `SwitchSession` request makes such an
+opening, which creates or restores the session if necessary. On another host, an opening only
+attaches to a running session, and nothing requests one yet, so the palette still uses its
+fallback. Windows opened through the library cannot make either.
 
 | Forwarded AttachClient fields | Values |
 |---|---|
@@ -2856,8 +2866,9 @@ recording and duration-limited openings never do. A participant answers update
 requests, and a restart captures it. A remote window's record also names its SSH host
 and the SSH environment and [transport](#remote-transport) its launch read, so the
 successor reattaches to that host with those settings, attach-only. An `ssh` transport is
-left out of the record's target, and a target without one is `ssh`. A forwarded window
-still refuses session switches.
+left out of the record's target, and a target without one is `ssh`. After a switch to
+another session on its host, a remote window still takes part, and its record names that
+session.
 
 The internal native record describes the active local graphical attachment,
 including its session name, original client ID, operation, applied colors and fonts,

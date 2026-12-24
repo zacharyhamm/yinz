@@ -795,6 +795,55 @@ fn remote_native_restart_lost_while_held_keeps_the_record_and_reconnects_to_the_
     assert!(replacement.reaped());
 }
 
+/// Both are due once the window is back: why it was not updated, and the switch the loss dropped.
+#[test]
+fn remote_native_restart_lost_with_a_switch_staged_explains_both() {
+    use crate::window::local_entry_test::route;
+    const TEST: &str = "window::tests::remote_restart::remote_native_restart_lost_with_a_switch_staged_explains_both";
+    if stub_ssh() {
+        return;
+    }
+    let mut participant = Participant::attach(TEST);
+    let (_root, paths) = own_paths();
+    participant.window.app.paths = paths;
+    participant.prepare();
+    let app = &mut participant.window.app;
+    app.hooks = Some(route::HOOKS);
+    let (release, held) = mpsc::channel::<()>();
+    route::prepare_with(app, move |_, _, _, _| {
+        let _ = held.recv();
+        Err(anyhow!("cancelled"))
+    });
+    app.handle_message(
+        ServerToClientMsg::SwitchSession {
+            connect_to_session: SessionConnection {
+                name: Some("other".into()),
+                ..Default::default()
+            },
+        },
+        || panic!("the request ended the window"),
+    )
+    .unwrap();
+    assert!(app.pending_switch.is_some());
+    drop(participant.window.peer.take());
+    participant
+        .window
+        .pump("the loss during the restart", |app| {
+            app.restart.is_none() && app.recovering()
+        });
+    drop(release);
+    let expected = format!(
+        "{}\nCould not switch to host / other. Esc dismisses.\nThe connection to the current \
+         session was lost while the switch was opening.",
+        participant.reconnecting().notice()
+    );
+    let next = participant.refused_attempt();
+    let (_, replacement, peer) = participant.reconnect_at(next, expected);
+    participant.window.finish();
+    drop(peer);
+    assert!(replacement.reaped());
+}
+
 #[test]
 fn remote_native_restart_reconnect_stops_with_the_host_guidance_on_a_permanent_failure() {
     const TEST: &str = "window::tests::remote_restart::remote_native_restart_reconnect_stops_with_the_host_guidance_on_a_permanent_failure";

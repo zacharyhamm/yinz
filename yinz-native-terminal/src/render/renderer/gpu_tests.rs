@@ -321,7 +321,7 @@ fn native_switch_notice_draws_and_dismisses_over_source_content() {
 #[test]
 fn native_switch_pending_notice_draws_and_clears_over_source_content() {
     use crate::emulation::selection::Selection;
-    use crate::render::scene::{notice_scene, Notice};
+    use crate::render::scene::{notice_scene, NamedSession, Notice};
     use crate::testing::painter::{residency, Painter, Place};
     use crate::text::font::FontOptions;
 
@@ -343,16 +343,43 @@ fn native_switch_pending_notice_draws_and_clears_over_source_content() {
         let metrics = cache.metrics();
         let inset = metrics.stroke.max(2);
         let height = 384;
-        for (width, expected) in [
+        let columns = |columns: u32| columns * metrics.width + 2 * inset;
+        // With the host the first line takes 33 columns and the second 26. Without it they take 25
+        // and 18.
+        let host = Some("box\u{2028}1");
+        for (host, width, expected) in [
             (
+                None,
                 768,
                 "Esc cancels\nOpening: 中AB destination\nInput: source room",
             ),
+            (None, columns(12), "Esc cancels\nOpening: 中A\nInput: sourc"),
+            (None, columns(8), "Esc\nOpening:\nInput: s"),
             (
-                12 * metrics.width + 2 * inset,
-                "Esc cancels\nOpening: 中A\nInput: sourc",
+                host,
+                columns(33),
+                "Esc cancels\nOpening: box 1 / 中AB destination\nInput: box 1 / source room",
             ),
-            (8 * metrics.width + 2 * inset, "Esc\nOpening:\nInput: s"),
+            (
+                host,
+                columns(32),
+                "Esc cancels\nOpening: 中AB destination\nInput: box 1 / source room",
+            ),
+            (
+                host,
+                columns(26),
+                "Esc cancels\nOpening: 中AB destination\nInput: box 1 / source room",
+            ),
+            (
+                host,
+                columns(25),
+                "Esc cancels\nOpening: 中AB destination\nInput: source room",
+            ),
+            (
+                host,
+                columns(24),
+                "Esc cancels\nOpening: 中AB destinatio\nInput: source room",
+            ),
         ] {
             let target = (width, height);
             if width != 768 {
@@ -361,8 +388,14 @@ fn native_switch_pending_notice_draws_and_clears_over_source_content() {
             assert_eq!(baseline_offset_atlas_retry_pixel(&baseline, 1, 1), original);
             let notice = notice_scene(
                 Notice::Pending {
-                    destination: "中AB\ndestination",
-                    input_source: Some("source\u{2028}room"),
+                    destination: NamedSession {
+                        host,
+                        session: "中AB\ndestination",
+                    },
+                    input_source: Some(NamedSession {
+                        host,
+                        session: "source\u{2028}room",
+                    }),
                 },
                 &mut cache,
                 target,

@@ -95,8 +95,10 @@ pub fn exercise_cli_window_hooks(
 pub(super) mod route {
     use super::*;
     use crate::remote::{Reattach, RemoteExit, RemoteHooks};
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
+    use yinz_client::remote_sessions::{PreparedRemote, RemoteTarget};
     use yinz_client::update::resume::{
         open_input, BoundRecord, Direction, ExecutableIdentity, Executables, NativeInput,
     };
@@ -111,6 +113,50 @@ pub(super) mod route {
             const { RefCell::new(Vec::new()) };
     }
     static PUBLISHED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    /// The `prepare` hook runs on a window's connecting thread, so its answers are found by the
+    /// socket directory of the window that asks. Each test's window has its own.
+    static PREPARE: Mutex<BTreeMap<PathBuf, Preparing>> = Mutex::new(BTreeMap::new());
+
+    /// What one window's `prepare` hook was asked for, and what its next call does.
+    #[derive(Default)]
+    struct Preparing {
+        answer: Option<PrepareAnswer>,
+        asked: Vec<PrepareAsked>,
+    }
+
+    /// Prepares the forward to a target, with the settings, by the deadline, unless cancelled.
+    type PrepareAnswer = Box<
+        dyn FnOnce(
+                RemoteTarget,
+                &crate::RemoteSettings,
+                Instant,
+                &AtomicBool,
+            ) -> Result<PreparedRemote>
+            + Send,
+    >;
+    type PrepareAsked = (String, RemoteTarget, crate::RemoteSettings);
+
+    fn prepare(
+        paths: &yinz_runtime::RuntimePaths,
+        host: &str,
+        target: RemoteTarget,
+        settings: &crate::RemoteSettings,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<PreparedRemote> {
+        let answer = {
+            let mut windows = PREPARE.lock().unwrap();
+            let window = windows.entry(paths.socket_dir().to_owned()).or_default();
+            window
+                .asked
+                .push((host.to_owned(), target.clone(), settings.clone()));
+            window.answer.take()
+        };
+        match answer {
+            Some(answer) => answer(target, settings, deadline, cancelled),
+            None => Err(anyhow!("prepare {host}")),
+        }
+    }
 
     /// A launcher's hooks. `terminate` fails the re-executed test: no window here may outlast its
     /// grace.
@@ -121,7 +167,7 @@ pub(super) mod route {
                 .take()
                 .unwrap_or_else(|| Arc::new(move |_, _, _| Err(anyhow!("reattach to {host}"))))
         },
-        prepare: |_, host, _, _, _, _| Err(anyhow!("prepare {host}")),
+        prepare,
         exit: RemoteExit {
             publish: |status| PUBLISHED.lock().unwrap().push(status),
             terminate: |status| {
@@ -144,6 +190,34 @@ pub(super) mod route {
     /// Let the next forward this thread's window asks for come from `reattach`.
     pub(in crate::window) fn answer_with(reattach: Reattach) {
         REATTACH.set(Some(reattach));
+    }
+
+    /// Let the next forward that `app` prepares come from `answer`.
+    pub(in crate::window) fn prepare_with(
+        app: &App,
+        answer: impl FnOnce(
+                RemoteTarget,
+                &crate::RemoteSettings,
+                Instant,
+                &AtomicBool,
+            ) -> Result<PreparedRemote>
+            + Send
+            + 'static,
+    ) {
+        let mut windows = PREPARE.lock().unwrap();
+        let window = windows
+            .entry(app.paths.socket_dir().to_owned())
+            .or_default();
+        window.answer = Some(Box::new(answer));
+    }
+
+    /// What the `prepare` hook was asked for by `app` since the last call.
+    pub(in crate::window) fn prepare_asked(app: &App) -> Vec<PrepareAsked> {
+        PREPARE
+            .lock()
+            .unwrap()
+            .get_mut(app.paths.socket_dir())
+            .map_or_else(Vec::new, |window| std::mem::take(&mut window.asked))
     }
 
     /// A [`Reattach`] that hands out `forward` once, after `ready` returns.
@@ -201,6 +275,7 @@ pub(super) mod route {
         let error =
             (hooks.prepare)(&app.paths, "elsewhere", target, &settings, now, &never).unwrap_err();
         assert_eq!(error.to_string(), "prepare elsewhere");
+        prepare_asked(app);
         published();
         (hooks.exit.publish)(7);
         assert_eq!(published(), [7]);

@@ -139,9 +139,26 @@ pub(crate) enum Notice<'a> {
     Picker(&'a mut yinz_cli::session_picker::PickerState),
     Stopped(&'a str, &'a mut NoticeScroll),
     Pending {
-        destination: &'a str,
-        input_source: Option<&'a str>,
+        destination: NamedSession<'a>,
+        /// The session that gets the input; `None` before its first repaint.
+        input_source: Option<NamedSession<'a>>,
     },
+}
+
+/// A session as [`Notice::Pending`] names it, with its SSH host if it is known to have one.
+#[derive(Clone, Copy)]
+pub(crate) struct NamedSession<'a> {
+    pub(crate) host: Option<&'a str>,
+    pub(crate) session: &'a str,
+}
+
+/// What a notice draws for `character` of a name, which must not break its line.
+fn notice_char(character: char) -> char {
+    match character {
+        '\u{2028}' | '\u{2029}' => ' ',
+        character if character.is_control() => ' ',
+        character => character,
+    }
 }
 
 fn notice_char_width(character: char) -> u32 {
@@ -176,12 +193,7 @@ fn push_notice_lines(text: &mut String, label: &str, name: &str, columns: u32, m
     if !text.is_empty() {
         text.push('\n');
     }
-    for character in label.chars().chain(name.chars()) {
-        let character = match character {
-            '\u{2028}' | '\u{2029}' => ' ',
-            character if character.is_control() => ' ',
-            character => character,
-        };
+    for character in label.chars().chain(name.chars()).map(notice_char) {
         let width = notice_char_width(character);
         if width > remaining {
             if rows == 1 {
@@ -194,6 +206,21 @@ fn push_notice_lines(text: &mut String, label: &str, name: &str, columns: u32, m
         text.push(character);
         remaining -= width;
     }
+}
+
+/// Add one row that names a session, cut at its end. The host is left out of a row it does not fit
+/// in, because it would hide the session behind it.
+fn push_session_line(text: &mut String, label: &str, name: NamedSession<'_>, columns: u32) {
+    let with_host = name
+        .host
+        .map(|host| format!("{host} / {}", name.session))
+        .filter(|name| {
+            let characters = label.chars().chain(name.chars());
+            let width = characters.map(notice_char).map(notice_char_width);
+            width.sum::<u32>() <= columns
+        });
+    let name = with_host.as_deref().unwrap_or(name.session);
+    push_notice_lines(text, label, name, columns, 1);
 }
 
 /// Wrap generated status words as units so a countdown such as `12s` stays intact.
@@ -231,7 +258,7 @@ pub(crate) struct RecoveryNotice {
     pub(crate) compact_progress: String,
     pub(crate) cancel_armed: bool,
     pub(crate) retry_available: bool,
-    /// Whether this loss dropped input that a [`ContactNotice`] had promised to send, or that was
+    /// Whether this loss dropped input that was typed under a [`ContactNotice`], or that was
     /// drawn as predicted text.
     pub(crate) typing_lost: bool,
 }
@@ -357,6 +384,9 @@ impl RecoveryNotice {
 pub(crate) struct ContactNotice {
     pub(crate) host: String,
     pub(crate) seconds: u64,
+    /// Whether a switch is opening beside the silent session. If the window adopts it first, the
+    /// input typed meanwhile is lost, so the notice does not promise to send it.
+    pub(crate) switching: bool,
 }
 
 impl ContactNotice {
@@ -379,9 +409,19 @@ impl ContactNotice {
         // one row.
         let full = format!("No contact with {host} for {seconds}\u{a0}s");
         let short = format!("No contact for {seconds}\u{a0}s");
-        let short_hint = "Typing is sent later";
+        let (hint, short_hint) = if self.switching {
+            (
+                "Typing may be lost: a switch is opening.",
+                "Typing may be lost",
+            )
+        } else {
+            (
+                "Typing will be sent when the link returns.",
+                "Typing is sent later",
+            )
+        };
         [
-            (&full, "Typing will be sent when the link returns."),
+            (&full, hint),
             (&full, short_hint),
             (&short, short_hint),
             (&short, ""),
@@ -459,14 +499,12 @@ pub(crate) fn notice_scene(
                 _ => "Esc cancels",
             };
             let mut text = hint.to_owned();
-            push_notice_lines(&mut text, "Opening: ", destination, columns, 1);
-            push_notice_lines(
-                &mut text,
-                "Input: ",
-                input_source.unwrap_or("waiting for first repaint"),
-                columns,
-                1,
-            );
+            push_session_line(&mut text, "Opening: ", destination, columns);
+            let input = input_source.unwrap_or(NamedSession {
+                host: None,
+                session: "waiting for first repaint",
+            });
+            push_session_line(&mut text, "Input: ", input, columns);
             Cow::Owned(text)
         },
     };

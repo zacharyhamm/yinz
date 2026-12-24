@@ -73,7 +73,9 @@ remembered hosts over SSH, instead of attaching directly to the only local sessi
   instead of reconnecting. Even with `--create`, retries require a running session. Input
   while reconnecting, including Esc and Ctrl-C, is discarded and never resent. Input resumes
   after the replacement negotiates native rendering and the window displays its first
-  complete repaint, so images, size and colors match the window. If recovery discarded input
+  complete repaint, so images, size and colors match the window. A switch to another session that
+  was still opening is dropped with the connection. The window says so after it has reconnected, or
+  in the message that it stops with. If recovery discarded input
   from a held key, release it and press it again after the repaint. Each replacement releases
   the forward it replaces. Hiding, minimizing
   or throttling a window is not mistaken for a loss, and a hidden window whose forward drops still
@@ -97,8 +99,16 @@ remembered hosts over SSH, instead of attaching directly to the only local sessi
   An explicit disconnect from the server ends the attachment. Failures before the first
   frame end startup. Captures with `--headless` or `--duration-secs` and library attachments through
   `run_forwarded` or `run_prepared` end when the connection drops.
-- **Switching.** A forwarded window refuses to switch sessions. Switching across hosts is
-  tracked separately (#95).
+- **Switching.** A `SwitchSession` keybinding, `yinz action switch-session` and a tab or pane
+  chosen in another session switch the window to that session on the same host, at the requested
+  tab and pane. As with `yinz attach --remote`, the host creates or restores a session that is not
+  running, so a mistyped name starts a new one. The session opens over a connection of its own,
+  with the settings that the window read at launch. Until it has drawn its first frame, the window
+  keeps the current session on screen and sends your input there. Press Esc to cancel the switch.
+  The host may have created the session by then. If the switch fails, the window shows the reason
+  and stays on the current session. A switch without a session name, or with a layout or a
+  directory, is refused. The window never opens a session of that name on this machine instead. To
+  reach another machine, open a new window with `yinz terminal --remote HOST -- NAME`.
 
 Run the terminal client on your machine and keep the session server on an SSH host:
 
@@ -353,13 +363,17 @@ Typing will be sent when the link returns.
 
 The number counts up from there and is accurate to about half a second. In a small window, the
 notice shortens its second line and then leaves out the host. It disappears when contact returns.
+While a switch to another session is opening, the second line is
+`Typing may be lost: a switch is opening.`, because the window can leave the silent session before
+the tunnel resumes.
 The client log has the warning `the tunnel to HOST lost contact`, and later
 `the tunnel to HOST has contact again`.
 
 A relay that is gone looks the same as a network outage if it could not close the connection: it got
 SIGKILL, it crashed, the host ran out of memory or lost power, or the close was lost on the way.
 
-The window accepts input while the notice shows, and Esc goes to the session like any other key:
+The window accepts input while the notice shows. Esc goes to the session like any other key, so it
+cannot cancel a switch that is opening until contact returns:
 
 - If the tunnel resumes, the session receives the input typed meanwhile.
 - If it does not, that input is lost. The reconnecting overlay replaces the notice after about 10
@@ -452,7 +466,7 @@ The remote host resolves session configuration, layouts, plugins, working direct
 
 Remote attach rejects `--index`, `--create-background`, `--force-run-commands`, layout overrides, data-directory overrides, and the `options` subcommand. Configure session behavior on the remote host before attaching.
 
-A named session switch stays on the same SSH host. The client creates or restores that named session if necessary. Unnamed switch/create requests and switch requests with layout or directory overrides fail with an error.
+A named session switch stays on the same SSH host, in the terminal client and in a native window opened with `--remote`. The client creates or restores that named session if necessary. Unnamed switch/create requests and switch requests with layout or directory overrides fail with an error.
 
 ## The SSH mark
 

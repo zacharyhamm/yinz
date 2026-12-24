@@ -1,14 +1,17 @@
-//! A switch to a running session on another SSH host: opened beside the session on screen,
-//! released off the window thread wherever it ends, and adopted with its own forward. The
-//! `native_hooks_` tests check that every launched window can open one and releases it.
+//! A switch to a session on an SSH host, the window's own or another one: opened beside the session
+//! on screen, released off the window thread wherever it ends, and adopted with its own forward.
+//! The `native_hooks_` tests check that every launched window can open one and releases it.
 use super::*;
 use crate::prepared_tests::{stub_ssh, Fixture, Mode};
 use crate::window::local_entry_test::{drive, route};
 use crate::window::recovery::{RecoveryEvent, RecoveryObserver};
 use std::sync::atomic::AtomicBool;
+use yinz_client::remote_sessions::RemoteTarget;
 use yinz_test_support::{default_timeout, Watched};
-use yinz_types::data::BareKey;
+use yinz_types::data::{BareKey, LayoutInfo, PaneId};
+use yinz_types::input::cli_assets::CliAssets;
 use yinz_types::input::native_terminal::RemoteTransport;
+use yinz_types::internal_ids::TabNumber;
 
 /// A window attached to its source, and that session's end of the attachment.
 struct Source {
@@ -96,10 +99,36 @@ impl Source {
     /// A window on the session "work" of "host", over a forward in `mode` that recovery
     /// replaces from `replacements`.
     fn remote(test: &str, mode: Mode, replacements: &Replacements) -> Self {
+        Self::attach(test, mode, replacements, |_| {})
+    }
+
+    /// The same for the session "old", in a window that takes part in updates and whose
+    /// configuration has changed since its launch read [`launch_settings`].
+    fn on_host(test: &str, mode: Mode, replacements: &Replacements) -> Self {
+        let mut source = Self::attach(test, mode, replacements, |app| {
+            let settings = std::sync::OnceLock::from(launch_settings());
+            app.remote_updates = Some(Arc::new(settings));
+        });
+        source.app.settings.remote_transport = Some(RemoteTransport::Quic);
+        assert_ne!(source.app.remote_settings(), launch_settings());
+        source
+            .peer
+            .send(ServerToClientMsg::RenamedSession { name: "old".into() });
+        source.pump("the source's name", |app| app.session_label() == "old");
+        source
+    }
+
+    fn attach(
+        test: &str,
+        mode: Mode,
+        replacements: &Replacements,
+        configure: impl FnOnce(&mut App),
+    ) -> Self {
         let (root, paths) = own_paths();
         let (window, _) = RemoteWindow::attach_over(mode, test, true, replacements, |app| {
             app.paths = paths;
             app.hooks = Some(route::HOOKS);
+            configure(app);
         });
         let RemoteWindow {
             app,
@@ -122,6 +151,45 @@ impl Source {
 
     fn stage(&mut self, reattach: crate::remote::Reattach) -> u64 {
         route::stage_remote(&mut self.app, reattach)
+    }
+
+    /// The session asks the window to switch, as **Find tab** and `yinz action switch-session` do.
+    fn request(&mut self, connect_to_session: SessionConnection) {
+        self.app
+            .handle_message(
+                ServerToClientMsg::SwitchSession { connect_to_session },
+                || panic!("the request ended the window"),
+            )
+            .unwrap();
+    }
+
+    /// Lose the source and recover it over a new forward, whose session end becomes the source's.
+    fn reconnect(&mut self, test: &str, replacements: &Replacements) -> Fixture {
+        self.app.lose_connection("lost".into(), Instant::now());
+        assert!(self.app.recovering() && self.app.pending_switch.is_none());
+        let (fixture, prepared) = Fixture::start(test, Mode::Relay);
+        replacements.push(Ok(prepared));
+        let recovery = self.app.recovery.as_ref().unwrap();
+        let due = recovery.reconnecting.as_ref().unwrap().next_retry.unwrap();
+        self.app.recovery_tick(due, SystemTime::now());
+        let mut peer = RemotePeer::new(fixture.accept_peer());
+        peer.opened(&self.app.paints);
+        negotiate(&mut self.app, &self.wakes, &mut peer);
+        peer.send(destination_frame());
+        self.pump("the reconnect", |app| !app.recovering());
+        self.app.recovery_frame_presented(Instant::now());
+        while !matches!(peer.recv(), ClientToServerMsg::TerminalResize { .. }) {}
+        self.peer = peer;
+        fixture
+    }
+
+    /// Have the source's tunnel report `line`, and wait until the window has read it.
+    fn report(&mut self, line: &str) {
+        self.remote.as_ref().unwrap().0.tell(line);
+        let lost = line == "contact-lost";
+        tick_until(&mut self.app, line, |app| {
+            out_of_contact_since(app).is_some() == lost
+        });
     }
 
     fn pump(&mut self, what: &str, done: impl Fn(&App) -> bool) {
@@ -194,7 +262,25 @@ impl Source {
     }
 }
 
-/// A forward to "work" on "other", staged but held until [`Held::release`].
+/// What a window's launch read, unlike what its configuration says later.
+fn launch_settings() -> crate::RemoteSettings {
+    crate::RemoteSettings {
+        env: yinz_types::envs::EnvironmentVariables::from_data(
+            [("SSH_AUTH_SOCK".into(), "/launch/agent.sock".into())].into(),
+        ),
+        transport: RemoteTransport::Ssh,
+    }
+}
+
+/// A switch to the session `name` that asks for nothing else.
+fn named(name: &str) -> SessionConnection {
+    SessionConnection {
+        name: Some(name.into()),
+        ..Default::default()
+    }
+}
+
+/// A forward to "work", staged but held until [`Held::release`].
 struct Held {
     fixture: Fixture,
     release: mpsc::Sender<()>,
@@ -202,10 +288,11 @@ struct Held {
 }
 
 impl Held {
-    fn stage(source: &mut Source, test: &str) -> Self {
+    /// Stage a switch to "other" with `stage`, which gets the held forward and returns its id.
+    fn over(test: &str, stage: impl FnOnce(crate::remote::Reattach) -> u64) -> Self {
         let (fixture, prepared) = Fixture::start(test, Mode::Relay);
         let (release, held) = mpsc::channel();
-        let id = source.stage(route::forward_after(prepared, move || {
+        let id = stage(route::forward_after(prepared, move || {
             held.recv_timeout(default_timeout())
                 .expect("the forward was never released");
         }));
@@ -216,21 +303,46 @@ impl Held {
         }
     }
 
+    /// On the host "other".
+    fn stage(source: &mut Source, test: &str) -> Self {
+        Self::over(test, |forward| source.stage(forward))
+    }
+
+    /// On the window's own host, as its session asks for `target`.
+    fn request(source: &mut Source, test: &str, target: SessionConnection) -> Self {
+        Self::over(test, |forward| {
+            route::prepare_with(&source.app, move |_, _, deadline, cancelled| {
+                forward("work", cancelled, deadline)
+            });
+            let id = source.app.next_connection_id;
+            source.request(target);
+            let pending = source.app.pending_switch.as_ref().expect("a staged switch");
+            assert_eq!(pending.id, id);
+            id
+        })
+    }
+
     fn release(&self) {
         self.release.send(()).unwrap();
     }
 
     /// Let the forward come up and take the session's end of the attachment it carries.
     fn open(&self, source: &mut Source) -> (RemotePeer, Size) {
+        let (peer, assets, _) = self.open_at(source);
+        (peer, assets.terminal_window_size)
+    }
+
+    /// The same with the opening's assets, and the tab and pane it asks for.
+    fn open_at(&self, source: &mut Source) -> (RemotePeer, CliAssets, SessionConnection) {
         self.release();
         let mut peer = RemotePeer::new(self.fixture.accept_peer());
-        let grid = peer.opened(&source.app.paints);
+        let (assets, focus) = peer.opened_at(&source.app.paints);
         source.pump("the switch to open", |app| {
             app.pending_switch
                 .as_ref()
                 .is_some_and(|pending| pending.opening.is_none())
         });
-        (peer, grid)
+        (peer, assets, focus)
     }
 
     fn assert_released(&self) {
@@ -322,7 +434,11 @@ fn a_staged_switch_leaves_its_source_working_in_every_phase() {
             Source::local()
         };
         let teardown = Teardown::hold(&mut source.app);
-        let input = if remote { "work" } else { "source" };
+        let (session, input) = if remote {
+            ("work", "host / work")
+        } else {
+            ("source", "source")
+        };
         let opening = format!("Esc cancels\nOpening: other / work\nInput: {input}");
         let held = Held::stage(&mut source, TEST);
         source.assert_notice(&opening);
@@ -345,7 +461,7 @@ fn a_staged_switch_leaves_its_source_working_in_every_phase() {
             app.pending_switch.as_ref().unwrap().destination == "renamed"
         });
         source.assert_notice(&opening.replace("other / work", "other / renamed"));
-        assert_eq!(source.app.args.session_name.as_deref(), Some(input));
+        assert_eq!(source.app.args.session_name.as_deref(), Some(session));
 
         source.escape();
         assert_detached_silently(&teardown, &mut staged);
@@ -748,35 +864,31 @@ fn an_adopted_switch_brings_its_own_forward_and_leaves_the_old_host() {
 fn lost_contact_with_the_source_outranks_the_switch() {
     const TEST: &str =
         "window::tests::remote_switch::lost_contact_with_the_source_outranks_the_switch";
-    const OPENING: &str = "Esc cancels\nOpening: other / work\nInput: work";
-    fn report(source: &mut Source, line: &str) {
-        source.remote.as_ref().unwrap().0.tell(line);
-        let lost = line == "contact-lost";
-        tick_until(&mut source.app, line, |app| {
-            out_of_contact_since(app).is_some() == lost
-        });
-    }
-    fn assert_contact_notice(source: &mut Source) {
+    const OPENING: &str = "Esc cancels\nOpening: other / work\nInput: host / work";
+    fn assert_contact_notice(source: &mut Source, hint: &str) {
         let scene = source.overlay();
         let drawn = source.app.drawn_contact.clone().expect("a contact notice");
         assert_eq!(drawn.host, "host");
-        source.assert_notice(&drawn.text(100, 12));
+        let text = drawn.text(100, 12);
+        assert_eq!(text.lines().nth(1), Some(hint), "{text}");
+        source.assert_notice(&text);
         assert!(scene.is_some());
     }
+    const SWITCHING: &str = "Typing may be lost: a switch is opening.";
     if stub_ssh() {
         return;
     }
     let mut source = Source::remote(TEST, Mode::Tunnel, &Replacements::default());
     let held = Held::stage(&mut source, TEST);
     source.assert_notice(OPENING);
-    report(&mut source, "contact-lost");
-    assert_contact_notice(&mut source);
+    source.report("contact-lost");
+    assert_contact_notice(&mut source, SWITCHING);
     source.key(Key::Character("k".into()));
     source.escape();
     source.assert_received(BareKey::Char('k'));
     source.assert_received(BareKey::Esc);
     assert_eq!(source.app.pending_switch.as_ref().unwrap().id, held.id);
-    report(&mut source, "contact-restored");
+    source.report("contact-restored");
     source.assert_notice(OPENING);
     source.escape();
     source.assert_unswitched();
@@ -786,7 +898,8 @@ fn lost_contact_with_the_source_outranks_the_switch() {
 
     // A recovery attempt beside a connected source is a failed restart's reconnect, whose own
     // notice Esc cannot dismiss.
-    report(&mut source, "contact-lost");
+    source.report("contact-lost");
+    assert_contact_notice(&mut source, "Typing will be sent when the link returns.");
     let (never, waiting) = mpsc::channel::<()>();
     let waiting = Mutex::new(waiting);
     let attempt = PendingSwitch::stage_recovery(
@@ -809,7 +922,11 @@ fn lost_contact_with_the_source_outranks_the_switch() {
 
     // The tunnel ends during the outage, after typing nobody can deliver.
     let held = Held::stage(&mut source, TEST);
-    assert_contact_notice(&mut source);
+    // The notice changes with the switch, so the window draws it again.
+    source.app.pacer.drawn(Instant::now());
+    source.app.schedule_due_redraws(Instant::now());
+    assert_ne!(source.app.pacer.decide(Instant::now()), Decision::Idle);
+    assert_contact_notice(&mut source, SWITCHING);
     source.key(Key::Character("k".into()));
     source.remote.as_ref().unwrap().0.tell("exit");
     tick_until(&mut source.app, "the helper's exit", App::recovering);
@@ -825,6 +942,332 @@ fn lost_contact_with_the_source_outranks_the_switch() {
     source.app.teardowns.join();
     held.assert_released();
     source.finish();
+}
+
+/// The whole path of a `SwitchSession` on the window's own host: the source works until the first
+/// frame, the session opens at the tab and pane asked for, and the window stays with its host.
+#[test]
+fn a_switch_on_its_host_adopts_the_session_and_keeps_the_host() {
+    use yinz_client::remote_recovery::WRITE_TIMEOUT;
+    const TEST: &str =
+        "window::tests::remote_switch::a_switch_on_its_host_adopts_the_session_and_keeps_the_host";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut source = Source::on_host(TEST, Mode::Tunnel, &replacements);
+    // A session of the same name on this machine, which the window must never reach.
+    let socket = source.app.paths.socket_path(&"work".into()).unwrap();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let local = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    local.set_nonblocking(true).unwrap();
+
+    let teardown = Teardown::hold(&mut source.app);
+    let focus = SessionConnection {
+        tab_position: Some(TabNumber::new(3)),
+        pane_id: Some(PaneId::from_legacy(7, false)),
+        ..Default::default()
+    };
+    let target = SessionConnection {
+        name: Some("work".into()),
+        ..focus.clone()
+    };
+    let held = Held::request(&mut source, TEST, target);
+    source.assert_notice("Esc cancels\nOpening: host / work\nInput: host / old");
+    source.assert_live();
+    // A second request leaves the first one in progress.
+    source.request(named("another"));
+    assert_eq!(source.app.pending_switch.as_ref().unwrap().id, held.id);
+
+    let (mut staged, assets, asked) = held.open_at(&mut source);
+    assert_eq!(asked, focus);
+    assert!(assets.native_remote && assets.native_participant.is_some());
+    assert_eq!(assets.over_ssh, Some(true));
+    let created = RemoteTarget::Create("work".into());
+    assert_eq!(
+        route::prepare_asked(&source.app),
+        [("host".to_owned(), created, launch_settings())]
+    );
+    source.assert_live();
+    let Source { app, wakes, .. } = &mut source;
+    negotiate(app, wakes, &mut staged);
+    source.assert_live();
+    source.report("contact-lost");
+    staged.send(destination_frame());
+    source.pump("the adoption", |app| app.connection_id == held.id);
+
+    assert_detached_silently(&teardown, &mut source.peer);
+    teardown.gate.open();
+    source.app.teardowns.join();
+    let (old, _) = source.remote.as_ref().unwrap();
+    assert!(old.reaped() && !old.socket().exists());
+    // The old tunnel's silence went with it.
+    source.app.recovery_tick(Instant::now(), SystemTime::now());
+    assert_eq!(source.app.contact_overlay(Instant::now()), None);
+    assert_eq!(source.overlay(), None);
+    let app = &mut source.app;
+    assert!(matches!(&app.endpoint,
+        session::Endpoint::Forwarded(Some(host)) if host == "host"));
+    assert_eq!(app.session_label(), "work");
+    assert_eq!(app.write_timeout, Some(WRITE_TIMEOUT));
+    assert_eq!(
+        app.prepared.as_ref().unwrap().socket(),
+        held.fixture.socket()
+    );
+    app.send(ClientToServerMsg::Paste("typed".into())).unwrap();
+    while !matches!(staged.recv(), ClientToServerMsg::Paste(text) if text == "typed") {}
+
+    // An update records the same host and settings, and a loss reconnects to the new session.
+    let record = app.remote_target().unwrap().expect("a remote target");
+    assert_eq!(record.host, "host");
+    assert_eq!(record.env, launch_settings().env);
+    assert_eq!(record.transport, launch_settings().transport);
+    drop(staged);
+    source.pump("the loss", App::recovering);
+    source.app.recovery_tick(Instant::now(), SystemTime::now());
+    source.pump("the attempt", |app| app.pending_switch.is_none());
+    assert_eq!(*replacements.names.lock().unwrap(), ["work"]);
+    assert!(source.app.recovering());
+    assert_eq!(
+        local.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the window connected to a local session"
+    );
+    source.finish();
+    held.assert_released();
+}
+
+/// The host creates or restores the session, and its refusal leaves the window where it was.
+#[test]
+fn a_switch_on_its_host_asks_for_a_missing_session_to_be_created() {
+    const TEST: &str =
+        "window::tests::remote_switch::a_switch_on_its_host_asks_for_a_missing_session_to_be_created";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::on_host(TEST, Mode::Relay, &Replacements::default());
+    let ssh = tempfile::tempdir().unwrap();
+    let calls = ssh.path().join("calls");
+    yinz_test_support::write_warm_script(
+        &ssh.path().join("ssh"),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\necho 'no space for a session' >&2\nexit 1",
+            calls.display()
+        ),
+    );
+    let env = yinz_types::envs::EnvironmentVariables::from_data(
+        [("PATH".into(), ssh.path().to_str().unwrap().into())].into(),
+    );
+    let sockets = source.app.paths.socket_dir().to_owned();
+    route::prepare_with(&source.app, move |target, _, deadline, cancelled| {
+        yinz_client::remote_sessions::prepare_remote(
+            &sockets, "host", target, None, &env, deadline, cancelled,
+        )
+    });
+    source.request(named("missing"));
+    source.pump("the refusal", |app| app.pending_switch.is_none());
+    let calls = std::fs::read_to_string(calls).unwrap();
+    assert!(calls.contains("'--create' '--' 'missing'"), "{calls}");
+    let notice = source.app.switch_notice.take().unwrap();
+    assert!(
+        notice.starts_with("Could not switch to host / missing. Esc dismisses.\n")
+            && notice.contains("no space for a session"),
+        "{notice}"
+    );
+    source.assert_unswitched();
+    source.finish();
+}
+
+/// What the terminal client refuses on an SSH host, before anything runs.
+#[test]
+fn a_switch_on_its_host_refuses_what_it_cannot_pass_on() {
+    const TEST: &str =
+        "window::tests::remote_switch::a_switch_on_its_host_refuses_what_it_cannot_pass_on";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::on_host(TEST, Mode::Relay, &Replacements::default());
+    let unnamed = "Could not switch to a new session on host. Esc dismisses.\n\
+                   A switch on an SSH host needs a session name. To start a session there, run \
+                   `yinz terminal --remote host NAME --create`.";
+    let overridden = "Could not switch to host / work. Esc dismisses.\n\
+                      A switch on an SSH host cannot change the layout or directory. Switch to \
+                      the session by its name alone.";
+    let layout = SessionConnection {
+        layout: Some(LayoutInfo::BuiltIn("default".into())),
+        ..named("work")
+    };
+    let directory = SessionConnection {
+        cwd: Some("/tmp".into()),
+        ..named("work")
+    };
+    for (target, notice) in [
+        (SessionConnection::default(), unnamed),
+        (layout, overridden),
+        (directory, overridden),
+    ] {
+        source.request(target);
+        assert!(source.app.pending_switch.is_none());
+        source.assert_notice(notice);
+        source.escape();
+        assert_eq!(source.overlay(), None);
+        source.assert_unswitched();
+    }
+    assert_eq!(route::prepare_asked(&source.app), []);
+    source.finish();
+}
+
+#[test]
+fn escape_cancels_only_the_switch_on_its_host_in_every_phase() {
+    const TEST: &str =
+        "window::tests::remote_switch::escape_cancels_only_the_switch_on_its_host_in_every_phase";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::on_host(TEST, Mode::Relay, &Replacements::default());
+    for phase in ["preparing", "open", "before the first frame"] {
+        let teardown = Teardown::hold(&mut source.app);
+        let held = Held::request(&mut source, TEST, named("work"));
+        let mut staged = None;
+        if phase != "preparing" {
+            let (mut peer, _) = held.open(&mut source);
+            if phase == "before the first frame" {
+                let Source { app, wakes, .. } = &mut source;
+                negotiate(app, wakes, &mut peer);
+            }
+            staged = Some(peer);
+        }
+        source.escape();
+        match &mut staged {
+            Some(staged) => assert_detached_silently(&teardown, staged),
+            // The forward comes up after the cancellation, so nothing connects through it.
+            None => held.release(),
+        }
+        teardown.gate.open();
+        source.assert_unswitched();
+        assert!(source.app.switch_notice.is_none(), "{phase}");
+        source.app.teardowns.join();
+        held.assert_released();
+        assert!(teardown.saw(RecoveryEvent::WorkerJoined(held.id)));
+    }
+    source.finish();
+}
+
+const DROPPED: &str = "Could not switch to host / work. Esc dismisses.\n\
+                       The connection to the current session was lost while the switch was opening.";
+
+#[test]
+fn a_switch_dropped_with_its_source_is_reported_after_reconnecting() {
+    const TEST: &str =
+        "window::tests::remote_switch::a_switch_dropped_with_its_source_is_reported_after_reconnecting";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut source = Source::on_host(TEST, Mode::Relay, &replacements);
+    let held = Held::request(&mut source, TEST, named("work"));
+    held.release();
+    let _first = source.reconnect(TEST, &replacements);
+    source.assert_notice(DROPPED);
+    // Lost again before anyone read it.
+    let _second = source.reconnect(TEST, &replacements);
+    source.assert_notice(DROPPED);
+    source.escape();
+    assert_eq!(source.overlay(), None);
+    source.assert_unswitched();
+    // Each loss reports only its own switch.
+    let _third = source.reconnect(TEST, &replacements);
+    assert_eq!(source.overlay(), None);
+    source.app.teardowns.join();
+    held.assert_released();
+    source.finish();
+}
+
+/// The window ends in place of reconnecting: at once, after a refused attempt, on a frame it
+/// cannot read, or without a window to say so.
+#[test]
+fn a_switch_dropped_with_its_source_is_named_where_the_window_stops() {
+    const TEST: &str =
+        "window::tests::remote_switch::a_switch_dropped_with_its_source_is_named_where_the_window_stops";
+    const DROPPED: &str = "the switch to host / work was dropped because the connection to its \
+                           source was lost: ";
+    if stub_ssh() {
+        return;
+    }
+    for case in ["at once", "refused", "malformed", "stderr"] {
+        let replacements = Replacements::default();
+        let mut source = Source::on_host(TEST, Mode::Relay, &replacements);
+        source.app.show_errors = case != "stderr";
+        let held = Held::request(&mut source, TEST, named("work"));
+        held.release();
+        let denied = "Permission denied (publickey).";
+        let cause = match case {
+            "malformed" => {
+                let error = anyhow::Error::new(MalformedAttachment);
+                let cause = error.to_string();
+                source.app.fail_with(error, || panic!("the window exited"));
+                cause
+            },
+            "refused" => {
+                source.app.lose_connection("lost".into(), Instant::now());
+                assert!(source.app.recovering());
+                replacements.push(Err(anyhow!(denied)));
+                source.app.recovery_tick(Instant::now(), SystemTime::now());
+                source.pump("the refusal", |app| app.startup_error.is_some());
+                denied.to_owned()
+            },
+            _ => {
+                source.app.lose_connection(denied.into(), Instant::now());
+                denied.to_owned()
+            },
+        };
+        let app = &mut source.app;
+        assert!(app.recovery.is_none() && app.pending_switch.is_none());
+        let expected = format!("{DROPPED}{cause}");
+        let error = app.error.as_ref().expect("the run fails");
+        assert!(
+            format!("{error:#}").starts_with(&expected),
+            "{case}: {error:#}"
+        );
+        match &app.startup_error {
+            Some(text) => assert!(text.contains(&expected), "{case}: {text}"),
+            None => assert!(case == "stderr" && app.exit_requested),
+        }
+        app.teardowns.join();
+        held.assert_released();
+        source.finish();
+    }
+}
+
+/// The user ended these, or the session did, so there is nothing to explain.
+#[test]
+fn a_switch_that_ends_with_its_window_is_not_reported() {
+    const TEST: &str =
+        "window::tests::remote_switch::a_switch_that_ends_with_its_window_is_not_reported";
+    if stub_ssh() {
+        return;
+    }
+    for case in ["session exit", "cancelled recovery"] {
+        let mut source = Source::on_host(TEST, Mode::Relay, &Replacements::default());
+        let held = Held::request(&mut source, TEST, named("work"));
+        held.release();
+        if case == "session exit" {
+            source.peer.send(ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Normal,
+            });
+            source.pump(case, |app| app.exit_requested);
+        } else {
+            source.app.lose_connection("lost".into(), Instant::now());
+            source.app.cancel_recovery();
+        }
+        let app = &mut source.app;
+        assert!(app.exit_requested && app.pending_switch.is_none(), "{case}");
+        assert!(app.error.is_none() && app.startup_error.is_none(), "{case}");
+        assert_eq!(app.cancelled.is_some(), case != "session exit", "{case}");
+        app.teardowns.join();
+        held.assert_released();
+        source.finish();
+    }
 }
 
 /// SIGTERM reaches a launched window that has an SSH switch open. Its teardown is held until the

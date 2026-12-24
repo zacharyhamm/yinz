@@ -22,8 +22,8 @@ use crate::render::pacing::{Decision, Pacer};
 use crate::render::renderer::{Band, Frame, Renderer};
 use crate::render::retained::{blink_active, blink_damage, RetainedScene};
 use crate::render::scene::{
-    notice_scene, BlinkPhase, ButtonEdges, ContactNotice, CursorOptions, Margins, Notice,
-    NoticeScroll, RecoveryNotice, RowContext, RowScene, SceneInputs,
+    notice_scene, BlinkPhase, ButtonEdges, ContactNotice, CursorOptions, Margins, NamedSession,
+    Notice, NoticeScroll, RecoveryNotice, RowContext, RowScene, SceneInputs,
 };
 use crate::render::scroll_animation::{ScrollAnimations, ScrollLayer, ScrollSettings};
 use crate::resume;
@@ -191,6 +191,9 @@ struct App {
     next_connection_id: u64,
     pending_switch: Option<PendingSwitch>,
     switch_notice: Option<String>,
+    /// The switch that the loss of its source dropped, as its messages name it, until the window
+    /// has reconnected or ended and says so.
+    dropped_switch: Option<String>,
     canceled_switch_escape: bool,
     overlay_consumed_keys: HashSet<PhysicalKey>,
     recorder: Recorder,
@@ -524,7 +527,7 @@ struct PendingSwitch {
     /// The recovery attempt this stages; `None` for a switch. Declared after the sender, so
     /// the attempt's forward outlives the detach that sender sends when dropped.
     attempt: Option<Attempt>,
-    /// The SSH opening of a switch to a session on another host; `None` for a local session and
+    /// The SSH opening of a switch to a session on an SSH host; `None` for a local session and
     /// a recovery attempt. Declared last, for the same reason.
     remote: Option<recovery::StagedRemote>,
 }
@@ -632,24 +635,12 @@ impl PendingSwitch {
         })
     }
 
-    /// A local switch opens a local session; a recovery attempt or a switch to another host,
-    /// the forwarded one it prepared.
+    /// A local switch opens a local session; a recovery attempt or a switch on an SSH host, the
+    /// forwarded one it prepared.
     fn endpoint(&self) -> session::Endpoint {
         match self.remote_opening() {
             None => session::Endpoint::Local,
             Some(opening) => session::Endpoint::Forwarded(Some(opening.host.clone())),
-        }
-    }
-
-    /// How a switch's notices name its destination: with the host, if it is on another one.
-    fn label(&self) -> String {
-        match self
-            .remote
-            .as_ref()
-            .and_then(recovery::StagedRemote::opening)
-        {
-            None => self.destination.clone(),
-            Some(opening) => format!("{} / {}", opening.host, self.destination),
         }
     }
 
@@ -2447,6 +2438,7 @@ impl App {
             next_connection_id: 1,
             pending_switch: None,
             switch_notice: None,
+            dropped_switch: None,
             canceled_switch_escape: false,
             overlay_consumed_keys: HashSet::new(),
             recorder,
@@ -4441,6 +4433,9 @@ impl App {
         self.pacer.schedule();
     }
 
+    /// Open the session `target` asks for beside the current one: a local one through `stage`, or
+    /// one on the window's own SSH host. A forwarded window never calls `stage`, so it cannot open
+    /// a local session of the same name.
     fn begin_switch(
         &mut self,
         target: SessionConnection,
@@ -4451,12 +4446,21 @@ impl App {
         }
         let id = self.next_connection_id;
         self.next_connection_id += 1;
-        let destination = target
+        let mut destination = target
             .name
             .as_ref()
-            .map_or_else(|| "a new session".to_owned(), |name| format!("{name}"));
-        if matches!(self.endpoint, session::Endpoint::Forwarded(_)) {
-            let error = match &target.name {
+            .map_or_else(|| "a new session".to_owned(), ToString::to_string);
+        let staged = match &self.endpoint {
+            session::Endpoint::Local => stage(self, id, target, destination.clone()),
+            session::Endpoint::Forwarded(Some(host)) if self.hooks.is_some() => {
+                destination = match &target.name {
+                    Some(name) => format!("{host} / {name}"),
+                    None => format!("a new session on {host}"),
+                };
+                PendingSwitch::stage_on_host(self, id, host.clone(), target)
+            },
+            // Without the host or a way to reach it, this window cannot prepare another forward.
+            session::Endpoint::Forwarded(_) => Err(match &target.name {
                 Some(name) => anyhow!(
                     "Open a fresh forward to the destination on the same remote host, or use {}.",
                     self.endpoint.ansi_attach(name.as_str())
@@ -4464,11 +4468,9 @@ impl App {
                 None => anyhow!(
                     "Create a new session on the same remote host and open a fresh forward to it."
                 ),
-            };
-            self.show_switch_notice(&destination, &error);
-            return;
-        }
-        match stage(self, id, target, destination.clone()) {
+            }),
+        };
+        match staged {
             Ok(pending) => {
                 self.switch_notice = None;
                 self.capture_pending = None;
@@ -4643,17 +4645,27 @@ impl App {
         // The adopted attachment holds no pointer state for this client.
         self.last_mouse = None;
         // A failed restart's reconnect says the window was not updated and how to recover, as
-        // does a remote successor's fallback once its recovery attempt lands (#260).
-        let (restarted, adopted) = match pending.attempt {
-            Some(_) => (self.restart_recovery.take(), self.adopted_notice.take()),
-            None => (None, None),
+        // does a remote successor's fallback once its recovery attempt lands (#260). A recovery
+        // also names the switch that the loss dropped, and leaves a notice nobody dismissed yet.
+        let (restarted, adopted, dropped, undismissed) = match pending.attempt {
+            Some(_) => (
+                self.restart_recovery.take(),
+                self.adopted_notice.take(),
+                self.take_dropped_switch_notice(),
+                self.switch_notice.take(),
+            ),
+            None => (None, None, None, None),
         };
-        self.switch_notice = pending
+        let explained = pending
             .restart
             .as_ref()
             .or(restarted.as_ref())
             .map(restart::FailedRestart::notice)
             .or(adopted);
+        self.switch_notice = match (explained, dropped) {
+            (Some(explained), Some(dropped)) => Some(format!("{explained}\n{dropped}")),
+            (explained, dropped) => explained.or(dropped).or(undismissed),
+        };
         self.connection_geometry = ConnectionGeometry::new(size, now);
         self.connection_geometry.reported = geometry;
         self.connection_geometry.received_frame = true;
@@ -4691,7 +4703,6 @@ impl App {
         self.drawn_recovery.clone_from(&recovery);
         let contact = self.contact_overlay(now);
         self.drawn_contact.clone_from(&contact);
-        let destination = self.pending_switch.as_ref().map(PendingSwitch::label);
         let notice = if let Some(text) = self.startup_error.as_deref() {
             match &mut self.error_screen {
                 ErrorScreen::RecoveryStopped { scroll, .. } => Notice::Stopped(text, scroll),
@@ -4726,15 +4737,23 @@ impl App {
             })
         {
             Notice::Text(&failed.overlay)
-        } else if let Some(destination) = &destination {
+        } else if let Some(pending) = &self.pending_switch {
             Notice::Pending {
-                destination,
-                input_source: self.connection_geometry.received_frame.then_some(
-                    self.args
-                        .session_name
-                        .as_deref()
-                        .unwrap_or("current session"),
-                ),
+                destination: pending.named(),
+                input_source: self
+                    .connection_geometry
+                    .received_frame
+                    .then_some(NamedSession {
+                        host: match &self.endpoint {
+                            session::Endpoint::Local => None,
+                            session::Endpoint::Forwarded(host) => host.as_deref(),
+                        },
+                        session: self
+                            .args
+                            .session_name
+                            .as_deref()
+                            .unwrap_or("current session"),
+                    }),
             }
         } else if !self.connection_geometry.received_frame {
             Notice::Text(
@@ -5293,8 +5312,9 @@ impl App {
             if !repeat {
                 self.canceled_switch_escape = false;
                 // A failed restart's reconnect is the window's only way back to a live
-                // attachment, so Esc never cancels it. Under a contact notice nobody sees that
-                // a switch is opening, so Esc is for the pane.
+                // attachment, so Esc never cancels it. Under a contact notice all input is for the
+                // silent session, Esc too, although the notice says that a switch is opening. Esc
+                // cancels it once contact returns and the opening notice shows again.
                 if press.modifiers.is_empty()
                     && self.contact_overlay(now).is_none()
                     && self
@@ -5508,7 +5528,8 @@ impl App {
     /// After attach, a window recovers a lost connection when it can. A remote desktop window
     /// without a replacement forward explains the loss. A signal keeps its exit status even
     /// when the forward closes before the signal's wake arrives. A write that failed because
-    /// the server was ending the attachment is not a failure: the server's reason decides.
+    /// the server was ending the attachment is not a failure: the server's reason decides. A loss
+    /// that ends the window names the switch it dropped, if one was staged.
     fn fail_with(&mut self, mut error: anyhow::Error, exit: impl FnOnce()) {
         if let Some(ended) = self.server_end_after(&error) {
             match self.finish_server_end(ended) {
@@ -5520,6 +5541,13 @@ impl App {
                 },
                 Err(reason) => error = reason,
             }
+        }
+        // Before the indexed context, which has to stay outermost for the startup error window.
+        if connection_lost(&error)
+            && self.recovery_cancelled_status().is_none()
+            && !self.recoverable()
+        {
+            error = self.with_dropped_switch(error);
         }
         let indexed_startup = self.indexed_startup.take();
         let error = if let Some(name) = &indexed_startup {

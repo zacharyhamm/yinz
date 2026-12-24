@@ -7875,6 +7875,37 @@ fn indexed_graphical_startup_reports_close_refusal_and_capture_expiry() {
     }
 }
 
+/// The error window of an indexed startup shows the cause before its index guidance. The switch
+/// that the loss dropped is part of that cause.
+#[test]
+fn indexed_graphical_startup_names_the_switch_a_loss_drops() {
+    let (_directory, mut app) = startup_error_app(true);
+    app.connection_geometry.received_frame = false;
+    app.args.session_name = Some("selected".into());
+    app.indexed_startup = app.args.session_name.clone();
+    let (sender, _peer) = switch_peer();
+    app.sender = Some(sender);
+    let (tx, messages) = reader_queue();
+    app.messages = Some(messages);
+    let (destination, _destination_peer) = switch_peer();
+    let opened = Ok(("destination".into(), destination));
+    let _events = stage_test_switch(&mut app, 1, Instant::now(), opened);
+    let error = closed_reader(&app, tx);
+    app.fail_with(error, || panic!("the startup error stays on screen"));
+    let text = app.startup_error.as_deref().unwrap();
+    let guidance = "Indexed attachment to session \"selected\" failed.";
+    assert!(
+        text.starts_with(&format!(
+            "Yinz could not start. Press Esc or close this window to exit.\n\
+             the switch to destination was dropped because the connection to its source was \
+             lost: the native session connection closed unexpectedly\n{guidance}"
+        )),
+        "{text}"
+    );
+    assert_eq!(text.matches(guidance).count(), 1, "{text}");
+    assert!(connection_lost(app.error.as_ref().unwrap()));
+}
+
 #[test]
 fn indexed_graphical_startup_cannot_promote_a_switch_after_capture_deadline() {
     for expired in [false, true] {
@@ -8574,6 +8605,92 @@ fn connection_lost_during_a_signal_keeps_the_signal_status() {
     assert_eq!(app.cancelled, Some(143));
 }
 
+/// The same windows as without a switch, each with one staged: the error and the window that
+/// explains it name the switch that goes with them.
+#[cfg(unix)]
+#[test]
+fn connection_lost_names_the_switch_it_drops() {
+    const DROPPED: &str = "the switch to destination was dropped because the connection to its \
+                           source was lost: the native session connection closed unexpectedly";
+    for case in [
+        "explained",
+        "terminal stderr",
+        "local",
+        "unknown host",
+        "library forward",
+    ] {
+        let (mut app, _peer, tx) = connection_lost_app(case != "terminal stderr");
+        match case {
+            "local" => app.endpoint = session::Endpoint::Local,
+            "unknown host" => app.endpoint = session::Endpoint::Forwarded(None),
+            "library forward" => app.attachment = None,
+            _ => {},
+        }
+        let (destination, _destination_peer) = switch_peer();
+        let opened = Ok(("destination".into(), destination));
+        let _events = stage_test_switch(&mut app, 9, Instant::now(), opened);
+        let error = closed_reader(&app, tx);
+        let mut exited = false;
+        app.fail_with(error, || exited = true);
+        assert_eq!(exited, case != "explained", "{case}");
+        if case == "explained" {
+            assert_connection_lost_window(&app, DROPPED);
+            assert!(app.pending_switch.is_none());
+        } else {
+            assert!(app.startup_error.is_none(), "{case}");
+        }
+        let error = app.error.as_ref().unwrap();
+        assert_eq!(format!("{error:#}"), DROPPED, "{case}");
+        assert!(connection_lost(error), "{case}");
+    }
+}
+
+/// A reconnect the window staged itself is not a switch the user waits for.
+#[cfg(unix)]
+#[test]
+fn connection_lost_does_not_name_a_failed_restarts_reconnect() {
+    let (mut app, _peer, tx) = connection_lost_app(true);
+    let (destination, _destination_peer) = switch_peer();
+    let opened = Ok(("destination".into(), destination));
+    let _events = stage_test_switch(&mut app, 9, Instant::now(), opened);
+    let target = SessionConnection {
+        name: Some("destination".into()),
+        ..Default::default()
+    };
+    app.pending_switch.as_mut().unwrap().restart = Some(restart::FailedRestart::new(
+        yinz_types::data::ClientId::new(7),
+        &target,
+        "refused".into(),
+        &session::Endpoint::Local,
+        &app.opts,
+    ));
+    let error = closed_reader(&app, tx);
+    app.fail_with(error, || panic!("the lost connection stays on screen"));
+    assert_connection_lost_window(&app, "the native session connection closed unexpectedly");
+}
+
+/// A signal ends the run, so its status and its error stay as they are without a switch.
+#[cfg(unix)]
+#[test]
+fn connection_lost_during_a_signal_leaves_out_the_switch() {
+    let (mut app, _peer, tx) = connection_lost_app(true);
+    let (destination, _destination_peer) = switch_peer();
+    let opened = Ok(("destination".into(), destination));
+    let _events = stage_test_switch(&mut app, 9, Instant::now(), opened);
+    let attachment = app.attachment.clone().unwrap();
+    assert!(attachment.attach());
+    assert!(!attachment.cancel(143), "the run had attached");
+    let error = closed_reader(&app, tx);
+    let mut exited = false;
+    app.fail_with(error, || exited = true);
+    assert!(exited && app.startup_error.is_none());
+    assert_eq!(app.cancelled, Some(143));
+    assert_eq!(
+        app.error.as_ref().unwrap().to_string(),
+        "the native session connection closed unexpectedly"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn connection_lost_window_draws_its_explanation_first() {
@@ -8701,7 +8818,21 @@ impl RemotePeer {
 
     /// The opening and palette seeds; returns the opening's assets.
     fn opened_assets(&mut self, paints: &Paints) -> yinz_types::input::cli_assets::CliAssets {
-        let ClientToServerMsg::AttachClient { cli_assets, .. } = self.recv() else {
+        self.opened_at(paints).0
+    }
+
+    /// The opening and palette seeds; returns the opening's assets, and the tab and pane it asks
+    /// for as a switch's target names them.
+    fn opened_at(
+        &mut self,
+        paints: &Paints,
+    ) -> (yinz_types::input::cli_assets::CliAssets, SessionConnection) {
+        let ClientToServerMsg::AttachClient {
+            cli_assets,
+            tab_number_to_focus,
+            pane_to_focus,
+        } = self.recv()
+        else {
             panic!("the attachment did not open with AttachClient");
         };
         for seed in crate::emulation::palette::seed_messages(paints) {
@@ -8710,7 +8841,12 @@ impl RemotePeer {
                 std::mem::discriminant(&seed)
             );
         }
-        cli_assets
+        let focus = SessionConnection {
+            tab_position: tab_number_to_focus,
+            pane_id: pane_to_focus,
+            ..Default::default()
+        };
+        (cli_assets, focus)
     }
 
     /// Answer the window's native offer, as a session selecting portable media does.
@@ -9356,8 +9492,14 @@ fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
     );
     let switching = notice_scene(
         Notice::Pending {
-            destination: "renamed",
-            input_source: Some("renamed"),
+            destination: NamedSession {
+                host: None,
+                session: "renamed",
+            },
+            input_source: Some(NamedSession {
+                host: Some("host"),
+                session: "renamed",
+            }),
         },
         &mut window.app.cache,
         (768, 384),

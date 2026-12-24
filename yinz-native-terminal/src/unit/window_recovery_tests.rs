@@ -52,8 +52,15 @@ fn suspend_detection_restarts_after_a_backwards_wall_clock_step() {
 }
 
 fn contact_text(host: &str, seconds: u64, columns: u32, rows: u32) -> String {
-    let host = host.to_owned();
-    ContactNotice { host, seconds }.text(columns, rows)
+    contact_notice(host, seconds, false).text(columns, rows)
+}
+
+fn contact_notice(host: &str, seconds: u64, switching: bool) -> ContactNotice {
+    ContactNotice {
+        host: host.to_owned(),
+        seconds,
+        switching,
+    }
 }
 
 #[test]
@@ -88,6 +95,39 @@ fn contact_notice_shortens_the_hint_and_the_host_before_the_time() {
     assert_eq!(text(3, 1), "12s");
     assert_eq!(text(2, 1), "…");
     assert_eq!(contact_text("box", 3, 2, 1), "3s");
+}
+
+/// The window may adopt the switch before the silent session gets what was typed.
+#[test]
+fn contact_notice_promises_no_delivery_while_a_switch_opens() {
+    let text = |columns, rows| contact_notice("box", 12, true).text(columns, rows);
+    assert_eq!(
+        text(100, 12),
+        "No contact with box for 12 s\nTyping may be lost: a switch is opening."
+    );
+    assert_eq!(
+        text(28, 4),
+        "No contact with box for 12 s\nTyping may be lost: a switch\nis opening."
+    );
+    assert_eq!(
+        text(28, 2),
+        "No contact with box for 12 s\nTyping may be lost"
+    );
+    assert_eq!(
+        text(20, 3),
+        "No contact with box\nfor 12 s\nTyping may be lost"
+    );
+    assert_eq!(text(20, 2), "No contact for 12 s\nTyping may be lost");
+    assert_eq!(text(28, 1), "No contact for 12 s");
+    for (columns, rows) in (2..=60).flat_map(|columns| (1..=5).map(move |r| (columns, r))) {
+        let text = text(columns, rows);
+        assert!(!text.contains("sent"), "{columns}x{rows}: {text:?}");
+        // The two hints differ in length, but not in where the time and the host give way.
+        assert!(
+            text.lines().any(|line| line.contains("12")) || columns == 2,
+            "{columns}x{rows}: {text:?}"
+        );
+    }
 }
 
 #[test]
