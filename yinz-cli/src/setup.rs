@@ -465,7 +465,7 @@ impl Setup {
                 && let Some(ignored) = search
                     .xdg_config_dir()
                     .map(|dir| dir.join(CONFIG_NAME))
-                    .filter(|ignored| *ignored != config_file && ignored.exists())
+                    .filter(|ignored| ignored.exists() && !same_file(ignored, &config_file))
             {
                 writeln!(
                     &mut message,
@@ -591,6 +591,12 @@ impl Setup {
             );
         };
     }
+}
+
+/// Whether two paths lead to one file, for instance through a linked directory.
+fn same_file(one: &Path, other: &Path) -> bool {
+    one == other
+        || matches!((one.canonicalize(), other.canonicalize()), (Ok(one), Ok(other)) if one == other)
 }
 
 #[cfg(test)]

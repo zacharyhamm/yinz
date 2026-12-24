@@ -532,6 +532,49 @@ fn a_check_and_a_start_keep_a_platform_configuration_in_use() {
     assert!(check.contains(&ignored), "{check}");
 }
 
+/// A link from the home directory to the platform one leads to the file in use, so nobody is told
+/// that it is ignored and to keep only one of the two.
+#[cfg(unix)]
+#[test]
+fn a_check_does_not_report_a_linked_configuration_as_ignored() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home/.config/yinz");
+    let platform = root.path().join("xdg/yinz");
+    fs::create_dir_all(home.parent().unwrap()).unwrap();
+    fs::create_dir_all(&platform).unwrap();
+    fs::write(platform.join("config.kdl"), "").unwrap();
+    let ignored = || {
+        let output = isolated_command(root.path())
+            .env("HOME", root.path().join("home"))
+            .env("XDG_CONFIG_HOME", root.path().join("xdg"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .args(["setup", "--check"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let check = String::from_utf8(output.stdout).unwrap();
+        let used = format!(
+            "[LOOKING FOR CONFIG FILE FROM]: {:?}",
+            home.join("config.kdl")
+        );
+        assert!(check.contains(&used), "{check}");
+        check.contains("[IGNORED CONFIG FILE]")
+    };
+
+    symlink(&platform, &home).unwrap();
+    assert!(!ignored(), "a linked directory");
+    fs::remove_file(&home).unwrap();
+    fs::create_dir(&home).unwrap();
+    symlink(platform.join("config.kdl"), home.join("config.kdl")).unwrap();
+    assert!(!ignored(), "a linked file");
+    fs::remove_file(home.join("config.kdl")).unwrap();
+    assert!(ignored(), "a home directory without the file");
+    fs::copy(platform.join("config.kdl"), home.join("config.kdl")).unwrap();
+    assert!(ignored(), "a file of its own");
+}
+
 #[test]
 fn underline_metrics_setup_validation_points_to_a_copyable_example() {
     use yinz_config::config::Config;
