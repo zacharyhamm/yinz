@@ -9,7 +9,7 @@ use super::{
     runtime_parity::{assert_same_cells, cells},
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 use yinz_builtins::tab_bar::TabBar;
 use yinz_plugin_sdk::{
     testing::{parent, Harness},
@@ -46,6 +46,8 @@ struct Exempt {
     unmarked: usize,
     /// Hovers and clicks on those frames, whose targets are elsewhere now.
     pointer_events: usize,
+    /// Hovers and clicks on the host name in the other frames. The recorded plugin had no target there.
+    host_name_events: usize,
 }
 
 struct Replay {
@@ -55,6 +57,8 @@ struct Replay {
     mode: ModeInfo,
     tabs: Vec<TabInfo>,
     last_frame_exempt: bool,
+    /// The columns of the host name in the last frame, if that shows all of it.
+    host_name: Range<usize>,
     exempt: Exempt,
     _root: tempfile::TempDir,
 }
@@ -80,6 +84,7 @@ impl Replay {
             mode: ModeInfo::default(),
             tabs: vec![],
             last_frame_exempt: false,
+            host_name: 0..0,
             exempt: Exempt::default(),
             _root: root,
         };
@@ -135,6 +140,14 @@ impl Replay {
             self.exempt.pointer_events += 1;
             return;
         }
+        if let Event::Mouse(Mouse::Hover(0, col) | Mouse::LeftClick(0, col)) = &event
+            && self.host_name.contains(col)
+        {
+            let recorded = self.advance(json!(["update", event]));
+            assert_eq!(recorded["commands"], json!([]), "{event:?}");
+            self.exempt.host_name_events += 1;
+            return;
+        }
         let redraw = self.recorded(json!(["update", event]));
         let done = self.plugin.update(CLIENT, event.clone()).unwrap();
         assert_eq!(done.value, Ok(v1::Value::Unit), "{event:?}");
@@ -160,6 +173,7 @@ impl Replay {
         let (rows, cols) = (rows.max(1), cols.max(1));
         let what = format!("{:?} {rows}x{cols}", self.mode.mode);
         self.last_frame_exempt = self.exempts(recorded, &frame, rows, cols);
+        self.host_name = 0..self.host_name_columns(&frame, cols);
         if self.last_frame_exempt {
             assert!(fits(&frame, rows, cols, &self.mode), "{what}: {frame}");
             return;
@@ -190,6 +204,24 @@ impl Replay {
         self.exempt.reordered += usize::from(reordered);
         self.exempt.unmarked += usize::from(unmarked);
         overran || reordered || unmarked
+    }
+
+    /// How many columns a frame starts with for the host name, or none if that is not whole.
+    fn host_name_columns(&self, frame: &str, cols: usize) -> usize {
+        let name = if self.hostname.is_empty() {
+            "Yinz"
+        } else {
+            &self.hostname
+        };
+        let label = format!(" {name} ");
+        let drawn = cells(frame, 1, cols, &self.mode);
+        let length = label.chars().count();
+        let start = drawn[0].iter().take(length);
+        if start.clone().map(|cell| cell.character).eq(label.chars()) {
+            start.map(TerminalCharacter::width).sum()
+        } else {
+            0
+        }
     }
 
     /// Whether a row leaves out a tab and has no overflow marker. The recorded plugin drew either
@@ -283,7 +315,8 @@ fn tab_bar_rust_plugin_matches_recorded_titles_overflow_and_modes() {
             overran: 658,
             reordered: 49,
             unmarked: 321,
-            pointer_events: 0
+            pointer_events: 0,
+            host_name_events: 0,
         }
     );
 }
@@ -493,7 +526,8 @@ fn tab_bar_rust_plugin_matches_recorded_markers_multiplayer_and_themes() {
             overran: 1055,
             reordered: 25,
             unmarked: 366,
-            pointer_events: 0
+            pointer_events: 0,
+            host_name_events: 0,
         }
     );
 }
@@ -549,7 +583,8 @@ fn tab_bar_rust_plugin_matches_recorded_mouse_ranges_and_breadcrumbs() {
             overran: 114,
             reordered: 0,
             unmarked: 669,
-            pointer_events: 2214
+            pointer_events: 2214,
+            host_name_events: 2106,
         }
     );
 }
@@ -637,7 +672,8 @@ fn tab_bar_rust_plugin_matches_recorded_swap_scroll_and_styled_hint_lifetimes() 
                 reordered: 0,
                 // Without the swap layout, its place goes to the scroll position, which fits more often.
                 unmarked: if hidden { 936 } else { 708 },
-                pointer_events: 0
+                pointer_events: 0,
+                host_name_events: 0,
             }
         );
     }
@@ -699,7 +735,8 @@ fn tab_bar_rust_plugin_matches_recorded_startup_duplicates_and_cached_keybinds()
             overran: 36,
             reordered: 3,
             unmarked: 0,
-            pointer_events: 0
+            pointer_events: 0,
+            host_name_events: 0,
         }
     );
 }

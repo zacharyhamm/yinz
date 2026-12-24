@@ -52,6 +52,8 @@ const COMPONENT_END: &str = "\x1b[0m";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Target {
+    /// The host name's label, without the SSH mark after it.
+    HostName,
     HostSession,
     /// An index into the visible tabs. An overflow marker targets the nearest hidden tab.
     Tab(usize),
@@ -81,7 +83,7 @@ struct Frame {
 #[derive(Clone)]
 struct Block {
     lines: Vec<Line>,
-    link: Option<Link>,
+    links: Vec<Link>,
 }
 
 /// Some columns of one of a block's lines that have a target of their own.
@@ -95,7 +97,10 @@ struct Link {
 
 impl Block {
     fn new(lines: Vec<Line>) -> Self {
-        Self { lines, link: None }
+        Self {
+            lines,
+            links: vec![],
+        }
     }
 
     fn cols(&self) -> usize {
@@ -112,18 +117,15 @@ impl Block {
 
     /// The lines for a strip that has only these of the text rows.
     fn part(&self, rows: Range<usize>) -> Self {
-        let link = self
-            .link
-            .clone()
-            .filter(|link| rows.contains(&link.row))
-            .map(|link| Link {
-                row: link.row - rows.start,
-                ..link
-            });
+        let links = self.links.iter().filter(|link| rows.contains(&link.row));
+        let links = links.map(|link| Link {
+            row: link.row - rows.start,
+            ..link.clone()
+        });
         let lines = self.lines.iter().take(rows.end).skip(rows.start);
         Self {
             lines: lines.cloned().collect(),
-            link,
+            links: links.collect(),
         }
     }
 }
@@ -186,8 +188,7 @@ impl Row {
 
     fn has(&self, target: Target) -> bool {
         self.parts.iter().any(|part| {
-            let link = part.block.link.as_ref().map(|link| link.target);
-            [part.target, link].contains(&Some(target))
+            part.target == Some(target) || part.block.links.iter().any(|link| link.target == target)
         })
     }
 
@@ -1061,6 +1062,7 @@ impl TabBar {
     fn activate(&self, target: Target, host: &mut Host<'_>) {
         let command = match target {
             Target::Tab(index) => return self.switch_to_tab(index + 1, host),
+            Target::HostName => PluginCommand::RunAction(Action::OpenSessions, BTreeMap::new()),
             Target::HostSession => PluginCommand::FocusHostSession,
             Target::NewTab => PluginCommand::NewTab {
                 name: None,
@@ -1326,8 +1328,7 @@ impl TabBar {
                 }
                 frame.output.push_str(&shown.ansi);
                 cursor = part.start + shown.cols;
-                let link = part.block.link.as_ref();
-                if let Some(link) = link.filter(|link| link.row == line) {
+                for link in part.block.links.iter().filter(|link| link.row == line) {
                     let Range { start, end } = link.columns;
                     frame.regions.push(Region {
                         row: row.index + line,
@@ -2181,29 +2182,33 @@ impl TabBar {
         active_width: &dyn Fn(usize) -> usize,
     ) {
         let hostname = self.host_name();
-        let host = self.host_line(heading);
+        let host = self.host_block(
+            self.host_line(heading),
+            self.host_label(hostname).cols,
+            row.height,
+        );
         let shortest = active_width(SHORTEST_NAME);
         if host.room() + shortest > cols {
             let name = ellipsize(hostname, cols.saturating_sub(shortest + 2));
             if !matches!(name.as_str(), "" | "…") {
-                row.add(self.host_label(&name));
+                let label = self.host_label(&name);
+                let cols = label.cols;
+                row.push(self.host_block(label, cols, row.height), None);
             }
             return;
         }
         row.marked = heading.mark == Mark::AfterHost;
         if !heading.session {
-            row.add(host);
+            row.push(host, None);
             return;
         }
         let room = cols.saturating_sub(active_width(MIN_NAME_BUDGET));
         if row.height > 1 {
-            match names.filter(|names| names.room() <= room) {
-                Some(names) => row.push(names.clone(), None),
-                None => row.add(host),
-            }
+            let names = names.filter(|names| names.room() <= room);
+            row.push(names.cloned().unwrap_or(host), None);
             return;
         }
-        row.add(host);
+        row.push(host, None);
         let session = self.session_label(heading);
         let width: usize = session.iter().map(|(line, _)| line.room()).sum();
         if width <= room.saturating_sub(row.room()) {
@@ -2222,18 +2227,18 @@ impl TabBar {
         }
         // The host name has a blank on both sides. So does this, to be centered under it.
         let mut bottom = self.padding(1);
-        let mut link = None;
+        let mut breadcrumb = None;
         for (line, target) in session {
             let start = bottom.cols;
             bottom.add(line);
-            link = link.or(target.map(|target| (start..bottom.cols, target)));
+            breadcrumb = breadcrumb.or(target.map(|target| (start..bottom.cols, target)));
         }
-        let cols = bottom.cols;
         let top = self.host_line(heading);
+        let host = 0..self.host_label(self.host_name()).cols;
+        let (top_cols, bottom_cols) = (top.cols, bottom.cols);
         let mut block = stack(top, bottom, height, self.background());
-        let before = (block.cols() - cols) / 2;
-        let below = stacked_rows(height).1;
-        if heading.mark == Mark::ForSession && link.is_none() {
+        let (above, below) = stacked_rows(height);
+        if heading.mark == Mark::ForSession && breadcrumb.is_none() {
             // Centered like the name it stands for.
             let line = &mut block.lines[below];
             *line = self.mark_for(
@@ -2241,11 +2246,21 @@ impl TabBar {
                 line.cols.saturating_sub(SSH_MARK.trim_end().len()) / 2,
             );
         }
-        block.link = link.map(|(Range { start, end }, target)| Link {
-            row: below,
-            columns: before + start..before + end,
-            target,
-        });
+        let cols = block.cols();
+        let link = |row, line_cols, Range { start, end }: Range<usize>, target| {
+            let before = (cols - line_cols) / 2;
+            Link {
+                row,
+                columns: before + start..before + end,
+                target,
+            }
+        };
+        block
+            .links
+            .push(link(above, top_cols, host, Target::HostName));
+        if let Some((columns, target)) = breadcrumb {
+            block.links.push(link(below, bottom_cols, columns, target));
+        }
         Some(block)
     }
 
@@ -2284,9 +2299,46 @@ impl TabBar {
         line
     }
 
+    /// The host's line alone in this many text rows. The first `cols` columns are the name's label. Its
+    /// target and highlight take all the rows, because a native window can show it between two.
+    fn host_block(&self, line: Line, cols: usize, height: usize) -> Block {
+        let mut blank = center(Line::default(), cols, self.host_background());
+        blank.add(self.padding(line.cols - cols));
+        // Measured like the name, so that it takes no more room than in a single row.
+        blank.len = line.len;
+        let mut lines = vec![blank; height];
+        lines[middle(1, height)] = line;
+        let links = (0..height).map(|row| Link {
+            row,
+            columns: 0..cols,
+            target: Target::HostName,
+        });
+        Block {
+            lines,
+            links: links.collect(),
+        }
+    }
+
     fn host_label(&self, name: &str) -> Line {
-        let color = self.mode.style.colors.text_unselected.base;
-        self.name(&format!(" {name} "), color, "1")
+        let name = format!(" {name} ");
+        if self.host_highlighted() {
+            let color = self.mode.style.colors.ribbon_unselected.base;
+            return self.label(&name, color, self.host_background());
+        }
+        self.name(&name, self.mode.style.colors.text_unselected.base, "1")
+    }
+
+    fn host_highlighted(&self) -> bool {
+        self.hovered == Some(Target::HostName) && !dimmed(&self.mode)
+    }
+
+    /// The host name has the bar's background, or that of a tab under the pointer.
+    fn host_background(&self) -> PaletteColor {
+        if self.host_highlighted() {
+            self.mode.style.colors.ribbon_unselected.emphasis_1
+        } else {
+            self.background()
+        }
     }
 
     /// The session name, after those of the sessions around it if it is nested and fullscreen. They

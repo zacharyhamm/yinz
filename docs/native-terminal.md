@@ -859,7 +859,10 @@ new native session, the server checks the same selected file, swap and pane
 contents as it opens them, and reports any unusable input.
 
 In the command palette, **Switch session** lists the current server’s running
-and saved sessions. The `OpenSessions` action opens that list directly. To reach a session on a different machine, open a new
+and saved sessions. The `OpenSessions` action opens that list directly. So does
+a click on the host name in the tab bar or the compact bar. A click on the
+session name does nothing, and one on the path of a nested session still goes to
+the session around it. To reach a session on a different machine, open a new
 window with `yinz terminal --remote HOST -- NAME`. To open a client-local
 session from a forwarded window, run `yinz terminal -- NAME` on the client.
 

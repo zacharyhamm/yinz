@@ -160,6 +160,15 @@ impl Bar {
         regions.any(|region| region.target == target)
     }
 
+    /// The rows and columns that open the session list.
+    fn host_name(&self) -> Vec<(usize, Range<usize>)> {
+        let regions = self.regions().iter();
+        regions
+            .filter(|region| region.target == Target::HostName)
+            .map(|region| (region.row, region.columns.clone()))
+            .collect()
+    }
+
     /// What `CLIENT` was shown last.
     fn regions(&self) -> &[Region] {
         let regions = self.0.plugin().regions.get(&viewer(&CLIENT));
@@ -562,6 +571,7 @@ fn tab_bar_pointer_targets_end_exactly_where_wide_and_combining_text_does() {
         "{frame:?}"
     );
     let expected = [
+        (0, 0..6, Target::HostName),
         (0, 6..16, Target::HostSession),
         (0, 23..27, Target::Group(0)),
         (0, 27..34, Target::Group(1)),
@@ -573,6 +583,7 @@ fn tab_bar_pointer_targets_end_exactly_where_wide_and_combining_text_does() {
         (1, 20..23, Target::NewTab),
     ];
     let command = |target| match target {
+        Target::HostName => Some(run(Action::OpenSessions)),
         Target::HostSession => Some(PluginCommand::FocusHostSession),
         Target::Group(0) => Some(run(Action::SwitchTabGroup { id: 2 })),
         Target::Group(_) => Some(run(Action::SwitchTabGroup { id: 7 })),
@@ -1400,7 +1411,7 @@ fn tab_bar_project_overflow_clicks_account_for_the_host_prefix() {
         .position(|character| character == '+')
         .unwrap();
     bar.click((0, marker), run(Action::SwitchTabGroup { id: 4 }));
-    bar.click_does_nothing((0, 1));
+    bar.click((0, 1), run(Action::OpenSessions));
 }
 
 #[test]
@@ -2332,9 +2343,13 @@ fn check_filled_sides(crossed: usize) {
                         assert!(hidden.trim().is_empty(), "{case}");
                         assert!(!row.contains(ARROW), "{case}");
                     }
-                    // Every tile and the button take all the rows of their strip.
+                    // Every tile and the button take all the rows of their strip. The host name does
+                    // so only without the session name under it.
                     let regions = bar.regions();
-                    for region in regions.iter().filter(|region| region.row == 0) {
+                    for region in regions
+                        .iter()
+                        .filter(|region| region.row == 0 && region.target != Target::HostName)
+                    {
                         assert!(
                             (1..height).all(|row| regions.contains(&Region {
                                 row,
@@ -3313,9 +3328,15 @@ fn cutout_rows_keep_the_breadcrumb_target_on_its_own_line() {
         let targets = bar.regions().iter();
         let targets = targets.filter(|region| region.target == Target::HostSession);
         assert_eq!(targets.count(), 1);
+        let host = columns_of(&rows[0], &format!(" {hostname} "));
+        assert_eq!(bar.host_name(), [(0, host.clone())]);
         for column in [ancestors.start, ancestors.end - 1] {
             bar.click((height - 1, column), PluginCommand::FocusHostSession);
-            bar.click_does_nothing((0, column));
+            if host.contains(&column) {
+                bar.click((0, column), run(Action::OpenSessions));
+            } else {
+                bar.click_does_nothing((0, column));
+            }
         }
         bar.click_does_nothing((height - 1, ancestors.end));
     }
@@ -3535,6 +3556,10 @@ fn cutout_names_and_swap_layout_fall_back_to_the_group_row() {
             for region in bar.regions() {
                 let row: Vec<_> = rows[region.row].chars().collect();
                 let shown: String = row[region.columns.clone()].iter().collect();
+                if region.target == Target::HostName {
+                    assert!([" zeus ", " ze… "].contains(&&*shown), "{rows:?}");
+                    continue;
+                }
                 for text in ["zeus", "session", "Alt", "BASE"] {
                     assert!(!shown.contains(text), "{columns}: {rows:?}");
                 }
@@ -3685,4 +3710,304 @@ fn wrapped_names_break_between_words_and_keep_their_flags() {
             }
         }
     }
+}
+
+/// Its whole label opens the list in one row, also when it is shortened. The names beside it and the
+/// SSH mark after it do not.
+#[test]
+fn tab_bar_host_name_opens_the_session_list() {
+    let mut named = mode(false);
+    named.session_name = Some(SessionName::from("yinz"));
+    for over_ssh in [false, true] {
+        for (info, session, breadcrumb) in [
+            (mode(false), "", ""),
+            (named.clone(), "(yinz) ", ""),
+            (nested(mode(false)), "(parent ▸ child) ", "(parent ▸ "),
+        ] {
+            let mut bar = Bar::on("zeus");
+            bar.mode(&ModeInfo {
+                over_ssh: Some(over_ssh),
+                ..info
+            });
+            bar.tabs(&[tab(0, "main", true)]);
+            let row = bar.render(1, 120).remove(0);
+            let names = format!(" zeus {}", if over_ssh { "SSH " } else { "" });
+            assert!(row.starts_with(&format!("{names}{session}")), "{row}");
+            assert_eq!(bar.host_name(), [(0, 0..6)]);
+            let ancestors = names.len()..names.len() + breadcrumb.chars().count();
+            assert_eq!(bar.start(Target::Tab(0)).1, names.len() + width(session));
+            for column in 0..bar.start(Target::Tab(0)).1 {
+                match column {
+                    0..6 => bar.click((0, column), run(Action::OpenSessions)),
+                    _ if ancestors.contains(&column) => {
+                        bar.click((0, column), PluginCommand::FocusHostSession);
+                    },
+                    _ => bar.click_does_nothing((0, column)),
+                }
+            }
+        }
+    }
+
+    let host = "workstation";
+    let mut bar = Bar::on(host);
+    bar.mode(&mode(false));
+    bar.tabs(&[tab(0, "main", true)]);
+    let (mut whole, mut shortened, mut gone) = (0, 0, 0);
+    for columns in 1..40 {
+        let row = bar.render(1, columns).remove(0);
+        let label = (2..=host.len())
+            .rev()
+            .map(|budget| format!(" {} ", ellipsize(host, budget)))
+            .find(|label| row.starts_with(label));
+        let end = label.as_ref().map_or(0, |label| label.chars().count());
+        match &label {
+            Some(label) if label.contains('…') => shortened += 1,
+            Some(_) => whole += 1,
+            None => gone += 1,
+        }
+        let expected: Vec<_> = label.iter().map(|_| (0, 0..end)).collect();
+        assert_eq!(bar.host_name(), expected, "{columns}: {row}");
+        for column in 0..end {
+            bar.click((0, column), run(Action::OpenSessions));
+        }
+        // The active tab is next to it.
+        bar.click_does_nothing((0, end));
+    }
+    assert!(whole > 0 && shortened > 0 && gone > 0);
+}
+
+/// Above the session name, the host name's target is on its own line. Alone in its strip, it takes
+/// every row of it, and with groups that strip has one row.
+#[test]
+fn cutout_host_name_opens_the_session_list_in_its_own_rows() {
+    let mut named = mode(false);
+    named.session_name = Some(SessionName::from("a-session"));
+    let mut hidden = named.clone();
+    hidden.style.hide_session_name = true;
+    for height in 1..=5 {
+        for groups in [false, true] {
+            for (info, session) in [
+                (&mode(false), ""),
+                (&hidden, ""),
+                (&named, "(a-session)"),
+                (&nested(mode(false)), "(parent ▸ child)"),
+            ] {
+                for over_ssh in [false, true] {
+                    let mut bar = Bar::on("zeus");
+                    bar.mode(&ModeInfo {
+                        over_ssh: Some(over_ssh),
+                        top_cutout: tall_cutout(60, 77, height).top_cutout,
+                        ..info.clone()
+                    });
+                    bar.tabs(&[
+                        grouped(tab(0, "main", true), 0, "work"),
+                        grouped(tab(1, "other", false), u32::from(groups), "play"),
+                    ]);
+                    let rows = height.max(if groups { 2 } else { 1 });
+                    let drawn = bar.render(rows, 140);
+                    let case =
+                        format!("{height}, groups {groups}, {session:?}, {over_ssh}: {drawn:?}");
+                    let line = drawn.iter().position(|row| row.contains(" zeus "));
+                    let line = line.unwrap_or_else(|| panic!("{case}"));
+                    let label = columns_of(&drawn[line], " zeus ");
+                    let expected: Vec<_> = if groups || !session.is_empty() {
+                        vec![line]
+                    } else {
+                        assert_eq!(line, (height - 1) / 2, "{case}");
+                        (0..height).collect()
+                    };
+                    let expected: Vec<_> =
+                        expected.iter().map(|row| (*row, label.clone())).collect();
+                    assert_eq!(bar.host_name(), expected, "{case}");
+                    assert_eq!(drawn.concat().contains(" zeus SSH "), over_ssh, "{case}");
+                    assert!(drawn.concat().contains(session), "{case}");
+                    let breadcrumb = bar
+                        .drawn(Target::HostSession)
+                        .then(|| bar.at(Target::HostSession));
+                    assert_eq!(breadcrumb.is_some(), session.contains('▸'), "{case}");
+                    let regions = bar.regions().to_vec();
+                    for (row, column) in (0..rows).flat_map(|row| (0..60).map(move |at| (row, at)))
+                    {
+                        let hit = regions
+                            .iter()
+                            .find(|region| region.row == row && region.columns.contains(&column));
+                        match hit.map(|region| region.target) {
+                            Some(Target::HostName) => {
+                                bar.click((row, column), run(Action::OpenSessions));
+                            },
+                            Some(Target::HostSession) => {
+                                bar.click((row, column), PluginCommand::FocusHostSession);
+                            },
+                            Some(_) => {},
+                            None => bar.click_does_nothing((row, column)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A shortened host name is laid out before the session name is considered, and its target still takes
+/// every row.
+#[test]
+fn cutout_shortened_host_name_opens_the_session_list_in_every_row() {
+    for height in 1..=3 {
+        for over_ssh in [false, true] {
+            let mut bar = Bar::on(&"h".repeat(40));
+            bar.mode(&ModeInfo {
+                over_ssh: Some(over_ssh),
+                ..tall_cutout(20, 40, height)
+            });
+            bar.tabs(&[tab(0, "main", true)]);
+            let drawn = bar.render(height, 60);
+            // A tab that can wrap leaves more room for the name.
+            let end = if height == 1 { 15 } else { 16 };
+            let label = format!(" {}… ", "h".repeat(end - 3));
+            assert!(drawn[(height - 1) / 2].starts_with(&label), "{drawn:?}");
+            let rows: Vec<_> = (0..height).map(|row| (row, 0..end)).collect();
+            assert_eq!(bar.host_name(), rows);
+            for row in 0..height {
+                for column in 0..end {
+                    bar.click((row, column), run(Action::OpenSessions));
+                }
+                bar.click_does_nothing((row, end));
+            }
+        }
+    }
+}
+
+/// The part of a cell's style that sets its background.
+fn background_of((_, style): &Cell) -> &str {
+    style.split_once("48;").map_or("", |(_, color)| color)
+}
+
+/// Under the pointer the label looks like a tab there, over all of its rows. Nothing moves, and the
+/// SSH mark and the session name stay as they are.
+#[test]
+fn tab_bar_host_name_highlights_like_a_tab() {
+    let themed = |arrow_fonts, dimmed| {
+        let mut info = mode(arrow_fonts);
+        info.session_dimmed = Some(dimmed);
+        let colors = &mut info.style.colors;
+        for (index, color) in [
+            &mut colors.text_unselected.base,
+            &mut colors.text_unselected.background,
+            &mut colors.ribbon_unselected.base,
+            &mut colors.ribbon_unselected.background,
+            &mut colors.ribbon_unselected.emphasis_1,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *color = PaletteColor::EightBit(index as u8 + 1);
+        }
+        info
+    };
+    let hovered_tab = {
+        let mut bar = Bar::new();
+        bar.mode(&themed(false, false));
+        bar.tabs(&[tab(0, "main", true), tab(1, "other", false)]);
+        bar.raw(1, 80);
+        let (row, columns) = bar.at(Target::Tab(1));
+        assert!(bar.hover((row, columns.start)));
+        // After its arrow and a blank.
+        bar.cells(1, 80)[row][columns.start + 2].clone()
+    };
+    assert_eq!(hovered_tab.0, 'o');
+
+    let long = "h".repeat(40);
+    let wide = |height| (140, Some((60, 77, height)), height);
+    let narrow = |height| (60, Some((20, 40, height)), height);
+    for (host, session, (columns, gap, rows), highlighted) in [
+        ("zeus", None, (140, None, 1), 1),
+        ("zeus", Some("yinz"), (140, None, 1), 1),
+        ("zeus", None, wide(1), 1),
+        ("zeus", None, wide(2), 2),
+        ("zeus", None, wide(3), 3),
+        ("zeus", Some("a-session"), wide(2), 1),
+        ("zeus", Some("a-session"), wide(3), 1),
+        (&long, None, narrow(2), 2),
+        (&long, None, narrow(3), 3),
+        (&long, Some("yinz"), narrow(3), 3),
+    ] {
+        for (over_ssh, arrow_fonts, dimmed) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let mut info = themed(arrow_fonts, dimmed);
+            info.over_ssh = Some(over_ssh);
+            info.session_name = session.map(SessionName::from);
+            info.top_cutout = gap.map(|(start, end, rows)| CutoutColumns { start, end, rows });
+            let mut bar = Bar::on(host);
+            bar.mode(&info);
+            bar.tabs(&[tab(0, "main", true)]);
+            let raw = bar.raw(rows, columns);
+            let plain = bar.cells(rows, columns);
+            let regions = bar.regions().to_vec();
+            let label = bar.host_name();
+            let case = format!("{info:?}: {:?}", bar.render(rows, columns));
+            assert_eq!(label.len(), highlighted, "{case}");
+            let marked = raw.contains("SSH ");
+            assert_eq!(marked, over_ssh && host == "zeus", "{case}");
+            for (row, at) in &label {
+                for column in [at.start, at.end - 1] {
+                    assert_eq!(bar.hover((*row, column)), !arrow_fonts, "{case}");
+                    let hovered = bar.cells(rows, columns);
+                    assert_eq!(bar.regions(), regions, "{case}");
+                    if arrow_fonts || dimmed {
+                        assert_eq!(bar.raw(rows, columns), raw, "{case}");
+                    }
+                    for (row, (cells, plain)) in hovered.iter().zip(&plain).enumerate() {
+                        assert_eq!(text(cells), text(plain), "{case}");
+                        for (column, (cell, plain)) in cells.iter().zip(plain).enumerate() {
+                            let target = Region {
+                                row,
+                                columns: at.clone(),
+                                target: Target::HostName,
+                            };
+                            let inside = regions.contains(&target) && at.contains(&column);
+                            if !inside || arrow_fonts || dimmed {
+                                assert_eq!(cell, plain, "{row}, {column}: {case}");
+                                continue;
+                            }
+                            let expected = background_of(&hovered_tab);
+                            assert_eq!(background_of(cell), expected, "{case}");
+                            assert_ne!(background_of(plain), expected, "{case}");
+                            if cell.0 != ' ' {
+                                assert_eq!(cell.1, hovered_tab.1, "{case}");
+                            }
+                        }
+                    }
+                    // Nothing is highlighted next to it, where the mark can be.
+                    assert_eq!(bar.hover((*row, at.end)), !arrow_fonts, "{case}");
+                    assert_eq!(bar.raw(rows, columns), raw, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tab_bar_host_name_loses_its_highlight_when_it_moves() {
+    let mut bar = Bar::on("zeus");
+    let mut info = tall_cutout(60, 77, 3);
+    info.capabilities.arrow_fonts = false;
+    bar.mode(&info);
+    bar.tabs(&[tab(0, "main", true)]);
+    let plain = bar.raw(3, 140);
+    let (row, columns) = bar.host_name().remove(0);
+    assert!(bar.hover((row, columns.start)));
+    assert_ne!(bar.raw(3, 140), plain);
+    // The longer session name moves the host name to the right.
+    info.session_name = Some(SessionName::from("a-much-longer-session"));
+    bar.mode(&info);
+    let moved = bar.raw(3, 140);
+    assert_ne!(bar.host_name(), [(row, columns)]);
+    assert_eq!(bar.0.plugin().hovered, None);
+    bar.hover((2, 139));
+    assert_eq!(bar.raw(3, 140), moved);
 }

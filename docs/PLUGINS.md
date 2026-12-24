@@ -799,7 +799,8 @@ Use Page Up and Page Down to read all confirmation details.
 
 The `OpenSessions` action opens the palette directly at the **Switch session** list. It has no
 default key. Bind one, or run `yinz action open-sessions`, which opens the list for the last active
-client:
+client. A click on the host name in the tab bar or the compact bar runs it too, for the client that
+clicked:
 
 ```kdl
 keybinds {

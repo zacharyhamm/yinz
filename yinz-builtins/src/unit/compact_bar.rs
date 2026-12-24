@@ -38,18 +38,38 @@ fn region(columns: std::ops::Range<usize>, position: usize) -> Region {
     }
 }
 
+fn host_name(columns: std::ops::Range<usize>) -> Region {
+    Region {
+        columns,
+        target: Target::HostName,
+    }
+}
+
 #[test]
 fn compact_tab_regions_follow_order_and_nearest_hidden_positions() {
     let mode = simplified();
     let names = ["abcdefgh"; 5];
     for (active, cols, expected) in [
-        (0, 23, vec![region(14..17, 2), region(17..23, 5)]),
+        (
+            0,
+            23,
+            vec![host_name(0..6), region(14..17, 2), region(17..23, 5)],
+        ),
         (
             2,
             29,
-            vec![region(14..20, 5), region(20..23, 8), region(23..29, 11)],
+            vec![
+                host_name(0..6),
+                region(14..20, 5),
+                region(20..23, 8),
+                region(23..29, 11),
+            ],
         ),
-        (4, 23, vec![region(14..20, 11), region(20..23, 14)]),
+        (
+            4,
+            23,
+            vec![host_name(0..6), region(14..20, 11), region(20..23, 14)],
+        ),
     ] {
         let mut tabs = tabs(&names, active);
         tabs[active].name = "a".into();
@@ -70,7 +90,10 @@ fn compact_tab_marker_gives_way_to_a_fitting_final_tab() {
     let tabs = tabs(&["a", "b"], 0);
     for cols in 20..=22 {
         let frame = render_bar(&mode, &tabs, "", None, false, cols);
-        assert_eq!(frame.regions, [region(14..17, 2), region(17..20, 5)]);
+        assert_eq!(
+            frame.regions,
+            [host_name(0..6), region(14..17, 2), region(17..20, 5)]
+        );
         assert_eq!(
             sanitize(&frame.output),
             format!(" Yinz  NORMAL  a  b {}", " ".repeat(cols - 20))
@@ -78,7 +101,7 @@ fn compact_tab_marker_gives_way_to_a_fitting_final_tab() {
     }
     assert_eq!(
         render_bar(&mode, &tabs, "", None, false, 19).regions,
-        [region(6..9, 2), region(9..12, 5)]
+        [host_name(0..6), region(6..9, 2), region(9..12, 5)]
     );
     assert!(render_bar(&mode, &tabs, "", None, false, 0)
         .output
@@ -88,7 +111,7 @@ fn compact_tab_marker_gives_way_to_a_fitting_final_tab() {
         .is_empty());
     let narrow = render_bar(&mode, &tabs, "hostname", None, false, 1);
     assert_eq!(sanitize(&narrow.output), "…");
-    assert!(narrow.regions.is_empty());
+    assert_eq!(narrow.regions, [host_name(0..1)]);
 }
 
 #[test]
@@ -96,14 +119,14 @@ fn compact_tab_titles_fit_with_scalar_widths_and_grapheme_boundaries() {
     let mut mode = simplified();
     let tabs = tabs(&["界e\u{301}👩\u{200d}💻xyz"], 0);
     let frame = render_bar(&mode, &tabs, "", None, false, 24);
-    assert_eq!(frame.regions, [region(14..24, 2)]);
+    assert_eq!(frame.regions, [host_name(0..6), region(14..24, 2)]);
     assert!(sanitize(&frame.output).ends_with(" 界e\u{301}👩\u{200d}💻… "));
     let frame = render_bar(&mode, &tabs, "", None, false, 22);
     assert!(sanitize(&frame.output).ends_with(" 界e\u{301}…   "));
 
     mode.update_arrow_fonts(true);
     let frame = render_bar(&mode, &tabs, "", None, false, 32);
-    assert_eq!(frame.regions, [region(14..28, 2)]);
+    assert_eq!(frame.regions, [host_name(0..6), region(14..28, 2)]);
     assert!(sanitize(&frame.output).contains(" 界e\u{301}👩\u{200d}💻xyz "));
 }
 
@@ -119,7 +142,7 @@ fn compact_flags_slots_and_swap_use_the_rendered_cells() {
     active.other_focused_client_slots = vec![None, ColorSlot::new(3)];
     active.active_swap_layout_name = Some("wide界".into());
     let selected = render_bar(&mode, &tabs, "", None, false, 80);
-    assert_eq!(selected.regions, [region(14..39, 2)]);
+    assert_eq!(selected.regions, [host_name(0..6), region(14..39, 2)]);
     let line = sanitize(&selected.output);
     assert!(line.contains(" log (FULLSCREEN) [!] [ ]"));
     assert!(line.ends_with(" WIDE界 "));
@@ -135,7 +158,7 @@ fn compact_flags_slots_and_swap_use_the_rendered_cells() {
     tabs[0].other_focused_client_slots = vec![None, None];
     assert_eq!(
         render_bar(&mode, &tabs, "", None, false, 80).regions,
-        [region(14..38, 2)]
+        [host_name(0..6), region(14..38, 2)]
     );
 
     tabs[0].is_swap_layout_dirty = false;
@@ -164,6 +187,7 @@ fn compact_breadcrumb_and_nested_hints_bound_input_and_output() {
     assert_eq!(
         frame.regions,
         [
+            host_name(0..6),
             Region {
                 columns: 6..14,
                 target: Target::HostSession
@@ -184,7 +208,7 @@ fn compact_breadcrumb_and_nested_hints_bound_input_and_output() {
     mode.style.hide_session_name = true;
     assert_eq!(
         render_bar(&mode, &tabs, "", None, false, 80).regions,
-        [region(14..17, 2)]
+        [host_name(0..6), region(14..17, 2)]
     );
 }
 

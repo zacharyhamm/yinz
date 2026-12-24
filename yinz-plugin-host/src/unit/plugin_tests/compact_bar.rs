@@ -216,6 +216,7 @@ impl Replay {
                         .iter()
                         .filter(|r| r.columns.contains(col))
                         .filter_map(|r| match r.target {
+                            Target::HostName => Some(json!({"RunAction": ["OpenSessions", {}]})),
                             Target::HostSession => Some(json!("FocusHostSession")),
                             Target::Tab(pos) => self
                                 .tabs
@@ -944,6 +945,13 @@ fn compact_shipped(mode: InputMode) -> ModeInfo {
     mode
 }
 
+fn host_name(columns: std::ops::Range<usize>) -> Region {
+    Region {
+        columns,
+        target: Target::HostName,
+    }
+}
+
 #[test]
 fn rust_compact_bar_cells_and_targets() {
     let mut mode = compact_shipped(InputMode::Normal);
@@ -965,13 +973,15 @@ fn rust_compact_bar_cells_and_targets() {
         mode.update_arrow_fonts(arrows);
         for cols in [50 + usize::from(arrows) * 6, 160] {
             let rust = render_bar(&mode, &tabs, "node", None, false, cols);
-            assert_eq!(rust.regions[0].target, Target::HostSession);
+            assert_eq!(rust.regions[0], host_name(0..6));
+            assert_eq!(rust.regions[1].target, Target::HostSession);
             let expected = if cols < 160 { 3 } else { 4 };
-            assert_eq!(rust.regions.len(), expected + 1);
-            for (region, tab) in rust.regions[1..].iter().zip(&tabs) {
+            assert_eq!(rust.regions.len(), expected + 2);
+            for (region, tab) in rust.regions[2..].iter().zip(&tabs) {
                 assert_eq!(region.target, Target::Tab(tab.position));
             }
             let cells = compact_cells(&mode, arrows, 1, cols, &rust.output);
+            assert!(compact_line(&cells[0]).starts_with(" node (root ▸ child) "));
             assert!(compact_line(&cells[0]).contains("main"));
             if cols < 160 {
                 assert!(compact_line(&cells[0]).contains("← +1"));
@@ -1144,10 +1154,13 @@ fn rust_compact_ribbons_fit_both_client_and_grid_arrow_mismatches() {
         let frame = render_bar(&mode, &tabs, "", Some("?"), true, width);
         assert_eq!(
             frame.regions,
-            [Region {
-                columns: 14..tab_end,
-                target: Target::Tab(TabPosition::new(0))
-            }]
+            [
+                host_name(0..6),
+                Region {
+                    columns: 14..tab_end,
+                    target: Target::Tab(TabPosition::new(0))
+                }
+            ]
         );
         let exact = compact_cells(&mode, !arrows, 1, width, &frame.output);
         assert!(compact_line(&exact[0]).ends_with(&hint));
@@ -1262,7 +1275,8 @@ fn rust_compact_narrow_tabs_and_breadcrumb_keep_their_cells() {
     let frame = render_bar(&mode, &short, "", None, false, 20);
     let cells = compact_cells(&mode, true, 1, 20, &frame.output);
     assert_eq!(compact_line(&cells[0]), " Yinz  NORMAL  a  b ");
-    assert_eq!(frame.regions[1].columns, 17..20);
+    assert_eq!(frame.regions[0], host_name(0..6));
+    assert_eq!(frame.regions[2].columns, 17..20);
 
     mode.host_fullscreen = Some(true);
     mode.session_ancestry = vec!["host".into()];
@@ -1270,8 +1284,9 @@ fn rust_compact_narrow_tabs_and_breadcrumb_keep_their_cells() {
     let tabs = tabs(&["界", "b"], 0);
     let frame = render_bar(&mode, &tabs, "", None, false, 38);
     let cells = compact_cells(&mode, true, 1, 38, &frame.output);
+    assert_eq!(frame.regions[0], host_name(0..6));
     assert_eq!(
-        frame.regions[0],
+        frame.regions[1],
         Region {
             columns: 6..14,
             target: Target::HostSession
@@ -1279,10 +1294,10 @@ fn rust_compact_narrow_tabs_and_breadcrumb_keep_their_cells() {
     );
     assert_eq!(compact_cell(&cells[0], 13).text(), " ");
     assert_eq!(compact_cell(&cells[0], 14).text(), "◌\u{301}");
-    assert_eq!(frame.regions[1].columns, 30..34);
+    assert_eq!(frame.regions[2].columns, 30..34);
     assert_eq!(compact_cell(&cells[0], 31).text(), "界");
     assert_eq!(compact_cell(&cells[0], 31).width(), 2);
-    assert_eq!(frame.regions[2].columns, 34..37);
+    assert_eq!(frame.regions[3].columns, 34..37);
 }
 
 #[test]
@@ -1311,8 +1326,9 @@ fn rust_compact_replaces_overflow_markers_with_fitting_tab_groups() {
                 compact_line(&cells[0]),
                 format!(" Yinz  NORMAL {expected}{}", " ".repeat(cols - 29))
             );
-            assert_eq!(frame.regions.len(), tabs.len());
-            for (index, region) in frame.regions.iter().enumerate() {
+            assert_eq!(frame.regions.len(), 1 + tabs.len());
+            assert_eq!(frame.regions[0], host_name(0..6));
+            for (index, region) in frame.regions[1..].iter().enumerate() {
                 assert_eq!(region.columns, bounds[index]..bounds[index + 1]);
                 assert_eq!(region.target, Target::Tab(tabs[index].position));
             }
@@ -1333,8 +1349,9 @@ fn rust_compact_replaces_overflow_markers_with_fitting_tab_groups() {
             format!(" Yinz {left} a  b  cc {}", " ".repeat(cols - bounds[4])),
             "{cols} columns"
         );
-        assert_eq!(frame.regions.len(), tabs.len());
-        for (index, region) in frame.regions.iter().enumerate() {
+        assert_eq!(frame.regions.len(), 1 + tabs.len());
+        assert_eq!(frame.regions[0], host_name(0..6));
+        for (index, region) in frame.regions[1..].iter().enumerate() {
             assert_eq!(region.columns, bounds[index]..bounds[index + 1]);
             assert_eq!(region.target, Target::Tab(tabs[index].position));
         }
@@ -1359,8 +1376,9 @@ fn rust_compact_prefix_and_fullscreen_keep_the_active_tab_named() {
             let frame = render_bar(&mode, &tabs, "", None, false, cols);
             let cells = compact_cells(&mode, !arrows, 1, cols, &frame.output);
             let end = start + 3 + edge_cells + if shows_flag { " (FULLSCREEN)".len() } else { 0 };
+            assert_eq!(frame.regions[0], host_name(0..6));
             assert_eq!(
-                frame.regions[0],
+                frame.regions[1],
                 Region {
                     columns: start..end,
                     target: Target::Tab(tabs[0].position),
@@ -1371,7 +1389,7 @@ fn rust_compact_prefix_and_fullscreen_keep_the_active_tab_named() {
                 "a"
             );
             assert_eq!(compact_line(&cells[0]).contains("(FULLSCREEN)"), shows_flag);
-            let neighbor = &frame.regions[1];
+            let neighbor = &frame.regions[2];
             assert_eq!(neighbor.target, Target::Tab(tabs[1].position));
             assert_eq!(neighbor.columns, end..end + 3 + edge_cells);
         }
@@ -1383,7 +1401,9 @@ fn rust_compact_prefix_and_fullscreen_keep_the_active_tab_named() {
     for cols in 13..=48 {
         let frame = render_bar(&mode, &tabs, "buildbox", None, false, cols);
         let cells = compact_cells(&mode, true, 1, cols, &frame.output);
-        let region = &frame.regions[0];
+        // The name gets what the two tabs leave.
+        assert_eq!(frame.regions[0], host_name(0..(cols - 6).min(10)));
+        let region = &frame.regions[1];
         assert_eq!(region.target, Target::Tab(tabs[0].position));
         assert_eq!(region.columns.len(), 3);
         assert_eq!(
@@ -1400,7 +1420,8 @@ fn rust_compact_prefix_and_fullscreen_keep_the_active_tab_named() {
     tabs[0].name = "界x".into();
     let frame = render_bar(&mode, &tabs, "buildbox", None, false, 37);
     let cells = compact_cells(&mode, true, 1, 37, &frame.output);
-    assert_eq!(frame.regions[0].columns, 18..23);
+    assert_eq!(frame.regions[0], host_name(0..10));
+    assert_eq!(frame.regions[1].columns, 18..23);
     assert_eq!(compact_cell(&cells[0], 19).text(), "界");
 
     mode.mode = InputMode::Locked;
@@ -1412,8 +1433,13 @@ fn rust_compact_prefix_and_fullscreen_keep_the_active_tab_named() {
         assert!(line.contains(" LOCKED  a  b "), "{cols} columns: {line:?}");
         assert_eq!(line.contains("(dedicated-build-worker)"), cols >= 48);
         let start = line[..line.find(" a  b ").unwrap()].chars().count();
-        assert_eq!(frame.regions.len(), 2);
-        for (index, region) in frame.regions.iter().enumerate() {
+        // The label of the mode goes before the host name's.
+        let (host, tab_regions) = frame.regions.split_at(usize::from(cols > 14));
+        assert!(host
+            .iter()
+            .all(|host| *host == host_name(0..(cols - 14).min(10))));
+        assert_eq!(tab_regions.len(), 2);
+        for (index, region) in tab_regions.iter().enumerate() {
             assert_eq!(region.columns, start + index * 3..start + (index + 1) * 3);
             assert_eq!(region.target, Target::Tab(tabs[index].position));
         }
@@ -1438,9 +1464,16 @@ fn rust_compact_tab_targets_survive_hostname_and_mode_label_resize() {
         for cols in widths {
             let frame = render_bar(&mode, &tabs, host, None, false, cols);
             let cells = compact_cells(&mode, true, 1, cols, &frame.output);
-            let [active, next] = frame.regions.as_slice() else {
+            let [name, active, next] = frame.regions.as_slice() else {
                 panic!("{host} at {cols} columns: {:?}", frame.regions);
             };
+            assert_eq!(*name, host_name(0..name.columns.end));
+            assert!(name.columns.end <= active.columns.start);
+            let whole = name.columns.end == yinz_types::tab_bar::cell_width(host) + 2;
+            assert_eq!(
+                compact_cell(&cells[0], name.columns.end - 1).text(),
+                if whole { " " } else { "…" }
+            );
             assert_eq!(active.target, Target::Tab(tabs[0].position));
             assert_eq!(next.target, Target::Tab(tabs[1].position));
             assert_eq!(active.columns.end, next.columns.start);
@@ -1539,9 +1572,9 @@ fn rust_compact_tab_targets_survive_hostname_and_mode_label_resize() {
                     .ends_with(format!(" a {next_text}").trim_end()),
                 "{line:?}"
             );
-            let offset = if child.is_empty() {
-                assert_eq!(frame.regions.len(), 2);
-                0
+            assert_eq!(frame.regions.len(), 3);
+            if child.is_empty() {
+                assert_eq!(frame.regions[0], host_name(0..6));
             } else {
                 assert_eq!(line, format!("(root ▸ {child})  a {next_text}"));
                 assert_eq!(
@@ -1551,19 +1584,17 @@ fn rust_compact_tab_targets_survive_hostname_and_mode_label_resize() {
                         target: Target::HostSession,
                     }
                 );
-                1
-            };
-            assert_eq!(frame.regions[offset].target, Target::Tab(tabs[0].position));
-            assert_eq!(
-                frame.regions[offset + 1].target,
-                Target::Tab(tabs[1].position)
-            );
+            }
+            assert_eq!(frame.regions[1].target, Target::Tab(tabs[0].position));
+            assert_eq!(frame.regions[2].target, Target::Tab(tabs[1].position));
         }
         for cols in 24..=27 {
             let frame = render_bar(&mode, &tabs, "node", None, false, cols);
             let cells = compact_cells(&mode, true, 1, cols, &frame.output);
             let host_width = cols - 15 - tab_cols;
-            let [host, active, next] = frame.regions.as_slice() else {
+            let (name, shown) = frame.regions.split_at(usize::from(host_width > 0));
+            assert!(name.iter().all(|name| *name == host_name(0..host_width)));
+            let [host, active, next] = shown else {
                 panic!("{neighbor} at {cols} columns: {:?}", frame.regions);
             };
             assert_eq!(host.target, Target::HostSession);

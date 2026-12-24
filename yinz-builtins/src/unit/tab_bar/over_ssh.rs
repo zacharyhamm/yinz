@@ -102,6 +102,43 @@ impl Shown {
         self.has(MARK)
     }
 
+    /// Checks that the host name's target is its label, without the mark. Where it is alone in several
+    /// rows, the target is there in all of them.
+    fn check_host_name(&self, hostname: &str, case: &dyn Fn() -> String) {
+        let regions = self.regions.iter();
+        let regions = regions.filter(|region| region.target == Target::HostName);
+        let shown: Vec<_> = regions
+            .map(|region| {
+                let row = self.rows[region.row].chars();
+                let shown: String = row
+                    .skip(region.columns.start)
+                    .take(region.columns.len())
+                    .collect();
+                (&region.columns, shown)
+            })
+            .collect();
+        let whole = format!(" {hostname} ");
+        let mut labels = shown.iter().filter(|(_, text)| !text.trim().is_empty());
+        let label = labels.next();
+        assert_eq!(labels.next(), None, "{}", case());
+        assert!(
+            shown.iter().all(|(columns, _)| *columns == shown[0].0),
+            "{}",
+            case()
+        );
+        if self.has(&whole) {
+            assert_eq!(label.map(|(_, text)| text), Some(&whole), "{}", case());
+        } else {
+            let shortened = |text: &String| text.starts_with(' ') && text.ends_with("… ");
+            assert!(
+                label.is_none_or(|(_, text)| shortened(text))
+                    && label.is_some() != shown.is_empty(),
+                "{}",
+                case()
+            );
+        }
+    }
+
     /// Whether this is the other bar with the mark in the columns of its session name.
     fn marked_for_session_of(&self, local: &Self) -> bool {
         let blank = |row: &String, shown| row.replace(shown, &" ".repeat(width(shown)));
@@ -198,6 +235,7 @@ impl Pair {
             let (strip, index) = match region.target {
                 Target::Tab(index) => (&mut shown.tabs, index),
                 Target::Group(index) => (&mut shown.groups, index),
+                Target::HostName => continue,
                 Target::HostSession => {
                     shown.breadcrumb = true;
                     continue;
@@ -254,6 +292,9 @@ impl Pair {
             };
             for row in local.rows.iter().chain(&ssh.rows) {
                 assert!(row.chars().count() < columns.max(1), "{}", case());
+            }
+            for shown in [&local, &ssh] {
+                shown.check_host_name(&self.hostname, &case);
             }
             assert!(!local.marked(), "{}", case());
             let whole = local.has(&format!(" {} ", self.hostname));

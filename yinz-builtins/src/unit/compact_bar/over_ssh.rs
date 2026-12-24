@@ -54,6 +54,8 @@ struct Shown {
     tiles: Vec<usize>,
     left_marker: bool,
     right_marker: bool,
+    /// The text of the host name's click region.
+    host: Option<String>,
     /// The text of the breadcrumb's click region.
     breadcrumb: Option<String>,
 }
@@ -67,11 +69,13 @@ impl Shown {
             tiles: vec![],
             left_marker: false,
             right_marker: false,
+            host: None,
             breadcrumb: None,
         };
         for region in &shown.frame.regions {
             let label: String = columns[region.columns.clone()].iter().collect();
             match region.target {
+                Target::HostName => shown.host = Some(label),
                 Target::HostSession => shown.breadcrumb = Some(label),
                 _ if label.contains('←') => shown.left_marker = true,
                 _ if label.contains('→') => shown.right_marker = true,
@@ -155,6 +159,16 @@ fn check(mode: &ModeInfo, tabs: &[TabInfo], hostname: &str, key: Option<&str>) {
             case()
         );
         let whole = local.text.starts_with(&format!(" {host} "));
+        for shown in [&local, &ssh] {
+            match &shown.host {
+                Some(label) if whole => assert_eq!(*label, format!(" {host} "), "{}", case()),
+                label => assert!(
+                    !whole && label.as_ref().is_none_or(|label| label.ends_with('…')),
+                    "{}",
+                    case()
+                ),
+            }
+        }
         if !ssh.marked() {
             assert_eq!(ssh.frame.output, local.frame.output, "{}", case());
             assert_eq!(ssh.frame.regions, local.frame.regions, "{}", case());
@@ -287,12 +301,17 @@ const SSH: Actor = Actor {
     generation: None,
 };
 
-/// A bar that a local viewer loaded, with this configuration.
-struct Bar(Harness<CompactBar>);
+/// A bar that a local viewer loaded, and its host name.
+struct Bar(Harness<CompactBar>, String);
 
 impl Bar {
     fn new(configuration: &[(&str, &str)]) -> Self {
-        let mut bar = Self(Harness::start(CompactBar::default(), parent()).unwrap());
+        Self::named("workstation", configuration)
+    }
+
+    fn named(hostname: &str, configuration: &[(&str, &str)]) -> Self {
+        let bar = Harness::start(CompactBar::default(), parent()).unwrap();
+        let mut bar = Self(bar, hostname.into());
         bar.answer_as(&LOCAL);
         let configuration: BTreeMap<_, _> = configuration
             .iter()
@@ -306,7 +325,7 @@ impl Bar {
     /// The host tells a plugin the ID of the client it acts for.
     fn answer_as(&mut self, viewer: &Actor) {
         let ids = json!({"plugin_id": 0, "yinz_pid": 1, "initial_cwd": "/",
-            "client_id": viewer.id, "hostname": "workstation", "host_id": "test"});
+            "client_id": viewer.id, "hostname": self.1, "host_id": "test"});
         self.0.respond_with(move |command| {
             Ok(if matches!(command, PluginCommand::GetPluginIds) {
                 ids.clone()
@@ -337,14 +356,23 @@ impl Bar {
         frame
     }
 
+    /// The commands that a click sends.
+    fn clicked(&mut self, viewer: &Actor, col: usize) -> Vec<Json> {
+        let before = self.0.commands().len();
+        assert!(!self.send(viewer, Event::Mouse(Mouse::LeftClick(0, col))));
+        self.0.commands()[before..]
+            .iter()
+            .map(|sent| sent.call.command.clone())
+            .filter(|command| command != "GetPluginIds")
+            .collect()
+    }
+
     /// The tab that a click switches to.
     fn click(&mut self, viewer: &Actor, col: usize) -> Option<Json> {
-        let before = self.0.commands().len();
-        self.send(viewer, Event::Mouse(Mouse::LeftClick(0, col)));
-        let mut switches = self.0.commands()[before..]
-            .iter()
-            .filter_map(|sent| sent.call.command.get("SwitchTabTo"));
-        switches.next().cloned()
+        let sent = self.clicked(viewer, col);
+        sent.iter()
+            .find_map(|command| command.get("SwitchTabTo"))
+            .cloned()
     }
 }
 
@@ -454,5 +482,50 @@ fn over_ssh_shared_compact_bar_marks_each_viewer() {
             assert!(!view.regions.contains_key(&crate::tab_bar::viewer(&SSH)));
         }
         assert!(!bar.draw(&SSH, 120).contains(MARK));
+    }
+}
+
+/// The host name's label opens the session list as far as it is drawn: whole, clipped, or not at all.
+/// The mark after it does not.
+#[test]
+fn compact_host_name_opens_the_session_list() {
+    let open_sessions = json!({"RunAction": ["OpenSessions", {}]});
+    let tabs = tabs(&["a", "b"], 0);
+    for (hostname, whole) in [("workstation", " workstation "), ("開発機", " 開 発 機  ")] {
+        let mode = session(InputMode::Normal, true);
+        let mut bar = Bar::named(hostname, &[]);
+        bar.send(&LOCAL, Event::TabUpdate(tabs.clone()));
+        let (mut full, mut clipped, mut gone, mut marked) = (0, 0, 0, 0);
+        for viewer in [LOCAL, SSH] {
+            bar.mode(&viewer, &mode, Some(viewer == SSH));
+            for cols in 1..=60 {
+                let row = columns(&sanitize(&bar.draw(&viewer, cols)));
+                let text: String = row.iter().collect();
+                // These tab names are never clipped, and the breadcrumb comes after the host name.
+                let names = &row[..row.iter().position(|c| *c == '(').unwrap_or(row.len())];
+                let end = if text.starts_with(whole) {
+                    full += 1;
+                    whole.chars().count()
+                } else if let Some(last) = names.iter().position(|c| *c == '…') {
+                    clipped += 1;
+                    last + 1
+                } else {
+                    gone += 1;
+                    0
+                };
+                marked += usize::from(text.contains(MARK));
+                for col in 0..cols {
+                    let sent = bar.clicked(&viewer, col);
+                    let expected = col < end;
+                    assert_eq!(sent == [open_sessions.clone()], expected, "{col}: {text}");
+                    assert_eq!(sent.contains(&open_sessions), expected, "{col}: {text}");
+                }
+                if end > 0 && text.contains('▸') {
+                    let start = row.iter().position(|c| *c == '(').unwrap();
+                    assert_eq!(bar.clicked(&viewer, start), ["FocusHostSession"], "{text}");
+                }
+            }
+        }
+        assert!(full > 0 && clipped > 0 && gone > 0 && marked > 0);
     }
 }

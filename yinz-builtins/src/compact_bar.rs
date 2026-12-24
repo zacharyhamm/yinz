@@ -14,6 +14,7 @@ use yinz_plugin_sdk::{
         },
         geometry::{FloatingPaneCoordinates, PercentOrFixed::Fixed},
         graphemes::{clusters, strip_control_characters},
+        input::actions::Action,
         internal_ids::{PluginId, TabNumber, TabPosition},
         multiplayer::ColorSlot,
         tab_bar::cell_width,
@@ -35,6 +36,8 @@ pub use tooltip::TooltipLayout;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {
     Tab(TabPosition),
+    /// The host name's label as it is drawn, without the SSH mark after it.
+    HostName,
     HostSession,
 }
 
@@ -250,7 +253,11 @@ fn prefix(
     let dim = dimmed(mode);
     let attrs = if dim { [3] } else { [1] };
     let label = format!(" {:?} ", mode.mode).to_ascii_uppercase();
-    let mut run = paint(hostname, Some(palette.base), palette.background, &attrs);
+    let mut run = Run::default();
+    let host = paint(hostname, Some(palette.base), palette.background, &attrs);
+    if host.width > 0 {
+        run.target(host, Target::HostName, regions);
+    }
     // The session name may not take the label's room from the mark.
     let mut beside_session = 0;
     let paint_mark = |text: &str| {
@@ -938,6 +945,10 @@ impl View {
             _ => None,
         };
         match target {
+            Some(Target::HostName) => send(
+                host,
+                PluginCommand::RunAction(Action::OpenSessions, BTreeMap::new()),
+            ),
             Some(Target::HostSession) => send(host, PluginCommand::FocusHostSession),
             Some(Target::Tab(position)) => {
                 if let Ok(n) = u32::try_from(position.get())

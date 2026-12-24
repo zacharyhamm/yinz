@@ -4,7 +4,9 @@ use yinz_types::internal_ids::TerminalId;
 use yinz_types::plugin_data::REV_ABSENT;
 
 use yinz_cli::args::CliAction;
-use yinz_integration_tests::{keys, LayoutInfo, TestRunner, PROMPT, TERMINAL_SIZE};
+use yinz_integration_tests::{
+    keys, test_env::TEST_HOSTNAME, LayoutInfo, TestRunner, PROMPT, TERMINAL_SIZE,
+};
 
 const DO: &[u8] = b"\x1b[112;7u"; // Ctrl+Alt+p, encoded with CSI u.
 
@@ -2926,6 +2928,61 @@ fn open_sessions_key_opens_the_list_for_its_client_and_replaces_a_palette() {
     yinz.wait_until("Escape does not return to the root", palette_closed);
     other.quit();
     yinz.quit();
+}
+
+#[test]
+fn clicking_the_host_name_lists_sessions_and_switches() {
+    let mut source = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!("{SESSION_LIST_CONFIG}\nmouse_mode true"))
+        .with_layout(LayoutInfo::Stringified(
+            r#"layout {
+                pane size=1 borderless=true { plugin location="yinz:tab-bar"; }
+                pane
+            }"#
+            .into(),
+        ))
+        .start_with_plugin_server(SHELL);
+    let mut destination = TestRunner::new(TERMINAL_SIZE)
+        .skip_concurrency_slot()
+        .with_config(SESSION_LIST_CONFIG)
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    let destination_pane = destination.expect_pty_spawn();
+    destination_pane.output(b"DESTINATION_SESSION\r\n$ ");
+
+    let names = format!(" {TEST_HOSTNAME} ({}) ", source.session_name());
+    source.wait_until("source ready, with its names in the bar", |screen| {
+        screen.contains("$") && screen.lines()[0].starts_with(&names)
+    });
+    // The first letter of the host name, in the first row.
+    source.send_stdin(b"\x1b[<0;2;1M\x1b[<0;2;1m");
+    source.wait_until(
+        "session list opened by the click",
+        session_list_is_open(source.session_name()),
+    );
+    source.send_stdin(destination.session_name().as_bytes());
+    source.wait_until("live session is highlighted", |screen| {
+        screen.contains(&format!("> {}", destination.session_name()))
+            && highlighted(screen, &format!("Local / {}", destination.session_name()))
+            && screen.contains("Running")
+            && !screen.contains("Loading")
+    });
+    source.send_stdin(&keys::ENTER);
+    source.wait_until("destination attached", |screen| {
+        screen.contains("DESTINATION_SESSION") && palette_closed(screen)
+    });
+    source.send_stdin(b"destination input");
+    destination_pane.wait_for_stdin("input reached destination", |bytes| {
+        bytes == b"destination input"
+    });
+    // The destination ends first, as in `command_palette_switches_to_a_live_session`.
+    destination.quit();
+    yinz_session::sessions::kill_session(
+        &yinz_integration_tests::test_env::paths(),
+        &yinz_types::internal_ids::SessionName::new(source.session_name()),
+    )
+    .unwrap();
+    source.wait_for_exit();
 }
 
 #[test]
