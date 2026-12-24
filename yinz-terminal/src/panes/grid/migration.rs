@@ -27,6 +27,9 @@ struct Snapshot {
     #[serde(default)]
     xtgettcap_bytes: Option<Vec<u8>>,
     lines_above: Vec<RowState>,
+    // Older servers ignore this and send none.
+    #[serde(default)]
+    scrollback_cells_per_line: usize,
     viewport: Vec<RowState>,
     lines_below: Vec<RowState>,
     alternate: Option<AlternateState>,
@@ -509,6 +512,7 @@ impl Grid {
             nested_frame_bytes: self.nested_frame_bytes.clone(),
             xtgettcap_bytes: self.xtgettcap_bytes.clone(),
             lines_above,
+            scrollback_cells_per_line: self.lines_above.cells_per_line(),
             viewport,
             lines_below,
             alternate,
@@ -610,6 +614,9 @@ impl Grid {
             remap_styles(&mut character.styles, &links)?;
         }
         let lines_above = restore_rows(state.lines_above, &palettes, &links)?;
+        let mut empty_scrollback = self.lines_above.with_rows(VecDeque::new());
+        empty_scrollback.fit_width(state.scrollback_cells_per_line);
+        let lines_above = empty_scrollback.restore(lines_above, state.width);
         let viewport = restore_rows(state.viewport, &palettes, &links)?;
         let lines_below = restore_rows(state.lines_below, &palettes, &links)?;
         let alternate = state
@@ -618,11 +625,10 @@ impl Grid {
                 remap_styles(&mut alternate.cursor.pending_styles, &links)?;
                 let (sixel_grid, kitty_grid) = self.new_image_grids();
                 Ok(AlternateScreenState::new(
-                    self.lines_above.with_rows(restore_rows(
-                        alternate.lines_above,
-                        &palettes,
-                        &links,
-                    )?),
+                    empty_scrollback.restore(
+                        restore_rows(alternate.lines_above, &palettes, &links)?,
+                        state.width,
+                    ),
                     restore_rows(alternate.viewport, &palettes, &links)?,
                     alternate.cursor,
                     sixel_grid,
@@ -665,7 +671,7 @@ impl Grid {
         self.ui_component_bytes = state.ui_component_bytes;
         self.nested_frame_bytes = state.nested_frame_bytes;
         self.xtgettcap_bytes = state.xtgettcap_bytes;
-        self.lines_above = self.lines_above.with_rows(lines_above);
+        self.lines_above = lines_above;
         self.viewport = viewport;
         self.lines_below = lines_below;
         self.alternate_screen_state = alternate;
@@ -706,7 +712,8 @@ impl Grid {
         self.title = state.title;
         self.is_scrolled = state.is_scrolled;
         self.ring_bell = state.ring_bell;
-        self.scrollback_buffer_lines = state.scrollback_buffer_lines;
+        // The snapshot counts rows that are left out here if they are too many.
+        self.scrollback_buffer_lines = self.recalculate_scrollback_buffer_count();
         self.mouse_mode = state.mouse_mode;
         self.mouse_tracking = state.mouse_tracking;
         self.focus_event_tracking = state.focus_event_tracking;

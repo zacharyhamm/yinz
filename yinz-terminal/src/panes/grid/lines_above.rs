@@ -45,6 +45,39 @@ impl LinesAbove {
         std::mem::replace(self, empty)
     }
 
+    /// The scrollback of a pane `columns` wide that a server handed over, with these limits.
+    ///
+    /// Servers before the limits on cells hand over any number of them, even in one row. Such a row
+    /// is split as it would have been here. If there is still too much, the oldest rows go now
+    /// rather than with the next scroll, which would not expect rows to go.
+    pub(super) fn restore(&self, rows: VecDeque<Row>, columns: usize) -> Self {
+        let mut restored = self.with_rows(VecDeque::with_capacity(rows.len()));
+        restored.fit_width(columns);
+        for mut row in rows {
+            if row.columns.len() <= MAX_LINE_CELLS {
+                restored.push_back(row);
+                continue;
+            }
+            let mut parts = row.split_to_rows_of_length(columns).into_iter().peekable();
+            let mut is_first = true;
+            while parts.peek().is_some() {
+                let parts = parts.by_ref().take((MAX_LINE_CELLS / columns).max(1));
+                let mut part = Row::from_rows(parts.collect());
+                if !is_first {
+                    part.is_canonical = true;
+                    part.continues_line = true;
+                }
+                is_first = false;
+                restored.push_back(part);
+            }
+        }
+        while restored.rows.len() > restored.max_rows.max(1) || restored.cells > restored.max_cells
+        {
+            restored.pop_front();
+        }
+        restored
+    }
+
     /// The same limits for other rows.
     pub(super) fn with_rows(&self, rows: VecDeque<Row>) -> Self {
         LinesAbove {
@@ -64,6 +97,10 @@ impl LinesAbove {
             self.cells_per_line = columns;
             self.max_cells = self.max_rows.saturating_mul(columns).max(MAX_LINE_CELLS);
         }
+    }
+
+    pub(super) fn cells_per_line(&self) -> usize {
+        self.cells_per_line
     }
 
     /// Whether the oldest row has to go before a row of `cells` cells is added.

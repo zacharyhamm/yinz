@@ -403,23 +403,86 @@ fn a_snapshot_keeps_an_endless_line_in_one_piece() {
     assert_bounded(&replacement, "after more output");
 }
 
-/// What a server without this limit hands over.
+/// `lines` as a server without the limit on cells hands them over, restored.
+fn restored_from_older_server(lines: &[String], alternate_screen: bool) -> Grid {
+    let mut original = grid_with(&format!("{}$ ", "\r\n".repeat(HEIGHT - 1)));
+    let rows = lines.iter().map(|line| {
+        let row = Row::from_columns(line.chars().map(TerminalCharacter::new).collect());
+        row.canonical()
+    });
+    original.lines_above = original.lines_above.with_rows(rows.collect());
+    original.scrollback_buffer_lines = original.recalculate_scrollback_buffer_count();
+    if alternate_screen {
+        feed_bytes(&mut original, b"\x1b[?1049h");
+    }
+    let mut snapshot = original.migration_state().unwrap();
+    let fields = snapshot.as_object_mut().unwrap();
+    assert!(fields.remove("scrollback_cells_per_line").is_some());
+    let mut restored = grid_with("");
+    restored.restore_migration_state(snapshot).unwrap();
+    if alternate_screen {
+        feed_bytes(&mut restored, b"\x1b[?1049l");
+    }
+    restored
+}
+
 #[test]
-fn a_line_that_is_too_long_already_is_dropped_by_more_output() {
-    let mut grid = grid_with("$ ");
-    let long = Row::from_columns(
-        endless(2 * MAX_CELLS)
-            .chars()
-            .map(TerminalCharacter::new)
-            .collect(),
-    );
-    grid.lines_above = grid.lines_above.with_rows([long.canonical()].into());
-    grid.scrollback_buffer_lines = grid.recalculate_scrollback_buffer_count();
+fn scrolling_after_an_update_from_an_older_server_drops_nothing() {
+    let numbered = |line: usize| format!("{line:01000}");
+    let lines: Vec<String> = (0..LIMIT).map(numbered).collect();
+    for alternate_screen in [false, true] {
+        let mut grid = restored_from_older_server(&lines, alternate_screen);
+        assert_bounded(&grid, "restored");
+        assert_rows_above_are_counted(&mut grid);
+        let kept = MAX_CELLS / 1000;
+        assert_eq!(grid.lines_above.len(), kept);
+        let text = all_text(&grid);
+        assert!(text.starts_with(&lines[LIMIT - kept]), "the newest lines");
+        let rows = grid.scrollback_buffer_lines;
+        grid.move_viewport_up(3);
+        assert_eq!(all_text(&grid), text);
+        assert_eq!(grid.scrollback_position_and_length(), (3, rows));
+        assert_rows_above_are_counted(&mut grid);
+        grid.move_viewport_up(usize::MAX);
+        assert_eq!(all_text(&grid), text);
+        grid.move_viewport_down(usize::MAX);
+        assert_eq!(all_text(&grid), text);
+        assert_eq!(grid.scrollback_buffer_lines, rows);
+    }
+}
+
+#[test]
+fn a_line_that_is_too_long_already_is_split_by_an_update() {
+    let long = endless(2 * MAX_CELLS);
+    let mut grid = restored_from_older_server(std::slice::from_ref(&long), false);
+    assert_bounded(&grid, "restored");
+    assert_rows_above_are_counted(&mut grid);
+    let text = all_text(&grid);
+    let kept = text.strip_suffix("$ ").unwrap();
+    assert!(long.ends_with(kept), "the end of the line is kept");
+    assert!(kept.len() > MAX_CELLS - MAX_LINE, "{}", kept.len());
+    assert_eq!(grid.dump_screen(true).lines().count(), 1 + HEIGHT);
     grid.move_viewport_up(3);
     grid.move_viewport_down(3);
+    assert_eq!(all_text(&grid), text);
     feed_bytes(&mut grid, "next\r\n".repeat(HEIGHT).as_bytes());
     assert_bounded(&grid, "after more output");
     assert_rows_above_are_counted(&mut grid);
+}
+
+#[test]
+fn an_update_keeps_the_lines_of_a_pane_that_was_wider_before() {
+    let mut original = grid_with("");
+    original.change_size(HEIGHT, 1000);
+    feed_bytes(&mut original, "x\x1b[K\r\n".repeat(LIMIT + 60).as_bytes());
+    original.change_size(HEIGHT, WIDTH);
+    assert_eq!(original.lines_above.len(), LIMIT);
+    let mut restored = grid_with("");
+    restored
+        .restore_migration_state(original.migration_state().unwrap())
+        .unwrap();
+    feed_bytes(&mut restored, b"y\r\n");
+    assert_eq!(restored.lines_above.len(), LIMIT);
 }
 
 #[test]
