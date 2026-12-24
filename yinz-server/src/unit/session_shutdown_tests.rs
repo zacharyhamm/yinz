@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
+use yinz_types::{data::SessionInfo, internal_ids::SessionName};
 
 #[test]
 fn shutdown_keeps_workers_available_until_the_screen_finishes() {
@@ -494,6 +495,68 @@ fn a_stuck_thread_does_not_keep_an_ended_session_alive() {
     assert!(checkpoint.is_closed(), "a late save must not follow");
     drop(release);
     shutdown.join().unwrap();
+}
+
+/// A checkpoint write can hang on a dead disk or on a lock that another process holds. The note
+/// that the session ended on purpose waits for it, and the end of the session must not.
+#[test]
+fn a_stuck_checkpoint_does_not_hold_up_the_note_that_a_session_ended() {
+    let root = tempfile::tempdir().unwrap();
+    let name = SessionName::new("stuck");
+    let directory = root.path().join(&name);
+    let run = yinz_runtime::session_recovery::begin(&directory).unwrap();
+    let lock = std::fs::File::create(directory.join(".checkpoint.lock")).unwrap();
+    lock.lock().unwrap();
+    let checkpoint = Arc::new(background_jobs::SessionCheckpointWriter::new(
+        root.path().to_owned(),
+    ));
+    let write = thread::spawn({
+        let (checkpoint, name) = (checkpoint.clone(), name.clone());
+        move || checkpoint.write(name, SessionInfo::default(), &Default::default())
+    });
+    let started = std::time::Instant::now();
+    while !checkpoint.progress().contains("Some") {
+        assert!(started.elapsed() < yinz_test_support::default_timeout());
+        thread::yield_now();
+    }
+
+    // Without a limit this never returns, because the lock is released only below.
+    let note = acknowledge_ended_run(&checkpoint, name.clone(), &run)
+        .expect("the note is still waiting for the checkpoint");
+    assert!(yinz_runtime::session_recovery::pending(&directory)
+        .unwrap()
+        .is_some());
+
+    // Nothing was left to save, so only the note shows that a thread is stuck.
+    let mut session = empty_session();
+    let mut reports = 0;
+    session.finish_final_save(Duration::MAX, || panic!("waited for a save"));
+    let (release, released) = channels::bounded::<()>(0);
+    session.background_jobs_thread = Some(thread::spawn(move || {
+        let _ = released.recv();
+    }));
+    session.finish_ended_run_note(note, Duration::from_millis(1500), || reports += 1);
+    assert_eq!(
+        reports, 2,
+        "whoever waits for the end hears that it goes on"
+    );
+    drop(session);
+    drop(release);
+
+    drop(lock);
+    write.join().unwrap().unwrap();
+    let started = std::time::Instant::now();
+    while yinz_runtime::session_recovery::pending(&directory)
+        .unwrap()
+        .is_some()
+    {
+        assert!(started.elapsed() < yinz_test_support::default_timeout());
+        thread::yield_now();
+    }
+    assert!(
+        acknowledge_ended_run(&checkpoint, name, &run).is_none(),
+        "a writer that is free takes the note at once"
+    );
 }
 
 #[test]

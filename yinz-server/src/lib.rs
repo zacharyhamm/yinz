@@ -73,6 +73,9 @@ const FINAL_SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long shutdown waits for each thread that may be what held up the final save.
 const STUCK_THREAD_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long an ending session waits, before it gives up its socket, for the note that it ended
+/// on purpose.
+const ENDED_RUN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How many client connections the server will serve at once.
 ///
@@ -462,6 +465,41 @@ impl SessionMetaData {
         self.senders.session_checkpoint.close();
         self.final_save.timed_out = true;
     }
+
+    /// Wait for the note of `acknowledge_ended_run`, calling `progress` about once a second.
+    ///
+    /// A session with nothing to save finishes its final save at once, although a periodic
+    /// checkpoint can be stuck. The note waits for the same writer, so it shows that too.
+    fn finish_ended_run_note(
+        &mut self,
+        note: thread::JoinHandle<()>,
+        timeout: Duration,
+        mut progress: impl FnMut(),
+    ) {
+        let timeout = if self.final_save.timed_out {
+            STUCK_THREAD_EXIT_TIMEOUT
+        } else {
+            timeout
+        };
+        let started = std::time::Instant::now();
+        while let Some(remaining) = timeout
+            .checked_sub(started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+        {
+            if wait_until_finished(&note, remaining.min(Duration::from_secs(1))) {
+                let _ = note.join();
+                return;
+            }
+            progress();
+        }
+        log::error!(
+            "could not record within {timeout:?} that the session ended on purpose, so it may be \
+             offered for recovery (checkpoint {})",
+            self.senders.session_checkpoint.progress()
+        );
+        self.senders.session_checkpoint.close();
+        self.final_save.timed_out = true;
+    }
 }
 
 impl Drop for SessionMetaData {
@@ -525,18 +563,59 @@ impl Drop for SessionMetaData {
 /// Join `handle`, giving up after `timeout` with an error in the log rather than waiting on a
 /// thread that may never finish. See `PLUGIN_THREAD_EXIT_TIMEOUT`.
 fn join_with_timeout(handle: thread::JoinHandle<()>, timeout: Duration, name: &str) {
+    if !wait_until_finished(&handle, timeout) {
+        log::error!(
+            "the {name} thread did not exit within {timeout:?} of being told to; leaving it \
+             behind"
+        );
+        return;
+    }
+    let _ = handle.join();
+}
+
+fn wait_until_finished(handle: &thread::JoinHandle<()>, timeout: Duration) -> bool {
     let started = std::time::Instant::now();
     while !handle.is_finished() {
         if started.elapsed() >= timeout {
-            log::error!(
-                "the {name} thread did not exit within {timeout:?} of being told to; leaving it \
-                 behind"
-            );
-            return;
+            return false;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    let _ = handle.join();
+    true
+}
+
+/// Record that the session of `run` ended on purpose, so that it is not offered for recovery.
+///
+/// This normally finishes before the session gives up its socket, from which moment others can
+/// take it for interrupted. The note waits for a checkpoint that is being written, and that can
+/// be stuck on its disk or its lock, so a thread writes it. A note that is still waiting is
+/// returned for a last look once the session has saved.
+fn acknowledge_ended_run(
+    checkpoint: &Arc<background_jobs::SessionCheckpointWriter>,
+    session_name: yinz_types::internal_ids::SessionName,
+    run: &str,
+) -> Option<thread::JoinHandle<()>> {
+    let writer = Arc::clone(checkpoint);
+    let run = run.to_owned();
+    let note = match thread::Builder::new()
+        .name("ended_run".to_string())
+        .spawn(move || writer.acknowledge_recovery(session_name, &run).non_fatal())
+    {
+        Ok(note) => note,
+        Err(error) => {
+            log::error!("could not record that the session ended on purpose: {error}");
+            return None;
+        },
+    };
+    if wait_until_finished(&note, ENDED_RUN_TIMEOUT) {
+        let _ = note.join();
+        return None;
+    }
+    log::warn!(
+        "shutdown: the checkpoint is still being written ({})",
+        checkpoint.progress()
+    );
+    Some(note)
 }
 
 /// Remove a client from session state and synthesize empty
@@ -1638,6 +1717,7 @@ fn run_server(
     ));
     let startup_session_name = session_identity.current();
     let mut recovery_run = None;
+    let mut ended_run_note = None;
     let listener = match startup_stage("server.bind_socket", || {
         ownership.bind_for_startup(named.is_some())
     }) {
@@ -2727,9 +2807,11 @@ fn run_server(
                         // Refuse new connections now; join workers after leaving the server
                         // loop, once its bounded receiver has been disconnected.
                         if intentional && let Some(run) = &recovery_run {
-                            session_checkpoint
-                                .acknowledge_recovery(session_identity.current(), run)
-                                .non_fatal();
+                            ended_run_note = acknowledge_ended_run(
+                                &session_checkpoint,
+                                session_identity.current(),
+                                run,
+                            );
                         }
                         ownership.shutdown().non_fatal();
                         let client_ids_to_cleanup: Vec<ClientId> = session_state
@@ -2801,9 +2883,11 @@ fn run_server(
                 ServerInstruction::KillSession
                 | ServerInstruction::KillSessionWithCompletion { .. } => {
                     if let Some(run) = &recovery_run {
-                        session_checkpoint
-                            .acknowledge_recovery(session_identity.current(), run)
-                            .non_fatal();
+                        ended_run_note = acknowledge_ended_run(
+                            &session_checkpoint,
+                            session_identity.current(),
+                            run,
+                        );
                     }
                     log::info!("shutdown: KillSession received");
                     // Before any client goes, as in `retire_departing_client`.
@@ -3079,9 +3163,11 @@ fn run_server(
                         let _ = os_input.remove_client(watcher_id);
                     }
                     if let Some(run) = &recovery_run {
-                        session_checkpoint
-                            .acknowledge_recovery(session_identity.current(), run)
-                            .non_fatal();
+                        ended_run_note = acknowledge_ended_run(
+                            &session_checkpoint,
+                            session_identity.current(),
+                            run,
+                        );
                     }
                     exit_reason = "the last pane closed";
                     break;
@@ -3773,6 +3859,9 @@ fn run_server(
     );
     if let Some(session) = &mut session_metadata {
         session.finish_final_save(FINAL_SAVE_TIMEOUT, &mut progress);
+        if let Some(note) = ended_run_note {
+            session.finish_ended_run_note(note, FINAL_SAVE_TIMEOUT, &mut progress);
+        }
     }
 
     // Drop cached session data before exit. This joins the pty thread, which
