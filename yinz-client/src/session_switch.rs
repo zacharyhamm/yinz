@@ -399,35 +399,7 @@ impl<'a> Sessions<'a> {
                 }
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let stop = cancelled.clone();
-                let mut assets = if machine == Destination::Local {
-                    self.local_config.reload(self.cli_args, &self.paths);
-                    crate::startup::StartupContext::detached(
-                        &self.paths,
-                        self.cli_args,
-                        &self.local_config.options,
-                        &self.local_config.config.env,
-                    )
-                    .build_cli_assets(
-                        &self.local_config.options,
-                        None,
-                        false,
-                        None,
-                    )
-                } else {
-                    CliAssets {
-                        supports_session_requests: true,
-                        supports_open_url: true,
-                        supports_in_place_update: true,
-                        supports_source_update: true,
-                        ..Default::default()
-                    }
-                };
-                assets.terminal_window_size = os.get_terminal_size();
-                assets.host_terminal_env =
-                    yinz_runtime::host_terminal_env::host_terminal_env_with_overrides(
-                        &self.local_config.config.env,
-                    );
-                assets.timezone = os.capture_timezone();
+                let assets = self.destination_assets(&machine, os);
                 let config = self.cli_args.config.clone();
                 let termios = os.original_termios();
                 let env = self.local_config.config.env.clone();
@@ -474,6 +446,37 @@ impl<'a> Sessions<'a> {
             },
         })();
         (result, None)
+    }
+
+    /// What the opening of a switch to `machine` tells the destination. Its connection is the
+    /// new one, so whether it is over SSH does not depend on the session being left.
+    fn destination_assets(&mut self, machine: &Destination, os: &dyn ClientOsApi) -> CliAssets {
+        let mut assets = if *machine == Destination::Local {
+            self.local_config.reload(self.cli_args, &self.paths);
+            crate::startup::StartupContext::detached(
+                &self.paths,
+                self.cli_args,
+                &self.local_config.options,
+                &self.local_config.config.env,
+            )
+            .build_cli_assets(&self.local_config.options, None, false, None)
+        } else {
+            CliAssets {
+                supports_session_requests: true,
+                supports_open_url: true,
+                supports_in_place_update: true,
+                supports_source_update: true,
+                over_ssh: Some(true),
+                ..Default::default()
+            }
+        };
+        assets.terminal_window_size = os.get_terminal_size();
+        assets.host_terminal_env =
+            yinz_runtime::host_terminal_env::host_terminal_env_with_overrides(
+                &self.local_config.config.env,
+            );
+        assets.timezone = os.capture_timezone();
+        assets
     }
 
     pub fn commit(&mut self, id: &str) -> Result<PreparedConnection> {
@@ -948,4 +951,4 @@ fn check_local_parent(paths: &RuntimePaths, name: &str) -> Result<()> {
 
 #[cfg(test)]
 #[path = "unit/session_switch.rs"]
-mod tests;
+pub(crate) mod tests;

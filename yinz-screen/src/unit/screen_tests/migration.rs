@@ -380,6 +380,51 @@ fn migrated_client_restores_mode_focus_histories_and_marked_panes_after_commit()
 }
 
 #[test]
+fn migrated_client_keeps_its_own_over_ssh_instead_of_the_sources() {
+    use yinz_types::session_migration::SessionMigrationMap;
+    let source = ClientId::new(1);
+    let destination = ClientId::new(2);
+    for own in [Some(true), Some(false), None] {
+        for sources in [Some(true), Some(false), None] {
+            if own == sources {
+                continue;
+            }
+            let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+            screen.set_client_over_ssh(source, sources);
+            new_tab(&mut screen, 1, TabId::new(3));
+            screen
+                .change_mode(InputMode::Pane, Some(InputMode::Locked), source)
+                .unwrap();
+            let (inventory, _, _, _) = screen.migration_inventory(source).unwrap();
+            assert_eq!(inventory.clients[0].mode_info.over_ssh, sources);
+            let operation = operation();
+            let pane = PaneId::Terminal(TerminalId::new(1));
+            let mapping = SessionMigrationMap {
+                tabs: vec![(TabId::new(3), TabId::new(3))],
+                panes: vec![(pane, pane)],
+            };
+            screen.transfer.completed_migration = Some((operation.clone(), inventory, mapping));
+            screen.set_client_over_ssh(destination, own);
+            screen.add_client(destination).unwrap();
+            let (reply, result) = crossbeam::channel::bounded(1);
+            screen.session_migration(ScreenRequest::RestoreClient {
+                operation,
+                source,
+                destination,
+                reply,
+            });
+            result
+                .recv_timeout(yinz_test_support::default_timeout())
+                .unwrap()
+                .unwrap();
+            let restored = &screen.core.mode_info[&destination];
+            assert_eq!(restored.mode, InputMode::Pane, "the mode is the source's");
+            assert_eq!(restored.over_ssh, own, "the source had {sources:?}");
+        }
+    }
+}
+
+#[test]
 fn migration_bootstrap_disconnect_preserves_default_tab_for_later_attachments() {
     use yinz_types::session_migration::SessionMigrationMap;
     let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);

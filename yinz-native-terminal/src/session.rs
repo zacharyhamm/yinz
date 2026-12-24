@@ -672,6 +672,8 @@ pub(crate) fn forwarded(
                 .then_some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION),
             supports_source_update: participant,
             native_remote: participant,
+            // Every forward is an SSH one, whether or not this window can be resumed.
+            over_ssh: Some(true),
             ..Default::default()
         },
         pane_to_focus: focus.pane_id,

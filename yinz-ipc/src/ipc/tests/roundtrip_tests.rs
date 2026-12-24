@@ -948,6 +948,7 @@ fn test_client_messages() {
         cli_assets: CliAssets {
             native_participant: None,
             native_remote: false,
+            over_ssh: Some(false),
             creates_detached: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
@@ -985,6 +986,7 @@ fn test_client_messages() {
         cli_assets: CliAssets {
             native_participant: None,
             native_remote: false,
+            over_ssh: Some(true),
             creates_detached: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
@@ -1022,6 +1024,7 @@ fn test_client_messages() {
         cli_assets: CliAssets {
             native_participant: None,
             native_remote: false,
+            over_ssh: None,
             creates_detached: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
@@ -7148,6 +7151,64 @@ fn native_remote_participant_roundtrip() {
         });
     }
     assert!(!CliAssets::default().native_remote);
+}
+
+#[test]
+fn over_ssh_survives_both_openings_and_is_unknown_from_older_clients() {
+    use crate::client_server_contract::client_server_contract::CliAssets as WireCliAssets;
+    use crate::ipc::ProtoClientToServerMsg;
+    for over_ssh in [None, Some(false), Some(true)] {
+        let assets = CliAssets {
+            over_ssh,
+            ..Default::default()
+        };
+        for message in [
+            ClientToServerMsg::FirstClientConnected {
+                cli_assets: assets.clone(),
+            },
+            ClientToServerMsg::AttachClient {
+                cli_assets: assets.clone(),
+                tab_number_to_focus: None,
+                pane_to_focus: None,
+            },
+        ] {
+            let proto = ProtoClientToServerMsg::try_from(message.clone()).unwrap();
+            let decoded = ProtoClientToServerMsg::decode(proto.encode_to_vec().as_slice()).unwrap();
+            let decoded = ClientToServerMsg::try_from(decoded).unwrap();
+            let (ClientToServerMsg::FirstClientConnected { cli_assets }
+            | ClientToServerMsg::AttachClient { cli_assets, .. }) = &decoded
+            else {
+                panic!("expected an opening message");
+            };
+            assert_eq!(cli_assets.over_ssh, over_ssh);
+            assert_eq!(decoded, message);
+        }
+        // The live-update journal stores the assets as JSON.
+        let json = serde_json::to_value(&assets).unwrap();
+        assert_eq!(
+            json.get("over_ssh").and_then(|value| value.as_bool()),
+            over_ssh
+        );
+        assert_eq!(serde_json::from_value::<CliAssets>(json).unwrap(), assets);
+    }
+
+    // Clients built before tag 32 never write it.
+    let older = WireCliAssets {
+        terminal_window_size: Some(Size { rows: 24, cols: 80 }.into()),
+        ..Default::default()
+    };
+    let decoded = WireCliAssets::decode(older.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(CliAssets::try_from(decoded).unwrap().over_ssh, None);
+    let mut json = serde_json::to_value(CliAssets {
+        over_ssh: Some(true),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(json.as_object_mut().unwrap().remove("over_ssh").is_some());
+    assert_eq!(
+        serde_json::from_value::<CliAssets>(json).unwrap().over_ssh,
+        None
+    );
 }
 
 #[test]

@@ -1641,6 +1641,10 @@ pub struct CliAssets {
     /// The client handles ServerToClientMsg.open_url. Older clients omit it.
     #[prost(bool, tag="31")]
     pub supports_open_url: bool,
+    /// The client reaches the session over SSH (true) or a local socket (false). Older clients
+    /// omit it, which means unknown.
+    #[prost(bool, optional, tag="32")]
+    pub over_ssh: ::core::option::Option<bool>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

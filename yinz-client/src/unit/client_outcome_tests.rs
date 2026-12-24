@@ -333,6 +333,7 @@ fn remote_attach_sends_only_terminal_assets_and_restores_before_switching() {
     assert!(assets.layout.is_none());
     assert!(assets.configuration_options.is_none());
     assert!(assets.cwd.is_none());
+    assert_eq!(assets.over_ssh, Some(true));
     assert!(!messages
         .iter()
         .any(|msg| matches!(msg, ClientToServerMsg::FirstClientConnected { .. })));

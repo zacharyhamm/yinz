@@ -9,6 +9,9 @@ use yinz_plugin_sdk::types::{
     text::sanitize,
 };
 
+#[path = "compact_bar/over_ssh.rs"]
+mod over_ssh;
+
 fn simplified() -> ModeInfo {
     let mut mode = ModeInfo::default();
     mode.update_arrow_fonts(false);

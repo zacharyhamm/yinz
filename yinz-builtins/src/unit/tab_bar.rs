@@ -10,6 +10,9 @@ use yinz_plugin_sdk::{
     Actor, TypedReply,
 };
 
+#[path = "tab_bar/over_ssh.rs"]
+mod over_ssh;
+
 const CLIENT: Actor = Actor {
     id: 1,
     generation: None,

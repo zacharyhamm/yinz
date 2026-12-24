@@ -2003,6 +2003,7 @@ fn run_server(
                     );
                     let host_terminal_env = cli_assets.host_terminal_env.clone();
                     let timezone = cli_assets.timezone.clone();
+                    let over_ssh = opening_client_over_ssh(&cli_assets);
                     let supports_session_requests = cli_assets.supports_session_requests;
                     let supports_open_url = cli_assets.supports_open_url;
                     // A replacement server is opened with its source's saved startup assets,
@@ -2212,7 +2213,14 @@ fn run_server(
                                 client_attributes.size,
                             ))
                             .context("sizing the first client's tabs")
-                            .non_fatal()
+                            .non_fatal();
+                        session
+                            .senders
+                            .send_to_screen(ScreenInstruction::SetClientOverSsh(
+                                client_id, over_ssh,
+                            ))
+                            .context("recording the first client's connection")
+                            .non_fatal();
                     })?;
 
                     let cwd = session_start_cwd(cli_assets.cwd.as_deref(), &runtime_config_options);
@@ -2423,6 +2431,14 @@ fn run_server(
                         .senders
                         .send_to_screen(ScreenInstruction::SetClientTimezone(client_id, timezone))
                         .context("recording the attaching client timezone")
+                        .non_fatal();
+                    session_data
+                        .senders
+                        .send_to_screen(ScreenInstruction::SetClientOverSsh(
+                            client_id,
+                            cli_assets.over_ssh,
+                        ))
+                        .context("recording the attaching client's connection")
                         .non_fatal();
                     session_data
                         .senders
@@ -4382,6 +4398,15 @@ fn write_first_run_config(cli_assets: &CliAssets) -> bool {
     )
 }
 
+/// Whether the client that opens a session with `cli_assets` is over SSH, when that is known.
+/// A replacement server is opened with its source's saved startup assets, which describe the
+/// client that created the source, not the one opening this server.
+fn opening_client_over_ssh(cli_assets: &CliAssets) -> Option<bool> {
+    cli_assets
+        .over_ssh
+        .filter(|_| cli_assets.update_target.is_none())
+}
+
 fn native_startup_tabs(
     layout: &Layout,
     force: bool,
@@ -4511,6 +4536,10 @@ mod native_update_tests;
 #[cfg(all(test, unix))]
 #[path = "unit/shell_density.rs"]
 mod shell_density_tests;
+
+#[cfg(all(test, unix))]
+#[path = "unit/client_over_ssh.rs"]
+mod client_over_ssh_tests;
 
 #[cfg(all(test, unix))]
 #[path = "unit/plugin_text_size.rs"]

@@ -57,6 +57,11 @@ pub struct CliAssets {
     /// opening. Older clients leave it false.
     #[serde(default)]
     pub native_remote: bool,
+    /// Whether this opening reaches the session over SSH: `Some(true)` over SSH, including a
+    /// QUIC tunnel that SSH started, `Some(false)` over a local socket on the session's own
+    /// machine. `None` is unknown: older clients do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_ssh: Option<bool>,
     /// The native client resolved its layout identity with checked reads.
     #[serde(default)]
     pub checked_native_layout: bool,

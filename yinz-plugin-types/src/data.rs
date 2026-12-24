@@ -897,6 +897,12 @@ pub struct ModeInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
     pub top_cutout: Option<CutoutColumns>,
+    /// Whether the client being rendered reached this session over SSH: true over SSH, false
+    /// over a local socket. Absent when unknown, as for a client from an older build. A plugin
+    /// shared between clients gets each client's own value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub over_ssh: Option<bool>,
 }
 
 /// A half-open range of columns, `start..end`, hidden behind a display cutout in the

@@ -1,0 +1,409 @@
+//! The mark beside the host name for a client over SSH.
+//!
+//! What a frame shows is read from its text. A marker has the target of the nearest tab it hides, so
+//! a target alone does not tell whether the tab is visible.
+
+use super::*;
+use crate::compact_bar::{bar_frame, cell_width, clusters, BarFrame, CompactBar};
+use serde_json::{json, Value as Json};
+use std::collections::BTreeMap;
+use yinz_plugin_sdk::{
+    testing::{parent, Harness},
+    types::data::{CopyDestination, Mouse},
+    v1::{Operation, Retire, Value},
+    Actor, Event, PluginCommand,
+};
+
+const MARK: &str = "SSH";
+const NAMES: [&str; 5] = ["editor", "server", "logs", "tests", "notes"];
+/// Wider than any of these bars.
+const WIDEST: usize = 150;
+const MODES: [InputMode; 4] = [
+    InputMode::Tab,
+    InputMode::Normal,
+    InputMode::Locked,
+    InputMode::EnterSearch,
+];
+
+fn session(input: InputMode, nested: bool) -> ModeInfo {
+    let mut mode = simplified();
+    mode.mode = input;
+    mode.session_name = Some(SessionName::new("yinz"));
+    if nested {
+        mode.session_ancestry = vec![SessionName::new("parent")];
+        mode.host_fullscreen = Some(true);
+    }
+    mode
+}
+
+/// One terminal column each: a character, or a space after a wide one.
+fn columns(text: &str) -> Vec<char> {
+    let mut columns = vec![];
+    for (cluster, _) in clusters(text) {
+        let end = columns.len() + cell_width(cluster);
+        columns.extend(cluster.chars().next());
+        columns.resize(end, ' ');
+    }
+    columns
+}
+
+struct Shown {
+    frame: BarFrame,
+    text: String,
+    /// The tabs with a tile of their own.
+    tiles: Vec<usize>,
+    left_marker: bool,
+    right_marker: bool,
+    /// The text of the breadcrumb's click region.
+    breadcrumb: Option<String>,
+}
+
+impl Shown {
+    fn new(frame: BarFrame, tabs: &[TabInfo]) -> Self {
+        let columns = columns(&sanitize(&frame.output));
+        let mut shown = Self {
+            text: columns.iter().collect(),
+            frame,
+            tiles: vec![],
+            left_marker: false,
+            right_marker: false,
+            breadcrumb: None,
+        };
+        for region in &shown.frame.regions {
+            let label: String = columns[region.columns.clone()].iter().collect();
+            match region.target {
+                Target::HostSession => shown.breadcrumb = Some(label),
+                _ if label.contains('←') => shown.left_marker = true,
+                _ if label.contains('→') => shown.right_marker = true,
+                Target::Tab(position) => {
+                    let index = tabs.iter().position(|tab| tab.position == position);
+                    shown.tiles.push(index.unwrap());
+                },
+            }
+        }
+        shown
+    }
+
+    fn marked(&self) -> bool {
+        self.text.contains(MARK)
+    }
+
+    fn hides_no_tile_of(&self, other: &Self, count: usize) -> bool {
+        other.tiles.iter().all(|index| self.tiles.contains(index))
+            && (!other.left_marker || self.left_marker || self.tiles.first() == Some(&0))
+            && (!other.right_marker || self.right_marker || self.tiles.last() == Some(&(count - 1)))
+    }
+}
+
+/// The bar for a local client and for one over SSH.
+fn both(
+    mode: &ModeInfo,
+    tabs: &[TabInfo],
+    hostname: &str,
+    key: Option<&str>,
+    cols: usize,
+) -> [Shown; 2] {
+    [
+        render_bar(mode, tabs, hostname, key, false, cols),
+        bar_frame(mode, tabs, hostname, key, false, cols, true),
+    ]
+    .map(|frame| Shown::new(frame, tabs))
+}
+
+/// Checks both bars at every width, and that the mark and its absence both occur.
+fn check(mode: &ModeInfo, tabs: &[TabInfo], hostname: &str, key: Option<&str>) {
+    let host: String = columns(if hostname.is_empty() {
+        "Yinz"
+    } else {
+        hostname
+    })
+    .iter()
+    .collect();
+    let label = format!(" {:?} ", mode.mode).to_uppercase();
+    let (mut marked, mut whole_without_mark) = (0, 0);
+    for cols in 0..=WIDEST {
+        let [local, ssh] = both(mode, tabs, hostname, key, cols);
+        let case = || {
+            format!(
+                "{cols} columns, {label:?}, {} tabs\n{:?}\n{:?}",
+                tabs.len(),
+                local.text,
+                ssh.text
+            )
+        };
+        assert!(!local.marked(), "{}", case());
+        assert!(
+            cell_width(&sanitize(&ssh.frame.output)) <= cols,
+            "{}",
+            case()
+        );
+        let whole = local.text.starts_with(&format!(" {host} "));
+        if !ssh.marked() {
+            assert_eq!(ssh.frame.output, local.frame.output, "{}", case());
+            assert_eq!(ssh.frame.regions, local.frame.regions, "{}", case());
+            whole_without_mark += usize::from(whole);
+            continue;
+        }
+        marked += 1;
+        // Only a whole host name has the mark.
+        let mark = format!(" {host} {MARK} ");
+        assert!(whole && ssh.text.starts_with(&mark), "{}", case());
+        assert!(ssh.hides_no_tile_of(&local, tabs.len()), "{}", case());
+        assert!(ssh.text.contains(&label), "{}", case());
+        assert_eq!(ssh.breadcrumb, local.breadcrumb, "{}", case());
+        if let Some(breadcrumb) = &ssh.breadcrumb {
+            assert_eq!(breadcrumb, "(parent ▸ ", "{}", case());
+        }
+    }
+    assert!(marked > 0 && whole_without_mark > 0, "{label:?} {tabs:?}");
+    assert!(both(mode, tabs, hostname, key, WIDEST)[1].marked());
+}
+
+#[test]
+fn over_ssh_compact_bar_mark_hides_no_visible_tab() {
+    for input in MODES {
+        for nested in [false, true] {
+            let mode = session(input, nested);
+            for (names, active) in [
+                (&NAMES[..], 1),
+                (&NAMES[..], 4),
+                (&["a", "b", "c", "d"][..], 0),
+                (&["a", "b", "c", "d"][..], 1),
+                (&["a", "b", "c", "d", "e"][..], 1),
+                (&["a", "b", "c", "d", "e"][..], 4),
+            ] {
+                let mut tabs = tabs(names, active);
+                check(&mode, &tabs, "workstation", None);
+                tabs[active].active_swap_layout_name = Some("vertical".into());
+                check(&mode, &tabs, "workstation", Some("Ctrl y"));
+            }
+        }
+    }
+}
+
+#[test]
+fn over_ssh_compact_bar_mark_fits_every_look_and_host_name() {
+    let tabs = tabs(&NAMES, 1);
+    for input in [InputMode::Normal, InputMode::Locked] {
+        for nested in [false, true] {
+            for hostname in ["", "開発機", "workstation"] {
+                let mut mode = session(input, nested);
+                check(&mode, &tabs, hostname, None);
+                mode.session_dimmed = Some(true);
+                check(&mode, &tabs, hostname, None);
+                mode.session_dimmed = None;
+                mode.style.hide_session_name = true;
+                check(&mode, &tabs, hostname, None);
+                mode.update_arrow_fonts(true);
+                check(&mode, &tabs, hostname, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn over_ssh_compact_bar_gives_up_the_session_name_before_the_mark() {
+    let tabs = tabs(&NAMES, 1);
+    for input in [InputMode::Normal, InputMode::Locked] {
+        let mode = session(input, false);
+        let instead = (0..=WIDEST).any(|cols| {
+            let [local, ssh] = both(&mode, &tabs, "workstation", None, cols);
+            local.text.contains("(yinz)") && ssh.marked() && !ssh.text.contains("(yinz)")
+        });
+        assert!(instead, "{input:?}");
+        let [_, ssh] = both(&mode, &tabs, "workstation", None, WIDEST);
+        assert!(ssh.text.starts_with(" workstation SSH (yinz) "));
+    }
+}
+
+#[test]
+fn over_ssh_mark_goes_before_the_tooltip_ribbon() {
+    let mut tabs = tabs(&NAMES, 1);
+    tabs[1].active_swap_layout_name = Some("vertical".into());
+    let mode = session(InputMode::Normal, false);
+    for (key, ribbon) in [(Some("Ctrl y"), " Tooltip "), (None, " VERTICAL ")] {
+        let instead = (0..=WIDEST).any(|cols| {
+            let [local, ssh] = both(&mode, &tabs, "workstation", key, cols);
+            local.text.contains(ribbon) && ssh.marked() && !ssh.text.contains(ribbon)
+        });
+        assert!(instead, "{ribbon}");
+        let [local, ssh] = both(&mode, &tabs, "workstation", key, WIDEST);
+        assert!(ssh.marked());
+        assert!(local.text.contains(ribbon) && ssh.text.contains(ribbon));
+    }
+}
+
+const LOCAL: Actor = Actor {
+    id: 1,
+    generation: None,
+};
+const SSH: Actor = Actor {
+    id: 2,
+    generation: None,
+};
+
+/// A bar that a local viewer loaded, with this configuration.
+struct Bar(Harness<CompactBar>);
+
+impl Bar {
+    fn new(configuration: &[(&str, &str)]) -> Self {
+        let mut bar = Self(Harness::start(CompactBar::default(), parent()).unwrap());
+        bar.answer_as(&LOCAL);
+        let configuration: BTreeMap<_, _> = configuration
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let done = bar.0.load(LOCAL, configuration, false).unwrap();
+        assert!(done.loaded);
+        bar
+    }
+
+    /// The host tells a plugin the ID of the client it acts for.
+    fn answer_as(&mut self, viewer: &Actor) {
+        let ids = json!({"plugin_id": 0, "yinz_pid": 1, "initial_cwd": "/",
+            "client_id": viewer.id, "hostname": "workstation", "host_id": "test"});
+        self.0.respond_with(move |command| {
+            Ok(if matches!(command, PluginCommand::GetPluginIds) {
+                ids.clone()
+            } else {
+                Json::Null
+            })
+        });
+    }
+
+    fn send(&mut self, viewer: &Actor, event: Event) -> bool {
+        self.answer_as(viewer);
+        let done = self.0.update(viewer.clone(), event).unwrap();
+        done.render_requested
+    }
+
+    fn mode(&mut self, viewer: &Actor, mode: &ModeInfo, over_ssh: Option<bool>) -> bool {
+        let mut mode = mode.clone();
+        mode.over_ssh = over_ssh;
+        self.send(viewer, Event::ModeUpdate(mode))
+    }
+
+    fn draw(&mut self, viewer: &Actor, cols: usize) -> String {
+        self.answer_as(viewer);
+        let done = self.0.render(viewer.clone(), 1, cols).unwrap();
+        let Ok(Value::Frame(frame)) = done.value else {
+            panic!("missing frame: {done:?}")
+        };
+        frame
+    }
+
+    /// The tab that a click switches to.
+    fn click(&mut self, viewer: &Actor, col: usize) -> Option<Json> {
+        let before = self.0.commands().len();
+        self.send(viewer, Event::Mouse(Mouse::LeftClick(0, col)));
+        let mut switches = self.0.commands()[before..]
+            .iter()
+            .filter_map(|sent| sent.call.command.get("SwitchTabTo"));
+        switches.next().cloned()
+    }
+}
+
+#[test]
+fn over_ssh_false_or_unknown_leaves_the_compact_bar_as_it_was() {
+    let tabs = tabs(&NAMES, 1);
+    let mode = session(InputMode::Normal, false);
+    for (over_ssh, same) in [(Some(false), true), (None, true), (Some(true), false)] {
+        let mut bar = Bar::new(&[]);
+        bar.mode(&LOCAL, &mode, over_ssh);
+        bar.send(&LOCAL, Event::TabUpdate(tabs.clone()));
+        let today = render_bar(&mode, &tabs, "workstation", None, false, 120);
+        assert_eq!(bar.draw(&LOCAL, 120) == today.output, same);
+    }
+}
+
+/// The accepted exception: the mark is measured with the label of the current input mode.
+#[test]
+fn over_ssh_compact_mark_follows_the_mode_label() {
+    let tabs = tabs(&NAMES, 1);
+    let [normal, search] =
+        [InputMode::Normal, InputMode::EnterSearch].map(|input| session(input, false));
+    let mut bar = Bar::new(&[]);
+    bar.send(&SSH, Event::TabUpdate(tabs.clone()));
+    let mut found = false;
+    for cols in 0..=WIDEST {
+        bar.mode(&SSH, &normal, Some(true));
+        let before = bar.draw(&SSH, cols);
+        bar.mode(&SSH, &search, Some(true));
+        let during = bar.draw(&SSH, cols);
+        if !before.contains(MARK) || during.contains(MARK) {
+            continue;
+        }
+        found = true;
+        let local = render_bar(&search, &tabs, "workstation", None, false, cols);
+        assert_eq!(during, local.output);
+        bar.mode(&SSH, &normal, Some(true));
+        assert_eq!(bar.draw(&SSH, cols), before);
+    }
+    assert!(found);
+}
+
+#[test]
+fn over_ssh_shared_compact_bar_marks_each_viewer() {
+    let tabs = tabs(&NAMES, 1);
+    let mode = session(InputMode::Normal, false);
+    let shared = ("shared", "true");
+    for configuration in [&[shared][..], &[shared, ("tooltip", "Ctrl y")]] {
+        let key = configuration.get(1).map(|(_, key)| *key);
+        let today = render_bar(&mode, &tabs, "workstation", key, false, 120);
+        let mut bar = Bar::new(configuration);
+        for viewer in [LOCAL, SSH] {
+            bar.send(&viewer, Event::TabUpdate(tabs.clone()));
+        }
+        // Whichever update came last, and whoever was drawn last.
+        for updates in [[LOCAL, SSH], [SSH, LOCAL]] {
+            for viewer in &updates {
+                bar.mode(viewer, &mode, Some(*viewer == SSH));
+            }
+            for order in [[LOCAL, SSH], [SSH, LOCAL]] {
+                let starts = order.map(|viewer| {
+                    let frame = bar.draw(&viewer, 120);
+                    assert_eq!(frame.contains(MARK), viewer == SSH, "{configuration:?}");
+                    if viewer == LOCAL {
+                        assert_eq!(frame, today.output);
+                    }
+                    let row = sanitize(&frame);
+                    let (before, _) = row.split_once("logs").unwrap();
+                    (viewer, cell_width(before))
+                });
+                assert_eq!(starts[0].1.abs_diff(starts[1].1), "SSH ".len());
+                // Each viewer's click reaches the tab in its own frame.
+                let number = json!(tabs[2].position.get() + 1);
+                for (viewer, start) in &starts {
+                    assert_eq!(bar.click(viewer, *start), Some(number.clone()));
+                }
+            }
+        }
+
+        // An update that differs in nothing else asks for a new frame, once.
+        for (over_ssh, marked) in [(None, false), (Some(true), true)] {
+            assert!(bar.mode(&SSH, &mode, over_ssh));
+            assert!(!bar.mode(&SSH, &mode, over_ssh));
+            assert_eq!(bar.draw(&SSH, 120).contains(MARK), marked);
+            assert!(!bar.draw(&LOCAL, 120).contains(MARK));
+        }
+
+        // A message takes the place of the tabs for every viewer.
+        let copied = Event::CopyToClipboard(CopyDestination::System);
+        let row = sanitize(&bar.draw(&LOCAL, 120));
+        let start = cell_width(row.split_once("logs").unwrap().0);
+        assert!(bar.click(&LOCAL, start).is_some());
+        assert!(bar.send(&SSH, copied));
+        assert_eq!(bar.click(&LOCAL, start), None);
+        assert!(bar.send(&SSH, Event::InputReceived));
+
+        // The mark belongs to an attachment, not to a client ID.
+        bar.draw(&SSH, 120);
+        let retire = Operation::RetireClient(Retire { client: SSH });
+        bar.0.call(None, retire).unwrap();
+        for view in bar.0.plugin().views.values() {
+            assert!(view.over_ssh.is_empty());
+            assert!(!view.regions.contains_key(&crate::tab_bar::viewer(&SSH)));
+        }
+        assert!(!bar.draw(&SSH, 120).contains(MARK));
+    }
+}

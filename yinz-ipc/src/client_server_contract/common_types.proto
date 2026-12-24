@@ -1004,6 +1004,9 @@ message CliAssets {
   bool creates_detached = 30;
   // The client handles ServerToClientMsg.open_url. Older clients omit it.
   bool supports_open_url = 31;
+  // The client reaches the session over SSH (true) or a local socket (false). Older clients
+  // omit it, which means unknown.
+  optional bool over_ssh = 32;
 }
 
 message LayoutInfo {

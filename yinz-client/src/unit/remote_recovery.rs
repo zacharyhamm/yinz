@@ -940,3 +940,32 @@ fn replay_merges_color_registers_by_index_with_the_latest_value_winning() {
         ]]
     );
 }
+
+#[test]
+fn recovery_reattaches_with_over_ssh_set() {
+    let fixture = crate::session_switch::tests::SwitchFixture::new();
+    let server = fixture.serve(true);
+    let os = crate::test_support::FakeClientOsApi::new();
+    let mut recovery = Recovery::new(
+        "host".into(),
+        CommandIsExecuting::new(),
+        &fixture.config().config,
+        &Default::default(),
+    );
+    recovery.rendered = true;
+    recovery.control.lost(0, "EOF".into());
+    recovery.control.reader_drained(0);
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    let prepared = loop {
+        if let Some(prepared) = recovery
+            .poll(&os, &fixture.paths, "target", Instant::now())
+            .unwrap()
+        {
+            break prepared;
+        }
+        assert!(Instant::now() < deadline, "{}", recovery.diagnostic);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    drop(prepared);
+    assert_eq!(server.join().unwrap().over_ssh, Some(true));
+}

@@ -358,6 +358,28 @@ impl Screen {
             .context("failed to fit the tab bar to the top row cutout")
     }
 
+    /// Records how `client_id` reached this session in its own `ModeInfo`, before it attaches:
+    /// the attachment then hands it to the plugins with everything else they are told. The
+    /// default `ModeInfo` never holds it, since every later client starts from that.
+    pub(super) fn set_client_over_ssh(&mut self, client_id: ClientId, over_ssh: Option<bool>) {
+        if over_ssh.is_none() && !self.core.mode_info.contains_key(&client_id) {
+            return;
+        }
+        let mode_info = self
+            .core
+            .mode_info
+            .entry(client_id)
+            .or_insert_with(|| self.core.default_mode_info.clone());
+        if mode_info.over_ssh == over_ssh {
+            return;
+        }
+        mode_info.over_ssh = over_ssh;
+        let mode_info = mode_info.clone();
+        for tab in self.core.tabs.values_mut() {
+            tab.change_mode_info(mode_info.clone(), client_id);
+        }
+    }
+
     pub fn update_sixel_support(&mut self, client_id: ClientId, supported: bool) -> Result<()> {
         let previous = self.core.sixel_probe_answers.insert(client_id, supported);
         self.apply_sixel_answer(client_id);

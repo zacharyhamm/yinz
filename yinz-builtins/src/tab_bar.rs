@@ -2,7 +2,10 @@
 //! cutout that crosses several text rows, the tabs take all of them that the groups leave. The host
 //! name is then above the session name, and the swap layout's keys are above its name.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use yinz_plugin_sdk::{
     types::{
@@ -41,6 +44,8 @@ const GROUP_NAME_CAP: usize = 40;
 const HINT_SECONDS: f64 = 5.0;
 /// Emphasis levels a text component accepts.
 const TEXT_LEVELS: usize = 9;
+/// Follows the host name for a client over SSH.
+pub(crate) const SSH_MARK: &str = "SSH ";
 /// Resets the style that a text component leaves on. Beside a cutout, the row after it can start with
 /// a name that does not set all of its own.
 const COMPONENT_END: &str = "\x1b[0m";
@@ -147,8 +152,11 @@ struct Row {
     hinted: bool,
     /// The width of the names in front of its tiles beside a cutout.
     names: usize,
-    /// Whether it shows every tab or group.
-    whole: bool,
+    /// Whether it shows the SSH mark, which only a whole host name has.
+    marked: bool,
+    /// The tabs or groups it shows with a tile of their own, out of `count`.
+    visible: Visible,
+    count: usize,
 }
 
 impl Row {
@@ -161,8 +169,40 @@ impl Row {
             cols: 0,
             hinted: false,
             names: 0,
-            whole: false,
+            marked: false,
+            visible: Visible {
+                tiles: 0..0,
+                left_marker: false,
+                right_marker: false,
+            },
+            count: strip.count,
         }
+    }
+
+    /// Whether it shows every tab or group.
+    fn whole(&self) -> bool {
+        self.visible.tiles.len() == self.count
+    }
+
+    fn has(&self, target: Target) -> bool {
+        self.parts.iter().any(|part| {
+            let link = part.block.link.as_ref().map(|link| link.target);
+            [part.target, link].contains(&Some(target))
+        })
+    }
+
+    /// Whether it shows every tile and button that another layout of its strip shows, and a marker
+    /// on each side where that one has a marker and this one still hides tiles. The targets do not
+    /// tell, because a marker has the target of the nearest tab it hides.
+    fn keeps(&self, other: &Row) -> bool {
+        let (own, others) = (&self.visible, &other.visible);
+        others.tiles.start >= own.tiles.start
+            && others.tiles.end <= own.tiles.end
+            && (!others.left_marker || own.left_marker || own.tiles.start == 0)
+            && (!others.right_marker || own.right_marker || own.tiles.end == self.count)
+            && [Target::NewTab, Target::NewGroup]
+                .into_iter()
+                .all(|button| self.has(button) || !other.has(button))
     }
 
     fn room(&self) -> usize {
@@ -452,8 +492,26 @@ impl End {
 
 struct Ends {
     left: End,
+    /// What the names at the left end consist of.
+    heading: Heading,
     right: End,
     status: Status,
+}
+
+/// What stands beside the host name if there is room.
+#[derive(Clone, Copy)]
+struct Heading {
+    /// The SSH mark.
+    mark: bool,
+    /// The session name, with the breadcrumb of a nested session.
+    session: bool,
+}
+
+impl Heading {
+    const LOCAL: Self = Self {
+        mark: false,
+        session: true,
+    };
 }
 
 /// What a right end of its own shows.
@@ -464,6 +522,8 @@ enum Status {
     Steady,
     /// The widest swap layout in the displayed group, with the current keys.
     Widest,
+    /// The active tab's swap layout with the current keys: the indicator, but never a scroll position.
+    Mode,
     /// The current indicator.
     Indicator,
     /// The current hint, or else the indicator.
@@ -696,14 +756,17 @@ pub struct TabBar {
     hovered_by: Viewer,
     /// Shared bars can receive different focus orders for the same active tab.
     focus_history: BTreeMap<Viewer, Vec<(usize, TabPosition)>>,
+    /// The clients that reached the session over SSH. A shared bar has one mode for all its clients,
+    /// so that cannot hold it.
+    over_ssh: BTreeSet<Viewer>,
     /// What each client was shown last. Clients can have bars of different widths.
     regions: BTreeMap<Viewer, Vec<Region>>,
 }
 
 /// A client attachment: its ID and generation.
-type Viewer = (u32, Option<String>);
+pub(crate) type Viewer = (u32, Option<String>);
 
-fn viewer(actor: &Actor) -> Viewer {
+pub(crate) fn viewer(actor: &Actor) -> Viewer {
     (actor.id, actor.generation.clone())
 }
 
@@ -749,7 +812,7 @@ impl Plugin for TabBar {
     fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
         let changed = match event {
             Event::TabUpdate(tabs) => self.tabs_changed(viewer(host.actor()), tabs),
-            Event::ModeUpdate(mode) => self.mode_changed(mode),
+            Event::ModeUpdate(mode) => self.mode_changed(viewer(host.actor()), mode),
             Event::InitialKeybinds(keybinds) => {
                 if !keybinds.is_empty() {
                     self.mode.keybinds = keybinds.clone();
@@ -805,6 +868,7 @@ impl Plugin for TabBar {
     fn retire_client(&mut self, actor: Actor) {
         let viewer = viewer(&actor);
         self.focus_history.remove(&viewer);
+        self.over_ssh.remove(&viewer);
         self.regions.remove(&viewer);
         if self.hovered_by == viewer {
             self.hovered = None;
@@ -833,6 +897,7 @@ impl TabBar {
             hovered: None,
             hovered_by: Viewer::default(),
             focus_history: BTreeMap::new(),
+            over_ssh: BTreeSet::new(),
             regions: BTreeMap::new(),
         }
     }
@@ -845,14 +910,19 @@ impl TabBar {
         self.groups_enabled() && rows > 1 && self.groups.len() > 1
     }
 
-    fn mode_changed(&mut self, mut mode: ModeInfo) -> bool {
+    fn mode_changed(&mut self, viewer: Viewer, mut mode: ModeInfo) -> bool {
+        let reconnected = if mode.over_ssh.take() == Some(true) {
+            self.over_ssh.insert(viewer)
+        } else {
+            self.over_ssh.remove(&viewer)
+        };
         if mode.keybinds.is_empty() {
             mode.keybinds = self.keybinds.clone();
         } else {
             self.keybinds = mode.keybinds.clone();
         }
         if self.mode == mode {
-            return false;
+            return reconnected;
         }
         let regroup = self.mode.tab_groups != mode.tab_groups;
         self.mode = mode;
@@ -1026,12 +1096,19 @@ impl TabBar {
         let mut frame = Frame::default();
         let gap = self.mode.top_cutout.and_then(|gap| gap.within(0, cols));
         let cutout_rows = gap.map_or(0, |gap| gap.rows.min(rows));
-        let rows = if group_row {
-            self.group_and_tab_rows(viewer, cutout_rows, cols, gap)
-        } else {
-            self.only_tab_row(viewer, cutout_rows.max(1), cols, gap)
+        let layout = |heading, status| {
+            if group_row {
+                self.group_and_tab_rows(viewer, cutout_rows, cols, gap, heading, status)
+            } else {
+                self.only_tab_row(viewer, cutout_rows.max(1), cols, gap, heading, status)
+            }
         };
-        for (index, row) in rows.into_iter().enumerate() {
+        let heading = if self.over_ssh.contains(viewer) {
+            marked_heading(layout)
+        } else {
+            Heading::LOCAL
+        };
+        for (index, row) in layout(heading, Status::Hint).into_iter().enumerate() {
             if index > 0 {
                 frame.output.push_str("\r\n");
             }
@@ -1048,27 +1125,34 @@ impl TabBar {
         height: usize,
         cols: usize,
         gap: Option<CutoutColumns>,
+        heading: Heading,
+        status: Status,
     ) -> Vec<Row> {
         let layout = |(names, swap), status| {
             let ends = Ends {
                 left: End::Own { stacked: names },
+                heading,
                 right: End::Own { stacked: swap },
                 status,
             };
             Some(vec![self.tab_row(viewer, 0, height, cols, gap, ends)?])
         };
         // A swap layout without keys can give way even though it has only one line.
-        let names = height > 1 && !self.session_label().is_empty();
+        let names = height > 1 && heading.session && !self.session_label().is_empty();
         let swap = height > 1 && self.widest_swap_layout_name().is_some();
         let stacked = [(true, true), (true, false), (false, true), (false, false)]
             .into_iter()
             .filter(|stacked| (stacked.0 || names) && (stacked.1 || swap));
         // The current hint does not change which ends these are, so that it does not move the names, or
         // the tabs across the cutout, and back.
-        self.most_whole(cols, stacked, |ends| layout(ends, Status::Indicator))
+        let without_hint = match status {
+            Status::Hint => Status::Indicator,
+            status => status,
+        };
+        self.most_whole(cols, stacked, |ends| layout(ends, without_hint))
             .and_then(|(ends, rows)| match self.hint {
-                Some(_) => layout(ends, Status::Hint),
-                None => Some(rows),
+                Some(_) if status == Status::Hint => layout(ends, status),
+                _ => Some(rows),
             })
             .unwrap_or_default()
     }
@@ -1087,7 +1171,7 @@ impl TabBar {
                 continue;
             };
             // The tabs are in the last row.
-            let whole = rows.iter().rev().take_while(|row| row.whole).count();
+            let whole = rows.iter().rev().take_while(|row| row.whole()).count();
             // With this many tabs some are always hidden.
             let last = whole == rows.len() || self.tabs.len() > cols;
             if best.as_ref().is_none_or(|(most, ..)| whole > *most) {
@@ -1113,6 +1197,8 @@ impl TabBar {
         cutout_rows: usize,
         cols: usize,
         gap: Option<CutoutColumns>,
+        heading: Heading,
+        status: Status,
     ) -> Vec<Row> {
         // The groups take the first of the cutout's rows, and the tabs the others.
         let height = cutout_rows.saturating_sub(1);
@@ -1125,6 +1211,7 @@ impl TabBar {
             };
             Ends {
                 left: end(names),
+                heading,
                 right: end(swap),
                 status,
             }
@@ -1137,7 +1224,7 @@ impl TabBar {
             self.tab_row(viewer, 1, height.max(1), cols, tab_gap, ends)
         };
         if height == 0 {
-            let rows = [groups(None, None, Status::Hint), tabs(None, None)];
+            let rows = [groups(None, None, status), tabs(None, None)];
             return rows.into_iter().flatten().collect();
         }
 
@@ -1145,7 +1232,7 @@ impl TabBar {
             let block = self.indicator(cutout_rows, status);
             block.filter(|block| block.lines.len() > 1)
         };
-        let names = self.names(cutout_rows);
+        let names = self.names(cutout_rows, heading);
         let names = names.as_ref();
         let steady = shared(Status::Steady);
         // Without a session name, the host name is beside the groups only. The swap layout also gives
@@ -1153,7 +1240,7 @@ impl TabBar {
         let keeps_host = |rows: &[Row]| {
             let shown = rows.first().map_or(0, |groups| groups.names);
             names.is_some()
-                || shown >= self.host_label(self.host_name()).len
+                || shown >= self.host_line(heading).len
                 || groups(None, None, Status::Steady).is_none_or(|without| shown >= without.names)
         };
         let choices = [
@@ -1168,13 +1255,16 @@ impl TabBar {
         let Some(((names, reserved), rows)) = best else {
             return vec![];
         };
+        if status == Status::Steady {
+            return rows;
+        }
         let with_status = || {
-            let one_line = groups(names, None, Status::Hint)?;
+            let one_line = groups(names, None, status)?;
             let Some(reserved) = reserved else {
                 return Some(vec![one_line, tabs(names, None)?]);
             };
             // In another input mode the keys can be wider. They are on one line then too.
-            let swap = shared(Status::Indicator)
+            let swap = shared(status)
                 .filter(|swap| !one_line.hinted && swap.room() <= reserved.room())
                 .map(|swap| {
                     let lines = swap.lines.into_iter();
@@ -1182,10 +1272,7 @@ impl TabBar {
                     Block::new(lines.map(widen).collect())
                 });
             Some(match &swap {
-                Some(swap) => vec![
-                    groups(names, Some(swap), Status::Indicator)?,
-                    tabs(names, Some(swap))?,
-                ],
+                Some(swap) => vec![groups(names, Some(swap), status)?, tabs(names, Some(swap))?],
                 None => {
                     let blank = Block::new(vec![self.padding(reserved.room()); cutout_rows]);
                     vec![one_line, tabs(names, Some(&blank))?]
@@ -1364,16 +1451,21 @@ impl TabBar {
         let mut row = Row::new(strip);
         if let Some(names) = strip.ends.left.shared() {
             row.push(names.clone(), None);
+            row.marked = strip.ends.heading.mark;
         } else if strip.ends.left.own() {
-            if self.host_label(self.host_name()).room() + MIN_TAB_WIDTH > gap.start {
+            if self.host_line(strip.ends.heading).room() + MIN_TAB_WIDTH > gap.start {
                 return None;
             }
             let names = (strip.height > 1 && strip.ends.left.stacked())
-                .then(|| self.names(strip.height))
+                .then(|| self.names(strip.height, strip.ends.heading))
                 .flatten();
-            self.prefix(&mut row, gap.start, true, names.as_ref(), &|_| {
-                MIN_TAB_WIDTH
-            });
+            self.prefix(
+                &mut row,
+                gap.start,
+                strip.ends.heading,
+                names.as_ref(),
+                &|_| MIN_TAB_WIDTH,
+            );
         }
         row.names = row.len;
         let left = gap.start.checked_sub(row.cols)?;
@@ -1396,7 +1488,7 @@ impl TabBar {
             if let Some(hint) = hint {
                 (Some(Block::from(hint)), 0)
             } else if strip.height == 1 || strip.ends.right.stacked() {
-                self.notch_indicator(strip.height, spaces)
+                self.notch_indicator(strip.height, spaces, strip.ends.status)
             } else {
                 (None, 0)
             }
@@ -1417,7 +1509,11 @@ impl TabBar {
             spaces.right = right;
             self.notch_range(viewer, strip, spaces)
         })?;
-        row.whole = range.len() == strip.count;
+        row.visible = Visible {
+            tiles: range.clone(),
+            left_marker: range.start > 0,
+            right_marker: range.end < strip.count,
+        };
         let middle = range.start + free.tabs_on_left(range.len());
         if range.start > 0 {
             let marker = self.marker(range.start, true, strip, range.start - 1);
@@ -1469,7 +1565,7 @@ impl TabBar {
         let marker = sides.least_beside(active_tile(SHORTEST_NAME).room(), whole);
         if strip.ends.left.own() {
             let limit = cols.saturating_sub(marker.width);
-            self.prefix(&mut row, limit, true, None, &|budget| {
+            self.prefix(&mut row, limit, strip.ends.heading, None, &|budget| {
                 active_tile(budget).room()
             });
         }
@@ -1539,9 +1635,9 @@ impl TabBar {
         // Two lines of names go past the cutout only where the host name does so by itself.
         let names = Some(strip.height)
             .filter(|height| strip.ends.left.stacked() && *height > 1)
-            .and_then(|height| self.names(height))
+            .and_then(|height| self.names(height, strip.ends.heading))
             .filter(|names| {
-                names.cols() <= gap.start || self.host_label(self.host_name()).cols > gap.start
+                names.cols() <= gap.start || self.host_line(strip.ends.heading).cols > gap.start
             });
         let beside_own_names = || {
             [
@@ -1559,7 +1655,11 @@ impl TabBar {
                 let mut row = Row::new(strip);
                 if strip.ends.left.own() {
                     let limit = limit.saturating_sub(marker.width);
-                    self.prefix(&mut row, limit, session, names.as_ref(), &|budget| {
+                    let heading = Heading {
+                        session: session && strip.ends.heading.session,
+                        ..strip.ends.heading
+                    };
+                    self.prefix(&mut row, limit, heading, names.as_ref(), &|budget| {
                         active_tile(budget).room()
                     });
                 }
@@ -1582,6 +1682,7 @@ impl TabBar {
         let (mut row, spaces) = if let Some(names) = shared_left {
             let mut row = Row::new(strip);
             row.push(names.clone(), None);
+            row.marked = strip.ends.heading.mark;
             (row, whole.reserve(false, names.room())?)
         } else {
             beside_own_names()
@@ -1660,7 +1761,7 @@ impl TabBar {
         let sides = self.sides(strip, &|index| tiles[index].room());
         let visible = self.visible(strip, &tiles, &sides, spaces);
         let visible = self.use_both_sides(strip, &mut tiles, visible, spaces);
-        row.whole = visible.tiles.len() == strip.count;
+        row.visible = visible.clone();
 
         let (on_left, left, right) = spaces.split(&self.widths(strip, &tiles, &visible));
         if strip.height > 1 {
@@ -1888,9 +1989,11 @@ impl TabBar {
         // What is left once every hidden tile has a marker. Without it, a marker is missing.
         let spare = room.checked_sub(tiles[active].room() + sides.both());
         let status = spare.filter(|_| strip.ends.right.own()).and_then(|spare| {
-            self.hint(spare, false)
+            Some(strip.ends.status)
+                .filter(|status| *status == Status::Hint)
+                .and_then(|_| self.hint(spare, false))
                 .map(Block::from)
-                .or_else(|| self.indicator(strip.height, Status::Indicator))
+                .or_else(|| self.indicator(strip.height, strip.ends.status))
                 .filter(|status| status.room() <= spare)
         });
         let status_width = status.as_ref().map_or(0, Block::room);
@@ -1899,7 +2002,7 @@ impl TabBar {
             right: 0,
         };
         let visible = self.visible(strip, &tiles, &sides, spaces);
-        row.whole = visible.tiles.len() == strip.count;
+        row.visible = visible.clone();
         for (tile, target, _) in self.shown(strip, tiles, visible) {
             row.target(tile.block(), target);
         }
@@ -2052,19 +2155,19 @@ impl TabBar {
     /// Adds the host and session names. `cols` excludes the room kept for an overflow marker. In a
     /// short row the session name goes first, as soon as the active tile would need a name below its
     /// usual minimum. The host name is shortened only once the active name cannot be, and goes when
-    /// nothing of it would be left to read. Without `session` only the host name is shown. Over several
-    /// text rows, `names` has both names, one above the other, if there is a session name that can be
-    /// shown.
+    /// nothing of it would be left to read. A shortened one has no mark. Without a session name in
+    /// `heading` only the host's line is shown. Over several text rows, `names` has both names, one
+    /// above the other, if there is a session name that can be shown.
     fn prefix(
         &self,
         row: &mut Row,
         cols: usize,
-        session: bool,
+        heading: Heading,
         names: Option<&Block>,
         active_width: &dyn Fn(usize) -> usize,
     ) {
         let hostname = self.host_name();
-        let host = self.host_label(hostname);
+        let host = self.host_line(heading);
         let shortest = active_width(SHORTEST_NAME);
         if host.room() + shortest > cols {
             let name = ellipsize(hostname, cols.saturating_sub(shortest + 2));
@@ -2073,7 +2176,8 @@ impl TabBar {
             }
             return;
         }
-        if !session {
+        row.marked = heading.mark;
+        if !heading.session {
             row.add(host);
             return;
         }
@@ -2097,9 +2201,9 @@ impl TabBar {
 
     /// The host name above the session name, in the middle of this many text rows. There are none
     /// without a session name to show.
-    fn names(&self, height: usize) -> Option<Block> {
+    fn names(&self, height: usize, heading: Heading) -> Option<Block> {
         let session = self.session_label();
-        if session.is_empty() {
+        if session.is_empty() || !heading.session {
             return None;
         }
         // The host name has a blank on both sides. So does this, to be centered under it.
@@ -2111,7 +2215,7 @@ impl TabBar {
             link = link.or(target.map(|target| (start..bottom.cols, target)));
         }
         let cols = bottom.cols;
-        let top = self.host_label(self.host_name());
+        let top = self.host_line(heading);
         let mut block = stack(top, bottom, height, self.background());
         let before = (block.cols() - cols) / 2;
         let below = stacked_rows(height).1;
@@ -2129,6 +2233,16 @@ impl TabBar {
         } else {
             &self.hostname
         }
+    }
+
+    /// The whole host name and, with one, the mark after it.
+    fn host_line(&self, heading: Heading) -> Line {
+        let mut line = self.host_label(self.host_name());
+        if heading.mark {
+            let color = self.mode.style.colors.text_unselected.base;
+            line.add(self.name(SSH_MARK, color, ""));
+        }
+        line
     }
 
     fn host_label(&self, name: &str) -> Line {
@@ -2385,15 +2499,24 @@ impl TabBar {
     }
 
     /// A pane's scroll position can change with focus. Fit it inside the group's layout slot.
-    fn notch_indicator(&self, height: usize, spaces: Spaces) -> (Option<Block>, usize) {
+    fn notch_indicator(
+        &self,
+        height: usize,
+        spaces: Spaces,
+        shown: Status,
+    ) -> (Option<Block>, usize) {
         let right = spaces.right;
         let status = self
-            .indicator(height, Status::Indicator)
+            .indicator(height, shown)
             .filter(|block| block.room() <= right);
         if self.tabs.len() == 1 {
             return (status, 0);
         }
-        let Some(widest) = self.indicator(height, Status::Widest) else {
+        let widest = match shown {
+            Status::Steady => Status::Steady,
+            _ => Status::Widest,
+        };
+        let Some(widest) = self.indicator(height, widest) else {
             return (status, 0);
         };
         let Some(buttons) = spaces.reserve(true, widest.room()) else {
@@ -2423,7 +2546,9 @@ impl TabBar {
     /// keys are above the layout.
     fn indicator(&self, height: usize, status: Status) -> Option<Block> {
         let steady = status == Status::Steady;
-        let scroll = self.scroll.filter(|_| !steady && status != Status::Widest);
+        let scroll = self
+            .scroll
+            .filter(|_| matches!(status, Status::Indicator | Status::Hint));
         let tab = &self.tabs[self.active];
         let dim = dimmed(&self.mode);
         let name = if steady || status == Status::Widest {
@@ -2531,6 +2656,35 @@ impl TabBar {
     fn fill(&self) -> Line {
         Line::encoded(fill_line(self.background()), 0, 0)
     }
+}
+
+/// What stands beside the host name for a client over SSH, given how the bar is laid out with it.
+/// The session name gives way before the mark. The mark gives way if it would cost anything that
+/// the bar shows without it, except the status at the right end and the session name.
+///
+/// This must hold for the steady layout, so that a hint or the scroll position does not decide it,
+/// and for the one in the current input mode, whose keys can take fewer columns and so leave room
+/// for more tabs.
+fn marked_heading(layout: impl Fn(Heading, Status) -> Vec<Row>) -> Heading {
+    let local =
+        [Status::Steady, Status::Mode].map(|status| (status, layout(Heading::LOCAL, status)));
+    let breadcrumb = |rows: &[Row]| rows.iter().any(|row| row.has(Target::HostSession));
+    [true, false]
+        .into_iter()
+        .map(|session| Heading {
+            mark: true,
+            session,
+        })
+        .find(|heading| {
+            local.iter().all(|(status, local)| {
+                let rows = layout(*heading, *status);
+                rows.iter().any(|row| row.marked)
+                    && rows.len() == local.len()
+                    && rows.iter().zip(local).all(|(row, local)| row.keeps(local))
+                    && (breadcrumb(&rows) || !breadcrumb(local))
+            })
+        })
+        .unwrap_or(Heading::LOCAL)
 }
 
 fn send(host: &mut Host<'_>, command: PluginCommand) {

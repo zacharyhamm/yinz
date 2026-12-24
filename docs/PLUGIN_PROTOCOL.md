@@ -165,7 +165,8 @@ Render carries the size of the pane for the acting client. Viewers of a shared p
 can have different sizes, and one resize can render them one after another. Key cached
 layouts, such as rows and hit regions, by actor. Before a pointer or key event the
 host renders a shared plugin for the event's client again if it last rendered another
-client at another size, so a single cache also matches that event.
+client at another size. A single cache therefore matches that event only if the plugin
+draws the same for all viewers of one size, which `over_ssh` in `ModeInfo` can prevent.
 
 `"Unchanged"` keeps what the client was shown. After a size change the host sends the
 client's last frame again if it had the size that is now asked for.
@@ -1060,6 +1061,9 @@ interface ModeInfo {
   // notch), in the cells the pane has for that client: compact ones where its text is compact.
   // Present only where the cutout overlaps the pane's content.
   top_cutout?: {start: Integer; end: Integer; rows: Integer};
+  // Whether the client reached the session over SSH. Absent means unknown, as for a client from an
+  // older build. A `shared true` plugin gets an update for each client, so keep this by actor.
+  over_ssh?: boolean;
 }
 
 interface SessionInfo {

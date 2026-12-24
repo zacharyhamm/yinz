@@ -11257,6 +11257,9 @@
           },
           "type": "array"
         },
+        "over_ssh": {
+          "type": "boolean"
+        },
         "pane_frame_style": {
           "anyOf": [
             {

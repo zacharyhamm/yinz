@@ -346,6 +346,8 @@ fn detach_and_attach_session() {
 
 #[path = "unit/clients/client_timezone.rs"]
 mod client_timezone;
+#[path = "unit/clients/over_ssh.rs"]
+mod over_ssh;
 
 #[test]
 fn status_bar_classic_owner_keeps_pane_binding_after_peer_leaves() {

@@ -143,6 +143,7 @@ impl<'a> StartupContext<'a> {
         CliAssets {
             native_participant: None,
             native_remote: false,
+            over_ssh: Some(false),
             config_file_path,
             config_dir,
             should_ignore_config: self.cli_args.is_setup_clean(),
@@ -221,6 +222,7 @@ impl<'a> StartupContext<'a> {
                             supports_open_url: true,
                             supports_in_place_update: true,
                             supports_source_update: true,
+                            over_ssh: Some(true),
                             update_target: None,
                             update_source_session: None,
                             update_configuration: None,

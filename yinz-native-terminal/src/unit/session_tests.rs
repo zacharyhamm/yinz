@@ -1301,6 +1301,7 @@ fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
         };
         assert!(assets.native_update.is_none() && assets.native_resume.is_none());
         assert!(!assets.supports_in_place_update && !assets.supports_source_update);
+        assert_eq!(assets.over_ssh, Some(false));
     }
 }
 
@@ -1341,6 +1342,7 @@ fn native_forwarded_participant_opening_advertises_remote_participation() {
         Some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION)
     );
     assert!(participant.supports_source_update && participant.native_remote);
+    assert_eq!(participant.over_ssh, Some(true));
     assert!(
         !participant.supports_in_place_update && participant.native_update.is_none(),
         "a remote window never advertises the terminal client's in-place update"
@@ -1352,6 +1354,66 @@ fn native_forwarded_participant_opening_advertises_remote_participation() {
     ] {
         assert!(declined.native_participant.is_none());
         assert!(!declined.supports_source_update && !declined.native_remote);
+        assert_eq!(declined.over_ssh, Some(true), "still an SSH forward");
+    }
+}
+
+/// Whether a window is remote does not depend on whether it takes part in updates.
+#[test]
+fn over_ssh_is_set_by_every_native_opening() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    let headless = TerminalArgs {
+        headless: true,
+        ..Default::default()
+    };
+    let windowed = TerminalArgs::default();
+    for (host, args, participation) in [
+        (Some("box"), &windowed, Participation::Participant),
+        (Some("box"), &windowed, Participation::Declined),
+        (Some("box"), &headless, Participation::Declined),
+        (None, &windowed, Participation::Declined),
+    ] {
+        let (local, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let _connection = forwarded(
+            Stream::from(local).into(),
+            host.map(str::to_owned),
+            "work".into(),
+            args,
+            &Default::default(),
+            args.opening_size(),
+            Limits::default(),
+            participation,
+        )
+        .unwrap();
+        let mut peer = IpcReceiverWithContext::<ClientToServerMsg>::new(Stream::from(peer).into());
+        peer.set_recv_timeout(Some(Duration::from_secs(3))).unwrap();
+        let Some((ClientToServerMsg::AttachClient { cli_assets, .. }, _)) =
+            peer.recv_client_msg().msg()
+        else {
+            panic!("expected forwarded AttachClient");
+        };
+        assert_eq!(cli_assets.over_ssh, Some(true), "{host:?}");
+    }
+    for (new, participant) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (ClientToServerMsg::FirstClientConnected { cli_assets }
+        | ClientToServerMsg::AttachClient { cli_assets, .. }) = yinz_client::native_first_message(
+            &crate::testing::paths(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            None,
+            None,
+            None,
+            windowed.opening_size(),
+            new,
+            true,
+            participant,
+            None,
+        )
+        else {
+            panic!("unexpected native opening");
+        };
+        assert_eq!(cli_assets.over_ssh, Some(false));
     }
 }
 

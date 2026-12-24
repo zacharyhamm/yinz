@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
 };
 
@@ -20,10 +20,13 @@ use yinz_plugin_sdk::{
         ui_components::mark_button,
     },
     ui::{serialize_text, Text},
-    Capabilities, Event, Host, PipeMessage, Plugin, PluginCommand,
+    Actor, Capabilities, Event, Host, PipeMessage, Plugin, PluginCommand,
 };
 
-use crate::common_ui::{color_sgr_params, ColorTarget};
+use crate::{
+    common_ui::{color_sgr_params, ColorTarget},
+    tab_bar::{viewer, Viewer, SSH_MARK},
+};
 
 #[path = "compact_tooltip.rs"]
 mod tooltip;
@@ -48,7 +51,7 @@ pub struct BarFrame {
     pub regions: Vec<Region>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Run {
     text: String,
     width: usize,
@@ -222,18 +225,44 @@ fn breadcrumb(mode: &ModeInfo, cols: usize) -> Option<(Run, Run)> {
     Some((ancestor, child))
 }
 
+/// The host name, breadcrumb or session name and mode label. With `mark`, this is nothing unless the
+/// SSH mark fits beside the host name together with the breadcrumb and the mode label.
 fn prefix(
     mode: &ModeInfo,
     hostname: &str,
+    mark: bool,
     breadcrumb: Option<(Run, Run)>,
-    locked_session_budget: Option<usize>,
+    mut locked_session_budget: Option<usize>,
     mut fits: impl FnMut(usize) -> bool,
     regions: &mut Vec<Region>,
-) -> Run {
+) -> Option<Run> {
     let palette = mode.style.colors.text_unselected;
     let dim = dimmed(mode);
     let attrs = if dim { [3] } else { [1] };
+    let label = format!(" {:?} ", mode.mode).to_ascii_uppercase();
     let mut run = paint(hostname, Some(palette.base), palette.background, &attrs);
+    // The session name may not take the label's room from the mark.
+    let mut beside_session = 0;
+    if mark {
+        let mark = paint(
+            SSH_MARK,
+            Some(palette.base),
+            palette.background,
+            if dim { &[3] } else { &[] },
+        );
+        if let Some(budget) = &mut locked_session_budget {
+            *budget = budget.checked_sub(mark.width)?;
+        } else {
+            beside_session = cell_width(&label);
+            let breadcrumb = breadcrumb
+                .as_ref()
+                .map_or(0, |(ancestor, child)| ancestor.width + child.width);
+            if !fits(run.width + mark.width + breadcrumb + beside_session) {
+                return None;
+            }
+        }
+        run.append(mark);
+    }
     if let Some((ancestor, child)) = breadcrumb {
         run.target(ancestor, Target::HostSession, regions);
         run.append(child);
@@ -247,7 +276,7 @@ fn prefix(
                 Some(clip(&name, budget - 2))
             },
             Some(_) => None,
-            None => fits(run.width + cell_width(&name) + 2).then_some(name),
+            None => fits(run.width + cell_width(&name) + 2 + beside_session).then_some(name),
         };
         if let Some(name) = name {
             run.append(paint(
@@ -258,7 +287,6 @@ fn prefix(
             ));
         }
     }
-    let label = format!(" {:?} ", mode.mode).to_ascii_uppercase();
     if locked_session_budget.is_some() || fits(run.width + cell_width(&label)) {
         let color = match mode.mode {
             _ if dim => palette.base,
@@ -268,7 +296,7 @@ fn prefix(
         };
         run.append(paint(&label, Some(color), palette.background, &attrs));
     }
-    run
+    Some(run)
 }
 
 fn tab_title<'a>(mode: &ModeInfo, tab: &'a TabInfo) -> Cow<'a, str> {
@@ -442,6 +470,7 @@ fn visible_tabs(
     }
 }
 
+#[derive(Clone)]
 struct TabLayout {
     tiles: Vec<Run>,
     visible: Range<usize>,
@@ -462,6 +491,14 @@ impl TabLayout {
         let current = self.targets();
         let required = required.targets();
         current.start <= required.start && current.end >= required.end
+    }
+
+    /// Whether each tab with its own tile in the other layout has one here too, with the markers
+    /// kept unless nothing is hidden. For `keeps_targets` a marker is enough.
+    fn keeps_tiles(&self, required: &Self) -> bool {
+        self.visible.start <= required.visible.start
+            && self.visible.end >= required.visible.end
+            && (self.markers || !required.markers || self.visible.len() == self.tiles.len())
     }
 }
 
@@ -555,6 +592,28 @@ pub fn render_bar(
     tooltip_key: Option<&str>,
     tooltip_selected: bool,
     cols: usize,
+) -> BarFrame {
+    bar_frame(
+        mode,
+        tabs,
+        hostname,
+        tooltip_key,
+        tooltip_selected,
+        cols,
+        false,
+    )
+}
+
+/// The same for a client that reached the session over SSH, with the mark if that hides nothing of
+/// the bar but the session name and the hints at the right.
+fn bar_frame(
+    mode: &ModeInfo,
+    tabs: &[TabInfo],
+    hostname: &str,
+    tooltip_key: Option<&str>,
+    tooltip_selected: bool,
+    cols: usize,
+    over_ssh: bool,
 ) -> BarFrame {
     let Some(active) = tabs.iter().position(|tab| tab.active).filter(|_| cols > 0) else {
         return BarFrame::default();
@@ -677,34 +736,54 @@ pub fn render_bar(
     // A wide grapheme can leave part of the hostname budget unused.
     let host_slack = host_budget - cell_width(&hostname);
     let locked_session_budget = locked.then_some(available - host_budget - tabs_layout.width);
-    let mut regions = Vec::new();
-    let mut row = prefix(
-        mode,
-        &hostname,
-        breadcrumb,
-        locked_session_budget,
-        |width| {
-            let Some(available) = cols
-                .checked_sub(width + host_slack)
-                .filter(|&room| room >= min_active_width)
-            else {
-                return false;
-            };
-            let next = natural_layout(available);
-            if !next.keeps_targets(&tabs_layout) {
-                return false;
-            }
-            tabs_layout = next;
-            true
+    // Lays out the names and then the tabs in the room that is left. With the mark, the tabs must keep
+    // the tiles of the finished bar without it, whose session name can hide tabs already.
+    let finish = |mut tabs_layout: TabLayout, unmarked: Option<&TabLayout>| {
+        let mut regions = Vec::new();
+        let row = prefix(
+            mode,
+            &hostname,
+            unmarked.is_some(),
+            breadcrumb.clone(),
+            locked_session_budget,
+            |width| {
+                let Some(available) = cols
+                    .checked_sub(width + host_slack)
+                    .filter(|&room| room >= min_active_width)
+                else {
+                    return false;
+                };
+                let next = natural_layout(available);
+                let fits = match unmarked {
+                    Some(unmarked) => next.keeps_tiles(unmarked),
+                    None => next.keeps_targets(&tabs_layout),
+                };
+                if fits {
+                    tabs_layout = next;
+                }
+                fits
+            },
+            &mut regions,
+        )?;
+        Some((row, regions, tabs_layout))
+    };
+    let marked = (over_ssh && host_budget == host_width).then(|| tabs_layout.clone());
+    let Some(mut finished) = finish(tabs_layout, None) else {
+        return BarFrame::default();
+    };
+    if let Some(marked) = marked.and_then(|layout| finish(layout, Some(&finished.2))) {
+        finished = marked;
+    }
+    let (
+        mut row,
+        mut regions,
+        TabLayout {
+            tiles,
+            visible,
+            markers,
+            ..
         },
-        &mut regions,
-    );
-    let TabLayout {
-        tiles,
-        visible,
-        markers,
-        ..
-    } = tabs_layout;
+    ) = finished;
     let mut right = Run::default();
     if !visible.is_empty() {
         let colors = mode.style.colors;
@@ -762,7 +841,9 @@ pub fn render_bar(
 struct View {
     mode: ModeInfo,
     tabs: Vec<TabInfo>,
-    regions: Vec<Region>,
+    // A shared bar without a tooltip has one view for all its clients, so these are by client.
+    over_ssh: BTreeSet<Viewer>,
+    regions: BTreeMap<Viewer, Vec<Region>>,
     installed: bool,
 }
 
@@ -826,7 +907,9 @@ impl View {
         let target = match mouse {
             Mouse::LeftClick(0, col) => self
                 .regions
-                .iter()
+                .get(&viewer(host.actor()))
+                .into_iter()
+                .flatten()
                 .find(|r| r.columns.contains(&col))
                 .map(|r| r.target)
                 .filter(|t| *t != Target::Tab(self.tabs[index].position)),
@@ -1027,12 +1110,18 @@ impl Plugin for CompactBar {
                 true
             },
             Event::ModeUpdate(mut info) => {
+                let viewer = viewer(host.actor());
+                let reconnected = if info.over_ssh.take() == Some(true) {
+                    view.over_ssh.insert(viewer)
+                } else {
+                    view.over_ssh.remove(&viewer)
+                };
                 if info.keybinds.is_empty() {
                     info.keybinds = view.mode.keybinds.clone();
                 }
                 let mode = info.mode;
                 let previous = view.mode.mode;
-                let changed = view.mode != info;
+                let changed = reconnected || view.mode != info;
                 let transient = mode != info.base_mode.unwrap_or(InputMode::Normal)
                     && !matches!(
                         mode,
@@ -1138,8 +1227,9 @@ impl Plugin for CompactBar {
         let Some(actor) = self.actor(host) else {
             return String::new();
         };
+        let viewer = viewer(host.actor());
         let view = self.views.entry(actor).or_default();
-        view.regions.clear();
+        view.regions.remove(&viewer);
         if rows == 0 || cols == 0 {
             return String::new();
         }
@@ -1161,16 +1251,25 @@ impl Plugin for CompactBar {
                 view.mode.style.colors.text_unselected.background,
             );
         }
-        let frame = render_bar(
+        let frame = bar_frame(
             &view.mode,
             &view.tabs,
             &self.hostname,
             self.config.get("tooltip").map(String::as_str),
             self.selected,
             cols,
+            view.over_ssh.contains(&viewer),
         );
-        view.regions = frame.regions;
+        view.regions.insert(viewer, frame.regions);
         frame.output
+    }
+
+    fn retire_client(&mut self, actor: Actor) {
+        let viewer = viewer(&actor);
+        for view in self.views.values_mut() {
+            view.over_ssh.remove(&viewer);
+            view.regions.remove(&viewer);
+        }
     }
 }
 

@@ -367,6 +367,7 @@ impl Participant {
             Some(update_client::NATIVE_PARTICIPANT_REVISION),
             "the reconnect opens as a participant"
         );
+        assert_eq!(assets.over_ssh, Some(true));
         peer.send(advertisement(Some(
             yinz_types::render_negotiation::REVISION,
         )));

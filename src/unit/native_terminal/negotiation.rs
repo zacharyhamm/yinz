@@ -278,6 +278,7 @@ fn exchange(
         assert_eq!(pane_to_focus, None);
         let expected = CliAssets {
             supports_open_url: true,
+            over_ssh: Some(true),
             terminal_window_size: Size {
                 rows: 40,
                 cols: 120,

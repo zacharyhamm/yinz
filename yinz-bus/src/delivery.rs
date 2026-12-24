@@ -197,6 +197,7 @@ impl ScreenInstruction {
             | Self::SetTabBellFlash(..)
             | Self::HostTerminalFocusChanged(..)
             | Self::SetClientTimezone(..)
+            | Self::SetClientOverSsh(..)
             | Self::SetClientHostTerminalEnv(..)
             | Self::ForwardDesktopNotifications { .. }
             | Self::OverrideLayout(..)

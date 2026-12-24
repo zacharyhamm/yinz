@@ -453,6 +453,26 @@ Remote attach rejects `--index`, `--create-background`, `--force-run-commands`, 
 
 A named session switch stays on the same SSH host. The client creates or restores that named session if necessary. Unnamed switch/create requests and switch requests with layout or directory overrides fail with an error.
 
+## The SSH mark
+
+The tab bar and the compact bar show `SSH` after the host name to a client that reached the
+session over SSH: `yinz attach --remote`, a native window opened with `--remote` (also on the
+QUIC tunnel), and a client that switched to a session on another machine. The mark belongs to
+the client, so others attached to the same session, and other viewers of a bar with
+`shared true`, see their own. A switch to a local session removes it, and a recovered
+connection keeps it.
+
+`yinz attach` typed in a shell that you opened with `ssh` has no mark, because that client
+connects to a session on its own machine.
+
+When space is short, the session name goes first, then the mark, and only then is the host name
+shortened. The mark never hides a tab, a group, an overflow arrow or a button that the bar shows
+without it. It does take space from what is at the right end, such as the swap layout, the
+`Tooltip` button and the keys of a nested session. At a few widths the mark depends on the input
+mode, because the mode's name and keys take a different number of columns.
+
+A client or a session from an older build shows no mark.
+
 ## Local sessions from other builds
 
 Local sessions share one socket directory per client/server contract version (`…/yinz/cv1/`). Builds with the same contract version list, attach to, and warp panes between each other's sessions. A build that only adds messages keeps the contract version, and gates the new messages on a capability each peer advertises.

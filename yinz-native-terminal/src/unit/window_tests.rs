@@ -9330,7 +9330,9 @@ fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
     assert!(pending.attempt.is_some());
     let deadline = pending.deadline;
     let mut peer = RemotePeer::new(replacement.accept_peer());
-    assert_eq!(peer.opened(&window.app.paints), offline.grid);
+    let opening = peer.opened_assets(&window.app.paints);
+    assert_eq!(opening.terminal_window_size, offline.grid);
+    assert_eq!(opening.over_ssh, Some(true));
     assert_eq!(*replacements.names.lock().unwrap(), ["renamed"]);
     window.pump("the attempt to open", |app| {
         app.pending_switch

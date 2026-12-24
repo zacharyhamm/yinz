@@ -601,6 +601,9 @@ pub enum ScreenInstruction {
     /// The whitelisted environment of a client's host terminal (`HOST_TERMINAL_ENV_VARS`), from
     /// which the notification protocol the host speaks is resolved.
     SetClientTimezone(ClientId, Option<String>),
+    /// Whether a client that is about to attach reaches this session over SSH; `None` is unknown.
+    /// Sent before the instruction that attaches it, so its first frame already says so.
+    SetClientOverSsh(ClientId, Option<bool>),
     SetClientHostTerminalEnv(ClientId, BTreeMap<String, String>),
     /// Desktop notifications a pane asked for, to be rendered per client in the protocol that
     /// client's host speaks.

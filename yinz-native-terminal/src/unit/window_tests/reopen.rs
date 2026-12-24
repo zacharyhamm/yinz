@@ -216,6 +216,7 @@ fn native_resume_window_applies_the_baseline_then_promotes_and_consumes() {
         };
         assert_eq!(cli_assets.native_resume, Some(grant.claim.clone()));
         assert_eq!(cli_assets.terminal_window_size, Size { cols: 30, rows: 10 });
+        assert_eq!(cli_assets.over_ssh, Some(false), "a local reopening");
         provisional.send(ServerToClientMsg::NativeUpdateGrant(grant.clone()));
         let measurement = wake_until(app, wakes, "measurement", |app| {
             app.reopen
@@ -273,6 +274,7 @@ fn native_resume_window_applies_the_baseline_then_promotes_and_consumes() {
         };
         assert_eq!(cli_assets.native_resume, None);
         assert_eq!(cli_assets.native_update, None);
+        assert_eq!(cli_assets.over_ssh, Some(false));
         assert_eq!(
             cli_assets.native_promotion,
             Some(yinz_types::update_client::NativePromotion::acknowledging(

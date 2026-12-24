@@ -294,7 +294,8 @@ read "Ubersicht". With a 64-pixel notch, two rows fit up to a cell height of abo
 tells the session which columns of those rows the notch hides, and the builtin
 tab bar grows to cover them all, whatever height its layout gives it.
 
-One tab fills the space left of the notch after the host and session names.
+One tab fills the space left of the notch after the host and session names. A
+window [over SSH](REMOTE_SESSIONS.md#the-ssh-mark) has `SSH` after the host name.
 With two or more tabs, the bar divides them in order between the two sides in
 proportion to the space available. On equal sides, an odd extra tab goes on the
 left. Buttons share each side evenly and shrink to 10 columns each, including
@@ -307,6 +308,12 @@ mouse or keyboard slides the visible range just far enough to show it.
 Switching between visible tabs keeps the same buttons in place. Each client
 has its own focus history. When groups are enabled, only tabs in the current
 group count.
+
+Over SSH, switching between visible tabs can still move the buttons at a few
+widths, for two reasons. The `SSH` mark or the session name can fit beside one tab
+and not beside another. The mark can also take the columns that this layout needs,
+and the bar then uses the layout for narrow screens, where the buttons depend on
+the selected tab.
 
 Each button takes all the rows available for tabs. Its title wraps within the
 button, between words where possible, and is shortened if it still does not
@@ -325,6 +332,11 @@ band's height, so three rows leave the middle one blank between them. A line
 without a second one, such as a hint, the scroll position or a host name without
 a session name, is centred in that height too. The session name is left out if
 the left side is too narrow for it.
+
+When space is short, the session name goes first, then the `SSH` mark. The host
+name is shortened last, and a shortened host name has no mark. The mark never hides
+a tab, a group, an arrow or a button that the bar shows without it, but it can take
+the place of the swap layout.
 
 First the swap layout and then the session name are left out if that makes every
 tab visible. If some tabs would be hidden either way, both stay. A hint never
@@ -1812,7 +1824,7 @@ support preparing and committing a destination.
 
 | Forwarded AttachClient fields | Values |
 |---|---|
-| Terminal assets | Reported size, host-terminal environment, timezone and requested tab/pane focus. |
+| Terminal assets | Reported size, host-terminal environment, timezone and requested tab/pane focus. `over_ssh` is true, also on the QUIC tunnel. |
 | Source retention | True for graphical switching, false for headless capture. |
 | Session requests, in-place update, source update, checked native layout | False. Update and bootstrap fields are empty, and no forwarded window advertises the terminal client's in-place update. Only the interactive `yinz terminal --remote` window, over the forward its own process prepared, advertises the native participant revision, source updates and `native_remote_participant` (#260); embedded forwards (`run_forwarded`), recordings, duration-limited runs and headless captures never do. Local CLI windows advertise the revision and source updates (see [Native restart](#native-restart) and [SOURCE_UPDATES.md](SOURCE_UPDATES.md#native-windows)). |
 | Config, config directory, clean, layout, data directory, maximum panes, cwd, debug and other local options | Wire defaults. The destination server supplies its session settings. |

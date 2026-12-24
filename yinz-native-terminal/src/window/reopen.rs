@@ -312,8 +312,11 @@ impl App {
         });
     }
 
+    /// The assets of both reopening attachments, the provisional one and its promotion.
     fn reopen_assets(&self, size: Size) -> yinz_types::input::cli_assets::CliAssets {
         yinz_types::input::cli_assets::CliAssets {
+            // How this window is connected now, not how the window it replaces was.
+            over_ssh: self.reopen.as_ref().map(|reopen| reopen.remote.is_some()),
             terminal_window_size: size,
             host_terminal_env: yinz_runtime::host_terminal_env::host_terminal_env_with_overrides(
                 &Default::default(),

@@ -520,6 +520,7 @@ impl ScreenInstruction {
             | I::SearchToggleWrap(..)
             | I::SetTabBellFlash(..)
             | I::SetClientTimezone(..)
+            | I::SetClientOverSsh(..)
             | I::SetClientHostTerminalEnv(..)
             | I::ForwardDesktopNotifications { .. }
             | I::OverrideLayout(..)

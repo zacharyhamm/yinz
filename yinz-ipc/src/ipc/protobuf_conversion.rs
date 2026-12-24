@@ -1471,6 +1471,7 @@ impl From<yinz_types::input::cli_assets::CliAssets>
             native_update: cli_assets.native_update,
             native_participant: cli_assets.native_participant,
             native_remote_participant: cli_assets.native_remote,
+            over_ssh: cli_assets.over_ssh,
             native_resume_json: cli_assets.native_resume.map(|claim| {
                 serde_json::to_string(&claim).expect("native resume claim is serializable")
             }),
@@ -1528,6 +1529,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::CliAssets>
             native_update: cli_assets.native_update,
             native_participant: cli_assets.native_participant,
             native_remote: cli_assets.native_remote_participant,
+            over_ssh: cli_assets.over_ssh,
             native_resume: cli_assets
                 .native_resume_json
                 .map(|claim| serde_json::from_str(&claim))

@@ -2278,3 +2278,174 @@ fn ansi_prepare_rechecks_remembered_alias_at_action_time() {
         std::thread::yield_now();
     }
 }
+
+/// A session that is reached over a stub `ssh`, whose forward leads to the test's own listener,
+/// or through its local socket.
+pub(crate) struct SwitchFixture {
+    dir: tempfile::TempDir,
+    pub paths: Arc<RuntimePaths>,
+}
+
+impl SwitchFixture {
+    pub fn new() -> Self {
+        // The canonical macOS TMPDIR can leave too little room for the client socket name.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = Arc::new(
+            RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(dir.path())).unwrap(),
+        );
+        std::fs::create_dir_all(paths.socket_dir()).unwrap();
+        let endpoint = remote_sessions::Endpoint {
+            session_name: "target".into(),
+            socket: "/remote/target".into(),
+            yinz_version: yinz_runtime::consts::VERSION.into(),
+            build_version: None,
+            contract_version: yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
+            bootstrap_version: yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION,
+        };
+        std::fs::write(
+            dir.path().join("endpoint"),
+            serde_json::to_vec(&endpoint).unwrap(),
+        )
+        .unwrap();
+        yinz_test_support::write_warm_script(
+            &dir.path().join("ssh"),
+            r#"
+[ -n "$FIXTURE" ] || exit 0
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -L ]; then
+        /bin/ln -s "$FIXTURE/remote" "${2%%:*}"
+        exec /bin/sleep 60
+    fi
+    shift
+done
+exec /bin/cat "$FIXTURE/endpoint"
+"#,
+        );
+        Self { dir, paths }
+    }
+
+    /// A configuration whose environment runs the stub.
+    pub fn config(&self) -> LocalConfig {
+        let root = self.dir.path().display().to_string();
+        let mut config = LocalConfig::default();
+        config.config.env = EnvironmentVariables::from_data(
+            [
+                ("PATH".to_owned(), root.clone()),
+                ("FIXTURE".to_owned(), root),
+            ]
+            .into(),
+        );
+        config
+    }
+
+    /// Answer probes of the session `target`, over SSH or locally, until a client attaches.
+    /// Returns what that client's opening says.
+    pub fn serve(&self, remote: bool) -> std::thread::JoinHandle<CliAssets> {
+        let socket = if remote {
+            self.dir.path().join("remote")
+        } else {
+            self.paths.socket_dir().join("target")
+        };
+        let _ = std::fs::remove_file(&socket);
+        let listener = ListenerOptions::new()
+            .name(socket.as_path().to_fs_name::<GenericFilePath>().unwrap())
+            .reclaim_name(false)
+            .create_sync()
+            .unwrap();
+        std::thread::spawn(move || loop {
+            let mut sender =
+                IpcSenderWithContext::<ServerToClientMsg>::new(listener.accept().unwrap());
+            let mut receiver = sender.get_receiver::<ClientToServerMsg>().unwrap();
+            match receiver.recv_client_msg() {
+                IpcRecv::Msg(ClientToServerMsg::ConnStatus, _) => sender
+                    .send_server_msg(ServerToClientMsg::Connected {
+                        native_render_revision: None,
+                        warp_companions: false,
+                        warp_held_terminals: false,
+                        warp_agent_tracking: false,
+                        warp_pane_metadata: false,
+                        warp_terminal_state: 0,
+                        signal_quit: false,
+                        update_protocol: 0,
+                        server_version: String::new(),
+                        server_host: String::new(),
+                    })
+                    .unwrap(),
+                IpcRecv::Msg(ClientToServerMsg::AttachClient { cli_assets, .. }, _) => {
+                    sender
+                        .send_server_msg(ServerToClientMsg::Render {
+                            content: "DESTINATION FRAME".into(),
+                        })
+                        .unwrap();
+                    // Keep the attachment until the client leaves it.
+                    let _ = receiver.recv_client_msg();
+                    return cli_assets;
+                },
+                // The forward's readiness check only connects.
+                _ => {},
+            }
+        })
+    }
+}
+
+/// The value describes the connection that the switch opens, whichever session it leaves.
+#[test]
+fn over_ssh_follows_the_destination_of_a_switch() {
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let fixture = SwitchFixture::new();
+    unsafe {
+        std::env::set_var(yinz_process::pty_host::PANE_REF_ENV_KEY, "unavailable");
+        // Nothing here may contact a real SSH host.
+        std::env::set_var("PATH", fixture.dir.path());
+    }
+    let args = Default::default();
+    let os = FakeClientOsApi::new();
+    for host in ["host-a", "host-b"] {
+        yinz_runtime::remote_hosts::remember(fixture.paths.cache_dir(), host).unwrap();
+    }
+    let remote = |host: &str| Destination::Remote(host.into());
+    for (source, destination, over_ssh) in [
+        (None, remote("host-b"), true),
+        (Some("host-a"), Destination::Local, false),
+        (Some("host-a"), remote("host-b"), true),
+        (Some("host-a"), Destination::CurrentServer, true),
+        (None, Destination::CurrentServer, false),
+    ] {
+        let case = format!("{source:?} to {destination:?}");
+        let server = fixture.serve(over_ssh);
+        // A switch to a local session reloads the configuration.
+        let mut config = fixture.config();
+        let mut sessions = Sessions::new(
+            fixture.paths.clone(),
+            source.map(str::to_owned),
+            "source".into(),
+            &args,
+            &mut config,
+        );
+        assert_eq!(
+            sessions
+                .dispatch(prepare_request(destination, "target"), &os)
+                .0
+                .unwrap(),
+            ClientReply::Pending
+        );
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        while sessions
+            .dispatch(
+                ClientRequest::Switch(SwitchRequest::Status("switch".into())),
+                &os,
+            )
+            .0
+            .unwrap()
+            == ClientReply::Pending
+        {
+            assert!(Instant::now() < deadline, "{case}: never ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sessions.shutdown();
+        let assets = server.join().unwrap();
+        assert_eq!(assets.over_ssh, Some(over_ssh), "{case}");
+    }
+}

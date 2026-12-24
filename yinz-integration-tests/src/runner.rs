@@ -802,11 +802,17 @@ impl TestSession {
         size: Size,
         pane: Option<yinz_types::data::PaneId>,
     ) -> TestClient {
-        self.attach_client_options(size, pane, None)
+        self.attach_client_options(size, pane, |client| client)
     }
 
     pub fn attach_client_with_timezone(&self, size: Size, timezone: Option<&str>) -> TestClient {
-        self.attach_client_options(size, None, Some(timezone.map(str::to_owned)))
+        let timezone = timezone.map(str::to_owned);
+        self.attach_client_options(size, None, |client| client.with_timezone(timezone))
+    }
+
+    /// Attach a client that says this about its connection. A real one over SSH would need a host.
+    pub fn attach_client_with_over_ssh(&self, size: Size, over_ssh: Option<bool>) -> TestClient {
+        self.attach_client_options(size, None, |client| client.with_over_ssh(over_ssh))
     }
 
     /// Attach a client whose own configuration options (its config file and command line)
@@ -832,16 +838,11 @@ impl TestSession {
         &self,
         size: Size,
         pane: Option<yinz_types::data::PaneId>,
-        timezone: Option<Option<String>>,
+        customize: impl FnOnce(FakeClientOsApi) -> FakeClientOsApi,
     ) -> TestClient {
         let (fake_client_os_api, fake_client_handle) = FakeClientOsApi::new(size, None);
-        let fake_client_os_api = if let Some(timezone) = timezone {
-            fake_client_os_api.with_timezone(timezone)
-        } else {
-            fake_client_os_api
-        };
         let thread = spawn_client_thread(
-            fake_client_os_api,
+            customize(fake_client_os_api),
             self.cli_args.clone(),
             self.config.clone(),
             self.config_options.clone(),

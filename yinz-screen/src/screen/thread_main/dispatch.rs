@@ -1349,6 +1349,9 @@ pub(super) fn dispatch(
         ScreenInstruction::SetClientTimezone(client_id, timezone) => {
             screen.set_client_timezone(client_id, timezone.as_deref());
         },
+        ScreenInstruction::SetClientOverSsh(client_id, over_ssh) => {
+            screen.set_client_over_ssh(client_id, over_ssh);
+        },
         ScreenInstruction::SetClientHostTerminalEnv(client_id, host_terminal_env) => {
             screen.set_client_host_terminal_env(client_id, host_terminal_env);
         },

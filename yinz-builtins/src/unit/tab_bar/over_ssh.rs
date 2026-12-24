@@ -1,0 +1,812 @@
+//! The mark beside the host name for a client over SSH.
+//!
+//! What a frame shows is read from its text. A marker has the target of the nearest tab it hides, so
+//! a target alone does not tell whether the tab is visible.
+
+use super::*;
+
+const LOCAL: Actor = CLIENT;
+const SSH: Actor = OTHER;
+const MARK: &str = "SSH";
+const NAMES: [&str; 5] = ["editor", "server", "logs", "tests", "notes"];
+const NOTCH_WIDTH: usize = 18;
+
+/// Where the cutout is, if the bar has one.
+#[derive(Clone, Copy, Debug)]
+enum Notch {
+    None,
+    /// In the middle of the bar.
+    Centered(usize),
+    /// From this column, over this many rows.
+    From(usize, usize),
+}
+
+impl Notch {
+    fn cutout(self, columns: usize) -> Option<CutoutColumns> {
+        let (start, rows) = match self {
+            Self::None => return None,
+            Self::Centered(rows) => (columns.saturating_sub(NOTCH_WIDTH) / 2, rows),
+            Self::From(start, rows) => (start, rows),
+        };
+        Some(CutoutColumns {
+            start,
+            end: start + NOTCH_WIDTH,
+            rows,
+        })
+    }
+}
+
+/// A shared bar with a viewer over SSH and a local one, who differ in nothing else.
+struct Pair {
+    bar: Bar,
+    hostname: String,
+    mode: ModeInfo,
+    tabs: Vec<TabInfo>,
+    notch: Notch,
+    rows: usize,
+}
+
+/// The tabs or groups in a row of the bar, read from its text.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Strip {
+    /// Those with a tile of their own.
+    tiles: Vec<usize>,
+    left_marker: bool,
+    right_marker: bool,
+    count: usize,
+}
+
+impl Strip {
+    fn hides_no_tile_of(&self, other: &Self) -> bool {
+        other.tiles.iter().all(|index| self.tiles.contains(index))
+            && (!other.left_marker || self.left_marker || self.tiles.first() == Some(&0))
+            && (!other.right_marker
+                || self.right_marker
+                || self.tiles.last() == Some(&(self.count - 1)))
+    }
+
+    /// Those that a click can reach, or a marker stands for.
+    fn routes(&self) -> Vec<usize> {
+        let (Some(first), Some(last)) = (self.tiles.first(), self.tiles.last()) else {
+            return vec![];
+        };
+        (0..self.count)
+            .filter(|index| {
+                self.tiles.contains(index)
+                    || (index < first && self.left_marker)
+                    || (index > last && self.right_marker)
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+struct Shown {
+    raw: String,
+    rows: Vec<String>,
+    tabs: Strip,
+    groups: Strip,
+    buttons: Vec<Target>,
+    breadcrumb: bool,
+}
+
+impl Shown {
+    fn has(&self, text: &str) -> bool {
+        self.rows.iter().any(|row| row.contains(text))
+    }
+
+    fn marked(&self) -> bool {
+        self.has(MARK)
+    }
+}
+
+impl Pair {
+    fn new(hostname: &str, mode: ModeInfo, tabs: Vec<TabInfo>, notch: Notch, rows: usize) -> Self {
+        let mut pair = Self {
+            bar: Bar::on(hostname),
+            hostname: if hostname.is_empty() {
+                "Yinz".into()
+            } else {
+                text(&cells(hostname, ""))
+            },
+            mode,
+            tabs,
+            notch,
+            rows,
+        };
+        pair.bar.event(Event::InitialKeybinds(swap_keybinds()));
+        pair.modes(100);
+        for viewer in [LOCAL, SSH] {
+            pair.send(viewer, Event::TabUpdate(pair.tabs.clone()));
+        }
+        pair
+    }
+
+    fn send(&mut self, viewer: Actor, event: Event) -> bool {
+        let done = self.bar.0.update(viewer, event).unwrap();
+        self.bar.0.verify().unwrap();
+        done.render_requested
+    }
+
+    fn modes(&mut self, columns: usize) {
+        self.mode.top_cutout = self.notch.cutout(columns);
+        for (viewer, over_ssh) in [(LOCAL, Some(false)), (SSH, Some(true))] {
+            let mut mode = self.mode.clone();
+            mode.over_ssh = over_ssh;
+            self.send(viewer, Event::ModeUpdate(mode));
+        }
+    }
+
+    fn draw(&mut self, viewer: Actor, columns: usize) -> Shown {
+        if self.mode.top_cutout != self.notch.cutout(columns) {
+            self.modes(columns);
+        }
+        let key = super::viewer(&viewer);
+        let raw = frame_for(&mut self.bar, viewer, self.rows, columns);
+        let arrow = edge(&self.bar.0.plugin().mode);
+        let drawn: Vec<_> = raw
+            .split("\r\n")
+            .filter(|_| !raw.is_empty())
+            .map(|row| cells(row, arrow))
+            .collect();
+        let regions = &self.bar.0.plugin().regions[&key];
+        let mut groups: Vec<_> = self.tabs.iter().map(|tab| group(tab).id).collect();
+        groups.dedup();
+        let active = self.tabs.iter().find(|tab| tab.active).map(group).unwrap();
+        let tabs = self.tabs.iter().filter(|tab| group(tab).id == active.id);
+        let mut shown = Shown {
+            tabs: Strip {
+                count: tabs.count(),
+                ..Default::default()
+            },
+            groups: Strip {
+                count: groups.len(),
+                ..Default::default()
+            },
+            buttons: vec![],
+            breadcrumb: false,
+            rows: drawn.iter().map(|row| text(row)).collect(),
+            raw,
+        };
+        for region in regions {
+            let (strip, index) = match region.target {
+                Target::Tab(index) => (&mut shown.tabs, index),
+                Target::Group(index) => (&mut shown.groups, index),
+                Target::HostSession => {
+                    shown.breadcrumb = true;
+                    continue;
+                },
+                button => {
+                    shown.buttons.push(button);
+                    continue;
+                },
+            };
+            // The label of a tile over several rows is in only one of them.
+            let mut label = regions
+                .iter()
+                .filter(|other| (other.target, &other.columns) == (region.target, &region.columns))
+                .flat_map(|region| &drawn[region.row][region.columns.clone()]);
+            match label.find_map(|(character, _)| ['←', '→'].iter().find(|c| *c == character)) {
+                Some('←') => strip.left_marker = true,
+                Some(_) => strip.right_marker = true,
+                None if strip.tiles.contains(&index) => {},
+                None => strip.tiles.push(index),
+            }
+        }
+        shown
+    }
+
+    fn describe(&self, columns: usize) -> String {
+        format!(
+            "{columns} columns, {:?}, {} rows, {:?} mode, host {:?}, tabs {:?}",
+            self.notch,
+            self.rows,
+            self.mode.mode,
+            self.hostname,
+            self.tabs
+                .iter()
+                .map(|tab| (tab.active, tab.active_swap_layout_name.as_deref()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Checks both viewers' bars at every width, and that the mark and its absence both occur.
+    fn check(&mut self) {
+        let (mut marked, mut whole_without_mark) = (0, 0);
+        for columns in 1..=WIDEST {
+            let local = self.draw(LOCAL, columns);
+            let ssh = self.draw(SSH, columns);
+            let case = || {
+                format!(
+                    "{}\n{:#?}\n{:#?}",
+                    self.describe(columns),
+                    local.rows,
+                    ssh.rows
+                )
+            };
+            for row in local.rows.iter().chain(&ssh.rows) {
+                assert!(row.chars().count() < columns.max(1), "{}", case());
+            }
+            assert!(!local.marked(), "{}", case());
+            let whole = local.has(&format!(" {} ", self.hostname));
+            if !ssh.marked() {
+                // Without the mark there is nothing to tell the bars apart.
+                assert_eq!(ssh.raw, local.raw, "{}", case());
+                whole_without_mark += usize::from(whole);
+                continue;
+            }
+            marked += 1;
+            // Only a whole host name has the mark, and only once.
+            let mark = format!(" {} {MARK} ", self.hostname);
+            assert!(whole && ssh.has(&mark), "{}", case());
+            assert_eq!(ssh.rows.concat().matches(MARK).count(), 1, "{}", case());
+            assert!(ssh.tabs.hides_no_tile_of(&local.tabs), "{}", case());
+            assert!(ssh.groups.hides_no_tile_of(&local.groups), "{}", case());
+            for button in &local.buttons {
+                assert!(ssh.buttons.contains(button), "{button:?}: {}", case());
+            }
+            assert!(ssh.breadcrumb || !local.breadcrumb, "{}", case());
+        }
+        assert!(marked > 0, "never marked: {}", self.describe(WIDEST));
+        assert!(
+            whole_without_mark > 0,
+            "always marked: {}",
+            self.describe(WIDEST)
+        );
+        assert!(self.draw(SSH, WIDEST).marked());
+    }
+}
+
+/// Wider than any of these bars.
+const WIDEST: usize = 170;
+
+fn frame_for(bar: &mut Bar, viewer: Actor, rows: usize, columns: usize) -> String {
+    let done = bar.0.render(viewer, rows, columns).unwrap();
+    bar.0.verify().unwrap();
+    let Ok(Value::Frame(frame)) = done.value else {
+        panic!("missing frame: {done:?}")
+    };
+    frame
+}
+
+/// The tabs, with this swap layout in the active one and that one in the others.
+fn tabs(active: usize, layout: Option<&str>, others: Option<&str>) -> Vec<TabInfo> {
+    NAMES
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let mut tab = tab(index, name, index == active);
+            let layout = if tab.active { layout } else { others };
+            tab.active_swap_layout_name = layout.map(Into::into);
+            tab
+        })
+        .collect()
+}
+
+/// The first three tabs in one group, the others in groups of their own.
+fn in_groups(tabs: Vec<TabInfo>) -> Vec<TabInfo> {
+    let groups = [
+        (0, "work"),
+        (0, "work"),
+        (0, "work"),
+        (1, "play"),
+        (2, "other"),
+    ];
+    tabs.into_iter()
+        .zip(groups)
+        .map(|(tab, (id, name))| grouped(tab, id, name))
+        .collect()
+}
+
+fn session(input: InputMode) -> ModeInfo {
+    let mut mode = mode(false);
+    mode.session_name = Some(SessionName::from("yinz"));
+    mode.mode = input;
+    // As in the default configuration, the keys are bound in the normal mode only.
+    mode.base_mode = Some(InputMode::Normal);
+    mode
+}
+
+/// The input mode with the swap layouts of the active tab and of the others.
+const LAYOUTS: [(InputMode, Option<&str>, Option<&str>); 4] = [
+    (InputMode::Normal, None, None),
+    (InputMode::Normal, Some("base"), Some("vertical")),
+    (InputMode::Locked, Some("base"), Some("base")),
+    (InputMode::Locked, Some("vertical"), Some("vertical")),
+];
+
+/// The second and the last tab active, with each of the swap layouts.
+fn layouts() -> impl Iterator<Item = (ModeInfo, Vec<TabInfo>)> {
+    LAYOUTS.into_iter().flat_map(|(input, layout, others)| {
+        [1, 4].map(|active| (session(input), tabs(active, layout, others)))
+    })
+}
+
+/// A nested session, a dimmed bar, no host name, and wide characters in it.
+fn variants() -> Vec<(&'static str, ModeInfo)> {
+    let mut dimmed = session(InputMode::Normal);
+    dimmed.session_dimmed = Some(true);
+    vec![
+        ("workstation", nested(session(InputMode::Normal))),
+        ("workstation", nested(session(InputMode::Locked))),
+        ("workstation", dimmed),
+        ("", session(InputMode::Normal)),
+        ("開発機", session(InputMode::Normal)),
+    ]
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_in_one_row() {
+    for (mode, tabs) in layouts() {
+        Pair::new("workstation", mode, tabs, Notch::None, 1).check();
+    }
+    for (hostname, mode) in variants() {
+        for arrow_fonts in [false, true] {
+            let mut mode = mode.clone();
+            mode.capabilities.arrow_fonts = arrow_fonts;
+            let tabs = tabs(1, Some("base"), None);
+            Pair::new(hostname, mode, tabs, Notch::None, 1).check();
+        }
+    }
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_under_a_group_row() {
+    for (mode, tabs) in layouts() {
+        Pair::new("workstation", mode, in_groups(tabs), Notch::None, 2).check();
+    }
+    for (hostname, mode) in variants() {
+        let tabs = in_groups(tabs(1, Some("base"), None));
+        Pair::new(hostname, mode, tabs, Notch::None, 2).check();
+    }
+}
+
+/// Runs `check` for each of these bars beside a notch. With groups, the tabs take a row under a notch
+/// that is one row high.
+fn check_beside(
+    notch: Notch,
+    groups: bool,
+    bars: impl IntoIterator<Item = (&'static str, ModeInfo, Vec<TabInfo>)>,
+) {
+    let rows = notch.cutout(0).map_or(1, |cutout| cutout.rows);
+    for (hostname, mode, tabs) in bars {
+        let (rows, tabs) = if groups {
+            (rows.max(2), in_groups(tabs))
+        } else {
+            (rows, tabs)
+        };
+        Pair::new(hostname, mode, tabs, notch, rows).check();
+    }
+}
+
+fn layouts_beside(notch: Notch, groups: bool) {
+    let bars = layouts().map(|(mode, tabs)| ("workstation", mode, tabs));
+    check_beside(notch, groups, bars);
+}
+
+fn variants_beside(notch: Notch, groups: bool) {
+    let bars = variants().into_iter();
+    let bars = bars.map(|(hostname, mode)| (hostname, mode, tabs(1, Some("base"), None)));
+    check_beside(notch, groups, bars);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_a_notch() {
+    layouts_beside(Notch::Centered(1), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_an_uncentered_notch() {
+    layouts_beside(Notch::From(34, 1), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_beside_a_notch() {
+    variants_beside(Notch::Centered(1), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_a_notch_of_two_rows() {
+    layouts_beside(Notch::Centered(2), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_an_uncentered_notch_of_two_rows() {
+    layouts_beside(Notch::From(34, 2), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_beside_a_notch_of_two_rows() {
+    variants_beside(Notch::Centered(2), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_a_notch_of_three_rows() {
+    layouts_beside(Notch::Centered(3), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_an_uncentered_notch_of_three_rows() {
+    layouts_beside(Notch::From(34, 3), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_beside_a_notch_of_three_rows()
+{
+    variants_beside(Notch::Centered(3), false);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_a_notch() {
+    layouts_beside(Notch::Centered(1), true);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_an_uncentered_notch() {
+    layouts_beside(Notch::From(34, 1), true);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_with_groups_beside_a_notch() {
+    variants_beside(Notch::Centered(1), true);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_a_notch_of_two_rows() {
+    layouts_beside(Notch::Centered(2), true);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_an_uncentered_notch_of_two_rows(
+) {
+    layouts_beside(Notch::From(34, 2), true);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_with_groups_beside_a_notch_of_two_rows(
+) {
+    variants_beside(Notch::Centered(2), true);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_a_notch_of_three_rows() {
+    layouts_beside(Notch::Centered(3), true);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_an_uncentered_notch_of_three_rows(
+) {
+    layouts_beside(Notch::From(34, 3), true);
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_with_groups_beside_a_notch_of_three_rows(
+) {
+    variants_beside(Notch::Centered(3), true);
+}
+
+/// The frames of `tab_bar_flows_its_parts_around_a_top_row_cutout` and
+/// `top_row_cutout_applies_to_groups_only`.
+#[test]
+fn over_ssh_false_or_unknown_leaves_the_tab_bar_as_it_was() {
+    let mut plain = mode(true);
+    plain.session_name = Some(SessionName::from("s"));
+    let names = ["alpha", "bravo", "charlie", "delta", "echo"];
+    let one_row: Vec<_> = (0..)
+        .zip(names)
+        .map(|(index, name)| tab(index, name, index == 0))
+        .collect();
+    let groups = vec![
+        grouped(tab(0, "first", true), 0, "Project"),
+        grouped(tab(1, "second", false), 1, "Other"),
+    ];
+    for (tabs, rows, hint, expected) in [
+        (one_row, 1, true, 17995623865387972878),
+        (groups, 2, false, 6152978277530256148),
+    ] {
+        for (over_ssh, same) in [(Some(false), true), (None, true), (Some(true), false)] {
+            let mut bar = Bar::new();
+            let mut mode = plain.clone();
+            mode.over_ssh = over_ssh;
+            bar.mode(&mode);
+            bar.tabs(&tabs);
+            if hint {
+                bar.hint(4, "HINT");
+            }
+            let frame = bar.raw(rows, 100);
+            assert_eq!(fingerprint(&unmarked(&frame)) == expected, same, "{frame}");
+        }
+    }
+}
+
+#[test]
+fn over_ssh_tab_bar_gives_up_the_session_name_then_the_mark_then_part_of_the_host_name() {
+    let mut pair = Pair::new(
+        "workstation",
+        session(InputMode::Normal),
+        tabs(1, None, None),
+        Notch::None,
+        1,
+    );
+    let (mut without_session, mut without_mark, mut shortened) = (0, 0, 0);
+    for columns in 1..=WIDEST {
+        let local = pair.draw(LOCAL, columns);
+        let ssh = pair.draw(SSH, columns);
+        // The local bar has the session name, and the mark takes its place.
+        without_session += usize::from(local.has("(yinz)") && ssh.marked() && !ssh.has("(yinz)"));
+        without_mark += usize::from(ssh.has(" workstation ") && !ssh.marked());
+        if ssh.has("wor") && ssh.has("…") && !ssh.has(" workstation ") {
+            shortened += 1;
+            assert!(!ssh.marked());
+        }
+    }
+    assert!(without_session > 0 && without_mark > 0 && shortened > 0);
+    let wide = pair.draw(SSH, WIDEST);
+    assert!(
+        wide.rows[0].starts_with(" workstation SSH (yinz) "),
+        "{wide:?}"
+    );
+}
+
+#[test]
+fn over_ssh_mark_looks_like_the_host_name_without_its_weight() {
+    for dim in [false, true] {
+        let mut mode = session(InputMode::Normal);
+        mode.session_dimmed = Some(dim);
+        let mut pair = Pair::new("workstation", mode, tabs(1, None, None), Notch::None, 1);
+        let raw = pair.draw(SSH, WIDEST).raw;
+        let row = cells(&raw, "");
+        let (host, mark) = (&row[1].1, &row[" workstation ".len()]);
+        assert_eq!(mark.0, 'S');
+        let host = if dim {
+            host.as_str()
+        } else {
+            host.strip_prefix("1;").unwrap()
+        };
+        assert_eq!(mark.1, host);
+    }
+}
+
+#[test]
+fn over_ssh_mark_goes_before_the_swap_layout() {
+    for (notch, rows) in [
+        (Notch::None, 1),
+        (Notch::Centered(1), 1),
+        (Notch::Centered(2), 2),
+    ] {
+        let mut pair = Pair::new(
+            "workstation",
+            session(InputMode::Normal),
+            tabs(1, Some("vertical"), Some("vertical")),
+            notch,
+            rows,
+        );
+        let instead = (1..=WIDEST).any(|columns| {
+            let local = pair.draw(LOCAL, columns);
+            let ssh = pair.draw(SSH, columns);
+            local.has(" VERTICAL ") && ssh.marked() && !ssh.has(" VERTICAL ")
+        });
+        assert!(instead, "{notch:?}");
+        let ssh = pair.draw(SSH, WIDEST);
+        assert!(ssh.marked() && ssh.has(" VERTICAL "), "{ssh:?}");
+        assert!(pair.draw(LOCAL, WIDEST).has(" VERTICAL "));
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Passing {
+    Hint,
+    Scroll,
+}
+
+/// Checks that the mark does not depend on a hint or a scroll position.
+fn check_passing(passing: Passing, notch: Notch, rows: usize, groups: bool) {
+    let notch_rows = notch.cutout(0).map_or(0, |cutout| cutout.rows);
+    // Beside such a notch the names can go on one line for the scroll position, in a local bar too.
+    let names_can_move = notch_rows > 1 && !groups;
+    for (mode, tabs) in [
+        (session(InputMode::Normal), tabs(1, None, None)),
+        (
+            session(InputMode::Normal),
+            tabs(1, Some("base"), Some("vertical")),
+        ),
+        (
+            nested(session(InputMode::Locked)),
+            tabs(1, Some("base"), Some("base")),
+        ),
+    ] {
+        let tabs = if groups { in_groups(tabs) } else { tabs };
+        let mut pair = Pair::new("workstation", mode, tabs, notch, rows);
+        let draw_all = |pair: &mut Pair| -> Vec<_> {
+            (1..=WIDEST)
+                .map(|columns| pair.draw(SSH, columns))
+                .collect()
+        };
+        let before = draw_all(&mut pair);
+        match passing {
+            Passing::Hint => pair.bar.hint(24, "a hint of 24 columns now"),
+            Passing::Scroll => {
+                assert!(pair.send(SSH, Event::ActivePaneScroll(Some((12, 3456)))));
+            },
+        }
+        let during = draw_all(&mut pair);
+        let shown = match passing {
+            Passing::Hint => "a hint of 24",
+            Passing::Scroll => "[ SCROLL 12/3456 ]",
+        };
+        assert!(during.iter().any(|frame| frame.has(shown)));
+        for (columns, (before, during)) in (1..).zip(before.iter().zip(&during)) {
+            let case = || {
+                format!(
+                    "{passing:?}, {}\n{:#?}\n{:#?}",
+                    pair.describe(columns),
+                    before.rows,
+                    during.rows
+                )
+            };
+            for row in &during.rows {
+                assert!(row.chars().count() < columns.max(1), "{}", case());
+            }
+            if passing == Passing::Hint || !names_can_move {
+                assert!(during.breadcrumb || !before.breadcrumb, "{}", case());
+            }
+            if names_can_move {
+                continue;
+            }
+            assert_eq!(during.marked(), before.marked(), "{}", case());
+            if !before.marked() {
+                continue;
+            }
+            for (before, during) in [
+                (&before.tabs, &during.tabs),
+                (&before.groups, &during.groups),
+            ] {
+                let kept = during.routes();
+                for index in before.routes() {
+                    assert!(kept.contains(&index), "{index}: {}", case());
+                }
+            }
+        }
+        match passing {
+            Passing::Hint => assert!(pair.bar.timer()),
+            Passing::Scroll => assert!(pair.send(SSH, Event::ActivePaneScroll(None))),
+        }
+        for (before, after) in before.iter().zip(draw_all(&mut pair)) {
+            assert_eq!(after.raw, before.raw);
+        }
+    }
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_hint_or_scroll_position_shows_in_plain_rows() {
+    for passing in [Passing::Hint, Passing::Scroll] {
+        check_passing(passing, Notch::None, 1, false);
+        check_passing(passing, Notch::None, 2, true);
+    }
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_hint_shows_beside_a_notch() {
+    check_passing(Passing::Hint, Notch::Centered(1), 1, false);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_hint_shows_with_groups_beside_a_notch() {
+    check_passing(Passing::Hint, Notch::Centered(1), 2, true);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_hint_shows_beside_a_notch_of_two_rows() {
+    check_passing(Passing::Hint, Notch::Centered(2), 2, false);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_hint_shows_with_groups_beside_a_notch_of_two_rows() {
+    check_passing(Passing::Hint, Notch::Centered(2), 2, true);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_hint_shows_beside_a_notch_of_three_rows() {
+    check_passing(Passing::Hint, Notch::Centered(3), 3, false);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_hint_shows_with_groups_beside_a_notch_of_three_rows() {
+    check_passing(Passing::Hint, Notch::Centered(3), 3, true);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_scroll_position_shows_beside_a_notch() {
+    check_passing(Passing::Scroll, Notch::Centered(1), 1, false);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_scroll_position_shows_with_groups_beside_a_notch() {
+    check_passing(Passing::Scroll, Notch::Centered(1), 2, true);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_scroll_position_shows_beside_a_notch_of_two_rows() {
+    check_passing(Passing::Scroll, Notch::Centered(2), 2, false);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_scroll_position_shows_with_groups_beside_a_notch_of_two_rows() {
+    check_passing(Passing::Scroll, Notch::Centered(2), 2, true);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_scroll_position_shows_beside_a_notch_of_three_rows() {
+    check_passing(Passing::Scroll, Notch::Centered(3), 3, false);
+}
+
+#[test]
+fn over_ssh_mark_stays_while_a_scroll_position_shows_with_groups_beside_a_notch_of_three_rows() {
+    check_passing(Passing::Scroll, Notch::Centered(3), 3, true);
+}
+
+#[test]
+fn over_ssh_shared_tab_bar_marks_each_viewer() {
+    let mode = session(InputMode::Normal);
+    let over = |over_ssh| ModeInfo {
+        over_ssh,
+        ..mode.clone()
+    };
+    let mut pair = Pair::new(
+        "workstation",
+        mode.clone(),
+        tabs(1, None, None),
+        Notch::None,
+        1,
+    );
+    let mut today = Bar::on("workstation");
+    today.event(Event::InitialKeybinds(swap_keybinds()));
+    today.mode(&mode);
+    today.tabs(&tabs(1, None, None));
+    // Whichever update came last, and whoever was drawn last.
+    for last in [LOCAL, SSH] {
+        let over_ssh = Some(last == SSH);
+        assert!(!pair.send(last, Event::ModeUpdate(over(over_ssh))));
+        for order in [[LOCAL, SSH], [SSH, LOCAL]] {
+            for viewer in order {
+                let shown = pair.draw(viewer.clone(), 100);
+                assert_eq!(shown.marked(), viewer == SSH);
+                if viewer == LOCAL {
+                    assert_eq!(shown.raw, today.raw(1, 100));
+                }
+            }
+        }
+    }
+
+    // Each viewer's click reaches the tab in its own frame.
+    for order in [[LOCAL, SSH], [SSH, LOCAL]] {
+        let starts = order.map(|viewer| {
+            let row = pair.draw(viewer.clone(), 100).rows.remove(0);
+            (viewer, columns_of(&row, "logs").start)
+        });
+        assert_eq!(starts[0].1.abs_diff(starts[1].1), "SSH ".len());
+        for (viewer, start) in starts {
+            pair.bar.0.expect(switch(3), TypedReply::Unit(())).unwrap();
+            pair.send(viewer, Event::Mouse(Mouse::LeftClick(0, start)));
+        }
+    }
+
+    // An update that differs in nothing else asks for a new frame, once.
+    for (over_ssh, marked) in [(Some(false), false), (Some(true), true), (None, false)] {
+        assert!(pair.send(SSH, Event::ModeUpdate(over(over_ssh))));
+        assert!(!pair.send(SSH, Event::ModeUpdate(over(over_ssh))));
+        assert_eq!(pair.draw(SSH, 100).marked(), marked);
+        assert!(!pair.draw(LOCAL, 100).marked());
+    }
+
+    // The mark belongs to an attachment, not to a client ID.
+    assert!(pair.send(SSH, Event::ModeUpdate(over(Some(true)))));
+    let recycled = Actor {
+        generation: Some("00000000-0000-4000-8000-000000000001".into()),
+        ..SSH
+    };
+    assert!(!pair.draw(recycled, 100).marked());
+    pair.bar.retire(SSH);
+    assert!(pair.bar.0.plugin().over_ssh.is_empty());
+    assert!(!pair.draw(SSH, 100).marked());
+}

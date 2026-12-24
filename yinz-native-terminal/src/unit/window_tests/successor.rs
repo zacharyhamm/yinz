@@ -171,6 +171,7 @@ fn promote(
         wakes,
     );
     assert!(!assets.native_remote, "a local successor is not remote");
+    assert_eq!(assets.over_ssh, Some(false));
     ordinary
 }
 
@@ -192,6 +193,7 @@ fn promote_with(
         Some(bound.grant.claim.clone()),
         "the successor presents the current attempt's claim"
     );
+    let over_ssh = cli_assets.over_ssh;
     provisional.send(ServerToClientMsg::NativeUpdateGrant(bound.grant.clone()));
     let measurement = wake_until(app, wakes, "measurement", |app| {
         app.reopen
@@ -229,6 +231,10 @@ fn promote_with(
         cli_assets.native_participant,
         Some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION),
         "the promoted successor is a participant"
+    );
+    assert_eq!(
+        cli_assets.over_ssh, over_ssh,
+        "both openings describe the same connection"
     );
     ordinary.send(connected());
     let offer = ordinary.pump_until(app, "the render offer", |message| match message {
@@ -536,6 +542,7 @@ fn native_successor_remote_promotes_over_its_forward_and_stays_remote() {
                 Some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION)
             );
             assert!(assets.supports_source_update && assets.native_remote);
+            assert_eq!(assets.over_ssh, Some(true));
             listener.set_nonblocking(true).unwrap();
             assert!(
                 listener.accept().is_err(),

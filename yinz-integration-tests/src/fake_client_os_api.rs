@@ -42,6 +42,7 @@ pub struct FakeClientOsApi {
     env: Arc<Mutex<HashMap<String, String>>>,
     received_server_messages: yinz_test_support::Watched<Vec<String>>,
     timezone: Arc<Mutex<Option<Option<String>>>>,
+    over_ssh: Option<Option<bool>>,
 }
 
 impl Clone for FakeClientOsApi {
@@ -64,6 +65,7 @@ impl Clone for FakeClientOsApi {
             env: self.env.clone(),
             received_server_messages: self.received_server_messages.clone(),
             timezone: self.timezone.clone(),
+            over_ssh: self.over_ssh,
         }
     }
 }
@@ -153,6 +155,7 @@ impl FakeClientOsApi {
             env: Arc::new(Mutex::new(env)),
             received_server_messages: received_server_messages.clone(),
             timezone: Arc::default(),
+            over_ssh: None,
         };
         let fake_client_handle = FakeClientHandle {
             client_screen,
@@ -167,6 +170,13 @@ impl FakeClientOsApi {
 
     pub fn with_timezone(self, timezone: Option<String>) -> Self {
         *self.timezone.lock().unwrap() = Some(timezone);
+        self
+    }
+
+    /// Open sessions as a client that reaches them like this: over SSH, over a local socket, or
+    /// without saying, as an older client.
+    pub fn with_over_ssh(mut self, over_ssh: Option<bool>) -> Self {
+        self.over_ssh = Some(over_ssh);
         self
     }
 
@@ -258,6 +268,15 @@ impl ServerConnection for FakeClientOsApi {
                 ClientToServerMsg::FirstClientConnected { cli_assets, .. }
                 | ClientToServerMsg::AttachClient { cli_assets, .. } => {
                     cli_assets.timezone = timezone
+                },
+                _ => {},
+            }
+        }
+        if let Some(over_ssh) = self.over_ssh {
+            match &mut msg {
+                ClientToServerMsg::FirstClientConnected { cli_assets, .. }
+                | ClientToServerMsg::AttachClient { cli_assets, .. } => {
+                    cli_assets.over_ssh = over_ssh
                 },
                 _ => {},
             }
