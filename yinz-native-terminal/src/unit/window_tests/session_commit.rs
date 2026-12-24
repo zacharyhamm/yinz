@@ -1253,6 +1253,49 @@ fn cancelling_a_return_does_not_keep_a_bookmark_cleared_by_another_window() {
 }
 
 #[test]
+fn a_parked_picker_releases_its_bookmark_cleared_by_another_window() {
+    use yinz_types::session_destination::Request;
+    let mut source = Source::local();
+    let mut writer = Source::local();
+    writer.app.paths = source.app.paths.clone();
+    bookmark_key(&mut source, "b");
+    assert_eq!(poll_picker(&mut source).bookmarks[0].name, "source");
+    let id = source.app.connection_id;
+    let mut old = move_to_next(&mut source);
+    let mut poll = |source: &mut Source| {
+        old.send(ServerToClientMsg::SessionRequest(Request {
+            token: "poll".into(),
+            request: ClientRequest::Inventory("picker".into()),
+        }));
+        while source.wakes.recv_timeout(default_timeout()).unwrap() != id {}
+        deliver_wake(&mut source.app, id);
+        let ClientToServerMsg::SessionReply(reply) = old.recv() else {
+            panic!("missing poll reply")
+        };
+        assert_eq!(reply.token, "poll");
+        assert!(
+            matches!(reply.result, Ok(ClientReply::Inventory(list)) if list.bookmarks.is_empty())
+        );
+    };
+
+    let file = source.app.paths.data_dir().join("session-bookmarks.json");
+    let saved = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "broken").unwrap();
+    poll(&mut source);
+    assert_eq!(source.app.parked.len(), 1);
+
+    std::fs::write(&file, saved).unwrap();
+    bookmark_key(&mut writer, "b");
+    poll(&mut source);
+    assert!(source.app.parked.is_empty());
+    assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
+    assert_eq!(source.app.session_label(), "next");
+    source.assert_unswitched();
+    writer.finish();
+    source.finish();
+}
+
+#[test]
 fn a_parked_picker_can_refresh_without_running_discovery_or_switching() {
     use yinz_types::session_destination::Request;
     let mut source = Source::local();

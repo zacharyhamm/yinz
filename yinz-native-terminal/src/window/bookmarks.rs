@@ -103,15 +103,16 @@ impl Parked {
 }
 
 impl SwitchFrame {
+    /// Return the full list on a picker refresh so the window can prune even the polling client.
     pub(super) fn receive_background(
         &mut self,
         pending: &mut PendingSwitch,
         paints: &Paints,
         cell: crate::text::font::CellMetrics,
         data_dir: &Path,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<Bookmark>>> {
         let Some(message) = receive_message(Some(&pending.messages))? else {
-            return Ok(());
+            return Ok(None);
         };
         let sender = &pending
             .sender
@@ -120,6 +121,7 @@ impl SwitchFrame {
             .0;
         let state = &mut self.state;
         let deadline = Instant::now() + session_requests::COMMIT_REPLY_LIMIT;
+        let mut refreshed = None;
         let reply = match message {
             ServerToClientMsg::RenderFrame { frame } => {
                 let applied = state
@@ -135,11 +137,11 @@ impl SwitchFrame {
             },
             ServerToClientMsg::SetMouseMode { enabled } => {
                 pending.mouse_mode = enabled;
-                return Ok(());
+                return Ok(None);
             },
             ServerToClientMsg::ConfigFileUpdated => {
                 pending.reload = true;
-                return Ok(());
+                return Ok(None);
             },
             ServerToClientMsg::ForwardQueryToHost {
                 token, query_bytes, ..
@@ -169,7 +171,7 @@ impl SwitchFrame {
                             .map(|(_, snapshot)| {
                                 session_requests::with_bookmarks(
                                     snapshot.as_ref().clone(),
-                                    load(data_dir),
+                                    load(data_dir).inspect(|list| refreshed = Some(list.clone())),
                                 )
                             })
                             .unwrap_or_else(|| {
@@ -189,14 +191,15 @@ impl SwitchFrame {
                 bail!("Bookmarked session ended or changed name")
             },
             // A background session cannot open links, write the clipboard or switch the window.
-            _ => return Ok(()),
+            _ => return Ok(None),
         };
-        session::send(sender, reply, Some(deadline))
+        session::send(sender, reply, Some(deadline))?;
+        Ok(refreshed)
     }
 }
 
 impl App {
-    fn retain_bookmarks(&mut self, list: &[Bookmark]) {
+    pub(super) fn retain_bookmarks(&mut self, list: &[Bookmark]) {
         self.parked
             .retain(|p| list.iter().any(|b| p.matches(&b.destination, &b.name)));
     }
@@ -379,14 +382,18 @@ impl App {
             return false;
         };
         let Parked { pending, frame } = &mut self.parked[index];
-        if let Err(error) = frame.receive_background(
+        match frame.receive_background(
             pending,
             &self.paints,
             self.cache.metrics(),
             self.paths.data_dir(),
         ) {
-            log::debug!("releasing background session: {error:#}");
-            self.parked.swap_remove(index);
+            Ok(Some(list)) => self.retain_bookmarks(&list),
+            Ok(None) => {},
+            Err(error) => {
+                log::debug!("releasing background session: {error:#}");
+                self.parked.swap_remove(index);
+            },
         }
         true
     }

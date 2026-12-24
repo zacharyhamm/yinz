@@ -733,7 +733,7 @@ impl App {
     /// first frame, at the grid it has now. From then on a signal interrupts this connection.
     /// Returns the geometry it was told.
     fn confirm_destination(
-        &self,
+        &mut self,
         pending: &mut PendingSwitch,
         first: &mut SwitchFrame,
     ) -> Result<Option<Geometry>> {
@@ -752,12 +752,14 @@ impl App {
                             Instant::now() < deadline,
                             "bookmarked session is too busy to resume"
                         );
-                        first.receive_background(
+                        if let Some(list) = first.receive_background(
                             pending,
                             &self.paints,
                             self.cache.metrics(),
                             self.paths.data_dir(),
-                        )?;
+                        )? {
+                            self.retain_bookmarks(&list);
+                        }
                     }
                 }
                 pending

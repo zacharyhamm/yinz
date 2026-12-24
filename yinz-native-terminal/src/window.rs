@@ -4819,11 +4819,13 @@ impl App {
                     self.cache.metrics(),
                     self.paths.data_dir(),
                 ),
-                _ => Ok(()),
+                _ => Ok(None),
             };
             pending.prepare = Some(preparation);
-            if let Err(error) = result {
-                self.pending_failed(error, now);
+            match result {
+                Ok(Some(list)) => self.retain_bookmarks(&list),
+                Ok(None) => {},
+                Err(error) => self.pending_failed(error, now),
             }
             return Ok(());
         }
