@@ -106,9 +106,9 @@ pub fn running_executable_digest() -> Result<String> {
 pub struct ForwardUpdateEvidence {
     format: u32,
     operation: String,
-    pub source_socket: PathBuf,
+    source_socket: PathBuf,
     pub replacement_socket: PathBuf,
-    source: yinz_types::session_update::ServerIdentity,
+    source: SourceRole,
     replacement_identity: yinz_types::session_update::ServerIdentity,
     recovery_source_identity: Option<yinz_types::session_update::ServerIdentity>,
     #[serde(default)]
@@ -119,11 +119,24 @@ pub struct ForwardUpdateEvidence {
 }
 
 #[derive(serde::Deserialize)]
+struct SourceRole {
+    #[serde(flatten)]
+    identity: yinz_types::session_update::ServerIdentity,
+    session: String,
+}
+
+#[derive(serde::Deserialize)]
 struct FrozenSource {
     instance_id: String,
 }
 
 impl ForwardUpdateEvidence {
+    /// Where the replacement serves the session. The record is keyed by the name that the
+    /// session had when its update started, and it can have been renamed before the transfer.
+    pub fn public_socket(&self) -> PathBuf {
+        self.source_socket.with_file_name(&self.source.session)
+    }
+
     pub fn read(
         data_dir: &Path,
         operation: &str,
@@ -167,7 +180,7 @@ impl ForwardUpdateEvidence {
         anyhow::ensure!(
             evidence.format == 1
                 && evidence.operation == operation
-                && &evidence.source != identity
+                && &evidence.source.identity != identity
                 && &evidence.replacement_identity == identity
                 && evidence.recovery_source_identity.as_ref() != Some(identity)
                 && !evidence.source_restored

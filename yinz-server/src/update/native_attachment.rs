@@ -472,7 +472,7 @@ impl Attachments {
         )?;
         anyhow::ensure!(
             evidence.handoff_committed
-                && evidence.source_socket == canonical
+                && evidence.public_socket() == canonical
                 && evidence.mapping.as_ref() == Some(receipt.mapping.as_ref()),
             "destination does not hold the committed migration receipt"
         );

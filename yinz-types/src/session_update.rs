@@ -162,6 +162,11 @@ pub struct Capabilities {
     /// (#260). Older images omit it: an update staging one must not restart a remote window.
     #[serde(default)]
     pub native_remote_resume: bool,
+    /// The image's servers grant a native restart in a session that was renamed while its update
+    /// was staged. Older images accept only the name that the update started under, so an update
+    /// staging one must not hand them a renamed session with a native window.
+    #[serde(default)]
+    pub renamed_native_restart: bool,
     pub build_version: String,
     pub client_server: usize,
     pub ssh_bootstrap: usize,

@@ -156,7 +156,7 @@ impl Screen {
             source_instance,
         )
         .ok()?;
-        if endpoint != evidence.replacement_socket && endpoint != evidence.source_socket {
+        if endpoint != evidence.replacement_socket && endpoint != evidence.public_socket() {
             return None;
         }
         #[cfg(feature = "native-update-test-support")]

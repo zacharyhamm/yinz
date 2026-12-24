@@ -190,6 +190,7 @@ impl Scripted {
         let mut window = Window::attach(&self.socket, participant_assets())?;
         let mut updates = yinz_client::update::Updates::new(Some(self.data.clone()));
         updates.set_test_executable(self.binary.clone());
+        let mut destination = self.socket.clone();
         while let Some(message) = window.next(&self.stop)? {
             let ServerToClientMsg::UpdateRequest(request) = message else {
                 continue;
@@ -199,8 +200,11 @@ impl Scripted {
                     native: Some(native),
                     operation,
                     source_client,
+                    target,
                     ..
                 } => {
+                    let session = target.name.context("a restart names its session")?;
+                    destination.set_file_name(session.as_str());
                     if plan == Plan::RefusePrepare {
                         window.reply(
                             request.token,
@@ -227,7 +231,7 @@ impl Scripted {
                     if plan == Plan::FailExec {
                         self.spawn(Plan::Succeed);
                     } else {
-                        self.spawn_successor(grant);
+                        self.spawn_successor(grant, destination);
                     }
                     return Ok(());
                 },
@@ -264,18 +268,17 @@ impl Scripted {
         .hand_off())
     }
 
-    fn spawn_successor(self: &Arc<Self>, grant: NativeGrant) {
+    fn spawn_successor(self: &Arc<Self>, grant: NativeGrant, socket: PathBuf) {
         let this = self.clone();
         self.failures
-            .spawn("scripted successor", move || this.successor(grant));
+            .spawn("scripted successor", move || this.successor(grant, &socket));
     }
 
     /// Present the grant, apply and acknowledge the baseline, promote, and answer readiness.
-    fn successor(self: Arc<Self>, grant: NativeGrant) -> Result<()> {
+    fn successor(self: Arc<Self>, grant: NativeGrant, socket: &Path) -> Result<()> {
         let deadline = Instant::now() + TIMEOUT;
         let (mut driver, mut receiver) = ProvisionalAttachment::open(
-            yinz_ipc::consts::ipc_connect(&self.socket)
-                .context("connect the provisional socket")?,
+            yinz_ipc::consts::ipc_connect(socket).context("connect the provisional socket")?,
             grant.clone(),
             CliAssets {
                 terminal_window_size: SIZE,
@@ -302,7 +305,7 @@ impl Scripted {
             assets.native_participant == Some(NATIVE_PARTICIPANT_REVISION),
             "the promoted successor is not a native participant"
         );
-        let mut window = Window::attach(&self.socket, assets).context("promotion attach")?;
+        let mut window = Window::attach(socket, assets).context("promotion attach")?;
         let mut provisional = Some(driver);
         let mut answered = false;
         while let Some(message) = window.next(&self.stop)? {
@@ -602,6 +605,16 @@ pub(super) fn run_coordinator(
     failed: &dyn Fn() -> bool,
     diagnostics: &dyn Fn(&Path) -> String,
 ) {
+    finish_coordinator(
+        spawn_coordinator(fixture, request),
+        fixture,
+        failed,
+        diagnostics,
+    );
+}
+
+/// Start the coordinator worker for `request` in the fixture's isolated environment.
+pub(super) fn spawn_coordinator(fixture: &Fixture, request: &Path) -> Child {
     let log_path = fixture.root.path().join("coordinator.log");
     let log = File::create(&log_path).unwrap();
     let environment = fixture.command();
@@ -613,7 +626,7 @@ pub(super) fn run_coordinator(
             command.env(name, value);
         }
     }
-    let mut child = command
+    command
         .current_dir(environment.get_current_dir().unwrap())
         .env("YINZ_TEST_UPDATE_COORDINATOR", request)
         .args([
@@ -626,7 +639,17 @@ pub(super) fn run_coordinator(
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+
+/// Wait for a coordinator worker as [`run_coordinator`] does.
+pub(super) fn finish_coordinator(
+    mut child: Child,
+    fixture: &Fixture,
+    failed: &dyn Fn() -> bool,
+    diagnostics: &dyn Fn(&Path) -> String,
+) {
+    let log_path = fixture.root.path().join("coordinator.log");
     let deadline = Instant::now() + Duration::from_secs(240);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -782,6 +805,30 @@ fn full_update_coordinator_replaces_native_window() {
     // The scripted successor never claims or retires the record, exactly the state a
     // relinquished successor leaves: Complete keeps it for `--resume-client` (#428).
     scenario.assert_recoverable(&record);
+    scenario.assert_healthy(0);
+}
+
+/// The replacement serves the session under the name it was given while the update was staged,
+/// and the window restarts there.
+#[test]
+fn native_window_is_replaced_in_a_session_renamed_while_its_update_is_staged() {
+    let scenario = Scenario::start(Plan::Succeed);
+    let request = scenario.write_request(None, false);
+    let mut coordinator = spawn_coordinator(&scenario.fixture, &request);
+    while_staging(&scenario.fixture, &mut coordinator, || {
+        scenario
+            .fixture
+            .success(&["--session", SESSION, "action", "rename-session", "renamed"]);
+    });
+    finish_coordinator(
+        coordinator,
+        &scenario.fixture,
+        &|| !scenario.fixture_failures().0.is_empty(),
+        &|log_path| scenario.diagnostics(log_path),
+    );
+    let journal = scenario.journal();
+    assert_eq!(journal.phase, crate::live_update::journal::Phase::Complete);
+    assert!(journal.restarted_clients.contains(&scenario.native));
     scenario.assert_healthy(0);
 }
 
@@ -1085,7 +1132,7 @@ impl Production {
         scripted.failures.spawn("launch forwarder", move || {
             while let Ok(launch) = launches.recv() {
                 if !launch.failed {
-                    forwarder.spawn_successor(launch.grant.clone());
+                    forwarder.spawn_successor(launch.grant.clone(), forwarder.socket.clone());
                 }
                 let record = fs::read(&launch.record)
                     .with_context(|| format!("read the launched record {:?}", launch.record))?;

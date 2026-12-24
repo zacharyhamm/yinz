@@ -1190,6 +1190,7 @@ pub(super) fn execute_release(
                 .clients,
             &store.journal.disconnected_clients,
         )?;
+        require_renamed_native_support(&store.journal, &staged)?;
         publish_participants(paths, store, source)?;
         start_replacement(store)
     })();
@@ -1320,6 +1321,31 @@ pub(super) fn require_native_support(
         Some(client) => bail!(
             "the pinned source cannot restart native window client {}: it predates native \
              source updates; no installation was published",
+            client.id
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Refuse before publication when the staged image would not restart the native windows of a
+/// session that was renamed while its update was staged. Release updates only go forward to
+/// images that do, but a pinned source can be older.
+pub(super) fn require_renamed_native_support(
+    journal: &Journal,
+    staged: &yinz_types::session_update::Capabilities,
+) -> Result<()> {
+    let source = journal
+        .source
+        .as_ref()
+        .context("missing source inventory")?;
+    if staged.renamed_native_restart || public_socket(journal) == journal.source_socket {
+        return Ok(());
+    }
+    match source.clients.iter().find(|client| client.native_update) {
+        Some(client) => bail!(
+            "the staged release cannot restart native window client {} in a session that was \
+             renamed while its update was staged; no installation was published. Start the \
+             update again",
             client.id
         ),
         None => Ok(()),

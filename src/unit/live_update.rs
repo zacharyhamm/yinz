@@ -237,6 +237,57 @@ fn source_update_refuses_to_publish_an_image_without_native_support_over_a_nativ
 }
 
 #[test]
+fn staged_update_refuses_an_image_that_cannot_restart_native_windows_of_a_renamed_session() {
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = journal::Store::open(
+        &root.path().join("started"),
+        root.path(),
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .unwrap()
+    .journal;
+    // The image of a release from before the capability leaves it out.
+    let mut peer = serde_json::to_value(capabilities()).unwrap();
+    assert_eq!(
+        peer.as_object_mut()
+            .unwrap()
+            .remove("renamed_native_restart"),
+        Some(serde_json::Value::Bool(true))
+    );
+    let older: Capabilities = serde_json::from_value(peer).unwrap();
+    let client = |native_update: bool| {
+        serde_json::json!({
+            "id": 2, "supports_update": true, "native_update": native_update,
+            "resumed": null, "configuration": "", "mode": "Normal",
+        })
+    };
+    let source = |session: &str, native_update: bool| {
+        serde_json::from_value(serde_json::json!({
+            "session": session, "server_pid": 2, "server_instance": "source",
+            "executable": "/yinz", "running_version": "1.0.0",
+            "assets": yinz_types::input::cli_assets::CliAssets::default(),
+            "configuration": "", "clients": [client(native_update)],
+        }))
+        .unwrap()
+    };
+    journal.source = Some(source("renamed", true));
+    let refusal = coordinator::require_renamed_native_support(&journal, &older).unwrap_err();
+    assert!(
+        refusal.to_string().contains("native window client 2")
+            && refusal
+                .to_string()
+                .contains("no installation was published"),
+        "{refusal}"
+    );
+    coordinator::require_renamed_native_support(&journal, &capabilities()).unwrap();
+    // Neither a session that kept its name nor one without a native window needs it.
+    journal.source = Some(source("started", true));
+    coordinator::require_renamed_native_support(&journal, &older).unwrap();
+    journal.source = Some(source("renamed", false));
+    coordinator::require_renamed_native_support(&journal, &older).unwrap();
+}
+
+#[test]
 fn staged_update_refuses_to_publish_an_image_without_remote_native_support_over_a_remote_window() {
     // A staged image from before #260: it restarts local native windows on every channel, but
     // cannot admit a remote window's successor.

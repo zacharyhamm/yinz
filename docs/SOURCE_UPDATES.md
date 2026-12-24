@@ -106,6 +106,11 @@ Each refusal below happens before any installation is published:
   updates; no installation was published. Close or detach that remote window, or update
   to a release or source that includes remote native updates, then retry`. A source
   that includes remote native updates is one from #260 onwards.
+- A session that was renamed while its update was staged needs a staged image that
+  restarts native windows under the new name. A pinned source from before that support
+  is refused with `the staged release cannot restart native window client N in a session
+  that was renamed while its update was staged; no installation was published. Start the
+  update again`. The new update starts under the current name, so it is not refused.
 - An embedded, `--record`, `--duration-secs` or `--headless` window never
   advertises source updates, by design. It is refused with the same
   messages as an older window: before the build if it is attached when the

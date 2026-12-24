@@ -1609,9 +1609,16 @@ fn session_takes_input_and_a_new_name_while_its_update_is_staged() {
     check_full_update_coordinator(false, false, true);
 }
 
-/// Holds the first installation's staging open until `work` returns: before it stages, a
-/// participant asks every local session what it supports, and this one answers late.
+/// Holds the next installation's staging open until `work` returns.
 fn while_staging(fixture: &Fixture, coordinator: &mut Child, work: impl FnOnce()) {
+    let probe = hold_staging(fixture, coordinator);
+    work();
+    super::reply_to_session_probe(probe, yinz_types::session_update::PROTOCOL_VERSION);
+}
+
+/// Before it stages, a participant asks every local session what it supports. Returns that
+/// question, which holds the participant until it is answered.
+fn hold_staging(fixture: &Fixture, coordinator: &mut Child) -> interprocess::local_socket::Stream {
     use interprocess::local_socket::{traits::Listener, ListenerNonblockingMode};
     let probed = fixture.socket().with_file_name("probed-by-staging");
     let listener = yinz_ipc::consts::ipc_bind(&probed).unwrap();
@@ -1634,8 +1641,7 @@ fn while_staging(fixture: &Fixture, coordinator: &mut Child, work: impl FnOnce()
     // Later participants find no session here.
     drop(listener);
     let _ = fs::remove_file(probed);
-    work();
-    super::reply_to_session_probe(probe, yinz_types::session_update::PROTOCOL_VERSION);
+    probe
 }
 
 fn check_full_update_coordinator(from_source: bool, stale_clients: bool, use_meanwhile: bool) {
