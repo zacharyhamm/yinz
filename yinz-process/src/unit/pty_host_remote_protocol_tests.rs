@@ -107,6 +107,10 @@ fn broker_messages() -> Vec<BrokerToServerMsg> {
             kind: ResumeRefusal::AlreadyAttached,
             reason: "another server still holds this pane".to_owned(),
         },
+        BrokerToServerMsg::ResumeRefused {
+            kind: ResumeRefusal::AdoptedElsewhere,
+            reason: "another server has adopted this pane".to_owned(),
+        },
         BrokerToServerMsg::SpawnFailed {
             kind: SpawnFailureKind::CommandNotFound,
             message: "no such command".to_owned(),

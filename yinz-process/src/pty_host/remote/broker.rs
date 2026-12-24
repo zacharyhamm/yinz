@@ -680,6 +680,9 @@ fn resume_pane(
                 ResumeRefusal::Unknown => {
                     format!("pane {token} was reclaimed and is being terminated")
                 },
+                ResumeRefusal::AdoptedElsewhere => {
+                    format!("another session has adopted pane {token}")
+                },
             };
             send(wire, &BrokerToServerMsg::ResumeRefused { kind, reason })?;
             return Err(anyhow!("refused a resume for pane {token}: {kind:?}"));
@@ -789,6 +792,9 @@ fn catch_up_and_attach(
     // attributed straight away rather than at whatever point it next moves.
     if let Some((git, refresh_token)) = session.git_probe() {
         send(wire, &git_report(&git, refresh_token))?;
+    }
+    if session.owner_is_unsettled(generation) {
+        send(wire, &BrokerToServerMsg::Ping)?;
     }
     Ok(())
 }
@@ -1058,6 +1064,7 @@ fn pump_control(
     let master_fd = session.master_fd();
     let child_pid = session.child_pid;
     let mut master_write = borrow_fd(master_fd);
+    let mut settled = false;
     loop {
         let frame = match protocol::read_frame(reader)? {
             Some(frame) => frame,
@@ -1139,6 +1146,11 @@ fn pump_control(
                     },
                 }
             },
+        }
+        // Not after a release, which is also how a session gives back a pane it has no place for.
+        if !settled {
+            session.settle_owner(generation);
+            settled = true;
         }
     }
 }

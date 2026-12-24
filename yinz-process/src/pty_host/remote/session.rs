@@ -162,6 +162,53 @@ impl Holder {
     }
 }
 
+/// The owners that have asked for a pane and been given it. See `ServerToBrokerMsg::Resume::owner`.
+///
+/// Being given the pane is not yet having it: the link can fail before the session hears of it, and
+/// a session that has no place for the pane gives it back. The owner before must then still get it
+/// by itself, so it is replaced only once the new one has been heard from.
+#[derive(Default)]
+struct Owners(Vec<Owner>);
+
+struct Owner {
+    id: String,
+    /// Another owner has been heard from since.
+    replaced: bool,
+}
+
+impl Owners {
+    fn is_replaced(&self, id: &Option<String>) -> bool {
+        self.0
+            .iter()
+            .any(|owner| owner.replaced && Some(&owner.id) == id.as_ref())
+    }
+
+    fn claim(&mut self, id: &Option<String>) {
+        if let Some(id) = id
+            && !self.0.iter().any(|owner| owner.id == *id)
+        {
+            self.0.push(Owner {
+                id: id.clone(),
+                replaced: false,
+            });
+        }
+    }
+
+    /// Whether another owner could still come back for the pane.
+    fn is_contested(&self, id: &Option<String>) -> bool {
+        self.0
+            .iter()
+            .any(|owner| !owner.replaced && Some(&owner.id) != id.as_ref())
+    }
+
+    /// The pane is this owner's. An older session, which names none, replaces the others too.
+    fn settle(&mut self, id: &Option<String>) {
+        for owner in &mut self.0 {
+            owner.replaced |= Some(&owner.id) != id.as_ref();
+        }
+    }
+}
+
 /// What a resuming connection should do next.
 pub enum ResumeStep {
     /// Bytes it has still to be sent before it can be attached.
@@ -194,6 +241,8 @@ pub struct PaneSession {
     ring: Mutex<OutputRing>,
     /// Who the pane is talking to, and which connection that is.
     wire: Mutex<WireState>,
+    /// Locked while `wire` is, or alone.
+    owners: Mutex<Owners>,
     /// Bumped for every connection that claims the pane, so a connection that
     /// ended can be told from the one that replaced it.
     generation: AtomicU64,
@@ -243,6 +292,7 @@ impl PaneSession {
             child_pid,
             ring: Mutex::new(OutputRing::new(REPLAY_CAPACITY)),
             wire: Mutex::new(WireState::Detached { since: None }),
+            owners: Mutex::new(Owners::default()),
             generation: AtomicU64::new(0),
             heard: Mutex::new((0, 0)),
             heard_cv: Condvar::new(),
@@ -294,11 +344,19 @@ impl PaneSession {
     /// Attach a connection that has nothing to catch up on.
     pub fn attach(&self, wire: super::broker::Wire, owner: Option<String>) -> u64 {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.owners().claim(&owner);
         let holder = Holder::new(generation, owner, &wire);
         if let Ok(mut slot) = self.wire.lock() {
             *slot = WireState::Attached(wire, holder);
         }
         generation
+    }
+
+    fn owners(&self) -> std::sync::MutexGuard<'_, Owners> {
+        // Every change to the list is complete in itself, so a panic elsewhere cannot spoil it.
+        self.owners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Claim the pane for a connection that still owes it a replay.
@@ -310,15 +368,23 @@ impl PaneSession {
     /// the pane, whether or not this machine has heard of it, so that one is ended and replaced.
     /// Its pumps may notice at any later time, but whatever they still do to the pane names their
     /// own generation, and is ignored.
+    ///
+    /// An owner that another one has replaced is refused whether or not the pane is attached. See
+    /// [`Self::settle_owner`].
     pub fn try_begin_attach(
         &self,
         wire: &super::broker::Wire,
         owner: Option<String>,
     ) -> Result<u64, ResumeRefusal> {
         let mut slot = self.wire.lock().map_err(|_| ResumeRefusal::Unknown)?;
+        if matches!(&*slot, WireState::Terminating) {
+            return Err(ResumeRefusal::Unknown);
+        }
+        if self.owners().is_replaced(&owner) {
+            return Err(ResumeRefusal::AdoptedElsewhere);
+        }
         match &*slot {
-            WireState::Detached { .. } => {},
-            WireState::Terminating => return Err(ResumeRefusal::Unknown),
+            WireState::Detached { .. } | WireState::Terminating => {},
             WireState::Attaching(holder) | WireState::Attached(_, holder) => {
                 if owner.is_none() || holder.owner != owner {
                     return Err(ResumeRefusal::AlreadyAttached);
@@ -331,10 +397,33 @@ impl PaneSession {
             },
         }
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.owners().claim(&owner);
         *slot = WireState::Attaching(Holder::new(generation, owner, wire));
         // Asking for the pane is a sign of life, also to a check of the connection it replaces.
         self.note_heard(generation);
         Ok(generation)
+    }
+
+    /// The owner behind a connection has been heard from, so nobody before it gets the pane back.
+    pub fn settle_owner(&self, generation: u64) {
+        if let Ok(slot) = self.wire.lock()
+            && let Some(holder) = slot.holder()
+            && holder.generation == generation
+        {
+            self.owners().settle(&holder.owner);
+        }
+    }
+
+    /// Whether the owner behind a connection has to be heard from before the pane is its own, and
+    /// can be asked.
+    pub fn owner_is_unsettled(&self, generation: u64) -> bool {
+        self.wire.lock().is_ok_and(|slot| {
+            slot.holder().is_some_and(|holder| {
+                holder.generation == generation
+                    && holder.owner.is_some()
+                    && self.owners().is_contested(&holder.owner)
+            })
+        })
     }
 
     /// Whether a later connection has claimed the pane since `generation` did.

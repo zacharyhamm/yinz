@@ -946,6 +946,34 @@ async fn a_pane_that_another_session_holds_is_not_given_up() {
     read_until(&mut reader, "reconnected").await;
 }
 
+/// The process runs on for the session that has adopted it, so this is neither an exit nor something
+/// that waiting or a stray key may change.
+#[tokio::test(start_paused = true)]
+async fn a_pane_that_another_session_adopted_says_so_and_stops() {
+    let (reader, conn, peer, _peer_rx, rc) = reconnecting_pair(0, 3);
+    *rc.refusal.lock().unwrap() = Some(ResumeRefusal::AdoptedElsewhere);
+    let (seen, cb) = exit_recorder();
+    let mut reader = reader.on_exit(TerminalId::new(7), RunCommand::default(), cb);
+    drop(peer);
+
+    let notice = read_until(&mut reader, "adopt --host build-box tok").await;
+    assert!(notice.contains("would not give this pane back"), "{notice}");
+    assert!(notice.contains("Close this pane"), "{notice}");
+    assert!(!notice.contains("Press Enter"), "{notice}");
+
+    // The other session loses its link, and the pane would be free.
+    *rc.refusal.lock().unwrap() = None;
+    let error = conn.check_can_be_released().unwrap_err().to_string();
+    assert!(error.contains("another session has adopted"), "{error}");
+    conn.write_input(b"\r").unwrap_err();
+    let idle = read_until(&mut reader, "connect");
+    let idle = tokio::time::timeout(Duration::from_secs(24 * 3600), idle);
+    assert!(idle.await.is_err(), "the pane tried to come back");
+    assert!(rc.seen.lock().unwrap().is_empty(), "it asked again");
+    assert_eq!(*seen.lock().unwrap(), []);
+    assert_eq!(conn.child_exit(), None);
+}
+
 /// A broker that sends something this side cannot read has not said that the process ended either.
 /// A replay would bring the same bytes, so the next try is left to the user.
 #[tokio::test(start_paused = true)]

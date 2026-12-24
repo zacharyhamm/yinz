@@ -121,6 +121,8 @@ pub struct RemoteConn {
     /// [`Self::offer_retry`].
     retry_offered: AtomicBool,
     retry_requested: tokio::sync::Notify,
+    /// Set once the broker has said that another session has the pane now.
+    adopted_elsewhere: AtomicBool,
     /// A label for diagnostics, and the address to reconnect to.
     host: String,
     /// How the broker names this pane on a resume.
@@ -172,6 +174,7 @@ impl RemoteConn {
             transport_lost: AtomicBool::new(false),
             retry_offered: AtomicBool::new(false),
             retry_requested: tokio::sync::Notify::new(),
+            adopted_elsewhere: AtomicBool::new(false),
             host,
             pane_token,
             cmd,
@@ -701,7 +704,12 @@ impl RemoteConn {
             return Ok(());
         }
         let host = self.host();
-        Err(if self.request_retry() {
+        Err(if self.adopted_elsewhere.load(Ordering::SeqCst) {
+            anyhow!(
+                "another session has adopted the process of this pane on {host}, so it cannot be \
+                 moved from here — close the pane, which does not end the process"
+            )
+        } else if self.request_retry() {
             anyhow!(
                 "the connection to {host} is down and this pane had stopped reconnecting. It is \
                  trying again now, but cannot be moved yet — try again once it is back, or close \
@@ -713,6 +721,10 @@ impl RemoteConn {
                  be moved yet — try again once it is back, or close the pane"
             )
         })
+    }
+
+    pub(super) fn set_adopted_elsewhere(&self) {
+        self.adopted_elsewhere.store(true, Ordering::SeqCst);
     }
 
     /// End [`Self::retry_requested`], if a retry has been offered. Returns whether it was.

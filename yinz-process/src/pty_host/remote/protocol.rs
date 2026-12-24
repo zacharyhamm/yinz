@@ -63,7 +63,8 @@ use crate::pty_host::protocol::{SpawnFailureKind, WireWinsize};
 ///   * `Spawn` and `Resume` name their [`owner`](ServerToBrokerMsg::Resume::owner). An older
 ///     broker ignores it and refuses the resume while it still holds the previous connection.
 ///     The broker sends [`BrokerToServerMsg::Ping`] only to a connection that named one, because
-///     an older server ends its pane at a message it does not know.
+///     an older server ends its pane at a message it does not know. For the same reason it
+///     refuses with [`ResumeRefusal::AdoptedElsewhere`] only an owner that it knows by name.
 ///   * [`ServerToBrokerMsg::CheckHolder`] may be sent only after a `HelloAck` that says
 ///     `checks_holders`.
 pub const REMOTE_PROTOCOL_VERSION: u32 = 9;
@@ -105,6 +106,10 @@ pub enum ResumeRefusal {
     AlreadyAttached,
     /// This broker does not have that pane, and will not come to have it.
     Unknown,
+    /// Another owner has taken the pane over since the one that asks held it. Final for that owner,
+    /// even while nobody is attached: the pane is the new owner's to come back for. Only sent to a
+    /// peer that named an owner.
+    AdoptedElsewhere,
 }
 
 /// One pane in a broker's registry, as `ListPanes` describes it.
@@ -196,6 +201,10 @@ pub enum ServerToBrokerMsg {
         /// takes the pane over from its own dead connection, from another session, which is
         /// refused. A session that adopts a pane therefore uses an id of its own, even while a
         /// warp may still be rolled back.
+        ///
+        /// Once an adopting session has been heard from, the ids before it are refused for good.
+        /// Otherwise a laptop that wakes up after its pane was adopted would get it back at the
+        /// first moment that the adopting session loses its link or hands the pane on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner: Option<String>,
     },
@@ -357,6 +366,9 @@ pub enum BrokerToServerMsg {
         delivered: bool,
     },
     /// Asks the attached server to answer with a `Pong`.
+    ///
+    /// Also sent after a resume that takes the pane from another owner. An adopted pane is not read
+    /// from before the session has a place for it, so the answer says that the adoption held.
     Ping,
     HolderChecked {
         holder: HolderCheck,

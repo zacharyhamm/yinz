@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use yinz_server::os_input_output::AsyncReader;
 use yinz_server::pty_host::protocol::WireWinsize;
-use yinz_server::pty_host::remote::conn::{RemoteGitProbe, RemoteStatus};
+use yinz_server::pty_host::remote::conn::{RemoteGitProbe, RemoteStatus, ResumeRefusedError};
 use yinz_server::pty_host::remote::protocol::{
     self, BrokerToServerMsg, ChildSignal, HolderCheck, ResumeRefusal, ServerToBrokerMsg,
     REMOTE_PROTOCOL_VERSION,
@@ -2378,6 +2378,50 @@ fn a_pane_of_a_silently_lost_session_can_be_adopted() {
     adopted.wait_for_output(&format!("{marker}-started"));
     adopted.close();
     other.shutdown();
+}
+
+/// A laptop that was asleep while its pane was adopted wakes up and asks for it every few seconds.
+/// The adopting session loses its link or updates in the meantime, and must find its pane again.
+#[test]
+#[ignore]
+fn an_adopted_pane_is_not_taken_back_by_the_session_that_lost_it() {
+    let laptop = start();
+    let marker = marker("contest");
+    let mut asleep = open_pane(&laptop, &idle_marked(&marker));
+    asleep.wait_for_output(&format!("{marker}-started"));
+    let before = remote_pids(&marker);
+    let token = asleep.conn.pane_token().to_owned();
+    asleep.stop_pump();
+    let desktop = Arc::new(RemoteHosts::new(test_env().sockets.clone()));
+
+    assert_eq!(
+        desktop.check_holder(HOST, &token).unwrap(),
+        HolderCheck::Free
+    );
+    let (adopted, _) = adopt_elsewhere(&desktop, &token, 0);
+    adopted.wait_for_output(&format!("{marker}-started"));
+
+    let refused = || {
+        let error = asleep.conn.reconnect().unwrap_err();
+        error
+            .downcast_ref::<ResumeRefusedError>()
+            .unwrap_or_else(|| panic!("not refused by the broker: {error:#}"))
+            .kind
+    };
+    // The answer that settles it follows the output.
+    wait_within("the laptop to be told", SETTLE, || {
+        refused() == ResumeRefusal::AdoptedElsewhere
+    });
+    let (token, received) = release_for_warp(adopted);
+    assert_eq!(refused(), ResumeRefusal::AdoptedElsewhere);
+    let (updated, _) = adopt_elsewhere(&desktop, &token, received);
+    with_link_down(|| std::thread::sleep(Duration::from_millis(500)));
+    updated.wait_for_output_within("reconnected", Duration::from_secs(60));
+    assert_eq!(refused(), ResumeRefusal::AdoptedElsewhere);
+    assert_eq!(remote_pids(&marker), before);
+
+    updated.close();
+    desktop.shutdown();
 }
 
 /// A server that crashed and never came back would otherwise leave a process and

@@ -1820,6 +1820,27 @@ mod silent_link_loss {
         fn receive(&mut self) -> Value {
             self.frame().unwrap().decode_control().unwrap()
         }
+
+        /// Do what the session does once the pane is on its screen: start to read, which answers
+        /// the broker. Returns when the broker has seen that.
+        fn start_reading(&mut self) {
+            assert_eq!(self.receive(), json!("Ping"));
+            self.send(json!("Pong"));
+            self.send(json!("ListPanes"));
+            assert!(self.receive()["PaneList"].is_object());
+        }
+
+        fn release(mut self) {
+            self.send(json!("Release"));
+            while self.receive() != json!("Released") {}
+        }
+
+        /// Lose the link, and wait until the broker has noticed.
+        fn hang_up(self) {
+            drop(self.socket);
+            // An error if there was something left to read, which the broker treats alike.
+            let _ = self.served.join().unwrap();
+        }
     }
 
     fn refusal(answer: &Value) -> &str {
@@ -1955,6 +1976,99 @@ mod silent_link_loss {
             "AlreadyAttached",
             "a session that comes back took its pane from the one that had adopted it"
         );
+    }
+
+    /// However the adopter comes to let go of the pane, it is not up for grabs: a laptop that has
+    /// woken up asks for it every few seconds.
+    #[test]
+    fn a_session_whose_pane_was_adopted_does_not_get_it_back() {
+        let broker = Broker::holding_one_pane();
+        let (_asleep, _) = broker.resume(Some("laptop"));
+        assert_eq!(
+            broker.session.check_holder(Duration::from_millis(50)),
+            HolderCheck::Free
+        );
+        let (mut adopted, answer) = broker.resume(Some("desktop"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+        adopted.start_reading();
+        let refused = || refusal(&broker.resume(Some("laptop")).1).to_owned();
+        assert_eq!(refused(), "AdoptedElsewhere");
+
+        // The link of the adopter blips.
+        adopted.hang_up();
+        assert_eq!(refused(), "AdoptedElsewhere");
+        let (back, answer) = broker.resume(Some("desktop"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+
+        // It lets go for its own session update, whose replacement has yet to come.
+        back.release();
+        assert_eq!(refused(), "AdoptedElsewhere");
+        let (mut updated, answer) = broker.resume(Some("updated desktop"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+        updated.start_reading();
+        updated.hang_up();
+        assert_eq!(refused(), "AdoptedElsewhere");
+        assert_eq!(
+            refusal(&broker.resume(Some("desktop")).1),
+            "AdoptedElsewhere"
+        );
+        let (_back, answer) = broker.resume(Some("updated desktop"));
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+    }
+
+    /// An adoption can end before the pane has appeared in the other session: its link fails, or
+    /// there is no room for the pane and it is given back. Then nobody else has taken it.
+    #[test]
+    fn an_adoption_that_fails_leaves_the_pane_to_the_session_that_had_it() {
+        for given_back in [false, true] {
+            let broker = Broker::holding_one_pane();
+            let (lost, _) = broker.resume(Some("laptop"));
+            lost.hang_up();
+
+            let (failing, answer) = broker.resume(Some("desktop"));
+            assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+            assert_eq!(
+                refusal(&broker.resume(Some("laptop")).1),
+                "AlreadyAttached",
+                "the outcome of the adoption is not known yet"
+            );
+            if given_back {
+                failing.release();
+            } else {
+                failing.hang_up();
+            }
+
+            let (mut back, answer) = broker.resume(Some("laptop"));
+            assert_eq!(answer, json!({"Resumed": {"dropped": 0}}), "{given_back}");
+            back.start_reading();
+            // From now on it is the adopter that has missed its chance.
+            back.hang_up();
+            assert_eq!(
+                refusal(&broker.resume(Some("desktop")).1),
+                "AdoptedElsewhere"
+            );
+        }
+    }
+
+    /// An older session names no owner and is sent no ping, but it resizes the pane it has adopted.
+    #[test]
+    fn a_pane_adopted_by_an_older_session_is_not_taken_back_either() {
+        let broker = Broker::holding_one_pane();
+        let (lost, _) = broker.resume(Some("laptop"));
+        lost.hang_up();
+
+        let (mut adopted, answer) = broker.resume(None);
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+        adopted.send(json!({"Resize": {
+            "cols": 80, "rows": 24, "width_in_pixels": 0, "height_in_pixels": 0,
+        }}));
+        adopted.hang_up();
+        assert_eq!(
+            refusal(&broker.resume(Some("laptop")).1),
+            "AdoptedElsewhere"
+        );
+        let (_back, answer) = broker.resume(None);
+        assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
     }
 
     /// A session that reconnects while it is being asked has answered.

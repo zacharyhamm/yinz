@@ -64,7 +64,7 @@ struct Outage {
     since: Instant,
     attempts: u32,
     delay: Duration,
-    /// When to try next. `None` leaves it to the user.
+    /// When to try next. `None` leaves it to the user, or is the end of it if no retry is offered.
     retry_at: Option<Instant>,
     /// Why the last try failed, or why there was no point in one.
     error: String,
@@ -329,16 +329,23 @@ impl RemoteReader {
     fn reconnect_failed(&mut self, e: anyhow::Error) {
         // It can fail after it has replaced the socket.
         self.conn.mark_transport_lost();
-        let unknown = e
+        let refusal = e
             .downcast_ref::<ResumeRefusedError>()
-            .is_some_and(|refused| refused.kind == ResumeRefusal::Unknown);
+            .map(|refused| refused.kind);
         let error = format!("{e:#}");
-        if unknown {
-            log::warn!("the remote pane {} is gone: {error}", self.pane());
-            self.outage = None;
-            self.inject_line(31, &error);
-            self.gone = Some(error);
-            return;
+        match refusal {
+            Some(ResumeRefusal::Unknown) => {
+                log::warn!("the remote pane {} is gone: {error}", self.pane());
+                self.outage = None;
+                self.inject_line(31, &error);
+                self.gone = Some(error);
+                return;
+            },
+            Some(ResumeRefusal::AdoptedElsewhere) => {
+                self.lose_to_another_session(error);
+                return;
+            },
+            Some(ResumeRefusal::AlreadyAttached) | None => {},
         }
         let pane = self.pane();
         let Some(outage) = &mut self.outage else {
@@ -352,6 +359,29 @@ impl RemoteReader {
         if outage.retry_at.is_none() {
             log::warn!("no longer reconnecting the remote pane {pane} by itself");
             self.offer_retry();
+        }
+    }
+
+    /// Stop for good, and say why.
+    ///
+    /// The process is running for the other session, so this is no exit: the pane would close
+    /// without a word, or offer to run the command a second time.
+    fn lose_to_another_session(&mut self, error: String) {
+        log::warn!(
+            "the remote pane {} belongs to another session: {error}",
+            self.pane()
+        );
+        self.inject_line(33, &error);
+        let hint = format!(
+            "Close this pane; the process keeps running. If the other session is gone, recover it \
+             with: yinz pty-host adopt --host {} {}",
+            self.conn.host(),
+            self.conn.pane_token()
+        );
+        self.inject_line(33, &hint);
+        self.conn.set_adopted_elsewhere();
+        if let Some(outage) = &mut self.outage {
+            outage.retry_at = None;
         }
     }
 
