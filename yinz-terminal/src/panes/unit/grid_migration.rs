@@ -557,6 +557,30 @@ fn snapshots_keep_where_lines_of_the_alternate_screen_end() {
 }
 
 #[test]
+fn a_cleared_screen_still_grows_without_its_history_after_a_restore() {
+    let history: String = (0..30).map(|n| format!("old{n}\r\n")).collect();
+    let mut original = grid(format!("{history}\x1b[H\x1b[2J$ ").as_bytes());
+    original.force_change_size(1, 20);
+    let snapshot = original.migration_state().unwrap();
+    let mut replacement = grid(b"");
+    replacement
+        .restore_migration_state(snapshot.clone())
+        .unwrap();
+    replacement.force_change_size(5, 20);
+    assert_eq!(replacement.dump_screen(false).trim_end(), "$");
+    assert_eq!(replacement.cursor.y, 0);
+
+    // A snapshot of an older server does not say where the screen began.
+    let mut snapshot = snapshot;
+    let row = snapshot["viewport"][0].as_object_mut().unwrap();
+    assert_eq!(row.remove("begins_screen"), Some(true.into()));
+    replacement.restore_migration_state(snapshot).unwrap();
+    replacement.force_change_size(5, 20);
+    assert_eq!(replacement.viewport.len(), 5);
+    assert_eq!(replacement.cursor.y, 4);
+}
+
+#[test]
 fn colored_scrollback_snapshot_uses_compact_runs() {
     let mut original = grid(b"\x1b[31mcolored");
     let character = original.viewport[0].columns[0].clone();

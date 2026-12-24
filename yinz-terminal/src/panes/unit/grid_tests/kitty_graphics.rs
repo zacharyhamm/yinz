@@ -1572,6 +1572,13 @@ fn kitty_placement_anchor_survives_scroll_buffer_front_eviction() {
         scroll_buffer_size,
         "the scroll buffer must be full for this test to be meaningful"
     );
+    // Text in the last row, so that a shorter viewport has no unused rows to give up.
+    feed_kitty_bytes(
+        &mut grid,
+        &mut vte_parser,
+        &mut interceptor,
+        b"\x1b[10;1Hbottom",
+    );
     feed_kitty_bytes(&mut grid, &mut vte_parser, &mut interceptor, b"\x1b[1;1H");
     feed_kitty_bytes(&mut grid, &mut vte_parser, &mut interceptor, b"MARKER");
     feed_kitty_bytes(&mut grid, &mut vte_parser, &mut interceptor, b"\x1b[1;1H");

@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::rc::Rc;
 use std::str;
@@ -33,6 +34,9 @@ pub struct Row {
     pub(super) write_palette: Option<Rc<crate::agent_theme::SourcePalette>>,
     pub columns: VecDeque<TerminalCharacter>,
     pub is_canonical: bool,
+    /// The program cleared the screen when this was its first row. The rows above it are not part
+    /// of that screen, so a pane that becomes taller does not show them again.
+    pub(super) begins_screen: bool,
     /// Whether a URL goes on here from the row above, where `is_canonical` does not tell. It does
     /// if a full-screen application went from the right edge of that row straight to the start of
     /// this one and printed there, or if the `edge` of that row tells so. It does not if only one
@@ -40,9 +44,9 @@ pub struct Row {
     pub(super) continues_url: Option<bool>,
     /// How wide the row was when a program on the alternate screen last printed it up to the
     /// pane's right edge or made the terminal wrap it. The next row goes on from there only.
-    pub(super) printed_width: Option<u32>,
+    pub(super) printed_width: Option<NonZeroU32>,
     pub(super) edge: RowEdge,
-    /// Like `printed_width`, this is a `u32` because scrolling moves rows.
+    /// Like `printed_width`, this has 32 bits because scrolling moves rows.
     pub(super) width: Option<u32>,
     /// Whether every character in the row occupies exactly one cell. When it does, a cell's
     /// column index *is* its index into `columns`, which lets the width-aware lookups skip their
@@ -97,6 +101,7 @@ impl Row {
             write_palette: None,
             columns: VecDeque::new(),
             is_canonical: false,
+            begins_screen: false,
             continues_url: None,
             printed_width: None,
             edge: RowEdge::Unknown,
@@ -113,6 +118,7 @@ impl Row {
             write_palette: None,
             columns,
             is_canonical: false,
+            begins_screen: false,
             continues_url: None,
             printed_width: None,
             edge: RowEdge::Unknown,
@@ -264,6 +270,26 @@ impl Row {
         }
         width
     }
+    /// Whether the row shows nothing and says nothing about the text, as an erased row does.
+    pub(super) fn is_unused(&self) -> bool {
+        let is_off = |style: Option<AnsiCode>| matches!(style, None | Some(AnsiCode::Reset));
+        is_off(self.bg_color)
+            && self.osc133_markers.is_empty()
+            && self.placeholder_marks.is_empty()
+            && self.columns.iter().all(|cell| {
+                let styles = &cell.styles;
+                cell.is_implicit_blank()
+                    && !cell.has_attached()
+                    && [
+                        styles.background,
+                        styles.reverse,
+                        styles.underline,
+                        styles.strike,
+                    ]
+                    .into_iter()
+                    .all(is_off)
+            })
+    }
     /// How many of the row's cells a pane `columns` wide shows, and how wide they are.
     pub(super) fn cells_within(&self, columns: usize) -> (usize, usize) {
         if let Some(width) = self.width.map(|width| width as usize)
@@ -286,7 +312,7 @@ impl Row {
         let (cells, width) = self.cells_within(columns);
         let hides_cells = cells < self.columns.len();
         self.printed_width.map_or(hides_cells, |printed| {
-            let printed = printed as usize;
+            let printed = printed.get() as usize;
             width > printed || (hides_cells && width < printed)
         })
     }
@@ -825,11 +851,9 @@ impl Row {
         if !current_part.is_empty() {
             parts.push(Row::from_columns(current_part).with_bg_color(self.bg_color))
         };
-        if !parts.is_empty()
-            && self.is_canonical
-            && let Some(part) = parts.get_mut(0)
-        {
-            part.is_canonical = true;
+        if let Some(part) = parts.get_mut(0) {
+            part.is_canonical = self.is_canonical;
+            part.begins_screen = self.begins_screen;
         }
         if parts.is_empty() {
             parts.push(self.clone());

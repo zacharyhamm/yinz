@@ -55,6 +55,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::str;
 
@@ -288,6 +289,8 @@ fn get_top_canonical_row_and_wraps(rows: &mut VecDeque<Row>) -> Vec<Row> {
     }
 }
 
+/// Pulls `count` rows into the viewport, or fewer if the scrollback runs out or, with
+/// `keep_screen`, if the viewport reaches the first row of a screen that the program cleared.
 fn transfer_rows_from_lines_above_to_viewport(
     lines_above: &mut VecDeque<Row>,
     viewport: &mut VecDeque<Row>,
@@ -295,17 +298,25 @@ fn transfer_rows_from_lines_above_to_viewport(
     kitty_grid: &mut KittyGrid,
     count: usize,
     max_viewport_width: usize,
-) -> usize {
+    keep_screen: bool,
+) {
     let mut rows_above = RowsFromLinesAbove::default();
-    let lines_added_to_viewport = rows_above.transfer_to_viewport(
-        lines_above,
-        viewport,
-        kitty_grid,
-        count,
-        max_viewport_width,
-    );
+    let wanted = viewport.len() + count;
+    while viewport.len() < wanted
+        && !(keep_screen && viewport.front().is_some_and(|row| row.begins_screen))
+    {
+        let added = rows_above.transfer_to_viewport(
+            lines_above,
+            viewport,
+            kitty_grid,
+            1,
+            max_viewport_width,
+        );
+        if added < 1 {
+            break;
+        }
+    }
     rows_above.return_to_lines_above(lines_above, sixel_grid, kitty_grid);
-    usize::try_from(lines_added_to_viewport).unwrap_or_default()
 }
 
 /// The display rows of the logical line that is coming down out of `lines_above`, split once.
@@ -1779,17 +1790,10 @@ impl Grid {
         // existing size (eg. when resizing an alternative_grid to the current height/width) and
         // the change_size method is a no-op in that case. Should be fixed by making the
         // change_size method atomic
-        let intermediate_rows = if new_rows == self.height {
-            new_rows + 1
-        } else {
-            new_rows
-        };
-        let intermediate_columns = if new_columns == self.width {
-            new_columns + 1
-        } else {
-            new_columns
-        };
-        self.change_size(intermediate_rows, intermediate_columns);
+        if new_columns == self.width {
+            // Another width is enough to wrap every row again and to fit them to the height.
+            self.change_size(new_rows, new_columns + 1);
+        }
         self.change_size(new_rows, new_columns);
     }
     /// Empty image grids with this grid's cells, for another screen or a fresh start.
@@ -1826,6 +1830,38 @@ impl Grid {
         self.kitty.grid.character_cell_size_possibly_changed();
         self.kitty_invalidate_anchors();
     }
+    /// How many rows at the bottom of the viewport show nothing: below the cursor, without text,
+    /// a background, a shell marker or an image. A clear leaves the whole screen below the prompt
+    /// like that.
+    fn unused_rows_at_bottom(&self) -> usize {
+        if !self.lines_below.is_empty() {
+            // The viewport is scrolled back, so its bottom is not the end of the output.
+            return 0;
+        }
+        let below_images = self.character_cell_size.borrow().map_or(0, |cell| {
+            let sixel_images = self.sixel_grid.image_coordinates().map(|(_, rect)| rect);
+            let kitty_images = self.kitty.grid.placements().iter();
+            sixel_images
+                .chain(kitty_images.map(|placement| &placement.display_rect))
+                .map(|rect| rect.y + rect.height as isize)
+                .filter_map(|bottom| usize::try_from(bottom).ok())
+                .map(|bottom| bottom.div_ceil(cell.height.max(1)))
+                .max()
+                .map_or(0, |row| row.saturating_sub(self.lines_above.len()))
+        });
+        let first_unused = below_images.max(self.cursor.y + 1);
+        self.viewport
+            .range(first_unused.min(self.viewport.len())..)
+            .rev()
+            .take_while(|row| row.is_canonical && row.is_unused())
+            .count()
+    }
+    /// Takes the size `new_rows` by `new_columns`, wrapping the text again if the width changes.
+    ///
+    /// A shorter pane first loses the unused rows at its bottom, and only the rest of the
+    /// difference moves from the top to the scrollback. A taller pane grows below unused rows. If
+    /// there are none it pulls rows back from the scrollback, but not from above a screen that
+    /// the program cleared.
     pub fn change_size(&mut self, new_rows: usize, new_columns: usize) {
         // Do nothing if this pane hasn't been given a proper size yet
         if new_columns == 0 || new_rows == 0 {
@@ -1848,6 +1884,7 @@ impl Grid {
         // resize. Derive them now, from the pixels, starts and cell height the rewrap is about to
         // change.
         self.kitty_ensure_anchors();
+        let unused_rows = self.unused_rows_at_bottom();
         let cursors = if new_columns != self.width {
             self.horizontal_tabstops = create_horizontal_tabstops(new_columns);
             // Erasing scrollback can leave the viewport starting in a wrapped line. Its
@@ -1993,23 +2030,42 @@ impl Grid {
             let current_viewport_row_count = self.viewport.len();
             match current_viewport_row_count.cmp(&new_rows) {
                 Ordering::Less => {
-                    let row_count_to_transfer = new_rows - current_viewport_row_count;
-                    transfer_rows_from_lines_above_to_viewport(
-                        &mut self.lines_above,
-                        &mut self.viewport,
-                        &mut self.sixel_grid,
-                        &mut self.kitty.grid,
-                        row_count_to_transfer,
-                        new_columns,
-                    );
+                    let at_bottom = self.lines_below.is_empty();
+                    if unused_rows == 0 {
+                        transfer_rows_from_lines_above_to_viewport(
+                            &mut self.lines_above,
+                            &mut self.viewport,
+                            &mut self.sixel_grid,
+                            &mut self.kitty.grid,
+                            new_rows - current_viewport_row_count,
+                            new_columns,
+                            at_bottom,
+                        );
+                    }
                     let rows_pulled = self.viewport.len() - current_viewport_row_count;
+                    if at_bottom && !self.lines_above.is_empty() {
+                        // Scrolling needs a full viewport.
+                        while self.viewport.len() < new_rows {
+                            self.viewport.push_back(
+                                Row::new()
+                                    .canonical()
+                                    .with_agent_theme(Some(self.agent_theme.active.clone())),
+                            );
+                        }
+                    }
                     new_cursor_y += rows_pulled;
                     if let Some(saved_cursor_y_coordinates) = saved_cursor_y_coordinates.as_mut() {
                         *saved_cursor_y_coordinates += rows_pulled;
                     };
                 },
                 Ordering::Greater => {
-                    let row_count_to_transfer = current_viewport_row_count - new_rows;
+                    let surplus = current_viewport_row_count - new_rows;
+                    let rows_below_cursor =
+                        current_viewport_row_count.saturating_sub(new_cursor_y + 1);
+                    let removed_rows = surplus.min(unused_rows).min(rows_below_cursor);
+                    self.viewport
+                        .truncate(current_viewport_row_count - removed_rows);
+                    let row_count_to_transfer = surplus - removed_rows;
                     if row_count_to_transfer > new_cursor_y {
                         new_cursor_y = 0;
                     } else {
@@ -2033,13 +2089,16 @@ impl Grid {
                 },
                 Ordering::Equal => {},
             }
-            self.cursor.y = new_cursor_y;
+            // The row of a cursor can be gone: removed as unused below the text, or pushed off
+            // the top by text below the cursor.
+            let last_row = new_rows - 1;
+            self.cursor.y = new_cursor_y.min(last_row);
             self.cursor.x = new_cursor_x;
             if let Some(saved_cursor_position) = self.saved_cursor_position.as_mut() {
                 match (saved_cursor_x_coordinates, saved_cursor_y_coordinates) {
                     (Some(saved_cursor_x_coordinates), Some(saved_cursor_y_coordinates)) => {
                         saved_cursor_position.x = saved_cursor_x_coordinates;
-                        saved_cursor_position.y = saved_cursor_y_coordinates;
+                        saved_cursor_position.y = saved_cursor_y_coordinates.min(last_row);
                     },
                     _ => log::error!(
                         "invalid state - cannot set saved cursor to {:?} {:?}",
@@ -2777,6 +2836,12 @@ impl Grid {
         }
         self.output_buffer.update_all_lines();
     }
+    /// The program cleared the whole screen.
+    fn note_screen_begins(&mut self) {
+        if let Some(row) = self.viewport.front_mut() {
+            row.begins_screen = true;
+        }
+    }
     fn scroll_region_content_down(&mut self, at: usize, region_bottom: usize, new_row: Row) {
         // Wrapped matches can change on either side of the moved rows, in both the old
         // and new logical lines. Ordinary scrolling still invalidates only its range.
@@ -3315,7 +3380,10 @@ impl Grid {
         if let Some(row) = self.viewport.get_mut(self.cursor.y) {
             row.edge = edge;
             // The primary screen wraps its rows again when the width changes.
-            row.printed_width = u32::try_from(self.cursor.x).ok().filter(|_| is_alternate);
+            row.printed_width = u32::try_from(self.cursor.x)
+                .ok()
+                .filter(|_| is_alternate)
+                .and_then(NonZeroU32::new);
         }
     }
     /// A zero-width code point belongs to the cell before it rather than to a cell of its own.
@@ -3501,6 +3569,9 @@ impl Grid {
                 }
             }
             self.break_line_wraps_after(self.cursor.y + 1, self.viewport.len().saturating_sub(1));
+            if (self.cursor.x, self.cursor.y) == (0, 0) {
+                self.note_screen_begins();
+            }
             self.output_buffer
                 .update_lines(self.cursor.y, self.viewport.len() - 1);
         }
@@ -4103,6 +4174,7 @@ impl Grid {
         self.reset_terminal_state();
         self.viewport
             .resize_with(self.height, || Row::new().canonical());
+        self.note_screen_begins();
         let screen_row_count = screen_rows.len();
         transfer_rows_from_viewport_to_lines_above(
             &mut screen_rows,

@@ -328,6 +328,7 @@ impl Grid {
                 self.note_screen_replaced();
                 self.set_scroll_region_to_viewport_size();
                 self.fill_viewport(char_to_replace);
+                self.note_screen_begins();
                 if let Some(images_to_reap) = self.sixel_grid.clear() {
                     self.sixel_grid.reap_images(images_to_reap);
                 }

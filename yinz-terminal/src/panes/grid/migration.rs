@@ -4,6 +4,7 @@ use crate::agent_theme::SourcePalette;
 use crate::panes::terminal_character::LinkAnchor;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use yinz_types::agent::theme::AgentThemeSnapshot;
 
 const FORMAT: u32 = yinz_types::data::WARP_TERMINAL_STATE_VERSION;
@@ -174,6 +175,8 @@ struct RowState {
     columns: Vec<CharacterRun>,
     canonical: bool,
     // Older servers ignore these and send rows without them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    begins_screen: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continues_url: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,8 +227,9 @@ impl RowState {
         Self {
             columns: character_runs(&row.columns),
             canonical: row.is_canonical,
+            begins_screen: row.begins_screen,
             continues_url: row.continues_url,
-            printed_width: row.printed_width,
+            printed_width: row.printed_width.map(NonZeroU32::get),
             goes_on: row.edge == row::RowEdge::GoesOn,
             bg_color: row.bg_color,
             markers: row.osc133_markers.clone(),
@@ -265,8 +269,9 @@ impl RowState {
         let mut row = Row::new();
         row.columns = columns;
         row.is_canonical = self.canonical;
+        row.begins_screen = self.begins_screen;
         row.continues_url = self.continues_url;
-        row.printed_width = self.printed_width;
+        row.printed_width = self.printed_width.and_then(NonZeroU32::new);
         if self.goes_on {
             row.edge = row::RowEdge::GoesOn;
         }

@@ -1,0 +1,313 @@
+//! Resizing a pane whose screen has unused rows below the text, as every clear leaves it.
+//!
+//! Most of these resize with `force_change_size`, as a pane does.
+use super::*;
+
+/// What `clear` and Ctrl-L print. The first keeps the scrollback.
+const CLEARS: [&str; 3] = ["\x1b[H\x1b[2J", "\x1b[H\x1b[2J\x1b[3J", "\x1b[H\x1b[J"];
+const HISTORY_LINES: usize = 30;
+
+/// Lines that leave the text of the screen wrapped or not at 40 columns.
+fn session(clear: &str, output: &str) -> String {
+    let history: String = (0..HISTORY_LINES).map(|n| format!("old{n}\r\n")).collect();
+    format!("{history}{clear}$ ls\r\n{output}\r\n$ ")
+}
+
+/// The rows of the viewport down to the cursor, and what is below them.
+fn screen(grid: &Grid) -> (Vec<String>, Vec<String>) {
+    let mut rows = viewport_texts(grid);
+    let below = rows.split_off((grid.cursor.y + 1).min(rows.len()));
+    (rows, below)
+}
+
+fn assert_nothing_below_the_prompt(grid: &Grid, context: &str) {
+    let below = screen(grid).1;
+    assert!(below.iter().all(String::is_empty), "{context}: {below:?}");
+}
+
+#[test]
+fn a_shorter_pane_loses_the_unused_rows_below_the_prompt_first() {
+    for clear in CLEARS {
+        let content = session(clear, "file1 file2");
+        let mut grid = create_grid_with_size_and_raw(10, 40, content.as_bytes());
+        let history = scrollback_texts(&grid);
+        for rows in [9, 5, 3] {
+            grid.force_change_size(rows, 40);
+            let context = format!("{clear:?} at {rows} rows");
+            assert_eq!(
+                screen(&grid).0,
+                ["$ ls", "file1 file2", "$"],
+                "{context}: the text stays on screen"
+            );
+            assert_eq!((grid.cursor.y, grid.cursor.x), (2, 2), "{context}");
+            assert_eq!(viewport_texts(&grid).len(), rows, "{context}");
+            assert_nothing_below_the_prompt(&grid, &context);
+            assert_eq!(scrollback_texts(&grid), history, "{context}: scrollback");
+        }
+    }
+}
+
+#[test]
+fn only_the_text_that_does_not_fit_scrolls_off_a_shorter_pane() {
+    let content = format!(
+        "\x1b[H\x1b[2J\x1b[3J{}$ ",
+        (0..6).map(|n| format!("line{n}\r\n")).collect::<String>()
+    );
+    let mut grid = create_grid_with_size_and_raw(10, 40, content.as_bytes());
+    grid.force_change_size(4, 40);
+    assert_eq!(scrollback_texts(&grid), ["line0", "line1", "line2"]);
+    assert_eq!(viewport_texts(&grid), ["line3", "line4", "line5", "$"]);
+    assert_eq!((grid.cursor.y, grid.cursor.x), (3, 2));
+}
+
+#[test]
+fn collapsing_and_expanding_a_cleared_pane_restores_its_screen() {
+    // The second output wraps where a forced resize makes the pane one column wider in between.
+    for output in ["file1 file2".to_owned(), "x".repeat(41), "x".repeat(200)] {
+        for clear in CLEARS {
+            let content = session(clear, &output);
+            let mut grid = create_grid_with_size_and_raw(20, 40, content.as_bytes());
+            let shown = screen(&grid).0;
+            let cursor = (grid.cursor.y, grid.cursor.x);
+            for (rows, columns) in [(1, 40), (9, 40), (2, 40), (1, 23), (20, 40), (7, 90)] {
+                let context = format!("{clear:?}, {} columns, by {rows}x{columns}", output.len());
+                grid.force_change_size(rows, columns);
+                assert_nothing_below_the_prompt(&grid, &context);
+                grid.force_change_size(20, 40);
+                assert_eq!(screen(&grid).0, shown, "{context}");
+                assert_nothing_below_the_prompt(&grid, &context);
+                assert_eq!((grid.cursor.y, grid.cursor.x), cursor, "{context}");
+            }
+        }
+    }
+}
+
+/// bash and zsh redraw their prompt in the cursor's row after every resize.
+#[test]
+fn a_shell_that_redraws_its_prompt_shows_one_prompt_after_a_resize() {
+    for clear in CLEARS {
+        let content = session(clear, "one\r\ntwo");
+        let mut grid = create_grid_with_size_and_raw(20, 80, content.as_bytes());
+        for rows in [9, 20, 1, 20, 2, 30, 20] {
+            grid.force_change_size(rows, 80);
+            feed_bytes(&mut grid, b"\r\x1b[K\r$ ");
+        }
+        assert_eq!(screen(&grid).0, ["$ ls", "one", "two", "$"], "{clear:?}");
+        assert_nothing_below_the_prompt(&grid, "after the resizes");
+    }
+}
+
+#[test]
+fn output_that_scrolled_a_collapsed_pane_comes_back_when_it_expands() {
+    let content = session(CLEARS[0], "file1 file2");
+    let mut grid = create_grid_with_size_and_raw(10, 40, content.as_bytes());
+    grid.force_change_size(2, 40);
+    feed_bytes(&mut grid, b"seq\r\n1\r\n2\r\n$ ");
+    grid.force_change_size(10, 40);
+    assert_eq!(
+        screen(&grid).0,
+        ["$ ls", "file1 file2", "$ seq", "1", "2", "$"]
+    );
+    assert_nothing_below_the_prompt(&grid, "expanded");
+    assert_eq!(viewport_texts(&grid).len(), 10);
+    // The lines of the scrollback are still there to scroll to.
+    grid.scroll_up_one_line();
+    assert_ne!(viewport_texts(&grid)[0], "$ ls");
+}
+
+#[test]
+fn a_taller_pane_pulls_back_the_scrollback_unless_the_screen_was_cleared() {
+    let history: String = (0..HISTORY_LINES).map(|n| format!("old{n}\r\n")).collect();
+    let mut grid = create_grid_with_size_and_raw(5, 40, format!("{history}$ ").as_bytes());
+    grid.force_change_size(8, 40);
+    assert_eq!(
+        viewport_texts(&grid),
+        ["old23", "old24", "old25", "old26", "old27", "old28", "old29", "$"]
+    );
+    assert_eq!((grid.cursor.y, grid.cursor.x), (7, 2));
+
+    // A cleared screen that is full grows below its last row.
+    let mut grid = create_grid_with_size_and_raw(3, 40, session(CLEARS[0], "a").as_bytes());
+    grid.force_change_size(5, 40);
+    assert_eq!(viewport_texts(&grid), ["$ ls", "a", "$", "", ""]);
+    assert_eq!((grid.cursor.y, grid.cursor.x), (2, 2));
+}
+
+#[test]
+fn resizing_to_the_same_size_does_not_move_the_screen() {
+    // Rows below the prompt that a list of completions used, in a pane full of history.
+    let history: String = (0..HISTORY_LINES).map(|n| format!("old{n}\r\n")).collect();
+    let content = format!(
+        "{history}{}\r\n$ \r\na\r\nb\x1b[2A\r$ \x1b[J",
+        "x".repeat(41)
+    );
+    let mut grid = create_grid_with_size_and_raw(8, 40, content.as_bytes());
+    let before = (viewport_texts(&grid), scrollback_texts(&grid));
+    let cursor = (grid.cursor.y, grid.cursor.x);
+    for round in 0..5 {
+        grid.force_change_size(8, 40);
+        feed_bytes(&mut grid, b"\x1b[?1049hfull screen\x1b[?1049l");
+        let after = (viewport_texts(&grid), scrollback_texts(&grid));
+        assert_eq!(after, before, "round {round}");
+        assert_eq!((grid.cursor.y, grid.cursor.x), cursor, "round {round}");
+    }
+}
+
+#[test]
+fn a_shorter_pane_keeps_rows_that_show_something() {
+    for (what, below) in [
+        ("a background", "\x1b[8;1H\x1b[44m\x1b[K\x1b[0m"),
+        ("underlined blanks", "\x1b[8;1H\x1b[4m   \x1b[0m"),
+        ("text", "\x1b[8;1Hstatus"),
+        ("a command marker", "\x1b[8;1H\x1b]133;D\x07"),
+    ] {
+        let content = format!("\x1b[H\x1b[2J\x1b[3Ja\r\nb\r\nc\r\nd{below}\x1b[4;2H");
+        let mut grid = create_grid_with_size_and_raw(10, 40, content.as_bytes());
+        // Two unused rows below it can go. The third row has to come from the top.
+        grid.change_size(7, 40);
+        assert_eq!(scrollback_texts(&grid), ["a"], "{what}");
+        assert_eq!(viewport_texts(&grid)[..3], ["b", "c", "d"], "{what}");
+        assert_eq!((grid.cursor.y, grid.cursor.x), (2, 1), "{what}");
+    }
+}
+
+#[test]
+fn a_shorter_pane_keeps_the_rows_under_an_image() {
+    let (mut grid, _store) = new_kitty_grid(10, 40);
+    let mut parser = vte::Parser::new();
+    let mut interceptor = KittyApcInterceptor::new();
+    let mut feed = |grid: &mut Grid, bytes: &[u8]| {
+        feed_kitty_bytes(grid, &mut parser, &mut interceptor, bytes);
+    };
+    feed(&mut grid, b"\x1b[H\x1b[2J\x1b[3Ja\r\nb\r\nc");
+    // Three rows high without moving the cursor: it covers rows 2 to 4, two of them blank.
+    feed(
+        &mut grid,
+        &kitty_apc("a=T,f=24,s=20,v=60,i=1,C=1", &rgb_raster(20, 60)),
+    );
+    let image_row = kitty_image_absolute_cell_row(&mut grid);
+    grid.force_change_size(5, 40);
+    assert_eq!(scrollback_texts(&grid), Vec::<String>::new());
+    assert_eq!(kitty_image_absolute_cell_row(&mut grid), image_row);
+
+    grid.force_change_size(4, 40);
+    assert_eq!(scrollback_texts(&grid), ["a"]);
+    assert_eq!(viewport_texts(&grid), ["b", "c", "", ""]);
+    assert_eq!(kitty_image_absolute_cell_row(&mut grid), image_row);
+}
+
+#[test]
+fn a_saved_cursor_on_a_removed_row_moves_to_the_last_row() {
+    // Something saved the cursor at the bottom of the screen before it was cleared.
+    let content = "\x1b[10;5H\x1b7\x1b[H\x1b[2J\x1b[3J$ ls\r\nfile\r\n$ ";
+    let mut grid = create_grid_with_size_and_raw(10, 40, content.as_bytes());
+    grid.force_change_size(5, 40);
+    assert_eq!(screen(&grid).0, ["$ ls", "file", "$"]);
+    let saved = grid.saved_cursor_position.as_ref().unwrap();
+    assert_eq!((saved.y, saved.x), (4, 4));
+    feed_bytes(&mut grid, b"\x1b8!");
+    assert_eq!(viewport_texts(&grid), ["$ ls", "file", "$", "", "    !"]);
+}
+
+#[test]
+fn resizing_a_pane_that_is_scrolled_back_drops_no_rows() {
+    // The viewport ends with blank output here, not with the end of the screen.
+    let blank: String = "\r\n".repeat(8);
+    let lines: String = (0..4).map(|n| format!("line{n}\r\n")).collect();
+    let content = format!("{lines}{blank}{lines}$ ");
+    let mut grid = create_grid_with_size_and_raw(8, 40, content.as_bytes());
+    feed_bytes(&mut grid, b"\x1b[1;1H");
+    grid.move_viewport_up(8);
+    let rows = |grid: &Grid| grid.dump_screen(true).lines().count();
+    let before = rows(&grid);
+    grid.change_size(4, 40);
+    assert_eq!(rows(&grid), before);
+}
+
+#[test]
+fn a_respawned_command_keeps_its_own_screen_when_the_pane_collapses() {
+    let content = session("", "file");
+    let mut grid = create_grid_with_size_and_raw(10, 40, content.as_bytes());
+    grid.reset_terminal_state_preserving_scrollback();
+    feed_bytes(&mut grid, b"one\r\ntwo\r\n$ ");
+    for rows in [4, 1, 10] {
+        grid.force_change_size(rows, 40);
+    }
+    assert_eq!(screen(&grid).0, ["one", "two", "$"]);
+    assert_nothing_below_the_prompt(&grid, "expanded");
+}
+
+/// Everything the grid holds, from the oldest line on, and the part before the cursor.
+fn text_and_text_before_cursor(grid: &Grid) -> (String, String) {
+    let cells = |rows: &mut dyn Iterator<Item = &Row>| -> String {
+        rows.flat_map(|row| row.columns.iter().map(|cell| cell.character))
+            .filter(|character| *character != ' ')
+            .collect()
+    };
+    let rows = || grid.lines_above.iter().chain(&grid.viewport);
+    let above = grid.lines_above.len() + grid.cursor.y;
+    let mut before = cells(&mut rows().take(above));
+    if let Some(row) = grid.viewport.get(grid.cursor.y) {
+        let end = row
+            .absolute_character_index(grid.cursor.x)
+            .min(row.columns.len());
+        before.extend(
+            row.columns
+                .range(..end)
+                .map(|cell| cell.character)
+                .filter(|character| *character != ' '),
+        );
+    }
+    (cells(&mut rows().chain(&grid.lines_below)), before)
+}
+
+#[hegel::test]
+fn no_resize_loses_text_or_moves_the_cursor_before_it(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let mut grid = create_grid_with_size_and_raw(6, 12, b"");
+    let mut cursor_follows_text = true;
+    for _ in 0..tc.draw(gs::integers::<usize>().min_value(1).max_value(12)) {
+        let output = tc.draw(gs::sampled_from(vec![
+            "ab\r\n",
+            "\r\n",
+            "\r\n\r\n\r\n",
+            "abcdefghijklmnopqrstuvwxyzabcdefghijklm\r\n",
+            "$ ",
+            "\x1b[H\x1b[2J",
+            "\x1b[H\x1b[J",
+            "\x1b[3J",
+            "\x1b[2A",
+            "\x1b[J",
+            "\x1b[H",
+            "\x1b7",
+            "\x1b8x",
+            "\x1b[5;3H",
+        ]));
+        feed_bytes(&mut grid, output.as_bytes());
+        let rows = tc.draw(gs::integers::<usize>().min_value(1).max_value(9));
+        let columns = tc.draw(gs::sampled_from(vec![12, 12, 5, 20]));
+        let expected = text_and_text_before_cursor(&grid);
+        let before = format!("{grid:?}");
+        grid.force_change_size(rows, columns);
+        let context = format!("{output:?} then {rows}x{columns}\n{before}\n{grid:?}");
+        let (text, before_cursor) = text_and_text_before_cursor(&grid);
+        assert_eq!(text, expected.0, "{context}");
+        // Text after the cursor that no longer fits can push the cursor's own row off the screen.
+        cursor_follows_text &= expected.0 == expected.1;
+        if cursor_follows_text {
+            assert_eq!(before_cursor, expected.1, "{context}");
+        }
+        assert!(
+            grid.cursor.y < rows && grid.cursor.x <= columns,
+            "{context}"
+        );
+        assert!(grid.viewport.len() <= rows, "{context}");
+        assert!(
+            grid.lines_above.is_empty() || grid.viewport.len() == rows,
+            "{context}"
+        );
+        if let Some(saved) = &grid.saved_cursor_position {
+            assert!(saved.y < rows, "{context}");
+        }
+    }
+}
