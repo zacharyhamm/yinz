@@ -129,3 +129,24 @@ fn shortcut_accepts_four_keys_but_not_five() {
         Some(vec![key('a'), key('b'), key('c'), key('d')])
     );
 }
+
+/// A palette holds Locked mode, so opening one is not a way out of it.
+#[test]
+fn opening_a_palette_does_not_leave_locked_mode() {
+    use InputMode::{Locked, Normal};
+    let escapes =
+        |actions: &[Action]| can_leave_locked([(Locked, &key('a'), actions)], Locked, true, None);
+    for open in [
+        Action::ToggleCommandPalette,
+        Action::OpenAgents,
+        Action::OpenSessions,
+    ] {
+        assert!(!escapes(std::slice::from_ref(&open)), "{open:?}");
+        assert!(!escapes(&[open.clone(), switch(Normal)]), "{open:?}");
+        assert!(escapes(&[switch(Normal), open.clone()]), "{open:?}");
+        assert!(
+            !escapes(&[switch(Normal), open.clone(), switch(Locked)]),
+            "{open:?}"
+        );
+    }
+}

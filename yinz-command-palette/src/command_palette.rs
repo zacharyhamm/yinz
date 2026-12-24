@@ -183,7 +183,8 @@ pub struct PluginSection {
 
 #[derive(Default)]
 pub struct CommandPalette {
-    /// The view on screen. Views it was pushed over wait in `frames`, innermost last.
+    /// The view on screen. Views it was pushed over wait in `frames`, innermost last. A view
+    /// other than the root with no frames is a first page: going back from it closes the palette.
     frame: PaletteFrame,
     frames: Vec<PaletteFrame>,
     current_project: Option<String>,
@@ -747,7 +748,14 @@ impl CommandPalette {
         self.frame.view == 0 && self.frame.picker.is_none() && self.frame.form().is_none()
     }
 
-    fn is_compact(&self) -> bool {
+    /// The palette opened at this view, so no earlier view lies under it.
+    fn is_first_page(&self) -> bool {
+        self.frame.view != 0 && self.frames.is_empty()
+    }
+
+    /// The root as it opens. Its entries wait for a search or for the arrow keys, and Enter
+    /// chooses nothing.
+    fn is_unsearched_root(&self) -> bool {
         self.is_root()
             && self.query().is_empty()
             && !self.frame.browsing
@@ -755,6 +763,11 @@ impl CommandPalette {
             && self.frame.description.is_empty()
             && self.frame.text().is_none()
             && self.frame.agent().is_none()
+    }
+
+    /// Only the input line shows. A message needs the footer, and so the full layout.
+    fn is_compact(&self) -> bool {
+        self.is_unsearched_root() && self.frame.error.is_none()
     }
 
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
@@ -952,6 +965,18 @@ impl CommandPalette {
         self.frames.push(previous);
     }
 
+    /// Show a view with nothing under it. Text typed into the view it replaces stays, and
+    /// searches the new one.
+    pub fn open_first_page(&mut self, id: u64, title: String) {
+        self.frames.clear();
+        self.frame = PaletteFrame {
+            view: id,
+            title: Some(title),
+            input: std::mem::take(&mut self.frame.input),
+            ..PaletteFrame::default()
+        };
+    }
+
     pub fn open_text(&mut self, text: String) {
         self.frame.mode = match std::mem::take(&mut self.frame.mode) {
             // A refreshed document keeps the reader's place.
@@ -962,9 +987,8 @@ impl CommandPalette {
 
     pub fn reset_to_root(&mut self) {
         while self.frame.view != 0 {
-            self.frame.busy = false;
-            self.frame.pending = false;
-            self.back();
+            // A first page has no root under it, so it gives way to a fresh one.
+            self.frame = self.frames.pop().unwrap_or_default();
         }
         self.frame.busy = false;
         self.frame.pending = false;
@@ -1454,7 +1478,13 @@ impl CommandPalette {
         if self.theme_picker() && self.frame.form().is_some() {
             return Outcome::Cancel;
         }
-        if self.frame.busy || (self.frame.pending && !self.is_root()) {
+        if self.frame.busy {
+            return Outcome::Cancel;
+        }
+        if self.is_first_page() {
+            return Outcome::Dismiss;
+        }
+        if self.frame.pending && !self.is_root() {
             return Outcome::Cancel;
         }
         let PaletteFrame { mode, input, .. } = &mut self.frame;
@@ -1818,7 +1848,7 @@ impl CommandPalette {
     }
 
     fn list_key(&mut self, key: KeyWithModifier) -> Outcome {
-        if self.is_compact() {
+        if self.is_unsearched_root() {
             match key.bare_key {
                 BareKey::Enter => return Outcome::None,
                 BareKey::PageUp | BareKey::PageDown | BareKey::Up | BareKey::Down
@@ -2751,6 +2781,9 @@ impl CommandPalette {
                     form.selected = index;
                 }
             } else if let Some(row) = layout.result_rows.get(y - layout.options_y) {
+                if self.is_unsearched_root() && row.selectable() {
+                    self.frame.browsing = true;
+                }
                 self.select_row(row);
                 if self.frame.metadata.is_some()
                     && let ResultRow::Entry(index, _) = row
@@ -2868,6 +2901,11 @@ impl CommandPalette {
         } else {
             "↑↓/Ctrl+n/p Select  Enter Choose  Esc Close"
         };
+        let help = if self.is_first_page() {
+            help.replace("Esc Back", "Esc Close")
+        } else {
+            help.to_owned()
+        };
         let help = if layout.description_total > layout.description_lines.len() {
             format!(
                 "Alt+PgUp/Dn Desc {}–{}/{} · {help}",
@@ -2876,7 +2914,7 @@ impl CommandPalette {
                 layout.description_total
             )
         } else {
-            help.into()
+            help
         };
         let help = if let Some((above, below)) = layout.result_overflow {
             format!("↑ {above} above · ↓ {below} below · {help}")
@@ -2947,8 +2985,10 @@ impl CommandPalette {
     /// One row of the result list at terminal row `y`.
     fn list_row(&self, layout: &CommandPaletteLayout, y: usize, width: usize) -> RowContent {
         let row = layout.result_rows.get(y - layout.options_y);
-        let is_selected =
-            row.is_some_and(|row| self.row_selected(row)) && !self.awaiting_source_selection();
+        let is_selected = row.is_some_and(|row| self.row_selected(row))
+            && !self.awaiting_source_selection()
+            // Enter chooses nothing here.
+            && !self.is_unsearched_root();
         let mut content = RowContent {
             style: if is_selected {
                 RowStyle::Selected

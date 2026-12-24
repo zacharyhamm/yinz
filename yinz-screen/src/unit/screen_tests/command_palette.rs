@@ -10325,12 +10325,12 @@ impl SourceView {
         Self::open_with(screen, vec![], String::new())
     }
 
-    fn root(mut screen: Screen) -> Self {
-        use yinz_types::command_palette::Command;
+    /// No palette is open and no provider is registered.
+    fn closed(mut screen: Screen) -> Self {
         let to_server = screen_wired_to_server(&mut screen);
         let (sender, requests) = channels::unbounded();
         screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
-        let mut view = Self {
+        Self {
             screen,
             to_server,
             requests,
@@ -10342,16 +10342,35 @@ impl SourceView {
                 revision: 0,
             },
             next_handle: 0,
-        };
-        view.command(Command::Register {
-            id: "sessions".into(),
-            title: "Sessions".into(),
-            registration: "1".into(),
-            static_actions: true,
-        });
+        }
+    }
+
+    fn root(screen: Screen) -> Self {
+        let mut view = Self::closed(screen);
+        view.register("sessions", "1");
         view.screen.toggle_command_palette(CLIENT);
         view.discovered();
         view
+    }
+
+    fn register(&mut self, id: &str, registration: &str) {
+        self.command(yinz_types::command_palette::Command::Register {
+            id: id.into(),
+            title: if id == "sessions" {
+                "Sessions"
+            } else {
+                "Other"
+            }
+            .into(),
+            registration: registration.into(),
+            static_actions: true,
+        });
+    }
+
+    fn unregister(&mut self, registration: &str) {
+        self.command(yinz_types::command_palette::Command::Unregister {
+            registration: registration.into(),
+        });
     }
 
     fn open_with(
@@ -10934,4 +10953,590 @@ fn plugin_palette_status_row_replacement_ignores_a_watchers_paint() {
     assert_eq!(view.enter(), None);
     view.paint();
     assert_eq!(view.enter(), Some(format!("first#{latest}")));
+}
+
+const LIST_TITLE: &str = "Switch session";
+const NOT_STARTED: &str = "The session plugin has not started. Is session-palette in load_plugins?";
+const REMOVED: &str = "Palette provider was removed or reloaded";
+
+/// The session plugin's part of `open_sessions`.
+impl SourceView {
+    /// A closed palette, with the session plugin and another provider registered.
+    fn with_two_providers() -> Self {
+        let mut view = Self::closed(screen());
+        view.register("sessions", "1");
+        view.register("other", "2");
+        view
+    }
+
+    fn open_sessions(&mut self) {
+        assert!(self.screen.open_sessions(CLIENT));
+    }
+
+    /// The handle and scope of the action that just ran.
+    fn executed(&mut self) -> (String, yinz_types::command_palette::Scope) {
+        use yinz_types::command_palette::Message;
+        self.messages()
+            .into_iter()
+            .find_map(|message| match message {
+                Message::Execute { handle, scope, .. } => Some((handle, scope)),
+                _ => None,
+            })
+            .expect("an execution")
+    }
+
+    /// Answer the opening's discovery. Returns the scope of the execution that follows.
+    fn answer_discovery(&mut self) -> yinz_types::command_palette::Scope {
+        let number = self.reply(&["new-session", "switch-session"]);
+        let (handle, scope) = self.executed();
+        assert_eq!(handle, format!("switch-session#{number}"));
+        scope
+    }
+
+    fn show_list(
+        &mut self,
+        scope: yinz_types::command_palette::Scope,
+        actions: Vec<yinz_types::command_palette::Action>,
+    ) {
+        use yinz_types::command_palette::{Command, Reply, View};
+        self.command(Command::Reply {
+            scope,
+            result: Ok(Reply::View {
+                view: View::Actions {
+                    title: LIST_TITLE.into(),
+                    description: String::new(),
+                    initial_query: String::new(),
+                    source: Some("source".into()),
+                    columns: vec![],
+                    actions,
+                },
+            }),
+        });
+    }
+
+    /// Play the whole opening, from the discovery that was just sent to the list's rows.
+    fn answer_launch(&mut self, rows: &[&str]) {
+        self.discovered();
+        let scope = self.answer_discovery();
+        self.show_list(scope, vec![]);
+        self.discovered();
+        self.reply(rows);
+    }
+
+    fn launch_timeout(&self) -> yinz_bus::command_palette::Instruction {
+        self.screen.palette.command_palettes[&CLIENT].launch_timeout(CLIENT)
+    }
+
+    fn is_open(&self) -> bool {
+        self.screen.palette.command_palette_is_open(CLIENT)
+    }
+
+    #[track_caller]
+    fn assert_loading(&mut self) {
+        let frame = self.paint();
+        assert!(
+            frame.contains(LIST_TITLE) && frame.contains("Loading…") && frame.contains("Esc Close"),
+            "{frame}"
+        );
+        assert!(!frame.contains("New pane"), "{frame}");
+    }
+
+    #[track_caller]
+    fn assert_list(&mut self, row: &str) {
+        let frame = self.paint();
+        assert!(
+            frame.contains(LIST_TITLE)
+                && frame.contains(&format!("› {row}"))
+                && frame.contains("Esc Close"),
+            "{frame}"
+        );
+        assert!(!frame.contains("New pane"), "{frame}");
+    }
+
+    #[track_caller]
+    fn assert_reason(&mut self, reason: &str) {
+        let frame = self.paint();
+        assert!(
+            frame.contains(LIST_TITLE) && frame.contains(reason) && frame.contains("Esc Close"),
+            "{frame}"
+        );
+        assert!(!frame.contains("Loading…"), "{frame}");
+    }
+
+    /// One Escape closes the palette and gives the keyboard back.
+    #[track_caller]
+    fn assert_escape_closes(&mut self) {
+        while self.to_server.try_recv().is_ok() {}
+        self.key(BareKey::Esc);
+        assert!(!self.is_open());
+        assert!(self.to_server.try_iter().any(|(instruction, _)| matches!(
+            instruction,
+            ServerInstruction::SetCommandPaletteOpen(client, false) if client == CLIENT
+        )));
+    }
+
+    fn released(&self) -> Vec<String> {
+        use yinz_types::command_palette::Message;
+        self.messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::Release { handles } => Some(handles),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+}
+
+#[test]
+fn open_sessions_asks_only_the_session_provider() {
+    use yinz_types::command_palette::Message;
+    let mut view = SourceView::with_two_providers();
+    view.open_sessions();
+    view.assert_loading();
+    let messages = view.messages();
+    let [Message::Discover {
+        scope,
+        query,
+        source: None,
+        ..
+    }] = messages.as_slice()
+    else {
+        panic!("expected one root discovery: {messages:?}");
+    };
+    assert_eq!((scope.registration.as_str(), query.as_str()), ("1", ""));
+    view.scope = scope.clone();
+    let scope = view.answer_discovery();
+    view.assert_loading();
+    view.show_list(scope, vec![]);
+    view.discovered();
+    view.reply(&["work", "play"]);
+    view.assert_list("work");
+    assert!(view.enter().unwrap().starts_with("work#"));
+}
+
+#[test]
+fn open_sessions_waits_for_a_provider_that_registers_late() {
+    for after_reason in [false, true] {
+        let mut view = SourceView::closed(screen());
+        view.open_sessions();
+        view.assert_loading();
+        if after_reason {
+            let timeout = view.launch_timeout();
+            assert!(view.screen.plugin_palette_instruction(timeout));
+            view.assert_reason(NOT_STARTED);
+        }
+        view.register("other", "2");
+        assert!(view.messages().is_empty());
+        let timeout = view.launch_timeout();
+        view.register("sessions", "1");
+        view.assert_loading();
+        view.answer_launch(&["work"]);
+        assert!(
+            !view.screen.plugin_palette_instruction(timeout),
+            "the wait is over"
+        );
+        view.assert_list("work");
+        view.assert_escape_closes();
+        // The provider registered after the palette opened, and still hears that it closed.
+        assert!(view.messages().iter().any(|message| matches!(
+            message,
+            yinz_types::command_palette::Message::Dismiss { .. }
+        )));
+    }
+}
+
+#[test]
+fn open_sessions_gives_a_reason_when_the_list_cannot_open() {
+    use yinz_bus::command_palette::{Instruction, Owner};
+    use yinz_types::command_palette::{Command, Reply};
+
+    let started = || {
+        let mut view = SourceView::with_two_providers();
+        view.open_sessions();
+        view.discovered();
+        view
+    };
+
+    let mut missing = started();
+    missing.reply(&["new-session"]);
+    missing.assert_reason("The session plugin has no Switch session action.");
+    missing.assert_escape_closes();
+
+    let mut discovery = started();
+    discovery.command(Command::Reply {
+        scope: discovery.scope.clone(),
+        result: Err("discovery failed".into()),
+    });
+    discovery.assert_reason("discovery failed");
+    discovery.assert_escape_closes();
+
+    let mut hung = started();
+    assert!(hung
+        .screen
+        .plugin_palette_instruction(Instruction::Timeout {
+            owner: Owner {
+                plugin_id: PluginId::new(50),
+                generation: 9,
+                client_id: Some(CLIENT),
+            },
+            client: CLIENT,
+            scope: hung.scope.clone(),
+        }));
+    hung.assert_reason("Provider timed out after 10 seconds");
+    hung.assert_escape_closes();
+
+    for (result, reason) in [
+        (Err("no session list".to_owned()), "no session list"),
+        (
+            Ok(Reply::Fields {
+                values: Default::default(),
+            }),
+            "Action returned an invalid palette reply",
+        ),
+    ] {
+        let mut execution = started();
+        let scope = execution.answer_discovery();
+        execution.command(Command::Reply { scope, result });
+        execution.assert_reason(reason);
+        execution.assert_escape_closes();
+    }
+
+    // Using the action again tries again.
+    let mut again = started();
+    again.reply(&["new-session"]);
+    again.open_sessions();
+    again.assert_loading();
+    again.answer_launch(&["work"]);
+    again.assert_list("work");
+}
+
+#[test]
+fn open_sessions_ignores_replies_and_timers_of_an_earlier_opening() {
+    use yinz_types::command_palette::{Command, Reply};
+    let mut waiting = SourceView::closed(screen());
+    waiting.open_sessions();
+    let stale = waiting.launch_timeout();
+    waiting.open_sessions();
+    assert!(!waiting.screen.plugin_palette_instruction(stale));
+    waiting.assert_loading();
+    let stale = waiting.launch_timeout();
+    waiting.assert_escape_closes();
+    waiting.open_sessions();
+    assert!(!waiting.screen.plugin_palette_instruction(stale));
+    waiting.assert_loading();
+
+    let mut asked = SourceView::with_two_providers();
+    asked.open_sessions();
+    asked.discovered();
+    let stale = asked.scope.clone();
+    asked.open_sessions();
+    asked.command(Command::Reply {
+        scope: stale,
+        result: Ok(Reply::Actions {
+            actions: vec![source_action("switch-session", 9)],
+        }),
+    });
+    assert_eq!(asked.released(), ["switch-session#9"]);
+    asked.assert_loading();
+}
+
+#[test]
+fn open_sessions_replaces_an_open_palette() {
+    let other = ClientId::new(2);
+    let with_other_client = || {
+        let mut screen = screen();
+        screen.add_client(other).unwrap();
+        screen.toggle_command_palette(other);
+        screen.command_palette_handles_input(&None, b"private query", false, other);
+        screen
+    };
+    let finish = |mut view: SourceView, released: &[&str]| {
+        let _ = view.messages();
+        view.open_sessions();
+        let query = view.screen.palette.command_palettes[&CLIENT]
+            .widget()
+            .query()
+            .to_owned();
+        assert_eq!(query, "", "the list opens with an empty search");
+        view.assert_loading();
+        let (discoveries, others): (Vec<_>, Vec<_>) =
+            view.messages().into_iter().partition(|message| {
+                matches!(
+                    message,
+                    yinz_types::command_palette::Message::Discover { .. }
+                )
+            });
+        let handles: Vec<_> = others
+            .iter()
+            .filter_map(|message| match message {
+                yinz_types::command_palette::Message::Release { handles } => Some(handles),
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(handles, released);
+        let [yinz_types::command_palette::Message::Discover { scope, .. }] = discoveries.as_slice()
+        else {
+            panic!("expected one discovery: {discoveries:?}");
+        };
+        view.scope = scope.clone();
+        let scope = view.answer_discovery();
+        view.show_list(scope, vec![]);
+        view.discovered();
+        view.reply(&["work"]);
+        view.assert_list("work");
+        view.assert_escape_closes();
+        let untouched = &view.screen.palette.command_palettes[&other];
+        assert_eq!(untouched.widget().query(), "private query");
+    };
+
+    let mut root = SourceView::root(with_other_client());
+    root.screen
+        .command_palette_handles_input(&None, b"stale search", false, CLIENT);
+    finish(root, &[]);
+
+    finish(
+        SourceView::open_with(
+            with_other_client(),
+            vec![source_action("nested", 7)],
+            String::new(),
+        ),
+        &["nested#7", "source"],
+    );
+
+    let mut list = SourceView::closed(with_other_client());
+    list.register("sessions", "1");
+    list.open_sessions();
+    list.answer_launch(&[]);
+    list.screen
+        .command_palette_handles_input(&None, b"stale search", false, CLIENT);
+    finish(list, &["source"]);
+
+    let mut agents = SourceView::root(with_other_client());
+    agents.screen.open_palette_history(CLIENT, None, None);
+    let page = agents.screen.palette.command_palettes[&CLIENT]
+        .widget()
+        .view();
+    assert_ne!(page, 0);
+    finish(agents, &[]);
+}
+
+#[test]
+fn open_sessions_cancels_only_its_own_clients_theme_preview() {
+    let other = ClientId::new(2);
+    for (client, cancelled) in [(CLIENT, true), (other, false)] {
+        let mut screen = theme_screen();
+        screen.add_client(other).unwrap();
+        let _receiver = screen_wired_to_server(&mut screen);
+        let original = screen.core.style.colors;
+        open_themes(&mut screen);
+        palette_key(&mut screen, BareKey::Up);
+        let preview = screen.core.style.colors;
+        assert_ne!(preview, original);
+
+        assert!(screen.open_sessions(client));
+
+        assert_eq!(screen.palette.theme_preview.is_none(), cancelled);
+        let colors = if cancelled { original } else { preview };
+        assert_eq!(screen.core.style.colors, colors);
+    }
+}
+
+#[test]
+fn open_sessions_closes_on_escape() {
+    use yinz_types::command_palette::{Command, Reply, View};
+
+    let mut waiting = SourceView::closed(screen());
+    waiting.open_sessions();
+    waiting.assert_escape_closes();
+    let mut asked = SourceView::with_two_providers();
+    asked.open_sessions();
+    asked.assert_escape_closes();
+    let mut executing = SourceView::with_two_providers();
+    executing.open_sessions();
+    executing.discovered();
+    executing.answer_discovery();
+    executing.assert_escape_closes();
+
+    let list = || {
+        let mut view = SourceView::with_two_providers();
+        view.open_sessions();
+        view.answer_launch(&["work"]);
+        view.assert_list("work");
+        view
+    };
+    list().assert_escape_closes();
+    let mut refreshing = list();
+    refreshing.refresh();
+    refreshing.assert_escape_closes();
+
+    // A page opened from the list returns to it, and so does a switch that is still running.
+    let mut nested = list();
+    nested.key(BareKey::Enter);
+    let (_, scope) = nested.executed();
+    nested.command(Command::Reply {
+        scope,
+        result: Ok(Reply::View {
+            view: View::Text {
+                title: "Details".into(),
+                text: "Session details".into(),
+            },
+        }),
+    });
+    let frame = nested.paint();
+    assert!(
+        frame.contains("Session details") && frame.contains("Esc Back"),
+        "{frame}"
+    );
+    nested.key(BareKey::Esc);
+    nested.assert_list("work");
+    nested.key(BareKey::Enter);
+    nested.key(BareKey::Esc);
+    nested.assert_list("work");
+    nested.assert_escape_closes();
+}
+
+#[test]
+fn open_sessions_searches_for_text_typed_while_loading() {
+    use yinz_types::command_palette::Message;
+    let mut view = SourceView::closed(screen());
+    view.open_sessions();
+    let type_text = |view: &mut SourceView, text: &str| {
+        view.screen
+            .command_palette_handles_input(&None, text.as_bytes(), false, CLIENT);
+    };
+    type_text(&mut view, "w");
+    view.assert_loading();
+    view.register("sessions", "1");
+    let messages = view.messages();
+    let [Message::Discover { scope, query, .. }] = messages.as_slice() else {
+        panic!("expected one discovery: {messages:?}");
+    };
+    assert_eq!(query, "", "the text is not for the plugin's root");
+    view.scope = scope.clone();
+    type_text(&mut view, "o");
+    assert!(view.messages().is_empty(), "typing cancels nothing");
+    let scope = view.answer_discovery();
+    type_text(&mut view, "r");
+    assert!(view.messages().is_empty(), "typing cancels nothing");
+    view.show_list(scope, vec![source_action("other", 0)]);
+    let messages = view.messages();
+    let [Message::Discover {
+        scope,
+        query,
+        source: Some(_),
+        ..
+    }] = messages.as_slice()
+    else {
+        panic!("expected the list's search: {messages:?}");
+    };
+    assert_eq!(query, "wor");
+    view.scope = scope.clone();
+    view.paint();
+    assert_eq!(view.enter(), None, "this row does not answer the search");
+    let number = view.reply(&["work"]);
+    assert_palette_query(&view.paint(), "wor");
+    assert_eq!(view.enter(), Some(format!("work#{number}")));
+}
+
+#[test]
+fn open_sessions_recovers_when_its_provider_reloads_while_loading() {
+    for executing in [false, true] {
+        let mut view = SourceView::with_two_providers();
+        view.open_sessions();
+        view.discovered();
+        if executing {
+            view.answer_discovery();
+        }
+        view.unregister("1");
+        view.assert_loading();
+        view.register("sessions", "3");
+        view.answer_launch(&["work"]);
+        view.assert_list("work");
+    }
+}
+
+/// The root asks every provider, so an opening that replaces it still knows the others.
+#[test]
+fn open_sessions_keeps_loading_when_another_provider_goes_away() {
+    for executing in [false, true] {
+        for escape in [false, true] {
+            let mut view = SourceView::with_two_providers();
+            view.screen.toggle_command_palette(CLIENT);
+            let _ = view.messages();
+            view.open_sessions();
+            view.discovered();
+            let running = executing.then(|| view.answer_discovery());
+            view.unregister("2");
+            view.assert_loading();
+            if escape {
+                view.assert_escape_closes();
+                continue;
+            }
+            let scope = running.unwrap_or_else(|| view.answer_discovery());
+            view.show_list(scope, vec![]);
+            view.discovered();
+            view.reply(&["work"]);
+            view.assert_list("work");
+        }
+    }
+
+    let mut failed = SourceView::with_two_providers();
+    failed.screen.toggle_command_palette(CLIENT);
+    let _ = failed.messages();
+    failed.open_sessions();
+    failed.discovered();
+    failed.reply(&["new-session"]);
+    failed.unregister("2");
+    failed.assert_reason("The session plugin has no Switch session action.");
+}
+
+#[test]
+fn open_sessions_falls_back_to_the_root_when_its_provider_goes_away() {
+    let mut view = SourceView::with_two_providers();
+    view.open_sessions();
+    view.answer_launch(&["work"]);
+    view.screen
+        .command_palette_handles_input(&None, b"wo", false, CLIENT);
+    view.unregister("1");
+    let frame = view.paint();
+    assert!(
+        frame.contains(REMOVED) && frame.contains("New pane"),
+        "{frame}"
+    );
+    assert!(!frame.contains("work") && !frame.contains('›'), "{frame}");
+    assert_palette_query(&frame, "");
+
+    // An Enter meant for a session runs no command.
+    let actions = palette_actions_receiver(&mut view.screen);
+    assert_eq!(view.enter(), None);
+    assert!(view.is_open());
+    assert!(!actions.try_iter().any(|(instruction, _)| matches!(
+        instruction,
+        ScreenInstruction::ActivateCommandPaletteAction { .. }
+    )));
+    view.register("sessions", "3");
+    let frame = view.paint();
+    assert!(frame.contains(REMOVED), "{frame}");
+    view.assert_escape_closes();
+}
+
+#[test]
+fn open_sessions_reports_a_client_it_cannot_open_for() {
+    use yinz_types::data::{PermissionType, PluginPermission};
+    let mut screen = screen();
+    assert!(!screen.open_sessions(ClientId::new(99)));
+    assert!(screen.palette.command_palettes.is_empty());
+    screen.open_permission_modal(
+        PluginId::new(9),
+        PluginPermission::new(
+            "fixture.scm".into(),
+            vec![PermissionType::ReadApplicationState],
+        ),
+    );
+    screen.assign_permission_modals();
+    assert!(!screen.open_sessions(CLIENT));
+    assert!(!screen.palette.command_palette_is_open(CLIENT));
 }

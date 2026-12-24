@@ -783,6 +783,14 @@ pub fn route_action_with_key_origin(
                 ))
                 .with_context(err_context)?;
         },
+        Action::OpenSessions => {
+            senders
+                .send_to_screen(ScreenInstruction::OpenSessions(
+                    client_id,
+                    Some(NotificationEnd::new(completion_tx)),
+                ))
+                .with_context(err_context)?;
+        },
         Action::TogglePaneFrames => {
             senders
                 .send_to_screen(ScreenInstruction::TogglePaneFrames(Some(

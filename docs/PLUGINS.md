@@ -797,6 +797,25 @@ A running session from a Yinz build without this check cannot confirm a tab or p
 Kill, deletion, and disconnection commands require confirmation. Cancel has initial focus.
 Use Page Up and Page Down to read all confirmation details.
 
+The `OpenSessions` action opens the palette directly at the **Switch session** list. It has no
+default key. Bind one, or run `yinz action open-sessions`, which opens the list for the last active
+client:
+
+```kdl
+keybinds {
+    shared {
+        bind "Ctrl Alt s" { OpenSessions; }
+    }
+}
+```
+
+The list comes from `yinz:session-palette`. While that plugin starts, the palette shows **Loading…**.
+If the plugin has not registered after ten seconds, or the list cannot open, the palette says why.
+A plugin that registers later still opens the list. Text typed while the list loads searches it.
+Escape closes the palette. Using the action over an open palette replaces what it shows with a new
+list. If the plugin is reloaded or unloaded while its list is open, the palette shows its commands
+and a message. Use the action again to reopen the list.
+
 Use **Layouts…** to search layouts, inspect metadata or diagnostics, open tabs,
 apply a layout, or edit, rename, and delete custom layouts.
 The apply form selects the target tabs and which existing panes to retain.

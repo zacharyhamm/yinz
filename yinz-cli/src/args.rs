@@ -2856,6 +2856,8 @@ tail -f /tmp/my-live-logfile | yinz action pipe --name logs --plugin file:/path/
     SetLightTheme,
     /// Toggle between dark and light themes (used configured `theme_dark` and `theme_light`)
     ToggleTheme,
+    /// Open the session list in the command palette
+    OpenSessions,
     /// Switch to a different session
     SwitchSession {
         /// Name of the session to switch to

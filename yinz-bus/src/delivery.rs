@@ -121,6 +121,7 @@ impl ScreenInstruction {
             | Self::TogglePaneFrames(..)
             | Self::ToggleCommandPalette(..)
             | Self::OpenAgents(..)
+            | Self::OpenSessions(..)
             | Self::CommandPalette(..)
             | Self::SetPaneFrameStyle(..)
             | Self::SetSelectable(..)

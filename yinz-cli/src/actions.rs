@@ -921,6 +921,7 @@ pub fn actions_from_cli(
         CliAction::SetDarkTheme => Ok(vec![Action::SetDarkTheme]),
         CliAction::SetLightTheme => Ok(vec![Action::SetLightTheme]),
         CliAction::ToggleTheme => Ok(vec![Action::ToggleTheme]),
+        CliAction::OpenSessions => Ok(vec![Action::OpenSessions]),
         CliAction::SwitchSession {
             name,
             tab_position,

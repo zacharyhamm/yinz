@@ -463,6 +463,13 @@ pub fn hints_for_mode(mi: &ModeInfo, show_group_navigation: bool) -> Vec<Hint> {
                 "Commands",
                 exact(&[base, ToggleCommandPalette]),
             ),
+            (
+                "Switch session",
+                "Switch",
+                own_key(matching_keys(&bindings, |actions| {
+                    actions.contains(&OpenSessions)
+                })),
+            ),
             ("Session Manager", "Manager", plugin("session-manager")),
             ("Configure", "Config", plugin("configuration")),
             ("Layout Manager", "Layouts", plugin("yinz:layout-manager")),

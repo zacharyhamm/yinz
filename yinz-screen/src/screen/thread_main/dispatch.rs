@@ -586,6 +586,7 @@ pub(super) fn dispatch(
             intercept_as,
             toggle_command_palette,
             open_agents,
+            open_sessions,
             client_id,
             completion,
         } => input::context_menu_handle_key_if_open(
@@ -595,6 +596,7 @@ pub(super) fn dispatch(
             intercept_as,
             toggle_command_palette,
             open_agents,
+            open_sessions,
             client_id,
             completion,
         )?,
@@ -618,6 +620,9 @@ pub(super) fn dispatch(
         ScreenInstruction::OpenAgents(client_id, _completion) => {
             screen.open_agents(client_id);
             screen.render()?;
+        },
+        ScreenInstruction::OpenSessions(client_id, completion) => {
+            input::open_sessions(screen, client_id, completion)?;
         },
         ScreenInstruction::ResetAgentEscape(client_id) => {
             screen.forget_agent_escapes_for(client_id);

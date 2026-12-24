@@ -93,6 +93,12 @@ pub enum Instruction {
         client: ClientId,
         scope: Scope,
     },
+    /// The session list has waited long enough for the plugin that provides it to register.
+    LaunchTimeout {
+        client: ClientId,
+        opening: u64,
+        revision: u64,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

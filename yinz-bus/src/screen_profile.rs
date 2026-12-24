@@ -494,6 +494,7 @@ impl ScreenInstruction {
             | I::TogglePaneFrames(..)
             | I::ToggleCommandPalette(..)
             | I::OpenAgents(..)
+            | I::OpenSessions(..)
             | I::CommandPalette(..)
             | I::SetPaneFrameStyle(..)
             | I::UpdatePaneName(..)

@@ -614,6 +614,10 @@
           "type": "string"
         },
         {
+          "const": "OpenSessions",
+          "type": "string"
+        },
+        {
           "additionalProperties": false,
           "properties": {
             "SetPaneFrameStyle": {
@@ -23337,6 +23341,10 @@
         },
         {
           "const": "ToggleCommandPalette",
+          "type": "string"
+        },
+        {
+          "const": "OpenSessions",
           "type": "string"
         },
         {

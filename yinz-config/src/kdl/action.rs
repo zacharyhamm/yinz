@@ -586,6 +586,7 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
         Action::TogglePaneFrames => Ok(KdlNode::new("TogglePaneFrames")),
         Action::ToggleCommandPalette => Ok(KdlNode::new("ToggleCommandPalette")),
         Action::OpenAgents => Ok(KdlNode::new("OpenAgents")),
+        Action::OpenSessions => Ok(KdlNode::new("OpenSessions")),
         Action::SetPaneFrameStyle(style) => {
             let style = match style {
                 PaneFrameStyle::Full => "full",
@@ -1245,6 +1246,7 @@ pub(crate) fn from_kdl_with(
         | "TogglePaneFrames"
         | "ToggleCommandPalette"
         | "OpenAgents"
+        | "OpenSessions"
         | "ToggleMother"
         | "ToggleActiveSyncTab"
         | "TogglePaneEmbedOrFloating"

@@ -59,6 +59,14 @@ impl CommandPaletteState {
         self.suspended = suspended;
         self.selection.clear();
     }
+
+    /// Return an open palette to a new root for an action that opens one of its views.
+    fn restart(&mut self) {
+        self.agents.cancel();
+        self.set_suspended(false);
+        self.plugins.end_launch();
+        self.widget = CommandPalette::default();
+    }
 }
 
 #[cfg(test)]
@@ -144,11 +152,19 @@ impl Screen {
         if self.close_command_palette(client_id) {
             return;
         }
+        if self.create_command_palette(client_id) {
+            self.refresh_plugin_palette(client_id, false);
+        }
+    }
+
+    /// Open a closed palette without asking any provider for its actions. Returns whether it
+    /// opened.
+    fn create_command_palette(&mut self, client_id: ClientId) -> bool {
         let Some(tab_id) = self.core.active_tab_ids.get(&client_id).copied() else {
-            return;
+            return false;
         };
         let Some(pane_id) = self.get_active_pane_id(&client_id) else {
-            return;
+            return false;
         };
         let Some(source) = self
             .core
@@ -156,7 +172,7 @@ impl Screen {
             .get(&tab_id)
             .and_then(|tab| tab.pane_infos().into_iter().find(|pane| pane.id == pane_id))
         else {
-            return;
+            return false;
         };
         self.close_context_menu(client_id);
         self.core
@@ -206,6 +222,7 @@ impl Screen {
                 )
                 .non_fatal();
         }
+        true
     }
 
     pub(crate) fn open_agents(&mut self, client_id: ClientId) {
@@ -217,10 +234,7 @@ impl Screen {
             self.toggle_command_palette(client_id);
         }
         if let Some(state) = self.palette.command_palettes.get_mut(&client_id) {
-            state.selection.clear();
-            state.agents.cancel();
-            state.set_suspended(false);
-            state.widget = CommandPalette::default();
+            state.restart();
             state.widget.open_picker(EntryKind::Agent);
         }
         self.refresh_command_palettes();
@@ -234,6 +248,25 @@ impl Screen {
             state.widget.select_id(&id);
         }
         self.refresh_plugin_palette(client_id, false);
+    }
+
+    /// Open the palette at the session plugin's list, replacing whatever an open palette shows.
+    /// Returns whether a palette is open for the client.
+    pub(crate) fn open_sessions(&mut self, client_id: ClientId) -> bool {
+        if self.permissions.permission_modal_open(client_id) {
+            return false;
+        }
+        self.cancel_theme_preview(client_id);
+        if !self.palette.command_palette_is_open(client_id)
+            && !self.create_command_palette(client_id)
+        {
+            return false;
+        }
+        if let Some(state) = self.palette.command_palettes.get_mut(&client_id) {
+            state.restart();
+        }
+        self.launch_sessions(client_id);
+        true
     }
 
     pub(crate) fn close_command_palette(&mut self, client_id: ClientId) -> bool {

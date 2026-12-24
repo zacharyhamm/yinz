@@ -175,6 +175,7 @@ Commands:
   set-light-theme                   Switch the theme to light (uses configured `theme_light`)
   toggle-theme                      Toggle between dark and light themes (used configured
                                     `theme_dark` and `theme_light`)
+  open-sessions                     Open the session list in the command palette
   switch-session                    Switch to a different session
   agent-report                      Report what the agent running in a pane is doing. The session
                                     carries it on the pane (PaneInfo.agent), so `yinz events`,

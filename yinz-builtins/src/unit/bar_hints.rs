@@ -151,6 +151,36 @@ fn action_lookup_distinguishes_first_exact_and_membership() {
         keys(&hints_for_mode(&mi, true), "Agents"),
         &["a".parse().unwrap()]
     );
+    let mi = mode(
+        InputMode::Session,
+        vec![binding("s", vec![NoOp, OpenSessions])],
+    );
+    assert_eq!(
+        keys(&hints_for_mode(&mi, true), "Switch session"),
+        &["s".parse().unwrap()]
+    );
+}
+
+#[test]
+fn switch_session_is_named_only_when_bound() {
+    use Action::*;
+    let render = |_, label: &str, _: &[KeyWithModifier]| (format!("[{label}]"), label.len() + 2);
+    let detach = binding("d", vec![Detach]);
+    let palette = binding(
+        "p",
+        vec![switch_mode(InputMode::Normal), ToggleCommandPalette],
+    );
+    let sessions = binding("s", vec![switch_mode(InputMode::Normal), OpenSessions]);
+    let unbound = mode(InputMode::Session, vec![detach.clone(), palette.clone()]);
+    assert_eq!(
+        render_hints(&unbound, 80, true, render).0,
+        "[Detach][Command palette]"
+    );
+    let bound = mode(InputMode::Session, vec![detach, palette, sessions]);
+    assert_eq!(
+        render_hints(&bound, 80, true, render).0,
+        "[Detach][Command palette][Switch session]"
+    );
 }
 
 #[test]

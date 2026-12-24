@@ -1104,6 +1104,7 @@ pub(crate) fn route_thread_main(
                                             intercept_as: without_layers.as_deref().and_then(written_key),
                                             toggle_command_palette: actions.contains(&Action::ToggleCommandPalette),
                                             open_agents: actions.contains(&Action::OpenAgents),
+                                            open_sessions: actions.contains(&Action::OpenSessions),
                                             client_id,
                                             completion: Some(NotificationEnd::new(completion_tx)),
                                         },

@@ -108,6 +108,7 @@ macro_rules! parse_kdl_action_arguments {
                 "TogglePaneFrames" => Ok(Action::TogglePaneFrames),
                 "ToggleCommandPalette" => Ok(Action::ToggleCommandPalette),
                 "OpenAgents" => Ok(Action::OpenAgents),
+                "OpenSessions" => Ok(Action::OpenSessions),
                 // Keep saved Mother bindings compatible after Mother's removal.
                 "ToggleMother" | "ArrangePanesByProject" => Ok(Action::NoOp),
                 "ToggleActiveSyncTab" => Ok(Action::ToggleActiveSyncTab),

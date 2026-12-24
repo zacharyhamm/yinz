@@ -19,6 +19,16 @@ use crate::ui::command_palette::{
 
 type ProviderKey = (Owner, String);
 
+/// The provider and action behind **Switch session…**, which `OpenSessions` opens directly.
+const SESSION_PROVIDER: &str = "sessions";
+const SWITCH_SESSION: &str = "switch-session";
+const SESSIONS_TITLE: &str = "Switch session";
+/// A reason is one row of a palette 74 columns wide, so at most 72 columns of it show.
+const SESSIONS_NOT_STARTED: &str =
+    "The session plugin has not started. Is session-palette in load_plugins?";
+const NO_SWITCH_SESSION: &str = "The session plugin has no Switch session action.";
+const INVALID_REPLY: &str = "Action returned an invalid palette reply";
+
 pub(crate) struct Provider {
     id: String,
     title: String,
@@ -62,6 +72,16 @@ struct Pending {
     held: Option<String>,
 }
 
+/// The palette is opening at the session list. One loading page shows until the provider's page
+/// replaces it. Every pending request belongs to the launch.
+#[derive(Default)]
+struct Launch {
+    /// The provider that was asked, or `None` while none is registered.
+    provider: Option<ProviderKey>,
+    /// Why the list did not open.
+    failure: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     opening: u64,
@@ -70,6 +90,13 @@ pub(super) struct State {
     results: BTreeMap<ProviderKey, Results>,
     views: BTreeMap<u64, Nested>,
     pending: Vec<Pending>,
+    launch: Option<Launch>,
+}
+
+impl State {
+    pub(super) fn end_launch(&mut self) {
+        self.launch = None;
+    }
 }
 
 fn entry_id(provider: &ProviderKey, id: &str) -> String {
@@ -176,11 +203,40 @@ impl CommandPaletteState {
         }
     }
 
+    /// Release the views after `view`, with their callbacks.
+    fn discard_views_after(
+        &mut self,
+        senders: &yinz_bus::thread_bus::ThreadSenders,
+        client: ClientId,
+        view: u64,
+    ) {
+        for (_, nested) in self.plugins.views.split_off(&(view + 1)) {
+            self.release(
+                senders,
+                client,
+                &nested.provider,
+                &Reply::View {
+                    view: nested.display,
+                },
+            );
+        }
+    }
+
     fn sections(&mut self, registry: &Registry) {
         if self.agents.owns_view(self.widget.view()) {
             return;
         }
         self.widget.set_table(vec![], Default::default());
+        if let Some(launch) = &self.plugins.launch {
+            let status = launch.failure.clone();
+            self.widget.set_sections(vec![PluginSection {
+                title: SESSIONS_TITLE.into(),
+                entries: vec![],
+                semantic: false,
+                status: Some(status.unwrap_or_else(|| "Loading…".into())),
+            }]);
+            return;
+        }
         if let Some(nested) = self.plugins.views.get(&self.widget.view()) {
             if let View::Actions {
                 title,
@@ -349,10 +405,16 @@ impl CommandPaletteState {
                 values,
             }
         } else {
+            // A launch looks for one action. Text typed meanwhile searches the page it opens.
+            let query = if self.plugins.launch.is_some() {
+                String::new()
+            } else {
+                self.widget.query().into()
+            };
             Message::Discover {
                 scope: scope.clone(),
                 context,
-                query: self.widget.query().into(),
+                query,
                 source,
             }
         };
@@ -384,8 +446,18 @@ impl CommandPaletteState {
             label,
             held,
         });
-        self.widget.set_busy(is_execution);
-        self.widget.set_pending(!is_execution);
+        // Busy makes Escape stop an action instead of closing. A launch is still loading.
+        let loading = !is_execution || self.plugins.launch.is_some();
+        self.widget.set_busy(!loading);
+        self.widget.set_pending(loading);
+    }
+
+    /// Show why the session list did not open.
+    fn fail_launch(&mut self, failure: String) {
+        if let Some(launch) = &mut self.plugins.launch {
+            launch.failure = Some(failure);
+            self.widget.set_pending(false);
+        }
     }
 }
 
@@ -408,12 +480,122 @@ impl Registry {
 }
 
 impl Screen {
+    /// Number a new palette's opening, which scopes its requests.
     pub(super) fn open_plugin_palette(&mut self, client: ClientId) {
         self.palette.palette_providers.next_opening += 1;
         if let Some(state) = self.palette.command_palettes.get_mut(&client) {
             state.plugins.opening = self.palette.palette_providers.next_opening;
         }
-        self.refresh_plugin_palette(client, false);
+    }
+
+    /// Show a loading page, and replace it with the session plugin's list.
+    pub(super) fn launch_sessions(&mut self, client: ClientId) {
+        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+            return;
+        };
+        state.cancel_requests(&self.core.bus.senders, client);
+        state.discard_views_after(&self.core.bus.senders, client, 0);
+        state.plugins.next_view += 1;
+        state
+            .widget
+            .open_first_page(state.plugins.next_view, SESSIONS_TITLE.into());
+        state.plugins.launch = Some(Launch::default());
+        self.request_launch(client);
+    }
+
+    /// Ask the session plugin for its actions, or wait for it to register.
+    fn request_launch(&mut self, client: ClientId) {
+        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+            return;
+        };
+        if state.plugins.launch.is_none() {
+            return;
+        }
+        // Replies and timers of an earlier attempt carry an earlier revision.
+        state.cancel_requests(&self.core.bus.senders, client);
+        let provider = self
+            .palette
+            .palette_providers
+            .providers
+            .iter()
+            .find(|(key, provider)| {
+                provider.id == SESSION_PROVIDER
+                    && key.0.client_id.is_none_or(|owner| owner == client)
+                    && !provider.unavailable.load(Ordering::Acquire)
+            })
+            .map(|(key, _)| key.clone());
+        state.plugins.launch = Some(Launch {
+            provider: provider.clone(),
+            failure: None,
+        });
+        if let Some(provider) = provider {
+            // Closing the palette tells the providers listed here.
+            state.plugins.results.entry(provider.clone()).or_default();
+            state.request(
+                &self.core.bus.senders,
+                client,
+                provider,
+                self.core
+                    .client_timezones
+                    .get(&client)
+                    .and_then(|zone| zone.report().map(str::to_owned)),
+                None,
+                None,
+            );
+        } else {
+            state.widget.set_pending(true);
+            let senders = self.core.bus.senders.clone();
+            let opening = state.plugins.opening;
+            let revision = state.plugins.revision;
+            crate::global_async_runtime::get_tokio_runtime().spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                senders
+                    .send_to_screen(ScreenInstruction::CommandPalette(
+                        Instruction::LaunchTimeout {
+                            client,
+                            opening,
+                            revision,
+                        },
+                    ))
+                    .context("timing out the session list")
+                    .non_fatal();
+            });
+        }
+        state.sections(&self.palette.palette_providers);
+    }
+
+    /// Run the session plugin's action from the actions it just sent.
+    fn execute_launch(&mut self, client: ClientId, provider: ProviderKey) {
+        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+            return;
+        };
+        let action = state.plugins.results.get(&provider).and_then(|results| {
+            results
+                .actions
+                .iter()
+                .find(|action| action.id == SWITCH_SESSION)
+                .map(|action| (action.handle.clone(), plain_text(&action.label)))
+        });
+        if let Some((handle, label)) = action {
+            state.request(
+                &self.core.bus.senders,
+                client,
+                provider,
+                self.core
+                    .client_timezones
+                    .get(&client)
+                    .and_then(|zone| zone.report().map(str::to_owned)),
+                Some(Execution {
+                    handle,
+                    values: None,
+                    label,
+                }),
+                None,
+            );
+        } else {
+            state.fail_launch(NO_SWITCH_SESSION.into());
+        }
+        state.sections(&self.palette.palette_providers);
     }
 
     pub(super) fn refresh_plugin_palette(&mut self, client: ClientId, debounce: bool) {
@@ -421,30 +603,16 @@ impl Screen {
         let Some(state) = self.palette.command_palettes.get_mut(&client) else {
             return;
         };
-        if state.agents.owns_view(state.widget.view()) || state.agents.pending() {
+        // Typing must not cancel the opening list or ask other providers.
+        if state.agents.owns_view(state.widget.view())
+            || state.agents.pending()
+            || state.plugins.launch.is_some()
+        {
             return;
         }
         state.cancel_requests(&self.core.bus.senders, client);
         // Discard forward history and its closures when returning to an earlier view.
-        let discarded: Vec<_> = state
-            .plugins
-            .views
-            .keys()
-            .copied()
-            .filter(|view| *view > state.widget.view())
-            .collect();
-        for view in discarded {
-            if let Some(nested) = state.plugins.views.remove(&view) {
-                state.release(
-                    &self.core.bus.senders,
-                    client,
-                    &nested.provider,
-                    &Reply::View {
-                        view: nested.display,
-                    },
-                );
-            }
-        }
+        state.discard_views_after(&self.core.bus.senders, client, state.widget.view());
         let dynamic = if let Some(nested) = state.plugins.views.get(&state.widget.view()) {
             matches!(
                 &nested.display,
@@ -767,6 +935,27 @@ impl Screen {
                 Err("Provider timed out after 10 seconds".into()),
                 true,
             ),
+            Instruction::LaunchTimeout {
+                client,
+                opening,
+                revision,
+            } => {
+                let Some(state) = self
+                    .palette
+                    .command_palettes
+                    .get_mut(&client)
+                    .filter(|state| {
+                        state.plugins.launch.is_some()
+                            && state.plugins.opening == opening
+                            && state.plugins.revision == revision
+                    })
+                else {
+                    return false;
+                };
+                state.fail_launch(SESSIONS_NOT_STARTED.into());
+                state.sections(&self.palette.palette_providers);
+                true
+            },
             Instruction::Dispose {
                 plugin_id,
                 generation,
@@ -837,6 +1026,7 @@ impl Screen {
                             return false;
                         }
                         let owning_client = owner.client_id;
+                        let opens_sessions = id == SESSION_PROVIDER;
                         self.palette.palette_providers.providers.insert(
                             (owner, registration),
                             Provider {
@@ -857,9 +1047,25 @@ impl Screen {
                             })
                             .map(|(client, _)| *client)
                             .collect();
-                        let changed = !clients.is_empty();
+                        // A launch that already gave its reason still opens for a slow plugin.
+                        let launches: Vec<_> = self
+                            .palette
+                            .command_palettes
+                            .iter()
+                            .filter(|(client, state)| {
+                                opens_sessions
+                                    && owning_client.is_none_or(|owner| owner == **client)
+                                    && state.plugins.launch.is_some()
+                                    && state.plugins.pending.is_empty()
+                            })
+                            .map(|(client, _)| *client)
+                            .collect();
+                        let changed = !clients.is_empty() || !launches.is_empty();
                         for client in clients {
                             self.refresh_plugin_palette(client, false);
+                        }
+                        for client in launches {
+                            self.request_launch(client);
                         }
                         changed
                     },
@@ -915,6 +1121,7 @@ impl Screen {
             .closed
             .retain(|(owner, _, scope), _| *owner != key.0 || scope.registration != key.1);
         let mut restored = Vec::new();
+        let mut relaunched = Vec::new();
         for (client, state) in &mut self.palette.command_palettes {
             if !state.plugins.results.contains_key(key)
                 && !state
@@ -985,22 +1192,32 @@ impl Screen {
                     );
                     false
                 });
-                state.widget.set_busy(
-                    state.agents.pending() || state.plugins.pending.iter().any(|p| p.execution),
-                );
-                state.widget.set_pending(
-                    state.plugins.pending.iter().any(|p| !p.execution)
-                        || state
-                            .plugins
-                            .results
-                            .values()
-                            .any(|r| r.status.as_deref() == Some("Loading…")),
-                );
+                if let Some(launch) = &state.plugins.launch {
+                    // Another provider's removal leaves the launch loading or failed as it was.
+                    if launch.provider.as_ref() == Some(key) {
+                        relaunched.push(*client);
+                    }
+                } else {
+                    state.widget.set_busy(
+                        state.agents.pending() || state.plugins.pending.iter().any(|p| p.execution),
+                    );
+                    state.widget.set_pending(
+                        state.plugins.pending.iter().any(|p| !p.execution)
+                            || state
+                                .plugins
+                                .results
+                                .values()
+                                .any(|r| r.status.as_deref() == Some("Loading…")),
+                    );
+                }
             }
             state.sections(&self.palette.palette_providers);
         }
         for client in restored {
             self.refresh_plugin_palette(client, false);
+        }
+        for client in relaunched {
+            self.request_launch(client);
         }
         changed
     }
@@ -1129,6 +1346,7 @@ impl Screen {
                 result = Err(error);
             }
         }
+        let launching = state.plugins.launch.is_some();
         state.widget.set_busy(false);
         state
             .widget
@@ -1150,9 +1368,13 @@ impl Screen {
             return true;
         }
         if pending.execution {
-            if let Ok(reply @ Reply::Actions { .. }) = &result {
+            // The loading page of a launch has no form for field values.
+            if let Ok(reply) = &result
+                && (matches!(reply, Reply::Actions { .. })
+                    || (launching && matches!(reply, Reply::Fields { .. })))
+            {
                 state.release(&self.core.bus.senders, client, &pending.provider, reply);
-                result = Err("Action returned an invalid palette reply".into());
+                result = Err(INVALID_REPLY.into());
             }
             let notification = match &result {
                 Ok(Reply::Complete { notification, .. }) => Some(notification.clone()),
@@ -1222,7 +1444,7 @@ impl Screen {
                             .palette_providers
                             .providers
                             .get(&pending.provider)
-                            .is_some_and(|provider| provider.id == "sessions")
+                            .is_some_and(|provider| provider.id == SESSION_PROVIDER)
                         && let std::collections::btree_map::Entry::Occupied(entry) =
                             state.plugins.views.entry(scope.view)
                         && is_confirmation(&entry.get().display)
@@ -1236,7 +1458,14 @@ impl Screen {
                             &Reply::View { view: old.display },
                         );
                     }
-                    state.widget.push_view(id, title.clone());
+                    // The provider chose this page's rows without seeing text typed meanwhile.
+                    let unanswered = launching && !state.widget.query().is_empty();
+                    if launching {
+                        state.plugins.end_launch();
+                        state.widget.open_first_page(id, title.clone());
+                    } else {
+                        state.widget.push_view(id, title.clone());
+                    }
                     state.widget.set_description(match &view {
                         View::Actions { description, .. } | View::Form { description, .. } => {
                             description.clone()
@@ -1316,7 +1545,7 @@ impl Screen {
                         },
                     }
                     let answered = match &view {
-                        View::Actions { actions, .. } if !actions.is_empty() => {
+                        View::Actions { actions, .. } if !actions.is_empty() && !unanswered => {
                             Some(state.widget.query().to_owned())
                         },
                         _ => None,
@@ -1332,15 +1561,16 @@ impl Screen {
                     self.refresh_plugin_palette(client, false);
                     return true;
                 },
+                Err(error) if launching => state.fail_launch(error),
                 Err(error) => state.widget.set_execution_error(error, pending.active),
                 Ok(reply) => {
                     state.release(&self.core.bus.senders, client, &pending.provider, &reply);
-                    state
-                        .widget
-                        .set_error("Action returned an invalid palette reply".into());
+                    state.widget.set_error(INVALID_REPLY.into());
                 },
             }
         } else {
+            // A launch asks for the root's actions from its loading page.
+            let from_root = scope.view == 0 || launching;
             match result {
                 Ok(Reply::Actions { actions }) => {
                     for resolved in actions.iter().filter_map(|a| a.resolves.as_ref()) {
@@ -1348,7 +1578,7 @@ impl Screen {
                             .widget
                             .resolve_error(&resolved.error, resolved.replacement.clone());
                     }
-                    let old = if scope.view == 0 {
+                    let old = if from_root {
                         state
                             .plugins
                             .results
@@ -1373,14 +1603,18 @@ impl Screen {
                             None,
                         );
                     }
-                    if scope.view == 0 {
+                    if from_root {
                         state.plugins.results.insert(
-                            pending.provider,
+                            pending.provider.clone(),
                             Results {
                                 status: actions.is_empty().then(|| "No actions".into()),
                                 actions,
                             },
                         );
+                        if launching {
+                            self.execute_launch(client, pending.provider);
+                            return true;
+                        }
                     } else if let Some(Nested {
                         display:
                             View::Actions {
@@ -1401,7 +1635,10 @@ impl Screen {
                     let error = result
                         .err()
                         .unwrap_or_else(|| "Provider returned an invalid palette reply".into());
-                    if scope.view == 0 {
+                    if from_root {
+                        if launching {
+                            state.fail_launch(error.clone());
+                        }
                         state
                             .plugins
                             .results
@@ -1449,6 +1686,18 @@ impl CommandPaletteState {
                 },
                 None,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+impl CommandPaletteState {
+    /// What the timer of a launch that waits for the session plugin sends.
+    pub(in crate::screen) fn launch_timeout(&self, client: ClientId) -> Instruction {
+        Instruction::LaunchTimeout {
+            client,
+            opening: self.plugins.opening,
+            revision: self.plugins.revision,
         }
     }
 }

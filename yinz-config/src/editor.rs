@@ -1537,6 +1537,7 @@ pub const ACTION_NAMES: &[&str] = &[
     "TogglePaneFrames",
     "ToggleCommandPalette",
     "OpenAgents",
+    "OpenSessions",
     "ToggleMother",
     "ToggleActiveSyncTab",
     "TogglePaneEmbedOrFloating",

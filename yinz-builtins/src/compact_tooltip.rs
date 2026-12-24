@@ -32,10 +32,10 @@ impl<'a> BindingAction<'a> {
             {
                 Self::Palette
             },
-            [Action::SwitchToMode { input_mode }, agents @ Action::OpenAgents]
+            [Action::SwitchToMode { input_mode }, opened @ (Action::OpenAgents | Action::OpenSessions)]
                 if *input_mode == base =>
             {
-                Self::Action(agents)
+                Self::Action(opened)
             },
             [first, ..] => Self::Action(first),
             [] => return None,
@@ -118,6 +118,7 @@ impl<'a> BindingAction<'a> {
             PageScrollUp | PageScrollDown => "Scroll page",
             HalfPageScrollUp | HalfPageScrollDown => "Scroll half Page",
             OpenAgents => "Agents",
+            OpenSessions => "Switch session",
             TogglePaneEmbedOrFloating => "Float or embed",
             NewStackedPane { .. } => "New stacked pane",
             ToggleFocusFullscreen => "Toggle fullscreen",
@@ -340,6 +341,7 @@ fn predicates(mode: InputMode) -> Vec<Predicate> {
         Session => vec![
             P::Kind(Kind::Detach),
             P::Palette,
+            P::Kind(Kind::OpenSessions),
             P::Plugin("session-manager"),
             P::Plugin("plugin-manager"),
             P::Plugin("configuration"),

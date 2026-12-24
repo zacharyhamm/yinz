@@ -319,6 +319,7 @@ mod props {
             ("TogglePaneFrames;", Action::TogglePaneFrames),
             ("ToggleCommandPalette;", Action::ToggleCommandPalette),
             ("OpenAgents;", Action::OpenAgents),
+            ("OpenSessions;", Action::OpenSessions),
             ("ToggleFocusFullscreen;", Action::ToggleFocusFullscreen),
             (
                 "MoveFocusOrTab \"Left\";",

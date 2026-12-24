@@ -143,6 +143,7 @@ fn a_key_a_layer_resolved_goes_to_the_intercepting_plugin_first() {
             intercept_as: from_layer.then_some(key),
             toggle_command_palette: false,
             open_agents: false,
+            open_sessions: false,
             client_id,
             completion: Some(NotificationEnd::new(sender)),
         });
@@ -183,6 +184,7 @@ fn the_overlay_check_reports_a_focused_dialog() {
             intercept_as: Some(key),
             toggle_command_palette: false,
             open_agents: false,
+            open_sessions: false,
             client_id: client,
             completion: Some(NotificationEnd::new(sender)),
         });
@@ -492,6 +494,97 @@ fn running_list_reports_only_the_plugin_that_receives_each_clients_keys() {
     assert_eq!(
         listed(vec![ScreenInstruction::PluginUnloaded(new)]),
         BTreeMap::from([(second, other)])
+    );
+    mock.teardown(vec![thread]);
+}
+
+/// An open palette gets keys before their bindings run, so the check itself opens the list.
+#[test]
+fn a_session_list_key_replaces_an_open_palette() {
+    use crate::route::NotificationEnd;
+    use std::sync::{atomic::AtomicBool, Arc};
+    use yinz_bus::command_palette::{Instruction, Owner};
+    use yinz_types::command_palette::{Command, Message};
+
+    let mut mock = MockScreen::new(Size { cols: 80, rows: 24 });
+    let client = mock.main_client_id;
+    let plugins = mock.plugin_receiver.take().unwrap();
+    let thread = mock.run(None, vec![]);
+    let send = |instruction| mock.to_screen.send(instruction).unwrap();
+    let handled = || {
+        let (sender, completed) = tokio::sync::oneshot::channel();
+        send(ScreenInstruction::ContextMenuHandleKeyIfOpen {
+            key: Some(KeyWithModifier::new(BareKey::Char('s'))),
+            intercept_as: None,
+            toggle_command_palette: false,
+            open_agents: false,
+            open_sessions: true,
+            client_id: client,
+            completion: Some(NotificationEnd::new(sender)),
+        });
+        completed.blocking_recv().unwrap().stdout_message.as_deref() == Some("true")
+    };
+    send(ScreenInstruction::CommandPalette(Instruction::Command {
+        owner: Owner {
+            plugin_id: PluginId::new(50),
+            generation: 1,
+            client_id: None,
+        },
+        client,
+        unavailable: Arc::new(AtomicBool::new(false)),
+        command: Command::Register {
+            id: "sessions".into(),
+            title: "Sessions".into(),
+            registration: "1".into(),
+            static_actions: true,
+        },
+    }));
+    assert!(!handled(), "without a palette the binding runs");
+    send(ScreenInstruction::ToggleCommandPalette(client, None));
+    assert!(handled());
+
+    mock.teardown(vec![thread]);
+    let views: Vec<_> = plugins
+        .try_iter()
+        .filter_map(|(event, _)| match event {
+            PluginInstruction::PluginPalette(delivery) => match delivery.message {
+                Message::Discover { scope, .. } => Some(scope.view),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(views.as_slice(), [0, list] if *list != 0),
+        "the root, then the session list: {views:?}"
+    );
+}
+
+#[test]
+fn opening_the_session_list_reports_whether_it_opened() {
+    use crate::route::NotificationEnd;
+
+    let mut mock = MockScreen::new(Size { cols: 80, rows: 24 });
+    let client = mock.main_client_id;
+    let thread = mock.run(None, vec![]);
+    let open = |client_id| {
+        let (sender, completed) = tokio::sync::oneshot::channel();
+        mock.to_screen
+            .send(ScreenInstruction::OpenSessions(
+                client_id,
+                Some(NotificationEnd::new(sender)),
+            ))
+            .unwrap();
+        let result = completed.blocking_recv().unwrap();
+        (result.exit_status, result.error_message)
+    };
+    assert_eq!(open(client), (None, None));
+    assert_eq!(
+        open(ClientId::new(99)),
+        (
+            Some(1),
+            Some("The session list could not be opened for this client".to_owned())
+        )
     );
     mock.teardown(vec![thread]);
 }

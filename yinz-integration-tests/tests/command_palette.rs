@@ -2874,3 +2874,73 @@ fn agent_key_sequence_opens_picker_without_a_plugin_and_returns_to_normal() {
     yinz.send_stdin(b"a");
     shell.wait_for_stdin("normal mode forwards a", |bytes| bytes.ends_with(b"a"));
 }
+
+const SESSION_LIST_CONFIG: &str = r#"
+load_plugins clear-defaults=true { "yinz:session-palette" { shared true; }; }
+disable_session_metadata false
+pane_animations false
+keybinds { shared { bind "Ctrl Alt s" { OpenSessions; }; }; }
+"#;
+
+fn session_list_is_open(
+    session: &str,
+) -> impl Fn(&yinz_integration_tests::GridSnapshot) -> bool + use<> {
+    let current = format!("Local / {session} — Current session");
+    move |screen| {
+        screen.contains("Switch session")
+            && screen.contains(&current)
+            && screen.contains("Esc Close")
+    }
+}
+
+#[test]
+fn open_sessions_key_opens_the_list_for_its_client_and_replaces_a_palette() {
+    let open_sessions = b"\x1b[115;7u"; // Ctrl+Alt+s
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(SESSION_LIST_CONFIG)
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start_with_plugin_server(SHELL);
+    yinz.wait_until("shell ready", |screen| screen.contains("$"));
+    let other = yinz.attach_client(TERMINAL_SIZE);
+    other.wait_until("other client ready", |screen| screen.contains("$"));
+    let list_is_open = session_list_is_open(yinz.session_name());
+
+    yinz.send_stdin(open_sessions);
+    yinz.wait_until("session list opened by its key", &list_is_open);
+    other.send_stdin(b"other client types");
+    other.wait_until("the other client keeps its pane", |screen| {
+        screen.contains("other client types") && !screen.contains("Switch session")
+    });
+    yinz.send_stdin(&keys::ESC);
+    yinz.wait_until("Escape closes the list", palette_closed);
+
+    yinz.send_stdin(DO);
+    yinz.wait_until("palette root", |screen| screen.contains("Do · Project:"));
+    yinz.send_stdin(b"stale query");
+    yinz.wait_until("root search", |screen| screen.contains("> stale query"));
+    yinz.send_stdin(open_sessions);
+    yinz.wait_until("the list replaces the open palette", |screen| {
+        list_is_open(screen) && !screen.contains("stale query")
+    });
+    yinz.send_stdin(&keys::ESC);
+    yinz.wait_until("Escape does not return to the root", palette_closed);
+    other.quit();
+    yinz.quit();
+}
+
+#[test]
+fn open_sessions_cli_action_opens_the_list() {
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(SESSION_LIST_CONFIG)
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start_with_plugin_server(SHELL);
+    yinz.wait_until("shell ready", |screen| screen.contains("$"));
+    assert_eq!(yinz.run_cli_action(CliAction::OpenSessions), 0);
+    yinz.wait_until(
+        "session list opened by the CLI",
+        session_list_is_open(yinz.session_name()),
+    );
+    yinz.send_stdin(&keys::ESC);
+    yinz.wait_until("Escape closes the list", palette_closed);
+    yinz.quit();
+}

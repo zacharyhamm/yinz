@@ -342,6 +342,7 @@ fn compact_shortcuts_normalize_exact_base_switch_sequences() {
             "Command palette",
         ),
         (InputMode::Agent, Action::OpenAgents, "Agents"),
+        (InputMode::Session, Action::OpenSessions, "Switch session"),
     ] {
         let mut mode = bindings(
             input_mode,

@@ -2316,6 +2316,7 @@ impl TryFrom<yinz_types::input::actions::Action>
             NoOpAction,
             NotifyAction,
             OpenAgentsAction,
+            OpenSessionsAction,
             OverrideLayoutAction,
             PageScrollDownAction,
             PageScrollDownByPaneIdAction,
@@ -2653,6 +2654,9 @@ impl TryFrom<yinz_types::input::actions::Action>
             },
             yinz_types::input::actions::Action::OpenAgents => {
                 ActionType::OpenAgents(OpenAgentsAction {})
+            },
+            yinz_types::input::actions::Action::OpenSessions => {
+                ActionType::OpenSessions(OpenSessionsAction {})
             },
             yinz_types::input::actions::Action::TogglePaneFrames => {
                 ActionType::TogglePaneFrames(TogglePaneFramesAction {})
@@ -3809,6 +3813,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                 Ok(yinz_types::input::actions::Action::ToggleCommandPalette)
             },
             ActionType::OpenAgents(_) => Ok(yinz_types::input::actions::Action::OpenAgents),
+            ActionType::OpenSessions(_) => Ok(yinz_types::input::actions::Action::OpenSessions),
             ActionType::TogglePaneFrames(_) => {
                 Ok(yinz_types::input::actions::Action::TogglePaneFrames)
             },

@@ -356,6 +356,7 @@ message Action {
     string close_pane_by_ref = 191;
     PanPaneAction pan_pane = 192;
     FollowPaneCursorAction follow_pane_cursor = 193;
+    OpenSessionsAction open_sessions = 194;
   }
 }
 
@@ -409,6 +410,7 @@ message ToggleFocusNoUiFullscreenAction {}
 message TogglePaneFramesAction {}
 message ToggleCommandPaletteAction {}
 message OpenAgentsAction {}
+message OpenSessionsAction {}
 message SetPaneFrameStyleAction {
   string style = 1;
 }

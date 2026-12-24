@@ -17,11 +17,17 @@ pub(super) fn context_menu_handle_key_if_open(
     intercept_as: Option<KeyWithModifier>,
     toggle_command_palette: bool,
     open_agents: bool,
+    open_sessions: bool,
     client_id: ClientId,
     completion: Option<NotificationEnd>,
 ) -> Result<()> {
-    let handled = if open_agents && screen.palette.command_palette_is_open(client_id) {
+    let palette_open = screen.palette.command_palette_is_open(client_id);
+    let handled = if open_agents && palette_open {
         screen.open_agents(client_id);
+        screen.render()?;
+        true
+    } else if open_sessions && palette_open {
+        screen.open_sessions(client_id);
         screen.render()?;
         true
     } else {
@@ -37,6 +43,21 @@ pub(super) fn context_menu_handle_key_if_open(
             handled.to_string()
         };
         completion.set_stdout_message(answer);
+    }
+    Ok(())
+}
+
+pub(super) fn open_sessions(
+    screen: &mut Screen,
+    client_id: ClientId,
+    completion: Option<NotificationEnd>,
+) -> Result<()> {
+    if screen.open_sessions(client_id) {
+        screen.render()?;
+    } else if let Some(mut completion) = completion {
+        completion.set_exit_status(1);
+        completion
+            .set_error_message("The session list could not be opened for this client".to_owned());
     }
     Ok(())
 }

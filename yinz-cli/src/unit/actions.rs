@@ -436,6 +436,17 @@ fn test_toggle_theme_cli_to_action() {
 
 // 21. RenameTab
 #[test]
+fn open_sessions_takes_no_arguments() {
+    let parsed = parse_remote_cli(["yinz", "action", "open-sessions"]).unwrap();
+    let Some(crate::args::Command::Action(action)) = parsed.command else {
+        panic!("expected action")
+    };
+    let actions = crate::actions::actions_from_cli(*action, local_paths(), None).unwrap();
+    assert_eq!(actions, [Action::OpenSessions]);
+    assert!(parse_remote_cli(["yinz", "action", "open-sessions", "work"]).is_err());
+}
+
+#[test]
 fn test_rename_tab_with_tab_id() {
     let cli_action = CliAction::RenameTab {
         name: "my-tab".to_string(),

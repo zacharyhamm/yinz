@@ -4205,6 +4205,141 @@ fn reset_to_root_unwinds_three_views_even_while_busy() {
 }
 
 #[test]
+fn first_page_closes_unless_an_action_is_running() {
+    let mut palette = palette();
+    palette.open_first_page(1, "Loading".into());
+    assert!(!palette.is_root());
+    assert_eq!(palette.back(), Outcome::Dismiss);
+    palette.set_pending(true);
+    assert_eq!(palette.back(), Outcome::Dismiss);
+    palette.set_busy(true);
+    assert_eq!(palette.back(), Outcome::Cancel);
+    palette.set_busy(false);
+
+    palette.push_view(2, "Nested".into());
+    palette.set_pending(true);
+    assert_eq!(palette.back(), Outcome::Cancel);
+    palette.set_pending(false);
+    assert_eq!(palette.back(), Outcome::None);
+    assert_eq!(palette.view(), 1);
+
+    palette.open_form(Form::new(
+        "submit".into(),
+        "Form".into(),
+        vec![Field::text("Name", "")],
+        "Submit",
+        false,
+    ));
+    assert_eq!(palette.back(), Outcome::Dismiss);
+}
+
+#[test]
+fn reset_to_root_from_a_first_page_ends_at_an_empty_root() {
+    for nested in [false, true] {
+        let mut palette = palette();
+        palette.insert_text("tab");
+        palette.open_first_page(1, "First".into());
+        if nested {
+            palette.push_view(2, "Nested".into());
+        }
+        set_busy_and_pending(&mut palette, true, true);
+        palette.reset_to_root();
+        assert!(palette.is_root());
+        assert_eq!(palette.query(), "");
+        assert!(!palette.busy() && !palette.pending());
+        assert_eq!(palette.back(), Outcome::Dismiss);
+    }
+}
+
+#[test]
+fn first_page_replaces_every_view_and_keeps_the_query() {
+    let mut palette = palette();
+    palette.push_view(1, "Loading".into());
+    palette.insert_text("wor");
+    palette.set_error("old message".into());
+    palette.open_first_page(2, "Switch session".into());
+    assert_eq!(palette.view(), 2);
+    assert_eq!(palette.query(), "wor");
+    key(&mut palette, BareKey::Char('k'));
+    assert_eq!(palette.query(), "work");
+    palette.set_sections(vec![PluginSection {
+        title: "Switch session".into(),
+        entries: vec![entry("work", "work", EntryKind::Plugin)],
+        semantic: true,
+        status: None,
+    }]);
+    let surface = Viewport {
+        cols: 80,
+        rows: 24,
+        ..Default::default()
+    };
+    let layout = palette.layout(surface);
+    let help = footer(&palette, &layout);
+    assert!(help.contains("Esc Close"), "{help}");
+    palette.push_view(3, "Details".into());
+    let layout = palette.layout(surface);
+    let help = footer(&palette, &layout);
+    assert!(help.contains("Esc Back"), "{help}");
+}
+
+/// The palette falls back to the root when the provider of a first page goes away.
+#[test]
+fn empty_root_shows_a_message_without_offering_a_command() {
+    const MESSAGE: &str = "Palette provider was removed or reloaded";
+    let surface = Viewport {
+        cols: 80,
+        rows: 24,
+        ..Default::default()
+    };
+    let with_message = || {
+        let mut palette = palette();
+        palette.set_error(MESSAGE.into());
+        palette
+    };
+    let selected = |lines: &[String]| lines.iter().any(|line| line.contains('›'));
+
+    let mut palette = with_message();
+    let layout = palette.layout(surface);
+    assert!(footer(&palette, &layout).contains(MESSAGE));
+    let shown = rendered_lines(&palette, &layout);
+    assert!(shown.iter().any(|line| line.contains("New pane")));
+    assert!(!selected(&shown), "{shown:#?}");
+    key(&mut palette, BareKey::Enter);
+    assert_eq!(render_at(&mut palette, surface), shown);
+
+    key(&mut palette, BareKey::Down);
+    let lines = render_at(&mut palette, surface);
+    assert!(lines.iter().any(|line| line.contains("› New pane")));
+    assert_eq!(
+        palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
+        Outcome::Activate("new".into())
+    );
+
+    let mut palette = with_message();
+    let layout = palette.layout(surface);
+    let row = rendered_lines(&palette, &layout)
+        .iter()
+        .position(|line| line.contains("New tab"))
+        .unwrap();
+    let position = Position::new((layout.rect.y + row) as i32, (layout.rect.x + 4) as u16);
+    assert_eq!(palette.click(&layout, position), Outcome::None);
+    let lines = render_at(&mut palette, surface);
+    assert!(lines.iter().any(|line| line.contains("› New tab")));
+    assert_eq!(
+        palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
+        Outcome::Activate("tab".into())
+    );
+
+    let mut palette = with_message();
+    palette.clear_error();
+    assert_eq!(render_at(&mut palette, surface).len(), 3);
+    let mut palette = with_message();
+    key(&mut palette, BareKey::Char('t'));
+    key(&mut palette, BareKey::Backspace);
+    assert_eq!(render_at(&mut palette, surface).len(), 3);
+}
+
+#[test]
 fn clear_searches_reaches_every_view_in_history() {
     let mut palette = history_palette();
     palette.insert_text("alpha");
