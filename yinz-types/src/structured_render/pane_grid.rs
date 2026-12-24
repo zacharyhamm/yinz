@@ -11,6 +11,7 @@ const ENTRY_LEN: usize = 21;
 const ENTRY_SCALED: u8 = 1;
 const ENTRY_CHANGEABLE: u8 = 2;
 const ENTRY_BAR: u8 = 4;
+const ENTRY_GROUP_ROW: u8 = 8;
 
 /// How large a pane's text is, as a step of a fixed list of percentages of the window's font size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -283,6 +284,9 @@ pub struct PaneGrid {
     /// The tab bar in cells of its own. The window spreads its rows over the pane's height and beside a
     /// notch. Sent only to windows that negotiated `COMPACT_TAB_BAR`.
     pub bar: bool,
+    /// The tab bar at the top of the tab shows a row of groups if it has two rows or more. Meaningful
+    /// without a grid. Sent only to windows that negotiated `TALL_TABS`.
+    pub group_row: bool,
     /// Rows of the pane's content rect above its grid, drawn on the base grid.
     pub header: u8,
     /// Zero dimensions mean outer routing. Empty cells with dimensions reuse a complete base.
@@ -297,6 +301,7 @@ impl PaneGrid {
         Self {
             token: self.token,
             changeable: self.changeable,
+            group_row: self.group_row,
             ..Default::default()
         }
     }
@@ -307,6 +312,7 @@ impl PaneGrid {
             scale: self.scale,
             changeable: self.changeable,
             bar: self.bar,
+            group_row: self.group_row,
             header: self.header,
             size: self.size,
             ..Default::default()
@@ -444,7 +450,8 @@ impl PaneGrids {
             out.extend([
                 ((p.scale != TextScale::NORMAL) as u8 * ENTRY_SCALED)
                     | (p.changeable as u8 * ENTRY_CHANGEABLE)
-                    | (p.bar as u8 * ENTRY_BAR),
+                    | (p.bar as u8 * ENTRY_BAR)
+                    | (p.group_row as u8 * ENTRY_GROUP_ROW),
                 p.cursor.is_some() as u8,
                 c.shape,
                 (!p.cells.is_empty()) as u8,
@@ -546,7 +553,7 @@ impl PaneGrids {
             data = rest;
             let token = take_u64(h, 0)?;
             if token != 0 && !tokens.insert(token)
-                || h[16] & !(ENTRY_SCALED | ENTRY_CHANGEABLE | ENTRY_BAR) != 0
+                || h[16] & !(ENTRY_SCALED | ENTRY_CHANGEABLE | ENTRY_BAR | ENTRY_GROUP_ROW) != 0
                 || token == 0 && h[16] != 0
                 || h[17] > 1
                 || h[19] > 1
@@ -563,6 +570,7 @@ impl PaneGrids {
                 },
                 changeable: h[16] & ENTRY_CHANGEABLE != 0,
                 bar: h[16] & ENTRY_BAR != 0,
+                group_row: h[16] & ENTRY_GROUP_ROW != 0,
                 header: h[20],
                 ..Default::default()
             };

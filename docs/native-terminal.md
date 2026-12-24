@@ -206,6 +206,7 @@ terminal {
     padding_balance false
     padding_color "background"
     notch_mode false
+    tall_tabs false
     minimum_contrast 1.0
     opacity 1.0
     opacity_mode "background"
@@ -379,6 +380,27 @@ value for known models (currently the 13-inch MacBook Air M2).
 `notch_width` and `notch_height` override either dimension in logical pixels
 (plain numbers from 0 to 1024); on an unlisted model set `notch_width` for notch
 mode to take effect.
+
+`tall_tabs true` gives every fullscreen window the tab bar of notch mode. Where `notch_mode`
+applies, nothing changes: the bar is laid out around the notch. In any other fullscreen window,
+such as one on an external monitor, the same bar covers the whole width: the tabs share it evenly
+between the names and the new-tab button. Windows that are not fullscreen keep the normal bar.
+`tall_tabs` takes one plain boolean and defaults to `false`.
+
+The bar is as high as the notch: `notch_height`, or else the height in the device tree. On another
+monitor the latter counts in the logical pixels of the built-in panel, which must be on for Yinz to
+know its scale. Without a known height, or with `notch_height 0`, the bar has two rows of normal
+height. As beside a notch, as many rows go in that height as fit. With a large font that can
+be one.
+
+While there are several tab groups, the bar is one cell higher and has a row more for them, so that
+the tabs keep their rows. The panes below move down by that row. The row is left out if compact
+letters would be cut for it; the groups then take the first of the bar's rows, as in notch mode.
+
+Other content in the top rows is drawn there as in notch mode, with its rows closer together if
+the bar's are. With `tall_tabs` alone on a panel with a notch, the middle of the bar is behind the
+notch. Turn on `notch_mode` too to lay it out around the notch. Sessions from before tall tabs keep
+the normal bar.
 
 `padding_color` chooses what the padding shows. `"background"` (the default when
 the key is omitted) leaves the padding as the window clear colour. `"extend"`
@@ -784,7 +806,7 @@ Changing `cell_width`, `line_height`, `baseline_offset`, `underline_offset`,
 `underline_thickness`, `ligatures`, `font_ligatures`, `font_features`, effective
 padding (`padding`, `padding_top`, `padding_right`, `padding_bottom`,
 `padding_left`), `padding_balance`, effective `padding_color`, effective
-`notch_mode`, `notch_width`, `notch_height`, effective `minimum_contrast`, effective `opacity`, effective `opacity_mode` or effective
+`notch_mode`, `notch_width`, `notch_height`, effective `tall_tabs`, effective `minimum_contrast`, effective `opacity`, effective `opacity_mode` or effective
 `blur` with `action reconfigure` requires
 `--write`, or an edit to the session's saved configuration/drop-in. An unsaved
 change to any effective value refuses the entire fragment, including sibling
@@ -2056,6 +2078,7 @@ already has in the same epoch. An entry also has these fields:
 | Flag 1 | The grid has other cells than normal ones: compact ones, unless the tail says otherwise |
 | Flag 2 | This client can choose the pane's text size |
 | Flag 4 | A builtin tab, status or compact bar, whose rows the window places. Only with flag 1, and only for windows that agreed to `COMPACT_TAB_BAR` (1024) |
+| Flag 8 | The builtin tab bar at the top of the tab, while there are several tab groups. With or without a grid, and only for windows that agreed to `TALL_TABS` (16384) |
 | Header rows | Rows at the top of the pane's content (a subtitle or pane tab bar) that belong to the frame. The grid starts below them |
 
 **Every text size.** `PANE_TEXT_SCALES` (bit 2048) needs `PANE_GRIDS`. A window with it
@@ -2066,6 +2089,11 @@ height of each size's cell as `u16`, and one byte per entry with the index of it
 Without the bit the window reports only the compact cell, and the record has no tail and
 the same bytes as before. Without it the server ignores a report of other cells and the
 Smaller and Larger choices, and the window rejects a record that has the tail.
+
+**Tall tabs.** `TALL_TABS` (bit 16384) needs `PANE_GRIDS`. With it the window can report a
+top-row cutout with the columns `0..0`, which hides nothing: its rows are the tall tab bar of a
+window without a notch. Flag 8 tells the window to add a row for the groups. It follows the number of
+groups, not the height the bar has. Without the bit the window keeps its normal bar.
 
 **Pane titles.** `PANE_TITLES` (bit 4096) needs `PANE_GRIDS`. The frame's own cells always
 have every title at normal size. With the bit, record 15 also has them laid out for smaller

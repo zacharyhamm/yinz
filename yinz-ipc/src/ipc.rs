@@ -226,7 +226,8 @@ pub enum ClientToServerMsg {
     /// if it covers none. Sent only to servers that select
     /// `render_negotiation::DISPLAY_CUTOUT`, and with more than one row only to
     /// those that also select `DISPLAY_CUTOUT_ROWS`. Those are told `None` as a first
-    /// report too: they keep a new client's tab bar at its height until one arrives.
+    /// report too: they keep a new client's tab bar at its height until one arrives. The columns
+    /// `0..0`, a tall tab bar without a notch, are only for those that select `TALL_TABS`.
     TopRowCutout {
         columns: Option<yinz_types::data::CutoutColumns>,
     },

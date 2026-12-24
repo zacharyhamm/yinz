@@ -4013,6 +4013,7 @@ pub struct TerminalPixelDimensionsMsg {
 }
 /// The top-row columns a native window's display cutout (a camera notch)
 /// hides. Absent columns clear an earlier report, or say there is no cutout.
+/// The range 0..0 hides none: its rows are a tall tab bar without a notch.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TopRowCutoutMsg {

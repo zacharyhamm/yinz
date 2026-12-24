@@ -10633,6 +10633,12 @@ mod padding_reconfigure {
                 ("", "opacity 0.5; blur true;", vec!["opacity", "blur"]),
                 ("", "notch_mode true;", vec!["notch_mode"]),
                 ("notch_mode true;", "notch_mode false;", vec!["notch_mode"]),
+                ("", "tall_tabs true;", vec!["tall_tabs"]),
+                (
+                    "tall_tabs true;",
+                    "notch_height 30; tall_tabs false;",
+                    vec!["notch_height", "tall_tabs"],
+                ),
                 ("", "notch_width 200;", vec!["notch_width"]),
                 ("notch_height 30;", "notch_height 32;", vec!["notch_height"]),
                 (
@@ -10678,6 +10684,8 @@ mod padding_reconfigure {
                 ("padding_color \"extend\";", "padding_color \"EXTEND\";"),
                 ("padding_color \"extend\";", "padding 0;"),
                 ("", "notch_mode false;"),
+                ("", "tall_tabs false;"),
+                ("tall_tabs true;", "padding 0;"),
                 ("notch_mode true; notch_width 200;", "padding 0;"),
                 ("notch_mode true; notch_width 200;", "notch_width 200;"),
                 ("", "minimum_contrast 1;"),

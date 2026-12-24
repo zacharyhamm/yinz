@@ -13899,6 +13899,8 @@ fn notch_band_geometry_origins_and_pointer() {
         multirow: false,
         text: crate::text::font::TextSpan { top: 4, height: 24 },
         gap: 2,
+        most_rows: u32::MAX,
+        group_row: false,
     };
     for balance in [false, true] {
         let layout = PaddingLayout {
@@ -14017,6 +14019,41 @@ fn notch_band_geometry_origins_and_pointer() {
             -26.0 + 30.0 + 2.0 + 5.0
         );
     }
+    // A row for tab groups takes a cell more, so that the grid keeps its rows.
+    for text in [
+        band.text,
+        crate::text::font::TextSpan { top: 6, height: 19 },
+    ] {
+        for height in [1080, 1440, 1664, 1665, 1690] {
+            let layout = |group_row| PaddingLayout {
+                band: Some(notch::NotchBand {
+                    notch: notch::NotchBand::tall(64),
+                    multirow: true,
+                    text,
+                    group_row,
+                    ..band
+                }),
+                ..PaddingLayout::default()
+            };
+            let [plain, grouped] = [false, true].map(layout);
+            let grid = |layout| {
+                Geometry::calculate(2560, height, layout, metrics)
+                    .unwrap()
+                    .grid
+            };
+            assert_eq!(grid(plain), grid(grouped), "{height}");
+            assert_eq!(
+                plain.band_rows(metrics) + 1,
+                grouped.band_rows(metrics),
+                "{height}"
+            );
+            // Everything below the band stays where it is.
+            assert_eq!(
+                plain.origin(2560, height, grid(plain), metrics),
+                grouped.origin(2560, height, grid(grouped), metrics)
+            );
+        }
+    }
     // Cells taller than the notch make the band one cell high.
     let tall = padding_test_metrics(20, 80);
     let layout = PaddingLayout {
@@ -14099,6 +14136,7 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
             panic!("missing offer")
         };
         assert_eq!(offer.features & caps::PANE_GRIDS != 0, expected);
+        assert_eq!(offer.features & caps::TALL_TABS != 0, expected);
         offer.features &= !caps::PANE_GRIDS;
         server
             .send_server_msg(ServerToClientMsg::NativeRenderResult(

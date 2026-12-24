@@ -844,7 +844,7 @@ impl Handshake {
                     .map_err(|_| anyhow!("native IPC sender lock poisoned"))?;
                 if !matches!(self, Self::Opening) && tx.tagged_viewer() {
                     offer.features |=
-                        caps::PANE_GRIDS | caps::COMPACT_TAB_BAR | caps::PANE_TEXT_SCALES | caps::PANE_TITLES;
+                        caps::PANE_GRIDS | caps::COMPACT_TAB_BAR | caps::PANE_TEXT_SCALES | caps::PANE_TITLES | caps::TALL_TABS;
                 }
                 if input_acks {
                     offer.features |= caps::INPUT_ACKS;

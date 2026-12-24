@@ -2090,6 +2090,16 @@ mod compact_panes {
         assert!(bar.unchanged().bar && !bar.token_only().bar);
         assert!(!bar.same_binding(&grid(&framed(), 0)));
         assert_eq!(decoded((20, 10), framed(), bar.clone()), Some(bar));
+        // The bar has groups whether or not it has cells of its own.
+        let groups = PaneGrid {
+            group_row: true,
+            ..grid(&framed(), 0)
+        };
+        assert!(groups.unchanged().group_row && groups.token_only().group_row);
+        assert!(!groups.same_binding(&grid(&framed(), 0)));
+        for groups in [groups.token_only(), groups] {
+            assert_eq!(decoded((20, 10), framed(), groups.clone()), Some(groups));
+        }
         let token_only = grid(&framed(), 1).token_only();
         assert!(token_only.changeable && !token_only.has_grid());
         assert_eq!(
@@ -2147,7 +2157,7 @@ mod compact_panes {
             .position(|(a, b)| a != b)
             .unwrap();
         assert!(decode(&known).is_ok());
-        for unknown in [8u8, 0x80] {
+        for unknown in [16u8, 0x80] {
             let mut bytes = known.clone();
             bytes[flags] |= unknown;
             assert!(decode(&bytes).is_err(), "flag {unknown:#x}");

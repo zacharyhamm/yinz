@@ -4011,3 +4011,190 @@ fn tab_bar_host_name_loses_its_highlight_when_it_moves() {
     bar.hover((2, 139));
     assert_eq!(bar.raw(3, 140), moved);
 }
+
+/// The rows of a tall tab bar without a notch.
+fn tall(rows: usize) -> ModeInfo {
+    let mut mode = cutout(1, 2);
+    mode.top_cutout = Some(CutoutColumns::tall(rows));
+    mode
+}
+
+#[test]
+fn tall_tabs_without_a_notch_share_the_whole_row() {
+    for height in 1..=3 {
+        let mut bar = Bar::new();
+        let mut info = tall(height);
+        info.session_name = None;
+        bar.mode(&info);
+        // 91 columns between the host and the new-tab button.
+        for widths in [&[91][..], &[46, 45], &[31, 30, 30], &[19, 18, 18, 18, 18]] {
+            let count = widths.len();
+            for active in 0..count {
+                let tabs: Vec<_> = (0..count)
+                    .map(|index| tab(index, "a title of several words", index == active))
+                    .collect();
+                bar.tabs(&tabs);
+                for (line, row) in bar.cells(height, 101).iter().enumerate() {
+                    assert_eq!(row.len(), 100);
+                    let mut start = 6;
+                    for (index, width) in widths.iter().enumerate() {
+                        assert!(
+                            bar.regions().contains(&Region {
+                                row: line,
+                                columns: start..start + width,
+                                target: Target::Tab(index),
+                            }),
+                            "{height} rows, {widths:?}: {:?}",
+                            bar.regions()
+                        );
+                        start += width;
+                    }
+                }
+                assert_eq!(bar.at(Target::NewTab).1, 97..100);
+                if count > 1 {
+                    let other = usize::from(active == 0);
+                    bar.click(bar.start(Target::Tab(other)), switch(other as u32 + 1));
+                }
+                bar.click((height - 1, 98), NEW_TAB);
+            }
+        }
+    }
+}
+
+#[test]
+fn tall_tabs_without_a_notch_overflow_at_both_ends() {
+    let mut bar = Bar::new();
+    bar.mode(&tall(2));
+    let mut tabs: Vec<_> = (0..20)
+        .map(|index| tab(index, &format!("tab{index}"), index == 0))
+        .collect();
+    bar.tabs(&tabs);
+    let rows = bar.render(2, 80);
+    assert!(rows.concat().contains(" →") && !rows.concat().contains('←'));
+    tabs[0].active = false;
+    tabs[10].active = true;
+    bar.tabs(&tabs);
+    let rows = bar.render(2, 80);
+    let text = rows.concat();
+    assert!(text.contains('←') && text.contains('→'), "{rows:?}");
+    assert_eq!(title(&bar, &rows, 10)[0], "tab10");
+    // Both markers select the nearest hidden tab, on either row.
+    let shown: Vec<_> = (0..20)
+        .filter(|index| {
+            let mut regions = bar.regions().iter();
+            regions.any(|region| {
+                region.target == Target::Tab(*index) && region.columns.len() >= MIN_TAB_WIDTH
+            })
+        })
+        .collect();
+    let (first, last) = (shown[0], *shown.last().unwrap());
+    assert_eq!(shown, (first..=last).collect::<Vec<_>>());
+    for row in 0..2 {
+        let before = bar.at(Target::Tab(first)).1.start - 1;
+        let after = bar.at(Target::Tab(last)).1.end;
+        bar.click((row, before), switch(first as u32));
+        bar.click((row, after), switch(last as u32 + 2));
+    }
+}
+
+#[test]
+fn tall_tabs_without_a_notch_keep_the_groups_in_a_row_of_their_own() {
+    for height in [3, 4] {
+        let mut bar = bar_with_ends("zeus", "session", "base", &tall(height));
+        bar.tabs(&grouped_tabs_with_layout());
+        let rows = bar.render(height, 140);
+        let end = 139 - " Alt <[]> ".len();
+        for (target, plus, lines) in [
+            (Target::Group(0), Target::NewGroup, 0..1),
+            (Target::Tab(0), Target::NewTab, 1..height),
+        ] {
+            assert_eq!(bar.start(target), (lines.start, 11), "{rows:?}");
+            assert_eq!(bar.at(plus).1.end, end, "{rows:?}");
+            let taken = bar
+                .regions()
+                .iter()
+                .filter(|region| region.target == target);
+            assert_eq!(
+                taken.map(|region| region.row).collect::<Vec<_>>(),
+                lines.collect::<Vec<_>>()
+            );
+        }
+        let text = rows.concat();
+        assert!(
+            text.contains("(session)") && text.contains(" BASE "),
+            "{rows:?}"
+        );
+        assert!(!text.contains(ARROW));
+        // A hint is beside the groups only, and the tabs do not move.
+        let tabs = tab_regions(&bar);
+        bar.hint(8, "hint-one");
+        assert_eq!(columns_of(&bar.render(height, 140)[0], "hint-one").end, 139);
+        assert_eq!(tab_regions(&bar), tabs);
+    }
+}
+
+/// Whatever the width, nothing overlaps or leaves the bar, and the active tab can be reached.
+#[test]
+fn tall_tabs_without_a_notch_fit_every_width() {
+    for (height, groups, scroll) in [
+        (1, false, false),
+        (2, false, true),
+        (3, false, false),
+        (1, true, false),
+        (3, true, true),
+    ] {
+        let mut bar = bar_with_ends("zeus", "session", "vertical", &tall(height));
+        bar.event(Event::ActivePaneScroll(scroll.then_some((2, 20))));
+        for count in [1, 2, 5, 12] {
+            for active in [0, count / 2, count - 1] {
+                let tabs: Vec<_> = (0..count)
+                    .map(|index| {
+                        let mut tab = tab(index, "some title", index == active);
+                        tab.active_swap_layout_name = Some("vertical".into());
+                        grouped(tab, if groups { index as u32 } else { 0 }, "group")
+                    })
+                    .collect();
+                bar.tabs(&tabs);
+                for hinted in [false, true] {
+                    if hinted {
+                        bar.hint(8, "hint-one");
+                    }
+                    for columns in 1..150 {
+                        let lines = height.max(if groups { 2 } else { 1 });
+                        let drawn = bar.cells(lines, columns);
+                        let case = format!(
+                            "{height} rows, groups {groups}, {active} of {count}, {columns} columns, hint {hinted}: {:?}",
+                            drawn.iter().map(|row| text(row)).collect::<Vec<_>>()
+                        );
+                        assert!(drawn.iter().all(|row| row.len() < columns.max(2)), "{case}");
+                        for row in 0..lines {
+                            let mut taken: Vec<_> = bar
+                                .regions()
+                                .iter()
+                                .filter(|region| region.row == row)
+                                .map(|region| region.columns.clone())
+                                .collect();
+                            taken.sort_by_key(|columns| columns.start);
+                            assert!(
+                                taken.windows(2).all(|pair| pair[0].end <= pair[1].start),
+                                "{case}"
+                            );
+                            assert!(taken.iter().all(|range| range.end < columns), "{case}");
+                        }
+                        if columns >= 40 {
+                            let shown = if groups { 0 } else { active };
+                            assert!(
+                                bar.regions()
+                                    .iter()
+                                    .any(|region| region.target == Target::Tab(shown)
+                                        && region.columns.len() > 3),
+                                "{case}"
+                            );
+                        }
+                    }
+                }
+                assert!(bar.timer());
+            }
+        }
+    }
+}

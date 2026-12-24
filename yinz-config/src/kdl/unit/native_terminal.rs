@@ -1845,6 +1845,13 @@ fn notch_settings_parse_validate_merge_and_roundtrip() {
         .unwrap()
         .terminal
         .notch_mode_enabled());
+    let tall = Config::from_kdl("terminal { tall_tabs true; }", Some(config.clone())).unwrap();
+    assert!(tall.terminal.tall_tabs_enabled() && tall.terminal.notch_mode_enabled());
+    assert!(!config.terminal.tall_tabs_enabled());
+    assert!(tall.to_string(false).unwrap().contains("tall_tabs true"));
+    let off = Config::from_kdl("terminal { tall_tabs false; }", Some(tall)).unwrap();
+    assert!(!off.terminal.tall_tabs_enabled());
+
     let merged = Config::from_kdl("terminal { notch_mode false; }", Some(config)).unwrap();
     assert!(!merged.terminal.notch_mode_enabled());
     assert_eq!(merged.terminal.notch_width, Some(210.5));
@@ -1852,6 +1859,9 @@ fn notch_settings_parse_validate_merge_and_roundtrip() {
     for invalid in [
         "notch_mode 1",
         "notch_mode \"true\"",
+        "tall_tabs 2",
+        "tall_tabs \"true\"",
+        "tall_tabs true false",
         "notch_width -1",
         "notch_width 1025",
         "notch_height \"40\"",

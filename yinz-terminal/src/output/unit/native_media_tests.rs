@@ -2378,6 +2378,7 @@ fn pane_grid_frame_pressure_revokes_and_recovers_once() {
             s.seq,
             &HashSet::new(),
             &HashSet::new(),
+            None,
             &HashSet::new(),
         );
         assert!(bytes.len() + 128 < limit);
@@ -2460,6 +2461,7 @@ fn pane_grid_supplied_compact_content_uses_the_live_target_and_padding_checks() 
         1,
         &HashSet::new(),
         &HashSet::new(),
+        None,
         &HashSet::new(),
     );
     let metrics = PaneMetrics {
@@ -2551,6 +2553,7 @@ fn compact_pane_images_fall_back_for_their_own_pane() {
             seq,
             &images.iter().copied().collect(),
             &HashSet::new(),
+            None,
             &HashSet::new(),
         );
         decode(&frame).unwrap().pane_grids.unwrap().panes

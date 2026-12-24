@@ -2624,3 +2624,45 @@ fn disabled_group_bar_serialization_retains_two_row_layout() {
         "{raw}"
     );
 }
+
+/// A tall bar without a notch has rows but no columns. The window adds the row for the groups, so it
+/// has to hear of them whatever the bar's height is.
+#[test]
+fn tall_rows_without_a_notch_size_the_bar_and_groups_are_known_at_any_height() {
+    use yinz_types::data::CutoutColumns;
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+    let (sender, _receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    let _server = screen_wired_to_server(&mut screen);
+    tab_with_bar(&mut screen, 0, 1, false);
+    tab_with_bar(&mut screen, 1, 1, false);
+    let bar = PluginId::new(2);
+    let show_every_height = |screen: &mut Screen, group_row: bool| {
+        for rows in [0, 2, 3, 1, 0] {
+            let cutout = (rows > 0).then(|| CutoutColumns::tall(rows));
+            screen.update_top_row_cutout(CLIENT, cutout).unwrap();
+            screen.render_to_clients().unwrap();
+            assert_bar_height(screen, 1, rows.max(1));
+            let tab = &screen.core.tabs[&TabId::new(1)];
+            assert_eq!(tab.plugin_top_cutout(bar, CLIENT), cutout);
+            let expected = group_row.then_some(PaneId::Plugin(bar));
+            assert_eq!(tab.group_row_bar(), expected, "{rows}");
+        }
+    };
+    show_every_height(&mut screen, false);
+    screen.restore_tab_group(
+        TabId::new(1),
+        &TiledPaneLayout {
+            tab_group: Some(TabGroupInfo {
+                id: 1,
+                name: "Other".into(),
+            }),
+            ..Default::default()
+        },
+    );
+    screen.sync_tab_bar_rows().unwrap();
+    show_every_height(&mut screen, true);
+    let tab = screen.core.tabs.get_mut(&TabId::new(1)).unwrap();
+    tab.update_tab_groups(false).unwrap();
+    show_every_height(&mut screen, false);
+}

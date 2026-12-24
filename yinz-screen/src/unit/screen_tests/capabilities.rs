@@ -2760,6 +2760,11 @@ fn cutout_columns_translate_into_a_pane_or_miss_it() {
     );
     assert_eq!(cutout.within(0, 30), None);
     assert_eq!(cutout.within(50, 30), None);
+    // Rows that hide nothing are the same in every pane.
+    let tall = CutoutColumns::tall(3);
+    for (x, cols) in [(0, 80), (40, 40), (0, 0)] {
+        assert_eq!(tall.within(x, cols), Some(tall));
+    }
 }
 
 #[test]

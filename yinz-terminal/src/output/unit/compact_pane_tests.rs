@@ -741,3 +741,35 @@ fn pane_titles_that_the_window_cuts_off_stay_with_the_frame() {
     let sent = scene.last_titles.take().unwrap();
     assert_eq!(title_texts(&sent), ["one     "]);
 }
+
+#[test]
+fn a_bar_says_that_it_has_groups_with_and_without_its_own_grid() {
+    let mut scene = two_panes();
+    scene.frame(&full(pane(1), (8, 4), 'a'));
+    let mut frame = |bar: Option<PaneId>, compact: bool| {
+        if compact {
+            scene.scales.insert(pane(1), TextScale::COMPACT);
+        } else {
+            scene.scales.remove(&pane(1));
+        }
+        let mut output = scene.output(&full(pane(1), (8, 4), 'a'));
+        if let Some(bar) = bar {
+            output.set_group_row_bar(CLIENT, bar);
+        }
+        scene.serialize(output)
+    };
+    let mut epoch = 0;
+    for (bar, compact) in [
+        (None, true),
+        (Some(pane(1)), true),
+        (Some(pane(1)), false),
+        (None, false),
+    ] {
+        let grids = frame(bar, compact);
+        assert_eq!(grids.panes[0].group_row, bar.is_some());
+        assert!(!grids.panes[1].group_row);
+        // A window takes a changed entry only in a new epoch.
+        assert!(grids.metrics.epoch > epoch || bar.is_none() && compact);
+        epoch = grids.metrics.epoch;
+    }
+}

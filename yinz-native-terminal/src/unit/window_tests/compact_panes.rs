@@ -1068,6 +1068,24 @@ fn the_first_cutout_report_is_sent_even_without_a_cutout() {
     }
 }
 
+/// The session says which bar has groups. Without a known height the band has two whole rows.
+#[test]
+fn a_tall_band_has_a_row_more_while_the_session_shows_groups() {
+    let mut fixture = Fixture::open(caps::PANE_GRIDS | caps::TALL_TABS, TextScale::COMPACT);
+    let cell = fixture.app.cache.metrics().height;
+    for groups in [false, true, false] {
+        let grids = fixture.app.state.pane_grids.as_mut().unwrap();
+        grids.panes[0].group_row = groups;
+        let band = fixture.app.tall_band(None, 2560);
+        assert_eq!(band.group_row, groups);
+        let rows = 2 + u32::from(groups);
+        assert_eq!(band.height(cell), rows * cell);
+        assert_eq!((band.rows(cell), band.row_pitch(cell)), (rows, cell));
+        let known = fixture.app.tall_band(Some(3 * cell), 2560);
+        assert!(known.rows(cell) > rows);
+    }
+}
+
 /// Before a fullscreen window knows its output, it cannot say that it has no notch.
 #[test]
 fn a_window_that_may_have_a_notch_does_not_report_that_it_has_none() {

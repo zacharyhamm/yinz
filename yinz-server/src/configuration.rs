@@ -57,6 +57,9 @@ fn validate_unsaved_native_settings(
     if current.terminal.notch_height != requested.terminal.notch_height {
         changed.push("notch_height");
     }
+    if current.terminal.tall_tabs_enabled() != requested.terminal.tall_tabs_enabled() {
+        changed.push("tall_tabs");
+    }
     // Effective values, so omission and an explicit 1 (off) are equivalent.
     if current.terminal.minimum_contrast_ratio() != requested.terminal.minimum_contrast_ratio() {
         changed.push("minimum_contrast");
@@ -2049,7 +2052,7 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         font_ligatures, font_features, system_fonts, line_height, cell_width, baseline_offset,
         underline_offset, underline_thickness, padding, padding_top, padding_right,
         padding_bottom, padding_left, padding_balance, padding_color, notch_mode, notch_width,
-        notch_height, minimum_contrast, opacity,
+        notch_height, tall_tabs, minimum_contrast, opacity,
         opacity_mode, blur, startup_mode, initial_columns, initial_rows, cursor_style,
         macos_option_as_alt, cursor_blink, cursor_trail, cursor_unfocused_hollow,
         smooth_scrolling, scroll_animation_duration, button_depth, open_links,

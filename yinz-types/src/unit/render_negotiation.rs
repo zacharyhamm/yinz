@@ -32,6 +32,17 @@ fn render_negotiation_intersects_versions_features_and_media() {
         DISPLAY_CUTOUT
     );
     assert!(offer.accepts(&one_row, None));
+    // Tall tabs need pane grids, which say where the groups are.
+    let tall = |features| {
+        let mut offer = offer.clone();
+        offer.features |= features;
+        let selected = offer.select(None).unwrap();
+        assert!(offer.accepts(&selected, None));
+        selected.features & TALL_TABS
+    };
+    assert_eq!(tall(TALL_TABS), 0);
+    assert_eq!(tall(TALL_TABS | PANE_GRIDS), TALL_TABS);
+    assert_eq!(tall(PANE_GRIDS), 0);
     let synthetic = offer
         .intersect(&[2, 3], SHIFTS | SCROLL | GEOMETRY, None, true)
         .unwrap();

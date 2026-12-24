@@ -176,6 +176,9 @@ pub struct TerminalConfig {
     /// Notch height in logical pixels, overriding the detected value; KDL
     /// accepts 0..=1024.
     pub notch_height: Option<f32>,
+    /// In fullscreen, makes the tab bar as tall as notch mode does, over the whole width where
+    /// notch mode does not apply; unset means `false`, see [`TerminalConfig::tall_tabs_enabled`].
+    pub tall_tabs: Option<bool>,
     /// Minimum WCAG contrast ratio between displayed text and its background;
     /// KDL accepts [`MIN_CONTRAST`]`..=`[`MAX_CONTRAST`]. Unset means 1.0 (off),
     /// see [`TerminalConfig::minimum_contrast_ratio`].
@@ -307,6 +310,11 @@ impl TerminalConfig {
     /// Whether fullscreen windows lay out around a camera notch; unset means `false`.
     pub fn notch_mode_enabled(&self) -> bool {
         self.notch_mode.unwrap_or(false)
+    }
+
+    /// Whether fullscreen windows have a tall tab bar without a notch too; unset means `false`.
+    pub fn tall_tabs_enabled(&self) -> bool {
+        self.tall_tabs.unwrap_or(false)
     }
 
     /// Whether copies use the separate Linux clipboard publisher; unset means `false`.

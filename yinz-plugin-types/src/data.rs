@@ -893,7 +893,8 @@ pub struct ModeInfo {
     pub nested_descend_keys: Vec<KeyWithModifier>,
     /// Columns of this pane's top rows hidden behind a display cutout, such as a
     /// laptop camera notch, for the client being rendered. Set only where the
-    /// cutout overlaps the pane's content.
+    /// cutout overlaps the pane's content. The columns `0..0` hide nothing: the pane's
+    /// top rows are then a tall tab bar in a window without a notch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
     pub top_cutout: Option<CutoutColumns>,
@@ -906,7 +907,7 @@ pub struct ModeInfo {
 }
 
 /// A half-open range of columns, `start..end`, hidden behind a display cutout in the
-/// top `rows` rows.
+/// top `rows` rows. The range `0..0` hides none of them: see [`Self::hides_nothing`].
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CutoutColumns {
@@ -923,9 +924,27 @@ fn one_row() -> usize {
 }
 
 impl CutoutColumns {
+    /// The top `rows` rows of a window that draws them as a tall tab bar without a notch.
+    pub fn tall(rows: usize) -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            rows,
+        }
+    }
+
+    /// Whether these are only tall rows, as from [`Self::tall`].
+    pub fn hides_nothing(self) -> bool {
+        self.start == self.end
+    }
+
     /// This range within a pane spanning screen columns `x..x + cols`, in the
-    /// pane's own columns, or `None` when it misses the pane.
+    /// pane's own columns, or `None` when it misses the pane. Rows that hide nothing
+    /// are the same for every pane.
     pub fn within(self, x: usize, cols: usize) -> Option<Self> {
+        if self.hides_nothing() {
+            return Some(self);
+        }
         let start = self.start.max(x);
         let end = self.end.min(x.saturating_add(cols));
         (start < end).then(|| Self {

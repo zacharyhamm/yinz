@@ -3462,7 +3462,7 @@ impl App {
     /// Wayland window learns its output only after its first frame, and moving a fullscreen
     /// window between outputs of one size and scale sends no resize.
     fn follow_notch_band(&mut self) -> Result<()> {
-        if self.notch_band() == self.published_band {
+        if self.top_band() == self.published_band {
             // The output can also turn out to have no notch.
             return if self.connection_geometry.cutout_reported {
                 Ok(())
@@ -3475,7 +3475,7 @@ impl App {
 
     fn publish_geometry(&mut self, geometry: Geometry) -> Result<()> {
         self.last_measured_geometry = Some(geometry);
-        self.published_band = self.notch_band();
+        self.published_band = self.top_band();
         // Before its baseline is acknowledged, a reopened window reports each resize.
         self.reopen_remeasure(geometry)?;
         self.state
@@ -3587,14 +3587,15 @@ impl App {
     fn notch_undecided(&self) -> bool {
         self.surfaces.as_ref().is_some_and(|surfaces| {
             notch::undecided(
-                self.settings.notch_mode_enabled(),
+                self.settings.notch_mode_enabled() || self.settings.tall_tabs_enabled(),
                 surfaces.window.fullscreen().is_some(),
                 surfaces.window.current_monitor().is_some(),
             )
         })
     }
 
-    /// The top-row columns the notch covers in the current window, if notch mode is active.
+    /// The top-row columns the notch covers in the current window, if notch mode is active. A tall
+    /// tab bar without a notch has only rows.
     fn top_row_cutout(&self) -> Option<yinz_types::data::CutoutColumns> {
         let window = self.surfaces.as_ref()?.size();
         let layout = self.padding_layout();
@@ -3602,8 +3603,11 @@ impl App {
         let metrics = self.cache.metrics();
         let geometry = Geometry::calculate(window.0, window.1, layout, metrics)?;
         let origin = layout.origin(window.0, window.1, geometry.grid, metrics);
-        let (start, end) = band.cutout(origin.0, metrics.width, geometry.grid.cols)?;
         let rows = band.rows(metrics.height) as usize;
+        if band.notch.width == 0 {
+            return Some(yinz_types::data::CutoutColumns::tall(rows));
+        }
+        let (start, end) = band.cutout(origin.0, metrics.width, geometry.grid.cols)?;
         Some(yinz_types::data::CutoutColumns { start, end, rows })
     }
     fn live_geometry(&self) -> Result<Option<Geometry>> {
@@ -3614,22 +3618,90 @@ impl App {
     }
     fn padding_layout(&self) -> PaddingLayout {
         PaddingLayout {
-            band: self.notch_band(),
+            band: self.top_band(),
             ..padding_layout(&self.settings, self.scale)
         }
     }
 
-    /// The notch band, while notch mode is on and the window is fullscreen
-    /// over a whole panel that has a known notch.
-    fn notch_band(&self) -> Option<notch::NotchBand> {
-        if !self.settings.notch_mode_enabled() {
+    /// The band at the top of a fullscreen window: beside the notch in notch mode, or else that
+    /// of a tall tab bar.
+    fn top_band(&self) -> Option<notch::NotchBand> {
+        if !self.settings.notch_mode_enabled() && !self.settings.tall_tabs_enabled() {
             return None;
         }
         let window = &self.surfaces.as_ref()?.window;
         window.fullscreen()?;
-        let size = window.inner_size();
         let monitor = window.current_monitor()?;
-        if !notch::builtin_panel(monitor.name().as_deref()) {
+        let size = window.inner_size();
+        if let Some(notch) = self.notch_on(&monitor, size) {
+            return Some(self.band(notch, size.width));
+        }
+        let tall = self.settings.tall_tabs_enabled()
+            && (!self.connection_geometry.received_frame
+                || self
+                    .state
+                    .negotiated(yinz_types::render_negotiation::TALL_TABS));
+        tall.then(|| {
+            let height = self.detected_notch.tall_height(
+                &self.settings,
+                self.scale,
+                self.notch_panel(window, &monitor, size),
+            );
+            self.tall_band(height, size.width)
+        })
+    }
+
+    /// The band of a tall tab bar as high as the notch, or as two rows if that is unknown.
+    fn tall_band(&self, height: Option<u32>, window_width: u32) -> notch::NotchBand {
+        let two_rows = 2 * self.cache.metrics().height.max(1);
+        notch::NotchBand {
+            most_rows: if height.is_some() { u32::MAX } else { 2 },
+            group_row: self
+                .state
+                .pane_grids
+                .as_ref()
+                .is_some_and(|grids| grids.panes.iter().any(|pane| pane.group_row)),
+            ..self.band(
+                notch::NotchBand::tall(height.unwrap_or(two_rows)),
+                window_width,
+            )
+        }
+    }
+
+    fn notch_panel(
+        &self,
+        window: &Window,
+        monitor: &winit::monitor::MonitorHandle,
+        size: PhysicalSize<u32>,
+    ) -> notch::Panel {
+        if notch::builtin_panel(monitor.name().as_deref()) {
+            return notch::Panel::BuiltIn {
+                pixel_ratio: f64::from(size.width) / f64::from(monitor.size().width.max(1)),
+            };
+        }
+        // Only a detected height is measured in the other panel's pixels.
+        let measured = self.detected_notch.height.is_some() && self.settings.notch_height.is_none();
+        notch::Panel::Other {
+            built_in_scale: measured
+                .then(|| {
+                    window.available_monitors().find(|monitor| {
+                        let name = monitor.name();
+                        name.is_some() && notch::builtin_panel(name.as_deref())
+                    })
+                })
+                .flatten()
+                .map(|monitor| monitor.scale_factor()),
+        }
+    }
+
+    /// The notch, while notch mode is on and the fullscreen window covers a whole panel that has a
+    /// known one.
+    fn notch_on(
+        &self,
+        monitor: &winit::monitor::MonitorHandle,
+        size: PhysicalSize<u32>,
+    ) -> Option<notch::NotchGeometry> {
+        if !self.settings.notch_mode_enabled() || !notch::builtin_panel(monitor.name().as_deref()) {
             return None;
         }
         let monitor = monitor.size();
@@ -3644,17 +3716,19 @@ impl App {
         // Without fractional scaling, a Wayland compositor has the window draw at the next
         // whole scale and shrinks it onto the panel.
         let pixel_ratio = f64::from(size.width) / f64::from(monitor.width.max(1));
-        let notch = self
-            .detected_notch
-            .geometry(&self.settings, self.scale, pixel_ratio)?;
+        self.detected_notch
+            .geometry(&self.settings, self.scale, pixel_ratio)
+    }
+
+    fn band(&self, notch: notch::NotchGeometry, window_width: u32) -> notch::NotchBand {
         let compact = !self.connection_geometry.received_frame
             || self
                 .state
                 .negotiated(yinz_types::render_negotiation::COMPACT_TAB_BAR);
-        Some(notch::NotchBand {
+        notch::NotchBand {
             notch,
             compact: compact.then(|| self.compact_row()).flatten(),
-            window_width: size.width,
+            window_width,
             // Until its first frame a session is taken to be a current one, so that the usual
             // attach does not resize it twice.
             multirow: !self.connection_geometry.received_frame
@@ -3663,7 +3737,9 @@ impl App {
                     .negotiated(yinz_types::render_negotiation::DISPLAY_CUTOUT_ROWS),
             text: self.cache.text_span(),
             gap: self.cache.metrics().stroke,
-        })
+            most_rows: u32::MAX,
+            group_row: false,
+        }
     }
     /// The configured `opacity` and `opacity_mode`.
     fn configured_transparency(&self) -> crate::render::scene::Transparency {

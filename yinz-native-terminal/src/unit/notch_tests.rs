@@ -12,6 +12,8 @@ fn band(width: u32, height: u32, window_width: u32) -> NotchBand {
             height: u32::MAX / 2,
         },
         gap: 1,
+        most_rows: u32::MAX,
+        group_row: false,
     }
 }
 
@@ -349,4 +351,114 @@ fn notch_mode_applies_only_to_a_built_in_panel() {
     for name in ["DP-1", "HDMI-A-1", "DVI-D-1", "Unknown-1"] {
         assert!(!builtin_panel(Some(name)), "{name}");
     }
+}
+
+#[test]
+fn tall_tabs_are_as_high_as_the_notch_where_that_is_known() {
+    let detected = DetectedNotch {
+        height: Some(64),
+        model: None,
+    };
+    let none = TerminalConfig::default();
+    let set = |height| TerminalConfig {
+        notch_height: Some(height),
+        ..TerminalConfig::default()
+    };
+    let built_in = |pixel_ratio| Panel::BuiltIn { pixel_ratio };
+    let other = |built_in_scale| Panel::Other { built_in_scale };
+    for (settings, scale, panel, height) in [
+        (&none, 2.0, built_in(1.0), Some(64)),
+        (&none, 2.0, built_in(3414.0 / 2560.0), Some(85)),
+        // The same logical height on another monitor, if the panel's scale is known.
+        (&none, 1.0, other(Some(2.0)), Some(32)),
+        (&none, 1.5, other(Some(2.0)), Some(48)),
+        (&none, 1.0, other(None), None),
+        (&none, 1.0, other(Some(0.0)), None),
+        (&set(30.0), 1.5, built_in(1.0), Some(45)),
+        (&set(30.0), 1.5, other(None), Some(45)),
+        (&set(0.0), 1.5, built_in(1.0), None),
+    ] {
+        assert_eq!(
+            detected.tall_height(settings, scale, panel),
+            height,
+            "{scale} {panel:?}"
+        );
+    }
+    let unknown = DetectedNotch::default();
+    assert_eq!(unknown.tall_height(&none, 2.0, built_in(1.0)), None);
+    assert_eq!(unknown.tall_height(&none, 2.0, other(Some(2.0))), None);
+    assert_eq!(
+        unknown.tall_height(&set(30.0), 2.0, built_in(1.0)),
+        Some(60)
+    );
+}
+
+#[test]
+fn a_tall_band_has_no_more_than_its_most_rows() {
+    // Three rows of these letters fit in two cells.
+    let loose = NotchBand {
+        text: TextSpan { top: 6, height: 18 },
+        notch: NotchBand::tall(60),
+        ..band(0, 60, 2560)
+    };
+    assert_eq!(loose.rows(30), 3);
+    let two = NotchBand {
+        most_rows: 2,
+        ..loose
+    };
+    assert_eq!(
+        (two.rows(30), two.row_pitch(30), two.height(30)),
+        (2, 30, 60)
+    );
+}
+
+/// The row for the groups takes exactly a cell, and no letters are cut for it.
+#[test]
+fn a_tall_band_adds_a_cell_for_the_group_row() {
+    use crate::text::font::{points_to_pixels, FontStack};
+
+    let mut added = 0;
+    for points in 8..30 {
+        let normal = FontStack::embedded(points_to_pixels(points as f32)).unwrap();
+        let compact = FontStack::embedded(points_to_pixels(points as f32 * 0.8)).unwrap();
+        let cell = normal.metrics().height;
+        let (small, letters) = (compact.metrics().height, compact.text_span().height);
+        for compact in [None, Some((small, letters))] {
+            for height in 1..=128 {
+                let plain = NotchBand {
+                    notch: NotchBand::tall(height),
+                    text: normal.text_span(),
+                    gap: normal.metrics().stroke,
+                    compact,
+                    ..band(0, height, 2560)
+                };
+                let grouped = NotchBand {
+                    group_row: true,
+                    ..plain
+                };
+                let case = format!("{points} points, {height} pixels, {compact:?}");
+                let extra = grouped.rows(cell) - plain.rows(cell);
+                assert!(extra <= 1, "{case}");
+                assert!(compact.is_some() || extra == 1, "{case}");
+                assert_eq!(
+                    grouped.height(cell),
+                    plain.height(cell) + extra * cell,
+                    "{case}"
+                );
+                if extra == 0 {
+                    continue;
+                }
+                added += 1;
+                let pitch = grouped.row_pitch(cell);
+                assert!(pitch >= plain.row_pitch(cell), "{case}");
+                assert!(grouped.rows_height(cell) <= grouped.height(cell), "{case}");
+                if compact.is_some() {
+                    for rows in 1..=grouped.rows(cell) {
+                        assert!(rows * cell / small * letters <= rows * pitch, "{case}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(added > 4000, "{added}");
 }

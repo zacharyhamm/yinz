@@ -392,7 +392,8 @@ fn stacked_rows(height: usize) -> (usize, usize) {
     ((height / 2).saturating_sub(1), height.div_ceil(2))
 }
 
-/// The room for tiles on each side of a cutout. A row without one has only a left side.
+/// The room for tiles on each side of a cutout. A row without one has only a left side. Tall rows
+/// that hide nothing have only a right side: their cutout is empty and in front of everything.
 #[derive(Clone, Copy)]
 struct Spaces {
     left: usize,
@@ -1416,8 +1417,10 @@ impl TabBar {
         strip: &Strip,
         spaces: Spaces,
     ) -> Option<(Range<usize>, Spaces)> {
+        // Beside a notch the left side has room for a tab. Tall rows without one have no left side.
+        let one_side = spaces.left == 0;
         let from = |start| {
-            let left = spaces.reserve(false, self.marker_width(strip, start, true))?;
+            let left = spaces.reserve(one_side, self.marker_width(strip, start, true))?;
             let mut end = strip.count.min(start + left.capacity());
             // A narrower range can add a digit to the right marker.
             loop {
@@ -1464,11 +1467,18 @@ impl TabBar {
         gap: CutoutColumns,
     ) -> Option<Row> {
         let mut row = Row::new(strip);
+        let one_side = gap.hides_nothing();
+        let button = self.button(strip, strip.count).cols();
+        let limit = if one_side {
+            cols.checked_sub(button)?
+        } else {
+            gap.start
+        };
         if let Some(names) = strip.ends.left.shared() {
             row.push(names.clone(), None);
             row.marked = strip.ends.heading.mark == Mark::AfterHost;
         } else if strip.ends.left.own() {
-            if self.host_line(strip.ends.heading).room() + MIN_TAB_WIDTH > gap.start {
+            if self.host_line(strip.ends.heading).room() + MIN_TAB_WIDTH > limit {
                 return None;
             }
             let names = (strip.height > 1 && strip.ends.left.stacked())
@@ -1476,21 +1486,27 @@ impl TabBar {
                 .flatten();
             self.prefix(
                 &mut row,
-                gap.start,
+                limit,
                 strip.ends.heading,
                 names.as_ref(),
                 &|_| MIN_TAB_WIDTH,
             );
         }
         row.names = row.len;
-        let left = gap.start.checked_sub(row.cols)?;
-        if left < MIN_TAB_WIDTH {
+        if limit.checked_sub(row.cols)? < MIN_TAB_WIDTH {
             return None;
         }
-        let right = cols.checked_sub(gap.end + self.button(strip, strip.count).cols())?;
+        let (left, start) = if one_side {
+            (0, row.cols)
+        } else {
+            (gap.start - row.cols, gap.end)
+        };
+        let right = cols.checked_sub(start + button)?;
         let spaces = Spaces { left, right };
+        // Whether a tab needs some of the right side.
+        let tab_on_right = one_side || strip.count > 1;
         let (mut status, reserved) = if strip.ends.right.own() {
-            let budget = if strip.count > 1 {
+            let budget = if tab_on_right {
                 right.saturating_sub(MIN_TAB_WIDTH)
             } else {
                 right
@@ -1512,7 +1528,7 @@ impl TabBar {
         };
         let width = reserved.max(status.as_ref().map_or(0, Block::cols));
         let mut spaces = spaces.reserve(true, width)?;
-        if strip.ends.right.shared().is_some() && strip.count > 1 && spaces.right < MIN_TAB_WIDTH {
+        if strip.ends.right.shared().is_some() && tab_on_right && spaces.right < MIN_TAB_WIDTH {
             return None;
         }
         let (range, free) = self.notch_range(viewer, strip, spaces).or_else(|| {
@@ -1556,7 +1572,7 @@ impl TabBar {
         row.place(
             self.button(strip, place),
             Some(strip.plus),
-            gap.end + spaces.right,
+            start + spaces.right,
         );
         if let Some(status) = status {
             let start = cols - status.cols();
@@ -1698,7 +1714,7 @@ impl TabBar {
             let mut row = Row::new(strip);
             row.push(names.clone(), None);
             row.marked = strip.ends.heading.mark == Mark::AfterHost;
-            (row, whole.reserve(false, names.room())?)
+            (row, whole.reserve(gap.hides_nothing(), names.room())?)
         } else {
             beside_own_names()
         };
@@ -2602,9 +2618,15 @@ impl TabBar {
         shown: Status,
     ) -> (Option<Block>, usize) {
         let right = spaces.right;
+        // A single tab is on the left, if there is a left side.
+        let free = if spaces.left == 0 {
+            right.saturating_sub(MIN_TAB_WIDTH)
+        } else {
+            right
+        };
         let status = self
             .indicator(height, shown)
-            .filter(|block| block.room() <= right);
+            .filter(|block| block.room() <= free);
         if self.tabs.len() == 1 {
             return (status, 0);
         }

@@ -21,6 +21,14 @@ impl Tab {
         }
     }
 
+    /// The builtin tab bar at the top that has a row of groups, or gets one once it has two rows.
+    /// This does not depend on the rows it has now: a window makes a tall bar higher for it.
+    pub fn group_row_bar(&self) -> Option<PaneId> {
+        (self.tab_bar_rows().groups > 1)
+            .then(|| self.tiled_panes.top_tab_bar())
+            .flatten()
+    }
+
     /// Records how many top rows the viewers' display cutouts cross and grows or shrinks the tab
     /// bar to match. Returns whether the pane geometry changed. A viewer awaiting a cutout
     /// keeps the current rows so that reattaching does not resize the panes twice.

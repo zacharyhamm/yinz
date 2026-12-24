@@ -862,6 +862,13 @@ fn test_client_messages() {
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout { columns: None });
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout {
         columns: Some(yinz_types::data::CutoutColumns {
+            start: 0,
+            end: 0,
+            rows: 3,
+        }),
+    });
+    test_client_roundtrip!(ClientToServerMsg::TopRowCutout {
+        columns: Some(yinz_types::data::CutoutColumns {
             start: 55,
             end: 72,
             rows: 2
@@ -7259,7 +7266,7 @@ fn notify_if_yielded_agent_control_roundtrip() {
 }
 
 #[test]
-fn a_top_row_cutout_covers_a_row_by_default_and_must_not_be_empty() {
+fn a_top_row_cutout_covers_a_row_by_default_and_is_empty_only_at_the_start() {
     use crate::client_server_contract::client_server_contract::{
         client_to_server_msg, ClientToServerMsg as ProtoClientToServerMsg, CutoutColumnsMsg,
         TopRowCutoutMsg,
@@ -7280,6 +7287,8 @@ fn a_top_row_cutout_covers_a_row_by_default_and_must_not_be_empty() {
         })
     };
     assert!(decode(9, 9).is_err());
+    assert!(decode(9, 0).is_err());
+    assert!(decode(0, 0).is_ok());
     assert_eq!(
         decode(9, 12).unwrap(),
         ClientToServerMsg::TopRowCutout {

@@ -102,6 +102,7 @@ impl Output {
         self.native_scroll.remove(&client);
         self.overlay_kitty_tags.remove(&client);
         self.changeable_panes.remove(&client);
+        self.group_row_bars.remove(&client);
 
         let mut stale = changed || state.skipped.is_some();
         let mut skipped = state.skipped.unwrap_or_default();

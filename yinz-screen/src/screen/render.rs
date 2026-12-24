@@ -1216,6 +1216,11 @@ impl Screen {
                 .map(|(_, entry)| entry.pane)
                 .collect(),
         );
+        if render.agreement.features & yinz_types::render_negotiation::TALL_TABS != 0
+            && let Some(bar) = tab.group_row_bar()
+        {
+            output.set_group_row_bar(client, bar);
+        }
         output.set_native_geometry(client, geometry, scroll);
     }
 

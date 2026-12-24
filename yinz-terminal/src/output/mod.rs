@@ -1069,6 +1069,8 @@ pub struct Output {
     pane_local: HashMap<ClientId, native::PaneLocalPass>,
     /// Panes whose text size each client can change.
     changeable_panes: HashMap<ClientId, HashSet<PaneId>>,
+    /// The tab bar that has a row of groups, for each client whose window can be told.
+    group_row_bars: HashMap<ClientId, PaneId>,
     /// Clients for which a pane's grid changed size this frame.
     resized_pane_grids: HashSet<ClientId>,
     sixel_chunks: HashMap<ClientId, Vec<PaneSixels>>,

@@ -1059,7 +1059,8 @@ interface ModeInfo {
   nested_ascend_keys: KeyWithModifier[]; session_ascended: boolean | null; nested_descend_keys: KeyWithModifier[];
   // Columns of this pane's top `rows` rows behind the rendering client's display cutout (a camera
   // notch), in the cells the pane has for that client: compact ones where its text is compact.
-  // Present only where the cutout overlaps the pane's content.
+  // Present only where the cutout overlaps the pane's content. `start` and `end` are both 0 if nothing
+  // is hidden: the rows are then a tall tab bar in a window without a notch.
   top_cutout?: {start: Integer; end: Integer; rows: Integer};
   // Whether the client reached the session over SSH. Absent means unknown, as for a client from an
   // older build. A `shared true` plugin gets an update for each client, so keep this by actor.

@@ -446,6 +446,7 @@ impl GridState {
         seq: u64,
         image_panes: &HashSet<PaneId>,
         changeable: &HashSet<PaneId>,
+        group_row: Option<PaneId>,
         bars: &HashSet<PaneId>,
     ) {
         let old = self.binding.take();
@@ -483,6 +484,7 @@ impl GridState {
             let mut entry = PaneGrid {
                 token,
                 changeable: changeable.contains(&pane),
+                group_row: group_row == Some(pane),
                 ..Default::default()
             };
             if let Some(grid) = self.panes.get(&pane) {
@@ -796,5 +798,8 @@ impl Output {
     }
     pub fn set_changeable_panes(&mut self, client: ClientId, panes: HashSet<PaneId>) {
         self.changeable_panes.insert(client, panes);
+    }
+    pub fn set_group_row_bar(&mut self, client: ClientId, bar: PaneId) {
+        self.group_row_bars.insert(client, bar);
     }
 }

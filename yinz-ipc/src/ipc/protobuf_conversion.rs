@@ -585,7 +585,8 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                             .context("top row cutout start does not fit")?;
                         let end = usize::try_from(columns.end)
                             .context("top row cutout end does not fit")?;
-                        if start >= end {
+                        // Only a tall tab bar without a notch has no columns.
+                        if start >= end && (start, end) != (0, 0) {
                             return Err(anyhow!("empty top row cutout {start}..{end}"));
                         }
                         let rows = usize::try_from(columns.rows)

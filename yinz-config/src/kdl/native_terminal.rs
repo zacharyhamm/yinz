@@ -116,7 +116,7 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
         }
         if matches!(
             name,
-            "blur" | "clipboard_publisher" | "notch_mode" | "predictive_echo"
+            "blur" | "clipboard_publisher" | "notch_mode" | "tall_tabs" | "predictive_echo"
         ) && (!plain_positional
             || node.ty().is_some()
             || node.entries()[0].ty().is_some()

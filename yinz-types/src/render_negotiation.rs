@@ -32,6 +32,10 @@ pub const PANE_TITLES: u32 = 4096;
 /// window which draws typed text early learns when the program ignored a key. Needs frame
 /// version 4.
 pub const INPUT_ACKS: u32 = 8192;
+/// With `PANE_GRIDS`: the server takes a cutout without columns, the top rows that a window without
+/// a notch draws as a tall tab bar, and says which bar needs one more for its groups with
+/// `structured_render::PaneGrid::group_row`.
+pub const TALL_TABS: u32 = 16384;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -42,8 +46,13 @@ pub const CHUNKED: u32 = 4;
 const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
 const PRODUCED: u32 =
     LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT | DISPLAY_CUTOUT_ROWS;
-const READABLE: u32 =
-    PRODUCED | PANE_GRIDS | COMPACT_TAB_BAR | PANE_TEXT_SCALES | PANE_TITLES | INPUT_ACKS;
+const READABLE: u32 = PRODUCED
+    | PANE_GRIDS
+    | COMPACT_TAB_BAR
+    | PANE_TEXT_SCALES
+    | PANE_TITLES
+    | INPUT_ACKS
+    | TALL_TABS;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -154,7 +163,7 @@ impl Offer {
             features &= !INPUT_ACKS;
         }
         if features & PANE_GRIDS == 0 {
-            features &= !(COMPACT_TAB_BAR | PANE_TEXT_SCALES | PANE_TITLES);
+            features &= !(COMPACT_TAB_BAR | PANE_TEXT_SCALES | PANE_TITLES | TALL_TABS);
         }
         let mut media = if features & (KITTY | SIXEL) != 0 {
             INLINE

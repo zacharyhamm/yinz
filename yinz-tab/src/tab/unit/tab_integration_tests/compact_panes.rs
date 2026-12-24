@@ -780,6 +780,23 @@ fn compact_tab_bar_under_a_notch_is_told_the_cutout_in_its_own_cells() {
     draw(&mut tab, true);
     assert_eq!(told().last(), Some(&own));
 
+    // Rows of a tall bar without a notch have no columns in either size of cells.
+    let tall = Some(CutoutColumns::tall(3));
+    let mode_info = ModeInfo {
+        top_cutout: tall,
+        ..Default::default()
+    };
+    tab.change_mode_info(mode_info, CLIENT);
+    draw(&mut tab, true);
+    assert_eq!(content_size(&tab), (80, 3));
+    assert_eq!(grid_size(&tab, CLIENT), Some((100, 3)));
+    assert_eq!(told().last(), Some(&tall));
+    let mode_info = ModeInfo {
+        top_cutout: Some(cutout(33, 47, 2)),
+        ..Default::default()
+    };
+    tab.change_mode_info(mode_info, CLIENT);
+
     // The window makes room beside the notch for compact letters alone.
     let half = TextScale::from_percent(50).unwrap();
     draw_at(&mut tab, true, half);

@@ -4,6 +4,9 @@
 //! under the notch form the top-row cutout, which the session passes to the tab
 //! bar so it lays its parts out around it.
 //!
+//! `tall_tabs` reserves the same band in any other fullscreen window. Nothing is hidden there, so
+//! the cutout has rows but no columns.
+//!
 //! Asahi Linux shows the notch area when `appledrm.show_notch=1` and records the
 //! notch height in the display controller's device-tree node. The width is not
 //! recorded anywhere, so it comes from a table of measured models or from the
@@ -92,6 +95,33 @@ impl DetectedNotch {
         })?;
         (width > 0 && height > 0).then_some(NotchGeometry { width, height })
     }
+
+    /// How high a tall tab bar is on `panel` so that it looks as it does beside the notch.
+    /// `None` when the notch's height there is unknown or zero.
+    pub(crate) fn tall_height(
+        &self,
+        settings: &TerminalConfig,
+        scale: f64,
+        panel: Panel,
+    ) -> Option<u32> {
+        let height = match (settings.notch_height, panel) {
+            (Some(logical), _) => f64::from(logical) * scale,
+            (None, Panel::BuiltIn { pixel_ratio }) => f64::from(self.height?) * pixel_ratio,
+            (None, Panel::Other { built_in_scale }) => {
+                f64::from(self.height?) / built_in_scale.filter(|scale| *scale > 0.0)? * scale
+            },
+        };
+        Some(height.round() as u32).filter(|height| *height > 0)
+    }
+}
+
+/// Where a tall tab bar is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Panel {
+    /// On the panel that has the notch, whose pixels `pixel_ratio` window pixels each cover.
+    BuiltIn { pixel_ratio: f64 },
+    /// On another monitor, with the scale of the built-in panel if that is on.
+    Other { built_in_scale: Option<f64> },
 }
 
 /// Whether a monitor named `name` may be the built-in panel the notch belongs
@@ -113,9 +143,11 @@ pub(crate) fn undecided(enabled: bool, fullscreen: bool, output_known: bool) -> 
     enabled && fullscreen && !output_known
 }
 
-/// The band notch mode reserves at the top of the window, in physical pixels.
+/// The band that notch mode or a tall tab bar reserves at the top of the window, in physical
+/// pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NotchBand {
+    /// Without a width, this is a tall tab bar that has no notch.
     pub notch: NotchGeometry,
     /// The window width the notch is centred in.
     pub window_width: u32,
@@ -128,12 +160,32 @@ pub(crate) struct NotchBand {
     pub compact: Option<(u32, u32)>,
     /// The least space between the letters of two rows.
     pub gap: u32,
+    /// The most rows to put in the height, even if more fit.
+    pub most_rows: u32,
+    /// Whether to add a cell to the height, and one row, for the tab groups. The grid has as many
+    /// rows with it as without it, so the window reports no other size when groups come and go.
+    pub group_row: bool,
 }
 
 impl NotchBand {
-    /// The band's height: the notch height, or one cell when a single row's cell is taller.
+    /// A tall tab bar's band of this height, without a notch.
+    pub(crate) fn tall(height: u32) -> NotchGeometry {
+        NotchGeometry { width: 0, height }
+    }
+
+    /// The band's height: the notch height, or one cell when a single row's cell is taller, and
+    /// a cell for the tab groups.
     pub(crate) fn height(self, cell_height: u32) -> u32 {
-        if self.rows(cell_height) > 1 {
+        let group_row = if self.has_group_row(cell_height) {
+            cell_height.max(1)
+        } else {
+            0
+        };
+        self.height_without_groups(cell_height) + group_row
+    }
+
+    fn height_without_groups(self, cell_height: u32) -> u32 {
+        if self.rows_without_groups(cell_height) > 1 {
             self.notch.height
         } else {
             self.notch.height.max(cell_height.max(1))
@@ -143,12 +195,28 @@ impl NotchBand {
     /// How many grid rows the band holds: as many as fit in it without cutting ASCII letters,
     /// and at least one.
     pub(crate) fn rows(self, cell_height: u32) -> u32 {
+        self.rows_without_groups(cell_height) + u32::from(self.has_group_row(cell_height))
+    }
+
+    /// Whether there is a row for the tab groups. Normal letters have room for it, but the rows of
+    /// a compact bar do not divide evenly, so its letters may not.
+    fn has_group_row(self, cell_height: u32) -> bool {
+        let rows = self.rows_without_groups(cell_height) + 1;
+        let height = self.height_without_groups(cell_height) + cell_height.max(1);
+        let pitch = cell_height.max(1).min(height / rows);
+        self.group_row
+            && self.compact.is_none_or(|(cell, text)| {
+                (1..=rows).all(|base| (base * cell_height / cell.max(1)) * text <= base * pitch)
+            })
+    }
+
+    fn rows_without_groups(self, cell_height: u32) -> u32 {
         if !self.multirow {
             return 1;
         }
         let whole = self.notch.height / cell_height.max(1);
         let tight = (self.notch.height + self.gap) / (self.text.height + self.gap).max(1);
-        let mut rows = whole.max(tight).max(1);
+        let mut rows = whole.max(tight).min(self.most_rows).max(1);
         if let Some((cell, text)) = self.compact {
             // A centred tab can occupy any suffix of the band. Only a bar covering the
             // whole band gets the extra pixels outside the frame's evenly spaced rows.
@@ -173,7 +241,7 @@ impl NotchBand {
         let cell = cell_height.max(1);
         match self.rows(cell_height) {
             1 => cell,
-            rows => cell.min(self.notch.height / rows),
+            rows => cell.min(self.height(cell_height) / rows),
         }
     }
 
