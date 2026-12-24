@@ -39,7 +39,9 @@ const REPLAY_CAPACITY: usize = 4 * 1024 * 1024;
 /// back up, so this is long. But it is not infinite: a server that crashed and
 /// never came back would otherwise leave a process and a supervisor running
 /// here forever, with nothing on this machine aware they were abandoned.
-const ORPHAN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+///
+/// The session that lost the pane keeps trying for as long, see `reader::RECONNECT_FOR`.
+pub(super) const ORPHAN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Overrides `ORPHAN_TIMEOUT`, so a test can watch a pane be reclaimed without
 /// waiting half an hour for it.

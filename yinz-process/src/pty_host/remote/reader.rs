@@ -17,43 +17,82 @@ use std::collections::VecDeque;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use yinz_types::internal_ids::TerminalId;
 
 use tokio::io::unix::AsyncFd;
+use tokio::time::Instant;
 use yinz_runtime::errors::prelude::{Context as _, FatalError as _};
 use yinz_types::input::command::RunCommand;
 
-use super::conn::{RemoteConn, RemoteGitProbe, RemoteStatus};
-use super::protocol::{self, BrokerToServerMsg, Frame};
+use super::conn::{RemoteConn, RemoteGitProbe, RemoteStatus, ResumeRefusedError};
+use super::protocol::{self, BrokerToServerMsg, Frame, ResumeRefusal};
 use crate::pty_host::client::{AgentReportCb, QuitCb};
 use crate::AsyncReader;
 
 pub use async_trait::async_trait;
 
-/// How many times to try before admitting the pane is gone.
-const RECONNECT_ATTEMPTS: u32 = 8;
-const RECONNECT_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
-const RECONNECT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Overrides `RECONNECT_ATTEMPTS`.
+const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(250);
+const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(10);
+/// How long to go on trying before leaving the next try to the user.
 ///
-/// A test seam. Walking the full ladder to exhaustion takes upwards of a minute,
-/// nearly all of it spent asleep, which is too long to pay for a test that only
-/// wants to see the giving-up.
+/// The broker reclaims the pane after the same time, unless it has not heard that the link is
+/// down. In that case the pane is still there, however long the outage was.
+const RECONNECT_FOR: Duration = super::session::ORPHAN_TIMEOUT;
+
+/// Ends the tries after this many instead of after `RECONNECT_FOR`.
+///
+/// A test seam: a test that wants to see what comes after them cannot wait for half an hour.
 pub const RECONNECT_ATTEMPTS_ENV: &str = "YINZ_REMOTE_RECONNECT_ATTEMPTS";
 
-fn reconnect_attempts() -> u32 {
-    match std::env::var(RECONNECT_ATTEMPTS_ENV) {
-        Ok(attempts) => match attempts.trim().parse::<u32>() {
-            Ok(attempts) if attempts > 0 => attempts,
-            _ => {
-                log::warn!(
-                    "ignoring {RECONNECT_ATTEMPTS_ENV}={attempts:?}: expected a positive count"
-                );
-                RECONNECT_ATTEMPTS
-            },
+fn reconnect_attempts() -> Option<u32> {
+    let attempts = std::env::var(RECONNECT_ATTEMPTS_ENV).ok()?;
+    match attempts.trim().parse::<u32>() {
+        Ok(attempts) if attempts > 0 => Some(attempts),
+        _ => {
+            log::warn!("ignoring {RECONNECT_ATTEMPTS_ENV}={attempts:?}: expected a positive count");
+            None
         },
-        Err(_) => RECONNECT_ATTEMPTS,
+    }
+}
+
+/// A lost connection, and how far the way back has got.
+///
+/// Kept in the reader rather than in the future that `read` returns, which is dropped when a
+/// migration pauses the reader.
+struct Outage {
+    since: Instant,
+    attempts: u32,
+    delay: Duration,
+    /// When to try next. `None` leaves it to the user.
+    retry_at: Option<Instant>,
+    /// Why the last try failed, or why there was no point in one.
+    error: String,
+}
+
+impl Outage {
+    fn retrying_after(delay: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            since: now,
+            attempts: 0,
+            delay,
+            retry_at: Some(now + delay),
+            error: String::new(),
+        }
+    }
+
+    /// Record a failed try and schedule the next one, unless there have been enough.
+    fn failed(&mut self, error: String) {
+        self.attempts += 1;
+        self.error = error;
+        self.delay = (self.delay * 2).clamp(RECONNECT_INITIAL_DELAY, RECONNECT_MAX_DELAY);
+        let now = Instant::now();
+        let exhausted = match reconnect_attempts() {
+            Some(limit) => self.attempts >= limit,
+            None => now + self.delay > self.since + RECONNECT_FOR,
+        };
+        self.retry_at = (!exhausted).then_some(now + self.delay);
     }
 }
 
@@ -71,6 +110,10 @@ pub struct RemoteReader {
     inbuf: Vec<u8>,
     /// Set once `ChildExited` has been seen and the decoded backlog is drained.
     finished: bool,
+    /// Set while the connection is lost.
+    outage: Option<Outage>,
+    /// Set once the broker has said that it no longer has the pane.
+    gone: Option<String>,
     /// How many bytes at the front of `decoded` this side made up rather than
     /// received.
     ///
@@ -108,6 +151,8 @@ impl RemoteReader {
             decoded: VecDeque::new(),
             inbuf: Vec::new(),
             finished: false,
+            outage: None,
+            gone: None,
             synthetic_prefix: 0,
             on_exit: Mutex::new(None),
             cmd: RunCommand::default(),
@@ -152,7 +197,7 @@ impl RemoteReader {
             let socket = self
                 .pending
                 .take()
-                .expect("RemoteReader used after transport loss");
+                .ok_or_else(|| io::Error::other("a remote pane has no connection to read"))?;
             self.async_fd = Some(AsyncFd::new(socket)?);
         }
         Ok(self.async_fd.as_mut().unwrap())
@@ -181,92 +226,160 @@ impl RemoteReader {
         self.synthetic_prefix += bytes.len();
     }
 
-    /// Get the pane's connection back, blocking this reader until it is up.
+    /// Note that the connection is gone, and start getting it back.
     ///
-    /// Parking here rather than returning an error is the whole mechanism:
-    /// `TerminalBytes::listen` has exactly two exits, `Ok(0)` and `Err`, and
-    /// both tear the pane down and kill the child. For a local pty that is
-    /// right — the master closing *is* the child going away. Over a network it
-    /// is not, and a pane whose process is running perfectly well on another
-    /// machine must not be closed because a packet went missing.
-    async fn reconnect(&mut self) -> Result<(), io::Error> {
-        // A cancelled reconnect could leave `pending` and `async_fd` empty,
-        // while its blocking SSH worker continues changing the connection.
-        // Migration must wait for this transition before pausing the reader.
-        self.migration_pause_safe.send_replace(false);
-        let result = self.reconnect_inner().await;
-        self.migration_pause_safe.send_replace(true);
-        result
-    }
-
-    async fn reconnect_inner(&mut self) -> Result<(), io::Error> {
-        self.conn.mark_transport_lost();
-        if !self.conn.can_reconnect() {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                format!(
-                    "lost the connection to {} while its pane was still running, and this pane \
-                     has no way to reconnect",
-                    self.conn.display_host()
-                ),
-            ));
-        }
+    /// This is not the end of the pane. `TerminalBytes::listen` has exactly two exits, `Ok(0)` and
+    /// `Err`, and both report the pane's command as exited: the pane closes, or offers to run the
+    /// command again. For a local pty that is right, because the master closing *is* the child
+    /// going away. Over a network the process is still running, however long the link stays down,
+    /// and running the command again would start a second copy of it.
+    ///
+    /// Fails if this pane has no way to reconnect.
+    fn lose_connection(&mut self, error: io::Error) -> io::Result<()> {
         // Whatever was mid-flight belongs to a socket that no longer exists; a
         // partial frame would resume mid-length and read payload as a header.
         self.inbuf.clear();
         self.async_fd = None;
         self.pending = None;
-        self.announce_disconnected();
-
-        let attempts = reconnect_attempts();
-        let mut delay = RECONNECT_INITIAL_DELAY;
-        for attempt in 1..=attempts {
-            tokio::time::sleep(delay).await;
-            // `reconnect` runs ssh, so it must not run on the async runtime.
-            let conn = self.conn.clone();
-            let result = tokio::task::spawn_blocking(move || conn.reconnect())
-                .await
-                .map_err(|e| io::Error::other(format!("reconnect task failed: {e}")))?;
-
-            match result {
-                Ok((socket, dropped)) => {
-                    socket.set_nonblocking(true)?;
-                    self.pending = Some(socket);
-                    self.on_reconnected(dropped);
-                    return Ok(());
-                },
-                Err(e) => {
-                    log::warn!(
-                        "reconnect to {} failed (attempt {attempt}/{attempts}): {e:#}",
-                        self.conn.display_host()
-                    );
-                    delay = (delay * 2).min(RECONNECT_MAX_DELAY);
-                },
-            }
+        if self.conn.child_exit().is_some() {
+            // Nothing is left to come back for.
+            self.finished = true;
+            return Ok(());
         }
-
-        // Out of attempts. Now — and only now — is this pane genuinely over, and
-        // the error is the honest report of why.
-        Err(io::Error::new(
-            io::ErrorKind::ConnectionReset,
-            format!(
-                "gave up reconnecting to {} after {attempts} attempts",
-                self.conn.display_host()
-            ),
-        ))
+        self.conn.mark_transport_lost();
+        if !self.conn.can_reconnect() {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "lost the connection to {} while its pane was still running, and this pane \
+                     has no way to reconnect: {error}",
+                    self.conn.display_host()
+                ),
+            ));
+        }
+        // There is no "pane disconnected" render path in this codebase, and adding one is a
+        // Screen/Tab/Pane change out of proportion to the need. Synthetic bytes go through the
+        // ordinary output path, so nothing else has to know.
+        let host = self.conn.display_host();
+        if error.kind() == io::ErrorKind::InvalidData {
+            // The replay would bring the same bytes again, so do not go round in circles.
+            log::error!("cannot read the remote pane {}: {error}", self.pane());
+            self.outage = Some(Outage {
+                retry_at: None,
+                error: error.to_string(),
+                ..Outage::retrying_after(Duration::ZERO)
+            });
+            self.offer_retry();
+        } else {
+            log::warn!(
+                "lost the remote pane {}, reconnecting: {error}",
+                self.pane()
+            );
+            self.outage = Some(Outage::retrying_after(RECONNECT_INITIAL_DELAY));
+            self.inject_line(33, &format!("disconnected from {host} — reconnecting"));
+        }
+        Ok(())
     }
 
-    /// Tell the user, in the pane itself.
+    /// Take the next step out of an outage: wait until it is time, then try once.
     ///
-    /// There is no "pane disconnected" render path in this codebase, and adding
-    /// one is a Screen/Tab/Pane change out of proportion to the need. Synthetic
-    /// bytes go through the ordinary output path, so nothing else has to know.
-    fn announce_disconnected(&mut self) {
-        let notice = format!(
-            "\r\n\x1b[33m── disconnected from {} — reconnecting ──\x1b[0m\r\n",
-            self.conn.display_host()
+    /// The waits may be dropped at any point and started over, which lets a migration pause a pane
+    /// that is disconnected.
+    async fn recover(&mut self) {
+        let Some(outage) = &self.outage else {
+            return;
+        };
+        match outage.retry_at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => {
+                self.conn.retry_requested().await;
+                self.outage = Some(Outage::retrying_after(Duration::ZERO));
+                let host = self.conn.display_host();
+                self.inject_line(33, &format!("reconnecting to {host}"));
+                return;
+            },
+        }
+
+        // Dropped from here on, the blocking worker would go on to change the connection with
+        // nobody left to take its socket. Migration must wait before pausing the reader.
+        self.migration_pause_safe.send_replace(false);
+        // `reconnect` runs ssh, so it must not run on the async runtime.
+        let conn = self.conn.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let (socket, dropped) = conn.reconnect()?;
+            socket
+                .set_nonblocking(true)
+                .context("failed to make a reconnected socket non-blocking")?;
+            anyhow::Ok((socket, dropped))
+        })
+        .await
+        .context("a reconnect task failed")
+        .and_then(|result| result);
+        match result {
+            Ok((socket, dropped)) => {
+                self.outage = None;
+                self.pending = Some(socket);
+                self.on_reconnected(dropped);
+            },
+            Err(e) => self.reconnect_failed(e),
+        }
+        self.migration_pause_safe.send_replace(true);
+    }
+
+    fn reconnect_failed(&mut self, e: anyhow::Error) {
+        // It can fail after it has replaced the socket.
+        self.conn.mark_transport_lost();
+        let unknown = e
+            .downcast_ref::<ResumeRefusedError>()
+            .is_some_and(|refused| refused.kind == ResumeRefusal::Unknown);
+        let error = format!("{e:#}");
+        if unknown {
+            log::warn!("the remote pane {} is gone: {error}", self.pane());
+            self.outage = None;
+            self.inject_line(31, &error);
+            self.gone = Some(error);
+            return;
+        }
+        let pane = self.pane();
+        let Some(outage) = &mut self.outage else {
+            return;
+        };
+        // One host that is down fails every pane on it for as long as it is, in the same way.
+        if outage.error != error {
+            log::warn!("reconnecting the remote pane {pane} failed, and will be retried: {error}");
+        }
+        outage.failed(error);
+        if outage.retry_at.is_none() {
+            log::warn!("no longer reconnecting the remote pane {pane} by itself");
+            self.offer_retry();
+        }
+    }
+
+    /// Leave the next try to the user, and say so.
+    fn offer_retry(&mut self) {
+        let host = self.conn.display_host();
+        let error = self.outage.as_ref().map_or("", |outage| &outage.error);
+        let state = format!("still disconnected from {host}: {error}");
+        let hint = format!(
+            "The process may still be running there. Press Enter to try again. After closing this \
+             pane, recover it with: yinz pty-host adopt --host {} {}",
+            self.conn.host(),
+            self.conn.pane_token()
         );
-        self.inject(notice.as_bytes());
+        self.inject_line(33, &state);
+        self.inject_line(33, &hint);
+        self.conn.offer_retry();
+    }
+
+    fn pane(&self) -> String {
+        format!("{} on {}", self.conn.pane_token(), self.conn.display_host())
+    }
+
+    /// Show a line of our own, in the ANSI color `color`.
+    fn inject_line(&mut self, color: u8, text: &str) {
+        // Text from ssh or the far machine must not be able to control the terminal.
+        let text = text.replace(char::is_control, " ");
+        self.inject(format!("\r\n\x1b[{color}m── {text} ──\x1b[0m\r\n").as_bytes());
     }
 
     fn on_reconnected(&mut self, dropped: u64) {
@@ -425,10 +538,10 @@ impl AsyncReader for RemoteReader {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, io::Error> {
         let result = self.read_inner(buf).await;
         // Both of `TerminalBytes::listen`'s exits, not just the clean one. A
-        // reader that gave up reconnecting, or hit a protocol error, has ended
-        // the pane just as surely — and leaving it unreported is what strands a
-        // dead pane on screen. `child_exit` is `None` in those cases, which is
-        // exactly what a supervisor dying reports on the local path.
+        // reader whose broker no longer has the pane has ended it just as surely
+        // — and leaving it unreported is what strands a dead pane on screen.
+        // `child_exit` is `None` in that case, which is exactly what a supervisor
+        // dying reports on the local path. A lost connection gets neither.
         if matches!(result, Ok(0) | Err(_)) {
             self.report_exit(self.conn.child_exit().flatten());
         }
@@ -444,8 +557,19 @@ impl RemoteReader {
             if !self.decoded.is_empty() {
                 return Ok(self.drain_into(buf));
             }
-            if self.consume_frames()? {
-                self.finished = true;
+            if let Some(gone) = &self.gone {
+                return Err(io::Error::new(io::ErrorKind::ConnectionReset, gone.clone()));
+            }
+            if self.outage.is_some() {
+                self.recover().await;
+                continue;
+            }
+            match self.consume_frames() {
+                Ok(ended) => self.finished |= ended,
+                Err(error) => {
+                    self.lose_connection(error)?;
+                    continue;
+                },
             }
             if !self.decoded.is_empty() {
                 continue;
@@ -460,7 +584,13 @@ impl RemoteReader {
 
             let conn = self.conn.clone();
             let has_pending = conn.has_pending_writes();
-            let async_fd = self.get_async_fd()?;
+            let async_fd = match self.get_async_fd() {
+                Ok(async_fd) => async_fd,
+                Err(error) => {
+                    self.lose_connection(error)?;
+                    continue;
+                },
+            };
             let mut guard = tokio::select! {
                 ready = async_fd.readable() => ready?,
                 ready = async_fd.writable(), if has_pending => {
@@ -470,8 +600,10 @@ impl RemoteReader {
                         Ok(false) => {},
                         Err(error) => {
                             drop(ready);
-                            log::warn!("remote pane write failed ({error:#}); trying to reconnect");
-                            self.reconnect().await?;
+                            self.lose_connection(io::Error::new(
+                                io::ErrorKind::ConnectionReset,
+                                format!("{error:#}"),
+                            ))?;
                         },
                     }
                     continue;
@@ -486,29 +618,20 @@ impl RemoteReader {
             let n = match read {
                 Ok(Ok(n)) => n,
                 Ok(Err(e)) => {
-                    log::warn!("remote pane read failed ({e}); trying to reconnect");
-                    self.reconnect().await?;
+                    self.lose_connection(e)?;
                     continue;
                 },
                 Err(_would_block) => continue,
             };
 
             if n == 0 {
-                // The socket hit EOF. What that means depends entirely on
-                // whether the broker told us why.
-                match self.conn.child_exit() {
-                    Some(_) => {
-                        self.finished = true;
-                        return Ok(0);
-                    },
-                    _ => {
-                        // The pane is still running on the other machine; only
-                        // the path to it is gone. Go and get it back rather than
-                        // reporting an end that has not happened.
-                        self.reconnect().await?;
-                        continue;
-                    },
-                }
+                // The socket hit EOF. Unless the broker told us why, the pane is
+                // still running on the other machine; only the path to it is gone.
+                self.lose_connection(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "the connection was closed",
+                ))?;
+                continue;
             }
 
             self.inbuf.extend_from_slice(&chunk[..n]);

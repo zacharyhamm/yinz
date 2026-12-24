@@ -255,11 +255,11 @@ async fn a_child_exit_is_reported_to_the_pty_thread() {
     );
 }
 
-/// Giving up on a reconnect ends the pane just as surely as the child exiting,
+/// A pane that has no way back has ended just as surely as if its child had exited,
 /// and has to be reported the same way — with no status, exactly as a dead
 /// supervisor is reported on the local path.
 #[tokio::test]
-async fn giving_up_on_a_reconnect_is_reported_as_the_end_of_the_pane() {
+async fn a_loss_without_a_way_to_reconnect_is_reported_as_the_end_of_the_pane() {
     let (reader, _conn, peer) = reader_pair();
     let (seen, cb) = exit_recorder();
     // No reconnector, so the first transport loss is terminal.
@@ -416,9 +416,11 @@ async fn output_larger_than_the_callers_buffer_is_not_truncated() {
 // The point of all of this: a dropped link must not end a pane whose process is
 // still running on the other machine.
 
-use crate::pty_host::remote::conn::{Reconnected, Reconnector};
+use crate::pty_host::remote::conn::{Reconnected, Reconnector, ResumeRefusedError};
+use crate::pty_host::remote::protocol::ResumeRefusal;
 use std::sync::mpsc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// Hands back a fresh socketpair each time, and tells the test about it so it
 /// can play the broker on the other end.
@@ -429,6 +431,8 @@ struct TestReconnector {
     /// a real broker would replay from.
     seen: Mutex<Vec<u64>>,
     fail_first: Mutex<u32>,
+    /// What the broker answers when the link is up again, if it refuses.
+    refusal: Mutex<Option<ResumeRefusal>>,
 }
 
 impl Reconnector for TestReconnector {
@@ -444,6 +448,13 @@ impl Reconnector for TestReconnector {
                 *fails -= 1;
                 return Err(yinz_runtime::errors::prelude::anyhow!("still down"));
             }
+        }
+        if let Some(kind) = *self.refusal.lock().unwrap() {
+            return Err(ResumeRefusedError {
+                kind,
+                message: "build-box would not give this pane back".to_owned(),
+            }
+            .into());
         }
         self.seen.lock().unwrap().push(received);
         let (ours, theirs) = UnixStream::pair().expect("socketpair failed");
@@ -474,6 +485,7 @@ fn reconnecting_pair(dropped: u64, fail_first: u32) -> ReconnectingPair {
         dropped,
         seen: Mutex::new(Vec::new()),
         fail_first: Mutex::new(fail_first),
+        refusal: Mutex::new(None),
     });
     let conn = Arc::new(
         RemoteConn::new(
@@ -571,8 +583,9 @@ async fn a_resize_made_during_an_outage_is_sent_again_on_reconnect() {
         }
     });
 
-    let mut buf = [0u8; 256];
-    let read = reader.read(&mut buf);
+    // The outage is announced before the first try to end it.
+    read_until(&mut reader, "disconnected").await;
+    let read = read_until(&mut reader, "reconnected");
     tokio::pin!(read);
     // Resize into the outage: `last_size` records it, the send cannot land.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -810,5 +823,196 @@ async fn a_ping_is_answered_and_does_not_reach_the_screen() {
             .decode_control::<ServerToBrokerMsg>()
             .unwrap(),
         ServerToBrokerMsg::Pong
+    );
+}
+
+/// Read until `needle` has been shown. The pane must not end before.
+async fn read_until(reader: &mut RemoteReader, needle: &str) -> String {
+    let mut got = String::new();
+    while !got.contains(needle) {
+        let mut buf = [0; 1024];
+        let read = reader
+            .read(&mut buf)
+            .await
+            .unwrap_or_else(|e| panic!("the pane ended before {needle:?}: {e}. It showed: {got}"));
+        assert!(
+            read > 0,
+            "the pane ended before {needle:?}. It showed: {got}"
+        );
+        got.push_str(&String::from_utf8_lossy(&buf[..read]));
+    }
+    got
+}
+
+/// The process of a pane that cannot be reached is still running. Ending the pane would offer to
+/// run its command again on Enter, which starts a second copy.
+#[tokio::test(start_paused = true)]
+async fn a_pane_whose_link_stays_down_is_not_reported_as_exited() {
+    let (reader, conn, peer, _peer_rx, rc) = reconnecting_pair(0, u32::MAX);
+    let (seen, cb) = exit_recorder();
+    let mut reader = reader.on_exit(TerminalId::new(7), RunCommand::default(), cb);
+    drop(peer);
+
+    let notice = read_until(&mut reader, "adopt --host build-box tok").await;
+    assert!(notice.contains("disconnected from build-box"), "{notice}");
+    assert!(notice.contains("still down"), "{notice}");
+    assert!(notice.contains("Press Enter"), "{notice}");
+    // Nobody waits for longer than the broker keeps the pane.
+    let attempts = u32::MAX - *rc.fail_first.lock().unwrap();
+    assert!((180..200).contains(&attempts), "{attempts} attempts");
+
+    // It does nothing more by itself, and stays.
+    let mut buf = [0; 64];
+    let idle = tokio::time::timeout(Duration::from_secs(24 * 3600), reader.read(&mut buf));
+    assert!(idle.await.is_err());
+    assert_eq!(u32::MAX - *rc.fail_first.lock().unwrap(), attempts);
+    assert_eq!(*seen.lock().unwrap(), []);
+    assert_eq!(conn.child_exit(), None);
+}
+
+/// Until `RECONNECT_FOR` has passed, input neither reaches the pane nor changes the schedule.
+#[tokio::test(start_paused = true)]
+async fn a_key_reconnects_a_pane_that_has_stopped_trying() {
+    let (mut reader, conn, peer, peer_rx, rc) = reconnecting_pair(0, u32::MAX);
+    drop(peer);
+    read_until(&mut reader, "disconnected").await;
+    assert!(conn.write_input(b"early").is_err());
+    read_until(&mut reader, "adopt --host").await;
+
+    // The link is still down: the pane starts over instead of ending.
+    let failed_before = *rc.fail_first.lock().unwrap();
+    assert!(conn.write_input(b"").is_err());
+    let error = conn.write_input(b"\r").unwrap_err();
+    assert!(error.to_string().contains("was lost"), "{error}");
+    assert!(conn.write_input(b"\r").is_err());
+    let notice = read_until(&mut reader, "adopt --host").await;
+    assert!(notice.contains("reconnecting to build-box"), "{notice}");
+    assert!(*rc.fail_first.lock().unwrap() < failed_before);
+
+    // And now it is up.
+    *rc.fail_first.lock().unwrap() = 0;
+    conn.write_input(b"\r").unwrap_err();
+    read_until(&mut reader, "reconnected").await;
+    let mut peer = peer_rx.recv().unwrap();
+    assert!(!conn.transport_lost());
+    write_output(&mut peer, b"output").unwrap();
+    read_until(&mut reader, "output").await;
+    conn.write_input(b"input").unwrap();
+    assert_eq!(
+        protocol::read_frame(&mut peer).unwrap(),
+        Some(Frame::Input(b"input".to_vec())),
+        "a key that asked for the retry was sent to the pane"
+    );
+}
+
+/// The broker has answered that the process cannot be reached any more. Now the pane is over, and
+/// running its command again is the right offer.
+#[tokio::test(start_paused = true)]
+async fn a_pane_that_the_broker_no_longer_has_ends_with_an_explanation() {
+    let (reader, _conn, peer, _peer_rx, rc) = reconnecting_pair(0, 3);
+    *rc.refusal.lock().unwrap() = Some(ResumeRefusal::Unknown);
+    let (seen, cb) = exit_recorder();
+    let mut reader = reader.on_exit(TerminalId::new(7), RunCommand::default(), cb);
+    drop(peer);
+
+    read_until(&mut reader, "would not give this pane back").await;
+    assert_eq!(*seen.lock().unwrap(), [], "ended before it said why");
+    for _ in 0..2 {
+        let mut buf = [0; 64];
+        let error = match reader.read(&mut buf).await {
+            // The rest of the notice.
+            Ok(read) => {
+                assert!(read > 0);
+                reader.read(&mut buf).await.unwrap_err()
+            },
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("would not give"), "{error}");
+    }
+    assert_eq!(*seen.lock().unwrap(), [None]);
+}
+
+/// Somebody else has the pane, and may let go of it.
+#[tokio::test(start_paused = true)]
+async fn a_pane_that_another_session_holds_is_not_given_up() {
+    let (mut reader, _conn, peer, _peer_rx, rc) = reconnecting_pair(0, 0);
+    *rc.refusal.lock().unwrap() = Some(ResumeRefusal::AlreadyAttached);
+    drop(peer);
+    read_until(&mut reader, "disconnected").await;
+    let mut buf = [0; 64];
+    let waiting = tokio::time::timeout(Duration::from_secs(600), reader.read(&mut buf));
+    assert!(waiting.await.is_err(), "the pane ended or said something");
+    *rc.refusal.lock().unwrap() = None;
+    read_until(&mut reader, "reconnected").await;
+}
+
+/// A broker that sends something this side cannot read has not said that the process ended either.
+/// A replay would bring the same bytes, so the next try is left to the user.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_message_does_not_end_the_pane_or_repeat_forever() {
+    let (reader, conn, mut peer, peer_rx, rc) = reconnecting_pair(0, 0);
+    let (seen, cb) = exit_recorder();
+    let mut reader = reader.on_exit(TerminalId::new(7), RunCommand::default(), cb);
+    let mut framed = Vec::new();
+    write_output(&mut framed, b"before").unwrap();
+    write_control(&mut framed, &"NotAMessage").unwrap();
+    send(&mut peer, &framed);
+
+    let shown = read_until(&mut reader, "adopt --host").await;
+    assert!(shown.starts_with("before"), "{shown}");
+    let mut buf = [0; 64];
+    let idle = tokio::time::timeout(Duration::from_secs(3600), reader.read(&mut buf));
+    assert!(idle.await.is_err());
+    assert!(rc.seen.lock().unwrap().is_empty());
+    assert_eq!(*seen.lock().unwrap(), []);
+
+    conn.write_input(b"\r").unwrap_err();
+    read_until(&mut reader, "reconnected").await;
+    assert_eq!(
+        *rc.seen.lock().unwrap(),
+        [6],
+        "resumed from the wrong place"
+    );
+    drop(peer_rx);
+}
+
+/// A migration pauses the reader by dropping the future that `read` returned.
+#[tokio::test(start_paused = true)]
+async fn a_disconnected_pane_can_be_paused_at_any_wait() {
+    let (mut reader, conn, peer, _peer_rx, rc) = reconnecting_pair(0, u32::MAX);
+    let mut safe = reader.migration_pause_safety().unwrap();
+    drop(peer);
+    read_until(&mut reader, "disconnected").await;
+
+    let mut buf = [0; 2048];
+    let mut shown = String::new();
+    while !shown.contains("adopt --host") {
+        // Paused at whatever point this happens to hit, as soon as that is safe.
+        let read = tokio::select! {
+            biased;
+            () = async {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                safe.wait_for(|safe| *safe).await.unwrap();
+            } => continue,
+            read = reader.read(&mut buf) => read.unwrap(),
+        };
+        shown.push_str(&String::from_utf8_lossy(&buf[..read]));
+    }
+    *rc.fail_first.lock().unwrap() = 0;
+    // Asked for while nobody is reading.
+    conn.write_input(b"\r").unwrap_err();
+    read_until(&mut reader, "reconnected").await;
+}
+
+/// The far machine writes some of what the notices say.
+#[tokio::test(start_paused = true)]
+async fn an_error_in_a_notice_cannot_control_the_terminal() {
+    let (mut reader, _conn, _peer) = reader_pair();
+    reader.inject_line(31, "a\x1b]0;title\x07\nb");
+    let mut buf = [0; 128];
+    let read = reader.read(&mut buf).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&buf[..read]),
+        "\r\n\x1b[31m── a ]0;title  b ──\x1b[0m\r\n"
     );
 }

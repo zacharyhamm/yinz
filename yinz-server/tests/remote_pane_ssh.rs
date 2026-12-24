@@ -84,11 +84,11 @@ const PROXY_NAME: &str = "sshd";
 /// under a loaded test run is not a fast machine.
 const SETTLE: Duration = Duration::from_secs(15);
 
-/// Overrides `RECONNECT_ATTEMPTS` for this whole process.
+/// Limits how often a pane tries to reconnect, for this whole process.
 ///
 /// Five attempts is a ladder of 250 ms + 500 + 1 s + 2 s + 4 s. Long enough that
 /// a two-second outage is comfortably ridden out, short enough that the test
-/// which *wants* the giving-up does not spend a minute asleep to get it.
+/// which *wants* the giving-up does not spend half an hour asleep to get it.
 const RECONNECT_ATTEMPTS: &str = "5";
 
 // ---------------------------------------------------------------------------
@@ -2258,39 +2258,40 @@ fn an_outage_longer_than_the_ring_says_how_much_was_lost() {
     remote_sh(&format!("rm -f {trigger}"));
 }
 
-/// A link that never comes back is the one case where the pane really is over,
-/// and the error has to say so rather than looking like a child exit.
+/// A link that stays down says nothing about the process, so the pane stops trying but does not
+/// end: ending it would offer to run the command again, next to the one that is still running.
 #[test]
 #[ignore]
-fn a_reconnect_gives_up_after_its_attempts_are_exhausted() {
+fn a_pane_whose_reconnects_are_exhausted_waits_for_a_key() {
     let hosts = start();
     let marker = marker("give-up");
     let pane = open_pane(&hosts, &idle_marked(&marker));
     pane.wait_for_output(&format!("{marker}-started"));
+    let before = remote_pids(&marker);
+    assert_eq!(before.len(), 1);
 
-    let error = with_link_down(|| {
-        pane.wait_until_ended(Duration::from_secs(60))
-            .expect_err("a permanently dead link should not look like a clean exit")
+    let notice = with_link_down(|| {
+        pane.wait_for_output_within("Press Enter to try again", Duration::from_secs(60))
     });
-
-    assert!(
-        error.contains("gave up reconnecting"),
-        "unexpected error after exhausting the reconnect attempts: {error}"
-    );
-    assert!(
-        error.contains(HOST),
-        "the error should name the machine that went away: {error}"
-    );
+    for part in [HOST, pane.conn.pane_token()] {
+        assert!(notice.contains(part), "the notice misses {part}: {notice}");
+    }
     assert_eq!(
         pane.conn.child_exit(),
         None,
         "giving up on the transport must not be reported as the child exiting"
     );
 
-    // The far side does not know any of this happened; its pane is simply
-    // unclaimed. Reclaiming it is the reaper's job, tested below.
-    assert_eq!(remote_pids(&marker).len(), 1);
-    remote_sh(&format!("pkill -f {} || true", shell_quote(&marker)));
+    pane.conn
+        .write_input(b"\r")
+        .expect_err("input was accepted for a pane that cannot be reached");
+    pane.wait_for_output_within("reconnected", Duration::from_secs(60));
+    assert_eq!(
+        remote_pids(&marker),
+        before,
+        "the pane runs another process"
+    );
+    pane.close();
 }
 
 /// Make the far machine deaf to the connections it has, so it does not hear of their end.

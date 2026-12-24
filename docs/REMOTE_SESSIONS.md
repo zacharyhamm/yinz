@@ -544,7 +544,19 @@ The first retry starts immediately. Further retries wait 1, 2, 4, 8, 16, then 30
 
 Recovery attaches to the active host and session, following session renames and picker handoffs. It never creates or resurrects a session, even when the original command used `--create`. A replacement is installed after its first render is ready, then fully repaints and receives the current terminal size and negotiated capabilities. It uses normal attachment focus selection.
 
-Retries continue indefinitely for connection refusals, network failures, timeouts, and unknown SSH failures (whose diagnostics are retained in the client log). Confirmed authentication, host-key, compatibility, installation, forwarding-permission, and missing-session errors stop recovery with a diagnostic. Explicit server exit, detach, and session-switch messages retain their normal behavior. Initial attachment failures still exit normally without automatic retries. Remote panes have a separate reconnect policy.
+Retries continue indefinitely for connection refusals, network failures, timeouts, and unknown SSH failures (whose diagnostics are retained in the client log). Confirmed authentication, host-key, compatibility, installation, forwarding-permission, and missing-session errors stop recovery with a diagnostic. Explicit server exit, detach, and session-switch messages retain their normal behavior. Initial attachment failures still exit normally without automatic retries. Remote panes have [a separate reconnect policy](#remote-panes-after-a-lost-connection).
+
+### Remote panes after a lost connection
+
+A pane opened with `--remote-host` in a local session keeps its process running on that host while the connection is lost. The pane says that it is disconnected and tries again after 0.25 seconds, then waits up to 10 seconds between tries. It does not end, and its command is not run again. Input typed while it is disconnected is discarded.
+
+After 30 minutes the pane stops trying by itself and shows the last error. Press Enter to start over. The key only starts the reconnect and is not sent to the process.
+
+The host ends a process that no session has held for 30 minutes. If that has happened when the pane reconnects, or the host restarted, the pane says that the host no longer has it and ends like a pane whose command exited.
+
+Closing a disconnected pane leaves the process running on the host until those 30 minutes are over. `yinz pty-host list --host HOST` shows it, and `yinz pty-host adopt --host HOST TOKEN` puts it back on screen. If the lost connection still counts as attached on the host, `adopt` first asks the session behind it for an answer, and takes the pane over after 15 seconds without one. This check needs a current Yinz on both machines.
+
+### Errors
 
 | Error | Action |
 | --- | --- |

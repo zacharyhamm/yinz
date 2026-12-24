@@ -18,8 +18,8 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::input::command::RunCommand;
 
 use super::protocol::{
-    self, BrokerToServerMsg, ChildSignal, Frame, ServerToBrokerMsg, FRAME_HEADER_LEN,
-    MAX_STREAM_PAYLOAD,
+    self, BrokerToServerMsg, ChildSignal, Frame, ResumeRefusal, ServerToBrokerMsg,
+    FRAME_HEADER_LEN, MAX_STREAM_PAYLOAD,
 };
 use crate::pty_host::protocol::WireWinsize;
 
@@ -73,6 +73,24 @@ pub struct Reconnected {
     pub dropped: u64,
 }
 
+/// The broker answered a resume, and said no. The kind says whether it could ever say yes.
+///
+/// An error type of its own so that a caller can ask, rather than reading the prose a human is
+/// meant to see.
+#[derive(Debug)]
+pub struct ResumeRefusedError {
+    pub kind: ResumeRefusal,
+    pub message: String,
+}
+
+impl std::fmt::Display for ResumeRefusedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ResumeRefusedError {}
+
 /// How to get this pane's connection back.
 ///
 /// Belongs to one attachment of one pane, which the broker recognises it by: see
@@ -82,6 +100,8 @@ pub struct Reconnected {
 /// state and speaks frames, and reconnecting is somebody else's transport
 /// problem.
 pub trait Reconnector: Send + Sync {
+    /// Fails with a [`ResumeRefusedError`] if the broker refused. Every other failure says nothing
+    /// about the pane, whose process has to be assumed to be running.
     fn reconnect(&self, host: &str, pane_token: &str, received: u64) -> Result<Reconnected>;
 }
 
@@ -97,6 +117,10 @@ pub struct RemoteConn {
     git_probe: Mutex<Option<RemoteGitProbe>>,
     git_probe_target: Mutex<Option<(String, Option<String>)>>,
     transport_lost: AtomicBool,
+    /// Set while the reader waits for the user before it tries to reconnect again. See
+    /// [`Self::offer_retry`].
+    retry_offered: AtomicBool,
+    retry_requested: tokio::sync::Notify,
     /// A label for diagnostics, and the address to reconnect to.
     host: String,
     /// How the broker names this pane on a resume.
@@ -146,6 +170,8 @@ impl RemoteConn {
             git_probe: Mutex::new(None),
             git_probe_target: Mutex::new(None),
             transport_lost: AtomicBool::new(false),
+            retry_offered: AtomicBool::new(false),
+            retry_requested: tokio::sync::Notify::new(),
             host,
             pane_token,
             cmd,
@@ -180,6 +206,10 @@ impl RemoteConn {
             .to_anyhow()
             .context("failed to lock a remote pane's outbound queue")?;
         if out.broken {
+            // The input is still refused: whoever sent it must not believe that it arrived.
+            if !buf.is_empty() && self.retry_offered.swap(false, Ordering::SeqCst) {
+                self.retry_requested.notify_one();
+            }
             return Err(anyhow!(
                 "the connection to {} was lost, so this pane cannot be written to",
                 self.display_host()
@@ -660,6 +690,16 @@ impl RemoteConn {
 
     pub fn child_exit(&self) -> Option<Option<i32>> {
         self.child_exit.lock().ok().and_then(|s| *s)
+    }
+
+    /// Have the next input to the pane end [`Self::retry_requested`].
+    pub(super) fn offer_retry(&self) {
+        self.retry_offered.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait for input to the disconnected pane, after [`Self::offer_retry`].
+    pub(super) async fn retry_requested(&self) {
+        self.retry_requested.notified().await;
     }
 
     pub fn mark_transport_lost(&self) {

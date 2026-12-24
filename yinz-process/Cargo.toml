@@ -41,4 +41,6 @@ two-face = { version = "=0.5.1", default-features = false, features = ["syntect-
 
 [dev-dependencies]
 hegeltest = "0.29.3"
+# `test-util` pauses the clock, so that a test can cross half an hour of outage at once.
+tokio = { workspace = true, features = ["test-util"] }
 yinz-test-support = { path = "../yinz-test-support" }

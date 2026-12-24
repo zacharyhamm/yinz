@@ -1313,7 +1313,7 @@ impl UnixPtyBackend {
             if conn.transport_lost() {
                 return Err(anyhow!(
                     "the connection to {} is down and this pane is reconnecting, so it cannot \
-                     be moved yet — try again once it is back",
+                     be moved yet — try again once it is back, or close the pane",
                     conn.host()
                 ));
             }

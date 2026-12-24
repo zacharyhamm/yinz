@@ -42,7 +42,7 @@ use crate::ssh::{
 #[cfg(test)]
 use crate::ssh::{SshOutputCapture, SSH_OUTPUT_CAPACITY};
 
-use super::conn::{Reconnected, Reconnector, RemoteConn};
+use super::conn::{Reconnected, Reconnector, RemoteConn, ResumeRefusedError};
 use super::env;
 use super::protocol::{
     self, BrokerToServerMsg, Frame, HolderCheck, RemotePaneEntry, ResumeRefusal, ServerToBrokerMsg,
@@ -67,24 +67,6 @@ const RESUME_RETRY_WINDOW: Duration = Duration::from_millis(1000);
 /// forward was never reached. See `resume_over`.
 const RESUME_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const RESUME_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-
-/// A refusal that says whether waiting could change the answer.
-///
-/// Its own error type so the retry above can ask, rather than reading the prose
-/// a human is meant to see.
-#[derive(Debug)]
-struct ResumeRefusedError {
-    kind: ResumeRefusal,
-    message: String,
-}
-
-impl std::fmt::Display for ResumeRefusedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
-    }
-}
-
-impl std::error::Error for ResumeRefusedError {}
 
 /// What `yinz --pty-broker ensure` prints on the remote.
 #[derive(Debug, Clone, Deserialize)]
