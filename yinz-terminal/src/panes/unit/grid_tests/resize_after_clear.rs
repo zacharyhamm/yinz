@@ -535,23 +535,25 @@ fn a_pane_that_is_scrolled_back_resizes_like_one_that_is_not(tc: hegel::TestCase
 fn output_after_a_resize_does_not_overwrite_a_line_that_fills_the_width() {
     let full = "0123456789".repeat(6);
     let history: String = (0..20).map(|n| format!("old{n}\r\n")).collect();
-    let content = format!("{history}{full} \x08\x1b[K");
-    for sizes in [
-        &[(6, 60), (12, 60)][..],
-        &[(6, 60)],
-        &[(16, 60)],
-        &[(12, 60)],
-        &[(12, 30)],
-        &[(12, 20), (8, 60)],
-    ] {
-        let mut grid = create_grid_with_size_and_raw(12, 60, content.as_bytes());
-        for &(rows, columns) in sizes {
-            grid.force_change_size(rows, columns);
+    for erase in ["\x08\x1b[K", "\r\x1b[2K", "\x08\x1b[J", "\x1b[1K\r"] {
+        let content = format!("{history}{full} {erase}");
+        for sizes in [
+            &[(6, 60), (12, 60)][..],
+            &[(6, 60)],
+            &[(16, 60)],
+            &[(12, 60)],
+            &[(12, 30)],
+            &[(12, 20), (8, 60)],
+        ] {
+            let mut grid = create_grid_with_size_and_raw(12, 60, content.as_bytes());
+            for &(rows, columns) in sizes {
+                grid.force_change_size(rows, columns);
+            }
+            feed_bytes(&mut grid, b"NEXT\r\n");
+            let text = grid.dump_screen(true);
+            assert!(text.contains(&full), "{erase:?} {sizes:?}: {text}");
+            assert!(text.contains("NEXT"), "{erase:?} {sizes:?}: {text}");
         }
-        feed_bytes(&mut grid, b"NEXT\r\n");
-        let text = grid.dump_screen(true);
-        assert!(text.contains(&full), "{sizes:?}: {text}");
-        assert!(text.contains("NEXT"), "{sizes:?}: {text}");
     }
 }
 

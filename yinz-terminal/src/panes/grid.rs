@@ -2088,6 +2088,10 @@ impl Grid {
                     let width = trim_at + excess_width_until_trim_at;
                     line.truncate(width.max(width_for_cursors(line_index)));
                 }
+                // Erasing a whole row leaves it without any cells.
+                for _ in line.width()..width_for_cursors(line_index) {
+                    line.push(EMPTY_TERMINAL_CHARACTER);
+                }
             }
 
             let mut new_viewport_rows = vec![];
