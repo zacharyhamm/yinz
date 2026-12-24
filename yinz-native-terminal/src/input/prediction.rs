@@ -52,12 +52,12 @@
 //! Text drawn before a plain Enter or a pointer message was proven, and neither deletes it, so
 //! `kept` holds a copy of the run that ended. It follows later frames but receives no input, so
 //! nothing typed after the break is ever added to it. Input that can delete or move the text ends
-//! it at once, and every other break hides the text as well.
+//! it at once, and every other break hides the text as well. A frame that the text typed after the
+//! break explains as well ends it too, see [`Kept`].
 //!
 //! Deleting everything typed is a break too. If echoed letters are still on the screen then, `kept`
 //! holds a copy that only covers them, so that they do not come back until the program deletes them.
-//! More text or another Backspace does not end that copy, but a frame that the later text explains
-//! as well does, see [`Kept`].
+//! More text or another Backspace does not end that copy, but such a frame does.
 //!
 //! # Text without an answer
 //!
@@ -186,24 +186,30 @@ struct ComposerRun {
 
 /// A copy of a run that ended. It receives no input.
 ///
-/// If everything in the run was deleted, the copy covers what the program still shows of it. The
-/// text typed next can stand in the same cells, and a frame with it must not be taken for one from
-/// before the deletion. The server's count cannot tell, because it can come after the echo. The
-/// copy therefore follows frames only on the cells where the run stood, and ends at the first
-/// frame that the later text explains as well. `gti` stays covered while `git` replaces it, but a
-/// lone `g` can be the old one or the new one.
+/// If everything in the run was deleted, the copy covers what the program still shows of it.
+/// Otherwise it draws what the program does not show yet.
+///
+/// A frame with the text typed next must not be taken for one from before it. After `b `, motion
+/// and `b`, the second `b` can look like the first one on a new row. The server's count cannot tell,
+/// because it can come after the echo. Once there is such text, the copy therefore follows frames
+/// only on the cells where the run stood, and ends at the first frame that the later text explains
+/// as well. `gti` stays covered while `git` replaces it, but a lone `g` can be the old one or the
+/// new one.
 #[derive(Debug, Clone)]
 struct Kept {
     run: Predictor,
-    /// What was typed or deleted after the run was deleted, as one line for each place where the
-    /// text can start. Empty if there was no such input.
+    /// What was typed or deleted after the run ended, as one line for each place where the text
+    /// can start. Empty if there was no such input.
     later: Vec<LaterText>,
 }
 
-/// Input after a deleted run, up to the present. The program can show the text after any of it.
+/// Input after a run, up to the present. The program can show the text after any of it.
 #[derive(Debug, Default, Clone)]
 struct LaterText {
+    /// The text of the run, if the input continues it.
+    before: Vec<char>,
     changes: Vec<Change>,
+    /// `before` after all of `changes`.
     text: Vec<char>,
     /// How many Backspaces met no text here. They deleted text from before the run, or nothing, so
     /// the text starts at most this many cells left of the run.
@@ -213,6 +219,14 @@ struct LaterText {
 }
 
 impl LaterText {
+    fn continuing(run: Vec<char>) -> Self {
+        Self {
+            text: run.clone(),
+            before: run,
+            ..Default::default()
+        }
+    }
+
     fn push(&mut self, change: Change) {
         if change == Change::Erase && self.text.is_empty() {
             self.deleted_before += 1;
@@ -222,9 +236,9 @@ impl LaterText {
     }
 
     /// Whether the text, after some of its changes, can be what stands left of the cursor. `run`
-    /// is where the deleted text stood.
+    /// is where the text of the run stood.
     fn explains(&self, view: &View, run: Anchor) -> bool {
-        let mut text = Vec::new();
+        let mut text = self.before.clone();
         self.changes.iter().any(|change| {
             change.apply(&mut text);
             self.can_show(&text, view, run)
@@ -259,11 +273,14 @@ impl Kept {
     /// Whether the copy stays after `change`. `starts` tells that no text was typed since the
     /// last break.
     fn outlasts(&mut self, change: Change, starts: bool) -> bool {
-        if !self.run.is_deleted() {
+        let deleted = self.run.is_deleted();
+        if !deleted {
             // Typing a letter again that the copy is about to delete makes the final text look
             // like one that the copy takes for unfinished.
             let deletes = |edit: &Edit| edit.change == Change::Erase;
-            return change != Change::Erase && !self.run.pending.iter().any(deletes);
+            if change == Change::Erase || self.run.pending.iter().any(deletes) {
+                return false;
+            }
         }
         // After a pointer message, or after keys that the program seems to have ignored, the
         // text can also start afresh.
@@ -275,6 +292,10 @@ impl Kept {
                 ..Default::default()
             }),
         };
+        if !deleted && self.later.is_empty() {
+            self.later
+                .push(LaterText::continuing(self.run.final_text()));
+        }
         self.later.extend(afresh);
         for later in &mut self.later {
             later.push(change);
@@ -1032,6 +1053,12 @@ impl Predictor {
         let mut outdated_wrap = Best::default();
         // Texts of one word that would fit a wrap if the start of that word were known.
         let mut by_joined_word = Best::default();
+        // There are several such texts. The word can have moved to the next row as a whole, with
+        // letters from before the text, so each of them makes a wrap with another text doubtful.
+        let mut several_joined = false;
+        // The cursor stands where the text began, as it does once everything is deleted. A letter
+        // from before the text can then look like a word of it that wrapped.
+        let mut emptied = false;
         let mut reached_margin = false;
         let mut text = self.base.clone();
         for count in 0..=*edits.end() {
@@ -1049,6 +1076,10 @@ impl Predictor {
             {
                 reached_margin |= anchor.column + text.len() - anchor.index >= margin;
             }
+            emptied |= text.is_empty()
+                && self
+                    .anchor
+                    .is_some_and(|anchor| anchor.index == 0 && anchor.column == view.column);
             let anchored = view.fits_anchor(&text, self.anchor);
             let column = anchored
                 .filter(|length| text.iter().rev().take(*length).any(|typed| *typed != ' '));
@@ -1066,6 +1097,10 @@ impl Predictor {
                 best.offer(wrap.length, &text, count);
             }
             if self.joined && view.standing(&text) == text.len() {
+                several_joined |= by_joined_word
+                    .state
+                    .as_ref()
+                    .is_some_and(|other| other.text != text);
                 by_joined_word.offer(text.len(), &text, count);
             }
             // At the margin the program may have taken a space without showing it.
@@ -1108,7 +1143,14 @@ impl Predictor {
             return Found::Unclear;
         }
         match by_wrap.state {
-            Some(_) if by_wrap.tied => Found::Unclear,
+            Some(_) if by_wrap.tied || emptied || several_joined => Found::Unclear,
+            Some(wrapped)
+                if by_joined_word
+                    .state
+                    .is_some_and(|other| other.text != wrapped.text) =>
+            {
+                Found::Unclear
+            },
             Some(wrapped)
                 if outdated_wrap.state.as_ref().is_some_and(|old| {
                     old.length >= wrapped.length && (outdated_wrap.tied || old.text != wrapped.text)

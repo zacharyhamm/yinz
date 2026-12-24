@@ -1,6 +1,6 @@
 //! Random typing against a small simulated program.
 
-use hegel::generators;
+use hegel::{generators, Phase};
 
 use super::*;
 use crate::emulation::screen_buffer::CursorShape;
@@ -11,6 +11,11 @@ use yinz_types::position::Position;
 use yinz_types::structured_render::PaneMouse;
 
 const ROWS: usize = 12;
+
+/// Everything but shrinking. That replays tens of thousands of sessions, which can outlast the
+/// time a test has, and then no failure is reported at all. The log of the first session that fails
+/// is short enough to read. To look for a shorter one, add `Phase::Shrink` and run the test alone.
+const PHASES: [Phase; 3] = [Phase::Explicit, Phase::Reuse, Phase::Generate];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -249,7 +254,7 @@ impl Session {
             .map(|line| line.iter().collect())
             .collect();
         self.log.push(format!(
-            "frame {lines:?} cursor {:?}, handled {}, then {:?}",
+            "frame {lines:?} from row {top}, cursor {:?}, handled {}, then {:?}",
             shown.cursor,
             self.handled,
             self.predictor.prediction().map(|it| (it.cover, it.text)),
@@ -307,7 +312,7 @@ fn draw_steps(tc: &hegel::TestCase, max: usize) -> usize {
     tc.draw(generators::integers::<usize>().min_value(1).max_value(max))
 }
 
-#[hegel::test(test_cases = 500)]
+#[hegel::test(test_cases = 500, phases = PHASES)]
 fn silent_and_masked_prompts_never_yield_a_prediction(tc: hegel::TestCase) {
     let echo = tc.draw(generators::sampled_from(vec![Echo::Silent, Echo::Masked]));
     let layout = draw_layout(&tc);
@@ -329,7 +334,7 @@ fn silent_and_masked_prompts_never_yield_a_prediction(tc: hegel::TestCase) {
 /// server's count has caught up. Either breaks fall between any two keys, or frames show a line
 /// whose text is about to be printed again. Not both, because together they can rarely make
 /// repeated letters look like new ones.
-#[hegel::test(test_cases = 500)]
+#[hegel::test(test_cases = 500, phases = PHASES)]
 fn nothing_is_left_once_everything_is_shown(tc: hegel::TestCase) {
     let layout = draw_layout(&tc);
     let mut session = Session::new(12, layout, Echo::Plain, "$ ");
@@ -361,7 +366,7 @@ fn nothing_is_left_once_everything_is_shown(tc: hegel::TestCase) {
 }
 
 /// The words are distinct, because repeated ones can rarely be confused around a wrap.
-#[hegel::test(test_cases = 500)]
+#[hegel::test(test_cases = 500, phases = PHASES)]
 fn drawn_text_is_what_was_typed_next(tc: hegel::TestCase) {
     let layout = draw_layout(&tc);
     let mut session = Session::new(14, layout, Echo::Plain, "$ ");
@@ -387,7 +392,7 @@ fn drawn_text_is_what_was_typed_next(tc: hegel::TestCase) {
 /// Two letters on a row without a prompt or an indent, so text from before a break often looks
 /// like the text after it. The server's count is never behind the echo. Every run begins right
 /// behind other letters, because Backspace removes none of the first ones.
-#[hegel::test(test_cases = 2000)]
+#[hegel::test(test_cases = 2000, phases = PHASES)]
 fn repeated_letters_joined_at_the_left_edge_are_never_drawn_too_early(tc: hegel::TestCase) {
     let mut session = Session::new(40, Layout::Hard, Echo::Plain, "");
     let first = draw_steps(&tc, 3);
@@ -423,7 +428,7 @@ fn repeated_letters_joined_at_the_left_edge_are_never_drawn_too_early(tc: hegel:
 /// A word is deleted, with up to four Backspaces too many, and another one is typed. Few letters and
 /// short rows make the two look alike and wrap. Nothing is covered once the program shows a later
 /// text, and old letters are covered in every frame that no later text looks like.
-#[hegel::test(test_cases = 1000)]
+#[hegel::test(test_cases = 1000, phases = PHASES)]
 fn a_replaced_word_is_covered_only_in_frames_from_before_its_deletion(tc: hegel::TestCase) {
     let layout = draw_layout(&tc);
     let prompt = tc.draw(generators::sampled_from(vec!["", "$ ", "ab"]));
@@ -542,7 +547,7 @@ fn most_text_is_drawn_at_once_on_a_slow_link() {
 /// does echo before a program turns echo off prove the run, as the module says. Both lines can
 /// contain corrected typos. No letter is typed twice within a line, because repeated ones can
 /// rarely be confused. What Enter leaves drawn is the rest of the command.
-#[hegel::test(test_cases = 500)]
+#[hegel::test(test_cases = 500, phases = PHASES)]
 fn a_password_typed_ahead_is_never_drawn(tc: hegel::TestCase) {
     let mut session = Session::new(40, Layout::Hard, Echo::Plain, "$ ");
     let command = draw_line(&tc);

@@ -659,6 +659,90 @@ fn a_kept_deletion_ends_once_text_is_typed_after_it() {
     }
 }
 
+/// The second `b` can be the first one on a new row, or the one typed after the break.
+#[test]
+fn text_typed_after_a_break_does_not_bring_the_kept_text_back() {
+    for input in KEEPING {
+        let mut window = Window::echoed(40, "b");
+        window.press(' ');
+        input(&mut window);
+        window.draws(0, " ");
+        window.press('b');
+        window.draws(0, " ");
+        // The echo comes before the count.
+        window.line("$ b b", Some(1));
+        window.draws_nothing();
+    }
+}
+
+/// The frame shows everything typed. Its last row begins like the text before the break.
+#[test]
+fn wrapped_text_typed_after_a_break_does_not_bring_the_kept_text_back() {
+    for input in KEEPING {
+        let mut window = Window::echoed(12, "aaaaaaab");
+        window.type_text("aa");
+        input(&mut window);
+        window.draws(0, "aa");
+        window.type_text("aab");
+        window.draws(0, "aa");
+        window.screen(&["$ aaaaaaabaa", "aab"], (1, 3), Some(8));
+        window.draws_nothing();
+    }
+}
+
+/// The program scrolled by a row, so the end of the text stands where its beginning was, in the same
+/// column behind the indent. The last letter before the break and the first one after it look like
+/// the first two.
+#[test]
+fn a_word_continued_after_a_break_does_not_bring_the_kept_text_back() {
+    for input in KEEPING {
+        let mut window = Window::new(12);
+        window.screen(&["", "$ "], (1, 2), Some(0));
+        window.press('a');
+        window.screen(&["", "$ a"], (1, 3), Some(1));
+        window.type_text("bcdefghija");
+        input(&mut window);
+        window.draws(0, "bcdefghij");
+        window.press('b');
+        window.screen(&["$ abcdefghij", "  ab"], (1, 4), Some(1));
+        window.draws_nothing();
+    }
+}
+
+/// The program took the Enter and shows an equal prompt on the same row, with the start of the same
+/// word. That can also be the frame from before the Enter.
+#[test]
+fn a_word_repeated_after_a_break_does_not_bring_the_kept_text_back() {
+    for input in KEEPING {
+        let mut window = Window::echoed(40, "ma");
+        window.type_text("ke");
+        input(&mut window);
+        window.draws(0, "ke");
+        window.press('m');
+        window.line("$ ma", Some(2));
+        window.draws(0, "ke");
+        window.press('a');
+        window.line("$ ma", Some(2));
+        window.draws_nothing();
+    }
+}
+
+/// The program deleted the run, and the cursor is back where it began. The letter left of it was
+/// typed before the run, and does not count as the run's own behind an indent.
+#[test]
+fn a_letter_before_a_deleted_one_is_not_covered_behind_a_blank() {
+    let mut window = Window::new(12);
+    window.line(" d", Some(0));
+    window.press('d');
+    window.line(" dd", Some(1));
+    window.press('c');
+    window.erase(1);
+    window.erase(1);
+    window.draws(1, "");
+    window.line(" d", Some(1));
+    window.draws_nothing();
+}
+
 // Text without an answer.
 
 #[test]
@@ -839,6 +923,37 @@ fn a_joined_word_that_breaks_continues_on_the_next_row() {
     window.line("$ xxxxxxxa", Some(1));
     window.screen(&["$ xxxxxxxabc", "  d"], (1, 3), Some(4));
     window.draws(0, "e");
+}
+
+/// The word moved to the next row as a whole, with the `b` from before the run. The frame shows
+/// everything, or a program that broke the word shows the `b` that is deleted again.
+#[test]
+fn a_joined_word_that_moves_with_the_letter_before_it_draws_nothing() {
+    let mut window = Window::at(12, "$ aaaaaa b");
+    window.press('b');
+    window.line("$ aaaaaa bb", Some(1));
+    window.press('b');
+    window.draws(0, "b");
+    window.press('b');
+    window.erase(1);
+    window.screen(&["$ aaaaaa", "  bbb"], (1, 5), Some(2));
+    window.draws_nothing();
+}
+
+/// The row can show the end of `abxab`, or the `ab` that is left behind an `x` from before the run.
+/// No text in between looks like it.
+#[test]
+fn a_joined_word_is_not_taken_for_the_end_of_a_longer_one() {
+    let mut window = Window::at(12, "$ aaaaa x");
+    for (typed, line) in [('a', "$ aaaaa xa"), ('b', "$ aaaaa xab")] {
+        window.press(typed);
+        window.line(line, Some(window.sent));
+    }
+    window.type_text("xab");
+    window.draws(0, "x");
+    window.erase(3);
+    window.screen(&["$ aaaaa", "  xab"], (1, 5), Some(2));
+    window.draws_nothing();
 }
 
 /// The first `a` was handled before its echo, so the known text lacks it.
