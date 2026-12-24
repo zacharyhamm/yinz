@@ -304,12 +304,14 @@ impl Grid {
         // A viewport row is one display row, even if it is wider than a pane that shrank since.
         let viewport = self.viewport.iter();
         let viewport = viewport.map(|row| (row.columns.iter(), row.starts_line()));
-        // The program has not written to these screen rows yet.
+        // The program has not written to these screen rows yet. They come after all of the text:
+        // a pane from an older server can lack rows while there is text below its viewport.
         let missing_rows = self.height.saturating_sub(self.viewport.len());
         let missing = (0..missing_rows).map(|_| (Default::default(), false));
         let rows = self.lines_above.range(above..).flat_map(wrap);
-        let rows = rows.chain(viewport).chain(missing);
+        let rows = rows.chain(viewport);
         let rows = rows.chain(self.lines_below.iter().flat_map(wrap));
+        let rows = rows.chain(missing);
         (line..=last)
             .zip(rows)
             .map(|(line, (cells, starts_line))| (line, cells, starts_line))

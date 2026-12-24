@@ -109,6 +109,32 @@ fn a_command_selected_across_a_wrapped_line_is_copied_whole() {
 }
 
 #[test]
+fn a_command_selected_in_a_pane_that_grew_at_the_top_is_copied_whole() {
+    let output: Vec<String> = (0..20).map(|index| format!("o{index}")).collect();
+    let content = format!(
+        "\x1b]133;A\x07$ \x1b]133;B\x07cmd\x1b]133;C\x07\r\n{}\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+        output.join("\r\n")
+    );
+    let copied = |grow: fn(&mut Grid)| {
+        let mut grid = create_grid_with_size_and_raw(6, 20, content.as_bytes());
+        grid.move_viewport_up(usize::MAX);
+        grow(&mut grid);
+        assert!(grid.select_command_in_rows(0..6));
+        let (_, start, end) = grid.last_completed_command_output().unwrap();
+        assert_eq!(
+            grid.text_in_range(start, end).unwrap().trim_start(),
+            output.join("\n"),
+            "the positions of the output"
+        );
+        grid.get_selected_text().unwrap()
+    };
+    let expected = format!("cmd\n{}", output.join("\n"));
+    assert_eq!(copied(|grid| grid.change_size(10, 20)), expected);
+    // An older server left the rows that the pane grew by out of the viewport.
+    assert_eq!(copied(|grid| grid.height = 10), expected);
+}
+
+#[test]
 fn a_drag_across_wrapped_scrollback_starts_on_the_row_it_was_started_on() {
     let (content, output) = command_with_a_wrapped_line();
     let mut grid = create_grid_with_size_and_raw(24, 80, content.as_bytes());
