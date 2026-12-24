@@ -366,8 +366,9 @@ fn center(line: Line, width: usize, background: PaletteColor) -> Line {
     padded
 }
 
-/// Centers two lines in this many text rows, of which there are at least two, and on each other. An
-/// odd number leaves the middle row blank between them, so that they are still centered.
+/// Centers two lines on each other, and as a block in this many text rows, of which there are at least
+/// two. Like the lines of a tile, they go above the middle if they cannot be in it. A native window
+/// then moves them down.
 fn stack(top: Line, bottom: Line, height: usize, background: PaletteColor) -> Block {
     let (above, below) = stacked_rows(height);
     let width = top.cols.max(bottom.cols);
@@ -382,7 +383,8 @@ fn stack(top: Line, bottom: Line, height: usize, background: PaletteColor) -> Bl
 
 /// The text rows of two lines that are centered in this many.
 fn stacked_rows(height: usize) -> (usize, usize) {
-    ((height / 2).saturating_sub(1), height.div_ceil(2))
+    let above = middle(2, height);
+    (above, above + 1)
 }
 
 /// The room for tiles on each side of a cutout. A row without one has only a left side. Tall rows
@@ -1282,10 +1284,10 @@ impl TabBar {
         block
     }
 
-    /// The host's line alone, whose first `label` columns are its label. It is beside the groups if
-    /// there are any, and else in the middle.
+    /// The host's line alone, whose first `label` columns are its label. It is in the middle, but
+    /// beside the groups if there are only one row of them and one of tabs.
     fn host_lines(&self, line: Line, label: usize, rows: usize, group_row: bool) -> Block {
-        if !group_row {
+        if !group_row || rows > 2 {
             return self.host_block(line, label, rows);
         }
         let blank = self.padding(line.cols);
@@ -1322,12 +1324,12 @@ impl TabBar {
     }
 
     /// The hint, swap layout or scroll position at the right edge of this many columns. A single line
-    /// is beside the groups if there are any, and else in the middle.
+    /// is where [`Self::host_lines`] has one.
     fn slot(&self, width: usize, rows: usize, group_row: bool) -> Block {
         let content = self.slot_content(width, rows);
         let mut lines = content.map_or_else(|| vec![Line::default()], |content| content.lines);
         if lines.len() < rows && group_row {
-            lines.resize(rows, Line::default());
+            lines = self.body(lines, rows);
         }
         let lines = lines.into_iter().map(|line| {
             let mut padded = self.padding(width.saturating_sub(line.cols));
@@ -2683,11 +2685,15 @@ impl TabBar {
             text = text.selected();
         }
         let padding = self.ribbon_padding();
-        let layout = Line::encoded(
-            serialize_ribbon(&text),
-            width(name) + padding,
-            grid_width(name) + padding,
-        );
+        let layout = if height > 1 {
+            self.flat_ribbon(name)
+        } else {
+            Line::encoded(
+                serialize_ribbon(&text),
+                width(name) + padding,
+                grid_width(name) + padding,
+            )
+        };
         if keys.is_empty() {
             return layout.into();
         }
@@ -2698,6 +2704,24 @@ impl TabBar {
         }
         keys.add(layout);
         keys.into()
+    }
+
+    /// Looks like a ribbon, but is not marked as a button. Among several text rows a native window
+    /// would keep a lower button in its row, and moves other text to the middle of the bar.
+    fn flat_ribbon(&self, name: &str) -> Line {
+        let colors = &self.mode.style.colors;
+        let selected = !dimmed(&self.mode) && !self.tabs[self.active].is_swap_layout_dirty;
+        let palette = if selected {
+            &colors.ribbon_selected
+        } else {
+            &colors.ribbon_unselected
+        };
+        let (face, outer) = (palette.background, self.background());
+        let arrow = self.edge(false);
+        let mut line = paint(arrow, Some(outer), face, "");
+        line.add(self.label(&format!(" {name} "), palette.base, face));
+        line.add(paint(arrow, Some(face), outer, ""));
+        line
     }
 
     fn scroll_indicator(&self, (position, length): (usize, usize)) -> Block {

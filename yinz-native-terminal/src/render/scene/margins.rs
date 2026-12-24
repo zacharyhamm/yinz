@@ -2,7 +2,7 @@ use crate::emulation::color::{Contrast, Paints, Srgb};
 use crate::emulation::pane_surface::HORIZONTAL_LINE;
 use crate::emulation::screen_buffer::Occupancy;
 use crate::emulation::terminal::TerminalState;
-use crate::render::scene::centering::faces_of;
+use crate::render::scene::centering::faces_in;
 use crate::render::scene::paint_of;
 use crate::render::scene::shows_window_background;
 use crate::render::scene::PixelRect;
@@ -71,7 +71,7 @@ pub(super) fn row_span(
 /// `first_row` relative to the origin. The first one's colours continue up to
 /// the top of the band and the last one's down to its bottom. If the rows' text is
 /// `centred`, buttons continue in the colour of their face, because what they have in
-/// another one moves.
+/// another one moves. So do the lines beside them in the bar's colour.
 #[expect(
     clippy::too_many_arguments,
     reason = "one caller passes a frame's geometry"
@@ -124,9 +124,10 @@ pub fn band_rects(
         });
     };
     let last_col = size.cols - 1;
+    let faces = centred.then(|| faces_in(state, rows.clone()));
     for row in rows.clone() {
-        let faces = centred.then(|| faces_of(state, row));
-        let from = |col: usize| faces.as_ref().map_or((row, col), |faces| faces[col]);
+        let faces = faces.as_ref().map(|faces| &faces[row - rows.start]);
+        let from = |col: usize| faces.map_or((row, col), |faces| faces[col]);
         push(row, from(0), -(left as i32), left);
         for col in 0..size.cols {
             push(row, from(col), col as i32 * width, metrics.width);

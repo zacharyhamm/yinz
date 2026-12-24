@@ -3837,6 +3837,62 @@ fn tall_tab_is_one_button_beside_a_notch_and_without_one() {
     });
 }
 
+/// The name of a layout beside the tabs has its colour in one row's height, and the bar's above and
+/// below it.
+#[test]
+fn layout_name_beside_a_notch_does_not_fill_the_band() {
+    use crate::testing::painter::Painter;
+    use yinz_types::structured_render::{ButtonCell, WireColor};
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::sized(crate::text::font::FontOptions::default().size);
+        let (normal, compact) = (scene.normal.metrics(), scene.compact.metrics());
+        let cols = (14 * normal.width / compact.width) as usize;
+        let (bar_colour, name) = ([10, 20, 30], [100, 120, 140]);
+        let pack = |[r, g, b]: [u8; 3]| WireColor::Rgb(r, g, b).pack();
+        for rows in [2, 3] {
+            let count = (rows * normal.height / compact.height) as usize;
+            let above = (count - 2) / 2;
+            let bar = Painter::state(count, cols, |painter| {
+                for row in 0..count {
+                    painter.styled(row, 0, &" ".repeat(cols), |cell| cell.bg = pack(bar_colour));
+                    painter.styled(row, 0, "    ", |cell| {
+                        cell.bg = pack([200, 0, 0]);
+                        cell.attrs |= ButtonCell {
+                            joined: row > 0,
+                            ..Default::default()
+                        }
+                        .attrs();
+                    });
+                }
+                painter.styled(above, 6, "keys", |cell| cell.bg = pack(bar_colour));
+                painter.styled(above + 1, 6, " ab ", |cell| cell.bg = pack(name));
+            });
+            let height = rows * normal.height + 6;
+            let band = Band {
+                origin: (0, 3),
+                height,
+                rows,
+                cell: normal.height,
+                pitch: normal.height,
+                crop: 0,
+            };
+            let (picture, _) =
+                tab_bar_drawn(renderer, &mut scene, &bar, rows as u16, Some(band), false);
+            let x = 6 * compact.width + 1;
+            let shown: Vec<_> = (0..height)
+                .map(|y| {
+                    let [r, g, b, _] = baseline_offset_atlas_retry_pixel(&picture, x, y);
+                    [r, g, b]
+                })
+                .collect();
+            let filled = shown.iter().filter(|colour| **colour == name).count();
+            assert_eq!(filled, compact.height as usize, "{rows} rows");
+            assert_eq!(shown[0], bar_colour, "{rows} rows");
+            assert_eq!(shown[height as usize - 1], bar_colour, "{rows} rows");
+        }
+    });
+}
+
 /// The pixel rows that have a colour in a picture, and how many pixels of it each has.
 fn rows_of_colour(picture: &[u8], colour: impl Fn([u8; 3]) -> bool) -> Vec<(u32, usize)> {
     let width = 768;

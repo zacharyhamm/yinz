@@ -33,7 +33,7 @@ mod margins;
 mod runs;
 mod units;
 
-use centering::{faces_of, pane_at, same_background, Centering};
+use centering::{pane_at, same_background, Centering};
 use decorations::{push_cursor, push_decorations, push_hollow_cursor, Underline};
 pub(crate) use decorations::{refresh_underlines, UnderlineSpan};
 use glyphs::{push_glyphs, spill_room};
@@ -1372,7 +1372,9 @@ pub(crate) fn text_row(
 fn collect_cells(context: &RowContext<'_>, row: usize, row_paints: &mut Vec<RowCell>) {
     let (state, paints) = (context.state, context.paints);
     row_paints.clear();
-    let faces = context.centred_place(row).map(|_| faces_of(state, row));
+    let faces = context
+        .centred_place(row)
+        .map(|_| context.centering.faces(state, row));
     for col in 0..context.size.cols {
         let composed = context
             .preedit

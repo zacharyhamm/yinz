@@ -2370,7 +2370,8 @@ fn check_filled_sides(crossed: usize) {
                     let status = "[ SCROLL 2/20 ]";
                     let end = columns - 1 - MIN_SLOT;
                     assert_eq!(plus.columns.end, end, "{case}");
-                    assert!(!scroll || row.ends_with(status), "{case}");
+                    let middle = text(&drawn[(crossed - 1) / 2]);
+                    assert!(!scroll || middle.ends_with(status), "{case}");
 
                     let [left, right] = sides_of(&bar, &gap);
                     assert!(!left.is_empty() || !right.is_empty(), "{case}");
@@ -2738,9 +2739,9 @@ fn cutout_breadcrumb_is_clickable_in_the_row_of_its_text() {
     for (height, groups, clickable) in [
         (1, false, 0),
         (2, true, 1),
-        (3, true, 2),
+        (3, true, 1),
         (4, true, 2),
-        (5, true, 3),
+        (5, true, 2),
     ] {
         let mut bar = Bar::new();
         let mut info = nested(mode(true));
@@ -2933,7 +2934,7 @@ fn bar_with_ends(hostname: &str, session: &str, layout: &str, info: &ModeInfo) -
 
 #[test]
 fn cutout_rows_center_the_names_and_the_swap_layout_in_two_lines() {
-    for (height, above, below) in [(2, 0, 1), (3, 0, 2), (4, 1, 2), (5, 1, 3)] {
+    for (height, above, below) in [(2, 0, 1), (3, 0, 1), (4, 1, 2), (5, 1, 2)] {
         for (host, session) in [("zeus", "a-long-session"), ("a-long-hostname", "yinz")] {
             for (name, layout) in [("base", " BASE "), ("horizontal", " HORIZONTAL ")] {
                 for arrow_fonts in [false, true] {
@@ -2975,6 +2976,34 @@ fn cutout_rows_center_the_names_and_the_swap_layout_in_two_lines() {
     }
 }
 
+/// A native window moves the lines beside the tabs to the middle, but not a button among them.
+#[test]
+fn cutout_rows_show_the_swap_layout_in_its_colors_without_a_button_mark() {
+    for arrow_fonts in [false, true] {
+        for (dirty, dimmed) in [(false, false), (true, false), (false, true)] {
+            let mut info = tall_cutout(60, 77, 3);
+            info.capabilities.arrow_fonts = arrow_fonts;
+            info.session_dimmed = Some(dimmed);
+            let colors = &mut info.style.colors;
+            colors.text_unselected.background = PaletteColor::EightBit(1);
+            colors.ribbon_unselected.background = PaletteColor::EightBit(2);
+            colors.ribbon_selected.background = PaletteColor::EightBit(3);
+            let mut bar = bar_with_ends("zeus", "session", "base", &info);
+            let mut active = tab(0, "main", true);
+            active.active_swap_layout_name = Some("base".into());
+            active.is_swap_layout_dirty = dirty;
+            bar.tabs(&[active, tab(1, "other", false)]);
+            let frame = bar.raw(3, 140);
+            let row = frame.split("\r\n").nth(1).unwrap();
+            assert!(faces(row).iter().all(|(_, face)| !face.contains("BASE")));
+            let cells = bar.cells(3, 140);
+            let name = columns_of(&text(&cells[1]), " BASE ");
+            let face = if dirty || dimmed { "48;5;2" } else { "48;5;3" };
+            assert!(cells[1][name].iter().all(|cell| cell.1.contains(face)));
+        }
+    }
+}
+
 #[test]
 fn cutout_rows_keep_a_line_without_a_second_one_in_the_middle() {
     let info = tall_cutout(60, 77, 3);
@@ -2991,7 +3020,7 @@ fn cutout_rows_keep_a_line_without_a_second_one_in_the_middle() {
         columns_of(&rows[1], "zeus");
         assert!(!rows.concat().contains("yinz"), "{rows:?}");
         columns_of(&rows[0], "Alt <[]>");
-        columns_of(&rows[2], "BASE");
+        columns_of(&rows[1], "BASE");
     }
     let mut info = info.clone();
     info.session_name = Some(SessionName::from("yinz"));
@@ -3004,7 +3033,7 @@ fn cutout_rows_keep_a_line_without_a_second_one_in_the_middle() {
         assert_eq!(columns_of(&rows[1], text).end, 139, "{rows:?}");
         assert!(!rows.concat().contains("Alt <[]>"), "{rows:?}");
         columns_of(&rows[0], "zeus");
-        columns_of(&rows[2], "(yinz)");
+        columns_of(&rows[1], "(yinz)");
     };
     bar.hint(8, "hint-one");
     shows(&mut bar, "hint-one");
@@ -3246,24 +3275,26 @@ fn cutout_rows_keep_the_breadcrumb_target_on_its_own_line() {
             grouped(tab(1, "other", false), u32::from(groups), "play"),
         ]);
         let rows = bar.render(height, 160);
-        let line = columns_of(&rows[height - 1], "(parent ▸ child)");
+        // The names are together, also above the middle of three rows.
+        let below = 1;
+        let line = columns_of(&rows[below], "(parent ▸ child)");
         assert!(centered(&columns_of(&rows[0], hostname), &line), "{rows:?}");
-        let ancestors = columns_of(&rows[height - 1], "(parent ▸ ");
-        assert_eq!(bar.at(Target::HostSession), (height - 1, ancestors.clone()));
+        let ancestors = columns_of(&rows[below], "(parent ▸ ");
+        assert_eq!(bar.at(Target::HostSession), (below, ancestors.clone()));
         let targets = bar.regions().iter();
         let targets = targets.filter(|region| region.target == Target::HostSession);
         assert_eq!(targets.count(), 1);
         let host = columns_of(&rows[0], &format!(" {hostname} "));
         assert_eq!(bar.host_name(), [(0, host.clone())]);
         for column in [ancestors.start, ancestors.end - 1] {
-            bar.click((height - 1, column), PluginCommand::FocusHostSession);
+            bar.click((below, column), PluginCommand::FocusHostSession);
             if host.contains(&column) {
                 bar.click((0, column), run(Action::OpenSessions));
             } else {
                 bar.click_does_nothing((0, column));
             }
         }
-        bar.click_does_nothing((height - 1, ancestors.end));
+        bar.click_does_nothing((below, ancestors.end));
     }
 }
 
@@ -3283,7 +3314,7 @@ fn cutout_names_and_swap_layout_span_the_groups_and_the_tabs() {
     for height in [2, 3, 4] {
         let mut bar = bar_with_ends("zeus", "session", "base", &tall_cutout(60, 77, height));
         bar.tabs(&grouped_tabs_with_layout());
-        let (above, below) = [(0, 1), (0, 2), (1, 2)][height - 2];
+        let (above, below) = [(0, 1), (0, 1), (1, 2)][height - 2];
         let rows = bar.render(height, 140);
         let names = [
             columns_of(&rows[above], "zeus"),
@@ -3313,11 +3344,12 @@ fn cutout_names_and_swap_layout_span_the_groups_and_the_tabs() {
             bar.click_does_nothing((row, end));
         }
 
-        // A hint is beside the groups only, and the tabs do not move.
+        // A hint is in the middle, which is beside the groups if there are two rows. The tabs do not
+        // move.
         let tabs = tab_regions(&bar);
         bar.hint(8, "hint-one");
         let hinted = bar.render(height, 140);
-        assert_eq!(columns_of(&hinted[0], "hint-one").end, 139);
+        assert_eq!(columns_of(&hinted[(height - 1) / 2], "hint-one").end, 139);
         assert!(!hinted.concat().contains("Alt"), "{hinted:?}");
         assert!(!hinted.concat().contains("BASE"), "{hinted:?}");
         columns_of(&hinted[below], "(session)");
@@ -3470,17 +3502,32 @@ fn cutout_names_and_swap_layout_fall_back_to_the_group_row() {
             let rows = bar.render(height, columns);
             let below = rows[1..].concat();
             let names = below.contains("(session)");
-            let swap = below.contains("BASE");
+            let swap = rows[0].contains("Alt <[]>");
             assert!(names || !swap, "{columns}: {rows:?}");
-            assert!(!below.contains("Alt") && !below.contains("zeus"));
-            assert_eq!(rows[0].contains("Alt <[]>"), rows.concat().contains("BASE"));
+            assert_eq!(below.contains("BASE"), swap, "{columns}: {rows:?}");
+            assert!(!below.contains("Alt"));
+            // Alone, the host name is in the middle. The layout for narrow windows, which have no
+            // room for ends of a fixed width, has it beside the groups.
+            let side = MIN_TAB_WIDTH + room(&marker_label(usize::MAX, true));
+            let fixed = gap >= side && columns > gap + 12 + side + " + ".len();
+            let alone = usize::from(height == 3 && !names && fixed);
+            let hosts = (0..height).filter(|row| rows[*row].contains("zeus"));
+            assert!(hosts.into_iter().all(|row| row == alone), "{rows:?}");
             assert!(bar.drawn(Target::Tab(0)) && bar.drawn(Target::Group(0)));
             // Nothing is drawn over the shared ends.
             for region in bar.regions() {
                 let row: Vec<_> = rows[region.row].chars().collect();
                 let shown: String = row[region.columns.clone()].iter().collect();
                 if region.target == Target::HostName {
-                    assert!([" zeus ", " ze… ", " z… "].contains(&&*shown), "{rows:?}");
+                    // Alone, it takes the pointer in every row.
+                    let blank = alone > 0 && region.row != alone;
+                    let named = [" zeus ", " ze… ", " z… "].contains(&&*shown);
+                    let expected = if blank {
+                        shown.trim().is_empty()
+                    } else {
+                        named
+                    };
+                    assert!(expected, "{rows:?}");
                     continue;
                 }
                 for text in ["zeus", "session", "Alt", "BASE"] {
@@ -3737,7 +3784,7 @@ fn cutout_host_name_opens_the_session_list_in_its_own_rows() {
                     let line = drawn.iter().position(|row| row.contains(" zeus "));
                     let line = line.unwrap_or_else(|| panic!("{case}"));
                     let label = columns_of(&drawn[line], " zeus ");
-                    let expected: Vec<_> = if groups || !session.is_empty() {
+                    let expected: Vec<_> = if (groups && height < 3) || !session.is_empty() {
                         vec![line]
                     } else {
                         assert_eq!(line, (height - 1) / 2, "{case}");
@@ -4057,10 +4104,10 @@ fn tall_tabs_without_a_notch_keep_the_groups_in_a_row_of_their_own() {
             "{rows:?}"
         );
         assert!(!text.contains(ARROW));
-        // A hint is beside the groups only, and the tabs do not move.
+        // A hint is in the middle of the bar, and the tabs do not move.
         let tabs = tab_regions(&bar);
         bar.hint(8, "hint-one");
-        assert_eq!(columns_of(&bar.render(height, 140)[0], "hint-one").end, 139);
+        assert_eq!(columns_of(&bar.render(height, 140)[1], "hint-one").end, 139);
         assert_eq!(tab_regions(&bar), tabs);
     }
 }

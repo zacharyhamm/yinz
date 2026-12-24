@@ -329,8 +329,9 @@ hint that is too wide gives way to a shorter version or the other indicators.
 Clicks over the notch do nothing.
 
 With several rows, the host name is centred above the session name, and the
-swap layout's keys are centred above its name. The two lines are centred in the
-band's height, so three rows leave the middle one blank between them. A line
+swap layout's keys are centred above its name. The two lines stay together in the
+middle of the band's height, however many rows it has, and the name's ribbon is only as
+high as its line. A line
 without a second one, such as a hint, the scroll position or a host name without
 a session name, is centred in that height too. The session name is left out if
 the left side is too narrow for it.
@@ -349,8 +350,9 @@ With several tab groups, the group row takes the band's first row. The tabs take
 the others, so their titles wrap only if the band holds three rows or more. Groups
 share each side evenly, as tabs do. The two lines at each end span both rows, so groups
 and tabs start and end at the same columns. A single line, such as a hint, the scroll
-position or a swap layout without keys, as in Locked mode, is in the group row, and
-the tab row leaves its columns empty. In
+position or a swap layout without keys, as in Locked mode, is in the group row if the
+band holds two rows, and the tab row leaves its columns empty. With more rows it is centred
+in the band's height. In
 a band of one row the tab row is below it and is laid out as usual, with arrows.
 
 Other content in the band's rows is simply hidden behind the notch, such as a
