@@ -1213,6 +1213,17 @@ pub fn send_cli_change_floating_pane_coordinates_action() {
         ServerInstruction::KillSession,
         server_receiver
     );
+    wait_for_settled_render(
+        &received_server_instructions,
+        size,
+        "the floating pane at its initial place",
+        |frame| {
+            frame
+                .lines()
+                .nth(3)
+                .is_some_and(|line| line.contains("Pane #2"))
+        },
+    );
     let change_floating_pane_coordinates_action = CliAction::ChangeFloatingPaneCoordinates {
         pane_id: "0".to_owned(),
         x: Some("0".to_owned()),
@@ -1227,12 +1238,25 @@ pub fn send_cli_change_floating_pane_coordinates_action() {
         change_floating_pane_coordinates_action,
         client_id,
     );
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    wait_for_settled_render(
+        &received_server_instructions,
+        size,
+        "the floating pane at its new place",
+        |frame| {
+            frame
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains("┌ [...]2 ┐"))
+        },
+    );
     mock_screen.teardown(vec![server_thread, screen_thread]);
     let snapshots = take_snapshots_and_cursor_coordinates_from_render_events(
         received_server_instructions.lock().iter(),
         size,
     );
+    // The count is fixed: applying the layout and moving the pane are one instruction each, the
+    // action is sent only once the layout is on screen, and a pass that finds nothing changed
+    // sends no frame.
     let snapshot_count = snapshots.len();
     for (_cursor_coordinates, snapshot) in snapshots {
         assert_snapshot!(snapshot.to_string());

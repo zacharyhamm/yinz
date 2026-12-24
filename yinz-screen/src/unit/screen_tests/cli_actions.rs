@@ -1594,6 +1594,20 @@ pub fn send_cli_new_pane_action_with_floating_pane_and_coordinates() {
         PtyInstruction::Exit,
         pty_receiver
     );
+    // Applying the layout asks for two render passes, and each reports the active pane. The mock
+    // background jobs thread answers every request with one pass, so the count is fixed.
+    received_pty_instructions.wait_until_described(
+        "both startup render passes to report the active pane",
+        yinz_test_support::default_timeout(),
+        |instructions| {
+            let reports = instructions
+                .iter()
+                .filter(|instruction| matches!(instruction, PtyInstruction::UpdateActivePane(..)))
+                .count();
+            (reports >= 2).then_some(())
+        },
+        |instructions| format!("{instructions:?}"),
+    );
     let cli_new_pane_action = CliAction::NewPane {
         remote_host: None,
 
@@ -1630,7 +1644,17 @@ pub fn send_cli_new_pane_action_with_floating_pane_and_coordinates() {
         tab_id: None,
     };
     send_cli_action_to_server(&session_metadata, cli_new_pane_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for actions to be
+    received_pty_instructions.wait_until_described(
+        "the action to ask for the new terminal",
+        yinz_test_support::default_timeout(),
+        |instructions| {
+            instructions
+                .iter()
+                .any(|instruction| matches!(instruction, PtyInstruction::SpawnTerminal(..)))
+                .then_some(())
+        },
+        |instructions| format!("{instructions:?}"),
+    );
     mock_screen.teardown(vec![pty_thread, screen_thread]);
     assert_snapshot!(format!("{:?}", *received_pty_instructions.lock()));
 }
