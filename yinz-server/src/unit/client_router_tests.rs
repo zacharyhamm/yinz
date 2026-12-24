@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use yinz_runtime::channels::{self, Receiver};
 use yinz_types::diagnostics::ErrorContext;
 use yinz_types::internal_ids::{ProcessId, TerminalId};
+use yinz_types::pane_size::Size;
 
 #[test]
 fn subscriptions_received_during_initialization_are_retained_once() {
@@ -943,6 +944,52 @@ fn startup_retries_without_client_traffic_and_preserves_fifo_after_timeout() {
             1
         );
     }
+}
+
+/// A terminal that a window manager resizes while the session is being created must end up laid
+/// out at the new size: the router holds the resize until publication, by which time the screen
+/// already has the size from the client's first message.
+#[test]
+fn a_resize_during_session_startup_follows_the_first_clients_size() {
+    let first = Size { rows: 24, cols: 80 };
+    let resized = Size {
+        rows: 50,
+        cols: 160,
+    };
+    let (session, threads) = paused_session();
+    let published = Arc::new(RwLock::new(None));
+    let state = Arc::new(RwLock::new(SessionState::new()));
+    ON_SESSION_WAIT.with(|hook| {
+        let (published, state) = (published.clone(), state.clone());
+        *hook.borrow_mut() = Some(Box::new(move || {
+            crate::publish_session(
+                &mut Some(session),
+                &state,
+                &published,
+                CLIENT_1,
+                first,
+                false,
+            )
+            .unwrap();
+        }));
+    });
+    route_messages(
+        &published,
+        &state,
+        &CapturingOs::default(),
+        &threads.to_server,
+        CLIENT_1,
+        vec![ClientToServerMsg::TerminalResize { new_size: resized }],
+    );
+    let sizes: Vec<_> = threads
+        .screen_receiver
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            ScreenInstruction::RecomputeTabSize(CLIENT_1, size) => Some(size),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizes, [first, resized]);
 }
 
 #[test]

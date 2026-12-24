@@ -2187,6 +2187,7 @@ fn run_server(
                         &session_state,
                         &session_data,
                         client_id,
+                        client_attributes.size,
                         supports_session_requests,
                     )?;
                     session_state
@@ -2207,14 +2208,6 @@ fn run_server(
                     // Detached creation waits for this acknowledgement before reporting success.
                     advertise_attachment(&*os_input, client_id, false);
                     with_session(&session_data, |session| {
-                        session
-                            .senders
-                            .send_to_screen(ScreenInstruction::RecomputeTabSize(
-                                client_id,
-                                client_attributes.size,
-                            ))
-                            .context("sizing the first client's tabs")
-                            .non_fatal();
                         session
                             .senders
                             .send_to_screen(ScreenInstruction::SetClientOverSsh(
@@ -3831,12 +3824,18 @@ fn install_server_panic_hook(
     }));
 }
 
-/// Keep partial startup owned by the shutdown path until both shared locks are available.
+/// Make the session available to the routers. Keeps partial startup owned by the shutdown path
+/// until both shared locks are available.
+///
+/// The screen gets the size from the first client's message before that. A router holds a resize
+/// that arrives during startup and sends it as soon as the session is published, so this size
+/// would otherwise overwrite the newer one.
 fn publish_session(
     starting: &mut Option<SessionMetaData>,
     session_state: &RwLock<SessionState>,
     session_data: &RwLock<Option<SessionMetaData>>,
     client_id: ClientId,
+    client_size: yinz_types::pane_size::Size,
     supports_session_requests: bool,
 ) -> Result<()> {
     let mut data = session_data
@@ -3847,6 +3846,13 @@ fn publish_session(
         .write()
         .to_anyhow()
         .context("attach first client")?;
+    if let Some(session) = starting.as_ref() {
+        session
+            .senders
+            .send_to_screen(ScreenInstruction::RecomputeTabSize(client_id, client_size))
+            .context("sizing the first client's tabs")
+            .non_fatal();
+    }
     state.attach_interactive(client_id, supports_session_requests);
     *data = starting.take();
     Ok(())

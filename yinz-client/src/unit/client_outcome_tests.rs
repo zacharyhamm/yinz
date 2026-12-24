@@ -3,6 +3,7 @@ use crate::{start_client, ClientInfo};
 use std::io::ErrorKind;
 use yinz_ipc::ipc::{ClientToServerMsg, ExitReason, ServerToClientMsg};
 use yinz_types::data::SessionConnection;
+use yinz_types::pane_size::Size;
 
 #[test]
 fn start_client_returns_terminal_failure_after_cleanup() {
@@ -899,5 +900,60 @@ fn render_negotiation_advertisements_preserve_ordinary_ansi() {
             ClientToServerMsg::NativeRenderRequest(_)
                 | ClientToServerMsg::StructuredRenderSupport { .. }
         )));
+    }
+}
+
+/// The sizes a client reported after its first message, when `during_startup` runs before its
+/// signal listener exists and so before any signal can report a resize.
+fn sizes_reported_after_startup(
+    during_startup: impl Fn(&FakeClientOsApi) + Send + Sync + 'static,
+    reconnect: bool,
+) -> Vec<Size> {
+    let os = FakeClientOsApi::new().capturing_stdout();
+    let terminal = os.clone();
+    let os = os.with_before_signal_listener(move || during_startup(&terminal));
+    os.queue_from_server(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    let outcome = start_client(
+        crate::test_support::test_paths(),
+        Box::new(os.clone()),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        ClientInfo::Attach("startup-resize".into(), Default::default()),
+        None,
+        None,
+        reconnect,
+        false,
+        None, // startup cancellation
+    );
+    assert_eq!(outcome.exit_status, 0, "{}", outcome.exit_msg);
+    let sent = os.sent_messages();
+    assert!(matches!(
+        &sent[0],
+        ClientToServerMsg::AttachClient { cli_assets, .. }
+            if cli_assets.terminal_window_size == Size { rows: 24, cols: 80 }
+    ));
+    sent.iter()
+        .filter_map(|message| match message {
+            ClientToServerMsg::TerminalResize { new_size } => Some(*new_size),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_resize_before_the_signal_listener_registers_is_reported_once() {
+    let resized = Size {
+        rows: 50,
+        cols: 160,
+    };
+    for reconnect in [false, true] {
+        assert_eq!(
+            sizes_reported_after_startup(move |os| os.resize_terminal(resized), reconnect),
+            [resized]
+        );
+        assert!(sizes_reported_after_startup(|_| {}, reconnect).is_empty());
     }
 }

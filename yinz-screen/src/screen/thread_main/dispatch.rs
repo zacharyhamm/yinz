@@ -2351,6 +2351,8 @@ pub(super) fn dispatch(
             screen
                 .add_watcher_client(client_id)
                 .context("failed to add watcher client")?;
+            // As in `attach_client`, a size already recorded for this client is a later one.
+            let size = screen.core.client_sizes.remove(&client_id).unwrap_or(size);
             screen.set_watcher_size(client_id, size);
             screen.render()?;
         },

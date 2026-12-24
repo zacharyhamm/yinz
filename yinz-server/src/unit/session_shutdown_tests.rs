@@ -291,8 +291,15 @@ fn poisoned_session_locks_reject_live_access_and_retain_unpublished_workers() {
             poison(&state);
         }
         let mut starting = Some(empty_session());
-        let error =
-            publish_session(&mut starting, &state, &data, ClientId::new(1), false).unwrap_err();
+        let error = publish_session(
+            &mut starting,
+            &state,
+            &data,
+            ClientId::new(1),
+            Default::default(),
+            false,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains(if poison_metadata {
             "publish initialized session"
         } else {

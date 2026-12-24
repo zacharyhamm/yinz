@@ -966,16 +966,27 @@ fn run_client(
                 let os_api = os_input.clone();
                 move || os_api.get_stdout_writer()
             })?;
+        // The size the server knows is locked from reading the terminal until the report is sent,
+        // so an older reading on one thread cannot follow a newer one from the other.
+        let known_size = std::sync::Mutex::new(full_screen_ws);
+        let report_size = Arc::new({
+            let os_api = os_input.clone();
+            move |only_if_changed: bool| {
+                let mut known_size = known_size.lock().unwrap_or_else(|error| error.into_inner());
+                let new_size = os_api.get_terminal_size();
+                if only_if_changed && new_size == *known_size {
+                    return;
+                }
+                *known_size = new_size;
+                os_api.send_to_server(ClientToServerMsg::TerminalResize { new_size });
+                // Written elsewhere: this thread must not wait on the terminal.
+                pixel_size_queries.request();
+            }
+        });
         let listener = os_input.start_signal_listener(
             Box::new({
-                let os_api = os_input.clone();
-                move || {
-                    os_api.send_to_server(ClientToServerMsg::TerminalResize {
-                        new_size: os_api.get_terminal_size(),
-                    });
-                    // Written elsewhere: this thread must not wait on the terminal.
-                    pixel_size_queries.request();
-                }
+                let report_size = report_size.clone();
+                move || report_size(false)
             }),
             Box::new({
                 let os_api = os_input.clone();
@@ -1014,8 +1025,13 @@ fn run_client(
                 listener.stop().non_fatal();
                 bail!("Interrupted while starting up");
             }
+            // No signal reports a resize from before the listener registered. The splash, the
+            // server's start and the connection all happen after the first reading.
+            report_size(true);
             Ok(listener)
         });
+        // The query thread ends with the last sender of its requests, which this holds.
+        drop(report_size);
         match listener {
             Ok(listener) => Ok((listener, query_thread, stop_stdin)),
             Err(error) => {

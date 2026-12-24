@@ -2943,3 +2943,40 @@ fn reconfigure_clears_existing_viewers_only_when_pane_frames_change() {
         assert_eq!(streams[&client].matches("\x1b[2J").count(), 1, "{client}");
     }
 }
+
+/// A router takes a watcher for an ordinary client until the server has converted it, so a
+/// resize the watcher sends right after attaching arrives as `RecomputeTabSize`, on either side
+/// of the instruction that adds the watcher.
+#[test]
+fn a_resize_sent_while_a_watcher_attaches_reaches_the_watcher() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+
+    let (first, resized) = (
+        Size { cols: 80, rows: 24 },
+        Size {
+            cols: 160,
+            rows: 50,
+        },
+    );
+    let watcher = ClientId::new(2);
+    for resize_first in [true, false] {
+        let mut screen = create_non_mirrored_screen(first);
+        new_tab(&mut screen, 1, TabId::new(0));
+        let mut state = EventLoopState::default();
+        let mut instructions = [
+            ScreenInstruction::RecomputeTabSize(watcher, resized),
+            ScreenInstruction::AddWatcherClient(watcher, first),
+        ];
+        if !resize_first {
+            instructions.reverse();
+        }
+        for instruction in instructions {
+            assert!(process_instruction(&mut screen, &mut state, instruction)
+                .unwrap()
+                .is_continue());
+        }
+        assert_eq!(screen.core.watcher_clients[&watcher].size(), resized);
+        assert!(!screen.core.client_sizes.contains_key(&watcher));
+        assert_eq!(screen.session_size(), Some(first));
+    }
+}

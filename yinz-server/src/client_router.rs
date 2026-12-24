@@ -1309,16 +1309,19 @@ pub(crate) fn route_thread_main(
                                 )
                                 .with_context(err_context)?;
                             } else {
-                                // Per-tab sizing: Screen owns the client
-                                // sizes. A resize arriving before AddClient
-                                // is recorded but does not reach the layout,
-                                // which only counts connected clients, so no
-                                // session-level gating is needed.
-                                senders.as_ref().map(|s| {
-                                    s.send_to_screen(ScreenInstruction::RecomputeTabSize(
-                                        client_id, new_size,
-                                    ))
-                                }).transpose().with_context(err_context).non_fatal();
+                                // Per-tab sizing: Screen owns the client sizes. It records a
+                                // resize that arrives before AddClient, but the layout only
+                                // counts connected clients, so no session-level gating is
+                                // needed. Before the session is published there is no screen
+                                // to record it, so it waits in the retry queue.
+                                send_to_screen_or_retry_queue!(
+                                    senders.clone(),
+                                    ScreenInstruction::RecomputeTabSize(client_id, new_size),
+                                    instruction,
+                                    retry_queue
+                                )
+                                .with_context(err_context)
+                                .non_fatal();
                             }
                         },
                         ClientToServerMsg::TerminalPixelDimensions { pixel_dimensions } => {

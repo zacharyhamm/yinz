@@ -130,6 +130,11 @@ pub(super) fn recompute_tab_size(
     client_id: ClientId,
     new_size: Size,
 ) -> Result<()> {
+    // A router takes a watcher for an ordinary client until the server has converted it.
+    if screen.core.watcher_clients.contains_key(&client_id) {
+        screen.set_watcher_size(client_id, new_size);
+        return screen.render();
+    }
     let previous_tab_size = screen.size_of_tab_of_client(client_id);
     screen
         .set_client_size(client_id, new_size)

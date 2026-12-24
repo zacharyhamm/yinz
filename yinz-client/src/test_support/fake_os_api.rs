@@ -24,7 +24,7 @@ use {yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::IpcRecv, yinz_ipc::ipc::Se
 pub struct FakeClientOsApi {
     raw_mode: Arc<AtomicBool>,
     recovery: Arc<Mutex<Option<crate::remote_recovery::RecoveryControl>>>,
-    terminal_size: Size,
+    terminal_size: Arc<Mutex<Size>>,
     stdout: Option<Arc<Mutex<Vec<u8>>>>,
     pub stdout_attempts: Watched<Vec<Vec<u8>>>,
     stdout_error: Option<io::ErrorKind>,
@@ -46,7 +46,7 @@ impl Default for FakeClientOsApi {
         Self {
             raw_mode: Arc::new(AtomicBool::new(false)),
             recovery: Arc::new(Mutex::new(None)),
-            terminal_size: Size { rows: 24, cols: 80 },
+            terminal_size: Arc::new(Mutex::new(Size { rows: 24, cols: 80 })),
             stdout: None,
             stdout_attempts: Watched::default(),
             stdout_error: None,
@@ -79,8 +79,13 @@ impl FakeClientOsApi {
     }
 
     pub fn with_terminal_size(mut self, size: Size) -> Self {
-        self.terminal_size = size;
+        self.terminal_size = Arc::new(Mutex::new(size));
         self
+    }
+
+    /// Change the size this fake and its clones report, without the signal a terminal sends.
+    pub fn resize_terminal(&self, size: Size) {
+        *self.terminal_size.lock().unwrap() = size;
     }
 
     pub fn new() -> Self {
@@ -239,7 +244,7 @@ impl AsyncSignals for NoSignals {
 
 impl TtyControl for FakeClientOsApi {
     fn get_terminal_size(&self) -> Size {
-        self.terminal_size
+        *self.terminal_size.lock().unwrap()
     }
     fn set_raw_mode(&mut self) {
         self.raw_mode.store(true, Ordering::SeqCst);
