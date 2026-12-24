@@ -15,7 +15,6 @@ use yinz_types::data::BareKey;
 use yinz_types::render_negotiation as caps;
 use yinz_types::session_destination::{
     ClientReply, ClientRequest, Destination, Request, SwitchRequest, SwitchTarget,
-    UNSUPPORTED_CLIENT,
 };
 
 pub(super) type Answer = Result<ClientReply, String>;
@@ -49,6 +48,14 @@ pub(super) fn target(destination: Destination, name: &str) -> SwitchTarget {
         destination,
         name: name.into(),
         saved: false,
+    }
+}
+
+/// The saved session "next" on `destination`.
+fn saved(destination: Destination) -> SwitchTarget {
+    SwitchTarget {
+        saved: true,
+        ..target(destination, "next")
     }
 }
 
@@ -464,7 +471,6 @@ fn one_switch_is_staged_at_a_time_whoever_asked_for_it() {
     let assert_refused = |source: &mut Source| {
         let staged = source.app.pending_switch.as_ref().unwrap().id;
         for saved in [false, true] {
-            // For a saved session too: its own refusal would have the server switch.
             let target = SwitchTarget {
                 saved,
                 ..target(Destination::Local, "third")
@@ -555,27 +561,91 @@ fn a_preparation_ends_at_its_deadline_and_the_next_one_works() {
     source.finish();
 }
 
-/// The palette then requests the switch from the server, which can restore the session.
+/// The palette of an older server shows a refusal to prepare a saved session, whatever its reason,
+/// unless the session was chosen from the list of saved ones. `native_switch.rs` restores one
+/// through real servers.
 #[test]
-fn a_saved_session_is_left_to_a_switch_the_server_requests() {
+fn a_saved_session_of_this_machine_is_restored_by_the_window() {
     let mut source = Source::local();
     remember_other(&source);
-    let session = LocalSession::start(&source, "next");
-    for destination in [Destination::CurrentServer, Destination::Local, other()] {
-        let target = SwitchTarget {
-            saved: true,
-            ..target(destination, "next")
-        };
-        let answer = prepare(&mut source, "a", target);
-        assert_eq!(answer, Err(UNSUPPORTED_CLIENT.into()));
+    for destination in [Destination::Local, other()] {
+        let refusal = prepare(&mut source, "a", saved(destination)).unwrap_err();
+        assert!(refusal.contains("of the current server"), "{refusal}");
         assert!(source.app.pending_switch.is_none());
         assert_eq!(status(&mut source, "a"), gone());
     }
-    assert!(route::asked().is_empty());
+
+    // The window reads the checkpoint, which an attachment to a running session does not. This one
+    // is broken, so no server starts.
+    let checkpoint = source.app.paths.session_layout_cache_file(&"next".into());
+    std::fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
+    std::fs::write(&checkpoint, "layout {").unwrap();
+    let answer = prepare(&mut source, "a", saved(Destination::CurrentServer));
+    assert_eq!(answer, Ok(ClientReply::Pending));
+    source.pump("the failure", |app| app.pending_switch.is_none());
+    let failure = status(&mut source, "a").unwrap_err();
+    assert!(
+        failure.contains("load native session checkpoint"),
+        "{failure}"
+    );
+    assert_released(&mut source);
+
+    // It is held like any other. Someone else has restored this one meanwhile.
+    let session = LocalSession::start(&source, "next");
+    let answer = prepare(&mut source, "a", saved(Destination::CurrentServer));
+    assert_eq!(answer, Ok(ClientReply::Pending));
+    let (mut staged, _) = session.open(&mut source);
+    assert_undisturbed(&mut source, "a", ClientReply::Pending);
+    negotiate_local(&mut source, &mut staged);
+    draw(&mut source, &mut staged);
+    assert_undisturbed(&mut source, "a", ClientReply::Ready);
     cancel(&mut source, "a");
-    request_switch(&mut source, "next");
-    source.assert_notice("Esc cancels\nOpening: next\nInput: source");
-    let (_staged, _) = session.open(&mut source);
+    assert!(matches!(staged.recv(), ClientToServerMsg::ClientExited));
+    assert_released(&mut source);
+    assert!(route::asked().is_empty());
+    source.finish();
+}
+
+/// The host restores it, as for a switch that the server requests, over a connection with the
+/// settings that the window connected with. A commit keeps the window on that host.
+#[test]
+fn a_saved_session_of_the_windows_host_is_restored_there() {
+    const TEST: &str =
+        "window::tests::session_requests::a_saved_session_of_the_windows_host_is_restored_there";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::on_host(TEST, Mode::Relay, &Replacements::default());
+    let held = Held::over(TEST, |forward| {
+        route::prepare_with(&source.app, move |_, _, deadline, cancelled| {
+            forward("next", cancelled, deadline)
+        });
+        let answer = prepare(&mut source, "a", saved(Destination::CurrentServer));
+        assert_eq!(answer, Ok(ClientReply::Pending));
+        source.app.pending_switch.as_ref().unwrap().id
+    });
+    assert_undisturbed(&mut source, "a", ClientReply::Pending);
+    let (mut staged, _) = held.open(&mut source);
+    let restored = RemoteTarget::Create("next".into());
+    assert_eq!(
+        route::prepare_asked(&source.app),
+        [("host".to_owned(), restored, launch_settings())]
+    );
+    assert!(route::asked().is_empty());
+    negotiate(&mut source.app, &source.wakes, &mut staged);
+    draw(&mut source, &mut staged);
+    assert_undisturbed(&mut source, "a", ClientReply::Ready);
+
+    let commit = ClientRequest::Switch(SwitchRequest::Commit("a".into()));
+    assert_eq!(ask(&mut source, commit), Ok(ClientReply::Complete));
+    assert_eq!(source.app.connection_id, held.id);
+    assert!(matches!(&source.app.endpoint,
+        session::Endpoint::Forwarded(Some(host)) if host == "host"));
+    assert!(source.app.pending_switch.is_none() && source.app.recovery.is_some());
+    // The commit told it the window's focus and geometry, the grid last.
+    while !matches!(staged.recv(), ClientToServerMsg::TerminalResize { .. }) {}
+    source.follow(staged);
+    source.assert_live();
     source.finish();
 }
 
@@ -837,8 +907,8 @@ fn a_silent_source_says_that_typing_may_be_lost_while_a_switch_is_prepared() {
     source.finish();
 }
 
-/// A preparation on the window's own host connects as the window did, but only attaches. The
-/// switch that the server requests is the one that creates or restores a session there.
+/// A preparation of a running session on the window's own host connects as the window did, but only
+/// attaches. The switch that the server requests creates or restores a session there.
 #[test]
 fn a_preparation_on_the_windows_host_only_attaches_with_the_settings_it_connected_with() {
     const TEST: &str = "window::tests::session_requests::a_preparation_on_the_windows_host_only_attaches_with_the_settings_it_connected_with";
@@ -865,15 +935,6 @@ fn a_preparation_on_the_windows_host_only_attaches_with_the_settings_it_connecte
         source.app.teardowns.join();
         held.assert_released();
     }
-    let saved = SwitchTarget {
-        saved: true,
-        ..target(Destination::CurrentServer, "next")
-    };
-    let answer = prepare(&mut source, "a", saved);
-    assert_eq!(answer, Err(UNSUPPORTED_CLIENT.into()));
-    assert_eq!(route::prepare_asked(&source.app), []);
-    assert!(route::asked().is_empty());
-
     request_switch(&mut source, "next");
     source.pump("the refusal", |app| app.pending_switch.is_none());
     let created = RemoteTarget::Create("next".into());

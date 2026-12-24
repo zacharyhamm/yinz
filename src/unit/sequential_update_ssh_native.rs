@@ -58,6 +58,7 @@ impl RemoteWindow {
 
     /// Attach the window to the local session of `sessions`, then let `switch` move it to the
     /// remote one. An update on `channel` is staged for its new host.
+    #[cfg(feature = "native-terminal")]
     pub(super) fn switched(
         sessions: Sessions,
         channel: ReleaseChannel,

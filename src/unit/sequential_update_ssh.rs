@@ -1019,5 +1019,7 @@ fn sequence(remote_first: bool) {
 #[path = "sequential_update_ssh_native.rs"]
 mod native_window;
 
+/// Shares the proxy helpers of `tests::native_terminal_remote_ssh`, which needs the same feature.
+#[cfg(feature = "native-terminal")]
 #[path = "native_switch_ssh.rs"]
 mod native_switch;

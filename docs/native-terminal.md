@@ -1881,7 +1881,8 @@ library cannot make such an opening. Two requests lead to one:
 - `SwitchSession` opens a session on the window's own host, which creates or restores the
   session if necessary. The window switches on the destination's first frame.
 - A session request prepares a switch to a running session, on the window's own host or on
-  another one. It only attaches, and the window switches when a second request commits it.
+  another one, or to a saved session of the window's own host. It attaches to a running session
+  and restores a saved one, and the window switches when a second request commits it.
 
 Either way, an opening on the host of the session on screen uses the SSH environment and
 transport that the window connected to that host with. An opening on another host uses those
@@ -1895,7 +1896,9 @@ Escape goes to the pane, so it cannot cancel a `SwitchSession` until contact ret
 
 A session request can name a running session on this machine, on the server the window is
 attached to, or on a remembered SSH host. The window attaches to that session beside the one
-it shows, so a session that has ended is reported as a failure and is not started again. The
+it shows, so a session that has ended is reported as a failure and is not started again. A
+request for a saved session of the server that the window is attached to restores it on that
+machine, as `SwitchSession` does, also if the server is from an older build. The
 status is pending until the destination's full first frame has been applied, then ready. The
 window holds that frame, sends the destination nothing and stops reading from it. Meanwhile
 the current session keeps its input, Escape included, and its rendering. No opening notice is
@@ -1904,14 +1907,14 @@ status. A notice left by an earlier switch or restart is taken down when the pre
 
 The window prepares one switch at a time. It refuses an invalid name, a host it does not
 remember, the session it already shows, and the server behind a forward without a valid host
-label, which it cannot reach again. It refuses a saved session with the reason on which the
-palette lets the server switch. A switch that the server requests during a preparation is
-ignored and logged.
+label, which it cannot reach again. It also refuses a saved session of any machine but the one
+it is on. A switch that the server requests during a preparation is ignored and logged.
 
 A cancelled request, a closed palette, a lost source connection, an error window and the end
 of the run release the prepared session and its SSH connection. So does the deadline, which
 covers the opening and the wait for a commit together: 10 seconds for a session on this
-machine and 85 seconds over SSH. The palette is gone with a lost source, so the window itself
+machine and 85 seconds over SSH. A saved session that has been restored by then keeps running
+on its machine. The palette is gone with a lost source, so the window itself
 says that the switch was dropped, after it has reconnected or in the error that it ends with.
 
 A commit makes the prepared session the one on screen. The window first checks that the

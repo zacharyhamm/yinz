@@ -6,8 +6,8 @@
 //! owns the IPC sender and its completion only releases scan capacity.
 //!
 //! A prepared switch is a [`PendingSwitch`] with a [`Preparation`]. It attaches to a running
-//! session, on this machine or over SSH, beside the one on screen, and holds the first frame
-//! until a commit. A cancel, a lost source, an error window, the end of the run and the switch's
+//! session, on this machine or over SSH, or restores a saved one of the window's own machine,
+//! beside the one on screen, and holds the first frame until a commit. A cancel, a lost source, an error window, the end of the run and the switch's
 //! own deadline release it. The session on screen keeps its input, Esc included, and its frames, and
 //! learns of a failure only by asking for the status. Its loss takes the palette with it, so the
 //! window itself then reports the switch, as it does for any other.
@@ -19,7 +19,7 @@ use super::{
     session, App, AttachedSender, Geometry, PendingSwitch, ReaderMessages, ReaderWake, SwitchFrame,
     INVENTORY_WAKE,
 };
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use std::{
     io::{self, Write},
     sync::{
@@ -508,18 +508,22 @@ impl App {
         }))
     }
 
-    /// Stage a switch to the running session `target` for the request `id`.
+    /// Stage a switch to the session `target` for the request `id`. It only attaches to a running
+    /// session. A saved one is restored on the window's own machine, as by a `SwitchSession`. The
+    /// window does not leave that to the server with a refusal: the palette of a server up to
+    /// v0.1.2 asks for the server's switch only from its list of saved sessions, and shows the
+    /// refusal in the list of all sessions.
     fn prepare_switch(&mut self, id: String, target: SwitchTarget) -> Result<()> {
-        // Before the refusal of a saved session, which makes the palette request the switch from
-        // the server: the window would ignore that one too.
         ensure!(
             self.pending_switch.is_none(),
             "A session switch is already pending"
         );
         yinz_client::remote_sessions::validate_name(&target.name)?;
-        if target.saved {
-            bail!(UNSUPPORTED_CLIENT);
-        }
+        let saved = target.saved;
+        ensure!(
+            !saved || target.destination == Destination::CurrentServer,
+            "Only a saved session of the current server can be restored"
+        );
         let current = self.endpoint.machine();
         let machine = match target.destination {
             Destination::CurrentServer => current.clone(),
@@ -543,17 +547,18 @@ impl App {
         );
         let connection = self.next_connection_id;
         self.next_connection_id += 1;
+        let name = target.name;
+        let session = SessionConnection {
+            name: Some(name.as_str().into()),
+            ..Default::default()
+        };
         let mut pending = match machine {
-            Destination::Remote(host) => {
-                PendingSwitch::stage_remote(self, connection, host, target.name)
+            Destination::Remote(host) if saved => {
+                PendingSwitch::stage_on_host(self, connection, host, session)
             },
-            _ => {
-                let target = SessionConnection {
-                    name: Some(target.name.into()),
-                    ..Default::default()
-                };
-                PendingSwitch::stage_running(self, connection, target)
-            },
+            Destination::Remote(host) => PendingSwitch::stage_remote(self, connection, host, name),
+            _ if saved => PendingSwitch::stage(self, connection, session, name),
+            _ => PendingSwitch::stage_running(self, connection, session),
         }?;
         pending.prepare = Some(Preparation { id, first: None });
         self.requests.failed = None;

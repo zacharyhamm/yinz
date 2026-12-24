@@ -211,7 +211,7 @@ fn native_session_inventory_dispatch_correlates_polls_and_controls() {
         for (operation, reason) in [
             (SwitchRequest::Status("id".into()), "no longer pending"),
             (SwitchRequest::Commit("id".into()), "no longer pending"),
-            (prepare(true), UNSUPPORTED_CLIENT),
+            (prepare(true), unreachable),
             (prepare(false), unreachable),
         ] {
             let refusal = peer.request(ClientRequest::Switch(operation)).unwrap_err();
