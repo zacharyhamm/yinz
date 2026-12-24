@@ -1225,11 +1225,14 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
                          ["merge\n", "merge\n"])
         self.assertEqual(receipt["status"], "merged")
 
-    def test_main_or_issue_changed_while_waiting_for_slots_skips_the_gate(self):
-        def move_main():
+    def test_main_issue_or_worktree_changed_while_waiting_for_slots_skips_the_gate(self):
+        def move_main(_worktree):
             self.git(self.repo, "commit", "--allow-empty", "-m", "manual")
 
-        def edit_issue():
+        def move_head(worktree):
+            self.git(worktree, "commit", "--allow-empty", "-m", "unreviewed")
+
+        def edit_issue(_worktree):
             self.agenda.write_text(json.dumps({"schema_version": 1, "item": {**self.item, "note": "New"}}))
 
         checks = [{"id": "gate", "command": ["false"], "covers": ["marker"]}]
@@ -1237,23 +1240,52 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         for name, change, options, message in (
             ("issue-a", move_main, {}, "Local main changed"),
             ("issue-b", move_main, {"focusedGate": focused}, "Local main changed"),
-            ("issue-c", edit_issue, {}, "description changed"),
+            ("issue-c", move_head, {}, "HEAD changed"),
+            ("issue-d", edit_issue, {}, "description changed"),
         ):
             with self.subTest(name=name), self.local_scheduler() as report, ExitStack() as holders:
-                request = self.request(self.branch(name), **options)
+                worktree = self.branch(name)
+                request = self.request(worktree, **options)
                 for _ in range(2):
                     git_ops.resources.reserve("development", holders, self.fail)
 
                 def release(**fields):
                     if fields["phase"] == "waiting":
-                        change()
+                        change(worktree)
                         holders.close()
 
                 report.side_effect = release
                 with self.assertRaisesRegex(git_ops.LifecycleError, message):
                     git_ops.integrate(request)
-                self.assertEqual(self.receipt(request)["ci"]["status"], "not_run")
+                receipt = self.receipt(request)
+                self.assertEqual((receipt["ci"]["status"], receipt["rebasedCommit"]), ("not_run", None))
         self.assertEqual(self.event_rows(), [])
+
+    def test_merge_cancelled_while_waiting_for_slots_can_run_again(self):
+        checks = [{"id": "gate", "command": ["/usr/bin/true"], "covers": ["marker"]}]
+        focused = {"request": "Run it", "verificationId": str(uuid.uuid4()), "checks": checks}
+        for name, options in (("issue-a", {}), ("issue-b", {"focusedGate": focused})):
+            with self.subTest(name=name), self.local_scheduler() as report:
+                worktree = self.branch(name)
+                request = self.request(worktree, **options)
+                # A moved main means that the merge has to rebase the reviewed commit.
+                self.git(self.repo, "commit", "--allow-empty", "-m", "manual")
+
+                def interrupt(**fields):
+                    if fields["phase"] == "waiting":
+                        git_ops.cancel(signal.SIGINT, None)
+
+                report.side_effect = interrupt
+                with ExitStack() as holders, mock.patch.object(git_ops, "_cancelled", False):
+                    for _ in range(2):
+                        git_ops.resources.reserve("development", holders, self.fail)
+                    with self.assertRaises(git_ops.Cancelled):
+                        git_ops.integrate(request)
+                self.assertEqual(self.receipt(request)["status"], "missing")
+                self.assertEqual(self.git(worktree, "rev-parse", "HEAD"), request["expectedHead"])
+                receipt = git_ops.integrate(request)
+                self.assertEqual(receipt["status"], "merged")
+                self.assertNotEqual(receipt["rebasedCommit"], request["expectedHead"])
 
     def test_failed_focused_check_never_merges(self):
         worktree = self.branch("issue-a")
@@ -2260,8 +2292,6 @@ if sys.argv[4:6] == ["item", "add"]:
         (worktree / "target").unlink()
         result = self.run_request(self.request(worktree), env={"CARGO_TARGET_DIR": str(self.root / "shared")}, success=False)
         self.assertIn("target directory overrides", result["error"])
-        result = self.run_request(self.request(worktree), env={"CARGO_BUILD_BUILD_DIR": str(self.root / "shared")}, success=False)
-        self.assertIn("target directory overrides", result["error"])
 
     def test_shared_build_dir_is_rejected_and_per_worktree_build_dir_is_allowed(self):
         for name, value, success in (("shared", "shared-build", False),
@@ -2275,6 +2305,42 @@ if sys.argv[4:6] == ["item", "add"]:
                     self.assertEqual(result["status"], "merged")
                 else:
                     self.assertIn("Cargo build-dir override", result["error"])
+
+    def test_build_dir_is_isolated_only_when_cargo_separates_worktrees(self):
+        worktree = self.branch("issue-a")
+        (worktree / "linked").symlink_to(self.root / "shared")
+        ancestor = self.root / ".cargo/config.toml"
+
+        def error(environment):
+            with mock.patch.dict(os.environ, {**self.env, **environment}, clear=True):
+                try:
+                    git_ops.isolated_target(worktree)
+                except git_ops.LifecycleError as error:
+                    return str(error)
+
+        for value, isolated in (("{workspace-root}/build", True),
+                                ("{workspace-root}/target/build", True),
+                                (f"{self.root}/shared/{{workspace-path-hash}}", True),
+                                (f"{self.root}/shared", False),
+                                ("../shared", False),
+                                ("{workspace-root}/../shared", False),
+                                ("{workspace-root}-shared", False),
+                                ("{workspace-root}/linked", False),
+                                ("{cargo-cache-home}/build", False)):
+            with self.subTest(value=value):
+                self.cargo_config(self.root, f'[build]\nbuild-dir = "{value}"\n')
+                message = "Cargo build-dir override in {} would break build isolation"
+                self.assertEqual(error({}), None if isolated else message.format(ancestor))
+                ancestor.unlink()
+                self.assertEqual(error({"CARGO_BUILD_BUILD_DIR": value}),
+                                 None if isolated else message.format("CARGO_BUILD_BUILD_DIR"))
+        # Cargo resolves a relative path from its configuration's parent or, for the variable, where it runs.
+        self.cargo_config(self.root, '[build]\nbuild-dir = "build"\n')
+        self.assertIn(str(ancestor), error({}))
+        self.assertIsNone(error({"CARGO_BUILD_BUILD_DIR": "build"}), "the variable overrides configuration")
+        self.cargo_config(worktree, '[build]\nbuild-dir = "build"\n')
+        self.assertIsNone(error({}))
+        self.assertIn("CARGO_BUILD_BUILD_DIR", error({"CARGO_BUILD_BUILD_DIR": str(self.root / "shared")}))
 
     def cargo_config(self, root, contents, filename="config.toml"):
         directory = root / ".cargo"

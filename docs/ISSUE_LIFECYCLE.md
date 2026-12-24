@@ -950,14 +950,16 @@ the outer reservation. Guarded legacy bootstrap keeps its own execution path.
 Workers whose sandbox cannot run the wrapper or write its lock files run the
 command directly.
 
-Participating worktrees share three development slots per user. After rebase
-under the repository merge lock, a merge registers intent, closes two slots
+Participating worktrees share three development slots per user. Before its rebase
+and under the repository merge lock, a merge registers intent, closes two slots
 to new development work and waits up to 30 minutes for their current commands
 to finish. After that it logs a `timeout` event naming the busy locks and, on
 Linux, the processes holding them, then runs the gate beside those commands.
 It holds the slots it has for one full CI run or the entire ordered focused gate. The
-third slot stays available throughout. A waiver uses no slots. Lock files in
-`/tmp/yinz-lifecycle-resources-<uid>/` are permanent. The directory must be
+third slot stays available throughout. A waiver uses no slots.
+Cancelling a merge during this wait changes nothing: run `merge` again to
+continue the same attempt. Once the rebase starts, cancelling fails the attempt.
+Lock files in `/tmp/yinz-lifecycle-resources-<uid>/` are permanent. The directory must be
 owned by the user with mode 0700 and its regular files with mode 0600.
 Slots are released when the command finishes, even if it leaves a daemon running.
 If the supervisor is force-killed, its surviving command keeps the slot.
@@ -983,8 +985,8 @@ show the class, admission wait in `admissionMs`, mode, effective weights and
 fallback reason. The finish event adds `executionMs`. Raw gate output files
 and receipt schemas stay unchanged. Set `YINZ_LIFECYCLE_RESOURCES=off` in
 the invoking environment to disable admission and weights for that process
-tree. Merge authorization, verification, locking, CI and isolated targets
-still apply.
+tree. To apply it to a waiting merge, cancel that merge and run it again.
+Merge authorization, verification, locking, CI and isolated targets still apply.
 
 The limits are experimental. Compare the next 30–50 full gates with the
 historical baseline before tuning. Track development waits and completed
@@ -1067,11 +1069,12 @@ Plans without `checks` are described under [Legacy states](#legacy-states).
 Development uses targeted tests covering changed behavior and affected callers,
 with the command, result and coverage rationale recorded. Failures and flakes
 are defects fixed in the current branch; a passing rerun alone does not resolve
-them. Each worktree has its own real `target/`: no `CARGO_TARGET_DIR` or
-`CARGO_BUILD_BUILD_DIR`, changed `build.target-dir` or shared `build.build-dir`,
-shared targets, symlinked targets, hardlinked mutable artifacts or copying mutable
-build artifacts/binaries/metadata between worktrees. The worktree's own binary is
-built before tests that use it.
+them. Each worktree has its own real `target/`: no `CARGO_TARGET_DIR`, changed
+`build.target-dir`, shared build directory, shared targets, symlinked targets,
+hardlinked mutable artifacts or copying mutable build artifacts/binaries/metadata
+between worktrees. A `CARGO_BUILD_BUILD_DIR` or `build.build-dir` value must resolve
+inside the worktree, such as `{workspace-root}/target/build`, or contain
+`{workspace-path-hash}`. The worktree's own binary is built before tests that use it.
 
 The default merge gate is `cargo x ci check` after rebase onto current local `main`:
 format checking, lint, tests and integration tests. Docker suites are separate;

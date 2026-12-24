@@ -24,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 import uuid
 
@@ -967,10 +967,19 @@ def configured_workspace(request):
         repo, request.get("expectedWorkspace"), run=lambda args: command(args, repo)[1])}
 
 
+def isolated_build_dir(worktree, root, value):
+    """True when Cargo gives this worktree its own build directory for this setting."""
+    if "{workspace-path-hash}" in value:
+        return True
+    # Any other template, such as {cargo-cache-home}, is the same for every worktree.
+    if "{" in value.replace("{workspace-root}", ""):
+        return False
+    path = root / value.replace("{workspace-root}", str(worktree))
+    return path.resolve().is_relative_to(worktree.resolve())
+
+
 def isolated_target(worktree):
-    if any(os.environ.get(name) for name in (
-        "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR",
-    )):
+    if any(os.environ.get(name) for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")):
         raise LifecycleError("Unset Cargo target directory overrides before integration")
     target = worktree / "target"
     if target.is_symlink() or (target.exists() and not target.is_dir()):
@@ -997,18 +1006,20 @@ def isolated_target(worktree):
                         continue
                     if not isinstance(value, str):
                         raise ValueError(f"build.{key} must be a string")
-                    effective.setdefault(key, (config, value))
+                    effective.setdefault(key, (config, location.parent, value))
             except (OSError, ValueError) as error:
                 raise LifecycleError(f"Cannot inspect Cargo config {config}: {error}") from error
             break
-    for key, (config, value) in effective.items():
+    if value := os.environ.get("CARGO_BUILD_BUILD_DIR"):
+        # The environment overrides every configuration file, relative to where Cargo runs.
+        effective["build-dir"] = ("CARGO_BUILD_BUILD_DIR", worktree, value)
+    for key, (source, root, value) in effective.items():
         if key == "build-dir":
-            # Cargo expands this to a separate directory for each worktree.
-            if "{workspace-path-hash}" in value:
-                continue
-            value = value.replace("{workspace-root}", str(worktree))
-        if (config.parent.parent / value).resolve() != target.resolve():
-            raise LifecycleError(f"Cargo {key} override in {config} would break build isolation")
+            isolated = isolated_build_dir(worktree, root, value)
+        else:
+            isolated = (root / value).resolve() == target.resolve()
+        if not isolated:
+            raise LifecycleError(f"Cargo {key} override in {source} would break build isolation")
 
 
 @contextmanager
@@ -1350,6 +1361,7 @@ def integrate(request):
         history = previous_attempts(path.parent, result["issueKey"], request["attemptId"])
         if history:
             result["previousAttempts"] = history
+        rebasing = False
         try:
             if state["branch"] != branch or state["head"] != expected:
                 raise LifecycleError("Issue branch or HEAD differs from the reviewed commit")
@@ -1357,37 +1369,34 @@ def integrate(request):
             clean(worktree)
             main_worktree(repo)
             check_issue(request, repo)
-            git(worktree, "rebase", "--no-autostash", result["baseCommit"])
-            result["rebasedCommit"] = git(worktree, "rev-parse", "HEAD")[1]
-            if result["rebasedCommit"] == result["baseCommit"]:
-                raise LifecycleError("The issue branch has no changes beyond local main")
-            if skip:
+            # Wait for slots before the rebase, so cancelling the wait changes nothing.
+            with nullcontext() if skip else resources.scheduled("merge", check_cancelled, _lock_fds):
+                # Any of these may change while the merge waits.
+                check_issue(request, repo)
+                check_base(repo, result)
+                check_verified_worktree(worktree, {**result, "rebasedCommit": expected})
+                rebasing = True
+                git(worktree, "rebase", "--no-autostash", result["baseCommit"])
+                result["rebasedCommit"] = git(worktree, "rev-parse", "HEAD")[1]
+                if result["rebasedCommit"] == result["baseCommit"]:
+                    raise LifecycleError("The issue branch has no changes beyond local main")
+                check_verified_worktree(worktree, result)
                 isolated_target(worktree)
-            elif focused:
-                with resources.scheduled("merge", check_cancelled, _lock_fds):
-                    # Either may change while the merge waits for its slots.
-                    check_issue(request, repo)
-                    check_base(repo, result)
+                if focused:
                     run_focused_gate(worktree, path, result)
-            else:
-                log = attempt_log(path)
-                code = None
-                try:
-                    with resources.scheduled("merge", check_cancelled, _lock_fds):
-                        check_issue(request, repo)
-                        check_base(repo, result)
-                        check_verified_worktree(worktree, result)
-                        isolated_target(worktree)
-                        result["ci"].update(status="running", log=str(log))
+                elif not skip:
+                    log = attempt_log(path)
+                    result["ci"].update(status="running", log=str(log))
+                    code = None
+                    try:
                         code = run_logged(CI_COMMAND, worktree, log)
-                finally:
-                    # Record what the log shows even when the gate was interrupted.
-                    if result["ci"]["status"] == "running":
+                    finally:
+                        # Record what the log shows even when the gate was interrupted.
                         result["ci"].update(summarize_ci_log(log, code))
                         annotate_recurrence(result["ci"], path.parent, request["attemptId"])
-                if code:
-                    raise LifecycleError(f"{' '.join(CI_COMMAND)} failed: {result['ci']['summary']}; log: {log}")
-                result["ci"]["status"] = "passed"
+                    if code:
+                        raise LifecycleError(f"{' '.join(CI_COMMAND)} failed: {result['ci']['summary']}; log: {log}")
+                    result["ci"]["status"] = "passed"
             # Only preserve reusable verification for the commit and clean
             # worktree that were checked, including changes made by CI itself.
             check_verified_worktree(worktree, result)
@@ -1398,6 +1407,8 @@ def integrate(request):
             save_receipt(path, result)
             return finish_merge(request, repo, worktree, path, result)
         except BaseException as error:
+            if isinstance(error, Cancelled) and not rebasing:
+                raise  # Nothing changed, so the same attempt can run again.
             # A verified receipt is the write-ahead record for an interrupted
             # merge. Keep it so receipt reconciliation can determine the result.
             if result.get("status") not in ("verified", "merged"):
