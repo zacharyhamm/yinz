@@ -31,7 +31,6 @@ use yinz_client::remote_recovery::{Backoff, ATTEMPT_TIMEOUT, WRITE_TIMEOUT};
 use yinz_client::remote_sessions::{
     PreparedRemote, RemoteTarget, TunnelStatus, CONNECT_BUDGET, CONTACT_LOST_AFTER,
 };
-use yinz_types::input::native_terminal::RemoteTransport;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,10 +228,15 @@ pub(super) struct StagedRemote {
     /// switch that the server requested, which stays on the window's own host.
     connection: Option<HostConnection>,
     /// The live forward's actual transport, including fallback from QUIC to SSH.
-    parked_transport: Option<RemoteTransport>,
+    parked_transport: Option<ParkedTransport>,
     teardowns: Teardowns,
     #[cfg(test)]
     observer: Option<RecoveryObserver>,
+}
+
+enum ParkedTransport {
+    Ssh,
+    Quic(Silence),
 }
 
 /// What a connection to an SSH host was opened with. A window that moves to that host recovers and
@@ -245,6 +249,16 @@ struct HostConnection {
 impl StagedRemote {
     pub(super) fn opening(&self) -> Option<&RemoteOpening> {
         self.opening.as_ref()
+    }
+
+    fn sample_tunnel(&mut self, now: Instant) {
+        let Some(ParkedTransport::Quic(silence)) = &mut self.parked_transport else {
+            return;
+        };
+        let status = self.opening.as_ref().and_then(RemoteOpening::tunnel_status);
+        if let Some(status @ (TunnelStatus::ContactLost | TunnelStatus::InContact)) = status {
+            silence.read(status == TunnelStatus::InContact, now);
+        }
     }
 }
 
@@ -518,6 +532,14 @@ impl RemoteOpening {
         self.cancelled.store(true, Ordering::Release);
     }
 
+    pub(super) fn tunnel_status(&self) -> Option<TunnelStatus> {
+        self.forward
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(PreparedRemote::tunnel_status)
+    }
+
     /// Move the forward out, for the window to own once it adopts the attachment.
     pub(super) fn take_forward(&self) -> Option<PreparedRemote> {
         self.forward
@@ -580,6 +602,7 @@ impl PendingSwitch {
             }),
             remote: None,
             prepare: None,
+            shortcut: false,
         })
     }
 
@@ -686,6 +709,7 @@ impl PendingSwitch {
                 observer: app.recovery_observer.clone(),
             }),
             prepare: None,
+            shortcut: false,
         }
     }
 
@@ -856,9 +880,9 @@ impl App {
             settings: self.settings_for(&host),
         };
         let transport = if self.tunnel_status().is_some() {
-            RemoteTransport::Quic
+            ParkedTransport::Quic(std::mem::take(&mut self.recovery.as_mut()?.silence))
         } else {
-            RemoteTransport::Ssh
+            ParkedTransport::Ssh
         };
         Some(StagedRemote {
             parked_transport: Some(transport),
@@ -1149,14 +1173,20 @@ impl App {
         let Some(slept) = self.suspend.sample(wall, now) else {
             return;
         };
-        let parked_ssh = |pending: &PendingSwitch| {
-            pending
-                .remote
-                .as_ref()
-                .is_some_and(|remote| remote.parked_transport == Some(RemoteTransport::Ssh))
+        let survives = |pending: &mut PendingSwitch| match pending
+            .remote
+            .as_mut()
+            .and_then(|remote| remote.parked_transport.as_mut())
+        {
+            Some(ParkedTransport::Ssh) => false,
+            Some(ParkedTransport::Quic(silence)) => {
+                silence.add_sleep(slept, now);
+                true
+            },
+            None => true,
         };
-        self.parked.retain(|p| !parked_ssh(&p.pending));
-        if self.pending_switch.as_ref().is_some_and(parked_ssh) {
+        self.parked.retain_mut(|p| survives(&mut p.pending));
+        if self.pending_switch.as_mut().is_some_and(|p| !survives(p)) {
             self.pending_failed(
                 anyhow!("the machine was suspended; the bookmarked SSH forward may be stale"),
                 now,
@@ -1178,6 +1208,15 @@ impl App {
     /// resumes; [`Self::contact_overlay`] shows it. A helper that exited is one, unless the session
     /// had ended the attachment first.
     fn read_tunnel_status(&mut self, now: Instant) {
+        for remote in self
+            .parked
+            .iter_mut()
+            .map(|p| &mut p.pending)
+            .chain(&mut self.pending_switch)
+            .filter_map(|p| p.remote.as_mut())
+        {
+            remote.sample_tunnel(now);
+        }
         if !self.recoverable() {
             return;
         }
@@ -1640,11 +1679,19 @@ impl App {
 
     /// The next suspend-detector sample and tunnel report of a connected recoverable attachment,
     /// or the next second of its contact notice if that is sooner. Without it, an idle window
-    /// would not wake to notice any of them until some event arrived; a local attachment, which a
-    /// suspend cannot make stale, never wakes for this.
+    /// would not wake to notice any of them until some event arrived. A local attachment also
+    /// polls while a tunnel is parked or awaiting commit.
     pub(super) fn suspend_wake(&self, now: Instant) -> Option<Instant> {
-        let recovery = self.recovery.as_ref()?;
-        self.sender.as_ref()?;
+        let Some(recovery) = self.recovery.as_ref().filter(|_| self.sender.is_some()) else {
+            return self
+                .parked
+                .iter()
+                .map(|p| &p.pending)
+                .chain(&self.pending_switch)
+                .filter_map(|p| p.remote.as_ref())
+                .any(|remote| matches!(remote.parked_transport, Some(ParkedTransport::Quic(_))))
+                .then_some(now + SUSPEND_POLL);
+        };
         // Always later than `now`: the silence is less than a second past its last whole one.
         let next_second = recovery.silence.duration(now).map(|silent| {
             Duration::from_secs(1) - Duration::from_nanos(u64::from(silent.subsec_nanos()))
@@ -1696,6 +1743,7 @@ impl App {
         let Some(staged) = &mut pending.remote else {
             return;
         };
+        staged.sample_tunnel(now);
         self.prepared = staged.opening().and_then(RemoteOpening::take_forward);
         let same_host = matches!(&self.endpoint,
             session::Endpoint::Forwarded(Some(current)) if *current == host);
@@ -1714,6 +1762,10 @@ impl App {
             .filter(|_| self.args.duration_secs.is_none())
             .map(|reattach| Recovery {
                 healthy_since: Some(now),
+                silence: match staged.parked_transport.take() {
+                    Some(ParkedTransport::Quic(silence)) => silence,
+                    _ => Silence::default(),
+                },
                 ..Recovery::new(host.clone(), reattach)
             });
         self.remote_updates =

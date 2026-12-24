@@ -3,10 +3,11 @@ use super::*;
 use anyhow::ensure;
 use std::path::Path;
 use yinz_client::remote_sessions::{validate_host, validate_name, CONNECT_BUDGET};
-use yinz_types::session_destination::{Bookmark, Destination, Reply};
+use yinz_types::session_destination::{Bookmark, ClientRequest, Destination, Reply};
 
 const FILE: &str = "session-bookmarks.json";
 const SLOTS: std::ops::RangeInclusive<u8> = 1..=9;
+pub(super) const PASTE_PENDING: &str = "Try the shortcut again after the paste finishes.";
 
 pub(super) fn load(dir: &Path) -> Result<Vec<Bookmark>> {
     let bytes = match std::fs::read(dir.join(FILE)) {
@@ -99,11 +100,6 @@ impl Parked {
     fn matches(&self, machine: &Destination, name: &str) -> bool {
         self.pending.destination == name && self.pending.endpoint().machine() == *machine
     }
-
-    fn receive(&mut self, paints: &Paints, cell: crate::text::font::CellMetrics) -> Result<()> {
-        self.frame
-            .receive_background(&mut self.pending, paints, cell)
-    }
 }
 
 impl SwitchFrame {
@@ -112,6 +108,7 @@ impl SwitchFrame {
         pending: &mut PendingSwitch,
         paints: &Paints,
         cell: crate::text::font::CellMetrics,
+        data_dir: &Path,
     ) -> Result<()> {
         let Some(message) = receive_message(Some(&pending.messages))? else {
             return Ok(());
@@ -163,9 +160,27 @@ impl SwitchFrame {
                 )
             },
             ServerToClientMsg::SessionRequest(request) if !request.token.is_empty() => {
+                // An open picker keeps polling. Freeze its discovery without starting hidden scans.
+                let result = match (&self.origin, request.request) {
+                    (FrameOrigin::Live { inventory, .. }, ClientRequest::Inventory(id)) => {
+                        inventory
+                            .as_ref()
+                            .filter(|(current, _)| *current == id)
+                            .map(|(_, snapshot)| {
+                                session_requests::with_bookmarks(
+                                    snapshot.as_ref().clone(),
+                                    load(data_dir),
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                session_requests::loading(&pending.endpoint().machine())
+                            })
+                    },
+                    _ => Err("This session is in the background".into()),
+                };
                 ClientToServerMsg::SessionReply(Reply {
                     token: request.token,
-                    result: Err("This session is in the background".into()),
+                    result,
                 })
             },
             // The coordinator can skip a departed client, but a connected refusal aborts the update.
@@ -181,6 +196,17 @@ impl SwitchFrame {
 }
 
 impl App {
+    fn retain_bookmarks(&mut self, list: &[Bookmark]) {
+        self.parked
+            .retain(|p| list.iter().any(|b| p.matches(&b.destination, &b.name)));
+    }
+
+    pub(super) fn load_bookmarks(&mut self) -> Result<Vec<Bookmark>> {
+        let list = load(self.paths.data_dir())?;
+        self.retain_bookmarks(&list);
+        Ok(list)
+    }
+
     pub(super) fn bookmark_key(&mut self, press: &keyboard::Press, repeat: bool) -> Result<bool> {
         let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let clear = press.modifiers == (chord | ModifiersState::ALT);
@@ -205,24 +231,35 @@ impl App {
         if repeat || self.pending_switch.is_some() || self.restart.is_some() {
             return Ok(true);
         }
-        let dir = self.paths.data_dir();
         let machine = self.endpoint.machine();
-        let name = self.session_label();
         let result = if let Some(slot) = slot
             && !clear
         {
-            load(dir)
+            self.load_bookmarks()
                 .and_then(|list| {
-                    list.into_iter().find(|b| b.slot == slot).with_context(|| {
-                        format!("Bookmark {slot} is empty. Ctrl+Shift+B bookmarks this session.")
-                    })
+                    list.iter()
+                        .find(|b| b.slot == slot)
+                        .cloned()
+                        .with_context(|| {
+                            let hint = match list.iter().find(|b| {
+                                b.destination == machine && b.name == self.session_label()
+                            }) {
+                                Some(b) => format!("This session is already bookmark {}.", b.slot),
+                                None => "Ctrl+Shift+B assigns the first free number.".into(),
+                            };
+                            format!("Bookmark {slot} is empty. {hint}")
+                        })
                 })
                 .map(Some)
         } else {
-            edit(dir, machine.clone(), name, slot).map(|(list, notice)| {
-                self.requests.cancel_search();
-                self.parked
-                    .retain(|p| list.iter().any(|b| p.matches(&b.destination, &b.name)));
+            edit(
+                self.paths.data_dir(),
+                machine.clone(),
+                self.session_label(),
+                slot,
+            )
+            .map(|(list, notice)| {
+                self.retain_bookmarks(&list);
                 self.switch_notice = Some(format!("{notice} · Esc dismisses"));
                 None
             })
@@ -256,12 +293,12 @@ impl App {
         }
         let machine = self.endpoint.machine();
         let name = self.session_label().to_owned();
-        let Ok(list) = load(self.paths.data_dir()).inspect_err(|error| log::warn!("{error:#}"))
+        let Ok(list) = self
+            .load_bookmarks()
+            .inspect_err(|error| log::warn!("{error:#}"))
         else {
             return;
         };
-        self.parked
-            .retain(|p| list.iter().any(|b| p.matches(&b.destination, &b.name)));
         if (destination == machine && next.destination == name)
             || !list
                 .iter()
@@ -304,6 +341,7 @@ impl App {
             restart: None,
             attempt: None,
             prepare: None,
+            shortcut: false,
             reload: false,
         };
         let frame = Box::new(SwitchFrame {
@@ -315,6 +353,7 @@ impl App {
                 ),
                 prediction: self.prediction.take().map(Box::new),
                 input_ack: None,
+                inventory: self.requests.parked_inventory(),
             },
         });
         self.parked.push(Parked { pending, frame });
@@ -339,7 +378,13 @@ impl App {
         let Some(index) = self.parked.iter().position(|p| p.pending.id == id) else {
             return false;
         };
-        if let Err(error) = self.parked[index].receive(&self.paints, self.cache.metrics()) {
+        let Parked { pending, frame } = &mut self.parked[index];
+        if let Err(error) = frame.receive_background(
+            pending,
+            &self.paints,
+            self.cache.metrics(),
+            self.paths.data_dir(),
+        ) {
             log::debug!("releasing background session: {error:#}");
             self.parked.swap_remove(index);
         }

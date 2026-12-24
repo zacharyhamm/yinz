@@ -199,6 +199,7 @@ fn stage_test_switch(
         attempt: None,
         remote: None,
         prepare: None,
+        shortcut: false,
     });
     tx
 }
@@ -283,6 +284,7 @@ pub(super) fn begin_test_switch(
                 attempt: None,
                 remote: None,
                 prepare: None,
+                shortcut: false,
             })
         },
     );

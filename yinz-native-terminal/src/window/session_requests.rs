@@ -43,11 +43,11 @@ use yinz_types::{
 pub(super) const COMMIT_REPLY_LIMIT: Duration = Duration::from_millis(150);
 /// How long a commit waits for a reader whose queue is full to say whether its stream has ended, as
 /// long as the terminal client's commit looks for that.
-const COMMIT_CHECK_LIMIT: Duration = Duration::from_millis(100);
+pub(super) const COMMIT_CHECK_LIMIT: Duration = Duration::from_millis(100);
 
 const LIMIT: usize = 256 * 1024;
 const TOO_LARGE: &str = "Session inventory exceeds the 256 KiB native reply limit";
-type Outcome = Result<ClientReply, String>;
+pub(super) type Outcome = Result<ClientReply, String>;
 type Slot = Arc<Mutex<Arc<Outcome>>>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -68,20 +68,34 @@ impl Write for Budget {
     }
 }
 
-fn bounded(mut inventory: Inventory, bookmarks: &[Bookmark]) -> Outcome {
+fn bounded(inventory: Inventory) -> Outcome {
+    serde_json::to_writer(Budget(LIMIT), &inventory).map_err(|_| TOO_LARGE.to_owned())?;
+    Ok(ClientReply::Inventory(inventory))
+}
+
+pub(super) fn with_bookmarks(outcome: Outcome, bookmarks: Result<Vec<Bookmark>>) -> Outcome {
+    let Ok(bookmarks) =
+        bookmarks.inspect_err(|error| log::warn!("loading session bookmarks: {error:#}"))
+    else {
+        return outcome;
+    };
+    let Ok(ClientReply::Inventory(mut inventory)) = outcome else {
+        return outcome;
+    };
     // The host supplies its own saved and running rows. Other hosts only expose discovered names.
     inventory.bookmarks = bookmarks
-        .iter()
+        .into_iter()
         .filter(|b| {
             b.destination == inventory.current_machine
                 || inventory.entries.iter().any(|entry| {
                     entry.destination == b.destination && entry.name.as_ref() == Some(&b.name)
                 })
         })
-        .cloned()
         .collect();
-    serde_json::to_writer(Budget(LIMIT), &inventory).map_err(|_| TOO_LARGE.to_owned())?;
-    Ok(ClientReply::Inventory(inventory))
+    if inventory.bookmarks.is_empty() {
+        return Ok(ClientReply::Inventory(inventory));
+    }
+    bounded(inventory)
 }
 
 /// The active connection supplies the machine once. Each new search can then
@@ -101,7 +115,7 @@ impl Source {
     }
 }
 
-fn loading(machine: &Destination) -> Outcome {
+pub(super) fn loading(machine: &Destination) -> Outcome {
     let mut inventory = Inventory {
         current_machine: Destination::Local,
         bookmarks: Vec::new(),
@@ -252,7 +266,6 @@ struct Scan {
     env: Arc<EnvironmentVariables>,
     cancelled: Arc<AtomicBool>,
     snapshot: Slot,
-    bookmarks: Vec<Bookmark>,
 }
 
 impl Scan {
@@ -294,10 +307,7 @@ impl Scan {
             if self.cancelled.load(Ordering::Acquire) {
                 break;
             }
-            let outcome = bounded(
-                discovery.inventory((*self.machine).clone()),
-                &self.bookmarks,
-            );
+            let outcome = bounded(discovery.inventory((*self.machine).clone()));
             *lock(&self.snapshot) = Arc::new(outcome);
             if !discovery.wait_update() {
                 break;
@@ -352,7 +362,7 @@ impl Requests {
         self.failed = None;
     }
 
-    pub(super) fn cancel_search(&mut self) {
+    fn cancel_search(&mut self) {
         self.shutdown.cancel();
         self.pending = None;
         self.current = None;
@@ -416,6 +426,11 @@ impl Requests {
         }
     }
 
+    pub(super) fn parked_inventory(&self) -> Option<(String, Arc<Outcome>)> {
+        let (id, slot) = self.current.as_ref()?;
+        Some((id.clone(), lock(slot).clone()))
+    }
+
     fn inventory(
         &mut self,
         id: String,
@@ -435,16 +450,7 @@ impl Requests {
             .shutdown
             .generation()
             .map_err(|error| error.to_string())?;
-        let bookmarks = bookmarks::load(paths.data_dir()).unwrap_or_else(|error| {
-            log::warn!("loading session bookmarks: {error:#}");
-            Vec::new()
-        });
-        let initial = match source.initial.as_ref() {
-            Ok(ClientReply::Inventory(list)) if !bookmarks.is_empty() => {
-                Arc::new(bounded(list.clone(), &bookmarks))
-            },
-            _ => source.initial.clone(),
-        };
+        let initial = source.initial.clone();
         let snapshot = Arc::new(Mutex::new(initial.clone()));
         self.current = Some((id, snapshot.clone()));
         self.pending = Some(Scan {
@@ -455,7 +461,6 @@ impl Requests {
             env: env.clone(),
             cancelled,
             snapshot,
-            bookmarks,
         });
         self.advance(wake);
         initial.as_ref().clone()
@@ -505,13 +510,16 @@ impl App {
         token: &str,
     ) -> Result<Option<Outcome>> {
         Ok(Some(match request {
-            ClientRequest::Inventory(id) => self.requests.inventory(
-                id,
-                &self.inventory_source,
-                &self.paths,
-                &self.inventory_env,
-                &self.wake_reader,
-            ),
+            ClientRequest::Inventory(id) => {
+                let snapshot = self.requests.inventory(
+                    id,
+                    &self.inventory_source,
+                    &self.paths,
+                    &self.inventory_env,
+                    &self.wake_reader,
+                );
+                with_bookmarks(snapshot, self.load_bookmarks())
+            },
             ClientRequest::CancelAll => {
                 self.release_preparation(None);
                 self.requests.cancel();
@@ -619,12 +627,19 @@ impl App {
         let Bookmark {
             destination, name, ..
         } = bookmark;
+        if self.paste_worker.pending() {
+            self.show_switch_notice(&name, &anyhow!(bookmarks::PASTE_PENDING));
+            return Ok(());
+        }
         self.capture_pending = None;
         if self.resume_parked(&destination, &name)? {
             return Ok(());
         }
         match self.open_destination(destination, name.clone(), false) {
-            Ok(pending) => self.pending_switch = Some(pending),
+            Ok(mut pending) => {
+                pending.shortcut = true;
+                self.pending_switch = Some(pending);
+            },
             Err(error) => self.show_switch_notice(&name, &error),
         }
         Ok(())
@@ -737,7 +752,12 @@ impl App {
                             Instant::now() < deadline,
                             "bookmarked session is too busy to resume"
                         );
-                        first.receive_background(pending, &self.paints, self.cache.metrics())?;
+                        first.receive_background(
+                            pending,
+                            &self.paints,
+                            self.cache.metrics(),
+                            self.paths.data_dir(),
+                        )?;
                     }
                 }
                 pending
@@ -823,6 +843,8 @@ impl App {
                 && frame.needs_ack().is_none()
             {
                 self.parked.push(Parked { pending, frame });
+                // Another window may have cleared it during preparation.
+                self.load_bookmarks().non_fatal();
             }
         }
     }

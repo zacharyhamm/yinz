@@ -547,6 +547,8 @@ struct PendingSwitch {
     /// Set for a switch that a session request prepares: it holds its first frame instead of
     /// being adopted, shows no notice and leaves Esc to the session.
     prepare: Option<session_requests::Preparation>,
+    /// A numbered shortcut opening a fresh attachment while the source still accepts input.
+    shortcut: bool,
     /// The recovery attempt this stages; `None` for a switch. Declared after the sender, so
     /// the attempt's forward outlives the detach that sender sends when dropped.
     attempt: Option<Attempt>,
@@ -573,6 +575,7 @@ enum FrameOrigin {
         geometry: ConnectionGeometry,
         prediction: Option<Box<prediction::ConnectionPrediction>>,
         input_ack: Option<u64>,
+        inventory: Option<(String, Arc<session_requests::Outcome>)>,
     },
 }
 
@@ -719,6 +722,7 @@ impl PendingSwitch {
             attempt: None,
             remote: None,
             prepare: None,
+            shortcut: false,
         })
     }
 
@@ -4809,9 +4813,12 @@ impl App {
             && let Some(mut preparation) = pending.prepare.take_if(|p| p.ready())
         {
             let result = match &mut preparation.first {
-                Some(first) if first.needs_ack().is_none() => {
-                    first.receive_background(pending, &self.paints, self.cache.metrics())
-                },
+                Some(first) if first.needs_ack().is_none() => first.receive_background(
+                    pending,
+                    &self.paints,
+                    self.cache.metrics(),
+                    self.paths.data_dir(),
+                ),
                 _ => Ok(()),
             };
             pending.prepare = Some(preparation);
@@ -4864,6 +4871,16 @@ impl App {
                 return Ok(());
             },
         };
+        if pending.shortcut {
+            if let Some(error) = pending.messages.ended(session_requests::COMMIT_CHECK_LIMIT) {
+                self.pending_failed(error, now);
+                return Ok(());
+            }
+            if self.paste_worker.pending() {
+                self.pending_failed(anyhow!(bookmarks::PASTE_PENDING), now);
+                return Ok(());
+            }
+        }
         // Keep the source and its interrupt registered until destination setup succeeds.
         if let Err(error) = pending
             .report_ready(geometry, self.focused, first.needs_ack())
@@ -4921,7 +4938,6 @@ impl App {
         }
         self.retire_updates(self.connection_id);
         self.abandon_restart();
-        self.requests.cancel();
         let previous = std::mem::replace(&mut self.state, first.state);
         if pending.attempt.is_some() {
             // A recovery attempt brings its own forward. A source still attached beside it,
@@ -4935,6 +4951,7 @@ impl App {
             }
             self.adopt_machine(&mut pending, now);
         }
+        self.requests.cancel();
         self.connection_id = pending.id;
         self.endpoint = pending.endpoint();
         self.inventory_source = session_requests::Source::new(self.endpoint.machine());
@@ -4991,6 +5008,7 @@ impl App {
                 geometry,
                 prediction,
                 input_ack,
+                ..
             } => {
                 self.connection_geometry = geometry;
                 self.prediction.replace(prediction.map(|p| *p));

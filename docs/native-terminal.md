@@ -904,8 +904,9 @@ Bookmarks keep their numbers across window restarts. Windows sharing the same
 Yinz data directory share `session-bookmarks.json`. Each bookmark identifies
 a session by its name and local machine or SSH alias. After a rename, clear the
 old number and bookmark the new name. A bookmark stores no terminal contents.
-If the session has stopped, choose its saved entry in **Switch session** to
-restore it. The number alone never starts a new session.
+If the session has stopped, select its saved entry in **Switch session** and
+press **Enter** to restore it. Only running sessions show a numbered shortcut.
+The number alone never starts a new session.
 
 Once you visit a bookmarked session, the window keeps its client connected
 when you switch away. Returning can show its latest screen immediately, including
@@ -915,8 +916,9 @@ session receives keyboard and mouse input. Closing the window releases its
 connections. If a background connection ends, the next shortcut tries a fresh
 attachment. A session update releases its background client. After system
 sleep, the window drops parked SSH forwards and lets QUIC tunnels resume.
-Recording, timed runs, a pending paste or a held mouse button can also
-require a fresh attachment.
+Recording, timed runs or a held mouse button can also require a fresh
+attachment. If a paste is still pending, the window keeps the current
+session visible. Try the numbered shortcut again after the paste finishes.
 
 In the command palette, **Switch session** lists the running sessions of this
 machine and of every remembered SSH host, and the saved sessions of the server
@@ -1661,8 +1663,9 @@ serving every paste request:
   owner does not freeze the window. Keys, typed text and further paste gestures
   that follow a pending paste wait behind it and are sent after it, in order,
   so a paste followed by Enter submits the pasted line. Mouse reports are not
-  held. Nothing in the window marks a pending paste, and a paste that yields no
-  text releases the held input with a log warning only.
+  held. A numbered bookmark shortcut during the read shows a reminder to
+  retry. A paste that yields no text releases the held input with a log
+  warning only.
 - Copies are served only on the display and seat the window itself uses. The
   default path follows `WAYLAND_DISPLAY` rather than the window, silently
   falls back to X11 when the compositor lacks data-control, and writes to every

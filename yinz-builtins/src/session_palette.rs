@@ -814,8 +814,8 @@ fn saved_age(snapshot: &SessionListSnapshot, name: &str) -> Option<u64> {
         .find_map(|(saved, age)| (saved.as_str() == name).then_some(age.as_secs()))
 }
 
-fn saved_summary(age: u64) -> String {
-    format!("{SAVED} · Created {age}s ago")
+fn saved_summary(age: u64, status: &str) -> String {
+    format!("{status} · Created {age}s ago")
 }
 
 fn saved_rows(snapshot: &SessionListSnapshot) -> Vec<Row> {
@@ -828,7 +828,7 @@ fn saved_rows(snapshot: &SessionListSnapshot) -> Vec<Row> {
             key: RowKey::Session(Destination::CurrentServer, name.as_str().into(), true),
             label: name.as_str().into(),
             tab_number: None,
-            description: saved_summary(age.as_secs()),
+            description: saved_summary(age.as_secs(), SAVED),
             search: Some(SAVED.into()),
             pane_status: None,
             target: Target::Saved(SwitchTarget {
@@ -909,7 +909,13 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                     target: Target::Status(entry.status.clone()),
                 });
             };
-            let mut description = entry.status.clone();
+            let slot = shortcut(entry);
+            let mut description = match slot {
+                Some(slot) if entry.saved => {
+                    format!("{SAVED} · Enter to restore · Bookmark {slot}")
+                },
+                _ => entry.status.clone(),
+            };
             if entry.destination == Destination::CurrentServer {
                 let live = live_session(snapshot, name);
                 if entry.saved {
@@ -919,7 +925,7 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                         return None;
                     }
                     if let Some(age) = saved_age(snapshot, name) {
-                        description = saved_summary(age);
+                        description = saved_summary(age, &description);
                     }
                 } else if let Some(live) = live {
                     description = session_summary(live, entry.current);
@@ -930,12 +936,14 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                 (false, true) => "Running Current session",
                 (false, false) => "Running",
             };
-            let search = if let Some(slot) = shortcut(entry) {
-                let shortcut = format!("Bookmark · Ctrl+Shift+{slot}");
-                description = format!("{shortcut} · {description}");
-                Cow::Owned(format!("{shortcut} {status}"))
-            } else {
-                Cow::Borrowed(status)
+            let search = match slot {
+                Some(slot) if entry.saved => Cow::Owned(format!("{SAVED} Bookmark {slot}")),
+                Some(slot) => {
+                    let shortcut = format!("Bookmark · Ctrl+Shift+{slot}");
+                    description = format!("{shortcut} · {description}");
+                    Cow::Owned(format!("{shortcut} {status}"))
+                },
+                None => Cow::Borrowed(status),
             };
             Some(Row {
                 key: RowKey::Session(machine.clone(), name.clone(), entry.saved),

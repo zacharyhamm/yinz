@@ -1133,7 +1133,17 @@ fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
 fn bookmark_slots_persist_reuse_holes_and_preserve_bad_data() {
     let mut source = Source::local();
     let dir = source.app.paths.data_dir().to_owned();
+    bookmark_key(&mut source, "3");
+    assert!(source
+        .app
+        .switch_notice
+        .as_deref()
+        .unwrap()
+        .contains("first free"));
     bookmark_key(&mut source, "b");
+    bookmark_key(&mut source, "3");
+    let hint = source.app.switch_notice.as_deref().unwrap();
+    assert!(hint.contains("already bookmark 1") && !hint.contains("Ctrl+Shift+B"));
     let Ok(ClientReply::Inventory(list)) =
         ask(&mut source, ClientRequest::Inventory("list".into()))
     else {
@@ -1163,9 +1173,14 @@ fn bookmark_slots_persist_reuse_holes_and_preserve_bad_data() {
 fn parked_local() -> (Source, RemotePeer) {
     let mut source = Source::local();
     bookmark_key(&mut source, "b");
-    let next = LocalSession::start(&source, "next");
-    let mut peer = local_ready(&mut source, &next, "next");
-    assert_eq!(commit(&mut source, "next"), Ok(ClientReply::Complete));
+    let old = move_to_next(&mut source);
+    (source, old)
+}
+
+fn move_to_next(source: &mut Source) -> RemotePeer {
+    let next = LocalSession::start(source, "next");
+    let mut peer = local_ready(source, &next, "next");
+    assert_eq!(commit(source, "next"), Ok(ClientReply::Complete));
     assert!(matches!(
         peer.recv(),
         ClientToServerMsg::HostTerminalFocusChanged { focused: true }
@@ -1179,7 +1194,189 @@ fn parked_local() -> (Source, RemotePeer) {
         old.recv(),
         ClientToServerMsg::HostTerminalFocusChanged { focused: false }
     );
-    (source, old)
+    old
+}
+
+fn poll_picker(source: &mut Source) -> yinz_types::session_destination::Inventory {
+    let Ok(ClientReply::Inventory(list)) = ask(source, ClientRequest::Inventory("picker".into()))
+    else {
+        panic!("expected session inventory");
+    };
+    list
+}
+
+#[test]
+fn a_shared_bookmark_edit_refreshes_the_open_picker_and_releases_the_old_client() {
+    let (mut source, mut old) = parked_local();
+    let mut writer = Source::local();
+    writer.app.paths = source.app.paths.clone();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    source.app.requests.hooks.local = Some(Arc::new(move |_| {
+        wait.lock()
+            .unwrap()
+            .recv_timeout(default_timeout())
+            .unwrap();
+        Ok(vec![])
+    }));
+    assert_eq!(poll_picker(&mut source).bookmarks[0].name, "source");
+    bookmark_key(&mut writer, "b");
+    assert!(poll_picker(&mut source).bookmarks.is_empty());
+    assert!(source.app.parked.is_empty());
+    assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
+    writer.app.args.session_name = Some("next".into());
+    bookmark_key(&mut writer, "b");
+    let slots = poll_picker(&mut source).bookmarks;
+    assert_eq!(slots[0].slot, 1);
+    assert_eq!(slots[0].name, "next");
+    release.send(()).unwrap();
+    while source.wakes.recv_timeout(default_timeout()).unwrap() != INVENTORY_WAKE {}
+    assert_eq!(poll_picker(&mut source).bookmarks, slots);
+    source.assert_live();
+    writer.finish();
+    source.finish();
+}
+
+#[test]
+fn cancelling_a_return_does_not_keep_a_bookmark_cleared_by_another_window() {
+    let (mut source, mut old) = parked_local();
+    let mut writer = Source::local();
+    writer.app.paths = source.app.paths.clone();
+    prepare_return(&mut source);
+    bookmark_key(&mut writer, "b");
+    cancel(&mut source, "back");
+    assert!(source.app.parked.is_empty());
+    assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
+    source.assert_unswitched();
+    writer.finish();
+    source.finish();
+}
+
+#[test]
+fn a_parked_picker_can_refresh_without_running_discovery_or_switching() {
+    use yinz_types::session_destination::Request;
+    let mut source = Source::local();
+    bookmark_key(&mut source, "b");
+    let mut slots = poll_picker(&mut source).bookmarks;
+    let mut old = move_to_next(&mut source);
+    for prepared in [false, true] {
+        if prepared {
+            bookmark_key(&mut source, "b");
+            slots = bookmarks::load(source.app.paths.data_dir()).unwrap();
+            assert_eq!(slots.len(), 2);
+            prepare_return(&mut source);
+        }
+        old.send(ServerToClientMsg::SessionRequest(Request {
+            token: "poll".into(),
+            request: ClientRequest::Inventory("picker".into()),
+        }));
+        old.send(ServerToClientMsg::SessionRequest(Request {
+            token: "switch".into(),
+            request: ClientRequest::Switch(SwitchRequest::Commit("back".into())),
+        }));
+        old.send(ServerToClientMsg::SetMouseMode { enabled: prepared });
+        source.pump("the hidden replies before the mouse setting", |app| {
+            let pending = app
+                .pending_switch
+                .as_ref()
+                .unwrap_or_else(|| &app.parked[0].pending);
+            pending.mouse_mode == prepared
+        });
+        let ClientToServerMsg::SessionReply(reply) = old.recv() else {
+            panic!("missing poll reply")
+        };
+        assert_eq!(reply.token, "poll");
+        let Ok(ClientReply::Inventory(list)) = reply.result else {
+            panic!("hidden refresh failed")
+        };
+        assert_eq!(list.bookmarks, slots);
+        let ClientToServerMsg::SessionReply(reply) = old.recv() else {
+            panic!("missing refusal")
+        };
+        assert_eq!(reply.token, "switch");
+        assert!(reply.result.is_err());
+        assert_eq!(source.app.session_label(), "next");
+    }
+    assert_eq!(commit(&mut source, "back"), Ok(ClientReply::Complete));
+    assert_eq!(source.app.session_label(), "source");
+    source.finish();
+}
+
+#[test]
+fn a_fresh_bookmark_rejects_an_exit_queued_after_the_first_frame() {
+    let (mut source, _old) = parked_local();
+    source.app.parked.clear();
+    let reopened = LocalSession::start(&source, "source");
+    bookmark_key(&mut source, "1");
+    let (mut peer, _) = reopened.open(&mut source);
+    negotiate_local(&mut source, &mut peer);
+    peer.send(destination_frame());
+    peer.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    Next::wait_ended(&source);
+    source.pump("the shortcut to fail", |app| app.pending_switch.is_none());
+    drain_wakes(&mut source);
+    assert_eq!(peer.recv(), ClientToServerMsg::ClientExited);
+    assert!(source
+        .app
+        .switch_notice
+        .as_deref()
+        .unwrap()
+        .contains("destination closed"));
+    assert_eq!(source.app.session_label(), "next");
+    assert!(!source.app.exit_requested);
+    source.assert_unswitched();
+    source.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_bookmark_cannot_overtake_a_deferred_paste_and_held_input() {
+    for opening in [false, true] {
+        let (mut source, _old) = parked_local();
+        let mut fresh = opening.then(|| {
+            source.app.parked.clear();
+            let reopened = LocalSession::start(&source, "source");
+            bookmark_key(&mut source, "1");
+            let (mut peer, _) = reopened.open(&mut source);
+            negotiate_local(&mut source, &mut peer);
+            peer
+        });
+        let (release, wait) = mpsc::channel();
+        source.app.start_paste(Box::new(move || {
+            wait.recv_timeout(default_timeout()).unwrap();
+            Some("draft".into())
+        }));
+        source.app.type_text(" suffix".into()).unwrap();
+        source.key(Key::Named(NamedKey::Enter));
+        if let Some(peer) = &mut fresh {
+            peer.send(destination_frame());
+            source.pump("the shortcut to stop", |app| app.pending_switch.is_none());
+        } else {
+            bookmark_key(&mut source, "1");
+        }
+        assert_eq!(source.app.session_label(), "next");
+        assert!(source
+            .app
+            .switch_notice
+            .as_deref()
+            .unwrap()
+            .contains("after the paste"));
+        release.send(()).unwrap();
+        source.pump("the deferred paste", |app| !app.paste_worker.pending());
+        assert_eq!(source.peer.recv(), ClientToServerMsg::Paste("draft".into()));
+        assert_eq!(
+            source.peer.recv(),
+            ClientToServerMsg::Text(" suffix".into())
+        );
+        source.assert_received(yinz_types::data::BareKey::Enter);
+        if !opening {
+            bookmark_key(&mut source, "1");
+            assert_eq!(source.app.session_label(), "source");
+        }
+        source.finish();
+    }
 }
 
 #[test]
@@ -1361,6 +1558,85 @@ fn parked_remote(test: &str, mode: Mode) -> (Source, RemotePeer) {
         ClientToServerMsg::HostTerminalFocusChanged { focused: false }
     );
     (source, old)
+}
+
+#[test]
+fn a_parked_tunnel_tracks_contact_and_sleep_until_return() {
+    use yinz_client::remote_sessions::TunnelStatus;
+    const TEST: &str =
+        "window::tests::session_commit::a_parked_tunnel_tracks_contact_and_sleep_until_return";
+    if stub_ssh() {
+        return;
+    }
+    for restored in [false, true] {
+        let mut source = Source::on_host(TEST, Mode::Tunnel, &Replacements::default());
+        source.report("contact-lost");
+        let since = out_of_contact_since(&source.app).unwrap();
+        bookmark_key(&mut source, "b");
+        let mut next = Next::prepare(&mut source, Move::SshToLocal, TEST);
+        assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
+        next.assert_confirmed(MEASURED);
+        let _old = source.follow(next.peer);
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        assert_eq!(
+            source.app.suspend_wake(now),
+            Some(now + recovery::SUSPEND_POLL)
+        );
+        source.app.sample_suspend(now, wall);
+        source
+            .app
+            .sample_suspend(now, wall + Duration::from_secs(30));
+        if restored {
+            source.forward().unwrap().tell("contact-restored");
+            tick_until(&mut source.app, "hidden contact restored", |app| {
+                app.parked[0]
+                    .pending
+                    .remote_opening()
+                    .unwrap()
+                    .tunnel_status()
+                    == Some(TunnelStatus::InContact)
+            });
+            source.app.recovery_tick(Instant::now(), SystemTime::now());
+            yinz_runtime::remote_hosts::remember(source.app.paths.cache_dir(), "host").unwrap();
+            assert_eq!(
+                prepare(
+                    &mut source,
+                    "back",
+                    target(Destination::Remote("host".into()), "old")
+                ),
+                Ok(ClientReply::Ready)
+            );
+            assert!(source.app.suspend_wake(now).is_some());
+            source.forward().unwrap().tell("contact-lost");
+            tick_until(&mut source.app, "lost contact before commit", |app| {
+                app.pending_switch
+                    .as_ref()
+                    .unwrap()
+                    .remote_opening()
+                    .unwrap()
+                    .tunnel_status()
+                    == Some(TunnelStatus::ContactLost)
+            });
+            source.app.recovery_tick(Instant::now(), SystemTime::now());
+            assert_eq!(commit(&mut source, "back"), Ok(ClientReply::Complete));
+            let again = out_of_contact_since(&source.app).unwrap();
+            assert!(again >= now);
+            assert_eq!(source.app.contact_overlay(again).unwrap().seconds, 3);
+        } else {
+            bookmark_key(&mut source, "1");
+            assert_eq!(out_of_contact_since(&source.app), Some(since));
+            assert_eq!(
+                source
+                    .app
+                    .contact_overlay(since + Duration::from_secs(57))
+                    .unwrap()
+                    .seconds,
+                90
+            );
+        }
+        source.finish();
+    }
 }
 
 #[test]

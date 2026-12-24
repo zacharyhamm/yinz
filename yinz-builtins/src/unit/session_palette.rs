@@ -429,6 +429,19 @@ fn a_search_for_a_name_does_not_match_the_counts_and_ages_of_other_rows() {
         }
         assert_eq!(test.page(status, obs()).len(), names.len());
         assert!(test.page("created 8s", obs()).is_empty());
+        if is_saved && kind == Kind::Sessions && !current_server_only {
+            let found = test.page("bookmark 1", obs());
+            assert_eq!(found.len(), 1);
+            assert_eq!(
+                found[0].description,
+                escape_literal("Saved · Enter to restore · Bookmark 1 · Created 8s ago")
+            );
+            assert_eq!(
+                test.resolve(&found[0], obs()),
+                Ok(candidate(Destination::CurrentServer, "alpha", true))
+            );
+            assert!(test.page("Ctrl+Shift+1", obs()).is_empty());
+        }
     }
 
     let mut tabs = PickerTest::new(Kind::Tabs);
@@ -2084,5 +2097,21 @@ fn bookmarks_sort_by_shortcut_and_match_the_actual_machine() {
             .page("bookmark", observation(&snapshot, Some(&list)))
             .len(),
         2
+    );
+    list.bookmarks.clear();
+    assert!(picker
+        .page("bookmark", observation(&snapshot, Some(&list)))
+        .is_empty());
+    list.bookmarks.push(Bookmark {
+        destination: Destination::Local,
+        name: "same".into(),
+        slot: 2,
+    });
+    let found = picker.page("Ctrl+Shift+2", observation(&snapshot, Some(&list)));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].label, escape_literal("Local / same"));
+    assert_eq!(
+        picker.resolve(&found[0], observation(&snapshot, Some(&list))),
+        Ok(candidate(Destination::Local, "same", false))
     );
 }
