@@ -237,12 +237,53 @@ pub fn hover_segments(tier: HintTier) -> Vec<HintSegment> {
     }
 }
 
+/// The most columns of the shortest version of every hint. The tab bar keeps at least this many for
+/// it beside a camera notch.
+pub const COMPACT_HINT_COLUMNS: usize = 15;
+
+fn insert_variant(variants: &mut BTreeMap<usize, StyledText>, segments: &[HintSegment]) {
+    let styled_text = segments_to_styled_text(segments);
+    variants.insert(styled_text.text.width(), styled_text);
+}
+
+fn compact_hover_segments() -> Vec<HintSegment> {
+    vec![
+        HintSegment::emphasis("Alt-Click"),
+        HintSegment::plain(" group"),
+    ]
+}
+
+/// Dragging works with and without scroll resizing, so this names only that.
+fn compact_resize_segments(is_floating: bool) -> Vec<HintSegment> {
+    if is_floating {
+        vec![
+            HintSegment::emphasis_2("Ctrl-drag"),
+            HintSegment::plain(": size"),
+        ]
+    } else {
+        vec![
+            HintSegment::plain("<"),
+            HintSegment::emphasis_2("drag"),
+            HintSegment::plain("> resize"),
+        ]
+    }
+}
+
+fn compact_suspended_segments() -> Vec<HintSegment> {
+    vec![
+        HintSegment::plain("<"),
+        HintSegment::emphasis("ENTER"),
+        HintSegment::plain("> resume"),
+    ]
+}
+
 pub fn hover_hint_variants() -> BTreeMap<usize, StyledText> {
     let mut variants = BTreeMap::new();
     for tier in ALL_TIERS {
         let styled_text = segments_to_styled_text(&hover_segments(tier));
         variants.insert(styled_text.text.width(), styled_text);
     }
+    insert_variant(&mut variants, &compact_hover_segments());
     variants
 }
 
@@ -377,6 +418,7 @@ pub fn resize_hint_variants(
             segments_to_styled_text(&resize_segments(is_floating, mouse_scroll_resize, tier));
         variants.insert(styled_text.text.width(), styled_text);
     }
+    insert_variant(&mut variants, &compact_resize_segments(is_floating));
     variants
 }
 
@@ -394,6 +436,11 @@ pub fn held_hint_variants(
         let styled_text = segments_to_styled_text(&segments);
         variants.insert(styled_text.text.width(), styled_text);
     }
+    // Without the exit code, which leaves no room for the key.
+    insert_variant(
+        &mut variants,
+        &rerun_segments(is_first_run, HintTier::Minimal),
+    );
     variants
 }
 
@@ -403,6 +450,7 @@ pub fn suspended_hint_variants() -> BTreeMap<usize, StyledText> {
         let styled_text = segments_to_styled_text(&suspended_segments(tier));
         variants.insert(styled_text.text.width(), styled_text);
     }
+    insert_variant(&mut variants, &compact_suspended_segments());
     variants
 }
 

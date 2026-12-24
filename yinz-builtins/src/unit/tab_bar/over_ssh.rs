@@ -314,10 +314,24 @@ impl Pair {
             // the place of the session name, which can be under the host name.
             let mark = format!(" {} {MARK} ", self.hostname);
             let for_session = ssh.marked_for_session_of(&local);
-            assert!(whole && (ssh.has(&mark) || for_session), "{}", case());
+            // With fixed columns the host name is shortened before the mark goes.
+            let shortened = !matches!(self.notch, Notch::None) && ssh.has(&format!("… {MARK} "));
+            assert!(
+                (whole && (ssh.has(&mark) || for_session)) || shortened,
+                "{}",
+                case()
+            );
             assert_eq!(ssh.rows.concat().matches(MARK).count(), 1, "{}", case());
-            assert!(ssh.tabs.hides_no_tile_of(&local.tabs), "{}", case());
-            assert!(ssh.groups.hides_no_tile_of(&local.groups), "{}", case());
+            for (ssh, local) in [(&ssh.tabs, &local.tabs), (&ssh.groups, &local.groups)] {
+                if matches!(self.notch, Notch::None) {
+                    assert!(ssh.hides_no_tile_of(local), "{}", case());
+                } else {
+                    // The names have fixed columns there, so the mark can move tabs behind a marker.
+                    let reached = ssh.routes();
+                    let mut expected = local.routes().into_iter();
+                    assert!(expected.all(|index| reached.contains(&index)), "{}", case());
+                }
+            }
             for button in &local.buttons {
                 assert!(ssh.buttons.contains(button), "{button:?}: {}", case());
             }
@@ -468,128 +482,132 @@ fn variants_beside(notch: Notch, groups: bool) {
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_a_notch() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_beside_a_notch() {
     layouts_beside(Notch::Centered(1), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_an_uncentered_notch() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_beside_an_uncentered_notch() {
     layouts_beside(Notch::From(34, 1), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_beside_a_notch() {
+fn over_ssh_tab_bar_mark_keeps_nested_dimmed_and_wide_bars_in_reach_beside_a_notch() {
     variants_beside(Notch::Centered(1), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_a_notch_of_two_rows() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_beside_a_notch_of_two_rows() {
     layouts_beside(Notch::Centered(2), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_an_uncentered_notch_of_two_rows() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_beside_an_uncentered_notch_of_two_rows()
+{
     layouts_beside(Notch::From(34, 2), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_beside_a_notch_of_two_rows() {
+fn over_ssh_tab_bar_mark_keeps_nested_dimmed_and_wide_bars_in_reach_beside_a_notch_of_two_rows() {
     variants_beside(Notch::Centered(2), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_a_notch_of_three_rows() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_beside_a_notch_of_three_rows() {
     layouts_beside(Notch::Centered(3), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_beside_an_uncentered_notch_of_three_rows() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_beside_an_uncentered_notch_of_three_rows(
+) {
     layouts_beside(Notch::From(34, 3), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_beside_a_notch_of_three_rows()
-{
+fn over_ssh_tab_bar_mark_keeps_nested_dimmed_and_wide_bars_in_reach_beside_a_notch_of_three_rows() {
     variants_beside(Notch::Centered(3), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_a_notch() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_with_groups_beside_a_notch() {
     layouts_beside(Notch::Centered(1), true);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_an_uncentered_notch() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_with_groups_beside_an_uncentered_notch()
+{
     layouts_beside(Notch::From(34, 1), true);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_with_groups_beside_a_notch() {
+fn over_ssh_tab_bar_mark_keeps_nested_dimmed_and_wide_bars_in_reach_with_groups_beside_a_notch() {
     variants_beside(Notch::Centered(1), true);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_a_notch_of_two_rows() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_with_groups_beside_a_notch_of_two_rows()
+{
     layouts_beside(Notch::Centered(2), true);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_an_uncentered_notch_of_two_rows(
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_with_groups_beside_an_uncentered_notch_of_two_rows(
 ) {
     layouts_beside(Notch::From(34, 2), true);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_with_groups_beside_a_notch_of_two_rows(
+fn over_ssh_tab_bar_mark_keeps_nested_dimmed_and_wide_bars_in_reach_with_groups_beside_a_notch_of_two_rows(
 ) {
     variants_beside(Notch::Centered(2), true);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_a_notch_of_three_rows() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_with_groups_beside_a_notch_of_three_rows(
+) {
     layouts_beside(Notch::Centered(3), true);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_beside_an_uncentered_notch_of_three_rows(
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_with_groups_beside_an_uncentered_notch_of_three_rows(
 ) {
     layouts_beside(Notch::From(34, 3), true);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_with_groups_beside_a_notch_of_three_rows(
+fn over_ssh_tab_bar_mark_keeps_nested_dimmed_and_wide_bars_in_reach_with_groups_beside_a_notch_of_three_rows(
 ) {
     variants_beside(Notch::Centered(3), true);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_in_a_tall_row() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_in_a_tall_row() {
     layouts_beside(Notch::Tall(1), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_in_two_tall_rows() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_in_two_tall_rows() {
     layouts_beside(Notch::Tall(2), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_in_two_tall_rows() {
+fn over_ssh_tab_bar_mark_keeps_nested_dimmed_and_wide_bars_in_reach_in_two_tall_rows() {
     variants_beside(Notch::Tall(2), false);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_in_two_tall_rows() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_with_groups_in_two_tall_rows() {
     layouts_beside(Notch::Tall(2), true);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_no_visible_tab_or_group_with_groups_in_three_tall_rows() {
+fn over_ssh_tab_bar_mark_keeps_every_tab_and_group_in_reach_with_groups_in_three_tall_rows() {
     layouts_beside(Notch::Tall(3), true);
 }
 
 #[test]
-fn over_ssh_tab_bar_mark_hides_nothing_of_nested_dimmed_and_wide_bars_with_groups_in_three_tall_rows(
-) {
+fn over_ssh_tab_bar_mark_keeps_nested_dimmed_and_wide_bars_in_reach_with_groups_in_three_tall_rows()
+{
     variants_beside(Notch::Tall(3), true);
 }
 
@@ -894,7 +912,8 @@ fn over_ssh_mark_goes_before_the_swap_layout() {
             let ssh = pair.draw(SSH, columns);
             local.has(" VERTICAL ") && ssh.marked() && !ssh.has(" VERTICAL ")
         });
-        assert!(instead, "{notch:?}");
+        // Beside a notch they are on different sides, so neither takes room from the other.
+        assert_eq!(instead, matches!(notch, Notch::None), "{notch:?}");
         let ssh = pair.draw(SSH, WIDEST);
         assert!(ssh.marked() && ssh.has(" VERTICAL "), "{ssh:?}");
         assert!(pair.draw(LOCAL, WIDEST).has(" VERTICAL "));
@@ -935,8 +954,14 @@ fn check_passing(passing: Passing, notch: Notch, rows: usize, groups: bool) {
                 .collect()
         };
         let before = draw_all(&mut pair, SSH);
+        // Beside a notch only what fits the columns kept for the swap layout is shown.
+        let hint = if notch_rows > 0 {
+            "a hint of 13!"
+        } else {
+            "a hint of 24 columns now"
+        };
         match passing {
-            Passing::Hint => pair.bar.hint(24, "a hint of 24 columns now"),
+            Passing::Hint => pair.bar.hint(hint.len(), hint),
             Passing::Scroll => {
                 assert!(pair.send(SSH, Event::ActivePaneScroll(Some((12, 3456)))));
             },
@@ -944,7 +969,8 @@ fn check_passing(passing: Passing, notch: Notch, rows: usize, groups: bool) {
         let during = draw_all(&mut pair, SSH);
         let local = draw_all(&mut pair, LOCAL);
         let shown = match passing {
-            Passing::Hint => "a hint of 24",
+            Passing::Hint => hint,
+            Passing::Scroll if notch_rows > 0 => "12/3456 ]",
             Passing::Scroll => "[ SCROLL 12/3456 ]",
         };
         assert!(during.iter().any(|frame| frame.has(shown)));
@@ -1136,4 +1162,26 @@ fn over_ssh_shared_tab_bar_marks_each_viewer() {
     pair.bar.retire(SSH);
     assert!(pair.bar.0.plugin().over_ssh.is_empty());
     assert!(!pair.draw(SSH, 100).marked());
+}
+
+/// The mark tells the window from a local one, so a long host name gives way to it.
+#[test]
+fn over_ssh_mark_stays_beside_a_long_host_name_and_a_notch() {
+    for (notch, rows) in [
+        (Notch::Centered(1), 1),
+        (Notch::Centered(2), 2),
+        (Notch::Tall(2), 2),
+    ] {
+        for groups in [false, true] {
+            let tabs = tabs(1, Some("base"), None);
+            let tabs = if groups { in_groups(tabs) } else { tabs };
+            let rows = if groups { rows.max(2) } else { rows };
+            let mode = session(InputMode::Normal);
+            let mut pair = Pair::new("build-01.example.org", mode, tabs, notch, rows);
+            for columns in 72..=WIDEST {
+                let ssh = pair.draw(SSH, columns);
+                assert!(ssh.marked() && ssh.has(" b"), "{columns}: {ssh:#?}");
+            }
+        }
+    }
 }

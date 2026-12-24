@@ -515,6 +515,11 @@ So over SSH a bar with a session name in parentheses has the mark, with two exce
   session name is still shown. A shortened host name has no mark, even with a session name beside
   it.
 
+Beside a [camera notch](native-terminal.md) and in tall tabs, the names have fixed columns, whatever
+the tabs. The mark can then move tabs behind an overflow arrow. It takes the place of the session name
+only where it does not fit after the host name. If neither has room, the host name is shortened and
+keeps the mark.
+
 A client or a session from an older build shows no mark.
 
 ## Local sessions from other builds

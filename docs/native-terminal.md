@@ -295,6 +295,10 @@ read "Ubersicht". With a 64-pixel notch, two rows fit up to a cell height of abo
 tells the session which columns of those rows the notch hides, and the builtin
 tab bar grows to cover them all, whatever height its layout gives it.
 
+The tabs have the same columns on each side of the notch however many there are, and
+whichever is selected. Only the window's size and font, the host and session names,
+and the configured keys for swap layouts decide those columns.
+
 One tab fills the space left of the notch after the host and session names. A
 window [over SSH](REMOTE_SESSIONS.md#the-ssh-mark) has `SSH` after the host name.
 With two or more tabs, the bar divides them in order between the two sides in
@@ -310,12 +314,6 @@ Switching between visible tabs keeps the same buttons in place. Each client
 has its own focus history. When groups are enabled, only tabs in the current
 group count.
 
-Over SSH, switching between visible tabs can still move the buttons at a few
-widths, for two reasons. The `SSH` mark or the session name can fit beside one tab
-and not beside another. The mark can also take the columns that this layout needs,
-and the bar then uses the layout for narrow screens, where the buttons depend on
-the selected tab.
-
 Each button takes all the rows available for tabs. Its title wraps within the
 button, between words where possible, and is shortened if it still does not
 fit. The window centres titles in both directions, placing a single line
@@ -323,8 +321,11 @@ between two rows when needed. The text beside the buttons moves along. Lines
 that span groups and tabs stay in their rows, and so do the swap-layout name
 and its keys. Tabs, groups and the new-tab button have no arrows in the band
 and alternate their background colours instead. The new-tab button and the
-swap-layout, scroll and hint indicators stay at the right edge. A hint too
-wide for the right side gives way to a shorter version or the indicator.
+swap-layout, scroll and hint indicators stay at the right edge. The indicators share
+a fixed number of columns, which stay empty when there is nothing to show: enough for
+the swap layout's keys and a name of 10 columns, and at least 15. Longer
+layout names are shortened, and long scroll positions leave out the word `SCROLL`. A
+hint that is too wide gives way to a shorter version or the other indicators.
 Clicks over the notch do nothing.
 
 With several rows, the host name is centred above the session name, and the
@@ -334,33 +335,23 @@ without a second one, such as a hint, the scroll position or a host name without
 a session name, is centred in that height too. The session name is left out if
 the left side is too narrow for it.
 
-When space is short, the session name goes first, then the `SSH` mark. The host
-name is shortened last, and a shortened host name has no mark. The mark hides no
-tab, group, arrow or button that the bar shows without it, but it can take the place
-of the swap layout. Where it would hide one of those after the host name, it takes
-the place of the session name, which is under the host name if the band has several
-rows. A session name of seven columns or more is then shortened beside the mark, and
-a shorter one is left out.
-
-A hint or the scroll position is an exception while it shows. With the mark, a tab
-can then fold into an arrow, or the new-tab button can go. Folded tabs stay reachable
-through the arrow. In a band of several rows, a hint or the scroll position can,
-rarely, also take the host name, the session name and the mark with them. All of this
-returns when the hint or the scroll position ends.
-
-First the swap layout and then the session name are left out if that makes every
-tab visible. If some tabs would be hidden either way, both stay. A hint never
-changes which of them are shown on two lines.
+Each side keeps room for a tab and an overflow arrow, and the right side for the
+new-tab button too. If the window is too narrow for that, the indicators on the right
+shrink to 15 columns, which leaves out keys beside the swap layout's name, and then
+give way. On the left the session name goes first. The `SSH` mark takes
+its place if only that has room for it. A session name of seven columns or more is then
+shortened beside the mark, and a shorter one is left out. Then the host name is shortened,
+and the mark goes last. The number of tabs never changes any of
+this: tabs that do not fit are behind the arrows. In a window too narrow even without
+the names, the bar uses a layout for narrow screens, where the buttons depend
+on the selected tab.
 
 With several tab groups, the group row takes the band's first row. The tabs take
-the others, so their titles wrap only if the band holds three rows or more. The
-two lines at each end span both, so groups and tabs start and end at the same
-columns. If either row is too short for that, or if it makes every tab visible,
-first the swap layout and then the names go on one line in the group row. Once
-every tab is visible, they do the same to make every group visible. Hints are
-always in the group row, and so are the scroll position and a swap layout without
-keys, as in Locked mode. While one of them replaces the two lines of the swap
-layout, the tab row leaves those columns empty, so that the tabs do not move. In
+the others, so their titles wrap only if the band holds three rows or more. Groups
+share each side evenly, as tabs do. The two lines at each end span both rows, so groups
+and tabs start and end at the same columns. A single line, such as a hint, the scroll
+position or a swap layout without keys, as in Locked mode, is in the group row, and
+the tab row leaves its columns empty. In
 a band of one row the tab row is below it and is laid out as usual, with arrows.
 
 Other content in the band's rows is simply hidden behind the notch, such as a
