@@ -146,6 +146,14 @@ impl Tab {
         }
         Ok(())
     }
+    /// Feed the output queued for every pane that is back at the bottom. A pane that grew can be
+    /// there without an action that scrolls: all of its text fits now.
+    pub(super) fn feed_queues_at_bottom(&mut self) {
+        let queued: Vec<_> = self.pending_vte_events.keys().copied().collect();
+        for pid in queued {
+            self.feed_queue_at_bottom(PaneId::Terminal(pid)).non_fatal();
+        }
+    }
     /// Feed output queued while a pane was scrolled into its grid, scrolling the pane to the
     /// bottom first, as an overflow of the queue would. A pane leaves the tab through here so
     /// its output goes with it: the queue is keyed by this tab and cannot follow the pane.

@@ -291,8 +291,8 @@ fn get_top_canonical_row_and_wraps(rows: &mut VecDeque<Row>) -> Vec<Row> {
     }
 }
 
-/// Pulls `count` rows into the viewport, or fewer if the scrollback runs out or, with
-/// `keep_screen`, if the viewport reaches the first row of a screen that the program cleared.
+/// Pulls `count` rows into the viewport, or fewer if the scrollback runs out or the viewport
+/// reaches the first row of a screen that the program cleared.
 fn transfer_rows_from_lines_above_to_viewport(
     lines_above: &mut LinesAbove,
     viewport: &mut VecDeque<Row>,
@@ -300,13 +300,10 @@ fn transfer_rows_from_lines_above_to_viewport(
     kitty_grid: &mut KittyGrid,
     count: usize,
     max_viewport_width: usize,
-    keep_screen: bool,
 ) {
     let mut rows_above = RowsFromLinesAbove::default();
     let wanted = viewport.len() + count;
-    while viewport.len() < wanted
-        && !(keep_screen && viewport.front().is_some_and(|row| row.begins_screen))
-    {
+    while viewport.len() < wanted && !viewport.front().is_some_and(|row| row.begins_screen) {
         let added = rows_above.transfer_to_viewport(
             lines_above,
             viewport,
@@ -1722,6 +1719,18 @@ impl Grid {
     ) -> RowsScrolled {
         let mut scrolled = RowsScrolled::default();
         let mut rows_below = RowsFromLinesBelow::default();
+        if self.viewport.len() < self.height && !self.lines_below.is_empty() {
+            // Older servers left a pane like this that grew while it was scrolled to the top.
+            let missing = self.height - self.viewport.len();
+            rows_below.transfer_to_viewport(
+                &mut self.lines_below,
+                &mut self.viewport,
+                missing,
+                self.width,
+            );
+            self.kitty_invalidate_anchors();
+            self.output_buffer.update_all_lines();
+        }
         while scrolled.steps < count
             && (!self.lines_below.is_empty() || !rows_below.is_empty())
             && self.viewport.len() == self.height
@@ -1889,11 +1898,75 @@ impl Grid {
             .take_while(|row| row.is_canonical && row.is_unused())
             .count()
     }
+    /// Scrolls to the bottom if the pane is scrolled back. Returns how much text was below the
+    /// viewport: the lines that began there, and the width of the rest of the line that the
+    /// viewport ended in, without the erased cells at its end.
+    fn scroll_down_for_resize(&mut self) -> Option<(usize, usize)> {
+        if self.lines_below.is_empty() {
+            return None;
+        }
+        let lines = self.lines_below.iter().filter(|row| row.starts_line());
+        let rest = self.lines_below.iter().take_while(|row| !row.starts_line());
+        let mut width = 0;
+        let mut rest_width = 0;
+        for row in rest {
+            let text_width = row.text_width();
+            if text_width > 0 {
+                rest_width = width + text_width;
+            }
+            width += row.width();
+        }
+        let text = (lines.count(), rest_width);
+        self.scroll_down_rows(usize::MAX, false);
+        Some(text)
+    }
+    /// How many rows the last `lines` lines of the text and `rest` columns of the line before them
+    /// take in a pane `columns` wide. The viewport is wrapped to that width already.
+    fn rows_of_last_text(&self, (mut lines, mut rest): (usize, usize), columns: usize) -> usize {
+        let mut rows = 0;
+        let mut at_end_of_line = true;
+        for row in self.lines_above.iter().chain(&self.viewport).rev() {
+            if lines > 0 {
+                rows += row.display_height(columns);
+                lines -= usize::from(row.starts_line());
+                continue;
+            }
+            if rest == 0 {
+                break;
+            }
+            let width = if at_end_of_line {
+                row.text_width()
+            } else {
+                row.width()
+            };
+            at_end_of_line &= width == 0;
+            let rest_begins_at = width.saturating_sub(rest);
+            let mut end = 0;
+            let is_in_rest = |cells: &Range<usize>| {
+                let begin = end;
+                end += row
+                    .columns
+                    .range(cells.clone())
+                    .map(|cell| cell.width())
+                    .sum::<usize>();
+                begin >= rest_begins_at
+            };
+            rows += row.display_rows(columns).filter(is_in_rest).count();
+            rest = rest.saturating_sub(width);
+            if row.starts_line() {
+                break;
+            }
+        }
+        rows
+    }
     /// Takes the size `new_rows` by `new_columns`, wrapping the text again if the width changes.
     ///
     /// A shorter pane first loses the unused rows at its bottom, and only the rest of the
     /// difference moves from the top to the scrollback. A taller pane pulls rows back from there,
     /// but not from above a screen that the program cleared. It grows below that.
+    ///
+    /// The size applies to the screen that the program writes to. A pane that is scrolled back
+    /// takes it there and then shows the same text again.
     pub fn change_size(&mut self, new_rows: usize, new_columns: usize) {
         self.resize(new_rows, new_columns, false);
     }
@@ -1915,6 +1988,9 @@ impl Grid {
         self.selection.reset();
         self.command_output_flash = None;
         self.character_cell_size_possibly_changed();
+        // Without the needle, scrolling does not search. The viewport is searched below.
+        let mut search_results = std::mem::take(&mut self.search_results);
+        let below_viewport = self.scroll_down_for_resize();
         // The only functional reader of the anchors is the reprojection at the end of this
         // resize. Derive them now, from the pixels, starts and cell height the rewrap is about to
         // change.
@@ -2083,6 +2159,8 @@ impl Grid {
             None
         };
 
+        let rows_below = below_viewport.map_or(0, |text| self.rows_of_last_text(text, new_columns));
+        let mut rows_added_at_bottom = 0;
         if let Some(cursors) = cursors {
             // At this point the x coordinates have been calculated, the y coordinates
             // will be updated within this block
@@ -2096,7 +2174,6 @@ impl Grid {
             let current_viewport_row_count = self.viewport.len();
             match current_viewport_row_count.cmp(&new_rows) {
                 Ordering::Less => {
-                    let at_bottom = self.lines_below.is_empty();
                     transfer_rows_from_lines_above_to_viewport(
                         &mut self.lines_above,
                         &mut self.viewport,
@@ -2104,14 +2181,14 @@ impl Grid {
                         &mut self.kitty.grid,
                         new_rows - current_viewport_row_count,
                         new_columns,
-                        at_bottom,
                     );
                     let rows_pulled = self
                         .viewport
                         .len()
                         .saturating_sub(current_viewport_row_count);
-                    if at_bottom && !self.lines_above.is_empty() {
+                    if !self.lines_above.is_empty() {
                         // Scrolling needs a full viewport.
+                        rows_added_at_bottom = new_rows as isize - self.viewport.len() as isize;
                         while self.viewport.len() < new_rows {
                             self.viewport.push_back(
                                 Row::new()
@@ -2132,6 +2209,7 @@ impl Grid {
                     let removed_rows = surplus.min(unused_rows).min(rows_below_cursor);
                     self.viewport
                         .truncate(current_viewport_row_count - removed_rows);
+                    rows_added_at_bottom = -(removed_rows as isize);
                     let row_count_to_transfer = surplus - removed_rows;
                     if row_count_to_transfer > new_cursor_y {
                         new_cursor_y = 0;
@@ -2176,11 +2254,22 @@ impl Grid {
             };
         }
         self.kitty_reproject_all_from_anchor();
+        // A pane that is scrolled back still ends at the same text. Where a change of the height
+        // only adds or removes rows below the text, it still begins at the same text.
+        let height_change = new_rows as isize - self.height as isize;
+        let at_bottom_for_height =
+            rows_added_at_bottom.clamp(height_change.min(0), height_change.max(0));
+        let rows_below =
+            rows_below.saturating_add_signed(rows_added_at_bottom - at_bottom_for_height);
         self.height = new_rows;
         self.width = new_columns;
         self.set_scroll_region_to_viewport_size();
         self.scrollback_buffer_lines = self.recalculate_scrollback_buffer_count();
-        self.search_results.selections.clear();
+        if below_viewport.is_some() {
+            self.scroll_up_rows(rows_below, false);
+        }
+        search_results.selections.clear();
+        self.search_results = search_results;
         self.search_viewport();
         // If we have thrown out the active element, set it to None
         self.search_results.unset_active_selection_if_nonexistent();

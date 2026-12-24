@@ -280,6 +280,12 @@ impl Row {
         }
         width
     }
+    /// How wide the row is without the cells at its end that nothing was printed in.
+    pub(super) fn text_width(&self) -> usize {
+        let blanks = self.columns.iter().rev();
+        let blanks = blanks.take_while(|cell| cell.is_implicit_blank());
+        self.width().saturating_sub(blanks.count())
+    }
     /// Whether the row shows nothing and says nothing about the text, as an erased row does.
     pub(super) fn is_unused(&self) -> bool {
         let is_off = |style: Option<AnsiCode>| matches!(style, None | Some(AnsiCode::Reset));

@@ -609,6 +609,41 @@ fn scrolling_a_pane_without_history_to_the_top_shows_queued_output() {
     }
 }
 
+/// A pane that grows until all of its text fits has nothing left to scroll back through, so its
+/// output goes on without another action.
+#[test]
+fn a_scrolled_pane_that_grows_to_show_all_of_its_text_shows_queued_output() {
+    let mut tab = create_new_tab(Size { cols: 60, rows: 8 }, true);
+    let lines: String = (0..12).map(|line| format!("line {line}\r\n")).collect();
+    tab.handle_pty_bytes(QUEUE_TERMINAL, lines.into_bytes())
+        .unwrap();
+    tab.scroll_to_top_by_pane_id(QUEUE_PANE).unwrap();
+    tab.handle_pty_bytes(QUEUE_TERMINAL, b"FIRST\r\n".to_vec())
+        .unwrap();
+    for (rows, scrolled) in [(10, true), (30, false)] {
+        tab.resize_whole_tab(Size { cols: 60, rows }).unwrap();
+        let mut output = crate::output::Output::default();
+        output.add_clients(
+            &[QUEUE_CLIENT].into_iter().collect(),
+            Default::default(),
+            None,
+        );
+        tab.render(&mut output, None).unwrap();
+        assert_eq!(queue_pane_is_scrolled(&tab), scrolled, "{rows} rows");
+        assert_eq!(
+            tab.terminal_output_paused(QUEUE_PANE),
+            scrolled,
+            "{rows} rows"
+        );
+    }
+    let viewport = tab.get_dump_terminal_screen(QUEUE_PANE, false).unwrap();
+    assert!(viewport.starts_with("line 0\nline 1\n"), "{viewport}");
+    assert!(
+        viewport.trim_end().ends_with("line 11\nFIRST"),
+        "{viewport}"
+    );
+}
+
 /// Whatever moved the viewport, output that arrives at the bottom comes after what is queued. A
 /// program that redraws a line in place ends up with the wrong screen otherwise.
 #[test]

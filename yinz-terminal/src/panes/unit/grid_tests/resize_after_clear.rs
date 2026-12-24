@@ -351,6 +351,37 @@ fn resizing_a_pane_that_is_scrolled_back_drops_no_rows() {
 }
 
 #[test]
+fn a_cleared_pane_that_is_resized_while_scrolled_back_keeps_its_screen() {
+    for clear in CLEARS.into_iter().filter(|clear| !clear.contains("3J")) {
+        for (_, redraw, _) in REDRAWS.into_iter().filter(|(_, _, rows)| *rows == 1) {
+            let prompt = redraw.rsplit(['J', '\r']).next().unwrap_or_default();
+            let content = session(clear, "one\r\ntwo");
+            let content = content.trim_end_matches("$ ").to_owned() + prompt;
+            let mut grid = create_grid_with_size_and_raw(24, 40, content.as_bytes());
+            let shown = screen(&grid).0;
+            // The text does not fit in three rows.
+            for (rows, keeps_top) in [(12, true), (24, true), (3, false), (24, false)] {
+                let context = format!("{clear:?} and {redraw:?} at {rows} rows");
+                grid.move_viewport_up(5);
+                let top = viewport_texts(&grid)[0].clone();
+                grid.force_change_size(rows, 40);
+                assert_eq!(viewport_texts(&grid).len(), rows, "{context}");
+                assert!(grid.is_scrolled(), "{context}");
+                if keeps_top {
+                    assert_eq!(viewport_texts(&grid)[0], top, "{context}: scrolled back");
+                }
+                grid.reset_viewport();
+                assert!(!grid.is_scrolled(), "{context}");
+                feed_bytes(&mut grid, redraw.as_bytes());
+                let kept = shown.len().min(rows);
+                assert_eq!(screen(&grid).0, shown[shown.len() - kept..], "{context}");
+                assert_nothing_below_the_prompt(&grid, &context);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_respawned_command_keeps_its_own_screen_when_the_pane_collapses() {
     let content = session("", "file");
     let mut grid = create_grid_with_size_and_raw(10, 40, content.as_bytes());
@@ -435,5 +466,65 @@ fn no_resize_loses_text_or_moves_the_cursor_before_it(tc: hegel::TestCase) {
         if let Some(saved) = &grid.saved_cursor_position {
             assert!(saved.y < rows, "{context}");
         }
+    }
+}
+
+#[hegel::test]
+fn a_pane_that_is_scrolled_back_resizes_like_one_that_is_not(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let mut scrolled = create_grid_with_size_and_raw(6, 12, b"");
+    let mut expected = create_grid_with_size_and_raw(6, 12, b"");
+    let shown = |grid: &Grid| (viewport_texts(grid), scrollback_texts(grid));
+    // The characters below the viewport, and those from its last row on.
+    let below = |grid: &Grid| {
+        let characters = |row: &Row| row.columns.iter().filter(|c| c.character != ' ').count();
+        let below: usize = grid.lines_below.iter().map(characters).sum();
+        (below, below + grid.viewport.back().map_or(0, characters))
+    };
+    for _ in 0..tc.draw(gs::integers::<usize>().min_value(1).max_value(12)) {
+        let output = tc.draw(gs::sampled_from(vec![
+            "ab\r\n",
+            "\r\n\r\n\r\n",
+            "abcdefghijklmnopqrstuvwxyzabcdefghijklm\r\n",
+            "abcdefghijklmnopqrstuvwxyz",
+            "\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}\r\n",
+            "$ ",
+            "\x1b[H\x1b[2J",
+            "\x1b[H\x1b[J",
+            "\x1b[J",
+            "\x1b[Hx\x1b[J",
+        ]));
+        for grid in [&mut scrolled, &mut expected] {
+            feed_bytes(grid, output.as_bytes());
+        }
+        scrolled.move_viewport_up(tc.draw(gs::integers::<usize>().max_value(30)));
+        let is_scrolled = !scrolled.lines_below.is_empty();
+        let rows = tc.draw(gs::integers::<usize>().min_value(1).max_value(9));
+        let columns = tc.draw(gs::sampled_from(vec![12, 12, 5, 20]));
+        let context = format!("{output:?}, {rows}x{columns}\n{expected:?}\n{scrolled:?}");
+        let same_height = rows == scrolled.height;
+        let place = below(&scrolled);
+        scrolled.force_change_size(rows, columns);
+        expected.force_change_size(rows, columns);
+        let context = format!("{context}\n{scrolled:?}");
+        if same_height && is_scrolled {
+            // The place that the viewport ended at is in its last row, or above it if the text
+            // does not reach further up.
+            let (below, from_last_row) = below(&scrolled);
+            let at_top = scrolled.lines_above.is_empty();
+            assert!(below <= place.0, "{context}");
+            assert!(place.0 <= from_last_row || at_top, "{context}");
+        }
+        assert!(
+            scrolled.is_scrolled() || scrolled.lines_below.is_empty(),
+            "{context}"
+        );
+        scrolled.reset_viewport();
+        assert_eq!(shown(&scrolled), shown(&expected), "{context}");
+        assert_eq!(
+            (scrolled.cursor.y, scrolled.cursor.x),
+            (expected.cursor.y, expected.cursor.x),
+            "{context}"
+        );
     }
 }

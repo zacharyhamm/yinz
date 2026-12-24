@@ -296,6 +296,7 @@ impl Tab {
         self.update_agent_pane_widths()?;
         self.sync_pane_tabs()?;
         self.sync_pane_tab_titles();
+        self.feed_queues_at_bottom();
         self.render_layers(output, client_id_override)?;
         if client_id_override.is_none() {
             self.render_client_repaints(output)?;
