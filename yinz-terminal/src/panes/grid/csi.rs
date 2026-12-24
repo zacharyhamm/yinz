@@ -79,6 +79,9 @@ impl Grid {
             'J' => {
                 self.csi_erase_in_display(params);
             },
+            'H' | 'f' if params.len() == 1 && params.iter().eq([&[0][..]]) => {
+                self.move_cursor_home()
+            },
             'H' | 'f' => {
                 // goto row/col
                 // we subtract 1 from the row/column because these are 1 indexed

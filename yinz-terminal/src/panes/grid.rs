@@ -748,7 +748,10 @@ enum RowEntry {
         repainting: bool,
     },
     /// With an absolute cursor position.
-    Positioned,
+    Positioned {
+        /// Whether that was the position without coordinates, which goes to the top left.
+        home: bool,
+    },
     /// With any other movement. Shells use these to edit a line that the terminal wrapped.
     Moved,
     /// Back to its start after printing in it or erasing it, by a program that prints on the
@@ -1578,7 +1581,7 @@ impl Grid {
     fn restore_cursor_position(&mut self) {
         if let Some(saved_cursor_position) = &self.saved_cursor_position {
             self.cursor = saved_cursor_position.clone();
-            self.enter_row(RowEntry::Positioned);
+            self.enter_row(RowEntry::Positioned { home: false });
         }
     }
     fn configure_charset(&mut self, charset: StandardCharset, index: CharsetIndex) {
@@ -1889,9 +1892,8 @@ impl Grid {
     /// Takes the size `new_rows` by `new_columns`, wrapping the text again if the width changes.
     ///
     /// A shorter pane first loses the unused rows at its bottom, and only the rest of the
-    /// difference moves from the top to the scrollback. A taller pane grows below unused rows. If
-    /// there are none it pulls rows back from the scrollback, but not from above a screen that
-    /// the program cleared.
+    /// difference moves from the top to the scrollback. A taller pane pulls rows back from there,
+    /// but not from above a screen that the program cleared. It grows below that.
     pub fn change_size(&mut self, new_rows: usize, new_columns: usize) {
         self.resize(new_rows, new_columns, false);
     }
@@ -2095,17 +2097,15 @@ impl Grid {
             match current_viewport_row_count.cmp(&new_rows) {
                 Ordering::Less => {
                     let at_bottom = self.lines_below.is_empty();
-                    if unused_rows == 0 {
-                        transfer_rows_from_lines_above_to_viewport(
-                            &mut self.lines_above,
-                            &mut self.viewport,
-                            &mut self.sixel_grid,
-                            &mut self.kitty.grid,
-                            new_rows - current_viewport_row_count,
-                            new_columns,
-                            at_bottom,
-                        );
-                    }
+                    transfer_rows_from_lines_above_to_viewport(
+                        &mut self.lines_above,
+                        &mut self.viewport,
+                        &mut self.sixel_grid,
+                        &mut self.kitty.grid,
+                        new_rows - current_viewport_row_count,
+                        new_columns,
+                        at_bottom,
+                    );
                     let rows_pulled = self
                         .viewport
                         .len()
@@ -2906,6 +2906,7 @@ impl Grid {
     }
     /// The program cleared the whole screen.
     fn note_screen_begins(&mut self) {
+        self.start_line_at(0);
         if let Some(row) = self.viewport.front_mut() {
             row.begins_screen = true;
         }
@@ -3095,7 +3096,7 @@ impl Grid {
                 {
                     RowEntry::Returned { repainting: false }
                 },
-                RowEntry::Positioned => RowEntry::Positioned,
+                RowEntry::Positioned { .. } => RowEntry::Positioned { home: false },
                 // The line feed came first.
                 entry @ RowEntry::FromEdge {
                     repainting: false, ..
@@ -3172,7 +3173,7 @@ impl Grid {
                     row.continues_url = Some(true);
                 }
             },
-            RowEntry::Positioned if x == 0 && changed => self.start_line_at(y),
+            RowEntry::Positioned { .. } if x == 0 && changed => self.start_line_at(y),
             // On the primary screen this can be a shell that edits a wrapped line.
             RowEntry::Moved if x == 0 && changed && is_alternate => self.start_line_at(y),
             RowEntry::Returned { repainting } if x == 0 || repainting => {
@@ -3640,7 +3641,13 @@ impl Grid {
                 }
             }
             self.break_line_wraps_after(self.cursor.y + 1, self.viewport.len().saturating_sub(1));
-            if (self.cursor.x, self.cursor.y) == (0, 0) {
+            // Many terminal descriptions clear the screen like this. An erase from the top left is
+            // no clear if the cursor came there in another way. zsh, for one, erases from the
+            // start of its prompt after every resize, and in a pane that collapsed to the height
+            // of the prompt that is the top row.
+            if (self.cursor.x, self.cursor.y) == (0, 0)
+                && self.row_entry == (RowEntry::Positioned { home: true })
+            {
                 self.note_screen_begins();
             }
             self.output_buffer
@@ -3817,7 +3824,7 @@ impl Grid {
             (0, y) if from.0 <= 1 && from.1 == y && self.row_entry == RowEntry::Wrapped => {
                 RowEntry::Wrapped
             },
-            _ => RowEntry::Positioned,
+            _ => RowEntry::Positioned { home: false },
         });
         if self.cursor.x == 0 && self.cursor.y + 1 == self.height {
             // The position after the space that less took back moves nothing. The row is still the
@@ -3829,6 +3836,13 @@ impl Grid {
         }
         self.pad_lines_until(self.cursor.y, pad_character.clone());
         self.pad_current_line_until(self.cursor.x, pad_character);
+    }
+    /// Moves the cursor to the top left, as a program does before it clears the screen.
+    fn move_cursor_home(&mut self) {
+        self.move_cursor_to(0, 0, EMPTY_TERMINAL_CHARACTER);
+        if self.row_entry == (RowEntry::Positioned { home: false }) {
+            self.row_entry = RowEntry::Positioned { home: true };
+        }
     }
     pub fn move_cursor_up(&mut self, count: usize) {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
@@ -3979,7 +3993,7 @@ impl Grid {
     }
     pub fn move_cursor_to_line(&mut self, line: usize, pad_character: TerminalCharacter) {
         self.cursor.y = std::cmp::min(self.height.saturating_sub(1), line);
-        self.enter_row(RowEntry::Positioned);
+        self.enter_row(RowEntry::Positioned { home: false });
         self.pad_lines_until(self.cursor.y, pad_character);
         let pad_character = EMPTY_TERMINAL_CHARACTER;
         self.pad_current_line_until(self.cursor.x, pad_character);

@@ -97,6 +97,113 @@ fn a_shell_that_redraws_its_prompt_shows_one_prompt_after_a_resize() {
     }
 }
 
+/// What a shell sends after every resize to print its prompt again, and how many rows the prompt
+/// has. These are the bytes of zsh 5.9 and bash 5.2.
+const REDRAWS: [(&str, &str, usize); 4] = [
+    ("zeus% ", "\r\r\x1b[0m\x1b[27m\x1b[24m\x1b[Jzeus% ", 1),
+    (
+        "dir\r\n$ ",
+        "\r\r\x1b[A\x1b[0m\x1b[27m\x1b[24m\x1b[Jdir\r\n$ ",
+        2,
+    ),
+    ("$ ", "\r\x1b[K\r$ ", 1),
+    ("dir\r\n$ ", "\r\x1b[K\r$ ", 2),
+];
+
+/// What zsh prints before every prompt, in a pane 40 columns wide.
+fn before_prompt() -> String {
+    let blank = " ".repeat(39);
+    format!("\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m{blank}\r \r\r\x1b[0m\x1b[27m\x1b[24m\x1b[J")
+}
+
+#[test]
+fn a_pane_that_collapses_to_its_prompt_gets_its_output_back() {
+    let history: String = (0..HISTORY_LINES).map(|n| format!("old{n}\r\n")).collect();
+    for (prompt, redraw, prompt_rows) in REDRAWS {
+        let content = format!("{history}{}{prompt}", before_prompt());
+        let mut grid = create_grid_with_size_and_raw(12, 40, content.as_bytes());
+        let shown = viewport_texts(&grid);
+        let cursor = (grid.cursor.y, grid.cursor.x);
+        for (rows, columns) in [(prompt_rows, 40), (prompt_rows + 1, 40), (prompt_rows, 30)] {
+            for round in 0..3 {
+                let context = format!("{redraw:?} by {rows}x{columns}, round {round}");
+                for size in [(rows, columns), (12, 40)] {
+                    grid.force_change_size(size.0, size.1);
+                    feed_bytes(&mut grid, redraw.as_bytes());
+                }
+                assert_eq!(viewport_texts(&grid), shown, "{context}");
+                assert_eq!((grid.cursor.y, grid.cursor.x), cursor, "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cleared_pane_does_not_show_its_history_after_a_collapse() {
+    for clear in CLEARS {
+        for (prompt, redraw, prompt_rows) in REDRAWS {
+            let start = before_prompt();
+            let content = session(&format!("$ clear\r\r\n{clear}{start}"), "one\r\ntwo");
+            let content = content.trim_end_matches("$ ").to_owned() + &start + prompt;
+            let mut grid = create_grid_with_size_and_raw(20, 40, content.as_bytes());
+            let shown = screen(&grid).0;
+            assert_eq!(shown.len(), 3 + prompt_rows);
+            for rows in [9, 20, prompt_rows, 20, prompt_rows + 1, 30, 20] {
+                grid.force_change_size(rows, 40);
+                feed_bytes(&mut grid, redraw.as_bytes());
+            }
+            assert_eq!(screen(&grid).0, shown, "{clear:?} and {redraw:?}");
+            assert_nothing_below_the_prompt(&grid, "after the resizes");
+        }
+        // In a pane that is as high as its prompt already.
+        let mut grid = create_grid_with_size_and_raw(1, 40, session(clear, "one").as_bytes());
+        for (prompt, redraw, _) in [REDRAWS[0], REDRAWS[2]] {
+            feed_bytes(&mut grid, format!("clear\r\r\n{clear}{prompt}").as_bytes());
+            grid.force_change_size(20, 40);
+            feed_bytes(&mut grid, redraw.as_bytes());
+            assert_eq!(
+                screen(&grid).0,
+                [prompt.trim_end()],
+                "{clear:?} and {redraw:?}"
+            );
+            assert_nothing_below_the_prompt(&grid, "expanded");
+            grid.force_change_size(1, 40);
+        }
+    }
+}
+
+#[test]
+fn a_collapsed_pane_gets_its_output_back_after_a_menu_below_the_prompt_was_erased() {
+    let history: String = (0..HISTORY_LINES).map(|n| format!("old{n}\r\n")).collect();
+    let mut grid = create_grid_with_size_and_raw(12, 40, format!("{history}$ ").as_bytes());
+    grid.force_change_size(3, 40);
+    // zsh lists completions and erases them again.
+    feed_bytes(
+        &mut grid,
+        b"ls aa\r\r\n\x1b[Jaa1  aa2\x1b[A\x1b[0m\x1b[27m\x1b[24m\r\x1b[2Cls aa\x1b[K",
+    );
+    feed_bytes(
+        &mut grid,
+        b"\r\r\n\x1b[J\x1b[A\x1b[7C\x08\x08\x08\x08\x08     \x08\x08\x08\x08\x08",
+    );
+    assert_eq!(viewport_texts(&grid), ["old29", "$", ""]);
+    grid.force_change_size(12, 40);
+    assert_eq!(viewport_texts(&grid)[8..], ["old28", "old29", "$", ""]);
+    assert_eq!((grid.cursor.y, grid.cursor.x), (10, 2));
+}
+
+#[test]
+fn a_program_that_redraws_from_the_top_left_does_not_hide_the_output_above() {
+    // Programs that draw below the text address the row where that begins. In a collapsed pane it
+    // is the top row.
+    let history: String = (0..HISTORY_LINES).map(|n| format!("old{n}\r\n")).collect();
+    let mut grid = create_grid_with_size_and_raw(12, 40, history.as_bytes());
+    grid.force_change_size(1, 40);
+    feed_bytes(&mut grid, b"\x1b[1;1H\x1b[J> ask");
+    grid.force_change_size(12, 40);
+    assert_eq!(viewport_texts(&grid)[10..], ["old29", "> ask"]);
+}
+
 #[test]
 fn output_that_scrolled_a_collapsed_pane_comes_back_when_it_expands() {
     let content = session(CLEARS[0], "file1 file2");
