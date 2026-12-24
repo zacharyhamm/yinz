@@ -717,7 +717,8 @@ fn a_switch_that_fails_shows_why_and_stays_on_its_source() {
     let notice = source.app.switch_notice.take().unwrap();
     assert!(
         notice.contains("other / work")
-            && notice.ends_with("\nthe destination closed before the switch"),
+            && notice
+                .ends_with("\nthe session closed the connection before the window could use it"),
         "{notice}"
     );
     source.assert_unswitched();

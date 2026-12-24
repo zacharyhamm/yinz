@@ -4020,6 +4020,43 @@ fn tab_bar_host_name_loses_its_highlight_when_it_moves() {
     assert_eq!(bar.raw(3, 140), moved);
 }
 
+/// The click opens the palette, which takes the motion events from then on.
+#[test]
+fn tab_bar_host_name_loses_its_highlight_when_it_is_clicked() {
+    let mut bar = Bar::on("zeus");
+    bar.mode(&mode(false));
+    bar.tabs(&[tab(0, "main", true), tab(1, "other", false)]);
+    let plain = bar.raw(1, 80);
+    let host = bar.start(Target::HostName);
+    let click = Event::Mouse(Mouse::LeftClick(host.0 as isize, host.1));
+    let click_as = |bar: &mut Bar, viewer| {
+        let opened = TypedReply::Unit(());
+        bar.0.expect(run(Action::OpenSessions), opened).unwrap();
+        let done = bar.0.update(viewer, click.clone()).unwrap();
+        bar.0.verify().unwrap();
+        done.render_requested
+    };
+    assert!(bar.hover(host));
+    let highlighted = bar.raw(1, 80);
+    assert_ne!(highlighted, plain);
+    // Another viewer of a shared bar has a pointer and a palette of its own.
+    bar.0.render(OTHER, 1, 80).unwrap();
+    assert!(!click_as(&mut bar, OTHER));
+    assert_eq!(bar.raw(1, 80), highlighted);
+
+    assert!(click_as(&mut bar, CLIENT));
+    assert_eq!(bar.raw(1, 80), plain);
+    assert!(!click_as(&mut bar, CLIENT));
+
+    // A tab stays under the pointer.
+    let other = bar.start(Target::Tab(1));
+    assert!(bar.hover(other));
+    let highlighted = bar.raw(1, 80);
+    assert_ne!(highlighted, plain);
+    bar.click(other, switch(2));
+    assert_eq!(bar.raw(1, 80), highlighted);
+}
+
 /// The rows of a tall tab bar without a notch.
 fn tall(rows: usize) -> ModeInfo {
     let mut mode = cutout(1, 2);

@@ -9,9 +9,10 @@ use super::session_requests::{
     other, prepare, remember_other, status, target, Answer, LocalSession,
 };
 use super::*;
+use crate::emulation::sixel::CellSize;
 use crate::prepared_tests::{stub_ssh, Fixture, Mode};
 use crate::window::local_entry_test::route;
-use crate::window::recovery::RecoveryEvent;
+use crate::window::recovery::{RecoveryEvent, SWITCH_RELEASE_LIMIT};
 use crate::window::restart::PREPARE_LIMIT;
 use std::path::PathBuf;
 use yinz_test_support::default_timeout;
@@ -340,11 +341,21 @@ fn a_commit_draws_what_the_session_sent_while_its_first_frame_was_held() {
             };
             source.app.publish_geometry(resized).unwrap();
             while !matches!(source.peer.recv(), ClientToServerMsg::TerminalResize { .. }) {}
+            let cell = |app: &App| {
+                let metrics = app.cache.metrics();
+                CellSize::new(metrics.width, metrics.height)
+            };
+            let held_cell = cell(&source.app);
+            source.app.update_fonts(2.0, 1.0);
+            let zoomed_cell = cell(&source.app);
+            assert_ne!(zoomed_cell, held_cell);
 
             assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
             // The held frame keeps its own grid until the session draws at the new one.
             let held = source.app.state.size();
             assert_eq!((held.rows, held.cols), (2, 18));
+            // Its images are scaled to the cell that the window draws now.
+            assert_eq!(source.app.state.sixels().cell_size(), zoomed_cell);
             next.assert_confirmed(resized);
             let last = char::from(b'a' + u8::try_from((9 + sent) % 26).unwrap());
             source.pump("the queued frames", |app| first_cell(app) == last);
@@ -374,15 +385,21 @@ fn a_commit_to_a_session_that_ended_fails_and_the_current_one_stays() {
         for (end, exit_reason) in [
             ("exit", ExitReason::Normal),
             ("exit", ExitReason::NormalDetached),
+            ("exit", ExitReason::KickedByHost),
             ("exit", ExitReason::Error("no space for a session".into())),
             ("exit behind a full queue", ExitReason::Normal),
+            ("exit behind a full queue", ExitReason::KickedByHost),
             ("closed", ExitReason::Normal),
         ] {
             let mut next = Next::prepare_beside(&mut source, to, TEST, local);
-            // The session may still run after a detach. Only an error says what failed.
-            let said = match &exit_reason {
-                ExitReason::Error(message) => message.clone(),
-                _ => "the destination closed before the switch".into(),
+            // The session may still run after a detach. Only an error says what failed, and the log
+            // names the other reasons.
+            let (said, logged) = match &exit_reason {
+                ExitReason::Error(message) => (message.clone(), None),
+                reason => (
+                    "the session closed the connection before the window could use it".into(),
+                    (end != "closed").then(|| format!("{reason:?}")),
+                ),
             };
             let exit = ServerToClientMsg::Exit { exit_reason };
             let expected = match end {
@@ -407,7 +424,18 @@ fn a_commit_to_a_session_that_ended_fails_and_the_current_one_stays() {
                     said
                 },
             };
-            let refusal = commit(&mut source, "a").unwrap_err();
+            let mut answer = None;
+            let warnings = logged_during(log::Level::Warn, || {
+                answer = Some(commit(&mut source, "a"));
+            });
+            let refusal = answer.unwrap().unwrap_err();
+            let reasons: Vec<_> = warnings
+                .iter()
+                .filter_map(|line| {
+                    line.strip_prefix("the session closed a connection that the window opened: ")
+                })
+                .collect();
+            assert_eq!(reasons, Vec::from_iter(logged.as_deref()), "{to:?}, {end}");
             assert!(
                 refusal.starts_with("the window cannot switch to ")
                     && refusal.ends_with(&format!(": {expected}")),
@@ -543,6 +571,33 @@ fn nothing_recovers_after_a_commit_to_a_local_session() {
     assert!(!source.app.recovering() && source.app.pending_switch.is_none());
     assert!(replacements.names.lock().unwrap().is_empty());
     source.finish();
+}
+
+/// The forward still has to carry the commit's answer and the detach. The old session never closes
+/// its end here, so the wait runs to its limit. It starts after the gate opens, and the run does not
+/// end, so a slow machine only makes it longer.
+#[test]
+fn a_commit_gives_the_session_it_left_time_to_close_before_its_forward_goes() {
+    const TEST: &str = "window::tests::session_commit::a_commit_gives_the_session_it_left_time_to_close_before_its_forward_goes";
+    if stub_ssh() {
+        return;
+    }
+    for to in [Move::SshToLocal, Move::SshToOther] {
+        let mut source = to.source(TEST, "old", &Replacements::default());
+        let teardown = Teardown::hold(&mut source.app);
+        let next = Next::prepare(&mut source, to, TEST);
+        let (_old, _next) = moved(&mut source, next);
+        assert!(source.forward().unwrap().alive());
+
+        let started = Instant::now();
+        teardown.gate.open();
+        source.app.teardowns.join();
+        let waited = started.elapsed();
+        assert!(waited >= SWITCH_RELEASE_LIMIT, "{to:?}: {waited:?}");
+        let forward = source.forward().unwrap();
+        assert!(forward.reaped() && !forward.socket().exists());
+        source.finish();
+    }
 }
 
 /// The old session never closes its end. Only the end of the run cuts a wait of a minute short.

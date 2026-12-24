@@ -8236,7 +8236,7 @@ fn errors_logged_during(run: impl FnOnce()) -> Vec<String> {
 /// Log lines of exactly this level, a warning or an error, emitted on the calling thread while
 /// `run` runs.
 #[cfg(unix)]
-fn logged_during(level: log::Level, run: impl FnOnce()) -> Vec<String> {
+pub(super) fn logged_during(level: log::Level, run: impl FnOnce()) -> Vec<String> {
     use std::cell::RefCell;
     thread_local! {
         static CAPTURED: RefCell<Option<Vec<(log::Level, String)>>> =

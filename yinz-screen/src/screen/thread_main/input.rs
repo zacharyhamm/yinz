@@ -27,7 +27,8 @@ pub(super) fn context_menu_handle_key_if_open(
         screen.render()?;
         true
     } else if open_sessions && palette_open {
-        screen.open_sessions(client_id);
+        // The key is handled either way.
+        let _ = screen.open_sessions(client_id);
         screen.render()?;
         true
     } else {
@@ -52,12 +53,14 @@ pub(super) fn open_sessions(
     client_id: ClientId,
     completion: Option<NotificationEnd>,
 ) -> Result<()> {
-    if screen.open_sessions(client_id) {
-        screen.render()?;
-    } else if let Some(mut completion) = completion {
-        completion.set_exit_status(1);
-        completion
-            .set_error_message("The session list could not be opened for this client".to_owned());
+    match screen.open_sessions(client_id) {
+        Ok(()) => screen.render()?,
+        Err(reason) => {
+            if let Some(mut completion) = completion {
+                completion.set_exit_status(1);
+                completion.set_error_message(reason.to_owned());
+            }
+        },
     }
     Ok(())
 }

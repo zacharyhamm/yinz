@@ -720,6 +720,46 @@ fn native_restart_expired_reconnect_opens_an_error_window() {
     fixture.assert_reconnect_failed("timed out waiting for destination");
 }
 
+/// Nothing was switched here, and the update is what failed. The log still tells the reasons apart.
+#[test]
+fn native_restart_reconnect_that_the_session_ends_names_no_switch() {
+    for exit_reason in [
+        ExitReason::Normal,
+        ExitReason::NormalDetached,
+        ExitReason::KickedByHost,
+    ] {
+        let mut fixture = fixture();
+        fixture.failed_exec();
+        // Stand in for the replacement: the staged reconnect opens this peer.
+        let (destination, _destination_peer) = reconnect_peer();
+        let (opening_tx, opening) = mpsc::channel();
+        opening_tx.send(Ok(("local".into(), destination))).unwrap();
+        let (events, messages) = reader_queue();
+        let pending = fixture.app.pending_switch.as_mut().unwrap();
+        pending.opening = Some(opening);
+        pending.messages = messages;
+        let reason = format!("{exit_reason:?}");
+        events
+            .send(Ok(ServerToClientMsg::Exit { exit_reason }))
+            .unwrap();
+        let warnings = crate::window::tests::logged_during(log::Level::Warn, || {
+            fixture.reconnect_until("the error window", |app| app.startup_error.is_some());
+        });
+
+        let said = "The reconnect failed: the session closed the connection before the window \
+                    could use it\n";
+        fixture.assert_reconnect_failed(said);
+        let text = fixture.app.startup_error.as_deref().unwrap();
+        assert!(!text.contains("switch"), "{text}");
+        let logged = format!("the session closed a connection that the window opened: {reason}");
+        assert_eq!(
+            warnings.iter().filter(|line| **line == logged).count(),
+            1,
+            "{warnings:?}"
+        );
+    }
+}
+
 /// The replacement has ended meanwhile. A server started in its place, or one that restores the
 /// checkpoint, would be another session.
 #[test]

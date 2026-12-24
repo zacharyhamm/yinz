@@ -61,7 +61,7 @@ pub(super) const SUSPEND_POLL: Duration = Duration::from_millis(500);
 
 /// How long the session that an adopted switch left gets to close its attachment before the forward
 /// goes. On a slower link the session sees the connection drop, which it treats as a detach.
-const SWITCH_RELEASE_LIMIT: Duration = Duration::from_millis(500);
+pub(super) const SWITCH_RELEASE_LIMIT: Duration = Duration::from_millis(500);
 
 /// Detects a machine sleep between two samples by comparing clocks, not by measuring the gap
 /// between event-loop wakes. [`Instant`] excludes sleep on Linux (`CLOCK_MONOTONIC`) and macOS

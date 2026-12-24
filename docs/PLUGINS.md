@@ -788,7 +788,9 @@ Replace custom bindings that launch these managers with `ToggleCommandPalette`.
 Remove their entries from custom plugin aliases and layouts.
 The `welcome` layout now opens a normal terminal layout with access to the palette.
 
-Use **Switch session…** for running or saved local sessions. Selecting a saved session resurrects it.
+Use **Switch session…** for running or saved local sessions. In the terminal client and in native
+windows, the list also has the running sessions of remembered SSH hosts. See
+[Native terminal](native-terminal.md#configuration-and-input). Selecting a saved session resurrects it.
 **Find tab…** and **Find pane…** search all running sessions on the current server.
 Before leaving for a tab or pane in another session, Yinz asks that session whether it is still open.
 If it has closed, or another tab has taken its ID, the palette stays open and asks you to select again.
@@ -799,8 +801,7 @@ Use Page Up and Page Down to read all confirmation details.
 
 The `OpenSessions` action opens the palette directly at the **Switch session** list. It has no
 default key. Bind one, or run `yinz action open-sessions`, which opens the list for the last active
-client. A click on the host name in the tab bar or the compact bar runs it too, for the client that
-clicked:
+client:
 
 ```kdl
 keybinds {
@@ -809,6 +810,10 @@ keybinds {
     }
 }
 ```
+
+The command fails and says why if no client is attached or a plugin permission request is open.
+A click on the host name in the tab bar or the compact bar runs the action too, for the client that
+clicked.
 
 The list comes from `yinz:session-palette`. While that plugin starts, the palette shows **Loading…**.
 If the plugin has not registered after ten seconds, or the list cannot open, the palette says why.

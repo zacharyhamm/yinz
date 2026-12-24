@@ -14,7 +14,7 @@ Browsing remembered hosts never creates a remote session.
 `yinz terminal --remote HOST` adds HOST to the remembered hosts once its window shows the
 session. From then on, bare `yinz terminal` opens the picker instead of attaching directly to
 the only local session, and so does bare `yinz attach` on a terminal. See
-[Remote sessions](REMOTE_SESSIONS.md#native-window).
+[Remote sessions](REMOTE_SESSIONS.md#native-window), also for how to forget a host.
 
 Use `yinz terminal --remote HOST` to limit selection to one host. It creates a
 session there if the host reports no sessions. A name or local index bypasses
@@ -335,11 +335,18 @@ a session name, is centred in that height too. The session name is left out if
 the left side is too narrow for it.
 
 When space is short, the session name goes first, then the `SSH` mark. The host
-name is shortened last, and a shortened host name has no mark. The mark never hides
-a tab, a group, an arrow or a button that the bar shows without it, but it can take
-the place of the swap layout. Where it would hide one of those after the host name,
-it takes the place of the session name, which is under the host name if the band has
-several rows.
+name is shortened last, and a shortened host name has no mark. The mark hides no
+tab, group, arrow or button that the bar shows without it, but it can take the place
+of the swap layout. Where it would hide one of those after the host name, it takes
+the place of the session name, which is under the host name if the band has several
+rows. A session name of seven columns or more is then shortened beside the mark, and
+a shorter one is left out.
+
+A hint or the scroll position is an exception while it shows. With the mark, a tab
+can then fold into an arrow, or the new-tab button can go. Folded tabs stay reachable
+through the arrow. In a band of several rows, a hint or the scroll position can,
+rarely, also take the host name, the session name and the mark with them. All of this
+returns when the hint or the scroll position ends.
 
 First the swap layout and then the session name are left out if that makes every
 tab visible. If some tabs would be hidden either way, both stay. A hint never

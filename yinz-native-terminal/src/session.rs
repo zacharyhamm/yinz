@@ -1428,13 +1428,18 @@ pub(crate) fn exit_error(message: String) -> anyhow::Error {
     }
 }
 
-/// Why a window cannot switch to a session that sent `reason` first. Only an error says what
-/// failed. The other reasons address a client that was attached, and the session may still run, as
-/// after a detach.
+/// Why a window cannot use a session that sent `reason` before the window showed it: for a switch,
+/// for the commit of a prepared one, and for the reconnect after a failed update. Only an error says
+/// what failed. The other reasons address a client that was attached, and the session may still run,
+/// as after a detach, so the message is neutral and the log tells them apart. Call it once for each
+/// exit.
 pub(crate) fn switch_exit_error(reason: ExitReason) -> anyhow::Error {
     match reason {
         ExitReason::Error(message) => exit_error(message),
-        _ => anyhow!("the destination closed before the switch"),
+        reason => {
+            log::warn!("the session closed a connection that the window opened: {reason:?}");
+            anyhow!("the session closed the connection before the window could use it")
+        },
     }
 }
 

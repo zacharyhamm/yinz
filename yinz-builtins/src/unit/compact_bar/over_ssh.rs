@@ -275,6 +275,92 @@ fn over_ssh_compact_bar_mark_takes_the_place_of_the_session_name() {
     }
 }
 
+/// In the columns of a long session name there is room for the mark and the start of the name. The mark
+/// is there only while the mode label, which it may not cost, takes more room than the name does.
+#[test]
+fn over_ssh_compact_bar_mark_shortens_a_long_session_name_in_its_columns() {
+    let tabs = tabs(&NAMES, 1);
+    let text = |label: &str| columns(label).iter().collect::<String>();
+    let search = InputMode::EnterSearch;
+    for (input, name, short) in [
+        (search, "a-long-session", "SSH (a-long-se…)"),
+        // The ellipsis leaves a column that is too narrow for the next character.
+        (search, "開発機の作業場", "SSH (開発機の…) "),
+        (InputMode::Normal, "notebooks", "SSH (note…)"),
+        // The shortest name that is still shown, and the longest that is not.
+        (InputMode::Normal, "gardens", "SSH (ga…)"),
+        (InputMode::Normal, "garden", "SSH     "),
+    ] {
+        let mut mode = session(input, false);
+        mode.session_name = Some(SessionName::new(name));
+        let [whole, short] = [text(&format!("({name})")), text(short)];
+        let mut found = 0;
+        for cols in 0..=WIDEST {
+            let [local, ssh] = both(&mode, &tabs, "mbp", None, cols);
+            if local.text.contains(&whole) && ssh.frame.regions == local.frame.regions {
+                found += 1;
+                assert_eq!(ssh.text, local.text.replacen(&whole, &short, 1));
+            }
+        }
+        assert!(found > 0, "{name}");
+    }
+}
+
+/// Locked mode shortens the name for a local client already. The mark then stands before what is left
+/// of it, in the same columns.
+#[test]
+fn over_ssh_compact_bar_mark_shortens_a_long_session_name_in_locked_mode() {
+    let tabs = tabs(&NAMES, 1);
+    let mut mode = session(InputMode::Locked, false);
+    mode.session_name = Some(SessionName::new("fantastic-lizard"));
+    let mut found = 0;
+    for cols in 0..=WIDEST {
+        let [local, ssh] = both(&mode, &tabs, "mbp", None, cols);
+        if !ssh.marked() || ssh.frame.regions != local.frame.regions {
+            continue;
+        }
+        let label = local.text.find('(').unwrap()..local.text.find(')').unwrap() + 1;
+        let shown = cell_width(&local.text[label.clone()]);
+        let (before, after) = (&local.text[..label.start], &local.text[label.end..]);
+        let inside = ssh.text.strip_prefix(before);
+        let inside = inside.and_then(|text| text.strip_suffix(after)).unwrap();
+        assert_eq!(cell_width(inside), shown, "{}", ssh.text);
+        assert!(inside.starts_with(MARK) && inside.matches('…').count() <= 1);
+        found += usize::from(inside.contains("(f"));
+    }
+    assert!(found > 0);
+    let [_, ssh] = both(&mode, &tabs, "mbp", None, 67);
+    let start = " mbp SSH (fantastic-l…) LOCKED ";
+    assert!(ssh.text.starts_with(start), "{}", ssh.text);
+}
+
+/// A shortened host name has no mark, and neither has one with no column left. In a very narrow bar a
+/// session name can still be there, and nothing then tells that bar from a local one. These are the
+/// only session names without the mark.
+#[test]
+fn over_ssh_compact_bar_shows_a_session_name_beside_a_shortened_host_name_without_the_mark() {
+    let tabs = tabs(&["editor"], 0);
+    for hostname in ["workstation", "build-01.example.org", "mbp"] {
+        let mut found = 0;
+        for input in MODES {
+            let mut mode = session(input, false);
+            mode.session_name = Some(SessionName::new("y"));
+            for cols in 0..=WIDEST {
+                let [local, ssh] = both(&mode, &tabs, hostname, None, cols);
+                if ssh.marked() || !ssh.text.contains("(y)") {
+                    continue;
+                }
+                let shortened = ssh.host.as_ref().map(|host| host.ends_with('…'));
+                assert_ne!(shortened, Some(false), "{}", ssh.text);
+                found += usize::from(shortened.is_some());
+                assert_eq!(ssh.frame.output, local.frame.output);
+                assert_eq!(ssh.frame.regions, local.frame.regions);
+            }
+        }
+        assert!(found > 0, "{hostname}");
+    }
+}
+
 #[test]
 fn over_ssh_mark_goes_before_the_tooltip_ribbon() {
     let mut tabs = tabs(&NAMES, 1);

@@ -2808,9 +2808,17 @@ impl App {
     /// ([`session_requests::COMMIT_REPLY_LIMIT`] and [`restart::DETACH_WRITE_LIMIT`]), which makes
     /// about 1.85 s in all.
     ///
+    /// A staged recovery attempt is not part of that. It has no [`recovery::StagedRemote`], so
+    /// [`Self::release_attachment`] drops its [`recovery::RemoteOpening`] on this thread, before the
+    /// attached session's forward: that closes its tunnel, up to 1.5 s, and joins its worker. After
+    /// a failed update such an attempt can be staged beside an attached source, whose tunnel then
+    /// closes after it. The two together can exceed the grace.
+    ///
     /// The host save then gets up to [`REMEMBER_HOST_LIMIT`] (1 s). It began at the first frame, so
     /// only another process holding the list's lock or a slow disk uses that up. A run that overruns
-    /// the grace has released every forward, socket and worker by then and loses only the save.
+    /// the grace with no attempt staged has released every forward, socket and worker by then and
+    /// loses only the save. With one staged, it may still hold some of them, and the `atexit` hook of
+    /// [`yinz_client::remote_sessions`] ends the forwards that are registered.
     fn release_run(&mut self) {
         self.teardowns.end_run();
         self.cancel_reopen();

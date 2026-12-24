@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{SendError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
-use yinz_ipc::ipc::ServerToClientMsg;
+use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
 
 pub(super) const READER_QUEUE_CAPACITY: usize = 2;
 
@@ -166,38 +166,46 @@ impl ReaderMessages {
     /// queued, in its order. A full queue can hold the reader back in front of the message that
     /// says it, so the reader may then queue what it has, for at most `wait`.
     pub(super) fn ended(&self, wait: Duration) -> Option<anyhow::Error> {
+        enum End {
+            Exit(ExitReason),
+            Failed(anyhow::Error),
+            Closed,
+        }
         let over = |state: &State| {
             let messages = state.messages.as_ref();
             let said = messages.into_iter().flatten().find_map(|message| {
                 Some(match message {
-                    Ok(ServerToClientMsg::Exit { exit_reason }) => {
-                        crate::session::switch_exit_error(exit_reason.clone())
-                    },
+                    Ok(ServerToClientMsg::Exit { exit_reason }) => End::Exit(exit_reason.clone()),
                     Ok(_) => return None,
-                    Err(error) => anyhow::anyhow!("{error:#}"),
+                    Err(error) => End::Failed(anyhow::anyhow!("{error:#}")),
                 })
             });
-            said.or_else(|| {
-                (!state.sender_open).then(|| anyhow::anyhow!("the session closed the connection"))
-            })
+            said.or_else(|| (!state.sender_open).then_some(End::Closed))
         };
         let mut state = self.0.lock();
         let full = state
             .messages
             .as_ref()
             .is_some_and(|messages| messages.len() >= state.capacity);
-        if !full {
-            return over(&state);
+        if full {
+            state.capacity = usize::MAX;
+            self.0.space.notify_one();
+            state = self
+                .0
+                .changed
+                .wait_timeout_while(state, wait, |state| over(state).is_none())
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+            state.capacity = READER_QUEUE_CAPACITY;
         }
-        state.capacity = usize::MAX;
-        self.0.space.notify_one();
-        let (mut state, _) = self
-            .0
-            .changed
-            .wait_timeout_while(state, wait, |state| over(state).is_none())
-            .unwrap_or_else(|error| error.into_inner());
-        state.capacity = READER_QUEUE_CAPACITY;
-        over(&state)
+        let end = over(&state)?;
+        drop(state);
+        // Only here, because `over` can find the same exit more than once, and this logs it.
+        Some(match end {
+            End::Exit(reason) => crate::session::switch_exit_error(reason),
+            End::Failed(error) => error,
+            End::Closed => anyhow::anyhow!("the session closed the connection"),
+        })
     }
 
     pub(super) fn retire(&self) -> VecDeque<ReaderResult> {

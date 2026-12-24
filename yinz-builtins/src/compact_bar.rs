@@ -26,7 +26,7 @@ use yinz_plugin_sdk::{
 
 use crate::{
     common_ui::{color_sgr_params, ColorTarget},
-    tab_bar::{viewer, Viewer, SSH_MARK},
+    tab_bar::{viewer, Viewer, SHORTEST_NAME, SSH_MARK},
 };
 
 #[path = "compact_tooltip.rs"]
@@ -231,10 +231,12 @@ fn breadcrumb(mode: &ModeInfo, cols: usize) -> Option<(Run, Run)> {
 /// Where the SSH mark is.
 #[derive(Clone, Copy)]
 enum Mark<'a> {
+    /// Also beside a shortened host name, with or without a session name after it.
     None,
     /// After the host name, if the tabs keep the tiles they have in this layout.
     AfterHost(&'a TabLayout),
-    /// In the columns of the session name, if that is shown. A breadcrumb stays as it is.
+    /// In the columns of the session name, if that is shown, with as much of the name after it as fits
+    /// there. A name that would leave too little to read is left out. A breadcrumb stays as it is.
     ForSession,
 }
 
@@ -295,14 +297,25 @@ fn prefix(
             None => fits(run.width + cell_width(&name) + 2 + beside_session).then_some(name),
         };
         if let Some(name) = name {
-            let name = format!("({name})");
-            let (short_mark, cols) = (SSH_MARK.trim_end(), cell_width(&name));
+            let paint_name = |name: &str| {
+                let name = format!("({name})");
+                paint(&name, Some(palette.base), palette.background, &attrs)
+            };
+            let whole = paint_name(&name);
+            let (short_mark, cols) = (SSH_MARK.trim_end(), whole.width);
+            // As wide as the name, so that nothing else moves.
             run.append(match mark {
-                // As wide as the name, so that nothing else moves.
+                Mark::ForSession if cols >= SSH_MARK.len() + "()".len() + SHORTEST_NAME => {
+                    let mut label = paint_mark(SSH_MARK);
+                    label.append(paint_name(&clip(&name, cols - label.width - "()".len())));
+                    // A wide character can leave a column unused.
+                    label.append(paint_mark(&" ".repeat(cols - label.width)));
+                    label
+                },
                 Mark::ForSession if cols >= cell_width(short_mark) => {
                     paint_mark(&format!("{short_mark:cols$}"))
                 },
-                _ => paint(&name, Some(palette.base), palette.background, &attrs),
+                _ => whole,
             });
         }
     }
@@ -625,7 +638,8 @@ pub fn render_bar(
 
 /// The same for a client that reached the session over SSH. The mark is after the host name if that
 /// hides nothing of the bar but the session name and the hints at the right. If not, it takes the
-/// columns of the session name, if the bar shows that.
+/// columns of the session name, if the bar shows that. A shortened host name has no mark, even with a
+/// session name beside it, and the bar is then a local client's.
 fn bar_frame(
     mode: &ModeInfo,
     tabs: &[TabInfo],

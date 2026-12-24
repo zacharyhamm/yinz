@@ -579,12 +579,20 @@ fn opening_the_session_list_reports_whether_it_opened() {
         (result.exit_status, result.error_message)
     };
     assert_eq!(open(client), (None, None));
+    let refused = |cause: &str| {
+        let message = format!("Cannot open the session list: {cause}");
+        (Some(1), Some(message))
+    };
     assert_eq!(
         open(ClientId::new(99)),
-        (
-            Some(1),
-            Some("The session list could not be opened for this client".to_owned())
-        )
+        refused("the client has no active pane.")
+    );
+    mock.to_screen
+        .send(ScreenInstruction::RemoveClient(client))
+        .unwrap();
+    assert_eq!(
+        open(client),
+        refused("no client is attached to this session.")
     );
     mock.teardown(vec![thread]);
 }

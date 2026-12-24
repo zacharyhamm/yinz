@@ -721,6 +721,118 @@ fn over_ssh_tab_bar_never_shows_a_session_name_without_the_mark() {
     }
 }
 
+/// Checks that where the mark takes the columns of this session name, the bar shows `short` there and
+/// is otherwise the local one, and that this occurs. The mark after the host name has the whole name
+/// after it, or none.
+fn check_short_name(hostname: &str, name: &str, short: &str, notch: Notch, rows: usize) {
+    let mut mode = session(InputMode::Normal);
+    mode.session_name = Some(SessionName::from(name));
+    let mut pair = Pair::new(hostname, mode, tabs(1, Some("base"), None), notch, rows);
+    let [whole, short] = [&format!("({name}) "), short].map(|label| text(&cells(label, "")));
+    assert_eq!(whole.chars().count(), short.chars().count());
+    let mut found = 0;
+    for columns in 1..=WIDEST {
+        let (local, ssh) = (pair.draw(LOCAL, columns), pair.draw(SSH, columns));
+        let case = || format!("{}\n{local:#?}\n{ssh:#?}", pair.describe(columns));
+        assert!(!local.has("SSH") && !local.has(&short), "{}", case());
+        if !ssh.marked() {
+            assert_eq!(ssh.raw, local.raw, "{}", case());
+            assert!(!local.has(&whole), "{}", case());
+            continue;
+        }
+        if !ssh.has("SSH (") || ssh.has(&whole) {
+            assert!(ssh.has(&format!(" {} SSH ", pair.hostname)), "{}", case());
+            // In a single row, blanks after the mark would leave everything where it was.
+            assert!(rows > 1 || ssh.regions != local.regions, "{}", case());
+            continue;
+        }
+        found += 1;
+        assert_eq!(ssh.regions, local.regions, "{}", case());
+        let expected: Vec<_> = local
+            .rows
+            .iter()
+            .map(|row| row.replacen(&whole, &short, 1))
+            .collect();
+        assert_eq!(ssh.rows, expected, "{}", case());
+    }
+    assert!(found > 0, "{}", pair.describe(WIDEST));
+}
+
+#[test]
+fn over_ssh_tab_bar_mark_shortens_a_long_session_name_in_its_columns() {
+    let lizard = ("mbp", "fantastic-lizard", "SSH (fantastic-l…) ");
+    let notebooks = ("workstation", "notebooks", "SSH (note…) ");
+    // The ellipsis leaves a column that is too narrow for the next character.
+    let wide = ("mbp", "開発機の作業場", "SSH (開発機の…)  ");
+    // The shortest name that is still shown, and the longest that is not.
+    let seven = ("workstation", "gardens", "SSH (ga…) ");
+    let six = ("workstation", "garden", "SSH      ");
+    for (bar, notch, rows) in [
+        (lizard, Notch::None, 1),
+        (lizard, Notch::Centered(1), 1),
+        (notebooks, Notch::Centered(2), 2),
+        (notebooks, Notch::Centered(3), 3),
+        (notebooks, Notch::Tall(2), 2),
+        (wide, Notch::None, 1),
+        (seven, Notch::None, 1),
+    ] {
+        let (hostname, name, short) = bar;
+        check_short_name(hostname, name, short, notch, rows);
+    }
+
+    let row = |(hostname, name, _): (&str, &str, &str), columns| {
+        let mut mode = session(InputMode::Normal);
+        mode.session_name = Some(SessionName::from(name));
+        let tabs = tabs(1, Some("base"), Some("base"));
+        let mut pair = Pair::new(hostname, mode, tabs, Notch::None, 1);
+        let [local, ssh] = [LOCAL, SSH].map(|viewer| pair.draw(viewer, columns));
+        (local, ssh)
+    };
+    let plain = |shown: &Shown| shown.rows[0].replace('\u{e0b0}', "|");
+    let (_, ssh) = row(lizard, 54);
+    assert_eq!(
+        plain(&ssh),
+        " mbp SSH (fantastic-l…) | editor || server || +3 → |"
+    );
+    // The mark and the name keep the looks that they have after the host name.
+    let looks = cells(&ssh.raw, "");
+    let host = &looks[1].1;
+    let mark = &looks[" mbp ".len()];
+    let name = &looks[" mbp SSH ".len()];
+    assert_eq!((mark.0, name.0), ('S', '('));
+    assert_eq!(host.strip_prefix("1;"), Some(mark.1.as_str()));
+    assert_eq!(name.1, *host);
+
+    let blank = (1..=WIDEST).any(|columns| {
+        let (local, ssh) = row(six, columns);
+        local.has("(garden) ")
+            && ssh.regions == local.regions
+            && ssh.rows[0] == local.rows[0].replacen("(garden) ", six.2, 1)
+    });
+    assert!(blank);
+}
+
+/// The rules of the mark that need one certain width to tell them apart.
+#[test]
+fn over_ssh_tab_bar_mark_keeps_the_steady_tabs_and_gives_up_the_session_name_for_them() {
+    let start = |input, layout, notch, columns| {
+        let tabs = tabs(1, layout, layout);
+        let mut pair = Pair::new("workstation", session(input), tabs, notch, 1);
+        pair.draw(SSH, columns).rows[0].replace('\u{e0b0}', "|")
+    };
+    // Only the bar without the session name keeps every tab here.
+    assert_eq!(
+        start(InputMode::Normal, None, Notch::None, 62),
+        " workstation SSH | editor || server || logs || +2 → || + |"
+    );
+    // The session name fits in Locked mode, whose swap layout has no keys, but not in Normal mode.
+    let locked = start(InputMode::Locked, Some("base"), Notch::None, 84);
+    assert!(locked.starts_with(" workstation SSH |"), "{locked}");
+    let locked = start(InputMode::Locked, Some("base"), Notch::Centered(1), 118);
+    assert!(locked.starts_with(" workstation SSH "), "{locked}");
+    assert!(!locked.contains(SESSION), "{locked}");
+}
+
 /// A breadcrumb is a click target, so the mark does not take its place. Neither does it cover a name
 /// that is narrower than the mark.
 #[test]
@@ -795,8 +907,11 @@ enum Passing {
 /// bar gets a session name with it, whose place it takes.
 fn check_passing(passing: Passing, notch: Notch, rows: usize, groups: bool) {
     let notch_rows = notch.cutout(0).map_or(0, |cutout| cutout.rows);
-    // Beside such a notch the names can go on one line for the scroll position, in a local bar too.
-    let names_can_move = notch_rows > 1 && !groups;
+    // Beside such a notch the names can go on one line for the scroll position, in a local bar too. In
+    // very rare frames a hint does more: `notch_tabs` then fails for the bar with the mark, and
+    // `split_row` drops both names, and the mark with them, until the hint ends. None of these bars
+    // has such a frame.
+    let names_can_move = passing == Passing::Scroll && notch_rows > 1 && !groups;
     for (mode, tabs) in [
         (session(InputMode::Normal), tabs(1, None, None)),
         (
@@ -841,12 +956,10 @@ fn check_passing(passing: Passing, notch: Notch, rows: usize, groups: bool) {
             for row in &during.rows {
                 assert!(row.chars().count() < columns.max(1), "{}", case());
             }
-            if passing == Passing::Hint || !names_can_move {
-                assert!(during.breadcrumb || !before.breadcrumb, "{}", case());
-            }
             if names_can_move {
                 continue;
             }
+            assert!(during.breadcrumb || !before.breadcrumb, "{}", case());
             if !before.marked() {
                 let with_name = || during.marked_for_session_of(&local[columns - 1]);
                 assert!(!during.marked() || with_name(), "{}", case());

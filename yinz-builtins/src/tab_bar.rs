@@ -39,7 +39,7 @@ const MIN_NAME_BUDGET: usize = 8;
 const MIN_TAB_WIDTH: usize = MIN_NAME_BUDGET + 2;
 /// The fewest columns the active name keeps, not counting its flags, until its tile is cut: a wide
 /// character and an ellipsis.
-const SHORTEST_NAME: usize = 3;
+pub(crate) const SHORTEST_NAME: usize = 3;
 const GROUP_NAME_CAP: usize = 40;
 const HINT_SECONDS: f64 = 5.0;
 /// Emphasis levels a text component accepts.
@@ -526,7 +526,9 @@ enum Mark {
     None,
     /// After the host name, on its line.
     AfterHost,
-    /// In the columns of the session name, wherever that is shown. A breadcrumb stays as it is.
+    /// In the columns of the session name, wherever that is shown, with as much of the name after it
+    /// as fits there. A name that would leave too little to read is left out. A breadcrumb stays as it
+    /// is.
     ForSession,
 }
 
@@ -1030,6 +1032,14 @@ impl TabBar {
             Mouse::LeftClick(row, column) => {
                 if let Some(target) = at(row, column) {
                     self.activate(target, host);
+                    // The palette that this opens takes the motion events, so none would end the
+                    // hover once the pointer leaves the name.
+                    if target == Target::HostName
+                        && self.hovered == Some(target)
+                        && self.hovered_by == viewer
+                    {
+                        self.hovered = None;
+                    }
                 }
             },
             Mouse::ScrollUp(_) => {
@@ -2250,7 +2260,9 @@ impl TabBar {
         let (top_cols, bottom_cols) = (top.cols, bottom.cols);
         let mut block = stack(top, bottom, height, self.background());
         let (above, below) = stacked_rows(height);
-        if heading.mark == Mark::ForSession && breadcrumb.is_none() {
+        // A label with a shortened name is already where the whole name was.
+        let named = bottom_cols.checked_sub(1).and_then(name_beside_mark);
+        if heading.mark == Mark::ForSession && breadcrumb.is_none() && named.is_none() {
             // Centered like the name it stands for.
             let line = &mut block.lines[below];
             *line = self.mark_for(
@@ -2311,6 +2323,24 @@ impl TabBar {
         line
     }
 
+    /// The mark and the start of this session name in the columns of the label with the whole name,
+    /// and measured like it, so that nothing else moves. This is nothing if too little of the name
+    /// would be left to read.
+    fn mark_with_name(&self, name: &str, label: &Line) -> Option<Line> {
+        let name = ellipsize(name, name_beside_mark(label.cols)?);
+        let mut line = self.mark();
+        line.add(self.session_name(&name));
+        line.add(self.padding(label.cols.checked_sub(line.cols)?));
+        line.len = label.len;
+        Some(line)
+    }
+
+    /// The label of a session name without a breadcrumb.
+    fn session_name(&self, name: &str) -> Line {
+        let color = self.mode.style.colors.text_unselected.base;
+        self.name(&format!("({name}) "), color, "1")
+    }
+
     /// The host's line alone in this many text rows. The first `cols` columns are the name's label. Its
     /// target and highlight take all the rows, because a native window can show it between two.
     fn host_block(&self, line: Line, cols: usize, height: usize) -> Block {
@@ -2355,7 +2385,7 @@ impl TabBar {
 
     /// The session name, after those of the sessions around it if it is nested and fullscreen. They
     /// have a target of their own. This is empty without a name to show. The mark can stand for a name
-    /// without a breadcrumb.
+    /// without a breadcrumb, or for the end of a long one.
     fn session_label(&self, heading: Heading) -> Vec<(Line, Option<Target>)> {
         let colors = &self.mode.style.colors.text_unselected;
         let Some(name) = self
@@ -2368,9 +2398,11 @@ impl TabBar {
         };
         let name = strip_control_characters(name.as_str());
         if self.mode.host_fullscreen != Some(true) || self.mode.session_ancestry.is_empty() {
-            let mut label = self.name(&format!("({name}) "), colors.base, "1");
+            let mut label = self.session_name(&name);
             if heading.mark == Mark::ForSession {
-                label = self.mark_for(&label, 0);
+                label = self
+                    .mark_with_name(&name, &label)
+                    .unwrap_or_else(|| self.mark_for(&label, 0));
             }
             return vec![(label, None)];
         }
@@ -2857,6 +2889,14 @@ fn fit(
 /// How many of `height` text rows go above this many lines that are centered in them.
 fn middle(lines: usize, height: usize) -> usize {
     height.saturating_sub(lines) / 2
+}
+
+/// The columns left for a session name beside the mark in the columns of its own label, if that is
+/// enough to read some of it.
+fn name_beside_mark(label_cols: usize) -> Option<usize> {
+    label_cols
+        .checked_sub(SSH_MARK.len() + "() ".len())
+        .filter(|&cols| cols >= SHORTEST_NAME)
 }
 
 /// The columns to leave for a text, so that it fits by both widths.

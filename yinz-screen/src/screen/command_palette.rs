@@ -251,22 +251,29 @@ impl Screen {
     }
 
     /// Open the palette at the session plugin's list, replacing whatever an open palette shows.
-    /// Returns whether a palette is open for the client.
-    pub(crate) fn open_sessions(&mut self, client_id: ClientId) -> bool {
+    /// The error says why no palette is open for the client.
+    pub(crate) fn open_sessions(&mut self, client_id: ClientId) -> Result<(), &'static str> {
         if self.permissions.permission_modal_open(client_id) {
-            return false;
+            return Err(
+                "Cannot open the session list: a plugin permission request is open. \
+                 Answer it first.",
+            );
         }
         self.cancel_theme_preview(client_id);
         if !self.palette.command_palette_is_open(client_id)
             && !self.create_command_palette(client_id)
         {
-            return false;
+            return Err(if self.has_no_client_to_act_for(client_id) {
+                "Cannot open the session list: no client is attached to this session."
+            } else {
+                "Cannot open the session list: the client has no active pane."
+            });
         }
         if let Some(state) = self.palette.command_palettes.get_mut(&client_id) {
             state.restart();
         }
         self.launch_sessions(client_id);
-        true
+        Ok(())
     }
 
     pub(crate) fn close_command_palette(&mut self, client_id: ClientId) -> bool {

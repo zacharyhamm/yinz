@@ -37,6 +37,12 @@ goes to the client log and the window carries on.
 With any host remembered, bare `yinz attach` on a terminal also opens a picker and queries the
 remembered hosts over SSH, instead of attaching directly to the only local session.
 
+To undo this, remove the host from `remote-hosts.json` in Yinz's cache directory. The file is a
+JSON list of strings, one for each host. Remove one entry, or the whole file to forget every host.
+The directory is usually `~/.cache/yinz` on Linux and
+`~/Library/Caches/org.Yinz-Contributors.Yinz` on macOS, and `yinz setup --check` prints it as
+`CACHE DIR`. Attaching to the host again adds it again.
+
 - **Authentication.** SSH runs without prompts (`BatchMode=yes`), so the host needs key or
   agent authentication. Accept a new host key once with `ssh HOST` in a terminal; a host-key
   failure says so.
@@ -487,16 +493,25 @@ connection keeps it.
 connects to a session on its own machine.
 
 When space is short, the session name goes first, then the mark, and only then is the host name
-shortened. The mark never hides a tab, a group, an overflow arrow or a button that the bar shows
-without it. It does take space from what is at the right end, such as the swap layout, the
-`Tooltip` button and the keys of a nested session. At a few widths the mark depends on the input
+shortened. The mark hides no tab, group, overflow arrow or button that the bar shows without it.
+The exception is the tab bar while it shows a hint or the scroll position: a tab can then fold into
+an arrow, or the new-tab button can go, until that ends. Folded tabs stay reachable through the
+arrow. The mark does take space from what is at the right end, such as the swap layout, the
+`Tooltip` hint and the keys of a nested session. At a few widths the mark depends on the input
 mode, because the mode's name and keys take a different number of columns.
 
 Where the mark after the host name would hide a tab, a group, an arrow, a button or the compact
 bar's mode name, it takes the columns of the session name instead, and nothing else in the bar
-moves. So over SSH a bar with a session name in parentheses always has the mark. The exception is
-the path of a nested session, such as `(parent ▸ child)`: it is never left out for the mark, so a
-bar with one can lack the mark.
+moves. A session name of seven columns or more is then shortened beside the mark, as in
+`SSH (fantastic-l…)`, and a shorter one is left out.
+
+So over SSH a bar with a session name in parentheses has the mark, with two exceptions:
+
+- The path of a nested session, such as `(parent ▸ child)`, is never left out for the mark, so a
+  bar with one can lack the mark.
+- In a very narrow compact bar the host name can be shortened, or have no room at all, while the
+  session name is still shown. A shortened host name has no mark, even with a session name beside
+  it.
 
 A client or a session from an older build shows no mark.
 

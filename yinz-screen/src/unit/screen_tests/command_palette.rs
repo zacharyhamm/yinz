@@ -10970,7 +10970,7 @@ impl SourceView {
     }
 
     fn open_sessions(&mut self) {
-        assert!(self.screen.open_sessions(CLIENT));
+        assert_eq!(self.screen.open_sessions(CLIENT), Ok(()));
     }
 
     /// The handle and scope of the action that just ran.
@@ -11336,7 +11336,7 @@ fn open_sessions_cancels_only_its_own_clients_theme_preview() {
         let preview = screen.core.style.colors;
         assert_ne!(preview, original);
 
-        assert!(screen.open_sessions(client));
+        assert_eq!(screen.open_sessions(client), Ok(()));
 
         assert_eq!(screen.palette.theme_preview.is_none(), cancelled);
         let colors = if cancelled { original } else { preview };
@@ -11527,7 +11527,10 @@ fn open_sessions_falls_back_to_the_root_when_its_provider_goes_away() {
 fn open_sessions_reports_a_client_it_cannot_open_for() {
     use yinz_types::data::{PermissionType, PluginPermission};
     let mut screen = screen();
-    assert!(!screen.open_sessions(ClientId::new(99)));
+    assert_eq!(
+        screen.open_sessions(ClientId::new(99)),
+        Err("Cannot open the session list: the client has no active pane.")
+    );
     assert!(screen.palette.command_palettes.is_empty());
     screen.open_permission_modal(
         PluginId::new(9),
@@ -11537,6 +11540,12 @@ fn open_sessions_reports_a_client_it_cannot_open_for() {
         ),
     );
     screen.assign_permission_modals();
-    assert!(!screen.open_sessions(CLIENT));
+    assert_eq!(
+        screen.open_sessions(CLIENT),
+        Err(
+            "Cannot open the session list: a plugin permission request is open. \
+             Answer it first."
+        )
+    );
     assert!(!screen.palette.command_palette_is_open(CLIENT));
 }

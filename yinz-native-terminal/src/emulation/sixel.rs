@@ -185,6 +185,11 @@ impl Sixels {
         self.chunks.is_empty() && self.pending.is_empty()
     }
 
+    #[cfg(test)]
+    pub fn cell_size(&self) -> CellSize {
+        self.cell
+    }
+
     pub fn chunks(&self) -> impl Iterator<Item = &Chunk> {
         self.chunks.values()
     }

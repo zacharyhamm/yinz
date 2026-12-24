@@ -375,7 +375,7 @@ fn a_failed_preparation_gives_its_reason_to_a_status_and_shows_no_notice() {
         exit_reason: ExitReason::Normal,
     });
     // Not the server's farewell: the session may still run.
-    let closed = "the destination closed before the switch";
+    let closed = "the session closed the connection before the window could use it";
     assert_failed(&mut source, "ended", closed);
     assert_eq!(status(&mut source, "ended"), Err(closed.into()));
     source.app.teardowns.join();
