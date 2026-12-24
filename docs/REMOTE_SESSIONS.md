@@ -471,6 +471,12 @@ without it. It does take space from what is at the right end, such as the swap l
 `Tooltip` button and the keys of a nested session. At a few widths the mark depends on the input
 mode, because the mode's name and keys take a different number of columns.
 
+Where the mark after the host name would hide a tab, a group, an arrow, a button or the compact
+bar's mode name, it takes the columns of the session name instead, and nothing else in the bar
+moves. So over SSH a bar with a session name in parentheses always has the mark. The exception is
+the path of a nested session, such as `(parent ▸ child)`: it is never left out for the mark, so a
+bar with one can lack the mark.
+
 A client or a session from an older build shows no mark.
 
 ## Local sessions from other builds

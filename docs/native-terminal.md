@@ -336,7 +336,9 @@ the left side is too narrow for it.
 When space is short, the session name goes first, then the `SSH` mark. The host
 name is shortened last, and a shortened host name has no mark. The mark never hides
 a tab, a group, an arrow or a button that the bar shows without it, but it can take
-the place of the swap layout.
+the place of the swap layout. Where it would hide one of those after the host name,
+it takes the place of the session name, which is under the host name if the band has
+several rows.
 
 First the swap layout and then the session name are left out if that makes every
 tab visible. If some tabs would be hidden either way, both stay. A hint never

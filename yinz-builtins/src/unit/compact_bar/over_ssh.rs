@@ -88,6 +88,23 @@ impl Shown {
         self.text.contains(MARK)
     }
 
+    /// The session name, which can be shortened in Locked mode. A breadcrumb is not one.
+    fn session(&self) -> Option<&str> {
+        let start = self.text.find('(')?;
+        let shown = &self.text[start..=start + self.text[start..].find(')')?];
+        let name = shown.trim_matches(['(', ')']).trim_end_matches('…');
+        "yinz".starts_with(name).then_some(shown)
+    }
+
+    /// Whether this is the other bar with the mark in the columns of its session name.
+    fn marked_for_session_of(&self, local: &Self) -> bool {
+        local.session().is_some_and(|session| {
+            let mark = format!("{MARK:0$}", cell_width(session));
+            self.text == local.text.replacen(session, &mark, 1)
+                && self.frame.regions == local.frame.regions
+        })
+    }
+
     fn hides_no_tile_of(&self, other: &Self, count: usize) -> bool {
         other.tiles.iter().all(|index| self.tiles.contains(index))
             && (!other.left_marker || self.left_marker || self.tiles.first() == Some(&0))
@@ -141,6 +158,7 @@ fn check(mode: &ModeInfo, tabs: &[TabInfo], hostname: &str, key: Option<&str>) {
         if !ssh.marked() {
             assert_eq!(ssh.frame.output, local.frame.output, "{}", case());
             assert_eq!(ssh.frame.regions, local.frame.regions, "{}", case());
+            assert_eq!(local.session(), None, "{}", case());
             whole_without_mark += usize::from(whole);
             continue;
         }
@@ -149,7 +167,13 @@ fn check(mode: &ModeInfo, tabs: &[TabInfo], hostname: &str, key: Option<&str>) {
         let mark = format!(" {host} {MARK} ");
         assert!(whole && ssh.text.starts_with(&mark), "{}", case());
         assert!(ssh.hides_no_tile_of(&local, tabs.len()), "{}", case());
-        assert!(ssh.text.contains(&label), "{}", case());
+        // The mark after the host name never costs the mode label. In the place of the session name it
+        // changes nothing else, so the label can be missing if it is without the mark.
+        assert!(
+            ssh.text.contains(&label) || ssh.marked_for_session_of(&local),
+            "{}",
+            case()
+        );
         assert_eq!(ssh.breadcrumb, local.breadcrumb, "{}", case());
         if let Some(breadcrumb) = &ssh.breadcrumb {
             assert_eq!(breadcrumb, "(parent ▸ ", "{}", case());
@@ -213,6 +237,27 @@ fn over_ssh_compact_bar_gives_up_the_session_name_before_the_mark() {
         assert!(instead, "{input:?}");
         let [_, ssh] = both(&mode, &tabs, "workstation", None, WIDEST);
         assert!(ssh.text.starts_with(" workstation SSH (yinz) "));
+    }
+}
+
+/// Where the mark after the host name would hide a tab or the mode label, it takes the columns of the
+/// session name, and nothing else moves.
+#[test]
+fn over_ssh_compact_bar_mark_takes_the_place_of_the_session_name() {
+    let mode = session(InputMode::Normal, false);
+    for names in [
+        &NAMES[..],
+        &["a", "b", "c", "d"],
+        &["a", "b", "c", "d", "e"],
+    ] {
+        let tabs = tabs(names, 1);
+        let mut found = 0;
+        for cols in 0..=WIDEST {
+            let [local, ssh] = both(&mode, &tabs, "workstation", None, cols);
+            assert!(ssh.marked() || local.session().is_none(), "{}", local.text);
+            found += usize::from(ssh.marked_for_session_of(&local));
+        }
+        assert!(found > 0, "{names:?}");
     }
 }
 
@@ -316,12 +361,16 @@ fn over_ssh_false_or_unknown_leaves_the_compact_bar_as_it_was() {
     }
 }
 
-/// The accepted exception: the mark is measured with the label of the current input mode.
+/// The accepted exception: the mark is measured with the label of the current input mode. A session
+/// name that is too long for the bar leaves it no other place.
 #[test]
 fn over_ssh_compact_mark_follows_the_mode_label() {
     let tabs = tabs(&NAMES, 1);
-    let [normal, search] =
-        [InputMode::Normal, InputMode::EnterSearch].map(|input| session(input, false));
+    let [normal, search] = [InputMode::Normal, InputMode::EnterSearch].map(|input| {
+        let mut mode = session(input, false);
+        mode.session_name = Some(SessionName::new("a-session-with-a-long-name"));
+        mode
+    });
     let mut bar = Bar::new(&[]);
     bar.send(&SSH, Event::TabUpdate(tabs.clone()));
     let mut found = false;

@@ -152,7 +152,7 @@ struct Row {
     hinted: bool,
     /// The width of the names in front of its tiles beside a cutout.
     names: usize,
-    /// Whether it shows the SSH mark, which only a whole host name has.
+    /// Whether it shows the SSH mark after the host name, which must be whole for that.
     marked: bool,
     /// The tabs or groups it shows with a tile of their own, out of `count`.
     visible: Visible,
@@ -501,17 +501,31 @@ struct Ends {
 /// What stands beside the host name if there is room.
 #[derive(Clone, Copy)]
 struct Heading {
-    /// The SSH mark.
-    mark: bool,
+    mark: Mark,
     /// The session name, with the breadcrumb of a nested session.
     session: bool,
 }
 
 impl Heading {
     const LOCAL: Self = Self {
-        mark: false,
+        mark: Mark::None,
         session: true,
     };
+    /// Takes exactly the room that `LOCAL` does.
+    const MARK_FOR_SESSION: Self = Self {
+        mark: Mark::ForSession,
+        session: true,
+    };
+}
+
+/// Where the SSH mark is.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mark {
+    None,
+    /// After the host name, on its line.
+    AfterHost,
+    /// In the columns of the session name, wherever that is shown. A breadcrumb stays as it is.
+    ForSession,
 }
 
 /// What a right end of its own shows.
@@ -1138,7 +1152,7 @@ impl TabBar {
             Some(vec![self.tab_row(viewer, 0, height, cols, gap, ends)?])
         };
         // A swap layout without keys can give way even though it has only one line.
-        let names = height > 1 && heading.session && !self.session_label().is_empty();
+        let names = height > 1 && heading.session && !self.session_label(heading).is_empty();
         let swap = height > 1 && self.widest_swap_layout_name().is_some();
         let stacked = [(true, true), (true, false), (false, true), (false, false)]
             .into_iter()
@@ -1451,7 +1465,7 @@ impl TabBar {
         let mut row = Row::new(strip);
         if let Some(names) = strip.ends.left.shared() {
             row.push(names.clone(), None);
-            row.marked = strip.ends.heading.mark;
+            row.marked = strip.ends.heading.mark == Mark::AfterHost;
         } else if strip.ends.left.own() {
             if self.host_line(strip.ends.heading).room() + MIN_TAB_WIDTH > gap.start {
                 return None;
@@ -1682,7 +1696,7 @@ impl TabBar {
         let (mut row, spaces) = if let Some(names) = shared_left {
             let mut row = Row::new(strip);
             row.push(names.clone(), None);
-            row.marked = strip.ends.heading.mark;
+            row.marked = strip.ends.heading.mark == Mark::AfterHost;
             (row, whole.reserve(false, names.room())?)
         } else {
             beside_own_names()
@@ -2176,7 +2190,7 @@ impl TabBar {
             }
             return;
         }
-        row.marked = heading.mark;
+        row.marked = heading.mark == Mark::AfterHost;
         if !heading.session {
             row.add(host);
             return;
@@ -2190,7 +2204,7 @@ impl TabBar {
             return;
         }
         row.add(host);
-        let session = self.session_label();
+        let session = self.session_label(heading);
         let width: usize = session.iter().map(|(line, _)| line.room()).sum();
         if width <= room.saturating_sub(row.room()) {
             for (line, target) in session {
@@ -2202,7 +2216,7 @@ impl TabBar {
     /// The host name above the session name, in the middle of this many text rows. There are none
     /// without a session name to show.
     fn names(&self, height: usize, heading: Heading) -> Option<Block> {
-        let session = self.session_label();
+        let session = self.session_label(heading);
         if session.is_empty() || !heading.session {
             return None;
         }
@@ -2219,6 +2233,14 @@ impl TabBar {
         let mut block = stack(top, bottom, height, self.background());
         let before = (block.cols() - cols) / 2;
         let below = stacked_rows(height).1;
+        if heading.mark == Mark::ForSession && link.is_none() {
+            // Centered like the name it stands for.
+            let line = &mut block.lines[below];
+            *line = self.mark_for(
+                line,
+                line.cols.saturating_sub(SSH_MARK.trim_end().len()) / 2,
+            );
+        }
         block.link = link.map(|(Range { start, end }, target)| Link {
             row: below,
             columns: before + start..before + end,
@@ -2238,10 +2260,27 @@ impl TabBar {
     /// The whole host name and, with one, the mark after it.
     fn host_line(&self, heading: Heading) -> Line {
         let mut line = self.host_label(self.host_name());
-        if heading.mark {
-            let color = self.mode.style.colors.text_unselected.base;
-            line.add(self.name(SSH_MARK, color, ""));
+        if heading.mark == Mark::AfterHost {
+            line.add(self.mark());
         }
+        line
+    }
+
+    fn mark(&self) -> Line {
+        let color = self.mode.style.colors.text_unselected.base;
+        self.name(SSH_MARK, color, "")
+    }
+
+    /// The mark after this many blank columns, measured like the line with the session name that it
+    /// replaces, so that nothing else moves. A line that is too short for it stays.
+    fn mark_for(&self, session: &Line, before: usize) -> Line {
+        let mut line = self.padding(before);
+        line.add(self.mark());
+        let Some(after) = session.cols.checked_sub(line.cols) else {
+            return session.clone();
+        };
+        line.add(self.padding(after));
+        line.len = session.len;
         line
     }
 
@@ -2251,8 +2290,9 @@ impl TabBar {
     }
 
     /// The session name, after those of the sessions around it if it is nested and fullscreen. They
-    /// have a target of their own. This is empty without a name to show.
-    fn session_label(&self) -> Vec<(Line, Option<Target>)> {
+    /// have a target of their own. This is empty without a name to show. The mark can stand for a name
+    /// without a breadcrumb.
+    fn session_label(&self, heading: Heading) -> Vec<(Line, Option<Target>)> {
         let colors = &self.mode.style.colors.text_unselected;
         let Some(name) = self
             .mode
@@ -2264,7 +2304,11 @@ impl TabBar {
         };
         let name = strip_control_characters(name.as_str());
         if self.mode.host_fullscreen != Some(true) || self.mode.session_ancestry.is_empty() {
-            return vec![(self.name(&format!("({name}) "), colors.base, "1"), None)];
+            let mut label = self.name(&format!("({name}) "), colors.base, "1");
+            if heading.mark == Mark::ForSession {
+                label = self.mark_for(&label, 0);
+            }
+            return vec![(label, None)];
         }
         let ancestors = self
             .mode
@@ -2660,7 +2704,9 @@ impl TabBar {
 
 /// What stands beside the host name for a client over SSH, given how the bar is laid out with it.
 /// The session name gives way before the mark. The mark gives way if it would cost anything that
-/// the bar shows without it, except the status at the right end and the session name.
+/// the bar shows without it, except the status at the right end and the session name. It then takes
+/// the columns of the session name if the bar without it shows that, so that the bar never looks like
+/// a local client's while it has room for a session name.
 ///
 /// This must hold for the steady layout, so that a hint or the scroll position does not decide it,
 /// and for the one in the current input mode, whose keys can take fewer columns and so leave room
@@ -2672,7 +2718,7 @@ fn marked_heading(layout: impl Fn(Heading, Status) -> Vec<Row>) -> Heading {
     [true, false]
         .into_iter()
         .map(|session| Heading {
-            mark: true,
+            mark: Mark::AfterHost,
             session,
         })
         .find(|heading| {
@@ -2684,7 +2730,7 @@ fn marked_heading(layout: impl Fn(Heading, Status) -> Vec<Row>) -> Heading {
                     && (breadcrumb(&rows) || !breadcrumb(local))
             })
         })
-        .unwrap_or(Heading::LOCAL)
+        .unwrap_or(Heading::MARK_FOR_SESSION)
 }
 
 fn send(host: &mut Host<'_>, command: PluginCommand) {

@@ -8,6 +8,8 @@ use super::*;
 const LOCAL: Actor = CLIENT;
 const SSH: Actor = OTHER;
 const MARK: &str = "SSH";
+/// The session name as the bar shows it, except in a breadcrumb.
+const SESSION: &str = "(yinz)";
 const NAMES: [&str; 5] = ["editor", "server", "logs", "tests", "notes"];
 const NOTCH_WIDTH: usize = 18;
 
@@ -84,6 +86,7 @@ impl Strip {
 struct Shown {
     raw: String,
     rows: Vec<String>,
+    regions: Vec<Region>,
     tabs: Strip,
     groups: Strip,
     buttons: Vec<Target>,
@@ -97,6 +100,28 @@ impl Shown {
 
     fn marked(&self) -> bool {
         self.has(MARK)
+    }
+
+    /// Whether this is the other bar with the mark in the columns of its session name.
+    fn marked_for_session_of(&self, local: &Self) -> bool {
+        let blank = |row: &String, shown| row.replace(shown, &" ".repeat(width(shown)));
+        local.has(SESSION)
+            && self.marked()
+            && self.regions == local.regions
+            && self.rows.len() == local.rows.len()
+            && self.rows.iter().zip(&local.rows).all(|(row, local)| {
+                let session = local.find(SESSION).map(|start| width(&local[..start]));
+                let mark = row.find(MARK).map(|start| width(&row[..start]));
+                let inside = match (session, mark) {
+                    (Some(session), Some(mark)) => {
+                        // The name has a blank on both sides over several rows.
+                        (session.saturating_sub(1)..=session + SESSION.len() - MARK.len() + 1)
+                            .contains(&mark)
+                    },
+                    (session, mark) => session.is_none() && mark.is_none(),
+                };
+                inside && blank(row, MARK) == blank(local, SESSION)
+            })
     }
 }
 
@@ -166,6 +191,7 @@ impl Pair {
             buttons: vec![],
             breadcrumb: false,
             rows: drawn.iter().map(|row| text(row)).collect(),
+            regions: regions.clone(),
             raw,
         };
         for region in regions {
@@ -210,7 +236,9 @@ impl Pair {
         )
     }
 
-    /// Checks both viewers' bars at every width, and that the mark and its absence both occur.
+    /// Checks both viewers' bars at every width, and that the mark occurs, as does a whole host name
+    /// without it. Over several rows without groups the session name is under the host name, and the
+    /// mark has room wherever that line is shown.
     fn check(&mut self) {
         let (mut marked, mut whole_without_mark) = (0, 0);
         for columns in 1..=WIDEST {
@@ -230,15 +258,19 @@ impl Pair {
             assert!(!local.marked(), "{}", case());
             let whole = local.has(&format!(" {} ", self.hostname));
             if !ssh.marked() {
-                // Without the mark there is nothing to tell the bars apart.
+                // Without the mark there is nothing to tell the bars apart, so there is no room for a
+                // session name either.
                 assert_eq!(ssh.raw, local.raw, "{}", case());
+                assert!(!local.has(SESSION), "{}", case());
                 whole_without_mark += usize::from(whole);
                 continue;
             }
             marked += 1;
-            // Only a whole host name has the mark, and only once.
+            // Only a whole host name has the mark, and only once. It is after the host name, or else in
+            // the place of the session name, which can be under the host name.
             let mark = format!(" {} {MARK} ", self.hostname);
-            assert!(whole && ssh.has(&mark), "{}", case());
+            let for_session = ssh.marked_for_session_of(&local);
+            assert!(whole && (ssh.has(&mark) || for_session), "{}", case());
             assert_eq!(ssh.rows.concat().matches(MARK).count(), 1, "{}", case());
             assert!(ssh.tabs.hides_no_tile_of(&local.tabs), "{}", case());
             assert!(ssh.groups.hides_no_tile_of(&local.groups), "{}", case());
@@ -248,8 +280,9 @@ impl Pair {
             assert!(ssh.breadcrumb || !local.breadcrumb, "{}", case());
         }
         assert!(marked > 0, "never marked: {}", self.describe(WIDEST));
+        let several_rows = self.notch.cutout(0).is_some_and(|cutout| cutout.rows > 1);
         assert!(
-            whole_without_mark > 0,
+            whole_without_mark > 0 || several_rows,
             "always marked: {}",
             self.describe(WIDEST)
         );
@@ -532,8 +565,9 @@ fn over_ssh_tab_bar_gives_up_the_session_name_then_the_mark_then_part_of_the_hos
     for columns in 1..=WIDEST {
         let local = pair.draw(LOCAL, columns);
         let ssh = pair.draw(SSH, columns);
-        // The local bar has the session name, and the mark takes its place.
-        without_session += usize::from(local.has("(yinz)") && ssh.marked() && !ssh.has("(yinz)"));
+        // The local bar has the session name, and the other one has the mark without it.
+        without_session += usize::from(local.has(SESSION) && ssh.marked() && !ssh.has(SESSION));
+        assert!(ssh.marked() || !ssh.has(SESSION), "{ssh:?}");
         without_mark += usize::from(ssh.has(" workstation ") && !ssh.marked());
         if ssh.has("wor") && ssh.has("…") && !ssh.has(" workstation ") {
             shortened += 1;
@@ -546,6 +580,89 @@ fn over_ssh_tab_bar_gives_up_the_session_name_then_the_mark_then_part_of_the_hos
         wide.rows[0].starts_with(" workstation SSH (yinz) "),
         "{wide:?}"
     );
+}
+
+/// Where a bar with the mark after the host name would show other tabs or lose a button, the mark takes
+/// the columns of the session name, and nothing else moves.
+#[test]
+fn over_ssh_tab_bar_mark_takes_the_place_of_the_session_name() {
+    let mut pair = Pair::new(
+        "workstation",
+        session(InputMode::Normal),
+        tabs(1, None, None),
+        Notch::None,
+        1,
+    );
+    let (local, ssh) = (pair.draw(LOCAL, 64), pair.draw(SSH, 64));
+    let plain = |shown: &Shown| shown.rows[0].replace('\u{e0b0}', "|");
+    assert_eq!(
+        plain(&local),
+        " workstation (yinz) | editor || server || logs || +2 → || + |"
+    );
+    assert_eq!(
+        plain(&ssh),
+        " workstation SSH    | editor || server || logs || +2 → || + |"
+    );
+    assert!(ssh.marked_for_session_of(&local));
+
+    // Over two rows the mark is centered under the host name, as the session name is.
+    for (mode, tabs) in layouts() {
+        let mut pair = Pair::new("workstation", mode, tabs, Notch::Centered(2), 2);
+        let found = (1..=WIDEST).any(|columns| {
+            let (local, ssh) = (pair.draw(LOCAL, columns), pair.draw(SSH, columns));
+            let under = ssh
+                .rows
+                .last()
+                .is_some_and(|row| row.starts_with("     SSH     "));
+            under && ssh.rows[0].starts_with(" workstation ") && ssh.marked_for_session_of(&local)
+        });
+        assert!(found, "{}", pair.describe(WIDEST));
+    }
+}
+
+#[test]
+fn over_ssh_tab_bar_never_shows_a_session_name_without_the_mark() {
+    for hostname in ["mbp", "build-01.example.org"] {
+        for count in 1..=8 {
+            for active in BTreeSet::from([0, count / 2, count - 1]) {
+                let tabs: Vec<_> = (0..count)
+                    .map(|index| {
+                        let name = NAMES[index % NAMES.len()];
+                        let mut tab = tab(index, name, index == active);
+                        tab.active_swap_layout_name = Some("base".into());
+                        tab
+                    })
+                    .collect();
+                let mode = session(InputMode::Normal);
+                let mut pair = Pair::new(hostname, mode, tabs, Notch::None, 1);
+                for columns in (30..=130).step_by(3) {
+                    let (local, ssh) = (pair.draw(LOCAL, columns), pair.draw(SSH, columns));
+                    let case = || format!("{}\n{local:?}\n{ssh:?}", pair.describe(columns));
+                    assert!(ssh.marked() || !local.has(SESSION), "{}", case());
+                    assert!(ssh.tabs.hides_no_tile_of(&local.tabs), "{}", case());
+                }
+            }
+        }
+    }
+}
+
+/// A breadcrumb is a click target, so the mark does not take its place. Neither does it cover a name
+/// that is narrower than the mark.
+#[test]
+fn over_ssh_tab_bar_mark_leaves_a_breadcrumb_and_a_short_label() {
+    let mut empty = session(InputMode::Normal);
+    empty.session_name = Some(SessionName::from(""));
+    for (mode, name) in [
+        (nested(session(InputMode::Normal)), "(parent ▸ child)"),
+        (empty, "()"),
+    ] {
+        let mut pair = Pair::new("workstation", mode, tabs(1, None, None), Notch::None, 1);
+        let kept = (1..=WIDEST).any(|columns| {
+            let (local, ssh) = (pair.draw(LOCAL, columns), pair.draw(SSH, columns));
+            local.has(name) && ssh.raw == local.raw
+        });
+        assert!(kept, "{name}");
+    }
 }
 
 #[test]
@@ -599,7 +716,8 @@ enum Passing {
     Scroll,
 }
 
-/// Checks that the mark does not depend on a hint or a scroll position.
+/// Checks that the mark stays with a hint or a scroll position. It comes with one only where a local
+/// bar gets a session name with it, whose place it takes.
 fn check_passing(passing: Passing, notch: Notch, rows: usize, groups: bool) {
     let notch_rows = notch.cutout(0).map_or(0, |cutout| cutout.rows);
     // Beside such a notch the names can go on one line for the scroll position, in a local bar too.
@@ -617,19 +735,20 @@ fn check_passing(passing: Passing, notch: Notch, rows: usize, groups: bool) {
     ] {
         let tabs = if groups { in_groups(tabs) } else { tabs };
         let mut pair = Pair::new("workstation", mode, tabs, notch, rows);
-        let draw_all = |pair: &mut Pair| -> Vec<_> {
+        let draw_all = |pair: &mut Pair, viewer: Actor| -> Vec<_> {
             (1..=WIDEST)
-                .map(|columns| pair.draw(SSH, columns))
+                .map(|columns| pair.draw(viewer.clone(), columns))
                 .collect()
         };
-        let before = draw_all(&mut pair);
+        let before = draw_all(&mut pair, SSH);
         match passing {
             Passing::Hint => pair.bar.hint(24, "a hint of 24 columns now"),
             Passing::Scroll => {
                 assert!(pair.send(SSH, Event::ActivePaneScroll(Some((12, 3456)))));
             },
         }
-        let during = draw_all(&mut pair);
+        let during = draw_all(&mut pair, SSH);
+        let local = draw_all(&mut pair, LOCAL);
         let shown = match passing {
             Passing::Hint => "a hint of 24",
             Passing::Scroll => "[ SCROLL 12/3456 ]",
@@ -653,10 +772,12 @@ fn check_passing(passing: Passing, notch: Notch, rows: usize, groups: bool) {
             if names_can_move {
                 continue;
             }
-            assert_eq!(during.marked(), before.marked(), "{}", case());
             if !before.marked() {
+                let with_name = || during.marked_for_session_of(&local[columns - 1]);
+                assert!(!during.marked() || with_name(), "{}", case());
                 continue;
             }
+            assert!(during.marked(), "{}", case());
             for (before, during) in [
                 (&before.tabs, &during.tabs),
                 (&before.groups, &during.groups),
@@ -671,7 +792,7 @@ fn check_passing(passing: Passing, notch: Notch, rows: usize, groups: bool) {
             Passing::Hint => assert!(pair.bar.timer()),
             Passing::Scroll => assert!(pair.send(SSH, Event::ActivePaneScroll(None))),
         }
-        for (before, after) in before.iter().zip(draw_all(&mut pair)) {
+        for (before, after) in before.iter().zip(draw_all(&mut pair, SSH)) {
             assert_eq!(after.raw, before.raw);
         }
     }

@@ -225,12 +225,22 @@ fn breadcrumb(mode: &ModeInfo, cols: usize) -> Option<(Run, Run)> {
     Some((ancestor, child))
 }
 
-/// The host name, breadcrumb or session name and mode label. With `mark`, this is nothing unless the
-/// SSH mark fits beside the host name together with the breadcrumb and the mode label.
+/// Where the SSH mark is.
+#[derive(Clone, Copy)]
+enum Mark<'a> {
+    None,
+    /// After the host name, if the tabs keep the tiles they have in this layout.
+    AfterHost(&'a TabLayout),
+    /// In the columns of the session name, if that is shown. A breadcrumb stays as it is.
+    ForSession,
+}
+
+/// The host name, breadcrumb or session name and mode label. This is nothing if the SSH mark should
+/// be after the host name and does not fit there together with the breadcrumb and the mode label.
 fn prefix(
     mode: &ModeInfo,
     hostname: &str,
-    mark: bool,
+    mark: Mark,
     breadcrumb: Option<(Run, Run)>,
     mut locked_session_budget: Option<usize>,
     mut fits: impl FnMut(usize) -> bool,
@@ -243,13 +253,12 @@ fn prefix(
     let mut run = paint(hostname, Some(palette.base), palette.background, &attrs);
     // The session name may not take the label's room from the mark.
     let mut beside_session = 0;
-    if mark {
-        let mark = paint(
-            SSH_MARK,
-            Some(palette.base),
-            palette.background,
-            if dim { &[3] } else { &[] },
-        );
+    let paint_mark = |text: &str| {
+        let attrs: &[u8] = if dim { &[3] } else { &[] };
+        paint(text, Some(palette.base), palette.background, attrs)
+    };
+    if let Mark::AfterHost(_) = mark {
+        let mark = paint_mark(SSH_MARK);
         if let Some(budget) = &mut locked_session_budget {
             *budget = budget.checked_sub(mark.width)?;
         } else {
@@ -279,12 +288,15 @@ fn prefix(
             None => fits(run.width + cell_width(&name) + 2 + beside_session).then_some(name),
         };
         if let Some(name) = name {
-            run.append(paint(
-                &format!("({name})"),
-                Some(palette.base),
-                palette.background,
-                &attrs,
-            ));
+            let name = format!("({name})");
+            let (short_mark, cols) = (SSH_MARK.trim_end(), cell_width(&name));
+            run.append(match mark {
+                // As wide as the name, so that nothing else moves.
+                Mark::ForSession if cols >= cell_width(short_mark) => {
+                    paint_mark(&format!("{short_mark:cols$}"))
+                },
+                _ => paint(&name, Some(palette.base), palette.background, &attrs),
+            });
         }
     }
     if locked_session_budget.is_some() || fits(run.width + cell_width(&label)) {
@@ -604,8 +616,9 @@ pub fn render_bar(
     )
 }
 
-/// The same for a client that reached the session over SSH, with the mark if that hides nothing of
-/// the bar but the session name and the hints at the right.
+/// The same for a client that reached the session over SSH. The mark is after the host name if that
+/// hides nothing of the bar but the session name and the hints at the right. If not, it takes the
+/// columns of the session name, if the bar shows that.
 fn bar_frame(
     mode: &ModeInfo,
     tabs: &[TabInfo],
@@ -736,14 +749,15 @@ fn bar_frame(
     // A wide grapheme can leave part of the hostname budget unused.
     let host_slack = host_budget - cell_width(&hostname);
     let locked_session_budget = locked.then_some(available - host_budget - tabs_layout.width);
-    // Lays out the names and then the tabs in the room that is left. With the mark, the tabs must keep
-    // the tiles of the finished bar without it, whose session name can hide tabs already.
-    let finish = |mut tabs_layout: TabLayout, unmarked: Option<&TabLayout>| {
+    // Lays out the names and then the tabs in the room that is left. With the mark after the host name,
+    // the tabs must keep the tiles of the finished bar without it there, whose session name can hide
+    // tabs already.
+    let finish = |mut tabs_layout: TabLayout, mark: Mark| {
         let mut regions = Vec::new();
         let row = prefix(
             mode,
             &hostname,
-            unmarked.is_some(),
+            mark,
             breadcrumb.clone(),
             locked_session_budget,
             |width| {
@@ -754,9 +768,9 @@ fn bar_frame(
                     return false;
                 };
                 let next = natural_layout(available);
-                let fits = match unmarked {
-                    Some(unmarked) => next.keeps_tiles(unmarked),
-                    None => next.keeps_targets(&tabs_layout),
+                let fits = match mark {
+                    Mark::AfterHost(unmarked) => next.keeps_tiles(unmarked),
+                    Mark::None | Mark::ForSession => next.keeps_targets(&tabs_layout),
                 };
                 if fits {
                     tabs_layout = next;
@@ -768,10 +782,14 @@ fn bar_frame(
         Some((row, regions, tabs_layout))
     };
     let marked = (over_ssh && host_budget == host_width).then(|| tabs_layout.clone());
-    let Some(mut finished) = finish(tabs_layout, None) else {
+    let mark = match marked {
+        Some(_) => Mark::ForSession,
+        None => Mark::None,
+    };
+    let Some(mut finished) = finish(tabs_layout, mark) else {
         return BarFrame::default();
     };
-    if let Some(marked) = marked.and_then(|layout| finish(layout, Some(&finished.2))) {
+    if let Some(marked) = marked.and_then(|layout| finish(layout, Mark::AfterHost(&finished.2))) {
         finished = marked;
     }
     let (
