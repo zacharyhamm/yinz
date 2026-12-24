@@ -743,6 +743,85 @@ fn primary_and_missing_repositories_never_offer_deletion() {
     }
 }
 
+/// A listing whose secondary worktree `/repo/topic` is on `branch`, with a feature branch in
+/// the primary checkout.
+fn beside_a_feature(branch: &str) -> String {
+    let secondary = format!("branch refs/heads/{branch}");
+    listing_of(MOVED, &secondary).replacen("refs/heads/main", "refs/heads/feature", 1)
+}
+
+#[test]
+fn the_base_branch_worktree_never_offers_deletion() {
+    for (configured, branch) in [
+        (None, "main"),
+        (Some("main"), "main"),
+        (Some("trunk"), "trunk"),
+    ] {
+        let mut view = View::load(
+            local("local"),
+            vec![
+                subscribe(),
+                project("/repo/topic", configured, None),
+                root("/repo/topic"),
+            ],
+        );
+        view.succeed("/repo/topic\n", false, vec![list("/repo/topic")]);
+        view.succeed(&beside_a_feature(branch), true, vec![]);
+        assert!(!view.text().contains(OFFER), "{configured:?}");
+        view.key("Delete", vec![]);
+        view.assert_preserved();
+    }
+}
+
+#[test]
+fn a_worktree_that_became_the_base_after_opening_is_refused() {
+    let refusal = |view: &mut View, base: &str| {
+        // Its commits cannot be checked against the branch that holds them, so Git never runs.
+        view.key("Delete", vec![project("/repo/topic", Some(base), None)]);
+        view.assert_shows(&format!(
+            "Deletion failed: Error: This worktree has the base branch {base} checked out; \
+             worktree and branch preserved."
+        ));
+        view.assert_preserved();
+    };
+    // The project names another base.
+    let listed = beside_a_feature("trunk");
+    let mut view = View::open("local", &listed);
+    view.confirm(&listed);
+    refusal(&mut view, "trunk");
+
+    // The worktree switched branches.
+    let listed = beside_a_feature("main");
+    let mut view = View::open("local", &beside_a_feature("topic"));
+    view.confirm(&listed);
+    refusal(&mut view, "main");
+
+    // The base was unknown when the view opened.
+    let broken = project("/repo/topic", None, Some("malformed config"));
+    let mut view = View::load(
+        local("local"),
+        vec![subscribe(), broken, root("/repo/topic")],
+    );
+    view.succeed("/repo/topic\n", false, vec![list("/repo/topic")]);
+    view.succeed(&listed, true, vec![]);
+    view.assert_shows(OFFER);
+    view.confirm(&listed);
+    refusal(&mut view, "main");
+}
+
+#[test]
+fn a_topic_beside_a_feature_checkout_is_still_deleted() {
+    let listed = beside_a_feature("topic");
+    let mut view = View::open("local", &listed);
+    view.confirm(&listed);
+    view.start_fetch("main");
+    view.fail_fetch_and_verify(&listed, MOVED);
+    view.succeed("", false, vec![remove()]);
+    view.succeed("", false, vec![delete_branch("topic", MOVED)]);
+    view.succeed("", false, vec![close_pane(), close_self()]);
+    view.assert_closed();
+}
+
 #[test]
 fn project_errors_stay_visible_while_git_is_inspected() {
     let broken = || project("/repo/topic", Some("main"), Some("malformed config"));

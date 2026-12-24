@@ -1,7 +1,8 @@
 //! The view over an exited agent's pane: restart it, close it, or remove its worktree.
 //!
 //! Deletes only a checkout that the user confirmed in full and that is still the same, clean
-//! and merged when the second Delete is pressed.
+//! and merged when the second Delete is pressed. A checkout of the base branch is never
+//! deleted, since that branch cannot prove that its own commits are merged.
 
 use std::{
     collections::BTreeMap,
@@ -41,6 +42,13 @@ struct Worktree {
 struct Checkout {
     worktree: Worktree,
     primary: String,
+}
+
+impl Checkout {
+    /// Whether the worktree is on the `base` branch.
+    fn holds(&self, base: Option<&str>) -> bool {
+        base.is_some() && self.worktree.branch.as_deref() == base
+    }
 }
 
 /// One confirmed deletion, checked against the checkout that the user saw.
@@ -84,6 +92,8 @@ pub struct AgentExit {
     clock: Box<dyn Fn() -> Instant>,
     directory: Option<String>,
     pane: Option<TerminalId>,
+    /// The project's base branch when the view opened, unless its configuration was unreadable.
+    base: Option<String>,
     checkout: Option<Checkout>,
     worktree_removed: bool,
     status: String,
@@ -111,6 +121,7 @@ impl AgentExit {
             clock: Box::new(clock),
             directory: None,
             pane: None,
+            base: None,
             checkout: None,
             worktree_removed: false,
             status: EXITED.into(),
@@ -216,7 +227,8 @@ impl AgentExit {
                 self.list_worktrees(&path, step, host);
             },
             (Step::InspectList { path }, Ok(output)) => {
-                self.checkout = secondary(worktrees(&output), &path);
+                self.checkout = secondary(worktrees(&output), &path)
+                    .filter(|checkout| !checkout.holds(self.base.as_deref()));
                 host.request_render();
             },
             (Step::InspectRoot | Step::InspectList { .. }, Err(message)) => {
@@ -332,6 +344,17 @@ impl AgentExit {
                 return;
             },
         };
+        // The configuration or the checkout may have changed since the view opened.
+        if original.holds(Some(&base)) {
+            self.refuse(
+                &format!(
+                    "This worktree has the base branch {base} checked out; worktree and branch \
+                     preserved."
+                ),
+                host,
+            );
+            return;
+        }
         let primary = original.primary.clone();
         let refspec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
         let step = Step::Fetch(Deletion {
@@ -603,7 +626,7 @@ impl Plugin for AgentExit {
         };
         match read_project(&directory, host) {
             Ok((_, Some(error))) => self.status = error,
-            Ok((_, None)) => {},
+            Ok((branch, None)) => self.base = Some(base_branch(branch)),
             Err(message) => self.status = message,
         }
         if matches!(target, Some("local" | "bubblewrap")) {
@@ -686,8 +709,12 @@ fn read_project(
 fn default_branch(directory: &str, host: &mut Host<'_>) -> Result<String, String> {
     match read_project(directory, host)? {
         (_, Some(error)) => Err(format!("Error: {error}")),
-        (branch, None) => Ok(branch.unwrap_or_else(|| "main".into())),
+        (branch, None) => Ok(base_branch(branch)),
     }
+}
+
+fn base_branch(configured: Option<String>) -> String {
+    configured.unwrap_or_else(|| "main".into())
 }
 
 /// Parse `git worktree list --porcelain -z`. Entries without a HEAD are left out.
