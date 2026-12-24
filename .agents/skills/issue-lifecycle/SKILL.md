@@ -315,6 +315,19 @@ requires separate `ready` authorization. Otherwise the gate is full merge CI,
 with any explicit waiver recorded in `skipCiRequest`. The shared repository lock
 covers rebase, checks and fast-forward.
 
+Run expensive worker builds, tests, lint and benchmarks in the issue worktree
+with `<control>/scripts/issue-lifecycle-resource -- <command> [args...]` from the
+canonical control checkout, even for older worktrees. Record only the underlying
+argv in checks. Leave inspection, Git and evidence submission unwrapped.
+Verification schedules each check automatically. Merge CI drains two of three
+development slots, waiting at most 30 minutes, and keeps them through the gate. Linux applies aggregate
+weights of 1000 for merge and 250 for development where delegated. Admission
+works without systemd. For delays or missing weights, inspect
+`lifecycle-resources` in stderr or the check and merge logs. See
+[resource scheduling](../../../docs/ISSUE_LIFECYCLE.md#resource-scheduling)
+for lock diagnostics and the `YINZ_LIFECYCLE_RESOURCES=off` escape hatch,
+which leaves all required checks in place.
+
 Legacy scoped bootstrap landings use the controller-only [procedure](../../../docs/ISSUE_LIFECYCLE.md#legacy-scoped-merge-bootstrap), including the literal scoped waiver, separate merge sign-off, pinned foreground dispatch, and manual inspection of the rebased candidate. Retain the guarded worktree and its evidence for controller inspection.
 
 ## Blocker routing

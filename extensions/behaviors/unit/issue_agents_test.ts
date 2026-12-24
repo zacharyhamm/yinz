@@ -723,6 +723,8 @@ function harness(
       }
       if (request.action !== "check") return Promise.resolve(controls.receipt);
       controls.checkCalls.push({ request, log, spec });
+      // The real helper always streams the check's output to its log.
+      if (log) files.set(log, new TextEncoder().encode("fixture check log"));
       return Promise.resolve(controls.checkOutcome(request));
     },
     reopenAgenda: () => {
@@ -3516,6 +3518,13 @@ Deno.test("driver runs every plan check at the reviewed commit and presents a ch
   equal(verification.status, "passed");
   equal(verification.commit, head);
   equal(verification.planVersion, 1);
+  for (const call of h.calls) {
+    const prompt = String(call.arguments?.prompt);
+    assert(
+      prompt.includes("'/repo/control/scripts/issue-lifecycle-resource' --"),
+    );
+    assert(prompt.includes("Record only the underlying command"));
+  }
   equal(
     h.controls.checkCalls.map(({ request, log, spec }) => ({
       request,
@@ -7110,6 +7119,7 @@ Deno.test("every provider completes lifecycle work through the same typed Swamp 
     } else {
       equal(files.files.helper, undefined);
     }
+    assert(task.prompt.includes("If your sandbox keeps the wrapper from"));
     equal(task.evidence?.payload.role, "triage");
     equal(task.status, "completed");
     await h.methods.resume_agent.execute({}, h.context);
@@ -7553,6 +7563,13 @@ Deno.test("review repair loop repairs selected findings directly and re-reviews 
     "review_code",
     "review_ux",
   ]);
+  for (const call of h.calls.slice(-3)) {
+    assert(
+      String(call.arguments?.prompt).includes(
+        "'/repo/control/scripts/issue-lifecycle-resource' --",
+      ),
+    );
+  }
   equal(h.controls.checkCalls.length, 0);
   let state = await loadState(h.context);
   equal(state.plan, originalPlan);

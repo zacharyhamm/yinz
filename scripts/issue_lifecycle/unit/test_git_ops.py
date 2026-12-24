@@ -1195,6 +1195,66 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         self.run_request(request, success=False)
         self.assertEqual(len(self.event_rows()), 2)
 
+    @contextmanager
+    def local_scheduler(self):
+        resources = git_ops.resources
+        with (mock.patch.dict(os.environ, self.env, clear=True),
+              mock.patch.object(resources, "DIRECTORY", self.root / "locks"),
+              mock.patch.object(resources, "prioritize", return_value=({}, "fixture")),
+              mock.patch.object(resources, "report") as report):
+            os.environ.pop(resources.ACTIVE, None)
+            os.environ.pop("YINZ_LIFECYCLE_RESOURCES", None)
+            yield report
+
+    def test_focused_gate_uses_one_reservation_inside_merge_lock(self):
+        worktree = self.branch("issue-a")
+        checks = [{"id": name, "command": ["printenv", git_ops.resources.ACTIVE], "covers": ["marker"]}
+                  for name in ("first", "second")]
+        request = self.request(worktree, focusedGate={
+            "request": "Run both checks", "verificationId": str(uuid.uuid4()), "checks": checks,
+        })
+        with self.local_scheduler() as report:
+            def observe(**fields):
+                with (self.repo / ".git/yinz-lifecycle/merge.lock").open() as lock:
+                    self.assertFalse(git_ops.resources.try_lock(lock.fileno()))
+            report.side_effect = observe
+            receipt = git_ops.integrate(request)
+        self.assertEqual([call.kwargs["phase"] for call in report.call_args_list], ["start", "finish"])
+        self.assertEqual(receipt["ci"]["checks"], checks)
+        self.assertEqual([Path(check["log"]).read_text() for check in receipt["ci"]["outcomes"]],
+                         ["merge\n", "merge\n"])
+        self.assertEqual(receipt["status"], "merged")
+
+    def test_main_or_issue_changed_while_waiting_for_slots_skips_the_gate(self):
+        def move_main():
+            self.git(self.repo, "commit", "--allow-empty", "-m", "manual")
+
+        def edit_issue():
+            self.agenda.write_text(json.dumps({"schema_version": 1, "item": {**self.item, "note": "New"}}))
+
+        checks = [{"id": "gate", "command": ["false"], "covers": ["marker"]}]
+        focused = {"request": "Run it", "verificationId": str(uuid.uuid4()), "checks": checks}
+        for name, change, options, message in (
+            ("issue-a", move_main, {}, "Local main changed"),
+            ("issue-b", move_main, {"focusedGate": focused}, "Local main changed"),
+            ("issue-c", edit_issue, {}, "description changed"),
+        ):
+            with self.subTest(name=name), self.local_scheduler() as report, ExitStack() as holders:
+                request = self.request(self.branch(name), **options)
+                for _ in range(2):
+                    git_ops.resources.reserve("development", holders, self.fail)
+
+                def release(**fields):
+                    if fields["phase"] == "waiting":
+                        change()
+                        holders.close()
+
+                report.side_effect = release
+                with self.assertRaisesRegex(git_ops.LifecycleError, message):
+                    git_ops.integrate(request)
+                self.assertEqual(self.receipt(request)["ci"]["status"], "not_run")
+        self.assertEqual(self.event_rows(), [])
+
     def test_failed_focused_check_never_merges(self):
         worktree = self.branch("issue-a")
         base = self.git(self.repo, "rev-parse", "HEAD")
@@ -2200,6 +2260,21 @@ if sys.argv[4:6] == ["item", "add"]:
         (worktree / "target").unlink()
         result = self.run_request(self.request(worktree), env={"CARGO_TARGET_DIR": str(self.root / "shared")}, success=False)
         self.assertIn("target directory overrides", result["error"])
+        result = self.run_request(self.request(worktree), env={"CARGO_BUILD_BUILD_DIR": str(self.root / "shared")}, success=False)
+        self.assertIn("target directory overrides", result["error"])
+
+    def test_shared_build_dir_is_rejected_and_per_worktree_build_dir_is_allowed(self):
+        for name, value, success in (("shared", "shared-build", False),
+                                     ("hashed", "shared-build/{workspace-path-hash}", True),
+                                     ("rooted", "{workspace-root}/target", True)):
+            with self.subTest(value=value):
+                self.cargo_config(self.root, f'[build]\nbuild-dir = "{value}"\n')
+                worktree = self.branch(f"issue-{name}")
+                result = self.run_request(self.request(worktree), success=success)
+                if success:
+                    self.assertEqual(result["status"], "merged")
+                else:
+                    self.assertIn("Cargo build-dir override", result["error"])
 
     def cargo_config(self, root, contents, filename="config.toml"):
         directory = root / ".cargo"
@@ -2640,6 +2715,42 @@ sys.exit(4)
         self.assertLess(time.monotonic() - started, 20, log)
         self.assertEqual((code, result["exitCode"]), (0, 0), log)
         self.assertNotIn("timedOut", result)
+
+    def test_admission_is_excluded_from_check_timeout_and_duration(self):
+        worktree = self.branch("issue-a")
+        request = self.check_request(worktree, ["/usr/bin/true"], timeoutSeconds=10)
+        clock = time.monotonic
+        offset = 0
+        with self.local_scheduler() as report, ExitStack() as holders:
+            for _ in range(3):
+                git_ops.resources.reserve("development", holders, self.fail)
+
+            def release(**fields):
+                nonlocal offset
+                if fields["phase"] == "waiting":
+                    offset += 60
+                    holders.close()
+
+            report.side_effect = release
+            with mock.patch.object(time, "monotonic", lambda: clock() + offset):
+                result = git_ops.run_check(request)
+        self.assertGreaterEqual(report.call_args.kwargs["admissionMs"], 60000)
+        self.assertEqual(result["exitCode"], 0)
+        self.assertLess(result["durationMs"], 10000)
+
+    def test_closed_terminal_stops_the_check(self):
+        worktree = self.branch("issue-a")
+        started = self.root / "started"
+        # A suite run under nohup would pass its ignored hangup to the helper.
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.signal(signal.SIGHUP, signal.SIG_DFL))
+        process = self.start_request(self.check_request(
+            worktree, ["sh", "-c", f"echo $$ > {started}.new; mv {started}.new {started}; exec sleep 60"]))
+        self.wait_for("check to start", started.exists)
+        process.send_signal(signal.SIGHUP)
+        _, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 130, stderr)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(started.read_text()), 0)
 
     def test_check_times_out_and_stops_its_process_group(self):
         worktree = self.branch("issue-a")

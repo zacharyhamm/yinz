@@ -54,6 +54,7 @@ import {
   hasContinuityContract,
   ImplementationResult,
   RoleSchema,
+  shellQuote,
   submissionInstructions,
   SubmissionSchema,
   validateReceipt,
@@ -598,7 +599,7 @@ export function taskPrompt(
   request?: string,
   continuity?: z.infer<typeof ContinuityContext>,
   extras: {
-    // Contract 3: only the continuity block changes, to reference the files.
+    controlDir?: string;
     files?: AssignmentFiles;
   } = {},
 ) {
@@ -631,6 +632,15 @@ export function taskPrompt(
       ? "Only this task may edit the issue worktree."
       : "This is investigation or review: do not edit source files, Git refs, or configuration.",
     "Run every command and check in the foreground. Do not use run_in_background, Monitor, background subagents or any other background job. If a check exceeds the tool timeout, split it into smaller checks rather than backgrounding it.",
+    ...(extras.controlDir
+      ? [
+        `Run expensive builds, tests, lint and benchmarks from this worktree through the control checkout's wrapper, even if this worktree predates it. Use ${
+          shellQuote(
+            join(extras.controlDir, "scripts", "issue-lifecycle-resource"),
+          )
+        } -- <command> [args...]. Record only the underlying command and arguments in plan and repair checks. Run lightweight inspection, Git and evidence submission directly. Waiting for a slot counts toward the tool timeout: if the last lifecycle-resources event is "waiting", the command never started, so run it again unchanged. If your sandbox keeps the wrapper from starting the command, run the command directly.`,
+      ]
+      : []),
     continuity?.scope?.kind === "delta"
       ? role === "review_code"
         ? "Check technical correctness of the repair and its effects on callers and tests. Cover each step once because the evidence template carries each step's status from the prior review. Update only changed statuses and justify deviations."
@@ -1485,7 +1495,7 @@ export async function prepareTask(
     commit,
     args.request,
     identity.continuity,
-    { files: assignmentFiles },
+    { files: assignmentFiles, controlDir },
   );
   const task: HydratedTask = {
     ...identity,

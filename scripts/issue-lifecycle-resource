@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Run a foreground development command with lifecycle resource admission."""
+
+import os
+import signal
+import subprocess
+import sys
+
+from issue_lifecycle import git_ops, resources
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] != "--":
+        print("Usage: scripts/issue-lifecycle-resource -- <command> [args...]", file=sys.stderr)
+        return 2
+    if not resources.enabled():
+        # Python ignores these signals, and exec would pass that on to the command.
+        for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+            signal.signal(sig, signal.SIG_DFL)
+        os.execvp(argv[1], argv[1:])
+    git_ops.cancel_on_signals()
+    locks = []
+    with resources.scheduled("development", git_ops.check_cancelled, locks):
+        for fd in locks:
+            os.set_inheritable(fd, True)
+        process = subprocess.Popen(argv[1:], start_new_session=True, close_fds=False)
+        code = git_ops.wait_for_command(process)
+    if code < 0:
+        sig = -code
+        if sig != signal.SIGKILL:
+            signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+    return code
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except git_ops.Cancelled:
+        sys.exit(130)
+    except OSError as error:
+        print(error, file=sys.stderr)
+        sys.exit(127 if isinstance(error, FileNotFoundError) else 126)

@@ -29,9 +29,11 @@ from datetime import datetime, timezone
 import uuid
 
 if __package__:
+    from . import resources
     from .config import verification_settings as configured_verification
     from .workspace import agenda_workspace, local_environment
 else:  # Direct JSON-protocol entry point.
+    import resources
     from config import verification_settings as configured_verification
     from workspace import agenda_workspace, local_environment
 
@@ -114,6 +116,14 @@ def now():
 def cancel(_signum, _frame):
     global _cancelled
     _cancelled = True
+
+
+def cancel_on_signals():
+    """Stop the active command group on interruption, termination or a closed terminal."""
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        # Keep an inherited ignore, such as nohup's.
+        if signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, cancel)
 
 
 def check_cancelled():
@@ -232,6 +242,22 @@ def copy_output(source, log, log_errors):
         source.close()
 
 
+def wait_for_command(process, timeout=None):
+    """Wait for a command with inherited or separately drained output."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    try:
+        while True:
+            check_cancelled()
+            try:
+                return process.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+    except BaseException:
+        stop_process(process, drained=True)
+        raise
+
+
 def run_logged(args, cwd, log, *, timeout=None, require_complete_log=False):
     """Run a command, streaming its combined output to stderr and to log.
 
@@ -253,19 +279,8 @@ def run_logged(args, cwd, log, *, timeout=None, require_complete_log=False):
         log_errors = []
         pump = threading.Thread(target=copy_output, args=(process.stdout, file, log_errors), daemon=True)
         pump.start()
-        deadline = None if timeout is None else time.monotonic() + timeout
         try:
-            while True:
-                check_cancelled()
-                try:
-                    process.wait(timeout=0.1)
-                    break
-                except subprocess.TimeoutExpired:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        raise subprocess.TimeoutExpired(args, timeout)
-        except BaseException:
-            stop_process(process, drained=True)
-            raise
+            wait_for_command(process, timeout)
         finally:
             # A leftover descendant would hold the pipe, and with it the pump, open.
             try:
@@ -953,7 +968,9 @@ def configured_workspace(request):
 
 
 def isolated_target(worktree):
-    if os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR"):
+    if any(os.environ.get(name) for name in (
+        "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR",
+    )):
         raise LifecycleError("Unset Cargo target directory overrides before integration")
     target = worktree / "target"
     if target.is_symlink() or (target.exists() and not target.is_dir()):
@@ -963,7 +980,7 @@ def isolated_target(worktree):
     import tomllib
     locations = [path / ".cargo" for path in (worktree, *worktree.parents)]
     locations.append(worktree / Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo"))))
-    effective = None
+    effective = {}
     for location in dict.fromkeys(locations):
         # Cargo prefers the legacy filename when both files exist.
         for filename in ("config", "config.toml"):
@@ -974,18 +991,24 @@ def isolated_target(worktree):
                 build = tomllib.loads(config.read_text()).get("build", {})
                 if not isinstance(build, dict):
                     raise ValueError("build must be a table")
-                value = build.get("target-dir")
-                if value is not None and not isinstance(value, str):
-                    raise ValueError("build.target-dir must be a string")
+                for key in ("target-dir", "build-dir"):
+                    value = build.get(key)
+                    if value is None:
+                        continue
+                    if not isinstance(value, str):
+                        raise ValueError(f"build.{key} must be a string")
+                    effective.setdefault(key, (config, value))
             except (OSError, ValueError) as error:
                 raise LifecycleError(f"Cannot inspect Cargo config {config}: {error}") from error
-            if value is not None and effective is None:
-                effective = (config, location.parent / value)
             break
-    if effective is not None:
-        config, configured_target = effective
-        if configured_target.resolve() != target.resolve():
-            raise LifecycleError(f"Cargo target-dir override in {config} would break build isolation")
+    for key, (config, value) in effective.items():
+        if key == "build-dir":
+            # Cargo expands this to a separate directory for each worktree.
+            if "{workspace-path-hash}" in value:
+                continue
+            value = value.replace("{workspace-root}", str(worktree))
+        if (config.parent.parent / value).resolve() != target.resolve():
+            raise LifecycleError(f"Cargo {key} override in {config} would break build isolation")
 
 
 @contextmanager
@@ -1215,13 +1238,17 @@ def check_verified_worktree(worktree, receipt):
         raise LifecycleError("Issue HEAD changed during integration")
 
 
+def check_base(repo, receipt):
+    if git(repo, "rev-parse", "refs/heads/main")[1] != receipt["baseCommit"]:
+        raise LifecycleError("Local main changed during integration; rebase and verify a new attempt")
+
+
 def finish_merge(request, repo, worktree, path, receipt):
     validate_receipt(receipt)
     check_issue(request, repo)
     check_verified_worktree(worktree, receipt)
     target = main_worktree(repo)
-    if git(repo, "rev-parse", "refs/heads/main")[1] != receipt["baseCommit"]:
-        raise LifecycleError("Local main changed during integration; rebase and verify a new attempt")
+    check_base(repo, receipt)
     # Git updates the ref with its own compare-and-swap lock. ff-only additionally
     # refuses a conflicting manual main update outside the lifecycle's lock.
     git(target, "merge", "--ff-only", "--no-edit", receipt["rebasedCommit"])
@@ -1334,20 +1361,30 @@ def integrate(request):
             result["rebasedCommit"] = git(worktree, "rev-parse", "HEAD")[1]
             if result["rebasedCommit"] == result["baseCommit"]:
                 raise LifecycleError("The issue branch has no changes beyond local main")
-            clean(worktree)
-            isolated_target(worktree)
-            if focused:
-                run_focused_gate(worktree, path, result)
-            elif not skip:
+            if skip:
+                isolated_target(worktree)
+            elif focused:
+                with resources.scheduled("merge", check_cancelled, _lock_fds):
+                    # Either may change while the merge waits for its slots.
+                    check_issue(request, repo)
+                    check_base(repo, result)
+                    run_focused_gate(worktree, path, result)
+            else:
                 log = attempt_log(path)
-                result["ci"].update(status="running", log=str(log))
                 code = None
                 try:
-                    code = run_logged(CI_COMMAND, worktree, log)
+                    with resources.scheduled("merge", check_cancelled, _lock_fds):
+                        check_issue(request, repo)
+                        check_base(repo, result)
+                        check_verified_worktree(worktree, result)
+                        isolated_target(worktree)
+                        result["ci"].update(status="running", log=str(log))
+                        code = run_logged(CI_COMMAND, worktree, log)
                 finally:
                     # Record what the log shows even when the gate was interrupted.
-                    result["ci"].update(summarize_ci_log(log, code))
-                    annotate_recurrence(result["ci"], path.parent, request["attemptId"])
+                    if result["ci"]["status"] == "running":
+                        result["ci"].update(summarize_ci_log(log, code))
+                        annotate_recurrence(result["ci"], path.parent, request["attemptId"])
                 if code:
                     raise LifecycleError(f"{' '.join(CI_COMMAND)} failed: {result['ci']['summary']}; log: {log}")
                 result["ci"]["status"] = "passed"
@@ -1408,29 +1445,30 @@ def run_check(request):
     timeout = request.get("timeoutSeconds", CHECK_TIMEOUT_SECONDS)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
         raise LifecycleError("timeoutSeconds must be a positive number")
-    if git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)[1] != branch:
-        raise LifecycleError("Issue worktree is not on the reviewed branch")
-    if git(worktree, "rev-parse", "HEAD")[1] != expected:
-        raise LifecycleError("Issue HEAD differs from the reviewed commit")
-    isolated_target(worktree)
-    clean(worktree)
-    print(f"$ {shlex.join(argv)}", file=sys.stderr, flush=True)
-    started = time.monotonic()
-    timed_out = False
-    try:
-        code = command(argv, worktree, check=False, capture=False, reap_group=True, timeout=timeout)[0]
-    except subprocess.TimeoutExpired:
-        # command() has already stopped the check's whole process group.
-        print(f"Timed out after {timeout:g} s; stopped the check's process group", file=sys.stderr, flush=True)
-        code = None
-        timed_out = True
-    except OSError as error:
-        # Includes ENOEXEC and E2BIG, not only a missing or non-executable file.
-        print(f"Cannot start {argv[0]}: {error}", file=sys.stderr, flush=True)
-        code = None
-    duration = int((time.monotonic() - started) * 1000)
+    with resources.scheduled("development", check_cancelled, _lock_fds):
+        if git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)[1] != branch:
+            raise LifecycleError("Issue worktree is not on the reviewed branch")
+        if git(worktree, "rev-parse", "HEAD")[1] != expected:
+            raise LifecycleError("Issue HEAD differs from the reviewed commit")
+        isolated_target(worktree)
+        clean(worktree)
+        print(f"$ {shlex.join(argv)}", file=sys.stderr, flush=True)
+        started = time.monotonic()
+        timed_out = False
+        try:
+            code = command(argv, worktree, check=False, capture=False, reap_group=True, timeout=timeout)[0]
+        except subprocess.TimeoutExpired:
+            # command() has already stopped the check's whole process group.
+            print(f"Timed out after {timeout:g} s; stopped the check's process group", file=sys.stderr, flush=True)
+            code = None
+            timed_out = True
+        except OSError as error:
+            # Includes ENOEXEC and E2BIG, not only a missing or non-executable file.
+            print(f"Cannot start {argv[0]}: {error}", file=sys.stderr, flush=True)
+            code = None
+        duration = int((time.monotonic() - started) * 1000)
+        print(f"exit {code} after {duration} ms", file=sys.stderr, flush=True)
     unchanged = worktree_matches(worktree, branch, expected)
-    print(f"exit {code} after {duration} ms", file=sys.stderr, flush=True)
     if not unchanged:
         print("The check changed the worktree, branch or HEAD", file=sys.stderr, flush=True)
     result = {"exitCode": code, "durationMs": duration, "worktreeUnchanged": unchanged}
@@ -1827,8 +1865,7 @@ def closeout_failure_receipt(request):
 
 
 def main():
-    signal.signal(signal.SIGINT, cancel)
-    signal.signal(signal.SIGTERM, cancel)
+    cancel_on_signals()
     request = {}
     try:
         request = json.load(sys.stdin)

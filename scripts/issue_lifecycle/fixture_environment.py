@@ -11,6 +11,8 @@ def fixture_environment(root, bin_directory):
         (root / name).mkdir(exist_ok=True)
     return {
         **environment,
+        # Fixture gates must not queue for, or occupy, this user's live slots.
+        "YINZ_LIFECYCLE_RESOURCES": "off",
         "PATH": str(bin_directory) + os.pathsep + os.environ.get("PATH", os.defpath),
         "HOME": str(root / "home"),
         "XDG_DATA_HOME": str(root / "data"),

@@ -932,6 +932,71 @@ background work; final presentation text is optional. `state` retains launch, pa
 submission identity; `observation` stores live status separately. Completion is
 an answer, not correctness evidence replacing lifecycle review/verification.
 
+## Resource scheduling
+
+From the issue worktree, run expensive builds, tests, lint and benchmarks
+through the **canonical control checkout's** wrapper, including for branches
+that predate the wrapper.
+
+```sh
+"$control/scripts/issue-lifecycle-resource" -- cargo x test -p yinz-server
+```
+
+Keep the original argv in plan and repair checks. Verification schedules each
+baseline and approved check separately. The execution timeout starts after
+admission. Leave inspection, Git, evidence submission and conversations outside
+the wrapper. Ordinary Cargo commands bypass scheduling. Nested wrappers reuse
+the outer reservation. Guarded legacy bootstrap keeps its own execution path.
+Workers whose sandbox cannot run the wrapper or write its lock files run the
+command directly.
+
+Participating worktrees share three development slots per user. After rebase
+under the repository merge lock, a merge registers intent, closes two slots
+to new development work and waits up to 30 minutes for their current commands
+to finish. After that it logs a `timeout` event naming the busy locks and, on
+Linux, the processes holding them, then runs the gate beside those commands.
+It holds the slots it has for one full CI run or the entire ordered focused gate. The
+third slot stays available throughout. A waiver uses no slots. Lock files in
+`/tmp/yinz-lifecycle-resources-<uid>/` are permanent. The directory must be
+owned by the user with mode 0700 and its regular files with mode 0600.
+Slots are released when the command finishes, even if it leaves a daemon running.
+If the supervisor is force-killed, its surviving command keeps the slot.
+For a long wait, run `fuser -v /tmp/yinz-lifecycle-resources-$(id -u)/*.lock`.
+It lists every process with a lock file open: holders, waiting `python3`
+supervisors and leftover daemons, which hold nothing. On Linux, a holder has a
+`lock:` line for that file in `/proc/<pid>/fdinfo/`. `lslocks` can show only
+an exited supervisor. Never unlink the files to clear a queue.
+
+On Linux, transient user scopes share sibling slices under `yinzlifecycle.slice`.
+The development slice has weight 250 and the merge slice 1000, independently
+for each delegated CPU and I/O controller. Idle capacity remains usable.
+Settings last only at runtime. Inspect `systemctl --user status yinzlifecycle.slice`
+and the user manager's `cgroup.controllers` if a weight is missing. Without a
+user bus, systemd tools or delegated controllers, including in many sandboxes
+and on macOS, cooperative admission still works. Setup failure never retries
+the command.
+
+Look for `lifecycle-resources` JSON on stderr or in the Swamp check and merge
+logs. A `waiting` event indicates contention, and `timeout` a merge that stopped
+waiting for a slot. The `start` and `finish` events
+show the class, admission wait in `admissionMs`, mode, effective weights and
+fallback reason. The finish event adds `executionMs`. Raw gate output files
+and receipt schemas stay unchanged. Set `YINZ_LIFECYCLE_RESOURCES=off` in
+the invoking environment to disable admission and weights for that process
+tree. Merge authorization, verification, locking, CI and isolated targets
+still apply.
+
+The limits are experimental. Compare the next 30–50 full gates with the
+historical baseline before tuning. Track development waits and completed
+lifecycles per day alongside these measures. The baseline alone does not
+identify which failures came from contention.
+
+| Measure | Baseline | Target |
+| --- | ---: | ---: |
+| Median full CI execution | 17.7 min | <16 min |
+| Unsuccessful full CI runs | 39.8% | <15% |
+| Median authorization to merge, including retries | 142 min | <75 min |
+
 ## Deterministic verification
 
 After current technical code review, separate UX review and user findings
@@ -1002,10 +1067,11 @@ Plans without `checks` are described under [Legacy states](#legacy-states).
 Development uses targeted tests covering changed behavior and affected callers,
 with the command, result and coverage rationale recorded. Failures and flakes
 are defects fixed in the current branch; a passing rerun alone does not resolve
-them. Each worktree has its own real `target/`: no `CARGO_TARGET_DIR`, changed
-`build.target-dir`, shared targets, symlinked targets, hardlinked mutable artifacts
-or copying mutable build artifacts/binaries/metadata between worktrees. The
-worktree's own binary is built before tests that use it.
+them. Each worktree has its own real `target/`: no `CARGO_TARGET_DIR` or
+`CARGO_BUILD_BUILD_DIR`, changed `build.target-dir` or shared `build.build-dir`,
+shared targets, symlinked targets, hardlinked mutable artifacts or copying mutable
+build artifacts/binaries/metadata between worktrees. The worktree's own binary is
+built before tests that use it.
 
 The default merge gate is `cargo x ci check` after rebase onto current local `main`:
 format checking, lint, tests and integration tests. Docker suites are separate;
@@ -1356,6 +1422,7 @@ development. Root Python test modules are selected separately with
 | Module | Boundary |
 | --- | --- |
 | `test_git_ops.py` | Local Git locking, ordering and recovery, claim-new, the rebase probe and recurring failures, with fake Cargo gates. |
+| `test_resources.py` | Disposable concurrent workers, admission, cancellation, nested wrappers and systemd fallback. |
 | `test_workspace.py` | Workspace configuration and identity, launcher start origin, adoption preflight and issue reuse, and verification settings. |
 | `test_decisions.py` | Launcher decision flags and the drive/merge chaining rules, without Swamp. |
 | `test_submit_evidence.py` | The worker submission helper's refusals, outcomes and exit codes. |

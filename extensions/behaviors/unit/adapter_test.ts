@@ -157,6 +157,10 @@ async function tempRepo(): Promise<string> {
       new URL("../../../scripts/issue_lifecycle/config.py", import.meta.url),
       join(helper, "config.py"),
     );
+    await Deno.copyFile(
+      new URL("../../../scripts/issue_lifecycle/resources.py", import.meta.url),
+      join(helper, "resources.py"),
+    );
     // Stub only the external vault command; exercise the real resolver and Git helper.
     const bin = join(repo, "vault-bin");
     await Deno.mkdir(bin);
@@ -170,7 +174,8 @@ async function tempRepo(): Promise<string> {
     await Deno.chmod(join(bin, "swamp"), 0o755);
     await Deno.writeTextFile(
       join(helper, "git_ops.py"),
-      `import os, runpy\nos.environ["PATH"] = ${
+      // Fixture checks must not queue for, or occupy, this user's live slots.
+      `import os, runpy\nos.environ["YINZ_LIFECYCLE_RESOURCES"] = "off"\nos.environ["PATH"] = ${
         JSON.stringify(bin)
       } + os.pathsep + os.environ["PATH"]\nrunpy.run_path(${
         JSON.stringify(join(helper, "git_backend.py"))
