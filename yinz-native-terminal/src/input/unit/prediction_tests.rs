@@ -145,6 +145,13 @@ impl Window {
         });
     }
 
+    /// Show the composer in its shell mode, which has another prompt.
+    fn shell_mode(&mut self, text: &str, handled: Option<u64>) {
+        let rule = "─".repeat(self.columns.len());
+        let line = format!("!\u{a0}{text}");
+        self.screen(&[&rule, &line], (1, line.chars().count()), handled);
+    }
+
     /// Type `text` in the composer, with an echo for each letter.
     fn compose(&mut self, text: &str) {
         for length in 1..=text.len() {
@@ -1950,6 +1957,81 @@ fn letters_with_a_meaning_in_an_empty_composer_are_not_drawn() {
     window.composer("h", Some(1));
     window.draws(1, "");
     window.composer("", Some(2));
+    window.draws_nothing();
+}
+
+/// After `!` a stalled program can be in its shell mode while its composer still looks empty. The next
+/// mark is text there, so a letter after it is not the first one.
+#[test]
+fn a_mark_after_an_exclamation_mark_can_be_text() {
+    for typed in ['!', '?'] {
+        for between in ["", "?"] {
+            let mut window = Window::in_composer();
+            window.type_text(&format!("!{between}"));
+            window.composer("", Some(window.sent));
+            window.press(typed);
+            window.composer("", Some(window.sent));
+            window.type_text("ab");
+            window.draws_nothing();
+            // The program goes on, and its echo proves the pane.
+            let text = format!("{between}{typed}ab");
+            for length in 0..=text.len() {
+                window.shell_mode(&text[..length], Some(window.sent));
+                window.draws_nothing();
+            }
+            window.submit();
+            window.predicts_the_next_message();
+        }
+        // Without an earlier `!` the program acts on both.
+        let mut window = Window::in_composer();
+        window.type_text(&format!("?{typed}"));
+        window.composer("", Some(2));
+        window.press('a');
+        window.draws(0, "a");
+    }
+}
+
+/// An echo of text typed after `!` shows that the program has handled it.
+#[test]
+fn an_echo_settles_an_exclamation_mark() {
+    let mut window = Window::in_composer();
+    window.press('!');
+    window.shell_mode("", Some(1));
+    window.press('l');
+    window.shell_mode("l", Some(2));
+    window.submit();
+    window.press('?');
+    window.composer("", Some(window.sent));
+    window.press('a');
+    window.draws(0, "a");
+}
+
+/// The frame with the older message says nothing about the marks after it.
+#[test]
+fn text_from_before_the_marks_does_not_settle_them() {
+    let mut window = Window::in_composer();
+    window.type_text("ok");
+    window.key(BareKey::Enter);
+    window.type_text("!?");
+    window.composer("ok", Some(window.sent));
+    window.composer("", Some(window.sent));
+    window.press('a');
+    window.draws_nothing();
+}
+
+/// Motion can move the focus away from the pane with the `!` and back. An echo in the other pane says
+/// nothing about it.
+#[test]
+fn an_echo_in_another_pane_does_not_settle_an_exclamation_mark() {
+    let mut window = Window::in_composer();
+    window.press('!');
+    window.focus(|window| window.send(motion()), 2, true, "");
+    window.compose("ok");
+    window.submit();
+    window.focus(|window| window.send(motion()), 1, true, "");
+    window.press('?');
+    window.composer("", Some(window.sent));
+    window.press('a');
     window.draws_nothing();
 }
 

@@ -43,7 +43,9 @@
 //! - the pane has proved itself since something was sent that no frame showed, or that can send
 //!   later letters elsewhere. Handled input was passed on, but a stalled program can show it any
 //!   time later. And after Ctrl+n, for example, `h` resizes a pane while the composer stays on the
-//!   screen. `proved_panes` holds the panes that showed an echo since.
+//!   screen. `proved_panes` holds the panes that showed an echo since. A first `!` or `?` does not
+//!   count as unshown, because the letter after it still comes first in the text. But `!` starts a
+//!   shell mode in which the next mark is text, so a mark after an unanswered `!` does count.
 //!
 //! In every other case the letters wait for an echo, as they do anywhere else.
 //!
@@ -156,6 +158,9 @@ pub struct Predictor {
     /// The panes that echoed text since some was last left unshown, or since input that can send
     /// later letters elsewhere. `None` while neither happened, so every pane counts as proved.
     proved_panes: Option<BTreeSet<u64>>,
+    /// A `!` was typed in an empty composer, and no text typed after it was echoed yet. The program
+    /// can be in its shell mode by now, where the next `!` or `?` is text.
+    unsettled_shell: bool,
     /// The last pointer motion: how many counted messages came before it, and when it was sent.
     motion: Option<(u64, Instant)>,
     /// The last frame with a visible cursor.
@@ -413,6 +418,10 @@ impl Predictor {
                 self.end_run();
                 if is_motion(message) {
                     self.motion = Some((self.sent, now));
+                    if self.unsettled_shell {
+                        // An echo in the next pane says nothing about the one with the `!`.
+                        self.distrust_panes();
+                    }
                 }
             },
             _ => {},
@@ -440,6 +449,12 @@ impl Predictor {
                 // The program acts on it instead of inserting it.
                 self.keep_drawn();
                 self.end_run();
+                if self.unsettled_shell {
+                    // Or it inserts it, and no frame showed that.
+                    self.stale.push(change);
+                    self.distrust_panes();
+                }
+                self.unsettled_shell |= typed == '!';
                 return;
             }
             self.leave_changed_composer();
@@ -580,6 +595,7 @@ impl Predictor {
     fn clear_stale(&mut self) {
         self.stale.clear();
         self.stale_before = 0;
+        self.unsettled_shell = false;
     }
 
     /// The general rules apply to the edits still pending.
