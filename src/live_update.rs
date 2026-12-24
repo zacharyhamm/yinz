@@ -59,9 +59,13 @@ pub(crate) fn recover_session(
     // A reboot can remove the socket directory while the session journal survives.
     yinz_runtime::shared::ensure_secure_dir(paths.socket_dir())
         .context("restore session update socket directory")?;
+    let data_dir = data_dir.unwrap_or(paths.data_dir());
     let mut store = journal::Store::open_active(
-        &paths.socket_dir().join(session),
-        data_dir.unwrap_or(paths.data_dir()),
+        &yinz_runtime::session_update::recorded_socket(
+            data_dir,
+            &paths.socket_dir().join(session),
+        )?,
+        data_dir,
     )?;
     let operation = &store.journal.operation;
     let journal = match store.journal.phase {
@@ -143,7 +147,10 @@ pub(crate) fn resume_client_update(
         .unwrap_or_else(|| paths.data_dir().to_path_buf());
     coordinator::resume_client(
         paths,
-        &paths.socket_dir().join(session),
+        &yinz_runtime::session_update::recorded_socket(
+            &data_dir,
+            &paths.socket_dir().join(session),
+        )?,
         &data_dir,
         yinz_types::data::ClientId::new(original),
         yinz_types::data::ClientId::new(current),

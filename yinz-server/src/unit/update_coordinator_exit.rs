@@ -149,4 +149,25 @@ fn renamed_session_keeps_the_update_it_started() {
     // An update whose journal is gone cannot be continued, so it hides nothing.
     std::fs::remove_file(directory.join("journal.json")).unwrap();
     assert_eq!(current(), sockets.join("renamed"));
+
+    // The replacement of a renamed session did not start the update, but has to show it, and
+    // finish it when asked to update again.
+    let journal = |phase: &str| {
+        serde_json::json!({
+            "operation": operation, "phase": phase, "source_socket": started,
+            "source": {"session": "renamed"},
+        })
+    };
+    state.write().unwrap().update_control_socket = None;
+    for (phase, expected) in [
+        ("RecoveryRequired", &started),
+        ("Complete", &sockets.join("renamed")),
+    ] {
+        std::fs::write(
+            directory.join("journal.json"),
+            serde_json::to_vec(&journal(phase)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&current(), expected, "{phase}");
+    }
 }

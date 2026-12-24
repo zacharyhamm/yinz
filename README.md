@@ -266,8 +266,9 @@ installation. Input pauses only while terminals move to the new server; anything
 then is discarded, and the session says so. If the update process dies before that move,
 the session takes input again and names the recovery command.
 
-You can rename or quit the session and detach clients in the meantime. If you quit
-the session, the update ends and nothing is installed. A client with its own installation that
+You can rename or quit the session and detach clients in the meantime. Recovery keeps
+using the name that the session had when the update started. If you quit the session,
+the update ends and nothing is installed. A client with its own installation that
 detaches before the transfer keeps its old release, and the update continues without it.
 The files staged for it are discarded by the next update on its host, or by
 `yinz update --recover` there. If that client is Yinz 0.1.2 or older, it cannot discard

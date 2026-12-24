@@ -558,6 +558,38 @@ fn quitting_a_session_before_any_installation_is_known_ends_its_update() {
     assert!(reason.contains("session exited"), "{reason}");
 }
 
+/// The journal learns a new name only when the session is paused. A rename before that, also
+/// during a source build, must not hide the server, and no other server may stand in for it.
+#[test]
+fn renamed_source_is_found_by_its_process_before_the_journal_knows_its_name() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        &root.path().join("started"),
+        root.path(),
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .unwrap();
+    let source = source_inventory(root.path().join("yinz"));
+    let mut other = source.clone();
+    other.server_instance = "another server".into();
+    store.journal.source = Some(source.clone());
+    let _started = Server::new(root.path().join("started"), other.clone(), UNSETTLED);
+    let _other = Server::new(root.path().join("other"), other, UNSETTLED);
+    for phase in [Phase::Discover, Phase::Prepare] {
+        store.phase(phase).unwrap();
+        assert!(locate_server(&store, false).unwrap().is_none());
+    }
+    let _renamed = Server::new(root.path().join("renamed"), source.clone(), UNSETTLED);
+    for phase in [Phase::Discover, Phase::Prepare] {
+        store.phase(phase).unwrap();
+        let mut found = locate_server(&store, false).unwrap().unwrap();
+        assert_eq!(
+            query_identity(&mut found, &store.journal.operation).unwrap(),
+            server_identity(&source)
+        );
+    }
+}
+
 const CLIENT_BUSY: &str = "Participant for operation 1 is busy. Wait for preparation to finish.";
 
 /// Clients of one separate installation that attach and detach while it is staged.

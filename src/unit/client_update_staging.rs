@@ -195,3 +195,38 @@ fn separately_installed_client_that_leaves_while_it_is_staged_keeps_its_release(
         crate::update::transaction::Status::RolledBack
     );
 }
+
+/// The notification of the abandoned update names the session as the update knows it.
+#[test]
+fn coordinator_killed_after_the_session_was_renamed_is_recovered_under_its_first_name() {
+    let staging = Staging::new();
+    let mut coordinator = staging.update();
+    let held = hold_staging(&staging.fixture, &mut coordinator);
+    staging
+        .fixture
+        .success(&["--session", SESSION, "action", "rename-session", "renamed"]);
+    coordinator.kill().unwrap();
+    coordinator.wait().unwrap();
+    drop(held);
+    let output =
+        String::from_utf8(
+            staging
+                .fixture
+                .success(&["update", "--recover", "--session", SESSION]),
+        )
+        .unwrap();
+    assert!(
+        output.contains("The previous installation was restored"),
+        "{output}"
+    );
+    let journal = update_journal(&staging.fixture, &staging.operation);
+    assert_eq!(journal.phase, Phase::Failed);
+    // The session keeps running under the name that the user gave it.
+    let renamed = staging.fixture.socket().with_file_name("renamed");
+    assert_eq!(
+        Peer::connect(&renamed)
+            .inventory(&staging.operation)
+            .session,
+        "renamed"
+    );
+}

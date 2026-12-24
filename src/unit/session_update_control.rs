@@ -192,8 +192,9 @@ fn named_recovery_reports_source_build_before_the_server_answers() {
         .unwrap()
         .unwrap();
     journal["source_build"] = true.into();
-    // The borrowed inventory names the running session, whose server recovery would find.
-    journal["source"]["session"] = "interrupted".into();
+    // The borrowed inventory identifies the running server, which recovery would find under any
+    // name. The one that this update recorded is gone.
+    journal["source"]["server_instance"] = "gone".into();
     fs::write(
         directory.join("journal.json"),
         serde_json::to_vec(&journal).unwrap(),

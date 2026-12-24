@@ -787,7 +787,12 @@ fn control_socket(
     {
         return Ok(socket);
     }
-    Ok(session_paths(data)?.socket_dir().join(session))
+    // A replacement did not start the update that it finishes, so only the journal tells it
+    // whether the session had another name then.
+    yinz_runtime::session_update::recorded_socket(
+        data_dir,
+        &session_paths(data)?.socket_dir().join(session),
+    )
 }
 
 fn source_build_status(active: &serde_json::Value, data_dir: &std::path::Path) -> Result<String> {

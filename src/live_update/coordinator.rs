@@ -2716,6 +2716,28 @@ fn locate_server(store: &Store, replacement: bool) -> Result<Option<Connection>>
             _ => continue,
         }
     }
+    if replacement || yinz_process::liveness::has_exited(expected.server_pid)? {
+        return Ok(None);
+    }
+    // The source can be renamed until it is paused, and the journal learns its new name only
+    // then. The process incarnation still tells it apart from every other session.
+    let directory = store
+        .journal
+        .source_socket
+        .parent()
+        .context("recorded session socket has no parent")?;
+    for entry in std::fs::read_dir(directory).context("look for a renamed source session")? {
+        let entry = entry.context("look for a renamed source session")?;
+        if !yinz_ipc::consts::is_session_socket_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        if let Ok(mut connection) = Connection::connect(&entry.path())
+            && query_identity(&mut connection, &store.journal.operation)
+                .is_ok_and(|identity| identity == expected)
+        {
+            return Ok(Some(connection));
+        }
+    }
     Ok(None)
 }
 

@@ -50,6 +50,38 @@ pub fn read_active(data_dir: &Path, socket: &Path) -> Result<Option<serde_json::
     read_journal(&data_dir.join("updates").join(operation)).map(Some)
 }
 
+/// The endpoint that keys the unfinished update of the session at `socket`. That is `socket`,
+/// unless the session took this name while its update was staged: the update keeps the name it
+/// started under.
+pub fn recorded_socket(data_dir: &Path, socket: &Path) -> Result<PathBuf> {
+    let unfinished = |journal: &serde_json::Value| {
+        !matches!(journal["phase"].as_str(), Some("Complete" | "Failed"))
+    };
+    let socket = canonical_socket(socket)?;
+    if read_active(data_dir, &socket)?.is_some_and(|journal| unfinished(&journal)) {
+        return Ok(socket);
+    }
+    let entries = match std::fs::read_dir(data_dir.join("updates")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(socket),
+        Err(error) => return Err(error).context("read recorded updates"),
+    };
+    for entry in entries {
+        // Another session's journal that cannot be read must not hide this session's own.
+        let Ok(journal) = read_journal(&entry.context("read recorded update")?.path()) else {
+            continue;
+        };
+        if let Some(started_as) = journal["source_socket"].as_str().map(PathBuf::from)
+            && let Some(session) = journal["source"]["session"].as_str()
+            && unfinished(&journal)
+            && started_as.with_file_name(session) == socket
+        {
+            return Ok(started_as);
+        }
+    }
+    Ok(socket)
+}
+
 pub fn read_journal(directory: &Path) -> Result<serde_json::Value> {
     let mut value: serde_json::Value = serde_json::from_slice(
         &std::fs::read(directory.join("journal.json")).context("read update journal")?,
