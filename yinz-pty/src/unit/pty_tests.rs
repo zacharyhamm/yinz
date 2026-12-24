@@ -88,6 +88,8 @@ struct MockOsApi {
     /// Absent means yes. A real backend answers out of the maps the release
     /// would use; this one answers out of what a test put here.
     warp_refusals: Arc<Mutex<HashMap<TerminalId, String>>>,
+    /// Panes that were asked whether they can go, in order.
+    warp_checks: Arc<Mutex<Vec<TerminalId>>>,
     /// Panes whose release fails *after* the check said yes — the shape of a
     /// remote broker that will not confirm a handoff, and the only case where a
     /// pane really is cut loose.
@@ -146,6 +148,7 @@ impl MockOsApi {
             remote_hosts: Arc::new(Mutex::new(HashMap::new())),
             remote_git_probes: Arc::new(Mutex::new(HashMap::new())),
             warp_refusals: Arc::new(Mutex::new(HashMap::new())),
+            warp_checks: Arc::new(Mutex::new(Vec::new())),
             unreleasable: Arc::new(Mutex::new(std::collections::HashSet::new())),
             release_attempts: Arc::new(Mutex::new(Vec::new())),
             release_budgets: Arc::new(Mutex::new(Vec::new())),
@@ -486,7 +489,12 @@ impl TerminalSupervision for MockOsApi {
             child_exit_status: None,
         })
     }
+    fn terminal_migration_address(&self, terminal_id: TerminalId) -> anyhow::Result<ReleasedPane> {
+        self.check_terminal_can_be_warped(terminal_id)?;
+        Err(anyhow::anyhow!("this backend gives no addresses"))
+    }
     fn check_terminal_can_be_warped(&self, terminal_id: TerminalId) -> anyhow::Result<()> {
+        self.warp_checks.lock().unwrap().push(terminal_id);
         match self.warp_refusals.lock().unwrap().get(&terminal_id) {
             Some(why) => Err(anyhow::anyhow!("{why}")),
             None => Ok(()),
@@ -3513,6 +3521,60 @@ fn one_unwarpable_pane_stops_a_whole_tab_being_released() {
     );
 }
 
+/// A disconnected remote pane that waits for a key starts to reconnect when it is asked for. With
+/// several of them, asking only up to the first refusal would need one attempt for each pane.
+#[test]
+fn every_pane_is_asked_whether_it_can_go_although_the_first_refuses() {
+    use yinz_bus::migration::PtyRequest;
+    let ids = [1, 2, 3].map(crate::TerminalId::new);
+    let mock = MockOsApi::new();
+    let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock.clone());
+    for id in ids {
+        set_warpable_terminal(&mut pty, id);
+        mock.refuse_to_warp(id, &format!("pane {id} is disconnected"));
+    }
+    let asked = || std::mem::take(&mut *mock.warp_checks.lock().unwrap());
+
+    for (_, result) in release_tab_for_warp(&mut pty, ids.to_vec(), test_warp_deadline()) {
+        let error = result.unwrap_err();
+        assert!(error.contains("pane 1 is disconnected"), "{error}");
+    }
+    assert_eq!(asked(), ids);
+
+    release_tab_with_held_for_warp(&mut pty, ids.to_vec(), HashMap::new(), test_warp_deadline());
+    assert_eq!(asked(), ids);
+
+    let (reply, received) = crossbeam::channel::bounded(1);
+    pty.session_migration(PtyRequest::PrepareUpdate {
+        inventory: empty_migration_inventory(),
+        terminals: ids.to_vec(),
+        held: HashMap::new(),
+        reply,
+    });
+    let error = received.recv().unwrap().unwrap_err();
+    assert!(
+        error.contains("preflight terminal_1") && error.contains("pane 1 is disconnected"),
+        "{error}"
+    );
+    assert_eq!(asked(), ids);
+}
+
+fn empty_migration_inventory() -> yinz_types::session_migration::SessionMigrationInventory {
+    use yinz_types::session_migration::*;
+    SessionMigrationInventory {
+        format: SESSION_MIGRATION_FORMAT,
+        session_name: yinz_types::internal_ids::SessionName::new("preparing"),
+        instance_id: uuid::Uuid::new_v4().to_string(),
+        tabs: vec![],
+        clients: vec![],
+        remote_hosts: vec![],
+        global_last_active_tab: TabId::new(0),
+        tab_group_preferences: vec![],
+        paneless_plugins: vec![],
+        display_size: None,
+    }
+}
+
 #[test]
 fn a_tab_release_that_fails_part_way_tells_every_pane_in_it() {
     for target in warp_targets() {
@@ -6170,18 +6232,7 @@ fn migration_preparation_reports_pending_spawn_without_blocking_completion() {
     use yinz_bus::migration::PtyRequest;
     use yinz_types::session_migration::*;
     let (mut pty, _) = make_pty_with_plugin_receiver(MockOsApi::new());
-    let inventory = SessionMigrationInventory {
-        format: SESSION_MIGRATION_FORMAT,
-        session_name: yinz_types::internal_ids::SessionName::new("preparing"),
-        instance_id: uuid::Uuid::new_v4().to_string(),
-        tabs: vec![],
-        clients: vec![],
-        remote_hosts: vec![],
-        global_last_active_tab: TabId::new(0),
-        tab_group_preferences: vec![],
-        paneless_plugins: vec![],
-        display_size: None,
-    };
+    let inventory = empty_migration_inventory();
     let poll = |pty: &mut Pty| {
         let (reply, received) = crossbeam::channel::bounded(1);
         pty.session_migration(PtyRequest::PrepareUpdate {

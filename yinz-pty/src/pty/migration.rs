@@ -79,17 +79,19 @@ impl Pty {
             .os_input
             .as_ref()
             .context("missing terminal backend")?;
-        for id in terminals {
-            if !held.contains_key(id) {
-                os.terminal_migration_address(*id)
-                    .with_context(|| format!("preflight terminal_{id}"))?;
-                anyhow::ensure!(
-                    self.reader_controls.contains_key(id),
-                    "terminal_{id} has no cooperative output reader"
-                );
+        let refusal = super::warp::first_refusal(terminals, |id| {
+            if held.contains_key(&id) {
+                return Ok(());
             }
-        }
-        Ok(())
+            os.terminal_migration_address(id)
+                .with_context(|| format!("preflight terminal_{id}"))?;
+            anyhow::ensure!(
+                self.reader_controls.contains_key(&id),
+                "terminal_{id} has no cooperative output reader"
+            );
+            Ok(())
+        });
+        refusal.map_or(Ok(()), |(_, error)| Err(error))
     }
 
     pub(super) fn pause_terminal_readers(

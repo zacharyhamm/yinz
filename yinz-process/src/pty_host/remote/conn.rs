@@ -207,8 +207,8 @@ impl RemoteConn {
             .context("failed to lock a remote pane's outbound queue")?;
         if out.broken {
             // The input is still refused: whoever sent it must not believe that it arrived.
-            if !buf.is_empty() && self.retry_offered.swap(false, Ordering::SeqCst) {
-                self.retry_requested.notify_one();
+            if !buf.is_empty() {
+                self.request_retry();
             }
             return Err(anyhow!(
                 "the connection to {} was lost, so this pane cannot be written to",
@@ -690,6 +690,38 @@ impl RemoteConn {
 
     pub fn child_exit(&self) -> Option<Option<i32>> {
         self.child_exit.lock().ok().and_then(|s| *s)
+    }
+
+    /// Whether this session could hand the pane over now, and if not, why.
+    ///
+    /// Asking for a pane that waits for the user before it reconnects starts the reconnect.
+    /// Whoever updates a session or moves a tab may not know that one of its panes is waiting.
+    pub fn check_can_be_released(&self) -> Result<()> {
+        if !self.transport_lost() {
+            return Ok(());
+        }
+        let host = self.host();
+        Err(if self.request_retry() {
+            anyhow!(
+                "the connection to {host} is down and this pane had stopped reconnecting. It is \
+                 trying again now, but cannot be moved yet — try again once it is back, or close \
+                 the pane"
+            )
+        } else {
+            anyhow!(
+                "the connection to {host} is down and this pane is reconnecting, so it cannot \
+                 be moved yet — try again once it is back, or close the pane"
+            )
+        })
+    }
+
+    /// End [`Self::retry_requested`], if a retry has been offered. Returns whether it was.
+    fn request_retry(&self) -> bool {
+        let offered = self.retry_offered.swap(false, Ordering::SeqCst);
+        if offered {
+            self.retry_requested.notify_one();
+        }
+        offered
     }
 
     /// Have the next input to the pane end [`Self::retry_requested`].

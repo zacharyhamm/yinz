@@ -556,6 +556,8 @@ The host ends a process that no session has held for 30 minutes. If that has hap
 
 Closing a disconnected pane leaves the process running on the host until those 30 minutes are over. `yinz pty-host list --host HOST` shows it, and `yinz pty-host adopt --host HOST TOKEN` puts it back on screen. If the lost connection still counts as attached on the host, `adopt` first asks the session behind it for an answer, and takes the pane over after 15 seconds without one. This check needs a current Yinz on both machines.
 
+A disconnected pane cannot be moved to another session, and it holds up a session update, because neither can hand over a process that they cannot reach. The error names the host. Asking for either starts another reconnect if the pane had stopped trying, so try again once it is back, or close the pane.
+
 ### Errors
 
 | Error | Action |

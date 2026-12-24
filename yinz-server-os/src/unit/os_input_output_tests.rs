@@ -595,6 +595,86 @@ fn a_dead_remote_transport_does_not_prevent_a_local_rerun() {
     server.clear_terminal_id(crate::TerminalId::new(7)).unwrap();
 }
 
+/// A pane that has stopped reconnecting waits for a key, which nobody thinks of while they update
+/// the session or move another part of a tab. Being asked for has to count as well.
+#[cfg(unix)]
+#[tokio::test]
+async fn asking_to_move_a_pane_that_stopped_reconnecting_starts_it_again() {
+    use crate::pty_host::remote::{
+        conn::{Reconnected, Reconnector},
+        protocol::write_control,
+        RemoteConn,
+    };
+    use std::os::unix::net::UnixStream;
+
+    struct LinkIsUp(std::sync::Mutex<Vec<UnixStream>>);
+    impl Reconnector for LinkIsUp {
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Reconnected> {
+            let (ours, theirs) = UnixStream::pair()?;
+            self.0.lock().unwrap().push(theirs);
+            Ok(Reconnected {
+                write_socket: ours.try_clone()?,
+                read_socket: ours,
+                dropped: 0,
+            })
+        }
+    }
+
+    async fn read_until(reader: &mut Box<dyn crate::os_input_output::AsyncReader>, needle: &str) {
+        let mut shown = String::new();
+        while !shown.contains(needle) {
+            let mut buf = [0; 1024];
+            let read =
+                tokio::time::timeout(yinz_test_support::default_timeout(), reader.read(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("the pane never showed {needle:?}, only: {shown}"))
+                    .unwrap();
+            shown.push_str(&String::from_utf8_lossy(&buf[..read]));
+        }
+    }
+
+    let server = make_server();
+    let id = crate::TerminalId::new(7);
+    let (socket, mut broker) = UnixStream::pair().unwrap();
+    let connection = RemoteConn::new(
+        socket.try_clone().unwrap(),
+        "build-box".to_owned(),
+        "token".to_owned(),
+        RunCommand::default(),
+        Some(Arc::new(LinkIsUp(Default::default()))),
+    )
+    .unwrap();
+    let mut reader = server
+        .pty_backend
+        .register_remote_terminal(
+            id,
+            Arc::new(connection),
+            socket,
+            Box::new(|_, _, _| {}),
+            RunCommand::default(),
+        )
+        .unwrap();
+    server.check_terminal_can_be_warped(id).unwrap();
+
+    // The one thing after which a pane waits for a key at once, rather than in half an hour.
+    write_control(&mut broker, &"NotAMessage").unwrap();
+    read_until(&mut reader, "Press Enter").await;
+
+    // A session update asks for the address, and a move whether the pane can go.
+    let error = server.terminal_migration_address(id).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("trying again now"), "{error}");
+    assert!(error.contains("build-box"), "{error}");
+    let error = server.check_terminal_can_be_warped(id).unwrap_err();
+    assert!(
+        error.to_string().contains("is reconnecting"),
+        "one request is enough: {error}"
+    );
+    read_until(&mut reader, "── reconnected").await;
+    server.check_terminal_can_be_warped(id).unwrap();
+    server.terminal_migration_address(id).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn tcgetpgrp_returns_foreground_group() {

@@ -1295,8 +1295,8 @@ impl UnixPtyBackend {
     /// a release that fails.
     ///
     /// The one thing that *is* knowable here is whether there is currently a
-    /// path to that broker at all. A pane whose transport has been lost is being
-    /// reconnected by its reader right now, and the release would abort that
+    /// path to that broker at all. A pane whose transport has been lost is in the
+    /// hands of its reader, which reconnects it, and the release would abort that
     /// reader — killing a recovery that was working — only to fail on the same
     /// broken socket a moment later, leaving the pane stranded. Refusing while
     /// the pane is still whole costs the user a message and a retry; not
@@ -1310,14 +1310,7 @@ impl UnixPtyBackend {
             .and_then(|transport| transport.remote())
             .cloned();
         if let Some(conn) = remote {
-            if conn.transport_lost() {
-                return Err(anyhow!(
-                    "the connection to {} is down and this pane is reconnecting, so it cannot \
-                     be moved yet — try again once it is back, or close the pane",
-                    conn.host()
-                ));
-            }
-            return Ok(());
+            return conn.check_can_be_released();
         }
 
         let hosts = self.terminal_id_to_host.lock().to_anyhow()?;

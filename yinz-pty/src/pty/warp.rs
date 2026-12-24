@@ -481,6 +481,23 @@ pub(super) fn release_pane_for_warp(
     })
 }
 
+/// The first of these panes that cannot go, and why.
+///
+/// Asks for every one of them even so: a disconnected remote pane that waits for a key takes the
+/// question as a reason to reconnect, and the next attempt should find all of them back.
+pub(super) fn first_refusal(
+    terminal_ids: &[TerminalId],
+    check: impl Fn(TerminalId) -> Result<()>,
+) -> Option<(TerminalId, anyhow::Error)> {
+    let mut first = None;
+    for id in terminal_ids {
+        if let Err(error) = check(*id) {
+            first.get_or_insert((*id, error));
+        }
+    }
+    first
+}
+
 /// Say no to a release whose caller has already stopped waiting.
 ///
 /// Asked in the same breath as [`Pty::check_terminal_can_be_warped`] and for
@@ -555,18 +572,15 @@ pub(super) fn release_tab_with_held_for_warp(
 ) -> Vec<(TerminalId, std::result::Result<ReleasedPaneForWarp, String>)> {
     // Revalidate before releasing any live terminal. Screen has frozen restart input
     // for these held panes; asynchronous spawns must also have finished.
-    let refusal = terminal_ids
-        .iter()
-        .find_map(|id| {
-            let check = if held.contains_key(id) {
-                pty.check_held_can_be_warped(*id)
-            } else {
-                pty.check_terminal_can_be_warped(*id)
-            };
-            check
-                .err()
-                .map(|e| (Some(*id), format!("terminal_{id} cannot be moved: {e:#}")))
-        })
+    let check = |id| {
+        if held.contains_key(&id) {
+            pty.check_held_can_be_warped(id)
+        } else {
+            pty.check_terminal_can_be_warped(id)
+        }
+    };
+    let refusal = first_refusal(&terminal_ids, check)
+        .map(|(id, e)| (Some(id), format!("terminal_{id} cannot be moved: {e:#}")))
         .or_else(|| {
             refuse_if_nobody_is_waiting(deadline)
                 .err()
@@ -637,11 +651,8 @@ pub(super) fn release_tab_for_warp(
     terminal_ids: Vec<TerminalId>,
     deadline: Instant,
 ) -> Vec<(TerminalId, std::result::Result<ReleasedPaneForWarp, String>)> {
-    let refusal = terminal_ids.iter().find_map(|terminal_id| {
-        pty.check_terminal_can_be_warped(*terminal_id)
-            .err()
-            .map(|e| format!("pane {terminal_id} cannot be moved: {e:#}"))
-    });
+    let refusal = first_refusal(&terminal_ids, |id| pty.check_terminal_can_be_warped(id))
+        .map(|(id, e)| format!("pane {id} cannot be moved: {e:#}"));
     let refusal = refusal.or_else(|| {
         refuse_if_nobody_is_waiting(deadline)
             .err()

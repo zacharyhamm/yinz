@@ -320,7 +320,8 @@ pub trait TerminalSupervision: Send + Sync {
     /// task has been aborted and this server's dup of its master closed, so a
     /// refusal after that point leaves a pane on screen that no longer has a
     /// process to talk to. Must not change anything — it is asked precisely so
-    /// that a "no" costs the user nothing.
+    /// that a "no" costs the user nothing. Only a disconnected remote pane that
+    /// had stopped reconnecting tries again, so that a later answer can be "yes".
     fn check_terminal_can_be_warped(&self, _terminal_id: TerminalId) -> Result<()> {
         Err(anyhow!(
             "this backend does not support moving panes between sessions"
