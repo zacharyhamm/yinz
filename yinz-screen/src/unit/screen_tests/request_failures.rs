@@ -1,0 +1,285 @@
+//! A request the screen cannot carry out fails on its own completion. The thread, its session and
+//! the requests behind it go on.
+use super::paneless_plugins::{answer, completion, Answers, Completion, Harness, CLIENT};
+use super::*;
+use crate::screen::thread_main::{process_instruction, EventLoopState};
+use crate::PluginId;
+use yinz_bus::route::{ActionCompletionResult, NotificationEnd};
+
+const FIRST: TabId = TabId::new(0);
+const SECOND: TabId = TabId::new(1);
+const MISSING: TabId = TabId::new(99);
+
+/// A client whose attachment is live but which the screen has not registered: one whose first
+/// layout is still loading, or a CLI connection.
+const UNREGISTERED: ClientId = ClientId::new(10);
+
+fn dispatch(harness: &mut Harness, instruction: ScreenInstruction) {
+    let label: &'static str = (&instruction).into();
+    let flow = process_instruction(
+        &mut harness.screen,
+        &mut EventLoopState::default(),
+        instruction,
+    )
+    .unwrap_or_else(|error| panic!("{label} ended the screen thread: {error:#}"));
+    assert!(flow.is_continue(), "{label}");
+}
+
+fn request(
+    harness: &mut Harness,
+    make: impl FnOnce(Option<NotificationEnd>) -> ScreenInstruction,
+) -> ActionCompletionResult {
+    let (completion, rx): (_, Completion) = completion();
+    dispatch(harness, make(Some(completion)));
+    answer(rx)
+}
+
+fn tabs_by_position(screen: &Screen) -> Vec<TabId> {
+    let mut tabs: Vec<_> = screen.core.tabs.values().collect();
+    tabs.sort_by_key(|tab| tab.position());
+    tabs.into_iter().map(|tab| tab.id()).collect()
+}
+
+fn into_second_group(screen: &mut Screen, tab: TabId) {
+    screen.restore_tab_group(
+        tab,
+        &TiledPaneLayout {
+            tab_group: Some(yinz_types::tab_bar::TabGroupInfo {
+                id: 1,
+                name: "Other".into(),
+            }),
+            ..Default::default()
+        },
+    );
+}
+
+/// The requests that act on the tab or pane a client is looking at.
+const FOCUSED_REQUESTS: [fn(ClientId, Option<NotificationEnd>) -> ScreenInstruction; 5] = [
+    |client, done| ScreenInstruction::Copy(client, done),
+    |client, done| ScreenInstruction::BreakPane(None, client, done),
+    |client, done| ScreenInstruction::BreakPaneRight(client, done),
+    |client, done| ScreenInstruction::BreakPaneLeft(client, done),
+    |client, done| ScreenInstruction::ToggleTab(client, done),
+];
+
+#[test]
+fn moving_a_missing_tab_is_refused_whatever_the_groups() {
+    for grouped in [true, false] {
+        for direction in [Direction::Left, Direction::Right] {
+            let mut harness = Harness::new();
+            new_tab(&mut harness.screen, 2, SECOND);
+            if grouped {
+                into_second_group(&mut harness.screen, SECOND);
+            }
+            let before = tabs_by_position(&harness.screen);
+
+            let result = request(&mut harness, |completion| ScreenInstruction::MoveTab {
+                tab: TabTarget::Id(MISSING),
+                direction,
+                completion,
+            });
+
+            assert_eq!(result.exit_status, Some(1), "{grouped} {direction:?}");
+            assert_eq!(
+                result.error_message.as_deref(),
+                Some("Tab with id 99 not found")
+            );
+            assert_eq!(tabs_by_position(&harness.screen), before);
+        }
+    }
+}
+
+#[test]
+fn a_focused_request_from_a_client_without_a_tab_changes_nothing() {
+    for make in FOCUSED_REQUESTS {
+        let mut harness = Harness::new();
+        new_tab(&mut harness.screen, 2, SECOND);
+        harness.pty_instructions();
+
+        let instruction = make(UNREGISTERED, None);
+        let label: &'static str = (&instruction).into();
+        dispatch(&mut harness, instruction);
+
+        assert_eq!(
+            tabs_by_position(&harness.screen),
+            [FIRST, SECOND],
+            "{label}"
+        );
+        assert_eq!(
+            harness.screen.core.active_tab_ids.get(&CLIENT),
+            Some(&SECOND),
+            "{label} acted for another client"
+        );
+        for pane in [1, 2] {
+            let pane = PaneId::Terminal(TerminalId::new(pane));
+            assert!(
+                harness.screen.tab_containing_pane(pane).is_some(),
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_copy_or_breakout_for_a_client_without_a_tab_says_so() {
+    for make in FOCUSED_REQUESTS.into_iter().take(4) {
+        let mut harness = Harness::new();
+        let label: &'static str = (&make(UNREGISTERED, None)).into();
+        let result = request(&mut harness, |completion| make(UNREGISTERED, completion));
+        assert_eq!(result.exit_status, Some(1), "{label}");
+        assert!(
+            result
+                .error_message
+                .as_deref()
+                .is_some_and(|error| error.contains("active tab not found")),
+            "{label}: {result:?}"
+        );
+    }
+}
+
+/// `QueryTabNames` cannot answer without the server's channel. A channel that was never there
+/// stands here for any error a handler returns; one whose thread is gone is different.
+#[test]
+fn only_the_loss_of_a_thread_ends_the_screen() {
+    let mut harness = Harness::new();
+    harness.screen.core.bus.senders.to_server = None;
+    let result = request(&mut harness, |completion| {
+        ScreenInstruction::QueryTabNames(CLIENT, completion)
+    });
+    assert_eq!(result.exit_status, Some(1), "{result:?}");
+    assert!(
+        result
+            .error_message
+            .as_deref()
+            .is_some_and(|error| error.contains("failed to get server sender")),
+        "{result:?}"
+    );
+    let next = request(&mut harness, |completion| {
+        ScreenInstruction::UndoRenameTab {
+            tab: TabTarget::Id(FIRST),
+            completion,
+        }
+    });
+    assert_eq!((next.exit_status, next.error_message), (None, None));
+
+    let (to_server, server): ChannelWithContext<ServerInstruction> = channels::unbounded();
+    harness.screen.core.bus.senders.to_server = Some(SenderWithContext::new(to_server));
+    drop(server);
+    let (completion, rx) = completion();
+    let ended = process_instruction(
+        &mut harness.screen,
+        &mut EventLoopState::default(),
+        ScreenInstruction::QueryTabNames(CLIENT, Some(completion)),
+    );
+    assert!(ended.is_err());
+    assert_eq!(answer(rx).exit_status, Some(1));
+
+    let exited = process_instruction(
+        &mut Harness::new().screen,
+        &mut EventLoopState::default(),
+        ScreenInstruction::Exit,
+    );
+    assert!(exited.unwrap().is_break());
+}
+
+/// An error the thread survives still fails an adoption, whose coordinator would otherwise wait.
+#[test]
+fn an_error_during_an_adoption_fails_it() {
+    use crate::screen::migration::Stage;
+    let mut harness = Harness::new();
+    harness
+        .screen
+        .transfer
+        .enter_migration_stage_for_test(Some(Stage::Adopting));
+    harness.screen.core.bus.senders.to_server = None;
+    request(&mut harness, |completion| {
+        ScreenInstruction::QueryTabNames(CLIENT, completion)
+    });
+    assert_eq!(
+        harness.screen.transfer.migration_stage_for_test(),
+        Some(Stage::Recovery)
+    );
+}
+
+/// Events that waited for a pane are taken off their queue together, so a failure of one must not
+/// lose the rest.
+#[test]
+fn an_event_that_fails_when_replayed_does_not_lose_those_after_it() {
+    let mut harness = Harness::new();
+    harness.screen.core.bus.senders.to_screen = None;
+    let (response, answered) = crossbeam::channel::unbounded();
+    let replayed = crate::screen::replay_pending_plugin_events(
+        &mut harness.screen,
+        vec![
+            ScreenInstruction::RequestPluginPermissions(
+                PluginId::new(1),
+                yinz_types::data::PluginPermission::new("plugin".into(), vec![]),
+            ),
+            ScreenInstruction::Multipane {
+                operation: yinz_types::multipane::MultipaneOperation::Create {
+                    children: [PaneId::Plugin(PluginId::new(1)); 2],
+                    split: yinz_types::multipane::MultipaneSplit {
+                        direction: yinz_types::multipane::MultipaneDirection::LeftRight,
+                        ratio: 5000,
+                    },
+                    placement: OverlayPlacement::default(),
+                    focus: None,
+                    min_cells: 0,
+                },
+                client_id: CLIENT,
+                response,
+            },
+        ],
+    );
+    assert!(replayed.is_err());
+    assert!(answered.try_recv().is_ok());
+}
+
+#[test]
+fn a_departed_client_neither_copies_nor_breaks_a_pane_out() {
+    for make in &FOCUSED_REQUESTS {
+        let mut harness = Harness::new();
+        let owners = harness.screen.core.bus.senders.session.clone();
+        owners.register_attachment(CLIENT);
+        owners.retire_attachment(CLIENT);
+        dispatch(&mut harness, make(CLIENT, None));
+        assert_eq!(tabs_by_position(&harness.screen), [FIRST]);
+    }
+}
+
+/// Keys typed before the first layout lands reach the screen ahead of any tab.
+#[test]
+fn the_screen_thread_survives_keys_typed_before_its_first_tab() {
+    let mut mock = MockScreen::new(Size { cols: 80, rows: 24 });
+    let client = mock.main_client_id;
+    for make in FOCUSED_REQUESTS {
+        mock.to_screen.send(make(client, None)).unwrap();
+    }
+    let screen_thread = mock.run(None, vec![]);
+    let answers = Answers::new();
+    mock.to_screen
+        .send(ScreenInstruction::MoveTab {
+            tab: TabTarget::Id(MISSING),
+            direction: Direction::Right,
+            completion: answers.completion("move"),
+        })
+        .unwrap();
+    mock.to_screen
+        .send(ScreenInstruction::CloseFocus {
+            target: PaneTarget::Pane(PaneId::Terminal(TerminalId::new(99))),
+            completion: answers.completion("close"),
+        })
+        .unwrap();
+
+    let answered = answers.wait_for(2);
+    mock.teardown(vec![screen_thread]);
+    for (label, result) in answered {
+        assert!(
+            result
+                .error_message
+                .as_deref()
+                .is_some_and(|error| error.contains("not found")),
+            "{label}: {result:?}"
+        );
+    }
+}

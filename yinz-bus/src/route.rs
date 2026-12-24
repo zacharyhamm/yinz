@@ -63,6 +63,8 @@ pub struct NotificationEnd {
     /// Reported as the error when the handle drops before an owner confirms: see
     /// `require_confirmation`.
     unconfirmed_failure: Option<String>,
+    /// An owner said the work is done: see `confirm`.
+    done: bool,
     pub switch_source_retained: bool,
     pub agent_tab: Option<AgentTabPlacement>,
     pub created_tab_id: Option<TabId>,
@@ -108,6 +110,7 @@ impl Clone for NotificationEnd {
             plugin_build_target: self.plugin_build_target,
             placement_pending: self.placement_pending,
             unconfirmed_failure: self.unconfirmed_failure.clone(),
+            done: self.done,
             switch_source_retained: self.switch_source_retained,
             agent_tab: self.agent_tab.clone(),
             created_tab_id: self.created_tab_id,
@@ -134,6 +137,7 @@ impl NotificationEnd {
             plugin_build_target: None,
             placement_pending: false,
             unconfirmed_failure: None,
+            done: false,
             switch_source_retained: false,
             agent_tab: None,
             created_tab_id: None,
@@ -264,6 +268,7 @@ impl NotificationEnd {
             plugin_build_target: None,
             placement_pending: false,
             unconfirmed_failure: None,
+            done: false,
             switch_source_retained: false,
             agent_tab: None,
             created_tab_id: None,
@@ -314,9 +319,11 @@ impl NotificationEnd {
         self.unconfirmed_failure = Some(failure);
     }
 
-    /// The work `require_confirmation` waits for is done.
+    /// The work is done: what `require_confirmation` waits for, and whatever becomes of the rest
+    /// of the request ([`answer_after`]).
     pub fn confirm(&mut self) {
         self.unconfirmed_failure = None;
+        self.done = true;
     }
 
     pub fn set_error_message(&mut self, message: String) {
@@ -382,7 +389,84 @@ impl Drop for NotificationEnd {
                 error_message: self.error_message.take(),
                 stdout_message: self.stdout_message.take(),
             };
-            let _ = tx.send(result);
+            let says_nothing = !self.done
+                && !result.switch_source_retained
+                && result.agent_tab.is_none()
+                && result.exit_status.is_none()
+                && result.affected_pane_id.is_none()
+                && result.affected_tab_id.is_none()
+                && result.created_tab_id.is_none()
+                && result.error_message.is_none()
+                && result.stdout_message.is_none();
+            if says_nothing {
+                RequestAnswers::hold_or_send(tx, result);
+            } else {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
+/// Runs `request`, holding back the answer of each completion this thread drops meanwhile without
+/// saying how its work went. Dropping a completion otherwise reads as success, and a request that
+/// returns early drops the one it was given: if it fails, those completions carry its error and
+/// exit status 1. A completion that already says something, or was handed to another thread, is
+/// left alone. Nested requests answer for their own completions.
+pub fn answer_after<T>(request: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let mut answers = RequestAnswers::begin();
+    let result = request();
+    answers.failure = result.as_ref().err().map(|error| format!("{error:#}"));
+    result
+}
+
+type HeldAnswer = (
+    oneshot::Sender<ActionCompletionResult>,
+    ActionCompletionResult,
+);
+
+thread_local! {
+    static HELD_ANSWERS: std::cell::RefCell<Vec<Vec<HeldAnswer>>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+struct RequestAnswers {
+    failure: Option<String>,
+}
+
+impl RequestAnswers {
+    fn begin() -> Self {
+        HELD_ANSWERS.with_borrow_mut(|requests| requests.push(vec![]));
+        RequestAnswers {
+            // What a request that panics leaves behind.
+            failure: Some("the request ended before it was finished".into()),
+        }
+    }
+
+    fn hold_or_send(
+        sender: oneshot::Sender<ActionCompletionResult>,
+        result: ActionCompletionResult,
+    ) {
+        let mut answer = Some((sender, result));
+        // A thread that is exiting has no request to wait for.
+        let _ = HELD_ANSWERS.try_with(|requests| {
+            if let Some(request) = requests.borrow_mut().last_mut() {
+                request.extend(answer.take());
+            }
+        });
+        if let Some((sender, result)) = answer {
+            let _ = sender.send(result);
+        }
+    }
+}
+
+impl Drop for RequestAnswers {
+    fn drop(&mut self) {
+        let held = HELD_ANSWERS.with_borrow_mut(Vec::pop).unwrap_or_default();
+        for (sender, mut result) in held {
+            if let Some(failure) = &self.failure {
+                result.exit_status = Some(1);
+                result.error_message = Some(failure.clone());
+            }
+            let _ = sender.send(result);
         }
     }
 }

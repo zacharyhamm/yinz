@@ -312,6 +312,10 @@ impl ScreenInstruction {
             | I::SwitchTabNext(client, _)
             | I::SwitchTabPrev(client, _)
             | I::ToggleTab(client, _)
+            | I::Copy(client, _)
+            | I::BreakPane(_, client, _)
+            | I::BreakPaneRight(client, _)
+            | I::BreakPaneLeft(client, _)
             | I::TerminalPixelDimensions(client, _)
             | I::PaneMetrics(client, _)
             | I::PaneMouse(client, _)
@@ -511,7 +515,6 @@ impl ScreenInstruction {
             | I::SetLightTheme(..)
             | I::ToggleTheme(..)
             | I::ChangeModeForAllClients(..)
-            | I::Copy(..)
             | I::UpdateSearch(..)
             | I::SearchDown(..)
             | I::SearchUp(..)
@@ -530,9 +533,6 @@ impl ScreenInstruction {
             | I::StartOrReloadPluginPane(..)
             | I::CancelPluginPermission(..)
             | I::RequestPluginPermissions(..)
-            | I::BreakPane(..)
-            | I::BreakPaneRight(..)
-            | I::BreakPaneLeft(..)
             | I::WarpTab { .. }
             | I::UpdateSessionInfos(..)
             | I::SerializeLayoutForResurrection

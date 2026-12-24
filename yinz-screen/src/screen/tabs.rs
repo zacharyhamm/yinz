@@ -471,6 +471,20 @@ impl Screen {
         }
     }
 
+    /// The same, for a tab id that names no tab.
+    pub(super) fn report_tab_not_found(tab_id: TabId, completion_tx: &mut Option<NotificationEnd>) {
+        Self::fail_request(format!("Tab with id {tab_id} not found"), completion_tx);
+    }
+
+    /// Says `message` in the log and, with exit status 1, on the completion.
+    pub(super) fn fail_request(message: String, completion_tx: &mut Option<NotificationEnd>) {
+        log::error!("{message}");
+        if let Some(completion_tx) = completion_tx.as_mut() {
+            completion_tx.set_exit_status(1);
+            completion_tx.set_error_message(message);
+        }
+    }
+
     /// Refuse a pane- or tab-targeted instruction whose target kind none of its producers sends,
     /// as a missing pane is reported: an error naming the operation and the kind goes to the log
     /// and, with exit status 1, to the completion.

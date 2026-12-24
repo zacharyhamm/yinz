@@ -59,6 +59,25 @@ impl From<(ClientId, Config)> for ThreadConfigChange {
     }
 }
 
+/// The thread at the other end of a session channel is gone. It is the context of the error a
+/// failed send returns, so a thread that contains the failures of single requests can still tell
+/// that it lost a worker it cannot run without.
+#[derive(Debug)]
+pub struct WorkerGone(&'static str);
+
+impl std::fmt::Display for WorkerGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to send message to {}", self.0)
+    }
+}
+
+impl WorkerGone {
+    /// Whether `error`, under any context added since, comes from such a send.
+    pub fn caused(error: &anyhow::Error) -> bool {
+        error.is::<Self>()
+    }
+}
+
 /// A container for senders to the different threads in yinz on the server side
 #[derive(Default, Clone)]
 pub struct ThreadSenders {
@@ -220,7 +239,7 @@ impl ThreadSenders {
             Delivery::BestEffort => sender.send(instruction),
         }
         .to_anyhow()
-        .context("failed to send message to screen")
+        .context(WorkerGone("screen"))
     }
 
     pub fn send_to_pty(&self, instruction: PtyInstruction) -> Result<()> {
@@ -230,7 +249,7 @@ impl ThreadSenders {
             Delivery::BestEffort => sender.send(instruction),
         }
         .to_anyhow()
-        .context("failed to send message to pty")
+        .context(WorkerGone("pty"))
     }
 
     /// Sends `instruction` to the plugin thread. A `PluginEvent` or `PluginReply` is refused: an
@@ -289,7 +308,7 @@ impl ThreadSenders {
             sender.send(instruction)
         }
         .to_anyhow()
-        .context("failed to send message to plugin")
+        .context(WorkerGone("plugin"))
     }
 
     pub fn send_to_server(&self, instruction: ServerInstruction) -> Result<()> {
@@ -298,7 +317,7 @@ impl ThreadSenders {
             .context("failed to get server sender")?
             .send(instruction)
             .to_anyhow()
-            .context("failed to send message to server")
+            .context(WorkerGone("server"))
     }
     pub fn send_to_pty_writer(&self, instruction: PtyWriteInstruction) -> Result<()> {
         if crate::os_input_output::ResizeCache::prepare(self, &instruction)? {
@@ -316,7 +335,7 @@ impl ThreadSenders {
             .context("failed to get pty writer sender")?
             .send(instruction)
             .to_anyhow()
-            .context("failed to send message to pty writer")
+            .context(WorkerGone("pty writer"))
     }
     pub fn send_to_background_jobs(&self, background_job: BackgroundJob) -> Result<()> {
         self.to_background_jobs
@@ -324,7 +343,7 @@ impl ThreadSenders {
             .context("failed to get background jobs sender")?
             .send(background_job)
             .to_anyhow()
-            .context("failed to send message to background jobs")
+            .context(WorkerGone("background jobs"))
     }
 
     /// A session change must reach the plugin FIFO even if its author disconnects.

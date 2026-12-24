@@ -1523,6 +1523,22 @@ impl crate::screen::MigrationController {
     }
 }
 
+impl super::Screen {
+    /// Ends the adoption of another server's session, if one is under way, because of `error`.
+    pub(super) fn fail_adoption_in_progress(&mut self, error: &anyhow::Error) {
+        if self
+            .transfer
+            .migration
+            .as_ref()
+            .is_some_and(|state| state.stage == Stage::Adopting)
+        {
+            self.disarm_provisional_text();
+            self.transfer
+                .fail_migration_adoption(format!("session adoption failed: {error:#}"));
+        }
+    }
+}
+
 impl super::MigrationController {
     pub(super) fn on_client_removed(&mut self, client_id: ClientId) {
         self.pending_update_client_ready.remove(&client_id);
@@ -1581,6 +1597,10 @@ impl super::MigrationController {
 
 #[cfg(test)]
 impl super::MigrationController {
+    pub(super) fn migration_stage_for_test(&self) -> Option<Stage> {
+        self.migration.as_ref().map(|state| state.stage)
+    }
+
     /// Puts the controller at `stage` of a handoff, or preparing one when `stage` is `None`,
     /// without the work that reaches it, so a test can ask what each point admits.
     pub(super) fn enter_migration_stage_for_test(&mut self, stage: Option<Stage>) {

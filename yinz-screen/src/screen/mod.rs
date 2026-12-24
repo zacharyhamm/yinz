@@ -238,7 +238,7 @@ macro_rules! active_tab_and_connected_client_id {
                 if let Some(client_id) = $screen.get_first_client_id() {
                     match $screen.get_active_tab_mut(client_id) {
                         Ok(active_tab) => {
-                            $closure(active_tab, client_id)?;
+                            $closure(active_tab, client_id).non_fatal();
                         },
                         Err(err) => Err::<(), _>(err).non_fatal(),
                     }
@@ -1879,14 +1879,12 @@ impl Screen {
     }
 
     /// Returns an immutable reference to this [`Screen`]'s previous active [`Tab`].
-    /// Consumes the last entry in tab history.
+    /// Consumes the last entry in tab history. A client whose first tab has not landed has none.
     pub fn get_previous_tab(&mut self, client_id: ClientId) -> Result<Option<&Tab>> {
         let group = self.group_for_client(Some(client_id));
-        let history = self
-            .core
-            .tab_history
-            .get_mut(&client_id)
-            .context("missing tab history")?;
+        let Some(history) = self.core.tab_history.get_mut(&client_id) else {
+            return Ok(None);
+        };
         let previous = history.iter().rposition(|id| {
             self.core.default_mode_info.tab_groups == Some(false)
                 || self.core.tab_group_ids.get(id) == Some(&group)
@@ -2695,6 +2693,10 @@ impl Screen {
     }
 
     pub fn move_tab_by_id(&mut self, tab_id: TabId, direction: Direction) -> Result<()> {
+        if !self.core.tabs.contains_key(&tab_id) {
+            log::error!("Tab with id {} not found", tab_id);
+            return Ok(());
+        }
         if self.tab_groups_enabled()
             && self.core.tab_groups.len() > 1
             && matches!(direction, Direction::Left | Direction::Right)
@@ -2728,8 +2730,6 @@ impl Screen {
                 _ => return Ok(()),
             }
             self.log_and_report_session_state()?;
-        } else {
-            log::error!("Tab with id {} not found", tab_id);
         }
         Ok(())
     }
@@ -5520,231 +5520,236 @@ fn find_already_running_panes(
     (tiled_to_ignore, floating_indices)
 }
 
+/// Handles the events that waited for a plugin's pane, each whatever becomes of the others: they
+/// are not kept. Returns the first failure.
 fn replay_pending_plugin_events(
     screen: &mut Screen,
     pending_events: Vec<ScreenInstruction>,
 ) -> Result<()> {
+    let mut replayed = Ok(());
     for event in pending_events {
-        let event = match event {
-            ScreenInstruction::CloseSelf(plugin, client) => {
-                screen.close_self_instruction(plugin, client)
-            },
-            ScreenInstruction::ClosePane(id, None, None, status) => {
-                match screen.replacement_exit_command(id) {
-                    Some(command) => ScreenInstruction::HoldPane(id, status, command),
-                    None => ScreenInstruction::ClosePane(id, None, None, status),
-                }
-            },
-            event => event,
-        };
-        match event {
-            event @ ScreenInstruction::RequestPluginPermissions(..) => {
-                screen.core.bus.senders.send_to_screen(event)?;
-            },
-            ScreenInstruction::AgentReport(report, accepted_at) => {
-                thread_main::apply_queued_agent_report(screen, &report, accepted_at)?;
-            },
-            ScreenInstruction::ClosePane(id, _, _, _)
-                if screen.core.destroyed_panes.contains(&id)
-                    && screen.tab_containing_pane(id).is_none() => {},
-            ScreenInstruction::ClosePane(id, Some(_), completion_tx, _)
-            | ScreenInstruction::ClosePane(id, _, completion_tx @ Some(_), _) => {
-                // Close before replaying later events: a queued close_self must not restore
-                // the source that this explicit close is meant to destroy.
-                screen.close_pane_explicitly(id, completion_tx);
-                let client_ids: Vec<_> = screen.core.active_tab_ids.keys().copied().collect();
-                for client_id in client_ids {
-                    screen.sync_scroll_mode_on_focus(client_id)?;
-                }
-                screen.render()?;
-            },
-            ScreenInstruction::PluginBytes(plugin_render_assets) => {
-                // pipes were already unblocked when these bytes first arrived
-                for unhandled in screen.handle_plugin_render_assets(plugin_render_assets)? {
-                    log::error!(
-                        "Could not replay pending plugin bytes for missing plugin {}",
-                        unhandled.plugin_id
-                    );
-                }
-            },
-            ScreenInstruction::ShowPluginCursor(plugin_id, client_id, cursor_position) => {
-                if !screen.show_plugin_cursor(plugin_id, client_id, cursor_position) {
-                    log::error!(
-                        "Could not replay pending plugin cursor for missing plugin {plugin_id}"
-                    );
-                }
-                screen.render()?;
-            },
-            ScreenInstruction::PaneTabs {
-                command,
-                client_id,
-                response,
-            } => {
-                let result = screen
-                    .pane_tabs_command(command, client_id)
-                    .map_err(|error| error.to_string());
-                let _ = response.send(result);
-                screen.render()?;
-            },
-            ScreenInstruction::OverlayTabCwd {
+        let result = crate::route::answer_after(|| replay_pending_plugin_event(screen, event));
+        if replayed.is_ok() {
+            replayed = result;
+        } else {
+            result.non_fatal();
+        }
+    }
+    replayed
+}
+
+fn replay_pending_plugin_event(screen: &mut Screen, event: ScreenInstruction) -> Result<()> {
+    let event = match event {
+        ScreenInstruction::CloseSelf(plugin, client) => {
+            screen.close_self_instruction(plugin, client)
+        },
+        ScreenInstruction::ClosePane(id, None, None, status) => {
+            match screen.replacement_exit_command(id) {
+                Some(command) => ScreenInstruction::HoldPane(id, status, command),
+                None => ScreenInstruction::ClosePane(id, None, None, status),
+            }
+        },
+        event => event,
+    };
+    match event {
+        event @ ScreenInstruction::RequestPluginPermissions(..) => {
+            screen.core.bus.senders.send_to_screen(event)?;
+        },
+        ScreenInstruction::AgentReport(report, accepted_at) => {
+            thread_main::apply_queued_agent_report(screen, &report, accepted_at)?;
+        },
+        ScreenInstruction::ClosePane(id, _, _, _)
+            if screen.core.destroyed_panes.contains(&id)
+                && screen.tab_containing_pane(id).is_none() => {},
+        ScreenInstruction::ClosePane(id, Some(_), completion_tx, _)
+        | ScreenInstruction::ClosePane(id, _, completion_tx @ Some(_), _) => {
+            // Close before replaying later events: a queued close_self must not restore
+            // the source that this explicit close is meant to destroy.
+            screen.close_pane_explicitly(id, completion_tx);
+            let client_ids: Vec<_> = screen.core.active_tab_ids.keys().copied().collect();
+            for client_id in client_ids {
+                screen.sync_scroll_mode_on_focus(client_id)?;
+            }
+            screen.render()?;
+        },
+        ScreenInstruction::PluginBytes(plugin_render_assets) => {
+            // pipes were already unblocked when these bytes first arrived
+            for unhandled in screen.handle_plugin_render_assets(plugin_render_assets)? {
+                log::error!(
+                    "Could not replay pending plugin bytes for missing plugin {}",
+                    unhandled.plugin_id
+                );
+            }
+        },
+        ScreenInstruction::ShowPluginCursor(plugin_id, client_id, cursor_position) => {
+            if !screen.show_plugin_cursor(plugin_id, client_id, cursor_position) {
+                log::error!(
+                    "Could not replay pending plugin cursor for missing plugin {plugin_id}"
+                );
+            }
+            screen.render()?;
+        },
+        ScreenInstruction::PaneTabs {
+            command,
+            client_id,
+            response,
+        } => {
+            let result = screen
+                .pane_tabs_command(command, client_id)
+                .map_err(|error| error.to_string());
+            let _ = response.send(result);
+            screen.render()?;
+        },
+        ScreenInstruction::OverlayTabCwd {
+            id,
+            cwd,
+            caller_cwd,
+            caller_terminal_pane_id,
+            caller_terminal_pane_ref,
+        } => {
+            screen.overlay_tab_cwd(
                 id,
                 cwd,
                 caller_cwd,
                 caller_terminal_pane_id,
                 caller_terminal_pane_ref,
-            } => {
-                screen.overlay_tab_cwd(
-                    id,
-                    cwd,
-                    caller_cwd,
-                    caller_terminal_pane_id,
-                    caller_terminal_pane_ref,
-                )?;
-            },
-            ScreenInstruction::PaneTabLoaded {
-                id,
-                index,
-                generation,
-                result,
-                client_id: _,
-            } => {
-                screen.pane_tab_loaded(id, index, generation, result)?;
-                screen.render()?;
-            },
-            ScreenInstruction::Multipane {
-                operation,
-                client_id,
-                response,
-            } => {
-                let result = screen
-                    .multipane_command(operation, client_id)
-                    .map_err(|error| error.to_string());
-                let _ = response.send(result);
-            },
-            ScreenInstruction::ChangeOverlayCoordinates(
-                coordinates,
-                override_user_placement,
-                _,
-            ) => {
-                screen.change_overlay_coordinates(coordinates, override_user_placement);
-                screen.render()?;
-            },
-            ScreenInstruction::UpdatePluginLoadingStage(plugin_id, loading_indication) => {
-                if !screen.update_plugin_loading_stage(plugin_id, loading_indication) {
-                    log::error!(
-                        "Could not replay pending loading stage for missing plugin {plugin_id}"
-                    );
-                }
-                screen.render()?;
-            },
-            ScreenInstruction::StartPluginLoadingIndication(plugin_id, loading_indication) => {
-                if !screen.start_plugin_loading_indication(plugin_id, loading_indication) {
-                    log::error!(
-                        "Could not replay pending loading indication for missing plugin {plugin_id}"
-                    );
-                }
-                screen.render()?;
-            },
-            ScreenInstruction::StartClientPluginLoadingIndication(
+            )?;
+        },
+        ScreenInstruction::PaneTabLoaded {
+            id,
+            index,
+            generation,
+            result,
+            client_id: _,
+        } => {
+            screen.pane_tab_loaded(id, index, generation, result)?;
+            screen.render()?;
+        },
+        ScreenInstruction::Multipane {
+            operation,
+            client_id,
+            response,
+        } => {
+            let result = screen
+                .multipane_command(operation, client_id)
+                .map_err(|error| error.to_string());
+            let _ = response.send(result);
+        },
+        ScreenInstruction::ChangeOverlayCoordinates(coordinates, override_user_placement, _) => {
+            screen.change_overlay_coordinates(coordinates, override_user_placement);
+            screen.render()?;
+        },
+        ScreenInstruction::UpdatePluginLoadingStage(plugin_id, loading_indication) => {
+            if !screen.update_plugin_loading_stage(plugin_id, loading_indication) {
+                log::error!(
+                    "Could not replay pending loading stage for missing plugin {plugin_id}"
+                );
+            }
+            screen.render()?;
+        },
+        ScreenInstruction::StartPluginLoadingIndication(plugin_id, loading_indication) => {
+            if !screen.start_plugin_loading_indication(plugin_id, loading_indication) {
+                log::error!(
+                    "Could not replay pending loading indication for missing plugin {plugin_id}"
+                );
+            }
+            screen.render()?;
+        },
+        ScreenInstruction::StartClientPluginLoadingIndication(
+            plugin_id,
+            client_id,
+            loading_indication,
+        ) => {
+            if !screen.start_client_plugin_loading_indication(
                 plugin_id,
                 client_id,
                 loading_indication,
-            ) => {
-                if !screen.start_client_plugin_loading_indication(
-                    plugin_id,
-                    client_id,
-                    loading_indication,
-                ) {
-                    log::error!(
+            ) {
+                log::error!(
                         "Could not replay pending client loading indication for missing plugin {plugin_id}"
                     );
+            }
+            screen.render()?;
+        },
+        ScreenInstruction::ClosePane(pane_id, client_id, completion_tx, exit_status) => {
+            // Buffered only by the pty's "the child exited" road, which is the one that
+            // means a command pane's exit; the guard is the same as the live handler's.
+            if client_id.is_none()
+                && completion_tx.is_none()
+                && let Some(run_command) = screen
+                    .tab_containing_pane(pane_id)
+                    .and_then(|tab| tab.pane_run_command(pane_id))
+            {
+                screen.fire_pane_exit_hook(pane_id, exit_status, &run_command, false);
+            }
+            if let PaneId::Plugin(plugin_id) = pane_id {
+                screen.drop_quit_notice(plugin_id);
+            }
+            let mut found = false;
+            for tab in screen.core.tabs.values_mut() {
+                if tab.get_all_pane_ids().contains(&pane_id) {
+                    tab.close_pane(pane_id, false, exit_status);
+                    found = true;
+                    break;
                 }
-                screen.render()?;
-            },
-            ScreenInstruction::ClosePane(pane_id, client_id, completion_tx, exit_status) => {
-                // Buffered only by the pty's "the child exited" road, which is the one that
-                // means a command pane's exit; the guard is the same as the live handler's.
-                if client_id.is_none()
-                    && completion_tx.is_none()
-                    && let Some(run_command) = screen
-                        .tab_containing_pane(pane_id)
-                        .and_then(|tab| tab.pane_run_command(pane_id))
-                {
-                    screen.fire_pane_exit_hook(pane_id, exit_status, &run_command, false);
+            }
+            if !found {
+                log::error!("Could not replay pending close for missing plugin pane {pane_id:?}");
+            } else if screen.tab_containing_pane(pane_id).is_none() {
+                screen.cleanup_closed_pane(pane_id);
+            }
+            screen.clear_nested_guest(pane_id);
+            screen
+                .core
+                .bus
+                .senders
+                .send_to_pty(PtyInstruction::ClosePane(pane_id, None))
+                .non_fatal();
+            screen.log_and_report_session_state().non_fatal();
+            screen.retain_only_existing_panes_in_pane_groups();
+        },
+        ScreenInstruction::RestoreHeldPane(pane_id, held) => {
+            screen.restore_held_pane(pane_id, &held);
+            screen.log_and_report_session_state().non_fatal();
+        },
+        ScreenInstruction::HoldPane(pane_id, exit_status, run_command) => {
+            screen.invalidate_agent_lifecycle(pane_id, "held");
+            let is_first_run = false;
+            let mut found = false;
+            let mut pane_is_agent = false;
+            let mut queued_respawn = None;
+            for tab in screen.core.tabs.values_mut() {
+                if tab.get_all_pane_ids().contains(&pane_id) {
+                    queued_respawn =
+                        tab.hold_pane(pane_id, exit_status, is_first_run, run_command.clone());
+                    found = true;
+                    pane_is_agent = tab.pane_is_agent(pane_id);
+                    break;
                 }
-                if let PaneId::Plugin(plugin_id) = pane_id {
-                    screen.drop_quit_notice(plugin_id);
-                }
-                let mut found = false;
-                for tab in screen.core.tabs.values_mut() {
-                    if tab.get_all_pane_ids().contains(&pane_id) {
-                        tab.close_pane(pane_id, false, exit_status);
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    log::error!(
-                        "Could not replay pending close for missing plugin pane {pane_id:?}"
-                    );
-                } else if screen.tab_containing_pane(pane_id).is_none() {
-                    screen.cleanup_closed_pane(pane_id);
-                }
-                screen.clear_nested_guest(pane_id);
-                screen
-                    .core
-                    .bus
-                    .senders
-                    .send_to_pty(PtyInstruction::ClosePane(pane_id, None))
-                    .non_fatal();
-                screen.log_and_report_session_state().non_fatal();
-                screen.retain_only_existing_panes_in_pane_groups();
-            },
-            ScreenInstruction::RestoreHeldPane(pane_id, held) => {
-                screen.restore_held_pane(pane_id, &held);
-                screen.log_and_report_session_state().non_fatal();
-            },
-            ScreenInstruction::HoldPane(pane_id, exit_status, run_command) => {
-                screen.invalidate_agent_lifecycle(pane_id, "held");
-                let is_first_run = false;
-                let mut found = false;
-                let mut pane_is_agent = false;
-                let mut queued_respawn = None;
-                for tab in screen.core.tabs.values_mut() {
-                    if tab.get_all_pane_ids().contains(&pane_id) {
-                        queued_respawn =
-                            tab.hold_pane(pane_id, exit_status, is_first_run, run_command.clone());
-                        found = true;
-                        pane_is_agent = tab.pane_is_agent(pane_id);
-                        break;
-                    }
-                }
-                if found {
-                    screen.refresh_agent_worktrees();
-                    screen.fire_pane_exit_hook(pane_id, exit_status, &run_command, true);
-                    screen.fire_agent_exit_hook(pane_id, exit_status, &run_command, pane_is_agent);
-                    if let Some((terminal_pane_id, run_command, keep_scrollback)) = queued_respawn {
-                        screen.run_command_in_pane_with_id(
-                            terminal_pane_id,
-                            run_command,
-                            keep_scrollback,
-                        );
-                    }
-                }
-                if !found {
-                    log::error!(
-                        "Could not replay pending hold for missing plugin pane {pane_id:?}"
+            }
+            if found {
+                screen.refresh_agent_worktrees();
+                screen.fire_pane_exit_hook(pane_id, exit_status, &run_command, true);
+                screen.fire_agent_exit_hook(pane_id, exit_status, &run_command, pane_is_agent);
+                if let Some((terminal_pane_id, run_command, keep_scrollback)) = queued_respawn {
+                    screen.run_command_in_pane_with_id(
+                        terminal_pane_id,
+                        run_command,
+                        keep_scrollback,
                     );
                 }
-                screen.log_and_report_session_state()?;
-                screen.render()?;
-            },
-            unexpected => {
-                log::error!(
-                    "Ignoring unexpected pending plugin event during inline replay: {unexpected:?}"
-                );
-            },
-        }
+            }
+            if !found {
+                log::error!("Could not replay pending hold for missing plugin pane {pane_id:?}");
+            }
+            screen.log_and_report_session_state()?;
+            screen.render()?;
+        },
+        unexpected => {
+            log::error!(
+                "Ignoring unexpected pending plugin event during inline replay: {unexpected:?}"
+            );
+        },
     }
     Ok(())
 }

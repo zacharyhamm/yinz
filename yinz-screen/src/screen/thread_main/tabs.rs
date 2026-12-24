@@ -621,9 +621,11 @@ pub(super) fn move_tab_with_tab_id(
     screen: &mut Screen,
     tab_id: TabId,
     direction: Direction,
-    _completion_tx: Option<NotificationEnd>,
+    mut completion_tx: Option<NotificationEnd>,
 ) -> Result<()> {
-    if !screen.has_pending_tabs() {
+    if screen.get_tab_by_id(tab_id).is_none() {
+        Screen::report_tab_not_found(tab_id, &mut completion_tx);
+    } else if !screen.has_pending_tabs() {
         screen.move_tab_by_id(tab_id, direction)?;
         screen.render()?;
     } else {
@@ -633,7 +635,7 @@ pub(super) fn move_tab_with_tab_id(
             .push(ScreenInstruction::MoveTab {
                 tab: TabTarget::Id(tab_id),
                 direction,
-                completion: _completion_tx,
+                completion: completion_tx,
             });
     }
     Ok(())

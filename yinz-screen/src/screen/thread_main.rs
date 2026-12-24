@@ -188,13 +188,21 @@ pub fn screen_thread_main(
                 .sum();
             if state.pending_escape_count != pending_now {
                 state.pending_escape_count = pending_now;
-                screen.render()?;
-                screen.sync_animation_clock(Instant::now())?;
+                contain(&mut screen, "repaint cancelled escapes", |screen| {
+                    screen.render()?;
+                    screen.sync_animation_clock(Instant::now())
+                })?;
             }
-            screen.expire_notification_requests(Instant::now())?;
-            screen.expire_sync_output(Instant::now())?;
+            contain(&mut screen, "expire notification requests", |screen| {
+                screen.expire_notification_requests(Instant::now())
+            })?;
+            contain(&mut screen, "expire synchronized output", |screen| {
+                screen.expire_sync_output(Instant::now())
+            })?;
             screen.expire_input_acks(Instant::now());
-            screen.expire_cutout_waits(Instant::now())?;
+            contain(&mut screen, "expire cutout waits", |screen| {
+                screen.expire_cutout_waits(Instant::now())
+            })?;
         }
         let deadline = if !screen.migration_blocks_normal_work() {
             [
@@ -243,6 +251,32 @@ pub fn screen_thread_main(
         }
     }
     Ok(())
+}
+
+/// Runs one request, or one step the thread takes on its own, so that its failure stays its own:
+/// the error is logged, answered on the completion the work was given, and `None` returned. Every
+/// pane in the session depends on this thread, so only the loss of another of the session's
+/// threads is returned to end it.
+///
+/// A session being adopted from another server must land whole. There an error also fails the
+/// adoption, whose coordinator then recovers the source instead of waiting.
+fn contain<T>(
+    screen: &mut Screen,
+    what: &str,
+    work: impl FnOnce(&mut Screen) -> Result<T>,
+) -> Result<Option<T>> {
+    let error = match yinz_bus::route::answer_after(|| work(screen)) {
+        Ok(done) => return Ok(Some(done)),
+        Err(error) => error,
+    };
+    if yinz_bus::thread_bus::WorkerGone::caused(&error) {
+        return Err(error).with_context(|| format!("failed to handle {what}"));
+    }
+    screen.fail_adoption_in_progress(&error);
+    Err::<(), _>(error)
+        .with_context(|| format!("failed to handle {what}"))
+        .non_fatal();
+    Ok(None)
 }
 
 /// Whether `event` reports for an attachment the session has already retired, and so is
@@ -306,7 +340,11 @@ pub(super) fn process_instruction(
         let Some(event) = screen.settle_headless_target(event) else {
             break 'instruction;
         };
-        if dispatch::dispatch(screen, state, event)?.is_break() {
+        let label: &'static str = (&event).into();
+        let flow = contain(screen, label, |screen| {
+            dispatch::dispatch(screen, state, event)
+        })?;
+        if flow.is_some_and(|flow| flow.is_break()) {
             return Ok(std::ops::ControlFlow::Break(()));
         }
     }
@@ -325,7 +363,9 @@ pub(super) fn process_instruction(
         .context("failed to settle shell sizes after instruction")
         .non_fatal();
     screen.revalidate_launches();
-    screen.confirm_terminal_placements(&mut state.terminal_placements, &state.pending)?;
+    contain(screen, "terminal placements", |screen| {
+        screen.confirm_terminal_placements(&mut state.terminal_placements, &state.pending)
+    })?;
     if !screen.migration_blocks_normal_work() {
         screen.reconcile_project_contexts();
     }

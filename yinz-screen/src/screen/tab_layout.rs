@@ -158,12 +158,14 @@ impl Screen {
             }
             for tab_id in cleanup.surplus {
                 if self.core.tabs.contains_key(&tab_id) {
-                    self.close_tab_by_id(tab_id)?;
+                    // Each tab is settled whatever becomes of the others, and the events that
+                    // waited for this layout go ahead: nothing would let them go later.
+                    self.close_tab_by_id(tab_id).non_fatal();
                 }
             }
         } else {
             for tab_id in cleanup.reserved {
-                self.recover_pending_tab(tab_id, None)?;
+                self.recover_pending_tab(tab_id, None).non_fatal();
             }
         }
 
@@ -183,6 +185,14 @@ impl Screen {
         }
 
         result
+    }
+
+    fn go_on_after_landing(&mut self, step: Result<()>) {
+        if let Err(error) = &step {
+            self.fail_adoption_in_progress(error);
+        }
+        step.context("failed to finish landing a layout")
+            .non_fatal();
     }
 
     /// Pending tabs can already hold panes moved or adopted before their layout arrives.
@@ -484,25 +494,31 @@ impl Screen {
                 self.fire_agent_start_for_new_pane(*pane_id);
             }
         }
+        // The tab has landed. From here a step that fails must not keep back the output and the
+        // requests that waited for it: nothing would let them go later.
         for (terminal_id, _, agent) in adopted_terminals {
             let Some(agent) = agent else {
                 continue;
             };
             let pane_id = PaneId::Terminal(terminal_id);
-            if !apply_pane_agent_report(self, pane_id, Some(agent))? {
+            let reported = apply_pane_agent_report(self, pane_id, Some(agent));
+            if reported.as_ref().is_ok_and(|found| !found) {
                 Err::<(), _>(anyhow!(
                     "adopted agent record refers to missing terminal pane {terminal_id}"
                 ))
                 .non_fatal();
             }
+            self.go_on_after_landing(reported.map(|_| ()));
         }
         if !self.has_pending_tabs() {
-            self.apply_deferred_tab_switches(&mut pending.tab_switches)?;
+            let switched = self.apply_deferred_tab_switches(&mut pending.tab_switches);
+            self.go_on_after_landing(switched);
             if should_change_focus_to_new_tab
                 && !layout_failed
                 && let Some(tab_position) = self.get_tab_position_by_id(tab_id)
             {
-                self.switch_active_tab(tab_position, None, true, client_id)?;
+                let switched = self.switch_active_tab(tab_position, None, true, client_id);
+                self.go_on_after_landing(switched);
             }
         } else if should_change_focus_to_new_tab && !layout_failed {
             // The requester can depart before the final tab lands. Keep its original
@@ -547,14 +563,16 @@ impl Screen {
                             .register_blocking_plugin(*plugin_id, *render_client);
                     }
                     if let Some(pending_events) = pending.waiting_for_pane.remove(&pane_id) {
-                        replay_pending_plugin_events(self, pending_events)?;
+                        let replayed = replay_pending_plugin_events(self, pending_events);
+                        self.go_on_after_landing(replayed);
                     }
                 }
             }
         }
         if removed_plugin_panes {
             self.retain_only_existing_panes_in_pane_groups();
-            self.log_and_report_session_state()?;
+            let reported = self.log_and_report_session_state();
+            self.go_on_after_landing(reported);
         }
 
         self.refresh_agent_worktrees();

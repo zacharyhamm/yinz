@@ -11,7 +11,17 @@ use yinz_types::internal_ids::TabId;
 
 // Reports and output waiting for creation are applied before newer instructions already in
 // the queue. Re-enqueuing them at the tail would invert state and byte arrival order.
+/// Handles an event that waited for a pane, a tab or a client. It answers for its own completion:
+/// the request that let it go ahead can fail without failing it.
 pub(super) fn replay_pending_pane_event(
+    screen: &mut Screen,
+    event: ScreenInstruction,
+    pending: &mut PendingEvents,
+) -> Result<()> {
+    crate::route::answer_after(|| replay_event(screen, event, pending))
+}
+
+fn replay_event(
     screen: &mut Screen,
     event: ScreenInstruction,
     pending: &mut PendingEvents,

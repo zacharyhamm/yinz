@@ -2323,6 +2323,7 @@ mod plugin_launch;
 mod quit;
 mod reconfigure;
 mod render_pacing;
+mod request_failures;
 mod reveal_pane;
 mod same_worktree;
 mod scroll_and_warp;
