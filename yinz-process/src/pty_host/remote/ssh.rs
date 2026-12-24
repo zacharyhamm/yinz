@@ -24,7 +24,8 @@ use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use yinz_types::internal_ids::TerminalId;
 
@@ -35,7 +36,8 @@ use yinz_types::input::command::RunCommand;
 
 pub use crate::ssh::SshOptions;
 use crate::ssh::{
-    bootstrap_output, ssh_option_value, validate_ssh_host, HostForward, BOOTSTRAP_TIMEOUT,
+    bootstrap_output, check_cancelled, ssh_option_value, validate_ssh_host, HostForward,
+    BOOTSTRAP_TIMEOUT,
 };
 #[cfg(test)]
 use crate::ssh::{SshOutputCapture, SSH_OUTPUT_CAPACITY};
@@ -62,7 +64,7 @@ const RESUME_RETRY_WINDOW: Duration = Duration::from_millis(1000);
 /// and a bound is the point rather than the number. Before there was one, a
 /// forward whose ssh was alive locally but dead on the wire held the first
 /// resume attempt until TCP itself gave up, and the fallback that rebuilds the
-/// forward was never reached. See `RemoteHosts::resume_through_forward`.
+/// forward was never reached. See `resume_over`.
 const RESUME_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const RESUME_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -121,8 +123,8 @@ fn ensure_local_socket_dir(sockets: &Path) -> Result<PathBuf> {
 /// user, not per session. On a host-only key two yinz sessions belonging to
 /// the same person land on the same path, and then: the second `start_forward`
 /// unlinks and rebinds the socket the first is using, so the first silently
-/// starts routing its panes through the second's ssh; `ensure_forward`'s
-/// liveness probe connects happily to that foreign socket and reports all is
+/// starts routing its panes through the second's ssh; the liveness probe in
+/// `RemoteHosts::connect` connects happily to that foreign socket and reports all is
 /// well; and whichever session closes first deletes the other's socket on its
 /// way out.
 ///
@@ -208,12 +210,31 @@ fn sweep_stale_sockets(dir: &Path, ours: &Path) {
 
 /// Every host this session has panes on.
 pub struct RemoteHosts {
-    forwards: Mutex<HashMap<SshTarget, Arc<HostForward>>>,
+    /// Held only to find a slot, never while ssh runs: a host that cannot be reached must not
+    /// delay the panes of another one, or the end of the session.
+    forwards: Mutex<HashMap<SshTarget, Arc<ForwardSlot>>>,
+    /// Set by [`Self::shutdown`]. Cancels every ssh still starting and refuses new ones.
+    stopped: AtomicBool,
     /// What makes this server's forward sockets its own. See
     /// `local_socket_path`.
     instance: String,
     /// This machine's local socket dir, which holds the control and forward sockets.
     sockets: PathBuf,
+}
+
+/// The forward to one target. Locked while it is probed and built, so panes that need the same
+/// target at once share one ssh.
+///
+/// The `Arc` never leaves the slot: dropping a forward removes its socket, which must not happen
+/// after a replacement has bound the same path.
+type ForwardSlot = Mutex<Option<Arc<HostForward>>>;
+
+/// A connection to a broker, and the forward that carries it.
+struct Link {
+    socket: UnixStream,
+    forward: Weak<HostForward>,
+    /// The forward was already up, so it may have gone stale behind our back.
+    reused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -245,6 +266,7 @@ impl RemoteHosts {
     pub fn new(sockets: PathBuf) -> Self {
         Self {
             forwards: Mutex::new(HashMap::new()),
+            stopped: AtomicBool::new(false),
             instance: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
             sockets,
         }
@@ -261,11 +283,7 @@ impl RemoteHosts {
     /// screen in a state where the far side has not confirmed its child is
     /// running.
     ///
-    /// A cached forward that fails buys one retry through a rebuilt one. The
-    /// liveness probe in `ensure_forward` can only ask whether the *local* end
-    /// accepts, and it always does while the ssh lives — a broker that died
-    /// behind it looks healthy from here right up until the handshake reads EOF.
-    /// Rebuilding re-runs `bootstrap`, which starts a broker again.
+    /// See [`Self::over_forward`] for what happens to a cached forward that fails.
     pub fn open_pane(
         self: &Arc<Self>,
         host: &str,
@@ -324,32 +342,20 @@ impl RemoteHosts {
         terminal_id: TerminalId,
         env: Vec<(String, String)>,
     ) -> Result<(Arc<RemoteConn>, UnixStream)> {
-        // Sampled before the attempt: a forward this call built itself failing is
-        // not something rebuilding it again would fix, and only a reused one has
-        // gone stale behind our back.
-        let was_cached = self.has_cached_forward(&target);
-        match self.try_open_pane(&target, cmd, initial_size, terminal_id, &env) {
-            Err(e) if was_cached && !is_a_real_answer(&e) => {
-                log::warn!(
-                    "retrying a pane on {} through a fresh forward ({e:#})",
-                    target.host
-                );
-                self.forget_forward(&target);
-                self.try_open_pane(&target, cmd, initial_size, terminal_id, &env)
-            },
-            result => result,
-        }
+        self.over_forward(&target, is_a_real_answer, |socket| {
+            self.open_pane_over(socket, &target, cmd, initial_size, terminal_id, &env)
+        })
     }
 
-    fn try_open_pane(
+    fn open_pane_over(
         self: &Arc<Self>,
+        socket: UnixStream,
         target: &SshTarget,
         cmd: &RunCommand,
         initial_size: Option<WireWinsize>,
         terminal_id: TerminalId,
         env: &[(String, String)],
     ) -> Result<(Arc<RemoteConn>, UnixStream)> {
-        let socket = self.connect(target)?;
         let reader_socket = socket
             .try_clone()
             .context("failed to clone a remote pane's socket")?;
@@ -370,53 +376,106 @@ impl RemoteHosts {
         Ok((conn, reader_socket))
     }
 
-    fn has_cached_forward(&self, target: &SshTarget) -> bool {
-        self.forwards
-            .lock()
-            .map(|forwards| forwards.contains_key(target))
-            .unwrap_or(false)
+    /// Talk to `target`'s broker, through the forward this session already has if there is one.
+    ///
+    /// A cached forward that fails buys one retry through a rebuilt one. The probe in
+    /// [`Self::connect`] can only ask whether the *local* end accepts, and it always does while
+    /// the ssh lives — a broker that died behind it looks healthy from here right up until the
+    /// handshake fails. Rebuilding re-runs `bootstrap`, which starts a broker again.
+    ///
+    /// Only a cached one: rebuilding a forward that this call built would not fix it, and against
+    /// a host that cannot be reached it would cost a second ssh timeout. The same goes for an
+    /// error that `is_answer` says came from the broker, which would only repeat it.
+    fn over_forward<T>(
+        &self,
+        target: &SshTarget,
+        is_answer: impl Fn(&anyhow::Error) -> bool,
+        talk: impl Fn(UnixStream) -> Result<T>,
+    ) -> Result<T> {
+        let link = self.connect(target)?;
+        let first = match talk(link.socket) {
+            Err(e) if link.reused && !is_answer(&e) => e,
+            result => return result,
+        };
+        log::warn!(
+            "retrying a pane on {} through a fresh forward ({first:#})",
+            target.host
+        );
+        self.forget_forward(target, &link.forward);
+        self.connect(target)
+            .and_then(|link| talk(link.socket))
+            .map_err(|e| {
+                if is_answer(&e) {
+                    e
+                } else {
+                    e.context("the forward this host already had did not work either")
+                }
+            })
     }
 
-    /// Drop the cached forward to `target`, so the next connect rebuilds it.
-    fn forget_forward(&self, target: &SshTarget) {
-        if let Ok(mut forwards) = self.forwards.lock() {
-            forwards.remove(target);
+    /// The slot of `target`, unless the session is shutting down.
+    fn slot(&self, target: &SshTarget) -> Result<Arc<ForwardSlot>> {
+        let mut forwards = self
+            .forwards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        check_cancelled(Some(&self.stopped))?;
+        Ok(forwards.entry(target.clone()).or_default().clone())
+    }
+
+    /// Drop the forward to `target` that failed, so the next connect rebuilds it. Another pane may
+    /// have replaced it already, and that one stays.
+    fn forget_forward(&self, target: &SshTarget, failed: &Weak<HostForward>) {
+        let Ok(slot) = self.slot(target) else {
+            return;
+        };
+        let mut current = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current
+            .as_ref()
+            .is_some_and(|forward| Arc::as_ptr(forward) == failed.as_ptr())
+        {
+            *current = None;
         }
     }
 
-    fn connect(&self, target: &SshTarget) -> Result<UnixStream> {
-        let forward = self.ensure_forward(target)?;
-        UnixStream::connect(&forward.local_socket).with_context(|| {
+    /// Connect to `target`'s broker, building the forward if it has none that accepts.
+    fn connect(&self, target: &SshTarget) -> Result<Link> {
+        let slot = self.slot(target)?;
+        // A panic leaves the slot empty or with a whole forward, so a poisoned one is usable.
+        let mut current = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The session may have shut down while another pane was building the forward.
+        check_cancelled(Some(&self.stopped))?;
+        if let Some(forward) = current.as_ref()
+            && let Ok(socket) = UnixStream::connect(&forward.local_socket)
+        {
+            return Ok(Link {
+                socket,
+                forward: Arc::downgrade(forward),
+                reused: true,
+            });
+        }
+        // A master whose ssh has died leaves a socket that accepts nothing. Dropped before the new
+        // one starts, because both bind the same path.
+        *current = None;
+        let forward = current.insert(Arc::new(start_forward(
+            &self.sockets,
+            &self.instance,
+            &target.host,
+            &target.options,
+            &self.stopped,
+        )?));
+        let socket = UnixStream::connect(&forward.local_socket).with_context(|| {
             format!(
                 "failed to reach the yinz broker on {} through {}",
                 target.host,
                 forward.local_socket.display()
             )
+        })?;
+        Ok(Link {
+            socket,
+            forward: Arc::downgrade(forward),
+            reused: false,
         })
-    }
-
-    fn ensure_forward(&self, target: &SshTarget) -> Result<Arc<HostForward>> {
-        let mut forwards = self
-            .forwards
-            .lock()
-            .to_anyhow()
-            .context("failed to lock the remote host table")?;
-        if let Some(existing) = forwards.get(target) {
-            // A master whose ssh has died leaves a socket that accepts nothing;
-            // rebuild rather than handing out a dead forward.
-            if UnixStream::connect(&existing.local_socket).is_ok() {
-                return Ok(existing.clone());
-            }
-            forwards.remove(target);
-        }
-        let forward = Arc::new(start_forward(
-            &self.sockets,
-            &self.instance,
-            &target.host,
-            &target.options,
-        )?);
-        forwards.insert(target.clone(), forward.clone());
-        Ok(forward)
     }
 
     /// Ask a host's broker what panes it is holding.
@@ -430,7 +489,9 @@ impl RemoteHosts {
     /// Starts a broker if none is running, exactly as opening a pane does — a
     /// host with no broker has no panes, and the empty answer is the true one.
     pub fn list_panes(self: &Arc<Self>, host: &str) -> Result<Vec<RemotePaneEntry>> {
-        let socket = self.connect(&SshTarget::new(host, SshOptions::default()))?;
+        let socket = self
+            .connect(&SshTarget::new(host, SshOptions::default()))?
+            .socket;
         let mut write_half = socket
             .try_clone()
             .context("failed to clone a broker socket")?;
@@ -447,10 +508,16 @@ impl RemoteHosts {
     }
 
     /// Drop every forward, on the way out.
+    ///
+    /// Does not wait for an ssh that is still connecting, which can take most of a minute. It is
+    /// cancelled, and its slot is no longer in the table, so whatever it still builds goes away
+    /// with the attempt.
     pub fn shutdown(&self) {
-        if let Ok(mut forwards) = self.forwards.lock() {
-            forwards.clear();
-        }
+        self.stopped.store(true, Ordering::Release);
+        self.forwards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     /// One attempt at picking a pane back up. See `Reconnector::reconnect`.
@@ -464,66 +531,23 @@ impl RemoteHosts {
     /// ssh handshake, unmultiplexed by design, in the middle of a warp whose
     /// budget is counted in seconds.
     ///
-    /// Nothing is lost by trying: `ensure_forward` already probes a cached
-    /// forward and rebuilds one that no longer accepts connections, and a
-    /// forward that is up but whose broker is not still reaches the rebuild
-    /// below, which restarts it.
+    /// Nothing is lost by trying: [`Self::connect`] rebuilds a cached forward that
+    /// no longer accepts connections, and one that is up but whose broker is not
+    /// still reaches the rebuild in [`Self::over_forward`], which restarts it.
+    ///
+    /// A refusal is the broker's answer. It is returned as it came, because
+    /// `reconnect_target` decides from it whether waiting is worth it.
     fn try_resume_target(
         &self,
         target: &SshTarget,
         pane_token: &str,
         received: u64,
     ) -> Result<Reconnected> {
-        let first = match self.resume_through_forward(target, pane_token, received) {
-            Ok(resumed) => return Ok(resumed),
-            // The broker answered, and said no. A fresh forward reaches the same
-            // broker and gets the same answer, so retrying wastes the caller's
-            // budget — and `reconnect` above needs this error to arrive intact
-            // to decide whether waiting is worth it.
-            Err(e) if e.downcast_ref::<ResumeRefusedError>().is_some() => return Err(e),
-            Err(e) => e,
-        };
-        self.forget_forward(target);
-        self.resume_through_forward(target, pane_token, received)
-            .with_context(|| {
-                format!("the forward this host already had did not work either: {first:#}")
-            })
-    }
-
-    /// Resume a pane through whatever forward this host currently has,
-    /// building one if it has none.
-    fn resume_through_forward(
-        &self,
-        target: &SshTarget,
-        pane_token: &str,
-        received: u64,
-    ) -> Result<Reconnected> {
-        let socket = self.connect(target)?;
-        // Bounded, because `connect` does not prove anything past the forward's
-        // local end. An ssh whose TCP session has silently died — the laptop
-        // slept, a NAT mapping expired — keeps accepting here, and the first
-        // thing to notice is this handshake, reading a reply that is never
-        // coming. Unbounded, that read lasts as long as the kernel's own
-        // retransmit patience, which is measured in minutes; on the adopting
-        // side of a warp it is the pty thread doing the waiting. The timeout is
-        // lifted again once the pane is resumed: the reader that takes the
-        // socket over drives it non-blocking, and a release later sets bounds
-        // of its own.
-        socket
-            .set_read_timeout(Some(RESUME_REPLY_TIMEOUT))
-            .context("failed to bound a remote pane's resume handshake")?;
-        let read_socket = socket
-            .try_clone()
-            .context("failed to clone a reconnected pane's socket")?;
-        let dropped = handshake_and_resume(&socket, &target.host, pane_token, received)?;
-        socket
-            .set_read_timeout(None)
-            .context("failed to unbound a resumed pane's socket")?;
-        Ok(Reconnected {
-            write_socket: socket,
-            read_socket,
-            dropped,
-        })
+        self.over_forward(
+            target,
+            |e| e.downcast_ref::<ResumeRefusedError>().is_some(),
+            |socket| resume_over(socket, &target.host, pane_token, received),
+        )
     }
 
     fn reconnect_target(
@@ -587,13 +611,14 @@ impl Reconnector for SshReconnector {
 /// Ask the remote where its broker listens, starting one if needed.
 /// Ensure a broker on `host`, with ssh's control socket under `sockets`, the local socket dir.
 pub fn bootstrap(host: &str, sockets: &Path) -> Result<BrokerEndpoint> {
-    bootstrap_with_options(sockets, host, &SshOptions::default())
+    bootstrap_with_options(sockets, host, &SshOptions::default(), None)
 }
 
 fn bootstrap_with_options(
     sockets: &Path,
     host: &str,
     options: &SshOptions,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<BrokerEndpoint> {
     validate_ssh_host(host)?;
     ensure_local_socket_dir(sockets)?;
@@ -613,7 +638,7 @@ fn bootstrap_with_options(
         .arg("yinz")
         .arg("--pty-broker")
         .arg("ensure");
-    let output = bootstrap_output(&mut command, BOOTSTRAP_TIMEOUT, None)
+    let output = bootstrap_output(&mut command, BOOTSTRAP_TIMEOUT, cancelled)
         .with_context(|| format!("failed to run ssh to bootstrap a broker on {host}"))?;
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if !output.status.success() {
@@ -682,9 +707,10 @@ fn start_forward(
     instance: &str,
     host: &str,
     options: &SshOptions,
+    stopped: &AtomicBool,
 ) -> Result<HostForward> {
     // `bootstrap` validates the host before anything is spawned.
-    let endpoint = bootstrap_with_options(sockets, host, options)?;
+    let endpoint = bootstrap_with_options(sockets, host, options, Some(stopped))?;
 
     let dir = ensure_local_socket_dir(sockets)?
         .canonicalize()
@@ -701,7 +727,13 @@ fn start_forward(
     // the bind, not the reason.
     let _ = std::fs::remove_file(&local_socket);
 
-    HostForward::start(host, options, &local_socket, &endpoint.socket, None)
+    HostForward::start(
+        host,
+        options,
+        &local_socket,
+        &endpoint.socket,
+        Some(stopped),
+    )
 }
 
 /// Say hello, ask for the pane, and wait for the far side to confirm it started.
@@ -775,6 +807,40 @@ fn say_hello(write_half: &mut UnixStream, read_half: &mut UnixStream, host: &str
     }
 }
 
+/// Resume a pane over a fresh connection to its broker.
+fn resume_over(
+    socket: UnixStream,
+    host: &str,
+    pane_token: &str,
+    received: u64,
+) -> Result<Reconnected> {
+    // Bounded, because `connect` does not prove anything past the forward's
+    // local end. An ssh whose TCP session has silently died — the laptop
+    // slept, a NAT mapping expired — keeps accepting here, and the first
+    // thing to notice is this handshake, reading a reply that is never
+    // coming. Unbounded, that read lasts as long as the kernel's own
+    // retransmit patience, which is measured in minutes; on the adopting
+    // side of a warp it is the pty thread doing the waiting. The timeout is
+    // lifted again once the pane is resumed: the reader that takes the
+    // socket over drives it non-blocking, and a release later sets bounds
+    // of its own.
+    socket
+        .set_read_timeout(Some(RESUME_REPLY_TIMEOUT))
+        .context("failed to bound a remote pane's resume handshake")?;
+    let read_socket = socket
+        .try_clone()
+        .context("failed to clone a reconnected pane's socket")?;
+    let dropped = handshake_and_resume(&socket, host, pane_token, received)?;
+    socket
+        .set_read_timeout(None)
+        .context("failed to unbound a resumed pane's socket")?;
+    Ok(Reconnected {
+        write_socket: socket,
+        read_socket,
+        dropped,
+    })
+}
+
 /// Pick a pane back up on a fresh connection.
 fn handshake_and_resume(
     socket: &UnixStream,
@@ -831,3 +897,7 @@ fn read_broker_msg(reader: &mut UnixStream) -> Result<BrokerToServerMsg> {
 #[cfg(test)]
 #[path = "../../unit/pty_host_remote_ssh_tests.rs"]
 mod pty_host_remote_ssh_tests;
+
+#[cfg(test)]
+#[path = "../../unit/pty_host_remote_forward_tests.rs"]
+mod pty_host_remote_forward_tests;

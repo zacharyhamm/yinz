@@ -579,7 +579,7 @@ fn a_default_shell_pane_ships_no_command_of_its_own() {
 }
 
 /// A forward whose broker died still accepts locally — the ssh holding it is
-/// alive, so `ensure_forward`'s liveness probe says all is well and the
+/// alive, so the liveness probe in `connect` says all is well and the
 /// handshake is the first thing to notice, by reading EOF. Nothing rebuilds the
 /// forward unless that failure does, and until something does, every later pane
 /// on that host fails the same way for the life of the session.
@@ -620,14 +620,14 @@ fn a_pane_whose_forward_has_gone_stale_is_retried_through_a_fresh_one() {
     let target = SshTarget::new(host, SshOptions::default());
     hosts.forwards.lock().unwrap().insert(
         target.clone(),
-        Arc::new(HostForward {
+        Arc::new(Mutex::new(Some(Arc::new(HostForward {
             host: host.to_owned(),
             local_socket: local_socket.clone(),
             ssh,
             stderr: None,
             teardown: crate::ssh::Teardown::Kill,
             tunnel: None,
-        }),
+        })))),
     );
 
     let cmd = RunCommand {
@@ -646,7 +646,7 @@ fn a_pane_whose_forward_has_gone_stale_is_retried_through_a_fresh_one() {
         "the error should come from the retry, not from the stale forward: {msg}"
     );
     assert!(
-        !hosts.forwards.lock().unwrap().contains_key(&target),
+        hosts.slot(&target).unwrap().lock().unwrap().is_none(),
         "the stale forward must not be left in the table for the next pane"
     );
 
@@ -704,14 +704,14 @@ fn a_resume_through_a_forward_that_never_answers_gives_up_and_rebuilds() {
     let target = SshTarget::new(host, SshOptions::default());
     hosts.forwards.lock().unwrap().insert(
         target.clone(),
-        Arc::new(HostForward {
+        Arc::new(Mutex::new(Some(Arc::new(HostForward {
             host: host.to_owned(),
             local_socket: local_socket.clone(),
             ssh,
             stderr: None,
             teardown: crate::ssh::Teardown::Kill,
             tunnel: None,
-        }),
+        })))),
     );
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -744,7 +744,7 @@ fn a_resume_through_a_forward_that_never_answers_gives_up_and_rebuilds() {
         "the retry through a fresh forward should have been reached: {msg}"
     );
     assert!(
-        !hosts.forwards.lock().unwrap().contains_key(&target),
+        hosts.slot(&target).unwrap().lock().unwrap().is_none(),
         "the silent forward must not be left in the table for the next pane"
     );
 
