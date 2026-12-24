@@ -988,6 +988,123 @@ fn selections_take_a_title_from_where_the_window_moved_it() {
     }
 }
 
+/// The two names beside the tabs are between three rows if the band has that many, and each has a
+/// target of its own. The session hears of the row whose text is under the pointer. A tab takes the
+/// pointer in all its rows, so there it is the row of the bar.
+#[test]
+fn a_press_beside_the_tabs_takes_the_line_that_the_window_moved_there() {
+    // Two lines in three rows, and a button beside them.
+    let names = |cols: usize| -> Vec<WireCell> {
+        let lines = [" host ", " name ", "      "].iter().enumerate();
+        lines
+            .flat_map(|(row, line)| {
+                let line = line.chars().chain(std::iter::repeat(' ')).take(cols);
+                line.enumerate().map(move |(col, character)| {
+                    let button = ButtonCell {
+                        joined: row > 0,
+                        ..Default::default()
+                    };
+                    WireCell {
+                        ch: character as u32,
+                        attrs: if col < 6 { 0 } else { button.attrs() },
+                        ..WireCell::BLANK
+                    }
+                })
+            })
+            .collect()
+    };
+    let pressed = |fixture: &mut Fixture, x: i32, y: i32| {
+        fixture.point(x, y);
+        sent(fixture);
+        left_button(&mut fixture.app, ElementState::Pressed);
+        let messages = sent(fixture);
+        left_button(&mut fixture.app, ElementState::Released);
+        let mouse = messages.into_iter().find_map(|message| match message {
+            ClientToServerMsg::PaneMouse(mouse) if mouse.event.left => Some(mouse),
+            _ => None,
+        });
+        mouse.unwrap()
+    };
+
+    // The bar draws its own compact rows.
+    let mut fixture = Fixture::new();
+    fixture.geometry.panes = vec![
+        PaneRect {
+            y: 3,
+            cols: 20,
+            rows: 3,
+            ..Default::default()
+        },
+        PaneRect {
+            cols: 20,
+            rows: 3,
+            ..Default::default()
+        },
+    ];
+    fixture.fill(0);
+    let (cols, rows) = fixture.size();
+    assert_eq!(rows, 3);
+    fixture.grids.panes[PANE].bar = true;
+    fixture.grids.panes[PANE].cursor = None;
+    fixture.grids.panes[PANE].cells = names(cols);
+    fixture.frame();
+    let metrics = &fixture.grids.metrics;
+    let (normal, compact) = (metrics.normal, metrics.cell(TextScale::COMPACT));
+    let origin = fixture.app.content_origin((0, 0));
+    let height = 3 * i32::from(normal.1);
+    let band = Band {
+        origin,
+        height: (height + 2 * origin.1) as u32,
+        rows: 3,
+        cell: normal.1.into(),
+        pitch: normal.1.into(),
+        crop: 0,
+    };
+    fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), origin, Some(band), Instant::now());
+    // The lines meet in the middle of the band, which is the middle of the second row.
+    let middle = height / 2;
+    for (y, line) in [(middle - 2, 0), (middle + 2, 1)] {
+        for (col, row) in [(2, line), (8, 1)] {
+            let mouse = pressed(&mut fixture, col * i32::from(compact.0), y);
+            let found = fixture.grids.local(&fixture.geometry, mouse);
+            assert_eq!(found, Some(Some((col as u16, row))), "{col} {y}");
+        }
+    }
+
+    // The frame has the bar.
+    let mut fixture = Fixture::new();
+    fixture.geometry.panes.swap(0, PANE);
+    fixture.end_grid();
+    fixture.grids.metrics.epoch += 1;
+    let mut bar = FrameBuilder::new(20, 6, fixture.seq + 1);
+    for (row, cells) in names(10).chunks(10).enumerate() {
+        bar.push_row(row as u16, 0, cells);
+    }
+    bar.push_geometry(&fixture.geometry);
+    bar.push_pane_grids(&fixture.grids);
+    fixture.apply(&bar.finish());
+    let (width, cell) = (i32::from(normal.0), u32::from(normal.1));
+    let whole = (cell, 0);
+    let height = 3 * cell as i32;
+    let places = row_places(0..3, 0, whole, 0..height, (0, 0));
+    fixture
+        .app
+        .retained
+        .set_buttons(None, centred(places, whole, cell));
+    for (y, line) in [(height / 2 - 2, 0), (height / 2 + 2, 1)] {
+        for (col, row) in [(2, line), (8, 1)] {
+            let mouse = pressed(&mut fixture, col * width, y);
+            assert_eq!(
+                mouse.event.position,
+                Position::new(row, col as u16),
+                "{col} {y}"
+            );
+        }
+    }
+}
+
 /// The padding below a tab bar at the bottom of the window belongs to its last row, as that beside
 /// any other edge cell does. It is still past the grid, where held-button motion scrolls.
 #[test]

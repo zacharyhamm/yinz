@@ -370,7 +370,8 @@ pub(super) fn faces_of(state: &TerminalState, row: usize) -> Vec<(usize, usize)>
 /// [`faces_of`] rows that centre their text. Beside the buttons, a line can have a part in a color of
 /// its own, such as the name of a layout. That part is only as high as its row and moves with the
 /// line, so its face is a cell above or below it that has the color of the bar. A color in all rows of
-/// a column is the bar's there.
+/// a column is the bar's there. So is that of a row with nothing in the bar's color beside its buttons,
+/// such as a second line of a plugin.
 pub(super) fn faces_in(state: &TerminalState, rows: Range<usize>) -> Vec<Vec<(usize, usize)>> {
     let mut faces: Vec<_> = rows.clone().map(|row| faces_of(state, row)).collect();
     if rows.len() < 2 {
@@ -418,10 +419,19 @@ pub(super) fn faces_in(state: &TerminalState, rows: Range<usize>) -> Vec<Vec<(us
             most.filter(|_| colors.has_buttons).map(|(cell, _)| *cell)
         })
         .collect();
+    let mut in_bar_color = vec![vec![false; panes.len()]; rows.len()];
+    for (row, col, index) in &plain {
+        if bars[*index].is_some_and(|bar| same_background(cell(*row, *col), bar)) {
+            in_bar_color[*row - rows.start][*index] = true;
+        }
+    }
     for (row, col, index) in plain {
         let Some(bar) = bars[index].filter(|bar| !same_background(cell(row, col), *bar)) else {
             continue;
         };
+        if !in_bar_color[row - rows.start][index] {
+            continue;
+        }
         let around = rows.clone().find(|other| {
             let other_cell = cell(*other, col);
             other_cell.button().is_none()

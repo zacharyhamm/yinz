@@ -857,7 +857,7 @@ fn cutout_swap_layout_keys_leave_the_host_name_its_style() {
     bar.verify().unwrap();
 }
 
-/// So can a hint, which is beside the groups.
+/// So can a hint, which is in the middle of the bar.
 #[test]
 fn cutout_hint_leaves_the_host_name_its_style() {
     let mut bar = start("zeus");
@@ -906,7 +906,8 @@ fn cutout_hint_leaves_the_host_name_its_style() {
                 let text = |row: &[TerminalCharacter]| -> String {
                     row.iter().map(|cell| cell.character).collect()
                 };
-                assert_eq!(text(&drawn[0]).contains("hint"), hinted, "{frame:?}");
+                let middle = &drawn[(height - 1) / 2];
+                assert_eq!(text(middle).contains("hint"), hinted, "{frame:?}");
                 let host = drawn.iter().find(|row| text(row).starts_with(" zeus "));
                 vec![host.unwrap()[..6].to_vec()]
             });

@@ -251,6 +251,17 @@ fn a_color_in_one_row_beside_the_buttons_does_not_fill_the_bar() {
     assert_eq!(faces_in(&state, 0..2)[1][2], (1, 2));
 }
 
+/// Such as the second line of a plugin's bar, whose color goes on to the edges of the window.
+#[test]
+fn a_whole_row_in_another_color_keeps_it() {
+    let state = Painter::state(3, 24, |painter| {
+        button(painter, 0, 4, false, &[" tab ", "     "]);
+        painter.styled(2, 0, &" ".repeat(24), ribbon);
+    });
+    let faces = faces_in(&state, 0..3);
+    assert!((0..24).all(|col| faces[2][col] == (2, col)));
+}
+
 #[test]
 fn other_panes_and_rows_without_a_slot_do_not_move() {
     let pane = |x, cols| PaneRect {
