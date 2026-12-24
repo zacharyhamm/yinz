@@ -70,6 +70,10 @@ pub struct Journal {
     pub source_build: bool,
     pub operation: String,
     pub phase: Phase,
+    /// When the update reached Complete or Failed, in milliseconds since the Unix epoch. The
+    /// journal can be written again long after that, so its file time does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
     pub source_socket: PathBuf,
     pub replacement_socket: PathBuf,
     pub source: Option<yinz_types::session_update::Inventory>,
@@ -351,6 +355,12 @@ impl Store {
                         && journal.source_socket == socket,
                     "update journal identity or format mismatch"
                 );
+                if matches!(journal.phase, Phase::Complete | Phase::Failed)
+                    && journal.finished_at.is_none()
+                {
+                    // An older version finished it. The save below changes the file time.
+                    journal.finished_at = yinz_runtime::session_update::file_time(&path);
+                }
                 if !matches!(journal.phase, Phase::Complete | Phase::Failed) && requested.is_some()
                 {
                     yinz_runtime::session_update::ensure_matching_mode(
@@ -379,6 +389,7 @@ impl Store {
                 source_build,
                 operation: actual_operation.clone(),
                 phase: Phase::Discover,
+                finished_at: None,
                 source_socket: socket.clone(),
                 replacement_socket: socket.with_file_name(format!(".update-{}", actual_operation)),
                 source: None,
@@ -428,6 +439,12 @@ impl Store {
     }
     pub fn phase(&mut self, phase: Phase) -> Result<()> {
         self.journal.phase = phase;
+        if !matches!(phase, Phase::Complete | Phase::Failed) {
+            self.journal.finished_at = None;
+        } else if self.journal.finished_at.is_none() {
+            self.journal.finished_at =
+                yinz_runtime::session_update::epoch_millis(std::time::SystemTime::now());
+        }
         self.save()?;
         if phase == Phase::Complete {
             self.discard_native_records();

@@ -680,6 +680,7 @@ impl Restart {
                 build_version,
                 refusal: None,
                 discover: false,
+                client_answer_timeout: None,
             })
             .unwrap(),
         )

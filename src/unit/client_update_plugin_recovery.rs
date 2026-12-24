@@ -109,6 +109,7 @@ fn run_worker(
                 build_version: None,
                 refusal: None,
                 discover: false,
+                client_answer_timeout: None,
             },
             initial,
         })

@@ -1446,6 +1446,9 @@ struct CoordinatorFixture {
     /// a passing gate would start a real workspace build.
     #[serde(default)]
     discover: bool,
+    /// How long a client may take to answer, for a test that stops one.
+    #[serde(default)]
+    client_answer_timeout: Option<Duration>,
 }
 
 #[test]
@@ -1460,6 +1463,7 @@ fn coordinator_test_worker() {
         crate::live_update::coordinator::PINNED_BUILD_VERSION
             .set(Some(crate::update::version(version).unwrap()));
     }
+    crate::live_update::coordinator::CLIENT_ANSWER_TIMEOUT.set(request.client_answer_timeout);
     if let Some((original, current)) = request.resume {
         eprintln!("coordinator stage: resume client {original} through {current}");
         let resumed = crate::live_update::coordinator::resume_client(
@@ -1794,6 +1798,7 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool, use_mea
             build_version: None,
             refusal: None,
             discover: false,
+            client_answer_timeout: None,
         })
         .unwrap(),
     )

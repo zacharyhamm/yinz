@@ -296,11 +296,51 @@ fn completed_update(
     journal.restart_attempted = vec![original];
     journal.restarted_clients = vec![original];
     store.phase(Phase::Complete).unwrap();
-    std::fs::File::open(store.directory.join("journal.json"))
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
-        .unwrap();
+    let finished = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+    store.journal.finished_at = yinz_runtime::session_update::epoch_millis(finished);
+    store.save().unwrap();
     operation
+}
+
+/// Showing or recovering an update, or an update of another session, writes a finished journal
+/// again. That must not make it the latest one.
+#[test]
+fn finished_update_that_is_written_again_does_not_become_the_latest() {
+    use yinz_runtime::{PathInputs, RuntimePaths};
+    // Journals of older versions do not say when they finished.
+    for recorded in [true, false] {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap();
+        std::fs::create_dir_all(paths.socket_dir()).unwrap();
+        let resume = |session: &str, original| {
+            super::super::resume_client_update(&paths, session, None, original, 99)
+        };
+        let first = completed_update(&paths, "started", "renamed", 7, 300);
+        let second = completed_update(&paths, "renamed", "renamed", 9, 100);
+        if !recorded {
+            for (operation, age) in [(&first, 300), (&second, 100)] {
+                let path = paths
+                    .data_dir()
+                    .join("updates")
+                    .join(operation)
+                    .join("journal.json");
+                let mut journal: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                journal.as_object_mut().unwrap().remove("finished_at");
+                std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+                std::fs::File::open(&path)
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() - std::time::Duration::from_secs(age),
+                    )
+                    .unwrap();
+            }
+        }
+        resume("renamed", 9).unwrap();
+        super::super::recover_session(&paths, "started", None).unwrap();
+        resume("started", 7).unwrap();
+        resume("renamed", 9).unwrap();
+    }
 }
 
 /// The window's notice gives the command with the session's current name, and the update is filed

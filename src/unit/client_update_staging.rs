@@ -49,6 +49,10 @@ impl Staging {
     }
 
     fn update(&self) -> Child {
+        self.update_with_answer_timeout(None)
+    }
+
+    fn update_with_answer_timeout(&self, client_answer_timeout: Option<Duration>) -> Child {
         let request = self.fixture.root.path().join("coordinator.json");
         fs::write(
             &request,
@@ -67,6 +71,7 @@ impl Staging {
                 .build_version,
                 refusal: None,
                 discover: false,
+                client_answer_timeout,
             })
             .unwrap(),
         )
@@ -220,7 +225,8 @@ fn client_suspended_after_it_was_staged_neither_fails_the_update_nor_keeps_it_op
     let (mut suspended, suspended_id) = staging.attach_separate();
     let (_other, other_id) =
         staging.attach(staging.fixture.command_for(&other_binary, &other_data));
-    let mut coordinator = staging.update();
+    // The other clients have to answer within this too.
+    let mut coordinator = staging.update_with_answer_timeout(Some(Duration::from_secs(5)));
     // The session's own installation, then the first client's.
     while_staging(&staging.fixture, &mut coordinator, || {});
     while_staging(&staging.fixture, &mut coordinator, || {});
@@ -282,6 +288,7 @@ fn client_suspended_right_before_its_publication_is_skipped() {
     }];
     store.phase(Phase::Transfer).unwrap();
     let mut source = Connection::connect(&staging.fixture.socket()).unwrap();
+    coordinator::CLIENT_ANSWER_TIMEOUT.set(Some(Duration::from_secs(5)));
     suspend(&suspended);
     let started = Instant::now();
     let published = coordinator::publish_participants(

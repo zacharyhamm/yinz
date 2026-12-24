@@ -899,6 +899,51 @@ fn client_that_is_silent_from_the_start_does_not_fail_staging() {
     assert!(journal.left_behind.is_empty(), "{:?}", journal.left_behind);
 }
 
+/// The build waits for nobody who is away, and it has to know the platforms of all others.
+#[test]
+fn client_that_is_silent_before_a_source_build_does_not_fail_it() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
+    let executable = root.path().join("yinz");
+    yinz_test_support::write_warm_script(&executable, "echo 'yinz 1.0.0'");
+    let mut inventory = source_inventory(executable);
+    for id in [1, 2] {
+        let mut client = update_client(ClientId::new(id));
+        client.supports_source_update = true;
+        inventory.clients.push(client);
+    }
+    let current = inventory.clone();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asking = asked.clone();
+    let server = Server::with_clients(
+        socket.clone(),
+        move || current.clone(),
+        // The step after the clients. It stops the update before the build.
+        UNSETTLED,
+        Arc::new(std::sync::Mutex::new(vec![ClientId::new(1)])),
+        move |client, _| {
+            asking.lock().unwrap().push(client);
+            Err("the second client was asked".into())
+        },
+    );
+    let mut source = Connection::connect(&socket).unwrap();
+    let error = build_source_release(
+        &isolated_paths(root.path()),
+        &mut store,
+        &mut source,
+        &inventory,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.to_string(), "the second client was asked");
+    assert!(!asked.lock().unwrap().contains(&ClientId::new(1)));
+    assert!(server.commands.lock().iter().any(|command| matches!(
+        command,
+        Command::DisconnectUpdateClient { client } if *client == ClientId::new(1)
+    )));
+}
+
 /// A client that answers with an error is there. Its update has to fail, not go on without it.
 #[test]
 fn client_that_reports_a_failure_is_not_taken_for_a_silent_one() {

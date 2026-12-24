@@ -475,6 +475,7 @@ impl Scenario {
                 },
                 refusal: self.refusal.as_ref().map(|(text, _)| text.clone()),
                 discover: self.refusal.as_ref().is_some_and(|(_, discover)| *discover),
+                client_answer_timeout: None,
             })
             .unwrap(),
         )

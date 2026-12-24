@@ -15,6 +15,8 @@ std::thread_local! {
     /// Subprocess regressions exercise failed readiness without waiting a minute.
     pub(super) static CLIENT_READY_TIMEOUT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::from_secs(60)) };
     pub(super) static PREPARATION_TIMEOUT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::from_secs(60)) };
+    /// Replaces how long a client may take to answer, for a test with a stopped client.
+    pub(super) static CLIENT_ANSWER_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     /// The version this worktree's staged build reports for the pinned release, when the
     /// release's label differs from it: a stable-labelled fixture update of a prerelease build
     /// (#258). Only comparisons with a participant's or replacement's actual running or
@@ -517,6 +519,10 @@ fn build_source_release(
             "client {} must be upgraded before a source update",
             client.id
         );
+        // The inventory is read again after the build, without the clients detached here.
+        if detach_silent_client(store, source, client.id)? {
+            continue;
+        }
         let installation: Installation = serde_json::from_value(client_participant(
             source,
             &operation,
@@ -953,7 +959,11 @@ fn client_answers(store: &Store, source: &mut Connection, client: ClientId) -> R
 /// once the session may be paused, everyone attached waits for that answer. Both limits are
 /// shorter than the 30 seconds after which the server answers in the client's place.
 fn client_answer_timeout(phase: Phase) -> Duration {
-    if phase == Phase::Prepare {
+    #[cfg(test)]
+    if let Some(timeout) = CLIENT_ANSWER_TIMEOUT.get() {
+        return timeout;
+    }
+    if matches!(phase, Phase::Discover | Phase::Prepare) {
         Duration::from_secs(20)
     } else {
         Duration::from_secs(10)

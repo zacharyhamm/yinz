@@ -89,12 +89,27 @@ pub fn latest_update(
     let mut updates = updates_moved_to(data_dir, &socket)?;
     updates.extend(read_active(data_dir, &socket)?.map(|journal| (socket, journal)));
     Ok(updates.into_iter().max_by_key(|(_, journal)| {
-        let path = data_dir
-            .join("updates")
-            .join(journal["operation"].as_str()?)
-            .join("journal.json");
-        std::fs::metadata(path).ok()?.modified().ok()
+        // Journals of older versions do not say when they finished.
+        journal["finished_at"].as_u64().or_else(|| {
+            file_time(
+                &data_dir
+                    .join("updates")
+                    .join(journal["operation"].as_str()?)
+                    .join("journal.json"),
+            )
+        })
     }))
+}
+
+/// `time` as a journal records it, in milliseconds since the Unix epoch.
+pub fn epoch_millis(time: std::time::SystemTime) -> Option<u64> {
+    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+    since.as_millis().try_into().ok()
+}
+
+/// When the file at `path` was last written, as a journal records times.
+pub fn file_time(path: &Path) -> Option<u64> {
+    epoch_millis(std::fs::metadata(path).ok()?.modified().ok()?)
 }
 
 fn finished(journal: &serde_json::Value) -> bool {
