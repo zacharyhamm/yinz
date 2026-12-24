@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 log = { workspace = true }
-yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.50" }
+yinz-bus = { path = "../yinz-bus", version = "0.1.2" }
 yinz-runtime = { workspace = true }
 yinz-agent-runtime = { workspace = true }
 yinz-ipc = { workspace = true }
