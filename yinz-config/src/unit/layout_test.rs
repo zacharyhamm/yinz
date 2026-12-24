@@ -2645,6 +2645,358 @@ fn swap_layout_expands_only_the_first_children_node() {
     assert_eq!(positions[1].0.external_children_index, Some(0));
 }
 
+fn parse_children_layout(raw_layout: &str) -> Layout {
+    crate::kdl::layout::from_kdl(raw_layout, None, None, None)
+        .unwrap_or_else(|error| panic!("{raw_layout}: {error}"))
+}
+
+fn first_swap_tiled_layout(layout: &Layout) -> &TiledPaneLayout {
+    layout.swap_tiled_layouts[0].0.values().next().unwrap()
+}
+
+/// The panes a swap layout gives `pane_count` panes, as (name, x, y, columns, rows).
+fn swap_positions(
+    layout: &TiledPaneLayout,
+    pane_count: usize,
+) -> Vec<(Option<String>, usize, usize, usize, usize)> {
+    use yinz_types::pane_size::{PaneGeom, Size};
+
+    let area = PaneGeom::from(&Size {
+        cols: 200,
+        rows: 100,
+    });
+    let mut positions: Vec<_> = layout
+        .position_panes_in_space(&area, Some(pane_count), false, true)
+        .unwrap()
+        .into_iter()
+        .map(|(pane, geom)| {
+            (
+                pane.name,
+                geom.x,
+                geom.y,
+                geom.cols.as_usize(),
+                geom.rows.as_usize(),
+            )
+        })
+        .collect();
+    positions.sort_by_key(|(_, x, y, _, _)| (*y, *x));
+    positions
+}
+
+fn swap_pane_names(layout: &TiledPaneLayout, pane_count: usize) -> Vec<String> {
+    swap_positions(layout, pane_count)
+        .into_iter()
+        .map(|(name, ..)| name.unwrap_or_else(|| "-".into()))
+        .collect()
+}
+
+#[test]
+fn children_after_child_form_properties_matches_the_title_line_form() {
+    for (child_form, title_line_form) in [
+        (
+            r#"pane_template name="cols" { split_direction "vertical"; children; }
+               cols { pane; pane; }"#,
+            r#"pane_template name="cols" split_direction="vertical" { children; }
+               cols { pane; pane; }"#,
+        ),
+        // The slot stays empty when the consumer has no panes.
+        (
+            r#"pane_template name="cols" { split_direction "vertical"; children; }
+               cols"#,
+            r#"pane_template name="cols" split_direction="vertical" { children; }
+               cols"#,
+        ),
+        (
+            r#"pane_template name="two" { split_direction "vertical"; pane name="a"; children; pane name="b"; }
+               two { pane name="X"; }"#,
+            r#"pane_template name="two" split_direction="vertical" { pane name="a"; children; pane name="b"; }
+               two { pane name="X"; }"#,
+        ),
+        (
+            r#"tab_template name="ui" { pane { size "40%"; focus true; children; }; floating_panes { pane; }; children; }
+               ui"#,
+            r#"tab_template name="ui" { pane size="40%" focus=true { children; }; floating_panes { pane; }; children; }
+               ui"#,
+        ),
+        (
+            r#"tab_template name="ui" { floating_panes { pane; }; pane { size "40%"; pane name="a"; children; }; pane name="b"; }
+               ui { pane name="X"; }"#,
+            r#"tab_template name="ui" { floating_panes { pane; }; pane size="40%" { pane name="a"; children; }; pane name="b"; }
+               ui { pane name="X"; }"#,
+        ),
+        (
+            r#"swap_tiled_layout { tab min_panes=2 { pane split_direction="vertical" { pane; pane { size "40%"; children; }; }; }; }"#,
+            r#"swap_tiled_layout { tab min_panes=2 { pane split_direction="vertical" { pane; pane size="40%" { children; }; }; }; }"#,
+        ),
+    ] {
+        assert_eq!(
+            parse_children_layout(&format!("layout {{ {child_form}; }}")),
+            parse_children_layout(&format!("layout {{ {title_line_form}; }}")),
+            "{child_form}"
+        );
+    }
+}
+
+#[test]
+fn children_keeps_its_place_between_panes_after_a_child_form_property() {
+    let layout = parse_children_layout(
+        r#"layout {
+            pane_template name="two" {
+                split_direction "vertical"
+                pane name="a"
+                children
+                pane name="b"
+            }
+            two { pane name="X"; }
+        }"#,
+    );
+    let tiled = layout.template.clone().unwrap().0;
+    let two = &tiled.children[0];
+    assert_eq!(two.children.len(), 3);
+    assert_eq!(two.children[0].name.as_deref(), Some("a"));
+    assert_eq!(two.children[1].children[0].name.as_deref(), Some("X"));
+    assert_eq!(two.children[2].name.as_deref(), Some("b"));
+}
+
+#[test]
+fn swap_layout_children_after_child_form_properties_position_every_pane() {
+    let layout = parse_children_layout(
+        r#"layout {
+            pane
+            swap_tiled_layout name="side" {
+                tab min_panes=2 {
+                    pane split_direction="vertical" {
+                        pane name="main"
+                        pane { size "40%"; children; }
+                    }
+                }
+            }
+        }"#,
+    );
+    let side = first_swap_tiled_layout(&layout);
+    for pane_count in 2..=4 {
+        let positions = swap_positions(side, pane_count);
+        assert_eq!(positions.len(), pane_count);
+        assert_eq!(positions[0].0.as_deref(), Some("main"));
+        assert_eq!(positions[0].3, 120);
+        assert!(positions[1..].iter().all(|(_, x, ..)| *x == 120));
+    }
+}
+
+/// A swap layout can use a pane template and place `children` in that consumer. The position
+/// counts the consumer's panes, which are not the template's panes.
+#[test]
+fn swap_layout_children_in_a_pane_template_consumer_keep_their_order() {
+    let positioned = |template: &str, consumer: &str| {
+        let layout = parse_children_layout(&format!(
+            "layout {{ pane_template name=\"t\" {{ {template}; }}; pane;
+             swap_tiled_layout {{ tab {{ t {{ {consumer}; }}; }}; }}; }}"
+        ));
+        swap_pane_names(first_swap_tiled_layout(&layout), 6)
+    };
+    let bar = r#"pane name="bar""#;
+    for (template, consumer, expected) in [
+        ("children", "children", "- - - - - -"),
+        ("children", "size 90; children", "- - - - - -"),
+        ("children", r#"pane name="a"; children"#, "a - - - - -"),
+        ("children", r#"children; pane name="a""#, "- - - - - a"),
+        (
+            "children",
+            r#"pane name="a"; pane name="b"; children"#,
+            "a b - - - -",
+        ),
+        (
+            "children",
+            r#"pane name="a"; children; pane name="b""#,
+            "a - - - - b",
+        ),
+        (
+            "children",
+            r#"size 90; children; pane name="a"; pane name="b""#,
+            "- - - - a b",
+        ),
+        (&format!("{bar}; children"), "children", "bar - - - - -"),
+        (&format!("children; {bar}"), "children", "- - - - - bar"),
+        (
+            &format!("{bar}; children"),
+            r#"pane name="a"; children"#,
+            "bar a - - - -",
+        ),
+        (
+            &format!("{bar}; children; pane name=\"end\""),
+            r#"children; pane name="a""#,
+            "bar - - - a end",
+        ),
+        (
+            &format!("{bar}; pane {{ children; }}"),
+            "children",
+            "bar - - - - -",
+        ),
+        (
+            &format!("{bar}; pane {{ children; }}"),
+            r#"pane name="a"; children"#,
+            "bar a - - - -",
+        ),
+        // A template without a slot of its own takes the consumer's.
+        (
+            "split_direction \"horizontal\"",
+            "size 90; children",
+            "- - - - - -",
+        ),
+    ] {
+        assert_eq!(
+            positioned(template, consumer).join(" "),
+            expected,
+            "template {{ {template} }}, consumer {{ {consumer} }}"
+        );
+    }
+}
+
+#[test]
+fn a_second_children_node_in_one_block_is_a_layout_error() {
+    for layout in [
+        "default_tab_template { children; children; }",
+        "default_tab_template { children; pane; children; }; tab",
+        r#"tab_template name="ui" { children; children; }; ui"#,
+        r#"pane_template name="t" { children; children; }; t { pane; }"#,
+        r#"pane_template name="t" { children; pane; children; }; t"#,
+        "swap_tiled_layout { tab { pane { children; children; }; }; }",
+        "swap_tiled_layout { tab { pane { children; pane; children; pane; }; }; }",
+        r#"pane_template name="t" { children; }
+           swap_tiled_layout { tab { t { children; pane; children; }; }; }"#,
+    ] {
+        let raw_layout = format!("layout {{ {layout}; }}");
+        let error =
+            crate::kdl::layout::from_kdl(&raw_layout, None, None, None).expect_err(&raw_layout);
+        assert!(matches!(error, ConfigError::KdlError(_)), "{raw_layout}");
+        assert!(
+            format!("{error:?}").contains("Only one `children` node"),
+            "{raw_layout}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_layout_directory_with_children_after_properties_lists_every_file() {
+    let directory = tempfile::tempdir().unwrap();
+    for (name, layout) in [
+        ("good", "layout { pane; }"),
+        (
+            "cols",
+            r#"layout { pane_template name="cols" { split_direction "vertical"; children; }; cols { pane; pane; }; }"#,
+        ),
+        (
+            "twice",
+            "layout { default_tab_template { children; children; }; }",
+        ),
+    ] {
+        std::fs::write(directory.path().join(format!("{name}.kdl")), layout).unwrap();
+    }
+    let (layouts, errors) =
+        crate::layout::list_available_layouts(Some(directory.path().to_path_buf()), &None);
+    let names: Vec<_> = layouts.iter().map(|layout| layout.name()).collect();
+    assert!(names.contains(&"good"), "{names:?}");
+    assert!(names.contains(&"cols"), "{names:?}");
+    assert!(!names.contains(&"twice"), "{names:?}");
+    let errors: Vec<_> = errors.iter().map(|error| &error.layout_name).collect();
+    assert_eq!(errors, ["twice"]);
+}
+
+/// Wherever `children` stands among properties and panes, writing the properties on the title
+/// line instead gives the same layout, and the layout can always be positioned.
+#[hegel::test]
+fn child_form_properties_never_move_children(tc: hegel::TestCase) {
+    use hegel::generators;
+    use yinz_types::pane_size::{PaneGeom, Size};
+
+    let area = PaneGeom::from(&Size {
+        cols: 200,
+        rows: 100,
+    });
+    #[derive(Clone, Copy)]
+    enum Item {
+        Children,
+        Pane,
+        Property(&'static str, &'static str),
+    }
+    let mut remaining = vec![Item::Children];
+    remaining.extend(vec![
+        Item::Pane;
+        tc.draw(generators::integers::<usize>().max_value(3))
+    ]);
+    for (name, value) in [
+        ("size", "\"50%\""),
+        ("split_direction", "\"vertical\""),
+        ("focus", "true"),
+    ] {
+        if tc.draw(generators::booleans()) {
+            remaining.push(Item::Property(name, value));
+        }
+    }
+    let mut child_form = String::new();
+    let mut title_line = String::new();
+    let mut title_block = String::new();
+    let mut pane = 0;
+    while !remaining.is_empty() {
+        let next = tc.draw(generators::integers::<usize>().max_value(remaining.len() - 1));
+        match remaining.swap_remove(next) {
+            Item::Children => {
+                child_form.push_str("children; ");
+                title_block.push_str("children; ");
+            },
+            Item::Pane => {
+                pane += 1;
+                child_form.push_str(&format!("pane name=\"{pane}\"; "));
+                title_block.push_str(&format!("pane name=\"{pane}\"; "));
+            },
+            Item::Property(name, value) => {
+                child_form.push_str(&format!("{name} {value}; "));
+                title_line.push_str(&format!(" {name}={value}"));
+            },
+        }
+    }
+    let consumer = tc.draw(generators::sampled_from(vec![
+        "",
+        " { pane name=\"X\"; }",
+        " { pane name=\"X\"; pane name=\"Y\"; }",
+    ]));
+    let layouts = |properties: &str, block: &str| {
+        [
+            format!("pane_template name=\"t\"{properties} {{ {block} }}; t{consumer};"),
+            format!(
+                "tab_template name=\"t\" {{ pane name=\"bar\"; pane{properties} {{ {block} }}; }}; t{consumer};"
+            ),
+            format!("swap_tiled_layout {{ tab {{ pane{properties} {{ {block} }}; }}; }};"),
+            format!(
+                "pane_template name=\"t\" split_direction=\"horizontal\" {{ children; }};
+                 swap_tiled_layout {{ tab {{ t{properties} {{ {block} }}; }}; }};"
+            ),
+        ]
+    };
+    for (child_form, title_line_form) in layouts("", &child_form)
+        .into_iter()
+        .zip(layouts(&title_line, &title_block))
+    {
+        let actual = parse_children_layout(&format!("layout {{ {child_form} }}"));
+        let expected = parse_children_layout(&format!("layout {{ {title_line_form} }}"));
+        assert_eq!(actual, expected, "{child_form}");
+        if !actual.swap_tiled_layouts.is_empty() {
+            for pane_count in 1..=6 {
+                // A layout can leave a pane too small, which the tab answers by trying the
+                // next one.
+                if let Ok(positions) = first_swap_tiled_layout(&actual).position_panes_in_space(
+                    &area,
+                    Some(pane_count),
+                    false,
+                    true,
+                ) {
+                    assert_eq!(positions.len(), pane_count, "{child_form}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn bundled_three_column_layouts_are_balanced() {
     use std::path::Path;

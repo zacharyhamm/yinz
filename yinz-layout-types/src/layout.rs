@@ -997,6 +997,9 @@ pub struct TiledPaneLayout {
     pub run: Option<Run>,
     pub borderless: Option<bool>,
     pub focus: Option<bool>,
+    // Where the panes that replace the `children` node are inserted: how many of `children`
+    // precede it. The node itself is not in `children`. A layout sent by an older client can
+    // carry a larger number, which means after the last pane.
     pub external_children_index: Option<usize>,
     pub children_are_stacked: bool,
     pub is_expanded_in_stack: bool,
@@ -1044,8 +1047,8 @@ impl TiledPaneLayout {
         // returns true if successfully inserted and false otherwise
         match self.external_children_index {
             Some(external_children_index) => {
-                self.children
-                    .insert(external_children_index, children_layout.clone());
+                let index = external_children_index.min(self.children.len());
+                self.children.insert(index, children_layout.clone());
                 self.external_children_index = None;
                 true
             },
@@ -1063,10 +1066,8 @@ impl TiledPaneLayout {
         // returns true if successfully inserted and false otherwise
         match self.external_children_index {
             Some(external_children_index) => {
-                children_nodes.reverse();
-                for child_node in children_nodes.drain(..) {
-                    self.children.insert(external_children_index, child_node);
-                }
+                let index = external_children_index.min(self.children.len());
+                self.children.splice(index..index, children_nodes.drain(..));
                 self.external_children_index = None;
                 true
             },

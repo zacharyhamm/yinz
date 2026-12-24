@@ -40,6 +40,35 @@ pub enum PaneOrFloatingPane {
     Either(TiledPaneLayout),
 }
 
+/// Where a `pane_template` consumer writes its `children` node.
+struct ConsumerChildrenNode {
+    /// How many of the consumer's own panes precede the node.
+    index: usize,
+    /// How many panes of its own the consumer has. They are wrapped in one pane, which takes the
+    /// place of the template's `children` node.
+    pane_count: usize,
+}
+
+impl ConsumerChildrenNode {
+    /// The same place counted in the template's panes, once the consumer's panes are among
+    /// them. `None` when it lies deeper in the template or between the consumer's own panes:
+    /// the pane that holds it then records it.
+    fn index_in_template(
+        &self,
+        template: &TiledPaneLayout,
+        template_slot: Option<usize>,
+    ) -> Option<usize> {
+        match template_slot {
+            // With panes, a `children` node written first goes before them.
+            Some(slot) if self.index == 0 => Some(slot),
+            Some(slot) if self.index == self.pane_count => Some(slot + 1),
+            // A template without a `children` node takes its consumer's.
+            None if self.pane_count == 0 && template.children_block_count() == 0 => Some(0),
+            _ => None,
+        }
+    }
+}
+
 pub struct KdlLayoutParser<'a> {
     global_cwd: Option<PathBuf>,
     raw_layout: &'a str,
@@ -1012,7 +1041,7 @@ impl<'a> KdlLayoutParser<'a> {
         kdl_node: &KdlNode,
         pane_template: &mut TiledPaneLayout,
         pane_template_kdl_node: &KdlNode,
-    ) -> Result<(), ConfigError> {
+    ) -> Result<Option<ConsumerChildrenNode>, ConfigError> {
         let children_are_stacked =
             kdl_get_bool_property_or_child_value_with_error!(kdl_node, "stacked")
                 .unwrap_or(pane_template.children_are_stacked);
@@ -1026,6 +1055,10 @@ impl<'a> KdlLayoutParser<'a> {
             },
             None => (None, vec![]),
         };
+        let children_node = external_children_index.map(|index| ConsumerChildrenNode {
+            index,
+            pane_count: pane_parts.len(),
+        });
         if !pane_parts.is_empty() {
             let child_panes_layout = TiledPaneLayout {
                 children_split_direction,
@@ -1042,35 +1075,7 @@ impl<'a> KdlLayoutParser<'a> {
                 pane_template_kdl_node,
             )?;
         }
-        Ok(())
-    }
-    fn populate_external_children_index(
-        &self,
-        kdl_node: &KdlNode,
-    ) -> Result<Option<usize>, ConfigError> {
-        // Option<external_children_index>
-        if let Some(pane_child_nodes) = kdl_children_nodes!(kdl_node) {
-            for (i, child) in pane_child_nodes.iter().enumerate() {
-                if kdl_name!(child) == "children" {
-                    if let Some(grand_children) = kdl_children_nodes!(child) {
-                        let grand_children: Vec<&str> =
-                            grand_children.iter().map(|g| kdl_name!(g)).collect();
-                        if !grand_children.is_empty() {
-                            return Err(ConfigError::new_layout_kdl_error(
-                                format!(
-                                    "Invalid `children` properties: {}",
-                                    grand_children.join(", ")
-                                ),
-                                child.span().offset(),
-                                child.span().len(),
-                            ));
-                        }
-                    }
-                    return Ok(Some(i));
-                }
-            }
-        }
-        Ok(None)
+        Ok(children_node)
     }
     fn parse_pane_node_with_template(
         &self,
@@ -1101,11 +1106,8 @@ impl<'a> KdlLayoutParser<'a> {
                 let exclude_from_sync =
                     kdl_get_bool_property_or_child_value_with_error!(kdl_node, "exclude_from_sync");
 
-                let external_children_index = if should_mark_external_children_index {
-                    self.populate_external_children_index(kdl_node)?
-                } else {
-                    None
-                };
+                // Read before the consumer's panes take the place of the `children` node.
+                let template_slot = pane_template.external_children_index;
                 self.assert_no_bare_attributes_in_pane_node_with_template(
                     &run,
                     &pane_template.run,
@@ -1114,7 +1116,7 @@ impl<'a> KdlLayoutParser<'a> {
                     &start_suspended,
                     kdl_node,
                 )?;
-                self.insert_children_to_pane_template(
+                let children_node = self.insert_children_to_pane_template(
                     kdl_node,
                     &mut pane_template,
                     pane_template_kdl_node,
@@ -1144,7 +1146,14 @@ impl<'a> KdlLayoutParser<'a> {
                 if let Some(split_size) = split_size {
                     pane_template.split_size = Some(split_size);
                 }
-                if let Some(index_of_children) = pane_template.external_children_index {
+                let external_children_index = children_node
+                    .filter(|_| should_mark_external_children_index)
+                    .and_then(|children_node| {
+                        children_node.index_in_template(&pane_template, template_slot)
+                    });
+                if external_children_index.is_none()
+                    && let Some(index_of_children) = pane_template.external_children_index
+                {
                     pane_template.children.insert(
                         index_of_children,
                         TiledPaneLayout {
@@ -1681,10 +1690,11 @@ impl<'a> KdlLayoutParser<'a> {
         children: &[KdlNode],
         is_part_of_stack: bool,
     ) -> Result<(Option<usize>, Vec<TiledPaneLayout>), ConfigError> {
-        // usize is external_children_index
+        // The usize is the external_children_index: how many of the returned nodes precede the
+        // `children` node. Properties are child nodes too and must not be counted.
         let mut external_children_index = None;
         let mut nodes = vec![];
-        for (i, child) in children.iter().enumerate() {
+        for child in children {
             if kdl_name!(child) == "pane" {
                 nodes.push(self.parse_pane_node(child, is_part_of_stack)?);
             } else if kdl_name!(child) == "children" {
@@ -1702,7 +1712,8 @@ impl<'a> KdlLayoutParser<'a> {
                         ));
                     }
                 }
-                external_children_index = Some(i);
+                self.assert_first_children_node(external_children_index, child)?;
+                external_children_index = Some(nodes.len());
             } else if let Some((pane_template, pane_template_kdl_node)) =
                 self.pane_templates.get(kdl_name!(child)).cloned()
             {
@@ -1722,6 +1733,20 @@ impl<'a> KdlLayoutParser<'a> {
             }
         }
         Ok((external_children_index, nodes))
+    }
+    fn assert_first_children_node(
+        &self,
+        external_children_index: Option<usize>,
+        children_node: &KdlNode,
+    ) -> Result<(), ConfigError> {
+        if external_children_index.is_some() {
+            return Err(ConfigError::new_layout_kdl_error(
+                "Only one `children` node is allowed in the same block".into(),
+                children_node.span().offset(),
+                children_node.span().len(),
+            ));
+        }
+        Ok(())
     }
     fn has_child_nodes(&self, kdl_node: &KdlNode) -> bool {
         if let Some(children) = kdl_children_nodes!(kdl_node) {
@@ -2103,10 +2128,9 @@ impl<'a> KdlLayoutParser<'a> {
         let mut tab_children = vec![];
         let mut tab_floating_children = vec![];
         let mut external_children_index = None;
-        let mut children_index_offset = 0;
         let is_part_of_stack = false;
         if let Some(children) = kdl_children_nodes!(kdl_node) {
-            for (i, child) in children.iter().enumerate() {
+            for child in children {
                 if kdl_name!(child) == "pane" {
                     tab_children.push(self.parse_pane_node(child, is_part_of_stack)?);
                 } else if kdl_name!(child) == "children" {
@@ -2120,7 +2144,8 @@ impl<'a> KdlLayoutParser<'a> {
                             child.span().len(),
                         ));
                     }
-                    external_children_index = Some(i.saturating_sub(children_index_offset));
+                    self.assert_first_children_node(external_children_index, child)?;
+                    external_children_index = Some(tab_children.len());
                 } else if let Some((pane_template, pane_template_kdl_node)) =
                     self.pane_templates.get(kdl_name!(child)).cloned()
                 {
@@ -2132,7 +2157,6 @@ impl<'a> KdlLayoutParser<'a> {
                         &pane_template_kdl_node,
                     )?);
                 } else if kdl_name!(child) == "floating_panes" {
-                    children_index_offset += 1;
                     self.populate_floating_pane_children(child, &mut tab_floating_children)?;
                 } else if self.is_a_valid_tab_property(kdl_name!(child)) {
                     return Err(ConfigError::new_layout_kdl_error(

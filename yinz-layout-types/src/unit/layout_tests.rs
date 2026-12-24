@@ -411,3 +411,33 @@ mod file_locations {
         );
     }
 }
+
+/// A client of an older version sends the position its parser recorded, which could lie past
+/// the end of the panes.
+#[test]
+fn a_children_position_past_the_end_inserts_after_the_last_pane() {
+    let named = |name: &str| TiledPaneLayout {
+        name: Some(name.to_owned()),
+        ..Default::default()
+    };
+    let slot = TiledPaneLayout {
+        children: vec![named("a")],
+        external_children_index: Some(usize::MAX),
+        ..Default::default()
+    };
+    let names = |layout: &TiledPaneLayout| -> Vec<_> {
+        layout
+            .children
+            .iter()
+            .map(|child| child.name.clone().unwrap())
+            .collect()
+    };
+
+    let mut with_nodes = slot.clone();
+    assert!(with_nodes.insert_children_nodes(&mut vec![named("b"), named("c")]));
+    assert_eq!(names(&with_nodes), ["a", "b", "c"]);
+
+    let mut with_layout = slot;
+    assert!(with_layout.insert_children_layout(&mut named("b")));
+    assert_eq!(names(&with_layout), ["a", "b"]);
+}
