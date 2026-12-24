@@ -1455,7 +1455,7 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
         assert!(pixels < resize);
     }
     assert_eq!(window.reported_grid(), Some(resized));
-    // The pane grid moves the rows a shrink removes from the top into scrollback. The image
+    // The fixture fills the last row, so the shrink moves rows from the top into scrollback. The image
     // moves with the text beside it and stays owned by its pane, and frames after the resize
     // still apply.
     let shift = opening.rows - resized.rows;

@@ -32,8 +32,10 @@ struct Replay {
     plugin: Harness<AgentExit>,
     now: Rc<Cell<u64>>,
     project: Value,
-    /// The ID of the latest Git command.
-    last_run: Value,
+    /// The ID of the latest Git command, in the recording and in the plugin.
+    last_run: (Value, Value),
+    /// Git commands that the plugin runs and the recording does not.
+    added_runs: u64,
     /// Keys that the recording acted on after it had closed. The plugin ignores them.
     ignored_after_closing: usize,
 }
@@ -72,7 +74,8 @@ impl Replay {
             plugin: Harness::start(plugin, parent()).unwrap(),
             now,
             project,
-            last_run: Value::Null,
+            last_run: Default::default(),
+            added_runs: 0,
             ignored_after_closing: 0,
         };
         // The plugin subscribes once. The recordings subscribe again before each command.
@@ -119,12 +122,19 @@ impl Replay {
 
     /// Script the recorded step's commands, in order, as the only ones the plugin may send.
     fn expect_recorded_commands(&mut self) {
-        for mut command in self.recorded_commands() {
+        let commands = self.recorded_commands();
+        self.expect_commands(commands);
+    }
+
+    fn expect_commands(&mut self, commands: Vec<Value>) {
+        for mut command in commands {
             if let Some(run) = command.get_mut("RunCommand") {
                 let context = run[3].as_object_mut().unwrap();
-                self.last_run = context.remove(RECORDED_KEY).unwrap();
+                let recorded = context.remove(RECORDED_KEY).unwrap();
                 assert!(context.is_empty(), "{context:?}");
-                context.insert(PLUGIN_KEY.into(), self.last_run.clone());
+                let id: u64 = recorded.as_str().unwrap().parse().unwrap();
+                self.last_run = (recorded, json!((id + self.added_runs).to_string()));
+                context.insert(PLUGIN_KEY.into(), self.last_run.1.clone());
             }
             // Decoding makes the recorded `10` and the plugin's `10.0` seconds equal.
             let command: PluginCommand = serde_json::from_value(command).unwrap();
@@ -142,15 +152,54 @@ impl Replay {
         let redraw = self
             .recording
             .step(json!({"update":recorded}), self.now.get());
-        self.expect_recorded_commands();
+        let commands = self.recorded_commands();
         let typed: Event = serde_json::from_value(event.clone()).unwrap();
-        let done = self.plugin.update(CLIENT, typed).unwrap();
+        let fetches = commands
+            .iter()
+            .any(|command| command["RunCommand"][0][3] == json!("fetch"));
+        let render_requested = if fetches {
+            self.resolve_base_before_fetching(commands, typed)
+        } else {
+            self.expect_commands(commands);
+            self.plugin.update(CLIENT, typed).unwrap().render_requested
+        };
         self.plugin.verify().unwrap();
         assert_eq!(
-            json!(done.render_requested),
+            json!(render_requested),
             redraw,
             "update decision for {event}"
         );
+    }
+
+    /// The recording fetched the base branch at once. The plugin first asks which branch the
+    /// local base stands for, because an alias of the worktree's own branch proves nothing.
+    fn resolve_base_before_fetching(&mut self, commands: Vec<Value>, event: Event) -> bool {
+        let fetch = commands
+            .iter()
+            .position(|command| command.get("RunCommand").is_some())
+            .unwrap();
+        let mut before = commands;
+        let fetch_and_timeout = before.split_off(fetch);
+        let mut resolve = fetch_and_timeout[0].clone();
+        resolve["RunCommand"][0] = json!([
+            "git",
+            "-C",
+            "/repo",
+            "rev-parse",
+            "--symbolic-full-name",
+            "refs/heads/main"
+        ]);
+        before.push(resolve);
+        self.expect_commands(before);
+        let asked = self.plugin.update(CLIENT, event).unwrap().render_requested;
+        self.plugin.verify().unwrap();
+        let answer: Event = serde_json::from_value(json!({"RunCommandResult":[
+            0, b"refs/heads/main\n", b"", {PLUGIN_KEY: self.last_run.1}
+        ]}))
+        .unwrap();
+        self.added_runs += 1;
+        self.expect_commands(fetch_and_timeout);
+        self.plugin.update(CLIENT, answer).unwrap().render_requested || asked
     }
 
     fn key(&mut self, key: &str) {
@@ -178,12 +227,13 @@ impl Replay {
     }
 
     fn command_reply(&mut self, code: i32, stdout: &str, stderr: &str) {
-        let result = |key: &str| {
+        let result = |key: &str, id: &Value| {
             json!({"RunCommandResult":[
-                code, stdout.as_bytes(), stderr.as_bytes(), {key: self.last_run}
+                code, stdout.as_bytes(), stderr.as_bytes(), {key: id}
             ]})
         };
-        self.step(result(RECORDED_KEY), result(PLUGIN_KEY));
+        let (recorded, plugin) = &self.last_run;
+        self.step(result(RECORDED_KEY, recorded), result(PLUGIN_KEY, plugin));
     }
 
     fn render(&mut self, rows: usize, columns: usize) -> String {

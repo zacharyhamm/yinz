@@ -48,9 +48,13 @@ def on_winch(*_):
 
 
 def park():
-    """Reset the scrolling markers below the scene."""
+    """Reset the scrolling markers below the scene.
+
+    A shrink removes unused rows at the bottom first. Text in the last row makes it scroll rows
+    off the top, together with the scene, instead.
+    """
     rows = size()[0]
-    out(f"\033[{TOP};{rows}r\033[{TOP};1H\033[J")
+    out(f"\033[{TOP};{rows}r\033[{TOP};1H\033[J\033[{rows};1H-\033[{TOP};1H")
 
 
 def report_size():
