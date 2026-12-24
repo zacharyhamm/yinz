@@ -48,12 +48,24 @@ pub struct Entry {
     pub saved: bool,
 }
 
+/// A numbered shortcut in the acting window, keyed by machine and session name.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "SessionBookmark"))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub destination: Destination,
+    pub name: String,
+    pub slot: u8,
+}
+
 /// Bare success reply for `GetSessionInventory`.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Inventory {
     pub current_machine: Destination,
     pub entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<Bookmark>,
     /// The stock client sends false, and the host preserves the flag from successful clients.
     /// The host sets true in its current-server-only fallback for clients without session
     /// request support. In that case use `PluginCommand::SwitchSession` for

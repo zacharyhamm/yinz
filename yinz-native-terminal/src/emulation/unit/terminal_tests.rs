@@ -103,6 +103,16 @@ fn a_title_reaches_the_signals_through_the_sideband() {
         .unwrap();
     assert_eq!(state.take_title(), Some(Some("yinz - fish".to_owned())));
     assert_eq!(state.take_title(), None);
+    assert_eq!(state.restore_title(), "yinz - fish");
+    state
+        .apply_frame(&frame_of(8, 2, 1, b"\x1b]2;changed\x07"))
+        .unwrap();
+    assert_eq!(state.restore_title(), "changed");
+    assert_eq!(state.take_title(), None);
+    state
+        .apply_frame(&frame_of(8, 2, 2, b"\x1b]2;\x07"))
+        .unwrap();
+    assert_eq!(state.restore_title(), "Yinz");
 }
 
 /// Each of these characters has the byte 0x9C in its UTF-8 form.

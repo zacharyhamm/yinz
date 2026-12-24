@@ -71,7 +71,14 @@ fn request(env: &mut PluginEnv, request: ClientRequest) -> Result<ClientReply> {
     {
         env.session_preparations.remove(&key);
     }
-    response.map_err(anyhow::Error::msg)
+    let mut reply = response.map_err(anyhow::Error::msg)?;
+    // Older external v1 readers reject unknown inventory fields, even in tagged replies.
+    if !env.builtin_sdk
+        && let ClientReply::Inventory(inventory) = &mut reply
+    {
+        inventory.bookmarks.clear();
+    }
+    Ok(reply)
 }
 
 pub(crate) fn cancel_preparations(env: &mut PluginEnv) {
@@ -106,6 +113,7 @@ fn client_inventory(env: &mut PluginEnv, id: String) -> Result<Inventory> {
         Err(error) if is_unsupported_client(&error) => Ok(Inventory {
             current_machine: Destination::CurrentServer,
             entries: Vec::new(),
+            bookmarks: Vec::new(),
             current_server_only: true,
         }),
         Err(error) => Err(error),

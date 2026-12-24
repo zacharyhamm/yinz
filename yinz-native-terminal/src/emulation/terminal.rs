@@ -59,7 +59,8 @@ const MAX_NOTIFICATION_BYTES: usize = 4096;
 #[derive(Default)]
 struct Signals {
     clipboard: super::kitty::ClipboardWrites,
-    title: Option<Option<String>>,
+    title: Option<String>,
+    title_changed: bool,
     bells: usize,
     notifications: Vec<Notification>,
 }
@@ -404,7 +405,13 @@ impl TerminalState {
     }
 
     pub fn take_title(&mut self) -> Option<Option<String>> {
-        self.signals.title.take()
+        std::mem::take(&mut self.signals.title_changed).then(|| self.signals.title.clone())
+    }
+
+    /// Adoption needs the last title even when the visible window already consumed its change.
+    pub(crate) fn restore_title(&mut self) -> &str {
+        self.signals.title_changed = false;
+        self.signals.title.as_deref().unwrap_or("Yinz")
     }
 
     pub fn take_bells(&mut self) -> usize {
@@ -941,7 +948,10 @@ impl TerminalState {
                             self.signals.notifications.push(notification);
                         }
                     },
-                    OscSignal::Title(title) => self.signals.title = Some(title),
+                    OscSignal::Title(title) => {
+                        self.signals.title = title;
+                        self.signals.title_changed = true;
+                    },
                     OscSignal::Clipboard(target, text) => {
                         self.signals.clipboard.record(target, text)
                     },

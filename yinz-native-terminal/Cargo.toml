@@ -9,6 +9,7 @@ description = "Native GPU window client for Yinz"
 workspace = true
 
 [dependencies]
+tempfile = { workspace = true }
 libc = { workspace = true }
 signal-hook = { workspace = true }
 nix = { workspace = true, features = ["fs", "poll", "process", "resource", "signal", "socket", "user"] }
@@ -56,7 +57,6 @@ wayland-protocols-wlr = { version = "0.3", default-features = false, features = 
 x11-dl = "2.21"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tempfile = { workspace = true }
 objc2 = { version = "0.6" }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSRange", "NSString"] }
@@ -67,7 +67,6 @@ fontdb = { version = "0.23", default-features = false, features = ["std", "fs", 
 [dev-dependencies]
 hegeltest = "0.29.3"
 nix = { workspace = true, features = ["resource"] }
-tempfile = { workspace = true }
 # Production round trips only: Grid -> serialize_native -> ScreenBuffer. Kept out of normal
 # dependencies by xtask's DEV_ONLY_DEPENDENCIES.
 vte = { workspace = true }

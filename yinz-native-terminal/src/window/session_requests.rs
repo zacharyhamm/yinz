@@ -7,15 +7,17 @@
 //!
 //! A prepared switch is a [`PendingSwitch`] with a [`Preparation`]. It attaches to a running
 //! session, on this machine or over SSH, or restores a saved one of the window's own machine,
-//! beside the one on screen, and holds the first frame until a commit. A cancel, a lost source, an error window, the end of the run and the switch's
-//! own deadline release it. The session on screen keeps its input, Esc included, and its frames, and
-//! learns of a failure only by asking for the status. Its loss takes the palette with it, so the
-//! window itself then reports the switch, as it does for any other.
+//! beside the one on screen. A fresh attachment holds its first frame until commit, while a live
+//! bookmark keeps processing background messages. A cancel, a lost source, an error window,
+//! the end of the run and the switch's own deadline release the preparation. The session on screen
+//! keeps its input, Esc included, and its frames, and learns of a failure only by asking for status.
+//! Its loss takes the palette with it, so the window itself then reports the switch.
 //!
 //! A commit makes the prepared session the one on screen, see [`App::commit_switch`]. Until the
 //! prepared session has confirmed that it is still there, a failure leaves the current one as it
 //! was. The answer goes out on the connection that is then left.
 use super::{
+    bookmarks::{self, Parked},
     session, App, AttachedSender, Geometry, PendingSwitch, ReaderMessages, ReaderWake, SwitchFrame,
     INVENTORY_WAKE,
 };
@@ -66,7 +68,18 @@ impl Write for Budget {
     }
 }
 
-fn bounded(inventory: Inventory) -> Outcome {
+fn bounded(mut inventory: Inventory, bookmarks: &[Bookmark]) -> Outcome {
+    // The host supplies its own saved and running rows. Other hosts only expose discovered names.
+    inventory.bookmarks = bookmarks
+        .iter()
+        .filter(|b| {
+            b.destination == inventory.current_machine
+                || inventory.entries.iter().any(|entry| {
+                    entry.destination == b.destination && entry.name.as_ref() == Some(&b.name)
+                })
+        })
+        .cloned()
+        .collect();
     serde_json::to_writer(Budget(LIMIT), &inventory).map_err(|_| TOO_LARGE.to_owned())?;
     Ok(ClientReply::Inventory(inventory))
 }
@@ -91,6 +104,7 @@ impl Source {
 fn loading(machine: &Destination) -> Outcome {
     let mut inventory = Inventory {
         current_machine: Destination::Local,
+        bookmarks: Vec::new(),
         current_server_only: false,
         entries: vec![Entry {
             destination: Destination::Local,
@@ -238,6 +252,7 @@ struct Scan {
     env: Arc<EnvironmentVariables>,
     cancelled: Arc<AtomicBool>,
     snapshot: Slot,
+    bookmarks: Vec<Bookmark>,
 }
 
 impl Scan {
@@ -279,7 +294,10 @@ impl Scan {
             if self.cancelled.load(Ordering::Acquire) {
                 break;
             }
-            let outcome = bounded(discovery.inventory((*self.machine).clone()));
+            let outcome = bounded(
+                discovery.inventory((*self.machine).clone()),
+                &self.bookmarks,
+            );
             *lock(&self.snapshot) = Arc::new(outcome);
             if !discovery.wait_update() {
                 break;
@@ -292,7 +310,7 @@ impl Scan {
 /// The request that a [`PendingSwitch`] is staged for, and the first frame it holds once ready.
 pub(super) struct Preparation {
     id: String,
-    first: Option<Box<SwitchFrame>>,
+    pub(super) first: Option<Box<SwitchFrame>>,
 }
 
 impl Preparation {
@@ -334,7 +352,7 @@ impl Requests {
         self.failed = None;
     }
 
-    fn cancel_search(&mut self) {
+    pub(super) fn cancel_search(&mut self) {
         self.shutdown.cancel();
         self.pending = None;
         self.current = None;
@@ -417,7 +435,16 @@ impl Requests {
             .shutdown
             .generation()
             .map_err(|error| error.to_string())?;
-        let initial = source.initial.clone();
+        let bookmarks = bookmarks::load(paths.data_dir()).unwrap_or_else(|error| {
+            log::warn!("loading session bookmarks: {error:#}");
+            Vec::new()
+        });
+        let initial = match source.initial.as_ref() {
+            Ok(ClientReply::Inventory(list)) if !bookmarks.is_empty() => {
+                Arc::new(bounded(list.clone(), &bookmarks))
+            },
+            _ => source.initial.clone(),
+        };
         let snapshot = Arc::new(Mutex::new(initial.clone()));
         self.current = Some((id, snapshot.clone()));
         self.pending = Some(Scan {
@@ -427,7 +454,8 @@ impl Requests {
             machine: source.machine.clone(),
             env: env.clone(),
             cancelled,
-            snapshot: snapshot.clone(),
+            snapshot,
+            bookmarks,
         });
         self.advance(wake);
         initial.as_ref().clone()
@@ -496,7 +524,6 @@ impl App {
             },
             ClientRequest::Switch(SwitchRequest::Prepare { id, target }) => self
                 .prepare_switch(id, target)
-                .map(|()| ClientReply::Pending)
                 .map_err(|error| format!("{error:#}")),
             ClientRequest::Switch(SwitchRequest::Status(id)) => self.preparation_status(&id),
             ClientRequest::Switch(SwitchRequest::Commit(id)) => {
@@ -513,7 +540,7 @@ impl App {
     /// window does not leave that to the server with a refusal: the palette of a server up to
     /// v0.1.2 asks for the server's switch only from its list of saved sessions, and shows the
     /// refusal in the list of all sessions.
-    fn prepare_switch(&mut self, id: String, target: SwitchTarget) -> Result<()> {
+    fn prepare_switch(&mut self, id: String, target: SwitchTarget) -> Result<ClientReply> {
         ensure!(
             self.pending_switch.is_none(),
             "A session switch is already pending"
@@ -545,29 +572,81 @@ impl App {
             machine != current || self.args.session_name.as_ref() != Some(&target.name),
             "Already attached to this session"
         );
-        let connection = self.next_connection_id;
-        self.next_connection_id += 1;
-        let name = target.name;
-        let session = SessionConnection {
-            name: Some(name.as_str().into()),
-            ..Default::default()
+        let (mut pending, first) =
+            if !saved && let Some(parked) = self.take_parked(&machine, &target.name) {
+                (parked.pending, Some(parked.frame))
+            } else {
+                (self.open_destination(machine, target.name, saved)?, None)
+            };
+        let status = if first.is_some() {
+            ClientReply::Ready
+        } else {
+            ClientReply::Pending
         };
-        let mut pending = match machine {
-            Destination::Remote(host) if saved => {
-                PendingSwitch::stage_on_host(self, connection, host, session)
-            },
-            Destination::Remote(host) => PendingSwitch::stage_remote(self, connection, host, name),
-            _ if saved => PendingSwitch::stage(self, connection, session, name),
-            _ => PendingSwitch::stage_running(self, connection, session),
-        }?;
-        pending.prepare = Some(Preparation { id, first: None });
+        pending.prepare = Some(Preparation { id, first });
         self.requests.failed = None;
         // As for a switch the server requests. An earlier notice would take the next Esc from
         // the session.
         self.capture_pending = None;
         self.dismiss_switch_notice();
         self.pending_switch = Some(pending);
+        Ok(status)
+    }
+
+    fn open_destination(
+        &mut self,
+        machine: Destination,
+        name: String,
+        saved: bool,
+    ) -> Result<PendingSwitch> {
+        let connection = self.next_connection_id;
+        self.next_connection_id += 1;
+        let session = SessionConnection {
+            name: Some(name.as_str().into()),
+            ..Default::default()
+        };
+        match machine {
+            Destination::Remote(host) if saved => {
+                PendingSwitch::stage_on_host(self, connection, host, session)
+            },
+            Destination::Remote(host) => PendingSwitch::stage_remote(self, connection, host, name),
+            _ if saved => PendingSwitch::stage(self, connection, session, name),
+            _ => PendingSwitch::stage_running(self, connection, session),
+        }
+    }
+
+    pub(super) fn switch_bookmark(&mut self, bookmark: Bookmark) -> Result<()> {
+        let Bookmark {
+            destination, name, ..
+        } = bookmark;
+        self.capture_pending = None;
+        if self.resume_parked(&destination, &name)? {
+            return Ok(());
+        }
+        match self.open_destination(destination, name.clone(), false) {
+            Ok(pending) => self.pending_switch = Some(pending),
+            Err(error) => self.show_switch_notice(&name, &error),
+        }
         Ok(())
+    }
+
+    pub(super) fn resume_parked(&mut self, destination: &Destination, name: &str) -> Result<bool> {
+        if let Some(Parked {
+            mut pending,
+            mut frame,
+        }) = self.take_parked(destination, name)
+        {
+            match self.confirm_destination(&mut pending, &mut frame) {
+                Ok(geometry) => {
+                    let size = self.held_grid(&mut frame);
+                    self.capture_pending = None;
+                    self.adopt_pending(pending, *frame, geometry, size, Instant::now())?;
+                    return Ok(true);
+                },
+                Err(error) => log::debug!("reopening stale bookmark: {error:#}"),
+            }
+        }
+        Ok(false)
     }
 
     /// Make the session prepared for the request `id` the one on screen. `None` once it is, and
@@ -592,64 +671,79 @@ impl App {
             Ok(_) => return Ok(Some("The session is not ready yet".into())),
             Err(reason) => return Ok(Some(reason)),
         }
-        let geometry = match self.confirm_prepared() {
-            Ok(geometry) => geometry,
-            Err(error) => {
-                let reason = format!("{error:#}");
-                self.pending_failed(error, now);
-                return Ok(Some(reason));
-            },
-        };
         let mut pending = self
             .pending_switch
             .take()
             .context("finish the prepared switch")?;
         let mut first = pending
             .prepare
-            .take()
-            .and_then(|preparation| preparation.first)
+            .as_mut()
+            .and_then(|preparation| preparation.first.take())
             .context("the prepared switch has no first frame")?;
+        let geometry = match self.confirm_destination(&mut pending, &mut first) {
+            Ok(geometry) => geometry,
+            Err(error) => {
+                let reason = format!("{error:#}");
+                self.pending_switch = Some(pending);
+                self.pending_failed(error, now);
+                return Ok(Some(reason));
+            },
+        };
+        let held = first.needs_ack().is_some();
+        let grid = self.held_grid(&mut first);
+        self.answer_commit(token);
+        self.adopt_pending(pending, *first, geometry, grid, now)?;
+        // Only a fresh attachment stopped consuming wakes while it held its first frame.
+        if held {
+            for _ in 0..self.messages.as_ref().map_or(0, ReaderMessages::queued) {
+                (self.wake_reader)(self.connection_id);
+            }
+        }
+        Ok(None)
+    }
+
+    fn held_grid(&self, first: &mut SwitchFrame) -> Size {
         // The window may have been resized or zoomed while it held the frame. The frame keeps its
         // own grid until the session, which knows the current one now, draws again.
         let cell = self.cache.metrics();
         first.state.set_cell_size(cell.width, cell.height);
         let held = first.state.size();
-        let grid = Size {
+        Size {
             rows: held.rows,
             cols: held.cols,
-        };
-        self.answer_commit(token);
-        self.adopt_pending(pending, *first, geometry, grid, now)?;
-        // The wakes of what the session sent since its first frame ended while it was held.
-        let queued = self.messages.as_ref().map_or(0, ReaderMessages::queued);
-        for _ in 0..queued {
-            (self.wake_reader)(self.connection_id);
         }
-        Ok(None)
     }
 
     /// Check that the prepared session is still connected, and tell it that the window shows its
     /// first frame, at the grid it has now. From then on a signal interrupts this connection.
     /// Returns the geometry it was told.
-    fn confirm_prepared(&self) -> Result<Option<Geometry>> {
+    fn confirm_destination(
+        &self,
+        pending: &mut PendingSwitch,
+        first: &mut SwitchFrame,
+    ) -> Result<Option<Geometry>> {
         let geometry = self.live_geometry()?.or(self.last_measured_geometry);
-        let pending = self
-            .pending_switch
-            .as_ref()
-            .context("confirm the prepared switch")?;
-        let first = pending
-            .prepare
-            .as_ref()
-            .and_then(|preparation| preparation.first.as_ref())
-            .context("the prepared switch has no first frame")?;
         let wait = COMMIT_CHECK_LIMIT;
         #[cfg(test)]
         let wait = self.requests.hooks.commit_check.unwrap_or(wait);
         match pending.messages.ended(wait) {
             Some(error) => Err(error),
-            None => pending
-                .report_ready(geometry, self.focused, first.applied.seq)
-                .and_then(|sender| self.requests.shutdown.install(sender)),
+            None => {
+                if first.needs_ack().is_none() {
+                    // A commit can overtake reader wakes. Drain hidden messages before reporting focus.
+                    let deadline = Instant::now() + COMMIT_REPLY_LIMIT;
+                    while pending.messages.queued() > 0 {
+                        ensure!(
+                            Instant::now() < deadline,
+                            "bookmarked session is too busy to resume"
+                        );
+                        first.receive_background(pending, &self.paints, self.cache.metrics())?;
+                    }
+                }
+                pending
+                    .report_ready(geometry, self.focused, first.needs_ack())
+                    .and_then(|sender| self.requests.shutdown.install(sender))
+            },
         }
         .with_context(|| format!("the window cannot switch to {}", pending.label()))?;
         Ok(geometry)
@@ -723,8 +817,13 @@ impl App {
                 .as_ref()
                 .is_some_and(|preparation| id.is_none_or(|id| preparation.id == id))
         });
-        if let Some(pending) = prepared {
+        if let Some(mut pending) = prepared {
             self.retire_updates(pending.id);
+            if let Some(frame) = pending.prepare.take().and_then(|p| p.first)
+                && frame.needs_ack().is_none()
+            {
+                self.parked.push(Parked { pending, frame });
+            }
         }
     }
 }

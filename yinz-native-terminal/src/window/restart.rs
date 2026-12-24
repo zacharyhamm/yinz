@@ -1156,6 +1156,7 @@ impl App {
             },
             _ => false,
         };
+        self.parked.clear();
         self.detach_for_exec(detach_limit(Instant::now(), deadline));
         // The new image could not reap a staged switch's `ssh`, or what an earlier recovery is
         // still releasing. A failed exec keeps this image, where the switch's update jobs would

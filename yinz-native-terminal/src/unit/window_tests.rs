@@ -11999,7 +11999,7 @@ fn staged_confirmation_restores_the_destinations_socket_write_timeout() {
         pending.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
         // A successful confirmation writes using the shorter remaining attempt deadline.
         pending.deadline = Instant::now() + WRITE_TIMEOUT / 2;
-        pending.report_ready(None, true, 9).unwrap();
+        pending.report_ready(None, true, Some(9)).unwrap();
         assert_eq!(socket.write_timeout().unwrap(), timeout);
     }
 }

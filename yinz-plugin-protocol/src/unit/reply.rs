@@ -1504,6 +1504,7 @@ pub(super) fn inventory(
                 current: false,
                 saved: false,
             }],
+            bookmarks: Vec::new(),
             current_server_only,
         },
     )
@@ -1534,6 +1535,50 @@ fn legacy_session_inventory_flag_default_survives_sdk_decode() {
     wrong["current_server_ony"] = json!(false);
     invalid(&GetSessionInventory, wrong);
     invalid(&GetSessionInventory, json!({"Inventory":wire}));
+}
+
+#[test]
+fn bookmark_arrays_in_bare_and_tagged_inventory_replies() {
+    use yinz_types::session_destination::{Bookmark, ClientReply, Destination};
+    use CommandType::{GetSessionInventory, SwitchSessionDestination};
+
+    let (canonical, mut native) = inventory(false);
+    let mut wire = canonical.clone();
+    for bookmarks in [json!(null), json!({}), json!([{"slot":1}])] {
+        wire["bookmarks"] = bookmarks;
+        invalid(&GetSessionInventory, wire.clone());
+        invalid(&SwitchSessionDestination, json!({"Inventory":wire}));
+    }
+    wire["bookmarks"] = json!([]);
+    typed_with_canonical(
+        GetSessionInventory,
+        wire.clone(),
+        canonical.clone(),
+        TypedReply::Inventory(native.clone()),
+    );
+    typed_with_canonical(
+        SwitchSessionDestination,
+        json!({"Inventory":wire}),
+        json!({"Inventory":canonical}),
+        TypedReply::SessionSwitch(ClientReply::Inventory(native.clone())),
+    );
+
+    native.bookmarks.push(Bookmark {
+        destination: Destination::Remote("builder".into()),
+        name: "work".into(),
+        slot: 1,
+    });
+    wire["bookmarks"] = json!([{"destination":{"Remote":"builder"},"name":"work","slot":1}]);
+    typed(
+        GetSessionInventory,
+        wire.clone(),
+        TypedReply::Inventory(native.clone()),
+    );
+    typed(
+        SwitchSessionDestination,
+        json!({"Inventory":wire}),
+        TypedReply::SessionSwitch(ClientReply::Inventory(native)),
+    );
 }
 
 #[test]

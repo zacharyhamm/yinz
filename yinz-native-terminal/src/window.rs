@@ -1,3 +1,4 @@
+mod bookmarks;
 mod capture;
 mod closing;
 mod compact_panes;
@@ -194,6 +195,7 @@ struct App {
     messages: Option<ReaderMessages>,
     connection_id: u64,
     next_connection_id: u64,
+    parked: Vec<bookmarks::Parked>,
     pending_switch: Option<PendingSwitch>,
     switch_notice: Option<String>,
     /// The switch that the loss of its source dropped, as its messages name it, until the window
@@ -313,6 +315,8 @@ struct App {
     /// The recovery of a lost forward to the host of the session on screen; `None` when a loss ends
     /// the window, as for every local session.
     recovery: Option<Recovery>,
+    // Parked forwards outlive the active host's recovery state.
+    suspend: recovery::SuspendDetector,
     /// The SSH environment and transport that the forward of the session on screen was prepared
     /// with: those a remote CLI window that takes part in updates read at launch, a remote
     /// successor's recorded ones (#260), or those of a switch to another host. The window's restart
@@ -560,8 +564,25 @@ enum StagedUpdate {
 
 struct SwitchFrame {
     state: TerminalState,
-    frame: Vec<u8>,
-    applied: FrameApplied,
+    origin: FrameOrigin,
+}
+
+enum FrameOrigin {
+    First(Vec<u8>, FrameApplied),
+    Live {
+        geometry: ConnectionGeometry,
+        prediction: Option<Box<prediction::ConnectionPrediction>>,
+        input_ack: Option<u64>,
+    },
+}
+
+impl SwitchFrame {
+    fn needs_ack(&self) -> Option<u64> {
+        match &self.origin {
+            FrameOrigin::First(_, applied) => Some(applied.seq),
+            FrameOrigin::Live { .. } => None,
+        }
+    }
 }
 
 fn reply_to_update(
@@ -788,8 +809,7 @@ impl PendingSwitch {
                     .context("apply the destination's first frame")?;
                 Ok(StagedUpdate::Frame(Box::new(SwitchFrame {
                     state,
-                    frame,
-                    applied,
+                    origin: FrameOrigin::First(frame, applied),
                 })))
             },
             ServerToClientMsg::RenamedSession { name } => {
@@ -835,7 +855,12 @@ impl PendingSwitch {
         }
     }
 
-    fn report_ready(&self, geometry: Option<Geometry>, focused: bool, seq: u64) -> Result<&Sender> {
+    fn report_ready(
+        &self,
+        geometry: Option<Geometry>,
+        focused: bool,
+        seq: Option<u64>,
+    ) -> Result<&Sender> {
         let connection = self
             .sender
             .as_ref()
@@ -844,16 +869,14 @@ impl PendingSwitch {
             .0
             .lock()
             .map_err(|_| anyhow!("destination IPC sender lock poisoned"))?;
-        for message in [
-            ClientToServerMsg::HostTerminalFocusChanged { focused },
-            ClientToServerMsg::RenderFrameAck { seq },
-        ]
-        .into_iter()
-        .chain(
-            geometry
-                .into_iter()
-                .flat_map(|geometry| geometry.messages(None)),
-        ) {
+        for message in std::iter::once(ClientToServerMsg::HostTerminalFocusChanged { focused })
+            .chain(seq.map(|seq| ClientToServerMsg::RenderFrameAck { seq }))
+            .chain(
+                geometry
+                    .into_iter()
+                    .flat_map(|geometry| geometry.messages(None)),
+            )
+        {
             sender
                 .send_client_msg_until(
                     message,
@@ -2508,6 +2531,7 @@ impl App {
             messages: None,
             connection_id: 0,
             next_connection_id: 1,
+            parked: Vec::new(),
             pending_switch: None,
             switch_notice: None,
             dropped_switch: None,
@@ -2576,6 +2600,7 @@ impl App {
             prepared: None,
             cancelled: None,
             recovery: None,
+            suspend: recovery::SuspendDetector::default(),
             teardowns: Default::default(),
             remembering_host: None,
             #[cfg(test)]
@@ -2870,6 +2895,7 @@ impl App {
 
     /// Detach, then release the forward: the session hears the detach before it goes away.
     fn release_attachment(&mut self) {
+        self.parked.clear();
         self.requests.detach();
         self.pending_switch.take();
         self.messages.take();
@@ -2921,6 +2947,7 @@ impl App {
 
     /// Drop what an error window no longer uses: the connection, its forward and its notices.
     fn release_error_window_state(&mut self) {
+        self.parked.clear();
         self.requests.detach();
         self.capture_pending = None;
         self.updates = None;
@@ -4416,6 +4443,18 @@ impl App {
                 exit();
             },
             ServerToClientMsg::SwitchSession { connect_to_session } => {
+                if self.pending_switch.is_none()
+                    && let SessionConnection {
+                        name: Some(name),
+                        tab_position: None,
+                        pane_id: None,
+                        layout: None,
+                        cwd: None,
+                    } = &connect_to_session
+                    && self.resume_parked(&self.endpoint.machine(), name.as_str())?
+                {
+                    return Ok(());
+                }
                 self.begin_switch(connect_to_session, PendingSwitch::stage);
             },
             ServerToClientMsg::NativeTransitionDecision(decision) => {
@@ -4765,15 +4804,20 @@ impl App {
         if (recovering && self.stop_if_recovery_cancelled()) || self.expire_pending(now) {
             return Ok(());
         }
-        // A held first frame waits for its commit. Nothing more is read meanwhile, so the reader
-        // blocks once its queue is full. The wakes of what it queued end here, so a commit posts
-        // them again.
-        if self
-            .pending_switch
-            .as_ref()
-            .and_then(|pending| pending.prepare.as_ref())
-            .is_some_and(session_requests::Preparation::ready)
+        // A fresh first frame waits for commit. A live bookmark keeps processing background traffic.
+        if let Some(pending) = &mut self.pending_switch
+            && let Some(mut preparation) = pending.prepare.take_if(|p| p.ready())
         {
+            let result = match &mut preparation.first {
+                Some(first) if first.needs_ack().is_none() => {
+                    first.receive_background(pending, &self.paints, self.cache.metrics())
+                },
+                _ => Ok(()),
+            };
+            pending.prepare = Some(preparation);
+            if let Err(error) = result {
+                self.pending_failed(error, now);
+            }
             return Ok(());
         }
         let geometry = match self.live_geometry()? {
@@ -4822,7 +4866,7 @@ impl App {
         };
         // Keep the source and its interrupt registered until destination setup succeeds.
         if let Err(error) = pending
-            .report_ready(geometry, self.focused, first.applied.seq)
+            .report_ready(geometry, self.focused, first.needs_ack())
             .and_then(|sender| self.requests.shutdown.install(sender))
         {
             self.pending_failed(error, now);
@@ -4869,13 +4913,16 @@ impl App {
         size: Size,
         now: Instant,
     ) -> Result<()> {
-        if let Err(error) = self.recorder.frame(&first.frame) {
+        if let FrameOrigin::First(bytes, _) = &first.origin
+            && let Err(error) = self.recorder.frame(bytes)
+        {
             self.retire_updates(pending.id);
             return Err(error);
         }
         self.retire_updates(self.connection_id);
         self.abandon_restart();
         self.requests.cancel();
+        let previous = std::mem::replace(&mut self.state, first.state);
         if pending.attempt.is_some() {
             // A recovery attempt brings its own forward. A source still attached beside it,
             // after a failed restart (#260), is detached and its forward released only once
@@ -4883,6 +4930,9 @@ impl App {
             // than ending with it unsent.
             self.release_source(Instant::now() + restart::FORWARD_RELEASE_LIMIT);
         } else {
+            if pending.restart.is_none() {
+                self.park_source(&pending, previous, now);
+            }
             self.adopt_machine(&mut pending, now);
         }
         self.connection_id = pending.id;
@@ -4926,28 +4976,46 @@ impl App {
             (Some(explained), Some(dropped)) => Some(format!("{explained}\n{dropped}")),
             (explained, dropped) => explained.or(dropped).or(undismissed),
         };
-        self.connection_geometry = ConnectionGeometry::new(size, now);
+        self.retained = RetainedScene::new();
+        self.retained
+            .set_contrast(self.settings.minimum_contrast_ratio());
+        self.drawn_prediction = None;
+        let applied = match first.origin {
+            FrameOrigin::First(_, applied) => {
+                self.connection_geometry = ConnectionGeometry::new(size, now);
+                self.start_prediction();
+                self.predict_frame(applied.input_ack, now);
+                Some(applied)
+            },
+            FrameOrigin::Live {
+                geometry,
+                prediction,
+                input_ack,
+            } => {
+                self.connection_geometry = geometry;
+                self.prediction.replace(prediction.map(|p| *p));
+                self.sync_prediction_setting();
+                self.predict_frame(input_ack, now);
+                None
+            },
+        };
         self.connection_geometry.reported = geometry;
         self.connection_geometry.received_frame = true;
         if let Some(geometry) = geometry {
             self.last_measured_geometry = Some(geometry);
         }
-        self.state = first.state;
-        self.retained = RetainedScene::new();
-        self.retained
-            .set_contrast(self.settings.minimum_contrast_ratio());
-        self.drawn_prediction = None;
-        self.start_prediction();
-        self.predict_frame(first.applied.input_ack, now);
         self.cursor_trail.reset();
         self.scroll_animations.cancel();
         self.scroll_layer.clear();
         if let Some(surfaces) = &mut self.surfaces {
             surfaces.renderer.clear_images();
-            surfaces.window.set_title("Yinz");
+            surfaces.window.set_title(self.state.restore_title());
         }
-        self.present_frame(first.applied, Instant::now());
-        // The new attachment starts without a cutout.
+        if let Some(applied) = applied {
+            self.present_frame(applied, Instant::now());
+        } else {
+            self.pacer.schedule();
+        }
         self.sync_cutout()?;
         self.sync_pane_metrics()?;
         if pending.reload {
@@ -5603,6 +5671,9 @@ impl App {
         if press.logical == Key::Named(NamedKey::Insert) && press.modifiers.shift_key() {
             return self.paste();
         }
+        if pane_ready && self.bookmark_key(press, repeat)? {
+            return Ok(());
+        }
         if pane_ready && self.compose_key(press, now)? {
             return Ok(());
         }
@@ -6117,6 +6188,9 @@ impl App {
             return;
         }
         if id != self.connection_id {
+            if self.receive_parked(id) {
+                return;
+            }
             if let Err(error) = self.receive_switch(id, now) {
                 self.fail_with(error, &mut exit);
             }

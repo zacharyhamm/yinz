@@ -7,6 +7,7 @@ mod switch;
 pub use actions::SessionPalette;
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{hash_map::Entry as MapEntry, HashMap, HashSet},
     ops::Range,
@@ -469,7 +470,7 @@ impl Pickers {
             };
             let searched = pane_search
                 .as_deref()
-                .or(row.search)
+                .or(row.search.as_deref())
                 .unwrap_or(&description);
             if matches_query(&full_label, searched)
                 || (display_label != full_label && matches_query(display_label, searched))
@@ -761,7 +762,7 @@ struct Row {
     description: String,
     /// What a query matches in addition to the label, if that is not the whole description.
     /// Counts and ages are only shown: their words contain the letters of many names in order.
-    search: Option<&'static str>,
+    search: Option<Cow<'static, str>>,
     pane_status: Option<(usize, String)>,
     target: Target,
 }
@@ -828,7 +829,7 @@ fn saved_rows(snapshot: &SessionListSnapshot) -> Vec<Row> {
             label: name.as_str().into(),
             tab_number: None,
             description: saved_summary(age.as_secs()),
-            search: Some(SAVED),
+            search: Some(SAVED.into()),
             pane_status: None,
             target: Target::Saved(SwitchTarget {
                 destination: Destination::CurrentServer,
@@ -859,6 +860,19 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
         .filter(|entry| entry.destination == Destination::CurrentServer && !entry.saved)
         .filter_map(|entry| entry.name.as_deref())
         .collect();
+    let shortcut = |entry: &Entry| {
+        let machine = effective_machine(inventory, &entry.destination);
+        let name = entry.name.as_ref()?;
+        inventory
+            .bookmarks
+            .iter()
+            .find(|bookmark| {
+                bookmark.destination == *machine
+                    && bookmark.name == *name
+                    && (1..=9).contains(&bookmark.slot)
+            })
+            .map(|bookmark| bookmark.slot)
+    };
     let mut entries: Vec<_> = inventory.entries.iter().collect();
     entries.sort_by_cached_key(|entry| {
         let machine = effective_machine(inventory, &entry.destination);
@@ -867,7 +881,13 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
             Destination::Local => 1,
             Destination::Remote(_) => 2,
         };
-        (machine.label(), order, entry.name.as_deref(), entry.saved)
+        (
+            shortcut(entry).unwrap_or(u8::MAX),
+            machine.label(),
+            order,
+            entry.name.as_deref(),
+            entry.saved,
+        )
     });
 
     entries
@@ -905,16 +925,24 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                     description = session_summary(live, entry.current);
                 }
             }
+            let status = match (entry.saved, entry.current) {
+                (true, _) => SAVED,
+                (false, true) => "Running Current session",
+                (false, false) => "Running",
+            };
+            let search = if let Some(slot) = shortcut(entry) {
+                let shortcut = format!("Bookmark · Ctrl+Shift+{slot}");
+                description = format!("{shortcut} · {description}");
+                Cow::Owned(format!("{shortcut} {status}"))
+            } else {
+                Cow::Borrowed(status)
+            };
             Some(Row {
                 key: RowKey::Session(machine.clone(), name.clone(), entry.saved),
                 label: format!("{host}{HOST_SEPARATOR}{name}"),
                 tab_number: None,
                 description,
-                search: Some(match (entry.saved, entry.current) {
-                    (true, _) => SAVED,
-                    (false, true) => "Running Current session",
-                    (false, false) => "Running",
-                }),
+                search: Some(search),
                 pane_status: None,
                 target: Target::Named {
                     target: SwitchTarget {
@@ -993,7 +1021,7 @@ fn local_rows(
                 label,
                 tab_number: pane.is_none().then_some(tab_number),
                 description,
-                search: pane.is_none().then_some(""),
+                search: pane.is_none().then_some("".into()),
                 pane_status,
                 target: if ambiguous && pane.is_none() {
                     Target::Status(AMBIGUOUS_TAB.into())

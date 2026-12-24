@@ -255,7 +255,7 @@ fn staged_reattachment_detached_during_confirmation_does_not_retry() {
         .pending_switch
         .as_ref()
         .unwrap()
-        .report_ready(None, true, 1)
+        .report_ready(None, true, Some(1))
         .map(drop)
         .unwrap_err();
     attached.write(frame(1));

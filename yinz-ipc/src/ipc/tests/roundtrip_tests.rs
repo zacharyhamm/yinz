@@ -438,6 +438,11 @@ fn test_client_messages() {
                 current: false,
                 saved: false,
             }],
+            bookmarks: vec![Bookmark {
+                destination: Destination::Local,
+                name: "same".into(),
+                slot: 3,
+            }],
             current_server_only: false,
         })),
     ] {

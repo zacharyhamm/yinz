@@ -887,6 +887,7 @@ fn switch_replies_preserve_their_tags() {
                     current: false,
                     saved: false,
                 }],
+                bookmarks: Vec::new(),
                 current_server_only: false,
             }),
         ),
@@ -925,6 +926,7 @@ fn inventory_replies_are_bare_and_default_the_older_flag() {
                 current: true,
                 saved: false,
             }],
+            bookmarks: Vec::new(),
             current_server_only: true,
         }
     );
@@ -939,6 +941,7 @@ fn inventory_replies_are_bare_and_default_the_older_flag() {
         Inventory {
             current_machine: Destination::Local,
             entries: vec![],
+            bookmarks: Vec::new(),
             current_server_only: false,
         }
     );

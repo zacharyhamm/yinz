@@ -810,6 +810,7 @@ fn native_session_inventory_reply_policy_exact_payload_boundary() {
     // character, including at the exact final byte of the native budget.
     let template = Inventory {
         current_machine: Destination::CurrentServer,
+        bookmarks: Vec::new(),
         current_server_only: false,
         entries: vec![Entry {
             destination: Destination::Local,

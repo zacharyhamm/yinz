@@ -886,6 +886,38 @@ such as `./layouts/default` to select an extensionless file directly. For a
 new native session, the server checks the same selected file, swap and pane
 contents as it opens them, and reports any unusable input.
 
+### Session bookmarks and switching
+
+Press **Ctrl+Shift+B** in `yinz terminal` to bookmark the current session.
+The window shows the first free number. Press Esc to dismiss the notice.
+Bookmark a second session the same way, then press **Ctrl+Shift+1** or
+**Ctrl+Shift+2** to jump between them. **Switch session** puts available
+bookmarks first in number order. Type `bookmark` to filter the list.
+
+| Shortcut | Action |
+|---|---|
+| Ctrl+Shift+B | Add or remove the current session |
+| Ctrl+Shift+1 through 9 | Switch to the running session with that number |
+| Ctrl+Shift+Alt+1 through 9 | Clear a number, even if the session has ended |
+
+Bookmarks keep their numbers across window restarts. Windows sharing the same
+Yinz data directory share `session-bookmarks.json`. Each bookmark identifies
+a session by its name and local machine or SSH alias. After a rename, clear the
+old number and bookmark the new name. A bookmark stores no terminal contents.
+If the session has stopped, choose its saved entry in **Switch session** to
+restore it. The number alone never starts a new session.
+
+Once you visit a bookmarked session, the window keeps its client connected
+when you switch away. Returning can show its latest screen immediately, including
+output received in the background. Each live bookmark counts as an attached
+client and uses memory and, over SSH, a forward and bandwidth. Only the visible
+session receives keyboard and mouse input. Closing the window releases its
+connections. If a background connection ends, the next shortcut tries a fresh
+attachment. A session update releases its background client. After system
+sleep, the window drops parked SSH forwards and lets QUIC tunnels resume.
+Recording, timed runs, a pending paste or a held mouse button can also
+require a fresh attachment.
+
 In the command palette, **Switch session** lists the running sessions of this
 machine and of every remembered SSH host, and the saved sessions of the server
 that the window is on. Choose one to move the window there, also from one
@@ -1924,17 +1956,19 @@ is refused with the reason, the prepared session is released and the current one
 session that ended or detached the window meanwhile, the reason is `the destination closed before
 the switch`. A
 commit that comes before the status is ready is refused too, and the preparation goes on.
-Otherwise the window answers on the current connection, detaches from it and shows the held
-frame, followed by what the session has sent since. Input goes only to the new session from
-then on, and frames that the old one still sends are ignored. A mouse button held across the
-commit is not released in the new session. If the answer cannot be written, the window
-switches all the same.
+Otherwise the window answers on the current connection and shows the held frame, followed
+by what the session has sent since. It detaches from the previous session unless it keeps
+that session as a [live bookmark](#session-bookmarks-and-switching). A live bookmark is ready
+on the first request and stays connected if the palette cancels. Input goes only to the new
+session. A mouse button held across the commit is not released in the new session. If the
+answer cannot be written, the window switches all the same.
 
 The window takes over the machine with the session. Recovery, updates and the commands shown
 for either name the new SSH host, and a lost connection reconnects there. On a session of this
-machine there is no recovery, so nothing reconnects to the host that the window left. The old
-SSH connection is released on another thread once the old session has closed the attachment, or
-after half a second. The end of the run cuts that wait short.
+machine there is no recovery, so nothing reconnects to the host that the window left.
+When the window detaches, it releases the old SSH connection on another thread once
+the old session has closed the attachment or after half a second. The end of the run
+cuts that wait short.
 
 An interactive window advertises session requests in every opening: a new, attached or restored
 session, a forwarded one, each session that it switches or reconnects to, and the promoted

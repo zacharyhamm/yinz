@@ -38,6 +38,7 @@ fn inventory_deduplicates_only_the_current_machine_and_keeps_saved_sessions_on_i
                     entry(Destination::Remote("host-a".into())),
                     entry(Destination::Remote("host-b".into())),
                 ],
+                bookmarks: Vec::new(),
                 current_server_only: false,
             },
         );
@@ -91,6 +92,11 @@ fn switch_forwards_tagged_inventory() {
                         Ok(ClientReply::Inventory(Inventory {
                             current_machine: Destination::Remote(format!("client-{client}")),
                             entries: vec![],
+                            bookmarks: vec![Bookmark {
+                                destination: Destination::Local,
+                                name: "work".into(),
+                                slot: 1,
+                            }],
                             current_server_only: false,
                         })),
                     )
@@ -99,22 +105,25 @@ fn switch_forwards_tagged_inventory() {
         });
         for client in [2, 3] {
             env.client_id = ClientId::new(client);
+            env.builtin_sdk = client == 3;
             assert_ne!(env.client_id, env.owner_client_id);
             let reply = crate::yinz_exports::run_plugin_command(
                 &mut env,
                 PluginCommand::SwitchSessionDestination(SwitchRequest::Status("picker".into())),
             )
             .unwrap();
-            assert_eq!(
-                reply,
-                DecodedResponse::Json(json!({
-                    "Inventory": {
-                        "current_machine": {"Remote": format!("client-{client}")},
-                        "entries": [],
-                        "current_server_only": false
-                    }
-                }))
-            );
+            let mut expected = json!({
+                "Inventory": {
+                    "current_machine": {"Remote": format!("client-{client}")},
+                    "entries": [],
+                    "current_server_only": false
+                }
+            });
+            if env.builtin_sdk {
+                expected["Inventory"]["bookmarks"] =
+                    json!([{"destination":"Local","name":"work","slot":1}]);
+            }
+            assert_eq!(reply, DecodedResponse::Json(expected));
         }
         responder.join().unwrap();
     });
@@ -184,6 +193,11 @@ fn get_session_inventory_returns_bare_merged_and_fallback() {
                         saved: false,
                     },
                 ],
+                bookmarks: vec![Bookmark {
+                    destination: Destination::Local,
+                    name: "live".into(),
+                    slot: 1,
+                }],
                 current_server_only: false,
             };
             answer_session_requests(
@@ -289,6 +303,7 @@ fn requests_use_the_acting_client_and_unique_reply_tokens() {
                 .send(Ok(ClientReply::Inventory(Inventory {
                     current_machine: Destination::Remote(format!("host-{expected}")),
                     entries: vec![],
+                    bookmarks: Vec::new(),
                     current_server_only: false,
                 })))
                 .unwrap();
@@ -306,6 +321,7 @@ fn requests_use_the_acting_client_and_unique_reply_tokens() {
             ClientReply::Inventory(Inventory {
                 current_machine: Destination::Remote(format!("host-{client}")),
                 entries: vec![],
+                bookmarks: Vec::new(),
                 current_server_only: false,
             })
         );
@@ -465,6 +481,7 @@ fn unsupported_client_falls_back_to_current_server_sessions() {
         Inventory {
             current_machine: Destination::CurrentServer,
             entries: vec![],
+            bookmarks: Vec::new(),
             current_server_only: true,
         }
     );

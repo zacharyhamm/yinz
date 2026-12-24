@@ -31,6 +31,7 @@ use yinz_client::remote_recovery::{Backoff, ATTEMPT_TIMEOUT, WRITE_TIMEOUT};
 use yinz_client::remote_sessions::{
     PreparedRemote, RemoteTarget, TunnelStatus, CONNECT_BUDGET, CONTACT_LOST_AFTER,
 };
+use yinz_types::input::native_terminal::RemoteTransport;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +144,6 @@ pub(super) struct Recovery {
     pub(super) attempt_number: usize,
     /// Since when the current attachment has been healthy.
     pub(super) healthy_since: Option<Instant>,
-    suspend: SuspendDetector,
     pub(super) silence: Silence,
     /// Whether a loss since the last presented attachment ended a contact notice, under which
     /// input may have been typed that nobody can deliver any more, or removed typed text that was
@@ -176,7 +176,6 @@ impl Recovery {
             backoff: Backoff::default(),
             attempt_number: 0,
             healthy_since: None,
-            suspend: SuspendDetector::default(),
             silence: Silence::default(),
             typing_lost: false,
             reconnecting: None,
@@ -229,6 +228,8 @@ pub(super) struct StagedRemote {
     /// How to reach the host again, for the window to take over with the attachment. `None` for a
     /// switch that the server requested, which stays on the window's own host.
     connection: Option<HostConnection>,
+    /// The live forward's actual transport, including fallback from QUIC to SSH.
+    parked_transport: Option<RemoteTransport>,
     teardowns: Teardowns,
     #[cfg(test)]
     observer: Option<RecoveryObserver>,
@@ -679,6 +680,7 @@ impl PendingSwitch {
             remote: Some(StagedRemote {
                 opening: Some(started.opening),
                 connection,
+                parked_transport: None,
                 teardowns: app.teardowns.clone(),
                 #[cfg(test)]
                 observer: app.recovery_observer.clone(),
@@ -846,6 +848,36 @@ const SWITCH_LOST: &str =
     "The connection to the current session was lost while the switch was opening.";
 
 impl App {
+    /// Keep the forward with its existing reader and release it through normal switch teardown.
+    pub(super) fn park_forward(&mut self) -> Option<StagedRemote> {
+        let host = self.recovery.as_ref()?.host.clone();
+        let connection = HostConnection {
+            reattach: self.recovery.as_ref()?.reattach.clone(),
+            settings: self.settings_for(&host),
+        };
+        let transport = if self.tunnel_status().is_some() {
+            RemoteTransport::Quic
+        } else {
+            RemoteTransport::Ssh
+        };
+        Some(StagedRemote {
+            parked_transport: Some(transport),
+            opening: Some(RemoteOpening {
+                host,
+                cancelled: Arc::default(),
+                forward: Arc::new(Mutex::new(Some(self.prepared.take()?))),
+                grid: Arc::new(Mutex::new(self.switch_grid(None))),
+                worker: None,
+                #[cfg(test)]
+                worker_joined: None,
+            }),
+            connection: Some(connection),
+            teardowns: self.teardowns.clone(),
+            #[cfg(test)]
+            observer: self.recovery_observer.clone(),
+        })
+    }
+
     /// The SSH environment and transport for a new connection to `host`. For the window's own host
     /// they are those the window connected with, which its later reconnects and its restart record
     /// use too. For any other they are those its configuration has now.
@@ -1114,11 +1146,23 @@ impl App {
     /// Sample the suspend detector; a sleep loses a recoverable attachment over SSH. A QUIC
     /// tunnel resumes, and its helper exits if it cannot.
     pub(super) fn sample_suspend(&mut self, now: Instant, wall: SystemTime) {
-        let Some(recovery) = &mut self.recovery else {
+        let Some(slept) = self.suspend.sample(wall, now) else {
             return;
         };
-        // Over a tunnel too, or a later SSH forward would be blamed for a sleep before it.
-        let Some(slept) = recovery.suspend.sample(wall, now) else {
+        let parked_ssh = |pending: &PendingSwitch| {
+            pending
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.parked_transport == Some(RemoteTransport::Ssh))
+        };
+        self.parked.retain(|p| !parked_ssh(&p.pending));
+        if self.pending_switch.as_ref().is_some_and(parked_ssh) {
+            self.pending_failed(
+                anyhow!("the machine was suspended; the bookmarked SSH forward may be stale"),
+                now,
+            );
+        }
+        let Some(recovery) = &mut self.recovery else {
             return;
         };
         recovery.silence.add_sleep(slept, now);
@@ -1631,8 +1675,9 @@ impl App {
     /// writes and the inventory's machine follow from `pending` right after this.
     ///
     /// A new SSH host brings its forward, and the recovery and the settings that belong to its
-    /// connection, so a loss, a restart record and the commands shown for either name that host. On
-    /// the same host the window keeps its recovery, which takes the session's name for each attempt,
+    /// connection, so a loss, a restart record and the commands shown for either name that host.
+    /// A live bookmark brings its own settings even when the host alias matches. For fresh switches
+    /// on the same host the window keeps its recovery, which takes the session's name for each attempt,
     /// and its settings. The link to the host has been healthy, so the backoff stays, and only the
     /// old tunnel's silence goes. A session on this machine has none of these, so nothing can
     /// reconnect to the host that the window left.
@@ -1654,7 +1699,7 @@ impl App {
         self.prepared = staged.opening().and_then(RemoteOpening::take_forward);
         let same_host = matches!(&self.endpoint,
             session::Endpoint::Forwarded(Some(current)) if *current == host);
-        if same_host {
+        if same_host && staged.parked_transport.is_none() {
             if let Some(recovery) = &mut self.recovery {
                 recovery.silence = Silence::default();
             }

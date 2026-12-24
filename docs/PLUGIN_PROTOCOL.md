@@ -1167,7 +1167,7 @@ interface ProjectConfig {default_branch: string | null; sections: Record<string,
 
 type SessionDestination = "CurrentServer" | "Local" | {Remote: string};
 interface SessionInventoryEntry {destination: SessionDestination; name: string | null; status: string; current: boolean; saved: boolean;}
-interface SessionInventory {current_machine: SessionDestination; entries: SessionInventoryEntry[]; current_server_only: boolean;}
+interface SessionInventory {current_machine: SessionDestination; entries: SessionInventoryEntry[]; bookmarks?: {destination: SessionDestination; name: string; slot: number}[]; current_server_only: boolean;}
 interface SessionSwitchTarget {destination: SessionDestination; name: string; saved: boolean;}
 type SessionSwitchRequest = {Prepare: {id: string; target: SessionSwitchTarget}} | {Status: string} | {Commit: string} | {Cancel: string};
 type SessionSwitchReply = "Pending" | "Ready" | "Complete" | {Inventory: SessionInventory};
@@ -1468,6 +1468,12 @@ with a parse error in `error`. A rejected write raises a command error.
 while merging the entries. The host's fallback for a client without session
 request support sets the flag to true. Use `SwitchSession` for sessions
 on that server when the client lacks this support. Older replies that omit it decode to false.
+The optional `bookmarks` array lists native shortcuts by machine, name and
+slot (1 through 9). Match a `CurrentServer` entry against `current_machine`.
+Only entries in the inventory are selectable. A bookmark adds no switching
+permissions. Clients without bookmarks omit the field. The host includes
+bookmarks only for bundled SDK plugins. It omits them from bare and tagged
+replies to external v1 plugins for compatibility with older typed readers.
 `SwitchSessionDestination` forwards the correlated successful client reply with
 its tag. Stock clients use `"Pending"`, `"Ready"` and `"Complete"` for switches.
 A successful client reply carrying an inventory keeps the `{"Inventory": ...}`

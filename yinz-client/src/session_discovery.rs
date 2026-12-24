@@ -278,6 +278,7 @@ impl Discovery {
             .collect();
         Inventory {
             current_machine,
+            bookmarks: Vec::new(),
             current_server_only: false,
             entries,
         }

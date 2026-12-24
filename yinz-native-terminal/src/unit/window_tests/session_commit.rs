@@ -1032,3 +1032,436 @@ fn a_link_lost_right_after_a_commit_does_not_return_to_the_target_of_an_older_up
         source.finish();
     }
 }
+
+fn bookmark_key(source: &mut Source, key: &str) {
+    let mut press = keyboard::Press::new(
+        Key::Character(key.into()),
+        ModifiersState::CONTROL | ModifiersState::SHIFT,
+    );
+    if key == "1" {
+        press.unmodified = Some(press.logical.clone());
+        press.logical = Key::Character("!".into());
+    }
+    source.app.key_pressed(&press, false).unwrap();
+    source.app.key_pressed(&press, true).unwrap();
+}
+
+#[test]
+fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
+    const TEST: &str = "window::tests::session_commit::bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut source = Move::SshToLocal.source(TEST, "work", &replacements);
+    let remote_id = source.app.connection_id;
+    bookmark_key(&mut source, "b");
+    let mut next = Next::prepare(&mut source, Move::SshToLocal, TEST);
+    assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
+    next.assert_confirmed(MEASURED);
+    let mut remote = source.follow(next.peer);
+    assert!(matches!(
+        remote.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+    ));
+    assert!(source.forward().unwrap().alive());
+    bookmark_key(&mut source, "b");
+    remote.send(ServerToClientMsg::SwitchSession {
+        connect_to_session: SessionConnection {
+            name: Some("unwanted".into()),
+            ..Default::default()
+        },
+    });
+    remote.send(frame(10));
+    source.pump("the hidden frame", |app| {
+        app.parked
+            .iter()
+            .any(|p| p.frame.state.screen().cell(0, 0).character() == 'k')
+    });
+    assert!(matches!(
+        remote.recv(),
+        ClientToServerMsg::RenderFrameAck { seq: 10 }
+    ));
+    assert_eq!(first_cell(&source.app), 'D');
+    source.assert_live();
+
+    bookmark_key(&mut source, "1");
+    assert_eq!(source.app.connection_id, remote_id);
+    assert_eq!(first_cell(&source.app), 'k');
+    assert!(matches!(
+        remote.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    ));
+    assert!(matches!(
+        remote.recv(),
+        ClientToServerMsg::TerminalPixelDimensions { .. }
+    ));
+    assert!(matches!(
+        remote.recv(),
+        ClientToServerMsg::TerminalResize { .. }
+    ));
+    let mut local = source.follow(remote);
+    assert!(matches!(
+        local.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+    ));
+    source.key(Key::Character("n".into()));
+    source.assert_received(yinz_types::data::BareKey::Char('n'));
+
+    for id in ["cancel", "return"] {
+        assert_eq!(
+            prepare(&mut source, id, target(Destination::Local, "work")),
+            Ok(ClientReply::Ready)
+        );
+        assert_eq!(status(&mut source, id), Ok(ClientReply::Ready));
+        if id == "cancel" {
+            cancel(&mut source, id);
+        }
+    }
+    assert_eq!(commit(&mut source, "return"), Ok(ClientReply::Complete));
+    assert_eq!(source.app.connection_id, next.id);
+    assert!(matches!(
+        local.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    ));
+    assert!(next.local.0.try_recv().is_err());
+    assert!(replacements.names.lock().unwrap().is_empty());
+    source.finish();
+}
+
+#[test]
+fn bookmark_slots_persist_reuse_holes_and_preserve_bad_data() {
+    let mut source = Source::local();
+    let dir = source.app.paths.data_dir().to_owned();
+    bookmark_key(&mut source, "b");
+    let Ok(ClientReply::Inventory(list)) =
+        ask(&mut source, ClientRequest::Inventory("list".into()))
+    else {
+        panic!("expected the bookmarks in inventory");
+    };
+    assert_eq!(list.bookmarks.len(), 1);
+    assert_eq!(list.bookmarks[0].destination, Destination::Local);
+    assert_eq!(bookmarks::load(&dir).unwrap()[0].name, "source");
+    bookmark_key(&mut source, "b");
+    assert!(bookmarks::load(&dir).unwrap().is_empty());
+    bookmark_key(&mut source, "b");
+    assert_eq!(bookmarks::load(&dir).unwrap()[0].slot, 1);
+    let file = dir.join("session-bookmarks.json");
+    std::fs::write(&file, "broken").unwrap();
+    bookmark_key(&mut source, "b");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "broken");
+    assert!(source
+        .app
+        .switch_notice
+        .as_ref()
+        .unwrap()
+        .contains("decode"));
+    source.assert_live();
+    source.finish();
+}
+
+fn parked_local() -> (Source, RemotePeer) {
+    let mut source = Source::local();
+    bookmark_key(&mut source, "b");
+    let next = LocalSession::start(&source, "next");
+    let mut peer = local_ready(&mut source, &next, "next");
+    assert_eq!(commit(&mut source, "next"), Ok(ClientReply::Complete));
+    assert!(matches!(
+        peer.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    ));
+    assert!(matches!(
+        peer.recv(),
+        ClientToServerMsg::RenderFrameAck { seq: 9 }
+    ));
+    let mut old = source.follow(peer);
+    assert_eq!(
+        old.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+    );
+    (source, old)
+}
+
+#[test]
+fn a_closed_background_bookmark_reopens_without_disrupting_the_visible_session() {
+    let (mut source, mut old) = parked_local();
+    let original = source.app.parked[0].pending.id;
+    old.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    source.pump("the closed reader to be released", |app| {
+        app.parked.is_empty()
+    });
+    source.assert_live();
+
+    let reopened = LocalSession::start(&source, "source");
+    let mut shifted = keyboard::Press::new(
+        Key::Character("1".into()),
+        ModifiersState::CONTROL | ModifiersState::SHIFT,
+    );
+    shifted.unmodified = Some(Key::Character("&".into()));
+    source.app.key_pressed(&shifted, false).unwrap();
+    let (mut new, _) = reopened.open(&mut source);
+    negotiate_local(&mut source, &mut new);
+    source.assert_live();
+    new.send(destination_frame());
+    source.pump("the shortcut to switch after repaint", |app| {
+        app.session_label() == "source"
+    });
+    assert_ne!(source.app.connection_id, original);
+    assert!(matches!(
+        new.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    ));
+    assert!(matches!(
+        new.recv(),
+        ClientToServerMsg::RenderFrameAck { seq: 9 }
+    ));
+    source.follow(new);
+    shifted.modifiers |= ModifiersState::ALT;
+    source.app.key_pressed(&shifted, false).unwrap();
+    assert!(bookmarks::load(source.app.paths.data_dir())
+        .unwrap()
+        .is_empty());
+    source.assert_live();
+    source.finish();
+}
+
+fn prepare_return(source: &mut Source) {
+    assert_eq!(
+        prepare(source, "back", target(Destination::Local, "source")),
+        Ok(ClientReply::Ready)
+    );
+}
+
+// Deliver the commit before any queued reader wakes, as can happen across two sockets.
+fn commit_before_wakes(source: &mut Source) -> Answer {
+    wait_held(source, "the hidden queue to fill", |messages| {
+        messages.queued() == READER_QUEUE_CAPACITY
+    });
+    source
+        .app
+        .handle_session_request(yinz_types::session_destination::Request {
+            token: "answer".into(),
+            request: ClientRequest::Switch(SwitchRequest::Commit("back".into())),
+        })
+        .unwrap();
+    let ClientToServerMsg::SessionReply(reply) = source.peer.recv() else {
+        panic!("missing commit answer")
+    };
+    reply.result
+}
+
+#[test]
+fn a_live_bookmark_commit_checks_for_exit_behind_a_full_queue() {
+    let (mut source, mut old) = parked_local();
+    prepare_return(&mut source);
+    source.app.requests.hooks.commit_check = Some(default_timeout());
+    old.send(frame(10));
+    old.send(frame(11));
+    old.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    let reason = commit_before_wakes(&mut source).unwrap_err();
+    assert!(reason.contains("destination closed"), "{reason}");
+    assert_eq!(status(&mut source, "back"), Err(reason));
+    assert_eq!(source.app.session_label(), "next");
+    source.assert_unswitched();
+    source.finish();
+}
+
+#[test]
+fn a_live_bookmark_stays_in_the_background_until_commit() {
+    let (mut source, mut old) = parked_local();
+    prepare_return(&mut source);
+    source.app.set_clipboard("visible".into());
+    old.send(frame(10));
+    old.send(ServerToClientMsg::SetMouseMode { enabled: false });
+    source.pump("the hidden mouse setting", |app| {
+        !app.pending_switch.as_ref().unwrap().mouse_mode
+    });
+    assert_eq!(old.recv(), ClientToServerMsg::RenderFrameAck { seq: 10 });
+    assert_eq!(first_cell(&source.app), 'D');
+    old.send(ServerToClientMsg::SwitchSession {
+        connect_to_session: SessionConnection {
+            name: Some("unwanted".into()),
+            ..Default::default()
+        },
+    });
+    old.send(ServerToClientMsg::ClipboardUpdate {
+        content: "\x1b]52;c;aGlkZGVu\x07".into(),
+    });
+    assert_eq!(commit_before_wakes(&mut source), Ok(ClientReply::Complete));
+    drain_wakes(&mut source);
+    assert_eq!(source.app.session_label(), "source");
+    assert!(source.app.pending_switch.is_none() && source.app.switch_notice.is_none());
+    assert_eq!(source.app.get_clipboard().as_deref(), Some("visible"));
+    assert!(!source.app.mouse_mode);
+    assert_eq!(first_cell(&source.app), 'k');
+    source.finish();
+}
+
+#[test]
+fn a_hidden_bookmark_detaches_instead_of_refusing_update_inventory() {
+    for prepared in [false, true] {
+        let (mut source, mut old) = parked_local();
+        if prepared {
+            prepare_return(&mut source);
+        }
+        old.send(ServerToClientMsg::UpdateRequest(update_client::Request {
+            token: "inventory".into(),
+            request: update_client::ClientRequest::Participant(
+                update_client::ParticipantRequest::Inventory,
+            ),
+        }));
+        source.pump("the hidden client to detach", |app| {
+            app.parked.is_empty() && app.pending_switch.is_none()
+        });
+        assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
+        assert_eq!(source.app.session_label(), "next");
+        source.assert_live();
+        source.finish();
+    }
+}
+
+#[test]
+fn a_targeted_switch_retires_a_superseded_bookmark_even_with_a_button_down() {
+    let (mut source, mut old) = parked_local();
+    let fresh = LocalSession::start(&source, "source");
+    source.peer.send(ServerToClientMsg::SwitchSession {
+        connect_to_session: SessionConnection {
+            name: Some("source".into()),
+            tab_position: Some(yinz_types::internal_ids::TabNumber::new(1)),
+            ..Default::default()
+        },
+    });
+    source.pump("the targeted switch", |app| app.pending_switch.is_some());
+    let (mut new, _) = fresh.open(&mut source);
+    negotiate_local(&mut source, &mut new);
+    source.app.buttons = (true, false, false);
+    new.send(destination_frame());
+    source.pump("the fresh attachment", |app| {
+        app.session_label() == "source"
+    });
+    assert!(source.app.parked.is_empty());
+    assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
+    source.finish();
+}
+
+fn parked_remote(test: &str, mode: Mode) -> (Source, RemotePeer) {
+    let mut source = Source::on_host(test, mode, &Replacements::default());
+    yinz_runtime::remote_hosts::remember(source.app.paths.cache_dir(), "host").unwrap();
+    bookmark_key(&mut source, "b");
+    let mut next = Next::prepare(&mut source, Move::SshToLocal, test);
+    assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
+    next.assert_confirmed(MEASURED);
+    let mut old = source.follow(next.peer);
+    assert_eq!(
+        old.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+    );
+    (source, old)
+}
+
+#[test]
+fn suspend_invalidates_parked_ssh_bookmarks_but_preserves_quic() {
+    const TEST: &str = "window::tests::session_commit::suspend_invalidates_parked_ssh_bookmarks_but_preserves_quic";
+    if stub_ssh() {
+        return;
+    }
+    for (mode, prepared, survives) in [
+        (Mode::Relay, false, false),
+        (Mode::Relay, true, false),
+        (Mode::Tunnel, true, true),
+    ] {
+        let (mut source, _remote) = parked_remote(TEST, mode);
+        let remote_id = source.app.parked[0].pending.id;
+        let destination = Destination::Remote("host".into());
+        if prepared {
+            let start = Instant::now();
+            assert_eq!(
+                prepare(&mut source, "back", target(destination.clone(), "old")),
+                Ok(ClientReply::Ready)
+            );
+            assert!(
+                source.app.pending_switch.as_ref().unwrap().deadline
+                    >= start + yinz_client::remote_sessions::CONNECT_BUDGET
+            );
+        }
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        source.app.sample_suspend(now, wall);
+        source
+            .app
+            .sample_suspend(now, wall + Duration::from_secs(30));
+        assert!(source.app.parked.is_empty());
+        if survives {
+            assert_eq!(commit(&mut source, "back"), Ok(ClientReply::Complete));
+            assert_eq!(source.app.connection_id, remote_id);
+            assert!(source.forward().unwrap().alive());
+        } else {
+            if prepared {
+                assert!(commit(&mut source, "back")
+                    .unwrap_err()
+                    .contains("suspended"));
+            }
+            source.assert_unswitched();
+            source.app.teardowns.join();
+            assert!(source.forward().unwrap().reaped());
+            let fresh = super::remote_switch::Held::over(TEST, |forward| {
+                route::answer_with(forward);
+                bookmark_key(&mut source, "1");
+                source.app.pending_switch.as_ref().unwrap().id
+            });
+            assert_ne!(fresh.id, remote_id);
+            let (mut peer, _) = fresh.open(&mut source);
+            negotiate(&mut source.app, &source.wakes, &mut peer);
+            peer.send(destination_frame());
+            source.pump("the reopened SSH session", |app| {
+                app.connection_id == fresh.id
+            });
+        }
+        source.finish();
+    }
+}
+
+#[test]
+fn a_live_bookmark_restores_its_own_settings_on_the_same_host() {
+    const TEST: &str =
+        "window::tests::session_commit::a_live_bookmark_restores_its_own_settings_on_the_same_host";
+    if stub_ssh() {
+        return;
+    }
+    let (mut source, _remote) = parked_remote(TEST, Mode::Relay);
+    let second = super::remote_switch::Held::over(TEST, |forward| {
+        route::answer_with(forward);
+        assert_eq!(
+            prepare(
+                &mut source,
+                "second",
+                target(Destination::Remote("host".into()), "second")
+            ),
+            Ok(ClientReply::Pending)
+        );
+        source.app.pending_switch.as_ref().unwrap().id
+    });
+    let (mut peer, _) = second.open(&mut source);
+    negotiate(&mut source.app, &source.wakes, &mut peer);
+    draw(&mut source, &mut peer);
+    assert_eq!(commit(&mut source, "second"), Ok(ClientReply::Complete));
+    let reattach = source.app.recovery.as_ref().unwrap().reattach.clone();
+    assert_ne!(
+        source.app.remote_target().unwrap().unwrap().env,
+        launch_settings().env
+    );
+    bookmark_key(&mut source, "1");
+    assert_eq!(source.app.session_label(), "old");
+    let recorded = source.app.remote_target().unwrap().unwrap();
+    assert_eq!(recorded.env, launch_settings().env);
+    assert_eq!(recorded.transport, launch_settings().transport);
+    assert!(!Arc::ptr_eq(
+        &reattach,
+        &source.app.recovery.as_ref().unwrap().reattach
+    ));
+    source.finish();
+}

@@ -165,6 +165,8 @@ enum Scope {
     Agent,
     Notification,
     Inventory,
+    SessionSwitch,
+    TaggedInventory,
     Configuration,
     Patch,
     ProjectSnapshot,
@@ -196,6 +198,7 @@ impl Scope {
             ReplyModel::PaneTabs => Self::PaneTabs,
             ReplyModel::Notifications => Self::List(&Self::Notification),
             ReplyModel::Inventory => Self::Inventory,
+            ReplyModel::SessionSwitch => Self::SessionSwitch,
             ReplyModel::Configuration => Self::Configuration,
             ReplyModel::ProjectConfig => Self::ProjectSnapshot,
             ReplyModel::AgentProviders => Self::List(&Self::Provider),
@@ -211,6 +214,7 @@ impl Scope {
         use Scope::*;
         match (self, key) {
             (Map(scope), _) => *scope,
+            (SessionSwitch, "Inventory") => TaggedInventory,
             (SessionList, "live_sessions") => List(&Session),
             (SessionList, "resurrectable_sessions") => List(&SavedSession),
             (Session, "creation_time") => Duration,
@@ -320,7 +324,8 @@ impl Scope {
             | (PaneTab, "terminal_id", WireShape::Null)
             | (PaneTabDescriptor, "initial_cwd", WireShape::Null)
             | (PaneTabs, "overlay_group", WireShape::Bool(false)) => true,
-            (Tab, "other_focused_client_slots", WireShape::List(items)) => items.is_empty(),
+            (Inventory | TaggedInventory, "bookmarks", WireShape::List(items))
+            | (Tab, "other_focused_client_slots", WireShape::List(items)) => items.is_empty(),
             (PaneTabDescriptor, "metadata", WireShape::Object(fields)) => fields.is_empty(),
             _ => false,
         }

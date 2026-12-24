@@ -10639,6 +10639,12 @@
     "Inventory": {
       "additionalProperties": false,
       "properties": {
+        "bookmarks": {
+          "items": {
+            "$ref": "#/definitions/SessionBookmark"
+          },
+          "type": "array"
+        },
         "current_machine": {
           "$ref": "#/definitions/SessionDestination"
         },
@@ -26966,6 +26972,29 @@
         "binary",
         "session",
         "incarnation"
+      ],
+      "type": "object"
+    },
+    "SessionBookmark": {
+      "additionalProperties": false,
+      "properties": {
+        "destination": {
+          "$ref": "#/definitions/SessionDestination"
+        },
+        "name": {
+          "type": "string"
+        },
+        "slot": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "destination",
+        "name",
+        "slot"
       ],
       "type": "object"
     },

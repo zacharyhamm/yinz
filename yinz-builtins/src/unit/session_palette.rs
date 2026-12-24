@@ -39,6 +39,7 @@ fn inventory(entries: Vec<Entry>) -> Inventory {
     Inventory {
         current_machine: Destination::Remote("attached-host".into()),
         entries,
+        bookmarks: Vec::new(),
         current_server_only: false,
     }
 }
@@ -395,6 +396,11 @@ fn a_search_for_a_name_does_not_match_the_counts_and_ages_of_other_rows() {
         let status = if is_saved { "Saved" } else { "Running" };
         let inventory = Inventory {
             current_machine: Destination::Local,
+            bookmarks: vec![yinz_plugin_sdk::types::session_destination::Bookmark {
+                destination: Destination::Local,
+                name: "alpha".into(),
+                slot: 1,
+            }],
             current_server_only,
             entries: names
                 .map(|name| Entry {
@@ -2036,4 +2042,47 @@ fn oversized_initial_query_cannot_open_a_page() {
         .navigate(&test.actor, &test.scope, &link)
         .unwrap_err()
         .contains("exceeds 256 KiB"));
+}
+
+#[test]
+fn bookmarks_sort_by_shortcut_and_match_the_actual_machine() {
+    use yinz_plugin_sdk::types::session_destination::Bookmark;
+    let mut list = inventory(vec![
+        entry(Destination::Local, Some("same"), "Running"),
+        entry(Destination::CurrentServer, Some("same"), "Running"),
+        entry(Destination::Local, Some("z"), "Running"),
+    ]);
+    list.bookmarks = vec![
+        Bookmark {
+            destination: Destination::Local,
+            name: "z".into(),
+            slot: 4,
+        },
+        Bookmark {
+            destination: list.current_machine.clone(),
+            name: "same".into(),
+            slot: 2,
+        },
+    ];
+    let snapshot = SessionListSnapshot::default();
+    let mut picker = PickerTest::new(Kind::Sessions);
+    let page = picker.page("", observation(&snapshot, Some(&list)));
+    assert_eq!(page[0].label, escape_literal("attached-host / same"));
+    assert!(page[0]
+        .description
+        .contains(&escape_literal("Ctrl+Shift+2")));
+    assert_eq!(page[1].label, escape_literal("Local / z"));
+    assert!(page[1]
+        .description
+        .contains(&escape_literal("Ctrl+Shift+4")));
+    assert_eq!(page[2].description, "Running");
+    let found = picker.page("Ctrl+Shift+4", observation(&snapshot, Some(&list)));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].label, escape_literal("Local / z"));
+    assert_eq!(
+        picker
+            .page("bookmark", observation(&snapshot, Some(&list)))
+            .len(),
+        2
+    );
 }

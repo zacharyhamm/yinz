@@ -791,6 +791,8 @@ The `welcome` layout now opens a normal terminal layout with access to the palet
 Use **Switch session…** for running or saved local sessions. In the terminal client and in native
 windows, the list also has the running sessions of remembered SSH hosts. See
 [Native terminal](native-terminal.md#configuration-and-input). Selecting a saved session resurrects it.
+In `yinz terminal`, **Ctrl+Shift+B** toggles a bookmark for the current session. The list shows
+[available bookmarks](native-terminal.md#session-bookmarks-and-switching) first in number order.
 **Find tab…** and **Find pane…** search all running sessions on the current server.
 Before leaving for a tab or pane in another session, Yinz asks that session whether it is still open.
 If it has closed, or another tab has taken its ID, the palette stays open and asks you to select again.
