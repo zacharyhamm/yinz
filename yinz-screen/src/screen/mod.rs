@@ -3421,7 +3421,7 @@ impl Screen {
         let Some((guarded, refusal)) = self.first_close_guard(&closing) else {
             return false;
         };
-        self.show_refused_close(vec![guarded], requester, &refusal);
+        self.show_refusal(vec![guarded], requester, &refusal);
         Self::report_refused_close(completion, &refusal);
         true
     }
@@ -3442,13 +3442,13 @@ impl Screen {
         if id != guarded {
             panes.push(id);
         }
-        self.show_refused_close(panes, None, &refusal);
+        self.show_refusal(panes, None, &refusal);
         Some(refusal)
     }
 
     /// Draw a refusal on the titles of `panes`, or notify of it when `requester` cannot see one.
     /// Without an attached requester, a title that anyone can see is enough.
-    fn show_refused_close(
+    pub(super) fn show_refusal(
         &mut self,
         panes: Vec<PaneId>,
         requester: Option<ClientId>,
@@ -3478,7 +3478,7 @@ impl Screen {
                 panes,
                 refusal.to_owned(),
             ))
-            .context("failed to show a refused close")
+            .context("failed to show a refusal")
             .non_fatal();
         // Without a title to draw it on, such as in no-UI fullscreen or for a pane in another
         // tab, a key would seem to do nothing. Trying again while the notification is up does not
@@ -3490,7 +3490,7 @@ impl Screen {
             .any(|notification| notification.text == refusal && !notification.is_dismissing());
         if !drawn && !notified {
             self.receive_toast(refusal.to_owned(), None, None, None, None)
-                .context("failed to notify of a refused close")
+                .context("failed to notify of a refusal")
                 .non_fatal();
         }
     }

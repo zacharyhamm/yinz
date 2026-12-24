@@ -915,9 +915,15 @@ pub(super) fn float_multiple_panes(
         for pane_id in pane_ids_to_float {
             if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
                 if !tab.pane_id_is_floating(&pane_id) {
+                    if let Err(error) =
+                        tab.toggle_pane_embed_or_floating_for_pane_id(pane_id, Some(client_id))
+                    {
+                        let refusal = format!("{error:#}");
+                        log::error!("{refusal}");
+                        screen.show_refusal(vec![pane_id], Some(client_id), &refusal);
+                        continue;
+                    }
                     ejected_panes_in_group.push(pane_id);
-                    tab.toggle_pane_embed_or_floating_for_pane_id(pane_id, Some(client_id))
-                        .non_fatal();
                 }
                 tab.show_floating_panes();
             }
@@ -1032,6 +1038,38 @@ pub(super) fn toggle_no_ui_fullscreen_with_pane_id(
     }
     screen.render()?;
     screen.log_and_report_session_state()?;
+    Ok(())
+}
+
+pub(super) fn toggle_focused_pane_embed_or_floating(
+    screen: &mut Screen,
+    client_id: ClientId,
+    mut completion_tx: Option<NotificationEnd>,
+) -> Result<()> {
+    let Some(client_id) = screen.client_to_act_for(client_id) else {
+        log::error!("No client ids in screen found");
+        return Ok(());
+    };
+    let tab = match screen.get_active_tab_mut(client_id) {
+        Ok(tab) => tab,
+        Err(error) => {
+            Err::<(), _>(error).non_fatal();
+            return Ok(());
+        },
+    };
+    let pane_id = tab.get_active_pane_id(client_id);
+    if let Err(error) = tab.toggle_pane_embed_or_floating(client_id) {
+        let refusal = format!("{error:#}");
+        log::error!("{refusal}");
+        if let Some(completion) = completion_tx.as_mut() {
+            completion.set_error_message(refusal.clone());
+            completion.set_exit_status(1);
+        }
+        // Otherwise a key would seem to do nothing.
+        screen.show_refusal(pane_id.into_iter().collect(), Some(client_id), &refusal);
+    }
+    screen.log_and_report_session_state()?;
+    screen.render()?;
     Ok(())
 }
 

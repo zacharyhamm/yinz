@@ -1495,6 +1495,122 @@ fn changing_coordinates_without_room_to_float_keeps_the_pane_where_it_was() {
     assert!(tab.suppressed_panes.contains_key(&second));
 }
 
+/// Both ways to toggle a tiled pane, and what refusing one must leave alone.
+#[test]
+fn toggling_a_tiled_pane_without_room_to_float_changes_nothing() {
+    let panes: Vec<PaneId> = (1..=4)
+        .map(|id| PaneId::Terminal(TerminalId::new(id)))
+        .collect();
+    let toggled = panes[3];
+    // Half of nine rows is below the minimum height of a floating pane. Twelve rows have room
+    // for two.
+    for (rows, already_floating) in [(9, 0), (12, 2)] {
+        for by_id in [false, true] {
+            let what = format!("{rows} rows, by id: {by_id}");
+            let mut tab = create_new_tab(Size { cols: 121, rows }, false);
+            for pane in &panes[1..] {
+                tab.vertical_split(*pane, None, None, TEST_TAB_CLIENT, None, None)
+                    .unwrap();
+            }
+            for pane in &panes[..already_floating] {
+                tab.toggle_pane_embed_or_floating_for_pane_id(*pane, None)
+                    .unwrap();
+                assert!(tab.pane_id_is_floating(pane), "{what}: {pane:?} has room");
+            }
+            tab.hide_floating_panes();
+            tab.focus_pane_with_id(toggled, false, false, TEST_TAB_CLIENT)
+                .unwrap();
+            tab.toggle_active_pane_fullscreen(TEST_TAB_CLIENT);
+            assert!(tab.tiled_panes.fullscreen_is_active());
+
+            let refusal = if by_id {
+                tab.toggle_pane_embed_or_floating_for_pane_id(toggled, Some(TEST_TAB_CLIENT))
+            } else {
+                tab.toggle_pane_embed_or_floating(TEST_TAB_CLIENT)
+            }
+            .expect_err(&what);
+
+            assert!(
+                refusal.to_string().contains("not enough room to float"),
+                "{what}: {refusal:#}"
+            );
+            assert!(tab.tiled_panes.panes_contain(&toggled), "{what}");
+            assert!(!tab.floating_panes.panes_are_shown(), "{what}");
+            assert!(tab.tiled_panes.fullscreen_is_active(), "{what}");
+            assert_eq!(
+                tab.get_active_pane_id(TEST_TAB_CLIENT),
+                Some(toggled),
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn refusing_to_float_a_pane_keeps_the_floating_fullscreen() {
+    let panes: Vec<PaneId> = (1..=4)
+        .map(|id| PaneId::Terminal(TerminalId::new(id)))
+        .collect();
+    let mut tab = create_new_tab(
+        Size {
+            cols: 121,
+            rows: 12,
+        },
+        false,
+    );
+    for pane in &panes[1..] {
+        tab.vertical_split(*pane, None, None, TEST_TAB_CLIENT, None, None)
+            .unwrap();
+    }
+    for pane in &panes[..2] {
+        tab.toggle_pane_embed_or_floating_for_pane_id(*pane, None)
+            .unwrap();
+    }
+    tab.show_floating_panes();
+    tab.toggle_fullscreen_by_pane_id(panes[1]);
+    assert_eq!(tab.floating_panes.fullscreen_pane_id(), Some(panes[1]));
+
+    tab.toggle_pane_embed_or_floating_for_pane_id(panes[3], None)
+        .unwrap_err();
+    assert!(tab.tiled_panes.panes_contain(&panes[3]));
+    assert_eq!(tab.floating_panes.fullscreen_pane_id(), Some(panes[1]));
+}
+
+#[test]
+fn revealing_a_suppressed_pane_without_room_to_float_keeps_it_suppressed() {
+    let second = PaneId::Terminal(TerminalId::new(2));
+    let mut tab = tab_with_two_tiled_panes(second);
+    tab.suppress_pane(second, None);
+    tab.resize_whole_tab(Size { cols: 121, rows: 9 }).unwrap();
+
+    tab.focus_suppressed_pane_for_all_clients(second);
+    assert!(tab.suppressed_panes.contains_key(&second));
+    assert!(!tab.floating_panes.panes_are_shown());
+
+    tab.unsuppress_pane(second, true);
+    assert!(tab.suppressed_panes.contains_key(&second));
+}
+
+/// The callers check for room before they take a pane out of the layout. Should one forget, the
+/// pane can still be asked for, instead of leaving a process that nothing holds.
+#[test]
+fn a_floating_pane_that_arrives_without_room_is_hidden_rather_than_dropped() {
+    let second = PaneId::Terminal(TerminalId::new(2));
+    let mut tab = tab_with_two_tiled_panes(second);
+    tab.resize_whole_tab(Size { cols: 121, rows: 9 }).unwrap();
+    let pane = tab.extract_pane(second, true).unwrap();
+
+    tab.add_floating_pane(pane, second, None, true, Some(TEST_TAB_CLIENT))
+        .unwrap();
+    assert!(tab.suppressed_panes.contains_key(&second));
+
+    // A new pane has no history to keep: the screen closes a terminal that no tab placed.
+    let third = PaneId::Terminal(TerminalId::new(3));
+    tab.new_floating_pane(third, None, None, false, true, None, None)
+        .unwrap();
+    assert!(!tab.has_pane_with_pid(&third));
+}
+
 #[test]
 fn a_floated_tiled_pane_takes_the_keyboard_from_the_hidden_floating_pane() {
     let first = PaneId::Terminal(TerminalId::new(1));

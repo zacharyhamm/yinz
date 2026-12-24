@@ -1698,6 +1698,28 @@ impl Tab {
     pub fn pane_id_is_floating(&self, pane_id: &PaneId) -> bool {
         self.floating_panes.panes_contain(pane_id)
     }
+    /// Whether floating this pane would leave the tab without a tiled one. A stack-list member
+    /// leaves another member in its place.
+    fn is_last_tiled_pane(&self, pane_id: &PaneId) -> bool {
+        self.get_selectable_tiled_panes().count() <= 1 && !self.pane_is_stack_list_member(pane_id)
+    }
+    /// Refuse to float a pane of this tab that has no room on the floating layer. Whoever floats
+    /// a pane asks this before changing anything, so that a refusal leaves the pane, the focus
+    /// and any fullscreen as they were. A pane that is an overlay by configuration needs no room.
+    fn check_room_to_float(&mut self, pane_id: PaneId) -> Result<()> {
+        let invoked_with = self
+            .get_pane_with_id(pane_id)
+            .with_context(|| format!("pane {pane_id:?} not found"))?
+            .invoked_with();
+        // A fullscreen floating pane keeps its own geometry underneath, so it need not leave
+        // fullscreen for this.
+        if overlay_placement_for(&None, invoked_with).is_none()
+            && self.floating_panes.find_room_for_new_pane().is_none()
+        {
+            return Err(anyhow!("not enough room to float pane {pane_id:?}"));
+        }
+        Ok(())
+    }
     pub fn toggle_pane_embed_or_floating(&mut self, client_id: ClientId) -> Result<()> {
         if self
             .get_active_pane_id(client_id)
@@ -1712,12 +1734,14 @@ impl Tab {
                 self.hide_floating_panes();
             }
         } else if let Some(focused_pane_id) = self.tiled_panes.focused_pane_id(client_id) {
+            let is_last_tiled_pane = self.is_last_tiled_pane(&focused_pane_id);
+            if !is_last_tiled_pane {
+                self.check_room_to_float(focused_pane_id)?;
+            }
             if self.tiled_panes.fullscreen_is_active() {
                 self.tiled_panes.unset_fullscreen();
             }
-            if self.get_selectable_tiled_panes().count() <= 1
-                && !self.pane_is_stack_list_member(&focused_pane_id)
-            {
+            if is_last_tiled_pane {
                 // don't close the only pane on screen...
                 return Ok(());
             }
@@ -1748,17 +1772,16 @@ impl Tab {
             }
             return Err(anyhow!("not enough room to embed pane {pane_id:?}"));
         }
-        if self.tiled_panes.fullscreen_is_active() {
-            self.tiled_panes.unset_fullscreen();
-        }
         if self.tiled_panes.panes_contain(&pane_id) {
-            if self.get_selectable_tiled_panes().count() <= 1
-                && !self.pane_is_stack_list_member(&pane_id)
-            {
+            if self.is_last_tiled_pane(&pane_id) {
                 return Err(anyhow!("cannot float the last tiled pane"));
             }
         } else if !self.pane_is_hidden_stack_list_member(&pane_id) {
             return Err(anyhow!("pane {pane_id:?} not found"));
+        }
+        self.check_room_to_float(pane_id)?;
+        if self.tiled_panes.fullscreen_is_active() {
+            self.tiled_panes.unset_fullscreen();
         }
         let pane = self.extract_pane(pane_id, true).with_context(|| {
             format!("failed to find pane {pane_id:?} to toggle embedded/floating")
@@ -4601,30 +4624,18 @@ impl Tab {
         Ok(())
     }
     /// Float a tiled or suppressed pane for `change_floating_pane_coordinates`. Every refusal
-    /// comes before the pane is extracted, because `add_floating_pane` drops a pane it has no
-    /// room for.
+    /// comes before the pane is extracted.
     fn float_pane_to_place_it(&mut self, pane_id: PaneId, float_tiled_panes: bool) -> Result<()> {
         let is_tiled = self.tiled_panes.panes_contain(&pane_id);
         if is_tiled {
             if !float_tiled_panes {
                 return Err(anyhow!("pane {pane_id:?} is tiled, not floating"));
             }
-            // a stack-list member leaves another member in its place, so floating it cannot remove
-            // the last tiled pane
-            if self.get_selectable_tiled_panes().count() <= 1
-                && !self.pane_is_stack_list_member(&pane_id)
-            {
+            if self.is_last_tiled_pane(&pane_id) {
                 return Err(anyhow!("cannot float the last tiled pane"));
             }
         }
-        let invoked_with = self
-            .get_pane_with_id(pane_id)
-            .with_context(|| format!("pane {pane_id:?} not found"))?
-            .invoked_with();
-        let is_overlay_by_configuration = overlay_placement_for(&None, invoked_with).is_some();
-        if !is_overlay_by_configuration && self.room_for_floating_pane().is_none() {
-            return Err(anyhow!("not enough room to float pane {pane_id:?}"));
-        }
+        self.check_room_to_float(pane_id)?;
         // A tiled pane was on screen, so it must not vanish into a hidden layer. Raising the layer
         // takes the keyboard from the tiled panes, and it goes to the pane being floated rather
         // than to whichever floating pane last had it.

@@ -343,10 +343,7 @@ pub(super) fn dispatch(
         },
         ScreenInstruction::TogglePaneEmbedOrFloating { target, completion } => match target {
             PaneTarget::Focused(client_id) => {
-                active_tab_and_connected_client_id!(screen, client_id, |tab: &mut Tab, client_id: ClientId| tab
-                        .toggle_pane_embed_or_floating(client_id), ?);
-                screen.log_and_report_session_state()?;
-                screen.render()?;
+                panes::toggle_focused_pane_embed_or_floating(screen, client_id, completion)?
             },
             PaneTarget::PaneUnreported(pane_id) => {
                 if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {

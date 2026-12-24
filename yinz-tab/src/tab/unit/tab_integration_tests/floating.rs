@@ -481,6 +481,18 @@ fn a_suppressed_modal_coming_back_out_leaves_no_phantom_in_the_floating_collecti
         !tab.floating_panes.panes_contain(&modal_pane_id),
         "the modal is not a floating pane"
     );
+
+    // An overlay is placed on the session surface, so it needs no room on the floating layer.
+    tab.resize_whole_tab(Size { cols: 121, rows: 9 }).unwrap();
+    for reveal in [
+        Tab::focus_suppressed_pane_for_all_clients as fn(&mut Tab, PaneId),
+        |tab, pane_id| tab.unsuppress_pane(pane_id, true),
+    ] {
+        tab.suppress_pane(modal_pane_id, Some(client_id));
+        assert!(tab.suppressed_panes.contains_key(&modal_pane_id));
+        reveal(&mut tab, modal_pane_id);
+        assert!(tab.overlay_panes.panes_contain(&modal_pane_id));
+    }
 }
 
 #[test]

@@ -301,3 +301,156 @@ fn floating_pane_centers_large_pane_safely() {
     assert!(active_pane.cols() <= 100, "width clamped to viewport");
     assert!(active_pane.rows() <= 30, "height clamped to viewport");
 }
+
+/// Terminals 1 and 2 side by side in nine rows, where a floating pane has no room.
+struct ShortTab {
+    screen: Screen,
+    state: crate::screen::thread_main::EventLoopState,
+    jobs: Receiver<(BackgroundJob, ErrorContext)>,
+    pty_writer: Receiver<(PtyWriteInstruction, ErrorContext)>,
+}
+
+const SHORT_TAB: TabId = TabId::new(0);
+const SHORT_TAB_CLIENT: ClientId = ClientId::new(1);
+const FOCUSED_PANE: PaneId = PaneId::Terminal(TerminalId::new(2));
+
+impl ShortTab {
+    fn new() -> Self {
+        let mut screen = create_new_screen(Size { cols: 80, rows: 9 }, false, false);
+        let (to_jobs, jobs) = channels::unbounded();
+        screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(to_jobs));
+        let (to_pty_writer, pty_writer) = channels::unbounded();
+        screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(to_pty_writer));
+        new_tab(&mut screen, 1, SHORT_TAB);
+        screen
+            .core
+            .tabs
+            .get_mut(&SHORT_TAB)
+            .unwrap()
+            .vertical_split(FOCUSED_PANE, None, None, SHORT_TAB_CLIENT, None, None)
+            .unwrap();
+        ShortTab {
+            screen,
+            state: Default::default(),
+            jobs,
+            pty_writer,
+        }
+    }
+
+    fn dispatch(&mut self, instruction: ScreenInstruction) {
+        assert!(crate::screen::thread_main::process_instruction(
+            &mut self.screen,
+            &mut self.state,
+            instruction
+        )
+        .unwrap()
+        .is_continue());
+    }
+
+    #[track_caller]
+    fn assert_still_tiled_and_told_why(&self, what: &str) {
+        let tab = &self.screen.core.tabs[&SHORT_TAB];
+        assert!(
+            tab.has_non_suppressed_pane_with_pid(&FOCUSED_PANE),
+            "{what}"
+        );
+        assert!(!tab.pane_id_is_floating(&FOCUSED_PANE), "{what}");
+        assert!(!tab.are_floating_panes_visible(), "{what}");
+        assert_eq!(
+            tab.get_active_pane_id(SHORT_TAB_CLIENT),
+            Some(FOCUSED_PANE),
+            "{what}"
+        );
+        let jobs = drain_background_jobs(&self.jobs);
+        assert!(
+            jobs.iter().any(|job| matches!(
+                job,
+                BackgroundJob::DisplayPaneError(None, panes, message)
+                    if panes == &[FOCUSED_PANE] && message.contains("not enough room to float")
+            )),
+            "{what}: the refusal is drawn on the pane"
+        );
+        assert!(
+            !jobs
+                .iter()
+                .any(|job| matches!(job, BackgroundJob::HighlightPanesWithMessage(..))),
+            "{what}: nothing was ejected"
+        );
+    }
+}
+
+/// Floating a pane where there is no room used to drop it, with its program still running. A
+/// `yinz action` names a client that is not in the session, and acts for the one that is.
+#[test]
+fn a_focused_pane_without_room_to_float_stays_and_the_refusal_is_reported() {
+    for requester in [SHORT_TAB_CLIENT, ClientId::new(10)] {
+        let what = format!("requested by {requester}");
+        let mut short = ShortTab::new();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        short.dispatch(ScreenInstruction::TogglePaneEmbedOrFloating {
+            target: PaneTarget::Focused(requester),
+            completion: Some(crate::route::NotificationEnd::new(tx)),
+        });
+
+        let answer = rx.try_recv().unwrap();
+        assert_eq!(answer.exit_status, Some(1), "{what}");
+        assert!(
+            answer
+                .error_message
+                .is_some_and(|message| message.contains("not enough room to float")),
+            "{what}"
+        );
+        short.assert_still_tiled_and_told_why(&what);
+    }
+}
+
+#[test]
+fn selected_panes_without_room_to_float_are_not_reported_as_ejected() {
+    let mut short = ShortTab::new();
+    short.dispatch(ScreenInstruction::FloatMultiplePanes(
+        vec![FOCUSED_PANE],
+        SHORT_TAB_CLIENT,
+    ));
+    short.assert_still_tiled_and_told_why("selected panes");
+}
+
+/// A new pane is another matter: nobody has used it yet, so its terminal is closed.
+#[test]
+fn a_new_floating_terminal_without_room_is_rejected_once() {
+    let mut short = ShortTab::new();
+    let terminal = TerminalId::new(3);
+    short.state.terminal_placements.insert(terminal, 42);
+    short
+        .screen
+        .place_new_pane(
+            PaneId::Terminal(terminal),
+            None,
+            None,
+            None,
+            NewPanePlacement::Floating(None),
+            false,
+            ClientTabIndexOrPaneId::ClientId(SHORT_TAB_CLIENT),
+            None,
+            false,
+            &mut Default::default(),
+        )
+        .unwrap();
+    for _ in 0..2 {
+        short.dispatch(ScreenInstruction::Render);
+    }
+
+    assert!(!short.screen.core.tabs[&SHORT_TAB].has_pane_with_pid(&PaneId::Terminal(terminal)));
+    let placements: Vec<_> = short
+        .pty_writer
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            PtyWriteInstruction::TerminalPlaced {
+                terminal_id,
+                placement,
+                ..
+            } => Some((terminal_id, placement.is_some())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placements, [(terminal, false)]);
+}

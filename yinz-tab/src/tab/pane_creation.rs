@@ -259,7 +259,7 @@ impl Tab {
             let should_add_floating =
                 self.floating_panes.panes_are_visible() || active_pane_is_floating;
             if should_focus_pane && should_add_floating {
-                self.add_floating_pane(new_pane, pid, None, true, client_id)
+                self.add_new_floating_pane(new_pane, pid, None, true, client_id)
             } else if should_focus_pane {
                 // an overlay holds this client's focus while the floating layer is down, and
                 // `get_active_pane_id` would keep preferring it over the pane we are about to
@@ -275,7 +275,7 @@ impl Tab {
                     self.add_tiled_pane(new_pane, pid, false, None)
                 }
             } else if should_add_floating {
-                self.add_floating_pane(new_pane, pid, None, false, client_id)
+                self.add_new_floating_pane(new_pane, pid, None, false, client_id)
             } else {
                 self.add_tiled_pane(new_pane, pid, false, None)
             }
@@ -846,7 +846,7 @@ impl Tab {
             // takes it out of there in one way or another
             self.park_new_pane(new_pane)
         } else {
-            self.add_floating_pane(
+            self.add_new_floating_pane(
                 new_pane,
                 pid,
                 floating_pane_coordinates,

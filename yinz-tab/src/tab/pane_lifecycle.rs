@@ -677,6 +677,14 @@ impl Tab {
             self.tiled_panes.focus_pane_for_all_clients(pane_id);
             return;
         }
+        if self.suppressed_panes.contains_key(&pane_id)
+            && let Err(error) = self.check_room_to_float(pane_id)
+        {
+            Err::<(), _>(error)
+                .context("failed to reveal a suppressed pane")
+                .non_fatal();
+            return;
+        }
         match self.suppressed_panes.remove(&pane_id) {
             Some(suppressed) => {
                 // as in `focus_pane_with_id`: a modal coming back out of the suppressed panes is
@@ -723,7 +731,7 @@ impl Tab {
             return false;
         }
         if should_float_if_hidden {
-            if self.floating_panes.find_room_for_new_pane().is_some()
+            if self.check_room_to_float(pane_id).is_ok()
                 && let Some(entry) = self.suppressed_panes.remove(&pane_id)
             {
                 self.add_floating_pane(entry.pane, pane_id, None, true, None)
@@ -879,14 +887,65 @@ impl Tab {
         self.floating_panes.find_room_for_new_pane()
     }
 
+    /// Float a pane that may already run something. Check for room first, with
+    /// `check_room_to_float` for a pane of this tab, to refuse it where the user can see. A pane
+    /// that has none by the time it gets here is hidden: a pane nothing renders is recoverable, a
+    /// pane nothing holds is a process with no owner.
     pub fn add_floating_pane(
+        &mut self,
+        pane: Box<dyn Pane>,
+        pane_id: PaneId,
+        floating_pane_coordinates: Option<FloatingPaneCoordinates>,
+        should_focus_new_pane: bool,
+        client_id: Option<ClientId>,
+    ) -> Result<()> {
+        if let Some(pane) = self.place_floating_pane(
+            pane,
+            pane_id,
+            floating_pane_coordinates,
+            should_focus_new_pane,
+            client_id,
+        )? {
+            log::error!("No room to float pane {pane_id:?}, hiding it instead");
+            self.park_pane(pane);
+        }
+        Ok(())
+    }
+
+    /// Float a pane that is being created. One without room is dropped, which leaves its terminal
+    /// without a place: `Screen::confirm_terminal_placements` then closes the terminal and tells
+    /// whoever asked for it.
+    pub(super) fn add_new_floating_pane(
+        &mut self,
+        pane: Box<dyn Pane>,
+        pane_id: PaneId,
+        floating_pane_coordinates: Option<FloatingPaneCoordinates>,
+        should_focus_new_pane: bool,
+        client_id: Option<ClientId>,
+    ) -> Result<()> {
+        let not_placed = self.place_floating_pane(
+            pane,
+            pane_id,
+            floating_pane_coordinates,
+            should_focus_new_pane,
+            client_id,
+        )?;
+        if not_placed.is_some() {
+            log::error!("No room to float new pane {pane_id:?}");
+        }
+        Ok(())
+    }
+
+    /// Put a pane on the floating layer, or on the overlay layer if it is configured as one.
+    /// Hands the pane back when the floating layer has no room for it.
+    fn place_floating_pane(
         &mut self,
         mut pane: Box<dyn Pane>,
         pane_id: PaneId,
         floating_pane_coordinates: Option<FloatingPaneCoordinates>,
         should_focus_new_pane: bool,
         client_id: Option<ClientId>,
-    ) -> Result<()> {
+    ) -> Result<Option<Box<dyn Pane>>> {
         self.agent_tab.cleanup_allowed = false;
         self.retain_pane_tabs_transfer(&mut pane);
         let err_context = || "failed to add floating pane".to_string();
@@ -898,7 +957,7 @@ impl Tab {
             overlay_placement_for(&floating_pane_coordinates, pane.invoked_with())
         {
             let awaiting_placement = run_awaits_placement(pane.invoked_with());
-            return self.add_overlay_pane(
+            self.add_overlay_pane(
                 pane,
                 pane_id,
                 placement,
@@ -911,53 +970,55 @@ impl Tab {
                 },
                 should_focus_new_pane,
                 client_id,
-            );
+            )?;
+            return Ok(None);
         }
-        if let Some(mut new_pane_geom) = self.room_for_floating_pane() {
-            if let Some(floating_pane_coordinates) = &floating_pane_coordinates {
-                if let Some(pinned) = floating_pane_coordinates.pinned.as_ref() {
-                    pane.set_pinned(*pinned);
-                }
-                self.floating_panes
-                    .adjust_coordinates(&mut new_pane_geom, floating_pane_coordinates.clone());
-                self.swap_layouts.set_is_floating_damaged();
+        let Some(mut new_pane_geom) = self.room_for_floating_pane() else {
+            return Ok(Some(pane));
+        };
+        if let Some(floating_pane_coordinates) = &floating_pane_coordinates {
+            if let Some(pinned) = floating_pane_coordinates.pinned.as_ref() {
+                pane.set_pinned(*pinned);
             }
-            pane.set_active_at(Instant::now());
-            pane.set_geom(new_pane_geom);
-            let is_borderless = floating_pane_coordinates
-                .as_ref()
-                .and_then(|c| c.borderless)
-                .unwrap_or(false);
-            if is_borderless {
-                pane.set_content_offset(Offset::frame(0));
-                pane.set_borderless(true);
-            } else {
-                pane.set_content_offset(Offset::frame(1)); // floating panes always have a frame
-                pane.render_full_viewport(); // to make sure the frame is re-rendered
-            }
-            let resize_result = resize_pty!(pane, self.senders, self.character_cell_size);
-            // Retain ownership even if the PTY writer has disconnected.
-            self.floating_panes.add_pane(pane_id, pane);
-            if should_focus_new_pane {
-                // an overlay outranks the floating layer in `get_active_pane_id`, so unless a
-                // dismissible one gives the keyboard up here the new pane opens *behind* the
-                // popup, input keeps going to the popup, and the popup goes on reporting itself
-                // focused rather than dismissing. A modal keeps focus - see
-                // `defocus_pane_if_dismissible` - and the new pane comes up behind it, as it does
-                // on the tiled path in `new_pane`.
-                match client_id {
-                    Some(client_id) => {
-                        self.overlay_panes.defocus_pane_if_dismissible(client_id);
-                        self.floating_panes.focus_pane(pane_id, client_id);
-                    },
-                    None => {
-                        self.overlay_panes.defocus_dismissible_panes();
-                        self.floating_panes.focus_pane_for_all_clients(pane_id);
-                    },
-                }
-            }
-            resize_result.with_context(err_context)?;
+            self.floating_panes
+                .adjust_coordinates(&mut new_pane_geom, floating_pane_coordinates.clone());
+            self.swap_layouts.set_is_floating_damaged();
         }
+        pane.set_active_at(Instant::now());
+        pane.set_geom(new_pane_geom);
+        let is_borderless = floating_pane_coordinates
+            .as_ref()
+            .and_then(|c| c.borderless)
+            .unwrap_or(false);
+        if is_borderless {
+            pane.set_content_offset(Offset::frame(0));
+            pane.set_borderless(true);
+        } else {
+            pane.set_content_offset(Offset::frame(1)); // floating panes always have a frame
+            pane.render_full_viewport(); // to make sure the frame is re-rendered
+        }
+        let resize_result = resize_pty!(pane, self.senders, self.character_cell_size);
+        // Retain ownership even if the PTY writer has disconnected.
+        self.floating_panes.add_pane(pane_id, pane);
+        if should_focus_new_pane {
+            // an overlay outranks the floating layer in `get_active_pane_id`, so unless a
+            // dismissible one gives the keyboard up here the new pane opens *behind* the
+            // popup, input keeps going to the popup, and the popup goes on reporting itself
+            // focused rather than dismissing. A modal keeps focus - see
+            // `defocus_pane_if_dismissible` - and the new pane comes up behind it, as it does
+            // on the tiled path in `new_pane`.
+            match client_id {
+                Some(client_id) => {
+                    self.overlay_panes.defocus_pane_if_dismissible(client_id);
+                    self.floating_panes.focus_pane(pane_id, client_id);
+                },
+                None => {
+                    self.overlay_panes.defocus_dismissible_panes();
+                    self.floating_panes.focus_pane_for_all_clients(pane_id);
+                },
+            }
+        }
+        resize_result.with_context(err_context)?;
         if self.auto_layout && !self.swap_layouts.is_floating_damaged() {
             // only do this if we're already in this layout, otherwise it might be
             // confusing and not what the user intends
@@ -965,7 +1026,7 @@ impl Tab {
                                                          // next layout
             self.relayout_floating_panes(false)?;
         }
-        Ok(())
+        Ok(None)
     }
     pub fn add_tiled_pane(
         &mut self,
