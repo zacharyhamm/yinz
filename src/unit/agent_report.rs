@@ -1,5 +1,49 @@
-use super::{journal_data_dir, prepare_claude_event};
+use super::{journal_data_dir, prepare_claude_event, session_name_moving};
 use std::path::Path;
+
+/// The journal stays filed under the name that the session had when its update started. Only the
+/// session that has its recorded name now is moving.
+#[test]
+fn hooks_of_a_renamed_session_know_that_its_name_is_moving() {
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    let sockets = root.path().canonicalize().unwrap();
+    let data = root.path().join("data");
+    let started = sockets.join("started");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let journal = data.join("updates").join(&operation).join("journal.json");
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    std::fs::write(
+        yinz_runtime::session_update::record(&data, &started).unwrap(),
+        serde_json::to_vec(&operation).unwrap(),
+    )
+    .unwrap();
+    for (phase, moving) in [
+        ("Prepare", false),
+        ("Transfer", true),
+        ("Recovering", true),
+        ("Reconnect", false),
+        ("Complete", false),
+    ] {
+        std::fs::write(
+            &journal,
+            serde_json::to_vec(&serde_json::json!({
+                "phase": phase, "source_socket": started, "source": {"session": "renamed"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for (session, expected) in [("renamed", moving), ("other", false)] {
+            assert_eq!(
+                session_name_moving(&paths, Some(&data), &sockets.join(session)),
+                expected,
+                "{session} in {phase}"
+            );
+        }
+    }
+}
 
 #[test]
 fn hooks_find_the_journal_in_their_server_s_data_directory() {

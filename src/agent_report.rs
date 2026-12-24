@@ -310,12 +310,14 @@ fn session_name_moving(
         data_dir,
         std::env::var_os(yinz_runtime::envs::SESSION_DATA_DIR_ENV_KEY),
     );
-    yinz_runtime::session_update::read_active(&data_dir, socket)
+    yinz_runtime::session_update::unfinished_update(&data_dir, socket)
         .context("read live update journal for report retry")
         .to_log()
         .ok()
         .flatten()
-        .is_some_and(|journal| matches!(journal["phase"].as_str(), Some("Transfer" | "Recovering")))
+        .is_some_and(|(_, journal)| {
+            matches!(journal["phase"].as_str(), Some("Transfer" | "Recovering"))
+        })
 }
 
 /// The data directory whose journal says whether this session's name is moving. Hooks are

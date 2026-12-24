@@ -2000,13 +2000,14 @@ fn update_command(dir: &std::path::Path, from_pane: bool) -> Command {
     command
 }
 
-/// Record an active update for the test session and return its journal path.
-fn active_update(dir: &std::path::Path) -> std::path::PathBuf {
+/// Record an active update that the session started under the name `started_as`, and return its
+/// journal path.
+fn active_update(dir: &std::path::Path, started_as: &str) -> std::path::PathBuf {
     let socket_dir = dir.join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR);
     std::fs::create_dir_all(&socket_dir).unwrap();
     let data_dir = dir.join("data");
     let record =
-        yinz_runtime::session_update::record(&data_dir, &socket_dir.join("report-test")).unwrap();
+        yinz_runtime::session_update::record(&data_dir, &socket_dir.join(started_as)).unwrap();
     let operation = uuid::Uuid::new_v4().to_string();
     std::fs::create_dir_all(record.parent().unwrap().join(&operation)).unwrap();
     std::fs::write(&record, serde_json::to_vec(&operation).unwrap()).unwrap();
@@ -2057,11 +2058,19 @@ fn reporter_resends_a_report_that_a_sealed_source_refused() {
 fn reporter_waits_for_the_session_name_only_while_an_update_moves_it() {
     warm_binary();
     for from_pane in [false, true] {
-        update_moves_the_session_name(from_pane);
+        update_moves_the_session_name(from_pane, "report-test");
     }
 }
 
-fn update_moves_the_session_name(from_pane: bool) {
+#[test]
+fn reporter_waits_for_a_session_that_was_renamed_while_its_update_was_staged() {
+    warm_binary();
+    for from_pane in [false, true] {
+        update_moves_the_session_name(from_pane, "started");
+    }
+}
+
+fn update_moves_the_session_name(from_pane: bool, started_as: &str) {
     // No update: a missing session fails at once, without retrying.
     let dir = tempfile::tempdir().unwrap();
     let mut child = update_command(dir.path(), from_pane).spawn().unwrap();
@@ -2073,7 +2082,7 @@ fn update_moves_the_session_name(from_pane: bool) {
     // waits until the reporter has failed to connect and checks the update; the endpoint
     // then exists before the reporter can retry.
     let dir = tempfile::tempdir().unwrap();
-    let journal = active_update(dir.path());
+    let journal = active_update(dir.path(), started_as);
     assert!(Command::new("mkfifo")
         .arg(&journal)
         .status()
@@ -2103,7 +2112,20 @@ fn update_moves_the_session_name(from_pane: bool) {
         }
     };
     let listener = listener(dir.path());
-    writer.write_all(br#"{"phase":"Transfer"}"#).unwrap();
+    let source_socket = dir
+        .path()
+        .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR)
+        .join(started_as);
+    writer
+        .write_all(
+            &serde_json::to_vec(&serde_json::json!({
+                "phase": "Transfer",
+                "source_socket": source_socket,
+                "source": {"session": "report-test"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
     drop(writer);
     let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
     let IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) = receiver.recv_client_msg() else {
