@@ -17,12 +17,22 @@ pub(super) struct Centering {
     first: usize,
     cols: usize,
     moves: Vec<i32>,
+    /// What [`faces_in`] says of these rows.
+    faces: Vec<Vec<(usize, usize)>>,
 }
 
 struct Button {
     rows: RangeInclusive<usize>,
     cols: Range<usize>,
     pane: Option<PanePart>,
+}
+
+/// What [`faces_in`] finds in the part of a pane that is in its rows.
+struct Colors {
+    pane: PanePart,
+    has_buttons: bool,
+    /// The colors beside the buttons, each as a cell that has it, and how many cells do.
+    beside: Vec<(WireCell, usize)>,
 }
 
 /// A pane's content or its frame.
@@ -70,6 +80,7 @@ impl Centering {
             first,
             cols: size.cols,
             moves: vec![0; rows.len() * size.cols],
+            faces: faces_in(state, first..first + rows.len()),
         };
         for button in &buttons {
             let face = state.screen().cell(*button.rows.start(), button.cols.start);
@@ -109,14 +120,13 @@ impl Centering {
         }
 
         // Two lines can span the groups and the tabs below them, such as the names. They are laid out
-        // around the middle of both, so they do not follow the titles of either. If each has a row
-        // of titles beside it, both are in line with those already.
+        // around the middle of both, so they do not follow the titles of either.
         for lower in &strips {
             let (below, pane) = lower;
             let upper = strips
                 .iter()
                 .find(|(above, other)| other == pane && above.end() + 1 == *below.start());
-            let Some(upper) = upper.filter(|_| below.start() < below.end()) else {
+            let Some(upper) = upper else {
                 continue;
             };
             let both = *upper.0.start()..=*below.end();
@@ -204,6 +214,14 @@ impl Centering {
                 }
             }
         }
+    }
+
+    /// The cells with the colors around the text of a row, as from [`faces_in`].
+    pub(super) fn faces(&self, state: &TerminalState, row: usize) -> Vec<(usize, usize)> {
+        let known = row
+            .checked_sub(self.first)
+            .and_then(|row| self.faces.get(row));
+        known.cloned().unwrap_or_else(|| faces_of(state, row))
     }
 
     pub(super) fn at(&self, row: usize, col: usize) -> i32 {
@@ -345,6 +363,74 @@ pub(super) fn faces_of(state: &TerminalState, row: usize) -> Vec<(usize, usize)>
                 .unwrap_or(col),
         };
         faces.push((top, left));
+    }
+    faces
+}
+
+/// [`faces_of`] rows that centre their text. Beside the buttons, a line can have a part in a color of
+/// its own, such as the name of a layout. That part is only as high as its row and moves with the
+/// line, so its face is a cell above or below it that has the color of the bar. A color in all rows of
+/// a column is the bar's there.
+pub(super) fn faces_in(state: &TerminalState, rows: Range<usize>) -> Vec<Vec<(usize, usize)>> {
+    let mut faces: Vec<_> = rows.clone().map(|row| faces_of(state, row)).collect();
+    if rows.len() < 2 {
+        return faces;
+    }
+    let cell = |row, col| state.screen().cell(row, col);
+    let mut panes: Vec<Colors> = Vec::new();
+    let mut plain = Vec::new();
+    for row in rows.clone() {
+        for col in 0..state.size().cols {
+            let Some(pane) = pane_at(state, row, col) else {
+                continue;
+            };
+            let index = panes.iter().position(|colors| colors.pane == pane);
+            let index = index.unwrap_or_else(|| {
+                panes.push(Colors {
+                    pane,
+                    has_buttons: false,
+                    beside: Vec::new(),
+                });
+                panes.len() - 1
+            });
+            let colors = &mut panes[index];
+            let cell = cell(row, col);
+            if cell.button().is_some() {
+                colors.has_buttons = true;
+                continue;
+            }
+            plain.push((row, col, index));
+            match colors
+                .beside
+                .iter_mut()
+                .find(|(other, _)| same_background(*other, cell))
+            {
+                Some((_, count)) => *count += 1,
+                None => colors.beside.push((cell, 1)),
+            }
+        }
+    }
+    // Of colors that are equally common, the first.
+    let bars: Vec<_> = panes
+        .iter()
+        .map(|colors| {
+            let most = colors.beside.iter().rev().max_by_key(|(_, count)| *count);
+            most.filter(|_| colors.has_buttons).map(|(cell, _)| *cell)
+        })
+        .collect();
+    for (row, col, index) in plain {
+        let Some(bar) = bars[index].filter(|bar| !same_background(cell(row, col), *bar)) else {
+            continue;
+        };
+        let around = rows.clone().find(|other| {
+            let other_cell = cell(*other, col);
+            other_cell.button().is_none()
+                && same_background(other_cell, bar)
+                && pane_at(state, *other, col) == Some(panes[index].pane)
+        });
+        if let Some(around) = around {
+            faces[row - rows.start][col] = (around, col);
+        }
     }
     faces
 }

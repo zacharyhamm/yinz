@@ -157,10 +157,15 @@ fn groups_above_tabs_are_centred_in_their_own_row() {
     assert_eq!(centering.at(1, 0), 12);
 }
 
-/// The names and the swap layout with its keys have a line above the middle and one below it.
+/// The background of a layout's name, which is not a button.
+fn ribbon(cell: &mut WireCell) {
+    cell.bg = WireColor::Rgb(9, 8, 7).pack();
+}
+
+/// The names and the swap layout with its keys each have two lines, which stay together.
 #[test]
 fn two_lines_beside_groups_and_tabs_are_centred_in_both() {
-    for (rows, above, below) in [(2, 0, 1), (3, 0, 2), (4, 1, 2), (5, 1, 3)] {
+    for (rows, above, below) in [(2, 0, 1), (3, 0, 1), (4, 1, 2), (5, 1, 2)] {
         let state = Painter::state(rows, 32, |painter| {
             painter.text(above, 1, "host");
             painter.text(below, 0, "(name)");
@@ -172,18 +177,78 @@ fn two_lines_beside_groups_and_tabs_are_centred_in_both() {
             button(painter, 1, 16, false, &tab);
             button(painter, 0, 16, false, &["play "]);
             painter.text(above, 24, "keys");
-            button(painter, below, 23, false, &[" base "]);
+            painter.styled(below, 23, "\u{e0b0}base\u{e0b0}", ribbon);
         });
         let centering = Centering::of(&state, &places(rows, CELL, (4, 4)), TEXT);
-        let moves = [(above, 1), (below, 0), (above, 24), (below, 24)];
-        let moves = moves.map(|(row, col)| centering.at(row, col));
-        // With two rows, each line is in line with the titles of one.
-        let expected = if rows == 2 { [-2, 2, -2, 2] } else { [0; 4] };
-        assert_eq!(moves, expected, "{rows} rows");
+        // The arrows of the name are at 23 and 28.
+        let lines = [(above, 1), (below, 0), (above, 24)];
+        let name = [23, 24, 28].map(|col| (below, col));
+        let half = if rows % 2 == 1 { CELL as i32 / 2 } else { 0 };
+        for (row, col) in lines.into_iter().chain(name) {
+            assert_eq!(centering.at(row, col), half, "{rows} rows, {row}, {col}");
+        }
         assert_eq!([8, 16].map(|col| centering.at(0, col)), [-2; 2]);
         let tabs = rows as i32 - 1;
         assert_eq!(centering.at(1, 17), (tabs - 1) * 10 + 2, "{rows} rows");
     }
+}
+
+/// Beside tabs alone, in whole rows and in rows closer together.
+#[test]
+fn a_layouts_name_moves_with_the_lines_beside_the_tabs() {
+    for rows in 2..=5 {
+        for (pitch, left_over) in [(CELL, (10, 10)), (CELL, (3, 4)), (14, (0, 1))] {
+            let above = (rows - 2) / 2;
+            let state = Painter::state(rows, 24, |painter| {
+                painter.text(above, 0, "host");
+                painter.text(above + 1, 0, "name");
+                button(painter, 0, 6, false, &vec![" tab "; rows]);
+                painter.text(above, 14, "keys");
+                painter.styled(above + 1, 14, "\u{e0b0}base\u{e0b0}", ribbon);
+            });
+            let places = places(rows, pitch, left_over);
+            let centering = Centering::of(&state, &places, TEXT);
+            let down = centering.at(above, 0);
+            for (row, col) in [
+                (above + 1, 0),
+                (above, 14),
+                (above + 1, 14),
+                (above + 1, 19),
+            ] {
+                assert_eq!(centering.at(row, col), down, "{rows} rows, {pitch}");
+            }
+            let first = places[above].cell + TEXT.top as i32 + down;
+            let last = places[above + 1].cell + (TEXT.top + TEXT.height) as i32 + down;
+            let gaps = (
+                first - places[0].span.start,
+                places[rows - 1].span.end - last,
+            );
+            assert!(
+                (gaps.0 - gaps.1).abs() <= 1,
+                "{rows} rows, {pitch}: {gaps:?}"
+            );
+        }
+    }
+}
+
+/// A color of one line has the bar's around it. One that fills a column is the bar's there, such as
+/// that of a lone host name under the pointer.
+#[test]
+fn a_color_in_one_row_beside_the_buttons_does_not_fill_the_bar() {
+    let state = Painter::state(3, 24, |painter| {
+        for row in 0..3 {
+            painter.styled(row, 0, " host ", ribbon);
+        }
+        button(painter, 0, 8, false, &[" tab ", "     ", "     "]);
+        painter.styled(1, 18, "base", ribbon);
+    });
+    let faces = faces_in(&state, 0..3);
+    assert!((0..3).all(|row| (0..6).all(|col| faces[row][col] == (row, col))));
+    assert!((18..22).all(|col| faces[1][col] == (0, col)));
+    assert_eq!(faces[2][10], (0, 8));
+    // Without buttons these are the rows of another pane, whose colors are its own.
+    let state = Painter::state(2, 8, |painter| painter.styled(1, 2, "ls", ribbon));
+    assert_eq!(faces_in(&state, 0..2)[1][2], (1, 2));
 }
 
 #[test]
