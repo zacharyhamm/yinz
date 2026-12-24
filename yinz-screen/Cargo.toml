@@ -12,13 +12,13 @@ workspace = true
 native-update-test-support = ["yinz-terminal/native-update-test-support"]
 
 [dependencies]
-yinz-agent-control = { path = "../yinz-agent-control", version = "0.1.2-alpha.49" }
-yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.49" }
-yinz-command-palette = { path = "../yinz-command-palette", version = "0.1.2-alpha.49" }
-yinz-panes = { path = "../yinz-panes", version = "0.1.2-alpha.49" }
-yinz-tab = { path = "../yinz-tab", version = "0.1.2-alpha.49" }
-yinz-routing = { path = "../yinz-routing", version = "0.1.2-alpha.49" }
-yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.49" }
+yinz-agent-control = { path = "../yinz-agent-control", version = "0.1.2-alpha.50" }
+yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.50" }
+yinz-command-palette = { path = "../yinz-command-palette", version = "0.1.2-alpha.50" }
+yinz-panes = { path = "../yinz-panes", version = "0.1.2-alpha.50" }
+yinz-tab = { path = "../yinz-tab", version = "0.1.2-alpha.50" }
+yinz-routing = { path = "../yinz-routing", version = "0.1.2-alpha.50" }
+yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.50" }
 yinz-config = { workspace = true }
 yinz-host-protocol = { workspace = true }
 yinz-ipc = { workspace = true }
@@ -47,7 +47,7 @@ base64 = { version = "0.22", default-features = false, features = ["std"] }
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
 yinz-cli = { workspace = true }
 yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.31", features = ["native-update-test-support"] }
-yinz-tab = { path = "../yinz-tab", version = "0.1.2-alpha.49", features = ["test-support"] }
+yinz-tab = { path = "../yinz-tab", version = "0.1.2-alpha.50", features = ["test-support"] }
 yinz-test-support = { path = "../yinz-test-support" }
 hegeltest = "0.29.3"
 insta = "1.48"
