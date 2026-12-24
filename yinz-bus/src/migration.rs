@@ -18,6 +18,13 @@ use yinz_types::{
 pub type Reply<T> = crossbeam::channel::Sender<Result<T, String>>;
 
 #[derive(Clone, Debug)]
+pub enum RenameOutcome {
+    Renamed,
+    /// A checkpoint is still being written, as the message says; the session keeps its name.
+    CheckpointBusy(String),
+}
+
+#[derive(Clone, Debug)]
 pub enum ScreenRequest {
     NativeUpdate(crate::native_update::ScreenWork),
     PrepareUpdate {
@@ -101,7 +108,7 @@ pub enum ScreenRequest {
         operation: String,
         name: yinz_types::internal_ids::SessionName,
         client: ClientId,
-        reply: Reply<()>,
+        reply: Reply<RenameOutcome>,
     },
     PluginsPaused {
         operation: String,
@@ -294,19 +301,37 @@ pub fn restore_client(
         reply,
     })
 }
+/// Renames the session of an update, whose terminals are in transfer. `timeout` bounds one
+/// answer of the screen, and `checkpoint_timeout` how long a slow checkpoint can hold it up.
+///
+/// One try gives up on a checkpoint after a few seconds, so that the session can end. An update
+/// tries again instead of failing: it would have to roll back, which takes a rename as well.
+/// The session's socket is free between two tries, and a session that has begun to end refuses
+/// the next one.
 pub fn rename_session(
     senders: &ThreadSenders,
     operation: &str,
     name: yinz_types::internal_ids::SessionName,
     client: ClientId,
     timeout: Duration,
+    checkpoint_timeout: Duration,
 ) -> Result<()> {
-    request(senders, timeout, |reply| ScreenRequest::Rename {
-        operation: operation.into(),
-        name,
-        client,
-        reply,
-    })
+    let deadline = Instant::now() + checkpoint_timeout;
+    loop {
+        let outcome = request(senders, timeout, |reply| ScreenRequest::Rename {
+            operation: operation.into(),
+            name: name.clone(),
+            client,
+            reply,
+        })?;
+        match outcome {
+            RenameOutcome::Renamed => return Ok(()),
+            RenameOutcome::CheckpointBusy(reason) => {
+                anyhow::ensure!(Instant::now() < deadline, "{reason}");
+            },
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 pub fn validate_operation(operation: &str) -> Result<()> {
     uuid::Uuid::parse_str(operation).context("invalid session update operation ID")?;

@@ -61,6 +61,8 @@ out: its own installation is not published, and the next update on its host disc
 was staged there. The coordinator checks that every client still answers before it pauses
 the session, and again right before it asks one to publish. One that does not, because its
 machine is asleep or its link is dead, is detached and left out in the same way. Quitting the session ends the operation without publishing anything.
+A save of the session that is still being written, on a busy disk for example, holds the transfer
+up for as long as two minutes before the update is rolled back.
 Other structural changes are checked again when the coordinator pauses the session for
 the transfer. A remote pane whose connection is down stops the update until it is back or
 closed (see

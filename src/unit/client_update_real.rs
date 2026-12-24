@@ -66,6 +66,10 @@ mod plugin_recovery;
 #[path = "real_fixture.rs"]
 mod real_fixture;
 
+#[cfg(target_os = "linux")]
+#[path = "stalled_checkpoint.rs"]
+mod stalled_checkpoint;
+
 #[path = "settled_session.rs"]
 mod settled_session;
 

@@ -143,3 +143,54 @@ fn checkpoint_shutdown_does_not_start_overdue_writes_after_cancellation() {
     );
     assert!(root.path().join("owned/current").exists());
 }
+
+/// A rename polls for the writer, so writes on a slow disk must leave it a chance.
+#[test]
+fn a_checkpoint_that_outlasts_the_interval_is_followed_by_a_pause() {
+    let root = tempfile::tempdir().unwrap();
+    let interval = Duration::from_millis(SESSION_METADATA_WRITE_INTERVAL_MS);
+    let (started, received) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let (jobs, receiver) = unbounded();
+    let jobs = SenderWithContext::new(jobs);
+    let released = Mutex::new(Some(released));
+    let mut bus = Bus::new(vec![receiver], None, None, None, None, None, None, None);
+    bus.senders.sink_missing();
+    bus.senders.session_checkpoint = Arc::new(SessionCheckpointWriter {
+        cache_dir: Some(root.path().to_owned()),
+        name: Mutex::new(None),
+        closed: AtomicBool::new(false),
+        progress: Mutex::default(),
+        before_write: Some(Box::new(move || {
+            let _ = started.send(Instant::now());
+            if let Some(released) = released.lock().unwrap().take() {
+                released.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        })),
+        after_abort: None,
+    });
+    let worker = std::thread::spawn(move || background_jobs_main(bus, None, false));
+    jobs.send(BackgroundJob::ReportSessionInfo(
+        "slow".into(),
+        SessionInfo::default(),
+    ))
+    .unwrap();
+    received.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Hold the write until the next one is overdue.
+    assert!(received
+        .recv_timeout(interval + Duration::from_millis(100))
+        .is_err());
+    let finished = Instant::now();
+    release.send(()).unwrap();
+    let next = received
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    // Load can only make this longer. Tokio's timer rounds to milliseconds.
+    assert!(
+        next - finished >= interval - Duration::from_millis(2),
+        "the next checkpoint began {:?} after a slow one",
+        next - finished
+    );
+    jobs.send(BackgroundJob::Exit).unwrap();
+    worker.join().unwrap().unwrap();
+}

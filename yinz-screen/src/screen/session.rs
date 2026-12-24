@@ -14,11 +14,19 @@ use crate::ClientId;
 use crate::ServerInstruction;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use yinz_bus::background_jobs::CheckpointBusy;
 use yinz_bus::screen::InitialClientMode;
 use yinz_ipc::ipc::ServerToClientMsg;
 use yinz_types::data::SessionInfo;
 use yinz_types::pane_size::Size;
 use yinz_types::style::ThemeHue;
+
+/// Why a session kept its name.
+pub(super) struct RenameRefusal {
+    pub(super) message: String,
+    /// A checkpoint was still being written; nothing else stood in the way so far.
+    pub(super) checkpoint_busy: bool,
+}
 
 impl Screen {
     /// Renames the session and tells every client the new name. A name another live or
@@ -31,6 +39,8 @@ impl Screen {
         mut completion: Option<NotificationEnd>,
     ) -> Result<()> {
         if let Some(refusal) = self.rename_session_with_pty_relabel(name, true)? {
+            let refusal = refusal.message;
+            log::error!("{refusal}");
             if let Some(completion) = completion.as_mut() {
                 completion.set_error_message(refusal.clone());
                 completion.set_exit_status(1);
@@ -47,7 +57,7 @@ impl Screen {
         &mut self,
         name: SessionName,
         relabel_supervisors: bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<RenameRefusal>> {
         if name == self.core.session_name {
             return Ok(None);
         }
@@ -89,30 +99,17 @@ impl Screen {
                 if relabel_supervisors && let Some(os_input) = &self.core.bus.os_input {
                     os_input.rename_pty_host_session(&old_session_name, &name)?;
                 }
-                let result = self
-                    .core
-                    .bus
-                    .senders
-                    .session_checkpoint
-                    .rename(&old_session_name, &name)
-                    .and_then(|()| {
+                let result = self.core.bus.senders.session_checkpoint.rename(
+                    &old_session_name,
+                    &name,
+                    || {
                         if let Some(epoch) = &epoch {
                             epoch.revoke();
                         }
                         std::fs::rename(sockets.join(&old_session_name), sockets.join(&name))
                             .context("rename IPC socket")
-                            .inspect_err(|_| {
-                                self.core
-                                    .bus
-                                    .senders
-                                    .session_checkpoint
-                                    .rename(&name, &old_session_name)
-                                    .context(
-                                        "restore session checkpoint after socket rename failed",
-                                    )
-                                    .non_fatal();
-                            })
-                    });
+                    },
+                );
                 if relabel_supervisors
                     && result.is_err()
                     && let Some(os_input) = &self.core.bus.os_input
@@ -132,9 +129,10 @@ impl Screen {
                 if epoch.is_some_and(|epoch| !epoch.live()) {
                     self.revoke_provisional_epoch();
                 }
-                let refusal = format!("Failed to rename session: {error:#}");
-                log::error!("{refusal}");
-                return Ok(Some(refusal));
+                return Ok(Some(RenameRefusal {
+                    message: format!("Failed to rename session: {error:#}"),
+                    checkpoint_busy: error.is::<CheckpointBusy>(),
+                }));
             }
 
             // update state

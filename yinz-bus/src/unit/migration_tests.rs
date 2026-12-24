@@ -71,3 +71,68 @@ fn snapshot_refuses_symlinks_public_permissions_and_unknown_formats() {
     std::fs::write(&path, serde_json::to_vec(&source).unwrap()).unwrap();
     assert!(load_snapshot(&path, &operation).is_err());
 }
+
+/// Renames a session whose screen gives `answers`, and returns the outcome and the answers left.
+fn rename_with(
+    answers: Vec<Result<RenameOutcome, String>>,
+    checkpoint_timeout: std::time::Duration,
+) -> (anyhow::Result<()>, usize) {
+    let (to_screen, screen) = yinz_runtime::channels::unbounded();
+    let senders = crate::thread_bus::ThreadSenders {
+        to_screen: Some(yinz_runtime::channels::SenderWithContext::new(to_screen)),
+        ..Default::default()
+    };
+    let answering = std::thread::spawn(move || {
+        let mut answers = answers.into_iter();
+        while let Ok((instruction, _)) = screen.recv() {
+            let crate::screen::ScreenInstruction::SessionMigration(ScreenRequest::Rename {
+                name,
+                reply,
+                ..
+            }) = instruction
+            else {
+                panic!("unexpected instruction");
+            };
+            assert_eq!(name, SessionName::new("renamed"));
+            reply.send(answers.next().unwrap()).unwrap();
+        }
+        answers.len()
+    });
+    let renamed = rename_session(
+        &senders,
+        &uuid::Uuid::new_v4().to_string(),
+        SessionName::new("renamed"),
+        yinz_types::internal_ids::ClientId::new(1),
+        std::time::Duration::from_secs(30),
+        checkpoint_timeout,
+    );
+    drop(senders);
+    (renamed, answering.join().unwrap())
+}
+
+#[test]
+fn an_update_waits_for_a_slow_checkpoint_to_rename_its_session() {
+    let busy = || Ok(RenameOutcome::CheckpointBusy("still being saved".into()));
+    let minute = std::time::Duration::from_secs(60);
+    let (renamed, left) = rename_with(vec![busy(), busy(), Ok(RenameOutcome::Renamed)], minute);
+    renamed.unwrap();
+    assert_eq!(left, 0);
+    // Only a checkpoint is worth waiting for: a session that ends refuses the rename.
+    let (renamed, left) = rename_with(
+        vec![
+            busy(),
+            Err("session is shutting down".into()),
+            Ok(RenameOutcome::Renamed),
+        ],
+        minute,
+    );
+    assert_eq!(renamed.unwrap_err().to_string(), "session is shutting down");
+    assert_eq!(left, 1);
+    // The wait has an end, and its error names the cause.
+    let (renamed, left) = rename_with(
+        vec![busy(), Ok(RenameOutcome::Renamed)],
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(renamed.unwrap_err().to_string(), "still being saved");
+    assert_eq!(left, 1);
+}

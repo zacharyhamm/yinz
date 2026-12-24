@@ -342,6 +342,9 @@ fn dispatch(
                 name.clone().into(),
                 client,
                 Duration::from_secs(30),
+                // Together with the last try, less than the 180 seconds that the coordinator
+                // waits for this reply.
+                Duration::from_secs(120),
             )?;
             Ok(serde_json::Value::Null)
         },

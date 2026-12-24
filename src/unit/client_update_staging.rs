@@ -342,3 +342,40 @@ fn coordinator_killed_after_the_session_was_renamed_is_recovered_under_its_first
         "renamed"
     );
 }
+
+/// A rename gives up on a checkpoint after a few seconds so that the session can end. The update
+/// renames the session too, and a busy disk must not make it fail.
+#[cfg(target_os = "linux")]
+#[test]
+fn checkpoint_slower_than_a_rename_waits_does_not_fail_the_update() {
+    use super::stalled_checkpoint::{refused_renames, StalledCheckpoint};
+    let staging = Staging::new();
+    let root = staging.fixture.root.path();
+    let folder = root
+        .join("cache/yinz")
+        .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR)
+        .join("session_info")
+        .join(SESSION);
+    let checkpoint = StalledCheckpoint::hold(&folder);
+    let mut coordinator = staging.update();
+    // The update gets there after it has staged and moved everything.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while refused_renames(root) == 0 {
+        assert!(
+            Instant::now() < deadline && coordinator.try_wait().unwrap().is_none(),
+            "the update never waited for the checkpoint: {}",
+            fs::read_to_string(root.join("coordinator.log")).unwrap()
+        );
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+    drop(checkpoint);
+    let journal = staging.finish(coordinator);
+    assert_eq!(journal.phase, Phase::Complete, "{:?}", journal.errors);
+    assert!(journal.errors.is_empty(), "{:?}", journal.errors);
+    assert_eq!(
+        Peer::connect(&staging.fixture.socket())
+            .inventory(&staging.operation)
+            .session,
+        SESSION
+    );
+}

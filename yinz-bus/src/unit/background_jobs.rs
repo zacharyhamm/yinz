@@ -28,7 +28,7 @@ fn checkpoint_rename_redirects_queued_saves_and_metadata() {
             &("original".into(), BTreeMap::new()),
         )
         .unwrap();
-    writer.rename(&old, &renamed).unwrap();
+    writer.rename(&old, &renamed, || Ok(())).unwrap();
 
     for (queued_writer, contents) in [(periodic_writer, "periodic"), (explicit_writer, "explicit")]
     {
@@ -77,14 +77,14 @@ fn checkpoint_rename_before_first_save_and_failed_rename_keep_the_right_owner() 
     let renamed = SessionName::new("renamed");
     let blocked = SessionName::new("blocked");
     let layout = ("layout {}".into(), BTreeMap::new());
-    writer.rename(&old, &renamed).unwrap();
+    writer.rename(&old, &renamed, || Ok(())).unwrap();
     writer
         .write(old.clone(), SessionInfo::new(old.clone()), &layout)
         .unwrap();
     assert!(!root.path().join(&old).exists());
 
     fs::write(root.path().join(&blocked), "existing data").unwrap();
-    assert!(writer.rename(&renamed, &blocked).is_err());
+    assert!(writer.rename(&renamed, &blocked, || Ok(())).is_err());
     assert_eq!(*writer.name.lock().unwrap(), Some(renamed.clone()));
     writer
         .write(old.clone(), SessionInfo::new(old.clone()), &layout)
@@ -94,6 +94,41 @@ fn checkpoint_rename_before_first_save_and_failed_rename_keep_the_right_owner() 
     assert_eq!(
         fs::read_to_string(root.path().join(&blocked)).unwrap(),
         "existing data"
+    );
+}
+
+#[test]
+fn a_checkpoint_is_back_under_its_name_when_the_new_one_cannot_be_published() {
+    let root = tempdir().unwrap();
+    let writer = Arc::new(SessionCheckpointWriter::new(root.path().to_owned()));
+    let old = SessionName::new("old");
+    let renamed = SessionName::new("renamed");
+    let layout = |text: &str| (text.to_owned(), BTreeMap::new());
+    writer
+        .write(old.clone(), SessionInfo::new(old.clone()), &layout("first"))
+        .unwrap();
+    let mut queued = None;
+    let error = writer
+        .rename(&old, &renamed, || {
+            assert!(root.path().join(&renamed).is_dir());
+            queued = Some(std::thread::spawn({
+                let (writer, old, layout) = (writer.clone(), old.clone(), layout("queued"));
+                move || writer.write(old.clone(), SessionInfo::new(old), &layout)
+            }));
+            while !writer.progress().contains("writer_mutex_waiters=1") {
+                std::thread::yield_now();
+            }
+            Err(anyhow!("the socket is gone"))
+        })
+        .unwrap_err();
+    assert!(!error.is::<CheckpointBusy>());
+    queued.unwrap().join().unwrap().unwrap();
+    assert!(!root.path().join(&renamed).exists());
+    let checkpoint =
+        yinz_runtime::session_checkpoint::SessionCheckpoint::read(&root.path().join(&old)).unwrap();
+    assert_eq!(
+        fs::read_to_string(checkpoint.layout_path()).unwrap(),
+        "queued"
     );
 }
 
@@ -371,12 +406,12 @@ fn recovery_acknowledgement_follows_checkpoint_rename_in_both_orders() {
         // No checkpoint yet: the recovery record is the only session data.
         let run = yinz_runtime::session_recovery::begin(&root.path().join(&old)).unwrap();
         if rename_first {
-            writer.rename(&old, &renamed).unwrap();
+            writer.rename(&old, &renamed, || Ok(())).unwrap();
         }
         // Deliberately supply a name read before the rename.
         writer.acknowledge_recovery(old.clone(), &run).unwrap();
         if !rename_first {
-            writer.rename(&old, &renamed).unwrap();
+            writer.rename(&old, &renamed, || Ok(())).unwrap();
         }
         assert!(!root.path().join(&old).exists());
         assert_eq!(

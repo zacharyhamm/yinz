@@ -501,7 +501,8 @@ fn a_stuck_thread_does_not_keep_an_ended_session_alive() {
 /// that the session ended on purpose waits for it, and the end of the session must not.
 #[test]
 fn a_stuck_checkpoint_does_not_hold_up_the_note_that_a_session_ended() {
-    let root = tempfile::tempdir().unwrap();
+    // The note syncs what it writes, and at the end a free writer has one second for that.
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let name = SessionName::new("stuck");
     let directory = root.path().join(&name);
     let run = yinz_runtime::session_recovery::begin(&directory).unwrap();
@@ -618,7 +619,7 @@ fn a_rename_that_waits_for_a_stuck_checkpoint_does_not_keep_the_socket() {
         move || {
             ownership.rename(&to, || {
                 entered.send(()).unwrap();
-                checkpoint.rename(&name, &SessionName::new("other"))
+                checkpoint.rename(&name, &SessionName::new("other"), || Ok(()))
             })
         }
     });

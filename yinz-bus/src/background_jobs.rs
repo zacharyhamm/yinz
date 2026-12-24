@@ -312,8 +312,9 @@ fn background_jobs_with_runtime(
                     break;
                 }
                 written.non_fatal();
-                // An overdue tick can be ready immediately; let abort stop catch-up writes.
-                tokio::task::yield_now().await;
+                // Writes that outlast the interval must not follow each other without a gap: a
+                // rename could then wait forever for its turn, and an abort could come too late.
+                ticker.reset();
             }
         }))
     } else {
@@ -1471,6 +1472,19 @@ fn job_already_running(
 /// How long a rename waits for a checkpoint that is being written.
 const RENAME_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// A rename gave up because a checkpoint was still being written. Nothing was changed, so the
+/// same rename can be tried again.
+#[derive(Debug)]
+pub struct CheckpointBusy;
+
+impl std::fmt::Display for CheckpointBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the session is still being saved; try again later")
+    }
+}
+
+impl std::error::Error for CheckpointBusy {}
+
 /// Serializes renames with both periodic checkpoints and explicit saves. A snapshot can wait
 /// on either thread after a rename, so its destination and metadata use the current name.
 pub struct SessionCheckpointWriter {
@@ -1630,10 +1644,18 @@ impl SessionCheckpointWriter {
         yinz_runtime::session_recovery::acknowledge(&self.session_dir(name)?, run)
     }
 
-    /// Fails if a checkpoint is still being written after `RENAME_TIMEOUT`. The caller holds the
-    /// session's socket meanwhile, and a session that ends has to give that up even if its disk
-    /// never answers.
-    pub fn rename(&self, old: &SessionName, new: &SessionName) -> Result<()> {
+    /// Moves the session's checkpoint to `new` and runs `publish`, which makes the new name
+    /// public. If that fails, the checkpoint moves back before any write can begin.
+    ///
+    /// Fails with [`CheckpointBusy`] if a checkpoint is still being written after
+    /// `RENAME_TIMEOUT`. The caller holds the session's socket meanwhile, and a session that ends
+    /// has to give that up even if its disk never answers.
+    pub fn rename(
+        &self,
+        old: &SessionName,
+        new: &SessionName,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let started = Instant::now();
         let mut name = loop {
             match self.name.try_lock() {
@@ -1641,20 +1663,27 @@ impl SessionCheckpointWriter {
                 Err(TryLockError::Poisoned(_)) => return Err(anyhow!("checkpoint lock poisoned")),
                 Err(TryLockError::WouldBlock) => {},
             }
-            anyhow::ensure!(
-                started.elapsed() < RENAME_TIMEOUT,
-                "the session is still being saved; try again later"
-            );
+            if started.elapsed() >= RENAME_TIMEOUT {
+                return Err(CheckpointBusy.into());
+            }
             std::thread::sleep(Duration::from_millis(10));
         };
         let old_dir = self.session_dir(old)?;
+        let new_dir = self.session_dir(new)?;
         // A session renamed before its first checkpoint has no folder yet.
-        if old_dir
+        let saved = old_dir
             .try_exists()
-            .context("Failed to inspect session checkpoint folder")?
-        {
-            fs::rename(&old_dir, self.session_dir(new)?)
-                .context("Failed to rename session checkpoint folder")?;
+            .context("Failed to inspect session checkpoint folder")?;
+        if saved {
+            fs::rename(&old_dir, &new_dir).context("Failed to rename session checkpoint folder")?;
+        }
+        if let Err(error) = publish() {
+            if saved {
+                fs::rename(&new_dir, &old_dir)
+                    .context("restore session checkpoint after its rename failed")
+                    .non_fatal();
+            }
+            return Err(error);
         }
         *name = Some(new.clone());
         Ok(())

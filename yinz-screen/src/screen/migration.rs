@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 use yinz_bus::{
-    migration::{self, PtyRequest, Reply, ScreenRequest},
+    migration::{self, PtyRequest, RenameOutcome, Reply, ScreenRequest},
     pty::PtyInstruction,
     screen::{Migrating, ScreenInstruction},
 };
@@ -879,7 +879,7 @@ impl Screen {
                 client,
                 reply,
             } => {
-                let result = (|| -> Result<()> {
+                let result = (|| -> Result<RenameOutcome> {
                     let state = self
                         .transfer
                         .migration
@@ -923,6 +923,13 @@ impl Screen {
                             .rename_session_with_pty_relabel(name.clone(), false)
                             .context("rename migration session endpoint")?;
                         if let Some(refusal) = refusal {
+                            // The requester tries again, so this is not a failure yet.
+                            if refusal.checkpoint_busy {
+                                log::warn!("{}", refusal.message);
+                                return Ok(RenameOutcome::CheckpointBusy(refusal.message));
+                            }
+                            let refusal = refusal.message;
+                            log::error!("{refusal}");
                             if let Some(os_input) = &self.core.bus.os_input {
                                 os_input
                                     .send_to_client(
@@ -940,7 +947,7 @@ impl Screen {
                         self.core.session_name == name,
                         "session endpoint rename was refused"
                     );
-                    Ok(())
+                    Ok(RenameOutcome::Renamed)
                 })()
                 .map_err(|e| format!("{e:#}"));
                 let _ = reply.send(result);

@@ -676,6 +676,99 @@ fn live_update_retries_partial_source_readoption_after_transient_supervisor_fail
     assert_eq!(restored.tabs.len(), 2);
 }
 
+/// Starts an update's transfer, after which the update can rename the session.
+#[cfg(target_os = "linux")]
+fn release(session: &Session, source: &mut Peer, operation: &str) -> PathBuf {
+    source.prepare_update(operation);
+    let snapshot = session.0.path().join("snapshot.json");
+    source
+        .request(
+            operation,
+            UpdateCommand::ReleaseMigration {
+                snapshot: snapshot.clone(),
+                forward_agent_reports: false,
+                destination_pane_metadata: false,
+            },
+        )
+        .unwrap();
+    snapshot
+}
+
+/// Waits until a rename has outlasted its own limit since `before` was counted.
+#[cfg(target_os = "linux")]
+fn wait_for_refused_rename(root: &Path, before: usize) {
+    use super::stalled_checkpoint::{refused_renames, wait_for};
+    wait_for("a rename to give up on the checkpoint", || {
+        refused_renames(root) > before
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn renames_of_an_update_and_its_rollback_outlast_a_slow_checkpoint() {
+    use super::stalled_checkpoint::{refused_renames, StalledCheckpoint};
+    let (session, pids) = setup();
+    let root = session.0.path();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut source = Peer::connect(&session.socket());
+    let snapshot = release(&session, &mut source, &operation);
+    let rename = |source: &mut Peer, from: &str, to: &str| {
+        let checkpoint = StalledCheckpoint::hold(&session.folder().with_file_name(from));
+        let before = refused_renames(root);
+        std::thread::scope(|scope| {
+            let renamed = scope.spawn(|| {
+                source.request(&operation, UpdateCommand::RenameSession { name: to.into() })
+            });
+            wait_for_refused_rename(root, before);
+            drop(checkpoint);
+            renamed.join().unwrap().unwrap();
+        });
+        let inventory = source.request(&operation, UpdateCommand::Inventory);
+        assert_eq!(inventory.unwrap()["session"], to);
+        assert!(session.folder().with_file_name(to).exists());
+    };
+    rename(&mut source, NAME, "retired-update");
+    // A rollback takes the terminals back and then the name.
+    source
+        .request(&operation, UpdateCommand::AdoptMigration { snapshot })
+        .unwrap();
+    rename(&mut source, "retired-update", NAME);
+    assert_alive(&pids);
+}
+
+/// An update that waits for a checkpoint must not keep the session's socket until it gives up.
+#[cfg(target_os = "linux")]
+#[test]
+fn session_with_a_stuck_checkpoint_ends_while_its_update_renames_it() {
+    use super::stalled_checkpoint::{refused_renames, StalledCheckpoint};
+    let (session, _) = setup();
+    let root = session.0.path();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut source = Peer::connect(&session.socket());
+    let inventory = source.request(&operation, UpdateCommand::Inventory);
+    let server_pid = inventory.unwrap()["server_pid"].as_u64().unwrap() as u32;
+    release(&session, &mut source, &operation);
+    let _stuck = StalledCheckpoint::hold(&session.folder());
+    let before = refused_renames(root);
+    // The server ends before it can answer this.
+    source
+        .sender
+        .send_client_msg(ClientToServerMsg::SessionUpdate(Request {
+            token: uuid::Uuid::new_v4().to_string(),
+            operation,
+            command: UpdateCommand::RenameSession {
+                name: "retired-update".into(),
+            },
+        }))
+        .unwrap();
+    wait_for_refused_rename(root, before);
+    Peer::connect(&session.socket())
+        .sender
+        .send_client_msg(ClientToServerMsg::KillSession)
+        .unwrap();
+    assert_server_exited(server_pid);
+}
+
 #[test]
 fn live_update_preserves_sparse_terminal_identities_and_next_allocation() {
     let (session, pids) = setup();
