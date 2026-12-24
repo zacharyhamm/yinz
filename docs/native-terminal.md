@@ -317,12 +317,12 @@ group count.
 Each button takes all the rows available for tabs. Its title wraps within the
 button, between words where possible, and is shortened if it still does not
 fit. The window centres titles in both directions, placing a single line
-between two rows when needed. The text beside the buttons moves along. Lines
-that span groups and tabs stay in their rows, and so do the swap-layout name
-and its keys. Tabs, groups and the new-tab button have no arrows in the band
-and alternate their background colours instead. The new-tab button and the
-swap-layout, scroll and hint indicators stay at the right edge. The indicators share
-a fixed number of columns, which stay empty when there is nothing to show: enough for
+between two rows when needed. The text beside the buttons moves along, and the
+lines at each end are centred in the whole band, as described below. Tabs, groups
+and the new-tab button have no arrows in the band and alternate their background
+colours instead. The new-tab button and the swap-layout, scroll and hint indicators
+stay at the right edge. The indicators share a fixed number of columns, which stay
+empty when there is nothing to show: enough for
 the swap layout's keys and a name of 10 columns, and at least 15. Longer
 layout names are shortened, and long scroll positions leave out the word `SCROLL`. A
 hint that is too wide gives way to a shorter version or the other indicators.
