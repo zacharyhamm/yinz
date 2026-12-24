@@ -1776,12 +1776,15 @@ impl KittyGrid {
             }
         }
     }
-    pub fn insert_canonical_anchor_line_at_front(&mut self) {
+    /// A row now starts the canonical line `line_index`, and the lines from there on move down.
+    pub fn insert_canonical_anchor_line(&mut self, line_index: usize) {
         if self.anchors_stale {
             return;
         }
         for placement in self.placements.iter_mut() {
-            placement.vertical_anchor.canonical_line += 1;
+            if placement.vertical_anchor.canonical_line >= line_index {
+                placement.vertical_anchor.canonical_line += 1;
+            }
         }
     }
     pub fn apply_region_scroll(

@@ -584,12 +584,9 @@ fn a_cleared_screen_still_grows_without_its_history_after_a_restore() {
 fn colored_scrollback_snapshot_uses_compact_runs() {
     let mut original = grid(b"\x1b[31mcolored");
     let character = original.viewport[0].columns[0].clone();
-    original.lines_above.clear();
-    for _ in 0..10_000 {
-        let mut row = Row::new();
-        row.columns = std::iter::repeat_n(character.clone(), 80).collect();
-        original.lines_above.push_back(row);
-    }
+    let mut row = Row::new();
+    row.columns = std::iter::repeat_n(character, 80).collect();
+    original.lines_above = VecDeque::from(vec![row; 10_000]).into();
     original.validate_migration().unwrap();
     let snapshot = original.migration_state().unwrap();
     assert!(serde_json::to_vec(&snapshot).unwrap().len() < 8_000_000);

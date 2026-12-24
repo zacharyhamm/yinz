@@ -1330,6 +1330,7 @@ fn xtgettcap_dcs_payload_is_bounded_and_recovers() {
 
 mod app_replay;
 mod application_baseline;
+mod bounded_scrollback;
 mod clusters;
 mod command_respawn;
 mod crop_to_size;

@@ -56,7 +56,7 @@ impl Grid {
         }
         vt.push_str("\x1b\\");
         let buffer = |vt: &mut String,
-                      history: &VecDeque<Row>,
+                      history: &super::LinesAbove,
                       viewport: &VecDeque<Row>,
                       below: Option<&VecDeque<Row>>|
          -> Option<()> {

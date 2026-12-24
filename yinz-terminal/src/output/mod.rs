@@ -2895,7 +2895,7 @@ impl OutputBuffer {
             let y = line_index;
             chunks.push((
                 CharacterChunk::new(terminal_characters, x, y),
-                line.is_canonical,
+                line.starts_line(),
                 None,
             ));
         }
@@ -2921,7 +2921,7 @@ impl OutputBuffer {
             let characters = self.extract_characters_from_row(row, row.width().max(width));
             let parts = row.split_palette_chunks(CharacterChunk::new(characters, 0, y));
             for (index, part) in parts.into_iter().enumerate() {
-                chunks.push((part, index == 0 && row.is_canonical, Some(row.width())));
+                chunks.push((part, index == 0 && row.starts_line(), Some(row.width())));
             }
         }
         serialize_chunks_with_newlines(

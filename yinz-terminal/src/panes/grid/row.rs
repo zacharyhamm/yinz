@@ -37,6 +37,10 @@ pub struct Row {
     /// The program cleared the screen when this was its first row. The rows above it are not part
     /// of that screen, so a pane that becomes taller does not show them again.
     pub(super) begins_screen: bool,
+    /// The text goes on here from the row above although `is_canonical` is set: the line was too
+    /// long to stay one row in the scrollback. Rows are laid out as for a new line, but text that
+    /// is taken from the grid has no line break here.
+    pub(super) continues_line: bool,
     /// Whether a URL goes on here from the row above, where `is_canonical` does not tell. It does
     /// if a full-screen application went from the right edge of that row straight to the start of
     /// this one and printed there, or if the `edge` of that row tells so. It does not if only one
@@ -102,6 +106,7 @@ impl Row {
             columns: VecDeque::new(),
             is_canonical: false,
             begins_screen: false,
+            continues_line: false,
             continues_url: None,
             printed_width: None,
             edge: RowEdge::Unknown,
@@ -119,6 +124,7 @@ impl Row {
             columns,
             is_canonical: false,
             begins_screen: false,
+            continues_line: false,
             continues_url: None,
             printed_width: None,
             edge: RowEdge::Unknown,
@@ -144,6 +150,10 @@ impl Row {
         self.columns.push_back(terminal_character);
         self.invalidate_width_cache();
         self
+    }
+    /// Whether the program started a new line with this row.
+    pub(crate) fn starts_line(&self) -> bool {
+        self.is_canonical && !self.continues_line
     }
     pub fn canonical(mut self) -> Self {
         self.is_canonical = true;
@@ -854,6 +864,7 @@ impl Row {
         if let Some(part) = parts.get_mut(0) {
             part.is_canonical = self.is_canonical;
             part.begins_screen = self.begins_screen;
+            part.continues_line = self.continues_line;
         }
         if parts.is_empty() {
             parts.push(self.clone());

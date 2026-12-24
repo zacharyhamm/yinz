@@ -177,6 +177,8 @@ struct RowState {
     // Older servers ignore these and send rows without them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     begins_screen: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    continues_line: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continues_url: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +230,7 @@ impl RowState {
             columns: character_runs(&row.columns),
             canonical: row.is_canonical,
             begins_screen: row.begins_screen,
+            continues_line: row.continues_line,
             continues_url: row.continues_url,
             printed_width: row.printed_width.map(NonZeroU32::get),
             goes_on: row.edge == row::RowEdge::GoesOn,
@@ -270,6 +273,7 @@ impl RowState {
         row.columns = columns;
         row.is_canonical = self.canonical;
         row.begins_screen = self.begins_screen;
+        row.continues_line = self.continues_line;
         row.continues_url = self.continues_url;
         row.printed_width = self.printed_width.and_then(NonZeroU32::new);
         if self.goes_on {
@@ -614,7 +618,7 @@ impl Grid {
                 remap_styles(&mut alternate.cursor.pending_styles, &links)?;
                 let (sixel_grid, kitty_grid) = self.new_image_grids();
                 Ok(AlternateScreenState::new(
-                    restore_rows(alternate.lines_above, &palettes, &links)?,
+                    restore_rows(alternate.lines_above, &palettes, &links)?.into(),
                     restore_rows(alternate.viewport, &palettes, &links)?,
                     alternate.cursor,
                     sixel_grid,
@@ -657,7 +661,7 @@ impl Grid {
         self.ui_component_bytes = state.ui_component_bytes;
         self.nested_frame_bytes = state.nested_frame_bytes;
         self.xtgettcap_bytes = state.xtgettcap_bytes;
-        self.lines_above = lines_above;
+        self.lines_above = lines_above.into();
         self.viewport = viewport;
         self.lines_below = lines_below;
         self.alternate_screen_state = alternate;

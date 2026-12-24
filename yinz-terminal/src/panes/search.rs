@@ -378,7 +378,7 @@ impl SearchResult {
             let mut tail = Vec::new();
             loop {
                 let tail_idx = 1 + tail.len();
-                if tail_idx < viewport.len() && !viewport[tail_idx].is_canonical {
+                if tail_idx < viewport.len() && !viewport[tail_idx].starts_line() {
                     tail.push(&viewport[tail_idx]);
                 } else {
                     break;
@@ -414,7 +414,7 @@ impl SearchResult {
         if !self.needle.is_empty()
             && let Some(row) = viewport.back()
         {
-            let tail: Vec<&Row> = rows_below.take_while(|r| !r.is_canonical).collect();
+            let tail: Vec<&Row> = rows_below.take_while(|r| !r.starts_line()).collect();
             let selections = self.search_row(viewport.len() - 1, row, &tail, grid_width);
             for selection in selections {
                 // We are only interested in results that start in the this new row
@@ -489,7 +489,7 @@ impl Grid {
             let mut tail = Vec::new();
             loop {
                 let tail_idx = ridx + tail.len() + 1;
-                if tail_idx < self.viewport.len() && !self.viewport[tail_idx].is_canonical {
+                if tail_idx < self.viewport.len() && !self.viewport[tail_idx].starts_line() {
                     tail.push(&self.viewport[tail_idx]);
                 } else {
                     break;

@@ -2,6 +2,7 @@ mod agent_theme;
 mod csi;
 mod highlights;
 mod kitty;
+mod lines_above;
 mod links;
 mod migration;
 mod mouse;
@@ -14,6 +15,7 @@ mod xtgettcap;
 
 use agent_theme::AgentThemeTracker;
 use kitty::KittyState;
+use lines_above::LinesAbove;
 
 pub use highlights::CompiledHighlight;
 #[cfg(test)]
@@ -292,7 +294,7 @@ fn get_top_canonical_row_and_wraps(rows: &mut VecDeque<Row>) -> Vec<Row> {
 /// Pulls `count` rows into the viewport, or fewer if the scrollback runs out or, with
 /// `keep_screen`, if the viewport reaches the first row of a screen that the program cleared.
 fn transfer_rows_from_lines_above_to_viewport(
-    lines_above: &mut VecDeque<Row>,
+    lines_above: &mut LinesAbove,
     viewport: &mut VecDeque<Row>,
     sixel_grid: &mut SixelGrid,
     kitty_grid: &mut KittyGrid,
@@ -316,7 +318,7 @@ fn transfer_rows_from_lines_above_to_viewport(
             break;
         }
     }
-    rows_above.return_to_lines_above(lines_above, sixel_grid, kitty_grid);
+    rows_above.return_to_lines_above(lines_above, sixel_grid, kitty_grid, max_viewport_width);
 }
 
 /// The display rows of the logical line that is coming down out of `lines_above`, split once.
@@ -343,7 +345,7 @@ impl RowsFromLinesAbove {
     /// how much the viewport grew, which is negative when merged rows outnumber pushed ones.
     fn transfer_to_viewport(
         &mut self,
-        lines_above: &mut VecDeque<Row>,
+        lines_above: &mut LinesAbove,
         viewport: &mut VecDeque<Row>,
         kitty_grid: &mut KittyGrid,
         count: usize,
@@ -398,21 +400,28 @@ impl RowsFromLinesAbove {
     /// `lines_above`.
     fn return_to_lines_above(
         self,
-        lines_above: &mut VecDeque<Row>,
+        lines_above: &mut LinesAbove,
         sixel_grid: &mut SixelGrid,
         kitty_grid: &mut KittyGrid,
+        max_viewport_width: usize,
     ) {
         if !self.rows.is_empty() {
             kitty_grid.merge_rows_into_line_start(lines_above.len(), self.rows.len() - 1);
             let excess_row = Row::from_rows(self.rows);
-            bounded_push(lines_above, sixel_grid, kitty_grid, excess_row);
+            bounded_push(
+                lines_above,
+                sixel_grid,
+                kitty_grid,
+                excess_row,
+                max_viewport_width,
+            );
         }
     }
 }
 
 fn transfer_rows_from_viewport_to_lines_above(
     viewport: &mut VecDeque<Row>,
-    lines_above: &mut VecDeque<Row>,
+    lines_above: &mut LinesAbove,
     sixel_grid: &mut SixelGrid,
     kitty_grid: &mut KittyGrid,
     count: usize,
@@ -420,30 +429,26 @@ fn transfer_rows_from_viewport_to_lines_above(
 ) -> isize {
     let mut transferred_rows_count: isize = 0;
     let drained_lines = std::cmp::min(count, viewport.len());
-    for next_line in viewport.drain(..drained_lines) {
-        let mut next_lines: Vec<Row> = vec![];
+    for mut next_line in viewport.drain(..drained_lines) {
         transferred_rows_count +=
             calculate_row_display_height(next_line.width(), max_viewport_width) as isize;
-        if !next_line.is_canonical {
-            let mut bottom_canonical_row_and_wraps_in_dst =
-                get_bottom_canonical_row_and_wraps(lines_above);
-            kitty_grid.merge_rows_into_line_start(
-                lines_above.len(),
-                bottom_canonical_row_and_wraps_in_dst.len(),
-            );
-            next_lines.append(&mut bottom_canonical_row_and_wraps_in_dst);
-        }
-        next_lines.push(next_line);
-        let dropped_line_width = bounded_push(
+        start_line_if_last_is_full(lines_above, kitty_grid, &mut next_line);
+        let line = if next_line.is_canonical {
+            next_line
+        } else {
+            let mut rows = lines_above.pop_last_line();
+            kitty_grid.merge_rows_into_line_start(lines_above.len(), rows.len());
+            rows.push(next_line);
+            Row::from_rows(rows)
+        };
+        let dropped_height = bounded_push(
             lines_above,
             sixel_grid,
             kitty_grid,
-            Row::from_rows(next_lines),
+            line,
+            max_viewport_width,
         );
-        if let Some(width) = dropped_line_width {
-            transferred_rows_count -=
-                calculate_row_display_height(width, max_viewport_width) as isize;
-        }
+        transferred_rows_count -= dropped_height as isize;
     }
     transferred_rows_count
 }
@@ -541,38 +546,59 @@ impl RowsFromLinesBelow {
     }
 }
 
+/// Makes a row that wraps from the last line of the scrollback start a row of its own there if that
+/// line is too long to grow. Otherwise one endless line would never leave the scrollback, and every
+/// scroll into it would wrap all of it again.
+fn start_line_if_last_is_full(
+    lines_above: &mut LinesAbove,
+    kitty_grid: &mut KittyGrid,
+    row: &mut Row,
+) {
+    if !row.is_canonical && lines_above.last_line_is_full_for(row) {
+        row.is_canonical = true;
+        row.continues_line = true;
+        lines_above.close_last_line();
+        let line_index = lines_above.iter().filter(|line| line.is_canonical).count();
+        kitty_grid.insert_canonical_anchor_line(line_index);
+    }
+}
+
+/// Adds a row to the scrollback and drops as many of the oldest rows as that takes. Returns how many
+/// rows they took up in a viewport of the given width.
 fn bounded_push(
-    vec: &mut VecDeque<Row>,
+    lines_above: &mut LinesAbove,
     sixel_grid: &mut SixelGrid,
     kitty_grid: &mut KittyGrid,
     mut value: Row,
-) -> Option<usize> {
+    max_viewport_width: usize,
+) -> usize {
     // Every path into scrollback releases spare viewport capacity, including manual scrolling.
     if value.columns.len() < value.columns.capacity() / 2 {
         value.columns.shrink_to_fit();
     }
-    let mut dropped_line_width = None;
-    if vec.len() >= scrollback::limit() {
-        let line = vec.pop_front();
-        if let Some(line) = line {
-            sixel_grid.offset_grid_top();
-            kitty_grid.offset_grid_top();
-            if line.is_canonical {
-                let first_canonical_row =
-                    if kitty_grid.has_placement_anchored_to_first_canonical_line() {
-                        vec.iter()
-                            .position(|row| row.is_canonical)
-                            .unwrap_or(vec.len())
-                    } else {
-                        0
-                    };
-                kitty_grid.drop_first_canonical_anchor_line(first_canonical_row);
-            }
-            dropped_line_width = Some(line.width());
+    let mut dropped_height = 0;
+    while lines_above.is_full_for(value.columns.len()) {
+        let Some(line) = lines_above.pop_front() else {
+            break;
+        };
+        sixel_grid.offset_grid_top();
+        kitty_grid.offset_grid_top();
+        if line.is_canonical {
+            let first_canonical_row = if kitty_grid.has_placement_anchored_to_first_canonical_line()
+            {
+                lines_above
+                    .iter()
+                    .position(|row| row.is_canonical)
+                    .unwrap_or(lines_above.len())
+            } else {
+                0
+            };
+            kitty_grid.drop_first_canonical_anchor_line(first_canonical_row);
         }
+        dropped_height += calculate_row_display_height(line.width(), max_viewport_width);
     }
-    vec.push_back(value);
-    dropped_line_width
+    lines_above.push_back(value);
+    dropped_height
 }
 
 pub fn create_horizontal_tabstops(columns: usize) -> BTreeSet<usize> {
@@ -597,7 +623,7 @@ fn calculate_row_display_height(row_width: usize, viewport_width: usize) -> usiz
 
 fn subtract_isize_from_usize(u: usize, i: isize) -> usize {
     if i.is_negative() {
-        u - i.unsigned_abs()
+        u.saturating_sub(i.unsigned_abs())
     } else {
         u + i as usize
     }
@@ -639,6 +665,14 @@ fn row_text<'a>(columns: impl IntoIterator<Item = &'a TerminalCharacter>) -> Str
     text
 }
 
+/// Adds the text of a scrollback row to `lines`, which has one entry for each line of output.
+fn push_line_text(lines: &mut Vec<String>, row: &Row, text: String) {
+    match lines.last_mut() {
+        Some(line) if !row.starts_line() => line.push_str(&text),
+        _ => lines.push(text),
+    }
+}
+
 macro_rules! dump_screen {
     ($lines:expr_2021) => {{
         let mut is_first = true;
@@ -646,7 +680,7 @@ macro_rules! dump_screen {
         let mut buf = String::with_capacity(lines.clone().map(|l| l.len()).sum());
 
         for line in lines {
-            if line.is_canonical && !is_first {
+            if line.starts_line() && !is_first {
                 buf.push_str("\n");
             }
             let s: String = row_text(&line.columns);
@@ -667,7 +701,7 @@ macro_rules! dump_screen_with_ansi {
         let mut last_styles: Option<RcCharacterStyles> = None;
 
         for line in $lines {
-            if line.is_canonical && !is_first {
+            if line.starts_line() && !is_first {
                 buf.push_str("\n");
                 last_styles = None;
             }
@@ -830,7 +864,7 @@ pub struct UnrenderedChanges {
 }
 
 pub struct Grid {
-    lines_above: VecDeque<Row>,
+    lines_above: LinesAbove,
     pub(crate) viewport: VecDeque<Row>,
     lines_below: VecDeque<Row>,
     horizontal_tabstops: BTreeSet<usize>,
@@ -1270,7 +1304,7 @@ impl Grid {
         let sixel_grid = SixelGrid::new(character_cell_size.clone(), sixel_image_store);
         let kitty_grid = KittyGrid::new(character_cell_size.clone(), kitty_image_store);
         Grid {
-            lines_above: VecDeque::new(),
+            lines_above: LinesAbove::default(),
             viewport: VecDeque::from(vec![Row::new().canonical()]),
             lines_below: VecDeque::new(),
             horizontal_tabstops: create_horizontal_tabstops(columns),
@@ -1518,8 +1552,7 @@ impl Grid {
 
     fn recalculate_scrollback_buffer_count(&mut self) -> usize {
         let mut scrollback_buffer_count = 0;
-        for row in &mut self.lines_above {
-            let row_width = row.width_cached();
+        for row_width in self.lines_above.widths() {
             // rows in lines_above are unwrapped, so we need to account for that
             if row_width > self.width {
                 scrollback_buffer_count += calculate_row_display_height(row_width, self.width);
@@ -1663,6 +1696,7 @@ impl Grid {
             &mut self.lines_above,
             &mut self.sixel_grid,
             &mut self.kitty.grid,
+            self.width,
         );
         if scrolled.steps > 0 {
             // A single-row scroll settles the placements below the viewport and marks the anchors
@@ -1696,6 +1730,11 @@ impl Grid {
             self.scrollback_buffer_lines +=
                 calculate_row_display_height(line_to_push_up.width(), self.width);
 
+            start_line_if_last_is_full(
+                &mut self.lines_above,
+                &mut self.kitty.grid,
+                &mut line_to_push_up,
+            );
             let line_to_push_up = if line_to_push_up.is_canonical {
                 line_to_push_up
             } else {
@@ -1710,25 +1749,21 @@ impl Grid {
                     None => {
                         // in this case, this line was not canonical but its beginning line was
                         // dropped out of scope, so we make it canonical and push it up
-                        self.kitty.grid.insert_canonical_anchor_line_at_front();
+                        self.kitty.grid.insert_canonical_anchor_line(0);
                         line_to_push_up.canonical()
                     },
                 }
             };
 
-            let dropped_line_width = bounded_push(
+            let dropped_height = bounded_push(
                 &mut self.lines_above,
                 &mut self.sixel_grid,
                 &mut self.kitty.grid,
                 line_to_push_up,
+                self.width,
             );
-            if let Some(width) = dropped_line_width {
-                let dropped_line_height = calculate_row_display_height(width, self.width);
-
-                self.scrollback_buffer_lines = self
-                    .scrollback_buffer_lines
-                    .saturating_sub(dropped_line_height);
-            }
+            self.scrollback_buffer_lines =
+                self.scrollback_buffer_lines.saturating_sub(dropped_height);
 
             rows_below.transfer_to_viewport(
                 &mut self.lines_below,
@@ -2133,6 +2168,7 @@ impl Grid {
         for row in &mut self.viewport {
             row.crop_columns(new_columns);
             row.is_canonical = true;
+            row.continues_line = false;
         }
         for cursor in std::iter::once(&mut self.cursor).chain(&mut self.saved_cursor_position) {
             cursor.y = cursor.y.min(new_rows - 1);
@@ -3254,6 +3290,7 @@ impl Grid {
             row.continues_url = is_alternate.then_some(true);
             if !is_alternate && self.prompt_row == PromptRow::Overflowed {
                 row.is_canonical = false;
+                row.continues_line = false;
                 self.kitty_invalidate_anchors();
             }
             self.output_buffer.update_line(y);
@@ -3278,7 +3315,7 @@ impl Grid {
         if self
             .viewport
             .get(y)
-            .is_none_or(|row| row.is_canonical && row.continues_url.is_none())
+            .is_none_or(|row| row.starts_line() && row.continues_url.is_none())
         {
             return;
         }
@@ -3287,6 +3324,7 @@ impl Grid {
         }
         let row = &mut self.viewport[y];
         row.is_canonical = true;
+        row.continues_line = false;
         row.continues_url = None;
         self.output_buffer.update_line(y);
         self.kitty_invalidate_anchors();
@@ -3489,7 +3527,7 @@ impl Grid {
             || self
                 .viewport
                 .range(start..end)
-                .all(|row| row.is_canonical && row.continues_url.is_none())
+                .all(|row| row.starts_line() && row.continues_url.is_none())
         {
             return;
         }
@@ -3500,6 +3538,7 @@ impl Grid {
         }
         for row in self.viewport.range_mut(start..end) {
             row.is_canonical = true;
+            row.continues_line = false;
             row.continues_url = None;
         }
         self.kitty_invalidate_anchors();
@@ -3665,6 +3704,7 @@ impl Grid {
             } else if let Some(current_line) = self.viewport.get_mut(self.cursor.y) {
                 current_line.writing(&self.agent_theme.active);
                 current_line.is_canonical = false;
+                current_line.continues_line = false;
                 current_line.continues_url = None;
             }
         }
@@ -4092,7 +4132,7 @@ impl Grid {
         if let Some(alternate_screen_state) = self.alternate_screen_state.as_mut() {
             alternate_screen_state.kitty_grid.teardown();
         }
-        self.lines_above = VecDeque::new();
+        self.lines_above = LinesAbove::default();
         self.lines_below = VecDeque::new();
         self.is_scrolled = false;
         self.viewport = VecDeque::from(vec![Row::new().canonical()]);
@@ -4605,8 +4645,7 @@ impl Grid {
         let mut contents = if get_full_scrollback {
             let mut lines_above_viewport: Vec<String> = Vec::with_capacity(self.lines_above.len());
             for row in &self.lines_above {
-                let s: String = row_text(&row.columns);
-                lines_above_viewport.push(s);
+                push_line_text(&mut lines_above_viewport, row, row_text(&row.columns));
             }
             // Truncate to last N lines if max specified (Some(0) means "all" — no truncation)
             if let Some(max) = max_scrollback_lines
@@ -4681,7 +4720,7 @@ impl Grid {
         let mut contents = if get_full_scrollback {
             let mut lines_above_viewport: Vec<String> = Vec::with_capacity(self.lines_above.len());
             for row in &self.lines_above {
-                lines_above_viewport.push(extract_row_with_ansi(row));
+                push_line_text(&mut lines_above_viewport, row, extract_row_with_ansi(row));
             }
             if let Some(max) = max_scrollback_lines
                 && max > 0
@@ -4728,7 +4767,7 @@ impl Drop for Grid {
 }
 
 pub struct AlternateScreenState {
-    lines_above: VecDeque<Row>,
+    lines_above: LinesAbove,
     viewport: VecDeque<Row>,
     cursor: Cursor,
     sixel_grid: SixelGrid,
@@ -4737,7 +4776,7 @@ pub struct AlternateScreenState {
 }
 impl AlternateScreenState {
     pub fn new(
-        lines_above: VecDeque<Row>,
+        lines_above: LinesAbove,
         viewport: VecDeque<Row>,
         cursor: Cursor,
         sixel_grid: SixelGrid,
@@ -4755,7 +4794,7 @@ impl AlternateScreenState {
     }
     pub fn apply_contents_to(
         &mut self,
-        lines_above: &mut VecDeque<Row>,
+        lines_above: &mut LinesAbove,
         viewport: &mut VecDeque<Row>,
         cursor: &mut Cursor,
         sixel_grid: &mut SixelGrid,

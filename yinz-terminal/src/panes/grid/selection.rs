@@ -299,11 +299,11 @@ impl Grid {
         let wrap = |row| {
             let display_rows = Row::display_rows(row, self.width).enumerate();
             display_rows
-                .map(|(index, cells)| (row.columns.range(cells), index == 0 && row.is_canonical))
+                .map(|(index, cells)| (row.columns.range(cells), index == 0 && row.starts_line()))
         };
         // A viewport row is one display row, even if it is wider than a pane that shrank since.
         let viewport = self.viewport.iter();
-        let viewport = viewport.map(|row| (row.columns.iter(), row.is_canonical));
+        let viewport = viewport.map(|row| (row.columns.iter(), row.starts_line()));
         // The program has not written to these screen rows yet.
         let missing_rows = self.height.saturating_sub(self.viewport.len());
         let missing = (0..missing_rows).map(|_| (Default::default(), false));
@@ -363,7 +363,7 @@ impl Grid {
             };
             // The end is before the first column if the output ended with a line feed.
             if to > 0 {
-                text.push_cells(row.columns.iter(), from..to, row.is_canonical);
+                text.push_cells(row.columns.iter(), from..to, row.starts_line());
             }
         }
         text.finish()
