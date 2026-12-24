@@ -57,6 +57,17 @@ fn list(directory: &str) -> Scripted {
     git(&["-C", directory, "worktree", "list", "--porcelain", "-z"])
 }
 
+fn resolve(base: &str) -> Scripted {
+    let reference = format!("refs/heads/{base}");
+    git(&[
+        "-C",
+        "/repo",
+        "rev-parse",
+        "--symbolic-full-name",
+        &reference,
+    ])
+}
+
 fn fetch(base: &str) -> Scripted {
     let refspec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
     git(&["-C", "/repo", "fetch", "--no-tags", "origin", &refspec])
@@ -218,12 +229,15 @@ impl View {
     }
 
     fn start_fetch(&mut self, base: &str) {
-        let script = vec![
-            project("/repo/topic", Some(base), None),
-            fetch(base),
-            timeout(10.0),
-        ];
-        self.key("Delete", script);
+        self.resolve_base(Some(base), base, vec![fetch(base), timeout(10.0)]);
+    }
+
+    /// The second Delete, up to the commands that follow once the base is known to be a branch
+    /// of its own.
+    fn resolve_base(&mut self, configured: Option<&str>, base: &str, next: Vec<Scripted>) {
+        let read = project("/repo/topic", configured, None);
+        self.key("Delete", vec![read, resolve(base)]);
+        self.succeed(&format!("refs/heads/{base}\n"), false, next);
     }
 
     /// Go from a running fetch, which fails, to the question whether local main has `head`.
@@ -809,6 +823,61 @@ fn a_worktree_that_became_the_base_after_opening_is_refused() {
     refusal(&mut view, "main");
 }
 
+/// `git symbolic-ref refs/heads/main refs/heads/master` makes `main` an alias of `master`. Git
+/// lists the worktree under the name of the branch itself.
+#[test]
+fn a_worktree_on_the_branch_that_the_base_names_is_refused() {
+    let listed = beside_a_feature("master");
+    let mut view = View::open("local", &listed);
+    view.confirm(&listed);
+    let read = project("/repo/topic", Some("main"), None);
+    view.key("Delete", vec![read, resolve("main")]);
+    view.succeed("refs/heads/master\n", true, vec![]);
+    view.assert_shows(
+        "Deletion failed: Error: This worktree has the base branch main checked out; \
+         worktree and branch preserved.",
+    );
+    view.assert_preserved();
+
+    // An alias of another branch, or a detached checkout, can still be proven.
+    for branch in ["branch refs/heads/topic", "detached"] {
+        let listed = listing_of(HEAD, branch);
+        let mut view = View::open("local", &listed);
+        view.confirm(&listed);
+        let read = project("/repo/topic", Some("main"), None);
+        view.key("Delete", vec![read, resolve("main")]);
+        let next = vec![fetch("main"), timeout(10.0)];
+        view.succeed("refs/heads/master\n", false, next);
+        view.fail_fetch_and_verify(&listed, HEAD);
+        view.succeed("", false, vec![remove()]);
+    }
+}
+
+#[test]
+fn a_base_that_cannot_be_resolved_leaves_only_the_fetched_one_as_proof() {
+    for fetched in [true, false] {
+        let mut view = View::confirming();
+        let read = project("/repo/topic", Some("main"), None);
+        view.key("Delete", vec![read, resolve("main")]);
+        let next = vec![fetch("main"), timeout(10.0)];
+        view.fail(128, "unknown revision", false, next);
+        if fetched {
+            view.succeed("", false, vec![list("/repo")]);
+            view.succeed(&listing(), false, vec![status()]);
+            let remote = unmerged("refs/remotes/origin/main", HEAD);
+            view.succeed("", false, vec![remote]);
+            view.succeed("", false, vec![remove()]);
+            continue;
+        }
+        view.fail(128, "origin unavailable", false, vec![list("/repo")]);
+        view.succeed(&listing(), false, vec![status()]);
+        view.succeed("", true, vec![]);
+        view.assert_shows("refs/heads/main: Error: git failed (128): unknown revision");
+        view.assert_shows("Fetch origin/main: Error: git failed (128): origin unavailable");
+        view.assert_preserved();
+    }
+}
+
 #[test]
 fn a_topic_beside_a_feature_checkout_is_still_deleted() {
     let listed = beside_a_feature("topic");
@@ -860,8 +929,7 @@ fn configured_base_is_fetched_and_proven() {
 
     // A project that clears the branch falls back to main.
     let mut view = View::confirming();
-    let read = project("/repo/topic", None, None);
-    view.key("Delete", vec![read, fetch("main"), timeout(10.0)]);
+    view.resolve_base(None, "main", vec![fetch("main"), timeout(10.0)]);
 }
 
 #[test]
@@ -912,13 +980,12 @@ fn refused_git_commands_become_visible_failures() {
 
 #[test]
 fn fetch_that_cannot_start_or_be_timed_leaves_only_local_proof() {
-    let read = || project("/repo/topic", Some("main"), None);
     let mut unstarted = View::confirming();
-    let script = vec![read(), refused(fetch("main")), list("/repo")];
-    unstarted.key("Delete", script);
+    let script = vec![refused(fetch("main")), list("/repo")];
+    unstarted.resolve_base(Some("main"), "main", script);
     let mut untimed = View::confirming();
-    let script = vec![read(), fetch("main"), refused(timeout(10.0)), list("/repo")];
-    untimed.key("Delete", script);
+    let script = vec![fetch("main"), refused(timeout(10.0)), list("/repo")];
+    untimed.resolve_base(Some("main"), "main", script);
     // The untimed fetch still runs, and its result must not count.
     let fetched = View::result(untimed.runs - 1, Some(0), "", "");
     untimed.deliver(fetched, false, vec![]);

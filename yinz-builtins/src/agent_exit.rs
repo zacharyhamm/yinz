@@ -55,8 +55,8 @@ impl Checkout {
 struct Deletion {
     original: Checkout,
     base: String,
-    /// Refs that can still prove the merge. `origin/<base>` joins only after this attempt's
-    /// own fetch succeeds.
+    /// Refs that can still prove the merge. The local base joins once it is known to be another
+    /// branch than the worktree's, and `origin/<base>` after this attempt's own fetch succeeds.
     candidates: Vec<String>,
     diagnostics: Vec<String>,
 }
@@ -68,6 +68,7 @@ enum Step {
         path: String,
     },
     Recheck(Checkout),
+    ResolveBase(Deletion),
     Fetch(Deletion),
     Verify(Deletion),
     Status(Deletion),
@@ -251,6 +252,24 @@ impl AgentExit {
                     ),
                 }
             },
+            (Step::ResolveBase(mut deletion), outcome) => {
+                let reference = format!("refs/heads/{}", deletion.base);
+                match outcome {
+                    Ok(output) => {
+                        // The base can be a symbolic ref, an alias of the worktree's branch.
+                        let branch = output.trim().strip_prefix("refs/heads/");
+                        if branch.is_some() && deletion.original.holds(branch) {
+                            self.refuse_base(&deletion.base, host);
+                            return;
+                        }
+                        deletion.candidates.push(reference);
+                    },
+                    Err(message) => {
+                        deletion.diagnostics.push(format!("{reference}: {message}"));
+                    },
+                }
+                self.fetch(deletion, host);
+            },
             (Step::Fetch(mut deletion), outcome) => {
                 match outcome {
                     Ok(_) => deletion
@@ -346,25 +365,43 @@ impl AgentExit {
         };
         // The configuration or the checkout may have changed since the view opened.
         if original.holds(Some(&base)) {
-            self.refuse(
-                &format!(
-                    "This worktree has the base branch {base} checked out; worktree and branch \
-                     preserved."
-                ),
-                host,
-            );
+            self.refuse_base(&base, host);
             return;
         }
         let primary = original.primary.clone();
-        let refspec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
-        let step = Step::Fetch(Deletion {
+        let reference = format!("refs/heads/{base}");
+        let step = Step::ResolveBase(Deletion {
             original,
-            candidates: vec![format!("refs/heads/{base}")],
+            candidates: vec![],
             base,
             diagnostics: vec![],
         });
+        let args = [
+            "-C",
+            &primary,
+            "rev-parse",
+            "--symbolic-full-name",
+            &reference,
+        ];
+        self.git(&args, step, None, host);
+    }
+
+    fn refuse_base(&mut self, base: &str, host: &mut Host<'_>) {
+        self.refuse(
+            &format!(
+                "This worktree has the base branch {base} checked out; worktree and branch \
+                 preserved."
+            ),
+            host,
+        );
+    }
+
+    fn fetch(&mut self, deletion: Deletion, host: &mut Host<'_>) {
+        let primary = deletion.original.primary.clone();
+        let base = &deletion.base;
+        let refspec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
         let args = ["-C", &primary, "fetch", "--no-tags", "origin", &refspec];
-        self.git(&args, step, Some(FETCH_TIMEOUT), host);
+        self.git(&args, Step::Fetch(deletion), Some(FETCH_TIMEOUT), host);
     }
 
     /// Compare the checkout with the confirmed one, then check that it is clean.

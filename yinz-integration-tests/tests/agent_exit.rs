@@ -245,6 +245,23 @@ fn refused_cleanup_keeps_the_worktree_and_restarts_the_same_pane() {
 }
 
 #[test]
+fn a_base_that_is_another_name_of_the_branch_proves_nothing() {
+    let fixture = Fixture::new();
+    fixture.commit_topic();
+    fixture.git(&["checkout", "--quiet", "--detach"]);
+    fixture.git(&["branch", "--quiet", "-D", "main"]);
+    fixture.git(&["symbolic-ref", "refs/heads/main", "refs/heads/topic"]);
+    let revision = fixture.revision("refs/heads/topic");
+    let mut yinz = fixture.exited_agent();
+
+    confirm_deletion(&yinz);
+    yinz.wait_until("the deletion to end", |screen| !shows(screen, CONFIRM));
+    fixture.assert_preserved(&revision);
+    wait_for_text(&yinz, "This worktree has the base branch main checked out");
+    yinz.quit();
+}
+
+#[test]
 fn verified_cleanup_removes_the_worktree_and_closes_only_the_agent_pane() {
     let fixture = Fixture::new();
     let agent = fixture.topic();
