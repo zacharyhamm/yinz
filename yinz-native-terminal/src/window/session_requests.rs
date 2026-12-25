@@ -173,11 +173,15 @@ pub(crate) struct Shutdown {
 pub(super) struct SwitchInterrupt(Arc<Shutdown>);
 
 impl SwitchInterrupt {
-    fn promote(&self) -> Result<()> {
+    fn promote(&self, live_deadline: Option<Instant>) -> Result<()> {
         let mut state = lock(&self.0.state);
         ensure!(
             !state.sealed && state.temporary.is_some(),
             "Window is shutting down"
+        );
+        ensure!(
+            live_deadline.is_none_or(|end| Instant::now() < end),
+            "bookmarked session is too busy to resume"
         );
         let Admissions {
             interrupt,
@@ -717,7 +721,7 @@ impl App {
                 Ok((geometry, _interrupt)) => {
                     let size = self.held_grid(&mut frame);
                     self.capture_pending = None;
-                    self.adopt_pending(pending, *frame, geometry, size, Instant::now())?;
+                    self.adopt_pending(pending, *frame, geometry, size, Instant::now(), true)?;
                     return Ok(true);
                 },
                 Err(error) => {
@@ -756,14 +760,17 @@ impl App {
             Ok(_) => return Ok(Some("The session is not ready yet".into())),
             Err(reason) => return Ok(Some(reason)),
         }
-        if let Some(reason) = self
+        let pending = self
             .pending_switch
             .as_ref()
-            .and_then(|p| self.switch_refusal(p))
-        {
-            self.release_preparation(Some(id));
-            return Ok(Some(reason.into()));
-        }
+            .context("check the prepared switch")?;
+        let suppress_keys = match self.check_switch_input(pending) {
+            Ok(suppress) => suppress,
+            Err(reason) => {
+                self.release_preparation(Some(id));
+                return Ok(Some(reason.into()));
+            },
+        };
         let mut pending = self
             .pending_switch
             .take()
@@ -787,7 +794,7 @@ impl App {
         if !self.switch_cancelled() {
             self.answer_commit(token);
         }
-        self.adopt_pending(pending, *first, geometry, grid, now)?;
+        self.adopt_pending(pending, *first, geometry, grid, now, suppress_keys)?;
         // Only a fresh attachment stopped consuming wakes while it held its first frame.
         if held {
             for _ in 0..self.messages.as_ref().map_or(0, ReaderMessages::queued) {
@@ -817,7 +824,13 @@ impl App {
         let geometry = self.live_geometry()?.or(self.last_measured_geometry);
         self.confirm_switch(pending, first, geometry, true)
             .map(|guard| (geometry, guard))
-            .with_context(|| format!("the window cannot switch to {}", pending.label()))
+            .with_context(|| {
+                if first.needs_ack().is_none() {
+                    format!("Could not resume {}. Try again", pending.label())
+                } else {
+                    format!("the window cannot switch to {}", pending.label())
+                }
+            })
     }
 
     pub(super) fn confirm_switch(
@@ -832,6 +845,10 @@ impl App {
         let wait = self.requests.hooks.commit_check.unwrap_or(wait);
         ensure!(!self.switch_cancelled(), "Window is shutting down");
         let live = first.needs_ack().is_none();
+        if live {
+            // Both drains and the focus and geometry writes must fit inside the picker request.
+            pending.deadline = pending.deadline.min(Instant::now() + COMMIT_REPLY_LIMIT);
+        }
         let guard = self.requests.shutdown.stage(
             &pending
                 .sender
@@ -847,11 +864,7 @@ impl App {
             return Err(error);
         }
         if live {
-            self.drain_live(
-                pending,
-                first,
-                (Instant::now() + COMMIT_REPLY_LIMIT).min(pending.deadline),
-            )?;
+            self.drain_live(pending, first)?;
         }
         ensure!(!self.switch_cancelled(), "Window is shutting down");
         pending.report_ready(geometry, self.focused, first.needs_ack())?;
@@ -862,11 +875,10 @@ impl App {
         {
             previous.reported = geometry;
         }
-        let deadline = (Instant::now() + COMMIT_REPLY_LIMIT).min(pending.deadline);
         loop {
             ensure!(!self.switch_cancelled(), "Window is shutting down");
             if !pending.bookmark {
-                guard.promote()?;
+                guard.promote(None)?;
                 break;
             }
             let wait = if live {
@@ -874,10 +886,12 @@ impl App {
             } else {
                 wait.min(pending.deadline.saturating_duration_since(Instant::now()))
             };
-            if pending.messages.check(wait, live, || guard.promote())? {
+            if pending.messages.check(wait, live, || {
+                guard.promote(live.then_some(pending.deadline))
+            })? {
                 break;
             }
-            self.drain_live(pending, first, deadline)?;
+            self.drain_live(pending, first)?;
             lock(
                 &pending
                     .sender
@@ -887,20 +901,12 @@ impl App {
             )
             .set_send_timeout(pending.write_timeout())
             .context("restore native sender timeout")?;
-            ensure!(
-                Instant::now() < deadline,
-                "bookmarked session is too busy to resume"
-            );
         }
         Ok(guard)
     }
 
-    fn drain_live(
-        &mut self,
-        pending: &mut PendingSwitch,
-        first: &mut SwitchFrame,
-        deadline: Instant,
-    ) -> Result<()> {
+    fn drain_live(&mut self, pending: &mut PendingSwitch, first: &mut SwitchFrame) -> Result<()> {
+        let deadline = pending.deadline;
         while pending.messages.queued() > 0 {
             ensure!(!self.switch_cancelled(), "Window is shutting down");
             ensure!(

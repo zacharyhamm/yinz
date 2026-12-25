@@ -249,6 +249,11 @@ impl App {
         self.empty_preedit || self.composition.gate() != crate::input::composition::Gate::Open
     }
 
+    fn changes_session(&self, next: &PendingSwitch) -> bool {
+        self.endpoint.machine() != next.endpoint().machine()
+            || next.destination != self.session_label()
+    }
+
     fn can_park(&self, next: &PendingSwitch) -> bool {
         let machine = self.endpoint.machine();
         self.connection_geometry.received_frame
@@ -259,7 +264,7 @@ impl App {
             && self.buttons == (false, false, false)
             && self.sender.is_some()
             && self.messages.is_some()
-            && (machine != next.endpoint().machine() || next.destination != self.session_label())
+            && self.changes_session(next)
             && (machine == Destination::Local
                 || (self.prepared.is_some() && self.recovery.is_some()))
             && !self
@@ -268,19 +273,23 @@ impl App {
                 .is_some_and(|r| r.unanswered(self.connection_id))
     }
 
-    pub(super) fn switch_refusal(&self, next: &PendingSwitch) -> Option<&'static str> {
+    /// Decide before confirmation whether held keys must stay with the source, even if it can't park.
+    pub(super) fn check_switch_input(&self, next: &PendingSwitch) -> Result<bool, &'static str> {
         if next.attempt.is_some() || next.restart.is_some() {
-            return None;
+            return Ok(false);
         }
         if self.awaiting_transition() {
-            return Some(RESTART_PENDING);
+            return Err(RESTART_PENDING);
         }
-        let busy = next.bookmark && self.paste_worker.pending()
-            || self.composing()
-                && (next.bookmark
-                    || self.can_park(next)
-                        && self.bookmarked(&self.endpoint.machine(), self.session_label()));
-        busy.then_some(INPUT_PENDING)
+        let composing = self.composing();
+        let protect = next.bookmark
+            || (composing || !self.pane_keys.is_empty())
+                && self.changes_session(next)
+                && self.bookmarked(&self.endpoint.machine(), self.session_label());
+        if next.bookmark && self.paste_worker.pending() || protect && composing {
+            return Err(INPUT_PENDING);
+        }
+        Ok(protect)
     }
 
     pub(super) fn refuse_bookmark(&mut self, name: &str) -> bool {

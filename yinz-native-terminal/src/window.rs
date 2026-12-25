@@ -4955,8 +4955,7 @@ impl App {
                 return Ok(());
             },
             Ok(StagedUpdate::Exit(reason)) => {
-                self.retire_updates(id);
-                self.pending_switch = None;
+                // Keep the attempt for release_attachment so parked tunnels close alongside it.
                 self.finish_recovery_end(Ok(reason));
                 return Ok(());
             },
@@ -4975,11 +4974,14 @@ impl App {
             .pending_switch
             .take()
             .context("finish pending native switch")?;
-        if let Some(reason) = self.switch_refusal(&pending) {
-            self.pending_switch = Some(pending);
-            self.pending_failed(anyhow!(reason), now);
-            return Ok(());
-        }
+        let suppress_keys = match self.check_switch_input(&pending) {
+            Ok(suppress) => suppress,
+            Err(reason) => {
+                self.pending_switch = Some(pending);
+                self.pending_failed(anyhow!(reason), now);
+                return Ok(());
+            },
+        };
         let _interrupt = match self.confirm_switch(&mut pending, &mut first, geometry, false) {
             Ok(guard) => guard,
             Err(error) => {
@@ -4988,7 +4990,7 @@ impl App {
                 return Ok(());
             },
         };
-        self.adopt_pending(pending, first, geometry, size, now)
+        self.adopt_pending(pending, first, geometry, size, now, suppress_keys)
     }
 
     fn finish_recovery_end(&mut self, outcome: Result<ExitReason>) {
@@ -5021,6 +5023,7 @@ impl App {
         geometry: Option<Geometry>,
         size: Size,
         now: Instant,
+        suppress_keys: bool,
     ) -> Result<()> {
         if self.switch_cancelled() {
             self.pending_switch = Some(pending);
@@ -5046,7 +5049,7 @@ impl App {
         if !parked {
             self.retire_updates(self.connection_id);
         }
-        if parked || pending.bookmark {
+        if parked || suppress_keys {
             self.overlay_consumed_keys.extend(self.pane_keys.drain());
         }
         if pending.attempt.is_some() {

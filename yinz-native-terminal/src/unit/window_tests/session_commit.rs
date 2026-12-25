@@ -1884,13 +1884,14 @@ fn dispatch(
 
 #[test]
 fn bookmark_source_keeps_composition_until_retry() {
-    use winit::event::Ime;
+    use winit::{event::Ime, keyboard::KeyCode};
+    use yinz_types::data::BareKey;
     const TEST: &str =
         "window::tests::session_commit::bookmark_source_keeps_composition_until_retry";
     if stub_ssh() {
         return;
     }
-    for empty in [false, true] {
+    for (empty, button) in [(false, false), (true, false), (false, true)] {
         let mut source = Move::SshToLocal.source(TEST, "work", &Replacements::default());
         let id = source.app.connection_id;
         let mut writer = Source::local();
@@ -1906,6 +1907,7 @@ fn bookmark_source_keeps_composition_until_retry() {
             bookmark_key(&mut writer, "b");
         }
         assert_eq!(source.app.load_bookmarks().unwrap().len(), 1);
+        source.app.buttons.0 = button;
         ime(&mut source, Ime::Preedit("old".into(), None));
         if empty {
             ime(&mut source, Ime::Preedit(String::new(), None));
@@ -1919,26 +1921,92 @@ fn bookmark_source_keeps_composition_until_retry() {
         assert_eq!(source.peer.recv(), ClientToServerMsg::Text("old".into()));
         drain_wakes(&mut source);
         source.assert_unswitched();
+        let enter = |source: &mut Source, repeat| {
+            dispatch(
+                source,
+                KeyCode::Enter,
+                Key::Named(NamedKey::Enter),
+                repeat,
+                ModifiersState::empty(),
+            );
+        };
+        enter(&mut source, false);
+        source.assert_received(BareKey::Enter);
         let mut next = Next::prepare_beside(&mut source, Move::SshToLocal, TEST, next.local);
         assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
         next.assert_confirmed(MEASURED);
         let mut remote = source.follow(next.peer);
-        assert_eq!(
-            remote.recv(),
-            ClientToServerMsg::HostTerminalFocusChanged { focused: false }
-        );
-        assert_eq!(source.app.parked[0].pending.id, id);
+        enter(&mut source, true);
         ime(&mut source, Ime::Preedit("new".into(), None));
         ime(&mut source, Ime::Commit("new".into()));
         assert_eq!(source.peer.recv(), ClientToServerMsg::Text("new".into()));
+        enter(&mut source, false);
+        source.assert_received(BareKey::Enter);
         source.assert_live();
-        bookmark_key(&mut source, "1");
-        assert_eq!(source.app.connection_id, id);
-        assert_eq!(
-            remote.recv(),
-            ClientToServerMsg::HostTerminalFocusChanged { focused: true }
-        );
+        if button {
+            assert!(source.app.parked.is_empty());
+            assert_eq!(remote.recv(), ClientToServerMsg::ClientExited);
+        } else {
+            assert_eq!(
+                remote.recv(),
+                ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+            );
+            assert_eq!(source.app.parked[0].pending.id, id);
+            bookmark_key(&mut source, "1");
+            assert_eq!(source.app.connection_id, id);
+            assert_eq!(
+                remote.recv(),
+                ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+            );
+        }
         writer.finish();
+        source.finish();
+    }
+}
+
+#[test]
+fn server_switch_checks_a_composing_bookmark_even_with_a_button_down() {
+    use winit::event::Ime;
+    for tab_position in [None, Some(yinz_types::internal_ids::TabNumber::new(1))] {
+        let mut source = Source::local();
+        bookmark_key(&mut source, "b");
+        let local = LocalSession::start(&source, "next");
+        for bookmarked in [true, false] {
+            source.peer.send(ServerToClientMsg::SwitchSession {
+                connect_to_session: SessionConnection {
+                    name: Some("next".into()),
+                    tab_position,
+                    ..Default::default()
+                },
+            });
+            source.pump("the switch", |app| app.pending_switch.is_some());
+            let (mut peer, _) = local.open(&mut source);
+            negotiate_local(&mut source, &mut peer);
+            source.app.buttons.0 = true;
+            ime(&mut source, Ime::Preedit("old".into(), None));
+            peer.send(destination_frame());
+            source.pump("the switch decision", |app| app.pending_switch.is_none());
+            if bookmarked {
+                assert_eq!(peer.recv(), ClientToServerMsg::ClientExited);
+                assert!(source
+                    .app
+                    .switch_notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("composing"));
+                ime(&mut source, Ime::Commit("old".into()));
+                assert_eq!(source.peer.recv(), ClientToServerMsg::Text("old".into()));
+                source.assert_unswitched();
+                bookmark_key(&mut source, "b");
+            } else {
+                assert_eq!(source.app.session_label(), "next");
+                assert_eq!(
+                    peer.recv(),
+                    ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+                );
+                assert_eq!(peer.recv(), ClientToServerMsg::RenderFrameAck { seq: 9 });
+            }
+        }
         source.finish();
     }
 }
@@ -2952,6 +3020,63 @@ fn signal_complete(source: &mut Source, woken: Receiver<()>, others: &[&Fixture]
     panic!("signal fallback did not run");
 }
 
+#[test]
+fn signal_during_early_recovery_exit_with_parked_tunnel() {
+    recovery_exit_with_parked_tunnel(false);
+}
+
+#[test]
+fn signal_during_queued_recovery_exit_with_parked_tunnel() {
+    recovery_exit_with_parked_tunnel(true);
+}
+
+fn recovery_exit_with_parked_tunnel(queued: bool) {
+    if stub_ssh() || yinz_test_support::reexec_test() {
+        return;
+    }
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    let (mut source, _old, forward, replacements) = two_tunnels(test);
+    let (_signals, woken) = watch_signal(&mut source.app);
+    let parked_eof = source.forward().unwrap().stall();
+    let (replacement, prepared) = Fixture::start(test, Mode::Tunnel);
+    replacements.push(Ok(prepared));
+    source.app.lose_connection("lost".into(), Instant::now());
+    let recovery = source.app.recovery.as_ref().unwrap();
+    let due = recovery.reconnecting.as_ref().unwrap().next_retry.unwrap();
+    source.app.recovery_tick(due, SystemTime::now());
+    let mut peer = RemotePeer::new(replacement.accept_peer());
+    peer.opened(&source.app.paints);
+    negotiate(&mut source.app, &source.wakes, &mut peer);
+    let replacement_eof = replacement.stall();
+    assert_eq!(source.app.parked.len(), 1);
+    if queued {
+        peer.send(destination_frame());
+    }
+    peer.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    wait_held(&source, "the replacement exit", |messages| {
+        messages.queued() == if queued { 2 } else { 1 }
+    });
+    if queued {
+        // Fail the first confirmation write with the exit already behind the frame.
+        let pending = source.app.pending_switch.as_ref().unwrap();
+        let sender = &pending.sender.as_ref().unwrap().0;
+        sender.lock().unwrap().shutdown().unwrap();
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            replacement_eof();
+            signal();
+            parked_eof();
+        });
+        source.pump("the recovery exit", |app| app.exit_requested);
+    });
+    assert!(source.app.error.is_none() && source.app.recovery.is_none());
+    signal_complete(&mut source, woken, &[&forward, &replacement]);
+}
+
 #[derive(PartialEq)]
 pub(super) enum BlockedSwitch {
     Idle,
@@ -3305,6 +3430,45 @@ pub(super) fn restart_overlap(case: Overlap) {
     assert_eq!(source.app.connection_id, id);
     assert!(source.app.restart_recovery.is_none());
     signal_complete(&mut source, woken, &[&forward]);
+}
+
+#[test]
+fn stalled_live_confirmation_returns_before_the_picker_times_out() {
+    for prepared in [true, false] {
+        let (mut source, _old) = parked_local();
+        let active = source.app.connection_id;
+        let retry = (!prepared).then(|| LocalSession::start(&source, "source"));
+        let pending = if prepared {
+            prepare_return(&mut source);
+            source.app.pending_switch.as_mut().unwrap()
+        } else {
+            &mut source.app.parked[0].pending
+        };
+        let id = pending.id;
+        let mut blocked = Blocked::new(pending);
+        // The peer stops reading entirely. The picker host gives up after three seconds.
+        let started = Instant::now();
+        let answer = switch_back(&mut source, prepared);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(blocked.socket.write_timeout().unwrap().is_some());
+        blocked.unblock();
+        assert_eq!(source.app.connection_id, active);
+        assert!(source.app.parked.is_empty());
+        assert!(blocked.tx.as_ref().unwrap().send(Ok(frame(10))).is_err());
+        deliver_wake(&mut source.app, id);
+        if let Some(session) = retry {
+            let (_peer, _) = session.open(&mut source);
+            assert_ne!(source.app.pending_switch.as_ref().unwrap().id, id);
+            source.escape();
+        } else {
+            let reason = answer.unwrap_err();
+            assert!(reason.contains("Try again"), "{reason}");
+            assert_eq!(status(&mut source, "back"), Err(reason));
+            cancel(&mut source, "back");
+        }
+        source.assert_unswitched();
+        source.finish();
+    }
 }
 
 #[test]

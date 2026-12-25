@@ -1367,8 +1367,7 @@ impl App {
     /// so its queued renames and terminal results take effect before deciding whether to retry,
     /// as does a result still on its way after a write on it failed with `error`.
     fn take_failed_switch(&mut self, error: Option<&anyhow::Error>) -> Option<PendingSwitch> {
-        let pending = self.pending_switch.take()?;
-        self.retire_updates(pending.id);
+        let pending = self.pending_switch.as_ref()?;
         if pending.attempt.is_some()
             && let Some(outcome) = error
                 .and_then(|error| {
@@ -1378,11 +1377,11 @@ impl App {
                 })
                 .or_else(|| queued_attachment_end(&pending.messages, &mut self.args.session_name))
         {
-            drop(pending);
             self.finish_recovery_end(outcome);
             return None;
         }
-        Some(pending)
+        self.retire_updates(pending.id);
+        self.pending_switch.take()
     }
 
     /// Handle an error opening, negotiating or confirming the staged attachment.
