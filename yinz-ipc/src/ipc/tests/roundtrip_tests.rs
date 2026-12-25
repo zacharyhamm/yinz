@@ -891,6 +891,7 @@ fn test_client_messages() {
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout { columns: None });
     test_client_roundtrip!(ClientToServerMsg::PredictiveEcho { active: true });
     test_client_roundtrip!(ClientToServerMsg::PredictiveEcho { active: false });
+    test_client_roundtrip!(ClientToServerMsg::PointerLeft);
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout {
         columns: Some(yinz_types::data::CutoutColumns {
             start: 0,

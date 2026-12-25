@@ -324,6 +324,7 @@ impl ScreenInstruction {
             | I::PaneTextSize(client, _)
             | I::TopRowCutout(client, _)
             | I::PredictiveEcho(client, _)
+            | I::PointerLeft(client)
             | I::TerminalBackgroundColor(client, _)
             | I::TerminalForegroundColor(client, _)
             | I::TerminalColorRegisters(client, _)

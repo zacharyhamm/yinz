@@ -232,6 +232,7 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
             ClientToServerMsg::PredictiveEcho { active } => {
                 client_to_server_msg::Message::PredictiveEcho(active)
             },
+            ClientToServerMsg::PointerLeft => client_to_server_msg::Message::PointerLeft(true),
             ClientToServerMsg::BackgroundColor { color } => {
                 client_to_server_msg::Message::BackgroundColor(BackgroundColorMsg { color })
             },
@@ -612,6 +613,9 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
             },
             Some(client_to_server_msg::Message::PredictiveEcho(active)) => {
                 Ok(ClientToServerMsg::PredictiveEcho { active })
+            },
+            Some(client_to_server_msg::Message::PointerLeft(_)) => {
+                Ok(ClientToServerMsg::PointerLeft)
             },
             Some(client_to_server_msg::Message::BackgroundColor(bg_color)) => {
                 Ok(ClientToServerMsg::BackgroundColor {

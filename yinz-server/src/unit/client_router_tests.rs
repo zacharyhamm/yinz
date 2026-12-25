@@ -1844,6 +1844,7 @@ fn compact_pane_text_size_is_routed_in_order_under_an_agreement() {
         for message in [
             ClientToServerMsg::PaneTextSize(PaneTextSize::Compact),
             ClientToServerMsg::PaneMouse(mouse),
+            ClientToServerMsg::PointerLeft,
             ClientToServerMsg::PaneTextSize(PaneTextSize::Reset),
             ClientToServerMsg::ClientExited,
         ] {
@@ -1851,10 +1852,17 @@ fn compact_pane_text_size_is_routed_in_order_under_an_agreement() {
         }
         wait_for_router_remove(&threads, id);
         router.join().unwrap().unwrap();
+        let mut pointer_left = 0;
         let routed: Vec<_> = threads
             .screen_receiver
             .try_iter()
             .filter_map(|(message, _)| match message {
+                // It does not depend on the panes' own grids.
+                ScreenInstruction::PointerLeft(client) => {
+                    assert_eq!(client, id);
+                    pointer_left += 1;
+                    None
+                },
                 ScreenInstruction::PaneTextSize(client, choice) => {
                     assert_eq!(client, id);
                     Some(Ok(choice))
@@ -1866,6 +1874,7 @@ fn compact_pane_text_size_is_routed_in_order_under_an_agreement() {
                 _ => None,
             })
             .collect();
+        assert_eq!(pointer_left, 1);
         if grids {
             let choice = |choice| Ok(choice);
             assert_eq!(

@@ -12,6 +12,8 @@ message ClientToServerMsg {
     PaneTextSizeMsg pane_text_size = 54;
     // Whether the native window draws typed text before the session shows it.
     bool predictive_echo = 55;
+    // The pointer is no longer over the native window.
+    bool pointer_left = 56;
     bool query_session_run = 51;
     TopRowCutoutMsg top_row_cutout = 49;
     string native_transition_json = 48;

@@ -162,6 +162,7 @@ impl ScreenInstruction {
             | Self::PaneTextSize(..)
             | Self::TopRowCutout(..)
             | Self::PredictiveEcho(..)
+            | Self::PointerLeft(..)
             | Self::TerminalBackgroundColor(..)
             | Self::TerminalForegroundColor(..)
             | Self::TerminalColorRegisters(..)

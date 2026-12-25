@@ -10,7 +10,12 @@ fn render_negotiation_intersects_versions_features_and_media() {
     assert_eq!(
         selected,
         Agreement {
-            features: LEGACY | SHIFTS | SCROLL | DISPLAY_CUTOUT | DISPLAY_CUTOUT_ROWS,
+            features: LEGACY
+                | SHIFTS
+                | SCROLL
+                | DISPLAY_CUTOUT
+                | DISPLAY_CUTOUT_ROWS
+                | POINTER_LEAVE,
             media: INLINE | CHUNKED,
             ..Agreement::default()
         }
@@ -32,6 +37,12 @@ fn render_negotiation_intersects_versions_features_and_media() {
         DISPLAY_CUTOUT
     );
     assert!(offer.accepts(&one_row, None));
+    // One that does not know that the pointer left is never told.
+    let no_leave = offer
+        .intersect(&[4], READABLE & !POINTER_LEAVE, None, true)
+        .unwrap();
+    assert_eq!(no_leave.features & POINTER_LEAVE, 0);
+    assert!(offer.accepts(&no_leave, None));
     // Tall tabs need pane grids, which say where the groups are.
     let tall = |features| {
         let mut offer = offer.clone();

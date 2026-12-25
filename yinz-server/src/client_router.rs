@@ -1430,6 +1430,15 @@ pub(crate) fn route_thread_main(
                             )
                             .with_context(err_context)?;
                         },
+                        ClientToServerMsg::PointerLeft => {
+                            send_to_screen_or_retry_queue!(
+                                senders,
+                                ScreenInstruction::PointerLeft(client_id),
+                                instruction,
+                                retry_queue
+                            )
+                            .with_context(err_context)?;
+                        },
                         ClientToServerMsg::PredictiveEcho { active } => {
                             send_to_screen_or_retry_queue!(
                                 senders,

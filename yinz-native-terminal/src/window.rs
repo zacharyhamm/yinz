@@ -5538,9 +5538,17 @@ impl App {
                 self.last_mouse = None;
                 self.set_focused(focused)?;
             },
-            // The session hears no pointer leave, so its state may change while it is outside.
-            WindowEvent::CursorEntered { .. } | WindowEvent::CursorLeft { .. } => {
+            // The session's state may change while the pointer is outside.
+            WindowEvent::CursorEntered { .. } => self.last_mouse = None,
+            WindowEvent::CursorLeft { .. } => {
                 self.last_mouse = None;
+                // Otherwise what the pointer was on stays hovered, like the tooltip in a tab bar.
+                if self
+                    .state
+                    .negotiated(yinz_types::render_negotiation::POINTER_LEAVE)
+                {
+                    self.send(ClientToServerMsg::PointerLeft)?;
+                }
             },
             WindowEvent::Ime(event) if pane_ready => {
                 // winit can send an empty preedit immediately before a commit in this batch.

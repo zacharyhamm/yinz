@@ -1370,6 +1370,33 @@ fn mouse_mode_wheel_focus_and_pointer_crossings_reset_motion() {
     }
 }
 
+// What the pointer was on would stay hovered, like the tooltip of the icon in the tab bar's corner.
+// A server from before the message closes the connection at one it does not know.
+#[test]
+fn a_pointer_that_leaves_the_window_ends_its_hover_if_the_session_can() {
+    use yinz_types::render_negotiation as caps;
+    let device_id = winit::event::DeviceId::dummy();
+    for agreed in [true, false] {
+        let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+        let mut offer = caps::Offer::reader(None);
+        if !agreed {
+            offer.features &= !caps::POINTER_LEAVE;
+        }
+        app.state.negotiate(offer.select(None).unwrap(), None);
+        point_at(&mut app, 0, 0);
+        assert_eq!(motion_cells(&sent_mouse(&mut app, &mut peer)), [at(0, 0)]);
+        app.event(WindowEvent::CursorLeft { device_id }, || panic!())
+            .unwrap();
+        if agreed {
+            assert_eq!(peer.receive(), ClientToServerMsg::PointerLeft);
+        }
+        // Nothing else follows, and coming back says nothing by itself.
+        app.event(WindowEvent::CursorEntered { device_id }, || panic!())
+            .unwrap();
+        assert!(sent_mouse(&mut app, &mut peer).is_empty());
+    }
+}
+
 // The server scrolls a drag selection one step per held-button motion beyond the pane and has
 // no timer of its own, so motion past the grid keeps reporting its clamped edge cell.
 #[test]

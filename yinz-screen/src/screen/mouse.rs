@@ -239,6 +239,15 @@ impl Screen {
                 .insert(button, m.epoch);
         }
     }
+    /// End the client's hover, because its pointer is over none of what it is shown. Gestures go on.
+    pub(super) fn pointer_left(&mut self, client_id: ClientId) {
+        if self
+            .get_active_tab_mut(client_id)
+            .is_ok_and(|tab| tab.mouse_leave(client_id))
+        {
+            self.render().non_fatal();
+        }
+    }
     pub fn handle_mouse_event(&mut self, event: MouseEvent, client_id: ClientId) {
         self.route_mouse(event, client_id, None)
     }
@@ -295,13 +304,7 @@ impl Screen {
         if outside && is_bare_motion {
             // Relative columns saturate at zero, which would turn the left gutter
             // into a hit on the leftmost pane. Leave without disturbing gestures.
-            if self
-                .get_active_tab_mut(client_id)
-                .map(|tab| tab.mouse_leave(client_id))
-                .unwrap_or(false)
-            {
-                self.render().non_fatal();
-            }
+            self.pointer_left(client_id);
             return;
         }
         // A client descended into a nested guest has handed that pane its keys; alt+mouse

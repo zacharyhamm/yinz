@@ -196,3 +196,45 @@ fn predictive_echo_reaches_background_plugins_of_its_client() {
     };
     assert_eq!((*client, mode.predictive_echo), (Some(SECOND), Some(true)));
 }
+
+/// The tooltip on the icon goes when the pointer leaves the window, for that client alone.
+#[test]
+fn hover_of_a_client_over_ssh_ends_when_its_pointer_leaves_the_window() {
+    use yinz_types::data::Mouse;
+    use yinz_types::mouse::MouseEvent;
+    let (mut screen, capture) = opened_by(Some(false));
+    attach(&mut screen, Some(true));
+    let tab = screen.get_active_tab(SECOND).unwrap();
+    let bar = tab.get_pane_with_id(PaneId::Plugin(BAR)).unwrap();
+    let on_bar = Position::new(bar.get_content_y() as i32, bar.get_content_x() as u16);
+    let mut effects = screen.get_active_tab(SECOND).unwrap().mouse_options();
+    effects.mouse_hover_effects.plugins = true;
+    screen
+        .get_active_tab_mut(SECOND)
+        .unwrap()
+        .update_mouse_hover_effects(effects.mouse_hover_effects);
+    let hovers = |capture: &ThemeCapture| -> Vec<_> {
+        let updates = capture.drain_plugin_updates().into_iter();
+        updates
+            .filter_map(|(plugin, client, event)| match event {
+                Event::Mouse(mouse) => {
+                    assert_eq!(plugin, Some(BAR));
+                    Some((client.unwrap(), mouse))
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    hovers(&capture);
+    for client in [FIRST, SECOND] {
+        screen.handle_mouse_event(MouseEvent::new_buttonless_motion(on_bar), client);
+    }
+    let on_it = Mouse::Hover(0, 0);
+    assert_eq!(hovers(&capture), [(FIRST, on_it), (SECOND, on_it)]);
+
+    screen.pointer_left(SECOND);
+    let gone = Mouse::Hover(0, usize::from(u16::MAX));
+    assert_eq!(hovers(&capture), [(SECOND, gone)]);
+    screen.pointer_left(SECOND);
+    assert_eq!(hovers(&capture), [], "it is told once");
+}

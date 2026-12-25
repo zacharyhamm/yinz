@@ -236,6 +236,9 @@ pub enum ClientToServerMsg {
     PredictiveEcho {
         active: bool,
     },
+    /// The pointer is no longer over this window, so nothing in it is hovered. Sent only to servers
+    /// that select `render_negotiation::POINTER_LEAVE`.
+    PointerLeft,
     BackgroundColor {
         color: String,
     },

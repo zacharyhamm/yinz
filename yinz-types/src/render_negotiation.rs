@@ -39,6 +39,9 @@ pub const TALL_TABS: u32 = 16384;
 /// With [`INPUT_ACKS`]: the server accepts `ClientToServerMsg::PredictiveEcho`, to tell plugins
 /// whether the window draws typed text early.
 pub const ECHO_REPORTS: u32 = 32768;
+/// The server accepts `ClientToServerMsg::PointerLeft` from a native window, to end the hover of a
+/// pointer that is no longer over it. It marks no frame content.
+pub const POINTER_LEAVE: u32 = 65536;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -47,8 +50,13 @@ pub const CHUNKED: u32 = 4;
 /// What a server selected before row shifts and scroll metadata were produced. The legacy
 /// boolean profile and older shipped readers reject scroll records, so they keep this set.
 const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
-const PRODUCED: u32 =
-    LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT | DISPLAY_CUTOUT_ROWS;
+const PRODUCED: u32 = LEGACY
+    | SHIFTS
+    | SCROLL
+    | PANE_ASSOCIATIONS
+    | DISPLAY_CUTOUT
+    | DISPLAY_CUTOUT_ROWS
+    | POINTER_LEAVE;
 const READABLE: u32 = PRODUCED
     | PANE_GRIDS
     | COMPACT_TAB_BAR

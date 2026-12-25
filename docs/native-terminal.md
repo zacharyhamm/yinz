@@ -2047,6 +2047,7 @@ images in its own medium.
 | Pane associations (64) | Requires v4 and geometry. Each association identifies a terminal and its supervisor by index in this frame’s geometry. Local graphical CLI windows offer this feature when opened without a duration limit or a recording. Missing or ambiguous associations leave the selection out of a capture. |
 | Input acknowledgements (8192) | Requires v4. Record 16 tells the window how many of its inputs the server has finished with. Only a remote window with [`predictive_echo`](#predictive-echo) on asks for it. |
 | Echo reports (32768) | Requires input acknowledgements. The window sends `PredictiveEcho` when it starts or stops drawing typed text early on a connection. The session takes it as off until then. The tab bar shows it in the tooltip of [the SSH mark](REMOTE_SESSIONS.md#the-ssh-mark). |
+| Pointer leave (65536) | The window sends `PointerLeft` when the pointer leaves it. The session then ends that client's hover, such as a tooltip in a tab bar or a highlighted link. Drags go on. Every native window offers it. |
 
 **Input acknowledgements.** A window that draws typed text early cannot tell from a frame that a
 program ignored a key: the screen may not have changed yet. With this feature, both sides count
