@@ -46,6 +46,14 @@ pub struct Effects {
     pub waiting: Vec<WaitingNotification>,
 }
 
+impl Effects {
+    /// Add the effects of a later change, all but its cleanup, which is applied by itself.
+    pub(crate) fn append(&mut self, later: Self) {
+        self.panes.extend(later.panes);
+        self.waiting.extend(later.waiting);
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Cleanup {
     owner: Owner,
@@ -296,12 +304,16 @@ impl State {
                 let previous = pane.clone();
                 let lookup = lookups.remove(&id).unwrap_or_default();
                 let mut command = None;
-                if !observed && pane.command.is_none() && pane.host == fallback.process.host {
+                if !observed && pane.host == fallback.process.host {
+                    // A report has only the launch command. What runs now replaces it.
                     command = lookup
                         .command
                         .filter(|argv| !argv.is_empty())
                         .map(|argv| argv.join(" "));
-                    pane.command = command.clone().or(fallback.process.terminal_command);
+                    pane.command = command
+                        .clone()
+                        .or_else(|| pane.command.take())
+                        .or(fallback.process.terminal_command);
                 }
                 let cwd = if pane.cwd.is_none() && pane.host == fallback.process.host {
                     lookup.cwd.or(fallback.process.cwd).map(normalized)
@@ -567,8 +579,16 @@ impl State {
                         && (old.status != AgentStatus::Running || launch_changed)
                 });
             let moved = old.is_some_and(|old| pane.host != old.host);
+            // The first report of a new remote pane has no host. Its process can report a command
+            // before the next one, which adds the host. A process on another host has a serial.
+            let first_host = moved
+                && old.is_some_and(|old| old.host.is_none())
+                && !previous_serials.contains_key(&id)
+                && !self.serials.contains_key(&id);
             if moved || confirmed {
                 self.checkouts.remove(&id);
+            }
+            if (moved && !first_host) || confirmed {
                 self.commands.remove(&id);
                 self.pending_release.remove(&id);
                 if !self.bootstrapped {
@@ -581,7 +601,7 @@ impl State {
                     effects
                         .panes
                         .push((TerminalId::new(id), PaneChange::Replaced));
-                } else if !moved {
+                } else if !moved || first_host {
                     pane.command = pane.command.take().or_else(|| old.command.clone());
                     pane.detected.clone_from(&old.detected);
                 }

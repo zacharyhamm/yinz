@@ -1839,6 +1839,18 @@ impl Live {
         clock: Option<Arc<AtomicU64>>,
         init: yinz_plugin_sdk::v1::Initialize,
     ) -> Self {
+        let mut live = Self::load_with_queued_events(config, host.clone(), clock, init);
+        live.end_queued_events(&host);
+        live
+    }
+    /// The host delivers events and messages that it queued during the load before the service's
+    /// own hello.
+    fn load_with_queued_events(
+        config: BTreeMap<String, String>,
+        host: Responder,
+        clock: Option<Arc<AtomicU64>>,
+        init: yinz_plugin_sdk::v1::Initialize,
+    ) -> Self {
         let mut plugin = Harness::start(
             clock
                 .map(agent_service::AgentService::with_clock)
@@ -1852,6 +1864,18 @@ impl Live {
         plugin.load(actor(), config, false).unwrap();
         plugin.verify().unwrap();
         Self { plugin, cursor: 0 }
+    }
+    fn end_queued_events(&mut self, host: &Responder) {
+        let ids = host(&PluginCommand::GetPluginIds)
+            .unwrap()
+            .unwrap()
+            .expect_json();
+        let id = serde_json::from_value(ids["plugin_id"].clone()).unwrap();
+        self.pipe(&deliver(
+            &service_api::hello(),
+            PipeSource::Plugin(id),
+            None,
+        ));
     }
     fn take_commands(&mut self) -> Vec<Value> {
         let commands = self.plugin.commands();
@@ -1998,6 +2022,160 @@ impl Pair {
     fn pipe(&mut self, m: PipeMessage) {
         assert_eq!(self.sdk.pipe(&m), self.wasm.pipe(&m));
         self.commands();
+    }
+}
+
+/// The host's answers show the agent, but the events that it queued during a slow load start
+/// before the agent's pane was open.
+#[test]
+fn a_slow_load_never_publishes_an_older_state_than_its_subscribers_have() {
+    for hello_is_lost in [false, true] {
+        let (data, responder) = host(Arc::new(AtomicU64::new(90_000)), session(true), false);
+        let mut service =
+            Live::load_with_queued_events(BTreeMap::new(), responder.clone(), None, parent());
+        service.take_commands();
+        let owner = agents::rows::Owner::new("parity-host-id".into(), "work".into());
+        data.apply(
+            "shared:yinz",
+            &[agents::rows::latch_mutation(&owner, 10, "custom")],
+        );
+
+        let open = session(true);
+        let pane = |command: &str, cwd: Option<&str>| {
+            let mut report = open.clone();
+            let pane = &mut report.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0];
+            pane.process.terminal_command = Some(command.into());
+            pane.process.cwd = cwd.map(Into::into);
+            report
+        };
+        let mut before = open.clone();
+        before.panes = PaneManifest::default();
+        let report = |service: &mut Live, session: SessionInfo| {
+            service.update(&Event::PaneUpdate(session.panes.clone()));
+            service.update(&Event::SessionUpdate(vec![session], vec![]));
+        };
+        let from_observer = |name: &str| message(name, PipeSource::Plugin(PluginId::new(9)), None);
+
+        service.pipe(&from_observer(wire::AGENT_COUNTS_SUBSCRIBE));
+        service.pipe(&from_observer(wire::AGENT_SUBSCRIBE));
+        report(&mut service, before);
+        report(&mut service, pane("sh", None));
+        report(&mut service, pane("sh", Some("/work/topic")));
+        service.update(&Event::CommandChanged(
+            PaneId::Terminal(TerminalId::new(10)),
+            vec!["claude".into()],
+            true,
+            vec![],
+        ));
+        let queued = service.take_commands();
+        for name in [wire::AGENT_COUNTS, wire::AGENT_SNAPSHOT] {
+            assert!(pipe_sends(queued.clone(), name).is_empty(), "{queued:?}");
+        }
+        assert_eq!(
+            agents::rows::latches_from_rows(&data.fetch(
+                &FetchRequest::entity(agents::rows::LATCH_ENTITY).in_namespace("shared:yinz")
+            ))
+            .get(&10)
+            .map(String::as_str),
+            Some("custom"),
+            "an older report without the pane is not evidence that it closed"
+        );
+
+        if hello_is_lost {
+            service.update(&Event::Timer(FractionalSeconds::new(5.)));
+        } else {
+            service.end_queued_events(&responder);
+        }
+        report(&mut service, pane("sh", Some("/work/topic")));
+        let published = service.take_commands();
+        let counts = pipe_sends(published.clone(), wire::AGENT_COUNTS);
+        assert!(!counts.is_empty());
+        for reply in counts {
+            let reply: Value = serde_json::from_str(&reply.message_payload.unwrap()).unwrap();
+            assert_eq!(reply["total"], 1, "{reply}");
+        }
+        let snapshots = pipe_sends(published, wire::AGENT_SNAPSHOT);
+        assert!(!snapshots.is_empty());
+        for reply in snapshots {
+            let reply: Value = serde_json::from_str(&reply.message_payload.unwrap()).unwrap();
+            let pane = &reply["panes"][0];
+            assert_eq!(pane["pane_id"], 10, "{reply}");
+            assert_eq!(pane["command"], "claude", "{reply}");
+            assert_eq!(pane["detected"], "claude", "{reply}");
+            assert_eq!(pane["cwd"], "/work/topic", "{reply}");
+        }
+    }
+}
+
+/// A report has only the launch command of a pane. The agent started in it before the service.
+#[test]
+fn a_report_queued_during_a_load_does_not_hide_a_running_agent() {
+    let mut session = session(true);
+    session.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0]
+        .process
+        .terminal_command = Some("sh".into());
+    let (_, responder) = host(Arc::new(AtomicU64::new(90_000)), session.clone(), false);
+    let mut service =
+        Live::load_with_queued_events(BTreeMap::new(), responder.clone(), None, parent());
+    service.update(&Event::PaneUpdate(session.panes));
+    service.end_queued_events(&responder);
+    service.pipe(&message(
+        wire::AGENT_COUNTS_SUBSCRIBE,
+        PipeSource::Plugin(PluginId::new(9)),
+        None,
+    ));
+    let counts = pipe_sends(service.take_commands(), wire::AGENT_COUNTS);
+    let reply: Value = serde_json::from_str(counts[0].message_payload.as_deref().unwrap()).unwrap();
+    assert_eq!(reply["total"], 1, "{reply}");
+}
+
+#[test]
+fn a_hook_queued_during_a_load_reaches_only_the_process_that_sent_it() {
+    for is_replaced in [false, true] {
+        let mut current = session(true);
+        let process = |session: &mut SessionInfo, serial, command: &str| {
+            let pane = &mut session.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0];
+            pane.process.process_serial = Some(serial);
+            pane.process.terminal_command = Some(command.into());
+        };
+        process(&mut current, 1, "claude");
+        let (_, base) = host(Arc::new(AtomicU64::new(90_000)), current.clone(), false);
+        let responder: Responder = Arc::new(move |command| {
+            if matches!(command, PluginCommand::GetPaneRunningCommand { .. }) && is_replaced {
+                return Some(json_reply(["sh"]));
+            }
+            base(command)
+        });
+        let mut service =
+            Live::load_with_queued_events(BTreeMap::new(), responder.clone(), None, parent());
+        if is_replaced {
+            service.update(&Event::PaneUpdate(current.panes.clone()));
+        }
+        service.update(&hook("UserPromptSubmit", json!({"prompt":"queued"})));
+        if is_replaced {
+            process(&mut current, 2, "sh");
+            service.update(&Event::PaneUpdate(current.panes));
+        }
+        service.end_queued_events(&responder);
+        service.pipe(&message(
+            wire::AGENT_SUBSCRIBE,
+            PipeSource::Plugin(PluginId::new(9)),
+            None,
+        ));
+        let snapshots = pipe_sends(service.take_commands(), wire::AGENT_SNAPSHOT);
+        let reply: Value =
+            serde_json::from_str(snapshots[0].message_payload.as_deref().unwrap()).unwrap();
+        assert_eq!(reply["hooks"].get("10").is_none(), is_replaced, "{reply}");
+        assert_eq!(
+            reply["panes"][0]["detected"].is_null(),
+            is_replaced,
+            "{reply}"
+        );
+        assert_eq!(
+            reply["runs"].as_array().unwrap().is_empty(),
+            is_replaced,
+            "{reply}"
+        );
     }
 }
 

@@ -54,7 +54,28 @@ impl AgentService {
         }
     }
 }
+/// Something this plugin received while it was starting, to handle when it has started.
+enum Received {
+    Event(Event),
+    Pipe(PipeMessage),
+}
+/// What the host answered while the plugin loaded, and what arrived since.
+///
+/// The host queues events while a plugin loads, so the answers are newer than the events that
+/// come first. Showing them at once would take the service back to those events: a pane that was
+/// already published would close and open again, and end its run. The queued events set the view
+/// first, unpublished, and the answers then add what the events do not contain.
+struct Startup {
+    session: SessionInfo,
+    lookups: BTreeMap<TerminalId, BootstrapLookup>,
+    effects: Effects,
+    held: Vec<Received>,
+    /// The service's own hello came back, so every event that was queued before it has too.
+    caught_up: bool,
+}
 struct Service {
+    id: PluginId,
+    startup: Option<Startup>,
     clock: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     state: State,
     runs: Runs,
@@ -111,6 +132,8 @@ impl Plugin for AgentService {
             return;
         };
         let mut s = Service {
+            id: ids.plugin_id,
+            startup: None,
             clock: self.clock.clone(),
             need_agents: true,
             need_projects: true,
@@ -131,7 +154,14 @@ impl Plugin for AgentService {
             defined: false,
             dirty: false,
         };
-        s.start(&db);
+        s.read_host(&db);
+        s.startup = s.bootstrap_answers(&db).map(|(session, lookups)| Startup {
+            session,
+            lookups,
+            effects: Effects::default(),
+            held: Vec::new(),
+            caught_up: false,
+        });
         arm(&db);
         send(&db, [PluginCommand::MessageToPlugin(service_api::hello())]);
         self.live = Some(s);
@@ -182,7 +212,8 @@ impl Service {
         self.steps(db, steps);
     }
 
-    fn start(&mut self, db: &Db) {
+    /// Read what the service needs from the host and could not read yet.
+    fn read_host(&mut self, db: &Db) {
         if self.need_env
             && let Some(TypedReply::StringMap(env)) = logged(
                 db,
@@ -216,30 +247,106 @@ impl Service {
                 self.watches.insert(name, handle.watch_id);
             }
         }
-        if !self.state.bootstrapped()
-            && !self.state.is_settling()
-            && let Ok(TypedReply::SessionList(list)) = db.command(PluginCommand::GetSessionList)
-            && let Some(session) = list
-                .live_sessions
-                .into_iter()
-                .find(|s| s.is_current_session && !s.tabs.is_empty())
-        {
-            let mut lookups = BTreeMap::new();
-            for p in session.panes.panes.values().flatten() {
-                if let PaneId::Terminal(id) = p.id {
-                    let command =
-                        match db.command(PluginCommand::GetPaneRunningCommand { pane_id: p.id }) {
-                            Ok(TypedReply::Strings(argv)) => Some(argv),
-                            _ => None,
-                        };
-                    let cwd = lookup_cwd(db, p.id);
-                    lookups.insert(id, BootstrapLookup { command, cwd });
-                }
+    }
+    /// The current session and what runs in its panes, once the host knows the session's tabs.
+    fn bootstrap_answers(
+        &self,
+        db: &Db,
+    ) -> Option<(SessionInfo, BTreeMap<TerminalId, BootstrapLookup>)> {
+        let Ok(TypedReply::SessionList(list)) = db.command(PluginCommand::GetSessionList) else {
+            return None;
+        };
+        let session = list
+            .live_sessions
+            .into_iter()
+            .find(|s| s.is_current_session && !s.tabs.is_empty())?;
+        let mut lookups = BTreeMap::new();
+        for p in session.panes.panes.values().flatten() {
+            if let PaneId::Terminal(id) = p.id {
+                let command =
+                    match db.command(PluginCommand::GetPaneRunningCommand { pane_id: p.id }) {
+                        Ok(TypedReply::Strings(argv)) => Some(argv),
+                        _ => None,
+                    };
+                let cwd = lookup_cwd(db, p.id);
+                lookups.insert(id, BootstrapLookup { command, cwd });
             }
-            let (effects, r) = self.state.bootstrap(Some(session), lookups, db);
-            self.dirty = logged(db, r).is_none();
-            self.apply(db, effects);
         }
+        Some((session, lookups))
+    }
+    fn bootstrap(
+        &mut self,
+        db: &Db,
+        session: SessionInfo,
+        lookups: BTreeMap<TerminalId, BootstrapLookup>,
+    ) -> Effects {
+        if self.state.bootstrapped() || self.state.is_settling() {
+            return Effects::default();
+        }
+        let (effects, r) = self.state.bootstrap(Some(session), lookups, db);
+        self.dirty = logged(db, r).is_none();
+        effects
+    }
+    /// Show the view for the first time, then handle what waited for it.
+    fn finish_startup(&mut self, db: &Db) {
+        let Some(startup) = self.startup.take() else {
+            return;
+        };
+        let mut effects = startup.effects;
+        effects.append(self.bootstrap(db, startup.session, startup.lookups));
+        self.apply(db, effects);
+        self.publish(db, false, None);
+        for received in startup.held {
+            match received {
+                Received::Event(event) => self.update(event, db),
+                Received::Pipe(message) => self.pipe(message, db),
+            }
+        }
+    }
+    /// Take in what arrives before the queued events have ended. Returns it once they have.
+    fn receive(&mut self, received: Received, db: &Db) -> Option<Received> {
+        let Some(startup) = &mut self.startup else {
+            return Some(received);
+        };
+        match received {
+            Received::Pipe(message)
+                if service_api::is_hello(&message)
+                    && matches!(message.source, PipeSource::Plugin(id) if id == self.id) =>
+            {
+                startup.caught_up = true;
+            },
+            // The first timer was set before the hello was sent and fires much later. It ends the
+            // startup if the hello was lost.
+            Received::Event(Event::Timer(_)) => {
+                self.finish_startup(db);
+                return Some(received);
+            },
+            // Nothing can judge a hook before the first view. All of them wait, to keep their order.
+            Received::Event(event)
+                if is_observation(&event) && !matches!(event, Event::AgentEvent(_)) =>
+            {
+                if let Some(mut effects) = self.observe(event, db) {
+                    logged(
+                        db,
+                        self.state
+                            .apply_cleanup(std::mem::take(&mut effects.cleanup), db),
+                    );
+                    if let Some(startup) = &mut self.startup {
+                        // A waiting hook of a process that was replaced is not the new one's.
+                        startup.held.retain(|held| {
+                            !matches!(held, Received::Event(Event::AgentEvent(hook))
+                                if effects.panes.contains(&(hook.pane_id, PaneChange::Replaced)))
+                        });
+                        startup.effects.append(effects);
+                    }
+                }
+            },
+            received => startup.held.push(received),
+        }
+        if self.startup.as_ref().is_some_and(|s| s.caught_up) && !self.state.is_settling() {
+            self.finish_startup(db);
+        }
+        None
     }
     fn apply(&mut self, db: &Db, mut e: Effects) {
         for (id, change) in &e.panes {
@@ -390,22 +497,19 @@ impl Service {
             send(db, messages.into_iter().map(PluginCommand::MessageToPlugin));
         }
     }
-    fn update(&mut self, event: Event, db: &Db) {
-        let refresh_remote = matches!(event, Event::CwdChanged(..));
-        let mut force = false;
-        let e = match event {
+    /// Apply an event about this session's panes to the state. `None` if there is nothing to
+    /// publish yet.
+    fn observe(&mut self, event: Event, db: &Db) -> Option<Effects> {
+        Some(match event {
             Event::PaneUpdate(p) => {
                 self.state.stage_panes(p);
-                return;
+                return None;
             },
             Event::TabUpdate(t) => self.state.settle_tabs(&t),
             Event::SessionUpdate(list, _) => {
-                let Some(s) = list
+                let s = list
                     .into_iter()
-                    .find(|s| s.is_current_session && !s.tabs.is_empty())
-                else {
-                    return;
-                };
+                    .find(|s| s.is_current_session && !s.tabs.is_empty())?;
                 if self.state.owner().is_known() && s.name != self.state.owner().yinz_session_name {
                     self.probes.invalidate();
                     self.requests.clear();
@@ -414,22 +518,6 @@ impl Service {
                 let (e, r) = self.state.session_update(Some(s), None, db);
                 self.dirty |= logged(db, r).is_none();
                 e
-            },
-            Event::AgentProvidersChanged(v) => {
-                self.need_agents = false;
-                self.state.replace_providers(v);
-                Effects::default()
-            },
-            Event::ProjectProvidersChanged(v) => {
-                self.project_providers(db, v);
-                Effects::default()
-            },
-            Event::PluginDataChanged { watch_id, .. }
-                if self.watches.values().any(|id| *id == watch_id) =>
-            {
-                self.dirty = logged(db, self.state.refresh_metadata(db)).is_none();
-                force = true;
-                Effects::default()
             },
             Event::CommandChanged(PaneId::Terminal(pane), argv, is_foreground, _) => {
                 self.state.observe_event(Observation::Command {
@@ -447,13 +535,43 @@ impl Service {
             Event::AgentEvent(event) => {
                 let at = self.now();
                 if wire::AgentHook::from_json(&event.raw).is_err() {
-                    return;
+                    return None;
                 }
                 let e = self.state.observe_event(Observation::Hook(event.clone()));
                 let (cmd, r) = self.runs.record(&self.state, &event, at, db);
                 send(db, cmd);
                 logged(db, r);
                 e
+            },
+            _ => return None,
+        })
+    }
+    fn update(&mut self, event: Event, db: &Db) {
+        let Some(Received::Event(event)) = self.receive(Received::Event(event), db) else {
+            return;
+        };
+        let refresh_remote = matches!(event, Event::CwdChanged(..));
+        let mut force = false;
+        let e = match event {
+            event if is_observation(&event) => match self.observe(event, db) {
+                Some(e) => e,
+                None => return,
+            },
+            Event::AgentProvidersChanged(v) => {
+                self.need_agents = false;
+                self.state.replace_providers(v);
+                Effects::default()
+            },
+            Event::ProjectProvidersChanged(v) => {
+                self.project_providers(db, v);
+                Effects::default()
+            },
+            Event::PluginDataChanged { watch_id, .. }
+                if self.watches.values().any(|id| *id == watch_id) =>
+            {
+                self.dirty = logged(db, self.state.refresh_metadata(db)).is_none();
+                force = true;
+                Effects::default()
             },
             Event::RunCommandResult(code, out, _, ctx) => {
                 self.probes.finish_git(&self.state, code, out, &ctx);
@@ -490,7 +608,14 @@ impl Service {
         self.publish(db, force, None);
     }
     fn tick(&mut self, db: &Db, elapsed: ElapsedMillis) {
-        self.start(db);
+        self.read_host(db);
+        if !self.state.bootstrapped()
+            && !self.state.is_settling()
+            && let Some((session, lookups)) = self.bootstrap_answers(db)
+        {
+            let effects = self.bootstrap(db, session, lookups);
+            self.apply(db, effects);
+        }
         if self.dirty {
             self.dirty = logged(db, self.state.refresh_metadata(db)).is_none();
         }
@@ -622,6 +747,9 @@ impl Service {
         }
     }
     fn pipe(&mut self, m: PipeMessage, db: &Db) {
+        let Some(Received::Pipe(m)) = self.receive(Received::Pipe(m), db) else {
+            return;
+        };
         let payload = m.payload.as_deref().unwrap_or_default();
         match m.name.as_str() {
             "agent_action" => {
@@ -704,6 +832,18 @@ impl Service {
         }
         self.publish(db, false, None);
     }
+}
+/// Whether [`Service::observe`] handles this event.
+fn is_observation(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::PaneUpdate(_)
+            | Event::TabUpdate(_)
+            | Event::SessionUpdate(..)
+            | Event::CommandChanged(..)
+            | Event::CwdChanged(..)
+            | Event::AgentEvent(_)
+    )
 }
 fn lookup_cwd(db: &Db, pane_id: PaneId) -> Option<String> {
     match db.command(PluginCommand::GetPaneCwd { pane_id }) {

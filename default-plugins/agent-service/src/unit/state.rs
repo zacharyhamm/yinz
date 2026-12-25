@@ -1480,6 +1480,37 @@ fn process_serial_distinguishes_reruns_from_a_host_correction() {
     }
 }
 
+/// The pty reports a command directly, and a pane's host through the screen, which can be slower.
+#[test]
+fn the_first_host_of_a_pane_keeps_a_command_that_was_reported_before_it() {
+    let mut s = state();
+    subscribe(&mut s);
+    let mut p = pane(TERM, "shell", Some("sh"));
+    settle(&mut s, vec![p.clone()]);
+    s.observe_event(Observation::Command {
+        pane: TERM,
+        argv: vec!["claude".into()],
+        is_foreground: true,
+    });
+    assert_eq!(payload(&publish(&mut s), AGENT_COUNTS)["total"], 1);
+
+    p.process.host = Some("remote".into());
+    settle(&mut s, vec![p.clone()]);
+    let messages = publish(&mut s);
+    assert!(messages
+        .iter()
+        .all(|message| message.message_name != AGENT_COUNTS));
+    let snapshot = payload(&messages, AGENT_SNAPSHOT);
+    let row = &snapshot["panes"][0];
+    assert_eq!(row["host"], "remote");
+    assert_eq!(row["command"], "claude");
+    assert_eq!(row["detected"], "claude");
+
+    p.process.host = Some("other".into());
+    settle(&mut s, vec![p]);
+    assert_eq!(payload(&publish(&mut s), AGENT_COUNTS)["total"], 0);
+}
+
 #[test]
 fn failed_cleanup_retries_on_identical_report_and_spares_reused_ids() {
     for reuse in [false, true] {
