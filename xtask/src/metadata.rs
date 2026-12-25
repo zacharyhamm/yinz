@@ -446,7 +446,11 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-terminal",
         ],
     ),
-    ("project-data", &["yinz-tile", "yinz-storage"]),
+    // Storage and test-support only through its own `test-support` feature.
+    (
+        "project-data",
+        &["yinz-tile", "yinz-storage", "yinz-test-support"],
+    ),
     (
         "project-store",
         &["agent-proto", "project-data", "yinz-plugin-sdk"],

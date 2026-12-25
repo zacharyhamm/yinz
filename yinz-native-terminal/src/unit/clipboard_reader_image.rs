@@ -186,6 +186,9 @@ fn clipboard_reader_stub_run() {
     run(stub_args()).unwrap();
 }
 
+/// Longer than any test may run, so load cannot end it. Tests of an expiry set their own.
+const REQUEST_BUDGET: Duration = Duration::from_secs(300);
+
 fn request(mode: Mode) -> ReaderRequest {
     ReaderRequest {
         version: PROTOCOL,
@@ -194,7 +197,7 @@ fn request(mode: Mode) -> ReaderRequest {
         desktop: Desktop::X11(b":4".to_vec()),
         seat: None,
         image: Some(ImageId { dev: 1, ino: 2 }),
-        budget_ms: 100,
+        budget_ms: REQUEST_BUDGET.as_millis() as u64,
     }
 }
 
@@ -420,7 +423,8 @@ fn serve_once(
     request: Option<&ReaderRequest>,
 ) -> (Vec<u8>, Vec<Instant>) {
     let (mut parent, mut child) = UnixStream::pair().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // The reader has to replace this with the request's shorter budget.
+    let deadline = Instant::now() + 2 * REQUEST_BUDGET;
     if let Some(request) = request {
         send(&mut parent, request, deadline).unwrap();
     }
@@ -429,6 +433,8 @@ fn serve_once(
         rearmed.push(until)
     })
     .unwrap();
+    // A missing reply ends the read at once.
+    drop(child);
     (read_frame(&mut parent, deadline).unwrap(), rearmed)
 }
 
@@ -475,8 +481,9 @@ fn native_capture_reader_serves_legacy_and_correlated_requests() {
     assert_eq!(reply["nonce"], matched.nonce.to_string());
     assert_eq!(reply["version"], PROTOCOL);
     // The reader adopts the request's budget.
-    assert!(rearmed.len() == 1 && rearmed[0] <= Instant::now() + Duration::from_millis(100));
-    assert!(rearmed[0] >= started);
+    assert_eq!(rearmed.len(), 1);
+    assert!(rearmed[0] >= started + REQUEST_BUDGET);
+    assert!(rearmed[0] <= Instant::now() + REQUEST_BUDGET);
 
     let refused = |request: ReaderRequest, expected: Rejection| {
         let (frame, _) = serve_once(correlated, &Scripted, Some(&request));

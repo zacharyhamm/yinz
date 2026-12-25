@@ -4381,6 +4381,7 @@ dependencies = [
  "tempfile",
  "url",
  "yinz-storage",
+ "yinz-test-support",
  "yinz-tile",
 ]
 

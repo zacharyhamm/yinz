@@ -731,7 +731,13 @@ fn underline_metrics_reconfigure_reaches_session_lookup_with_a_fifo_main() {
     }
 }
 
-struct Session(tempfile::TempDir, String, Option<AttachedClient>);
+/// A background session: its directory, its second pane, an attached client, and its server's cache.
+struct Session(
+    tempfile::TempDir,
+    String,
+    Option<AttachedClient>,
+    tempfile::TempDir,
+);
 const ATTACH_OUTPUT_LIMIT: usize = 32 * 1024;
 
 fn capture_tail(mut reader: impl Read, output: &Watched<Vec<u8>>) {
@@ -847,7 +853,10 @@ impl Session {
         Self::start_with_command(|dir, _| setup(dir), attach)
     }
     fn start_with_command(setup: impl FnOnce(&Path, &mut Command), attach: bool) -> Self {
-        let mut session = Self(tempfile::tempdir().unwrap(), String::new(), None);
+        // The server saves its session in the cache about once a second, with several syncs each
+        // time, and once more before it exits. On a busy disk those took most of a test's time.
+        let cache = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let mut session = Self(tempfile::tempdir().unwrap(), String::new(), None, cache);
         let dir = session.0.path();
         yinz_runtime::builtin_generation::install(&dir.join("yinz")).unwrap();
         assert!(Command::new("git")
@@ -863,7 +872,8 @@ impl Session {
         // SDK builtins run from the server's own verified image.
         start
             .env_remove("YINZ_TEST_WORKER_BINARY")
-            .env_remove("YINZ_TEST_WORKER_GENERATION");
+            .env_remove("YINZ_TEST_WORKER_GENERATION")
+            .env("YINZ_TEST_CACHE_DIR", session.3.path());
         setup(dir, &mut start);
         let out = start
             .args([
@@ -884,6 +894,7 @@ impl Session {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        session.wait_for_layout();
         let pane = session.run(
             &[
                 "action",
@@ -947,6 +958,24 @@ impl Session {
             }
         }
         session
+    }
+    /// Creation returns once the session exists, which can be before its layout has a pane. A pane
+    /// opened then takes the layout's ID, and the layout's pane shares its place instead of getting
+    /// its own, so later panes are arranged differently.
+    fn wait_for_layout(&self) {
+        let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+        loop {
+            let panes = success(self.run(&["action", "list-panes", "--json"], None));
+            if panes
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|pane| pane["is_plugin"] == false)
+            {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{panes}");
+        }
     }
     fn wait_for_agent_service(&self) {
         // Pane output can precede delivery of the initial session and pane snapshots.
@@ -4802,95 +4831,111 @@ fn shared_test_attachments_and_departures() {
 }
 
 #[test]
-fn shared_test_private_reload_with_manifest_and_stale_install() {
-    for stale in [false, true] {
-        for remove_owner in [false, true] {
-            let session = shared_test_session(stale, true);
-            let (owner, mut first) = shared_test_client(session.0.path());
-            let a = shared_test_clients(&session, 1)[0];
-            session.load_plugin("companion");
-            let companion = session.plugin_pane("companion");
-            session.rendered(&companion, "RECIPIENT PANE ONE");
-            let url = "yinz:shared-test";
-            session.load_plugin(url);
-            let pane = session.plugin_pane(url);
-            shared_test_frame(&owner, &["RECIPIENT PANE ONE", "your presses: 0 total: 0"]);
-            assert_ne!(pane, companion);
-            first.write_all(b"x").unwrap();
-            shared_test_frame(
-                &owner,
-                &[&format!("your presses: 1 total: 1 last presser: {a}")],
-            );
-            let panes = success(session.run(&["action", "list-panes", "--json"], None));
-            assert!(
-                panes
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|p| p["plugin_url"] == url && p["title"] == "shared-test"),
-                "{panes}"
-            );
-            let (peer, mut second) = shared_test_client(session.0.path());
-            let b = shared_test_clients(&session, 2)[1];
-            assert_ne!(a, b);
-            shared_test_frame(
-                &peer,
-                &[&format!("you are client {b}"), "your presses: 0 total: 0"],
-            );
-            second.write_all(b"xx").unwrap();
-            shared_test_frame(
-                &peer,
-                &[&format!("your presses: 2 total: 2 last presser: {b}")],
-            );
-            let (survivor, mut input, id, presses) = if remove_owner {
-                drop(owner);
-                (peer, second, b, 3)
-            } else {
-                drop(peer);
-                (owner, first, a, 2)
-            };
-            assert_eq!(shared_test_clients(&session, 1), [id]);
-            input.write_all(b"x").unwrap();
-            shared_test_frame(
-                &survivor,
-                &[
-                    "RECIPIENT PANE ONE",
-                    &format!("your presses: {presses} total: {presses} last presser: {id}"),
-                ],
-            );
-            std::fs::write(
-                session.0.path().join("companion/plugin.kdl"),
-                companion_manifest("TWO"),
-            )
-            .unwrap();
-            session.reload_plugin(url, &pane, "your presses: 0");
-            assert_eq!(session.plugin_pane("companion"), companion);
-            shared_test_frame(
-                &survivor,
-                &[
-                    "RECIPIENT PANE ONE",
-                    "your presses: 0 total: 0 last presser: -",
-                ],
-            );
-            input.write_all(b"x").unwrap();
-            let count = format!("your presses: 1 total: 1 last presser: {id}");
-            shared_test_frame(&survivor, &["RECIPIENT PANE ONE", &count]);
-            session.reload_plugin("companion", &companion, "RECIPIENT PANE TWO");
-            assert_eq!(session.plugin_pane(url), pane);
-            shared_test_frame(&survivor, &["RECIPIENT PANE TWO", &count]);
-            let old = session
-                .0
-                .path()
-                .join("yinz/plugins/builtins/shared-test.scm");
-            if stale {
-                assert_eq!(
-                    std::fs::read_to_string(old).unwrap(),
-                    "(error \"obsolete entrypoint\")"
-                );
-            } else {
-                assert!(!old.exists());
-            }
-        }
+fn shared_test_private_reload_after_the_second_client_leaves() {
+    shared_test_private_reload(false, false);
+}
+
+#[test]
+fn shared_test_private_reload_after_the_first_client_leaves() {
+    shared_test_private_reload(false, true);
+}
+
+#[test]
+fn shared_test_private_reload_with_stale_install_after_the_second_client_leaves() {
+    shared_test_private_reload(true, false);
+}
+
+#[test]
+fn shared_test_private_reload_with_stale_install_after_the_first_client_leaves() {
+    shared_test_private_reload(true, true);
+}
+
+/// Each case starts a session and about 40 CLI processes, so each is a test with its own time limit.
+fn shared_test_private_reload(stale: bool, remove_owner: bool) {
+    let session = shared_test_session(stale, true);
+    let (owner, mut first) = shared_test_client(session.0.path());
+    let a = shared_test_clients(&session, 1)[0];
+    session.load_plugin("companion");
+    let companion = session.plugin_pane("companion");
+    session.rendered(&companion, "RECIPIENT PANE ONE");
+    let url = "yinz:shared-test";
+    session.load_plugin(url);
+    let pane = session.plugin_pane(url);
+    shared_test_frame(&owner, &["RECIPIENT PANE ONE", "your presses: 0 total: 0"]);
+    assert_ne!(pane, companion);
+    first.write_all(b"x").unwrap();
+    shared_test_frame(
+        &owner,
+        &[&format!("your presses: 1 total: 1 last presser: {a}")],
+    );
+    let panes = success(session.run(&["action", "list-panes", "--json"], None));
+    assert!(
+        panes
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["plugin_url"] == url && p["title"] == "shared-test"),
+        "{panes}"
+    );
+    let (peer, mut second) = shared_test_client(session.0.path());
+    let b = shared_test_clients(&session, 2)[1];
+    assert_ne!(a, b);
+    shared_test_frame(
+        &peer,
+        &[&format!("you are client {b}"), "your presses: 0 total: 0"],
+    );
+    second.write_all(b"xx").unwrap();
+    shared_test_frame(
+        &peer,
+        &[&format!("your presses: 2 total: 2 last presser: {b}")],
+    );
+    let (survivor, mut input, id, presses) = if remove_owner {
+        drop(owner);
+        (peer, second, b, 3)
+    } else {
+        drop(peer);
+        (owner, first, a, 2)
+    };
+    assert_eq!(shared_test_clients(&session, 1), [id]);
+    input.write_all(b"x").unwrap();
+    shared_test_frame(
+        &survivor,
+        &[
+            "RECIPIENT PANE ONE",
+            &format!("your presses: {presses} total: {presses} last presser: {id}"),
+        ],
+    );
+    std::fs::write(
+        session.0.path().join("companion/plugin.kdl"),
+        companion_manifest("TWO"),
+    )
+    .unwrap();
+    session.reload_plugin(url, &pane, "your presses: 0");
+    assert_eq!(session.plugin_pane("companion"), companion);
+    shared_test_frame(
+        &survivor,
+        &[
+            "RECIPIENT PANE ONE",
+            "your presses: 0 total: 0 last presser: -",
+        ],
+    );
+    input.write_all(b"x").unwrap();
+    let count = format!("your presses: 1 total: 1 last presser: {id}");
+    shared_test_frame(&survivor, &["RECIPIENT PANE ONE", &count]);
+    session.reload_plugin("companion", &companion, "RECIPIENT PANE TWO");
+    assert_eq!(session.plugin_pane(url), pane);
+    shared_test_frame(&survivor, &["RECIPIENT PANE TWO", &count]);
+    let old = session
+        .0
+        .path()
+        .join("yinz/plugins/builtins/shared-test.scm");
+    if stale {
+        assert_eq!(
+            std::fs::read_to_string(old).unwrap(),
+            "(error \"obsolete entrypoint\")"
+        );
+    } else {
+        assert!(!old.exists());
     }
 }
 

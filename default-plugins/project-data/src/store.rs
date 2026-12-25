@@ -489,7 +489,10 @@ mod local {
         }
 
         fn new(namespace: &str, owner: &str) -> Self {
-            let dir = tempfile::tempdir().expect("a temporary directory for the store");
+            // Opening a connection, and closing the last one, syncs the file. A test that commits
+            // as several servers makes a hundred or more syncs in sequence.
+            let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent())
+                .expect("a temporary directory for the store");
             Local {
                 store: PluginDataStore::new(dir.path()),
                 namespace: namespace.to_owned(),

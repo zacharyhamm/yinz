@@ -9,7 +9,7 @@ description = "The agent plugins' store engine seam, entity schemas, project reg
 workspace = true
 
 [features]
-test-support = ["dep:yinz-storage", "dep:tempfile"]
+test-support = ["dep:yinz-storage", "dep:yinz-test-support", "dep:tempfile"]
 
 # The plugin host links this crate for the project registry, and builtin Rust plugins for the
 # project models and agent pane classification. Keep the rest of agent-proto out: agent
@@ -22,8 +22,10 @@ url = { workspace = true }
 
 # Only native model tests need the SQLite backend.
 yinz-storage = { workspace = true, optional = true }
+yinz-test-support = { path = "../../yinz-test-support", optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 yinz-storage = { workspace = true }
+yinz-test-support = { path = "../../yinz-test-support" }
 tempfile = { workspace = true }

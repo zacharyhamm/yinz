@@ -3106,6 +3106,8 @@ static LAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The end of `SIGNAL_GRACE`, which has to find the cleanup complete. A stalled tunnel alone takes
 /// 1.5 s of those 2 s, so load can use up the rest. The cleanup therefore also gets the time that
 /// load took from [`LAG`]'s thread meanwhile, which is a few milliseconds on an idle machine.
+/// That thread never waits for a disk, so what the cleanup unlinks or syncs has to be in
+/// `yinz_test_support::synced_fixture_parent`.
 fn terminate(status: i32) -> ! {
     let lag = Duration::from_micros(LAG.load(Order::Acquire));
     let end = Instant::now() + lag;
