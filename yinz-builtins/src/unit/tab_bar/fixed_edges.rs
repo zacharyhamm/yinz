@@ -68,13 +68,26 @@ fn many_tabs(count: usize, active: usize, variant: usize, groups: bool) -> Vec<T
 
 /// Checks bars of this many columns beside a gap, which is empty for tall tabs without a notch.
 fn check_edges(columns: usize, gap: Range<usize>) {
+    let heights = [(1, false), (2, false), (3, false), (1, true), (2, true)];
+    check_edges_of("yinz", &heights, columns, gap, |_| {});
+}
+
+/// The same for a session with this name, in bars of these heights, over SSH or not. `names` checks the
+/// text of each bar's rows beside the gap.
+fn check_edges_of(
+    session: &str,
+    heights: &[(usize, bool)],
+    columns: usize,
+    gap: Range<usize>,
+    names: impl Fn(&[String]),
+) {
     let mut keybinds = swap_keybinds();
     // Another mode has wider keys, and Locked has none.
     let mut tmux = keybinds[0].1.clone();
     let space = "Space".parse::<KeyWithModifier>().unwrap();
     tmux.push((space, vec![Action::NextSwapLayout]));
     keybinds.push((InputMode::Tmux, tmux));
-    for (height, over_ssh) in [(1, false), (2, false), (3, false), (1, true), (2, true)] {
+    for &(height, over_ssh) in heights {
         // Tabs start at the same columns with groups above them, if the cutout crosses both.
         let mut expected = None;
         for groups in [false, true] {
@@ -83,7 +96,7 @@ fn check_edges(columns: usize, gap: Range<usize>) {
             for count in [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 40] {
                 for variant in 0..4 {
                     let mut info = tall_cutout(gap.start, gap.end, height);
-                    info.session_name = Some(SessionName::from("yinz"));
+                    info.session_name = Some(SessionName::from(session));
                     info.keybinds = keybinds.clone();
                     info.base_mode = Some(InputMode::Normal);
                     info.over_ssh = Some(over_ssh);
@@ -106,6 +119,7 @@ fn check_edges(columns: usize, gap: Range<usize>) {
                                      groups {groups}, {active} of {count}, variant {variant}, \
                                      hint {hint}: {text:#?}"
                             );
+                            names(&text[..height]);
                             for row in &rows[..height] {
                                 assert!(row.len() < columns, "{case}");
                                 let hidden = row[gap.clone()].iter();
@@ -163,4 +177,14 @@ fn cutout_edges_never_depend_on_the_tabs_beside_a_notch_in_a_wide_window() {
 #[test]
 fn tall_tab_edges_never_depend_on_the_tabs() {
     check_edges(110, 0..0);
+}
+
+/// The mark has room only in the columns of the session name here, and shortens it.
+#[test]
+fn cutout_edges_never_depend_on_the_tabs_beside_a_shortened_session_name() {
+    let heights = [(2, true), (3, true)];
+    check_edges_of("gardens", &heights, 100, 30..47, |rows| {
+        let shortened = rows.iter().any(|row| row.contains("SSH (ga…)"));
+        assert!(shortened, "{rows:#?}");
+    });
 }

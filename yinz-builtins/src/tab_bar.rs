@@ -1167,8 +1167,9 @@ impl TabBar {
     ///
     /// Each side keeps room for a tab and an overflow marker, and the right one for the button too. If
     /// it is short, the right end shrinks to its least columns, which have no room for keys beside the
-    /// swap layout, and then goes. On the left the session name goes first. Then the
-    /// host name is shortened, and the SSH mark goes last.
+    /// swap layout, and then goes. On the left the session name goes first. Over several rows the SSH
+    /// mark takes its columns if it only fits there. In one row it fits after the host name wherever the
+    /// session name does. Then the host name is shortened, and the mark goes last.
     fn fixed_ends(
         &self,
         gap: CutoutColumns,

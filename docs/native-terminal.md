@@ -339,10 +339,11 @@ the left side is too narrow for it.
 Each side keeps room for a tab and an overflow arrow, and the right side for the
 new-tab button too. If the window is too narrow for that, the indicators on the right
 shrink to 15 columns, which leaves out keys beside the swap layout's name, and then
-give way. On the left the session name goes first. The `SSH` mark takes
-its place if only that has room for it. A session name of seven columns or more is then
-shortened beside the mark, and a shorter one is left out. Then the host name is shortened,
-and the mark goes last. The number of tabs never changes any of
+give way. On the left the session name goes first. In a band of several rows, the `SSH`
+mark takes its place if there is no room for the mark after the host name. A session name
+of seven columns or more is then shortened beside the mark, and a shorter one is left out.
+Then the host name is shortened, and the mark goes last. The number of tabs, a hint or the
+scroll position never changes any of
 this: tabs that do not fit are behind the arrows. In a window too narrow even without
 the names, the bar uses a layout for narrow screens, where the buttons depend
 on the selected tab.

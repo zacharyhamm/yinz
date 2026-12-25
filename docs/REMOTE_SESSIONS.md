@@ -516,9 +516,11 @@ So over SSH a bar with a session name in parentheses has the mark, with two exce
   it.
 
 Beside a [camera notch](native-terminal.md) and in tall tabs, the names have fixed columns, whatever
-the tabs. The mark can then move tabs behind an overflow arrow. It takes the place of the session name
-only where it does not fit after the host name. If neither has room, the host name is shortened and
-keeps the mark.
+the tabs, the input mode, a hint or the scroll position. The mark can move tabs behind an overflow
+arrow there, and they stay behind it when a hint or the scroll position comes or goes. In a bar of
+several rows, the mark takes the place of the session name, which is shortened or left out as above,
+where it does not fit after the host name. In one row the session name is always left out for it. If
+the mark has room in neither place, the host name is shortened and keeps the mark.
 
 A client or a session from an older build shows no mark.
 
