@@ -226,7 +226,9 @@ pub fn find_active_session(paths: &RuntimePaths) -> Result<ActiveSession, io::Er
 }
 /// A session that did not answer never competes with one that did. When none answered, those
 /// that are too busy still exist, so they are not reported as missing.
-fn select_active_session(sessions: Vec<(SessionName, Duration, SessionProbe)>) -> ActiveSession {
+pub fn select_active_session(
+    sessions: Vec<(SessionName, Duration, SessionProbe)>,
+) -> ActiveSession {
     let mut alive = Vec::new();
     let mut busy = Vec::new();
     for (name, _, status) in sessions {

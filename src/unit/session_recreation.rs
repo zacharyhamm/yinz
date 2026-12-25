@@ -1282,6 +1282,145 @@ fn remote_bootstrap_refuses_unresponsive_session_without_replacing_socket() {
     fs::remove_file(session.socket()).unwrap();
 }
 
+/// Runs `attach` with `create` beside sessions that never answer, and returns its output once the
+/// session it created shows its panes. `create` runs on a terminal when it attaches.
+fn create_beside_wedged_sessions(wedged: &[&str], create: &str, attaches: bool) -> String {
+    use std::{
+        io::Read,
+        os::unix::fs::{FileTypeExt, MetadataExt},
+    };
+    // The client opens the new session within a product deadline.
+    let session = Session::in_memory();
+    let directory = session.socket().parent().unwrap().to_owned();
+    let inode = |name: &&str| fs::metadata(directory.join(name)).unwrap().ino();
+    let _listeners: Vec<_> = wedged
+        .iter()
+        .map(|name| std::os::unix::net::UnixListener::bind(directory.join(name)).unwrap())
+        .collect();
+    let inodes: Vec<_> = wedged.iter().map(inode).collect();
+    let created = || {
+        fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_socket())
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .find(|name| !wedged.contains(&name.as_str()))
+    };
+    let has_panes = |name: &str| {
+        let output = session
+            .command()
+            .args(["--session", name, "action", "list-panes", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .is_ok_and(|panes| panes.as_array().is_some_and(|panes| !panes.is_empty()))
+    };
+
+    let mut command = session.command();
+    command.args(["attach", create]);
+    let (name, output) = if attaches {
+        let size = nix::pty::Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let pty = nix::pty::openpty(Some(&size), None).unwrap();
+        // The new server must not keep the terminal open after its client.
+        for fd in [&pty.master, &pty.slave] {
+            use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+            fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+        }
+        let slave = fs::File::from(pty.slave);
+        let mut master = fs::File::from(pty.master);
+        command
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        let mut client = command.spawn().unwrap();
+        // Release the parent's copies of the terminal so that the client's exit ends the capture.
+        drop(command);
+        let screen = yinz_test_support::Watched::new(Vec::new());
+        let captured = screen.clone();
+        let capture = std::thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(count) = master.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                captured.lock().extend_from_slice(&buffer[..count]);
+            }
+        });
+        // The directory is the only record of the new session's name; poll it.
+        let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+        let name = loop {
+            if let Some(name) = created().filter(|name| has_panes(name)) {
+                break name;
+            }
+            if std::time::Instant::now() >= deadline || client.try_wait().unwrap().is_some() {
+                // A client left waiting for input would hold up the fixture's cleanup.
+                let _ = client.kill();
+                client.wait().unwrap();
+                panic!(
+                    "no session was created: {}",
+                    String::from_utf8_lossy(&screen.lock())
+                );
+            }
+            std::thread::park_timeout(Duration::from_millis(50));
+        };
+        session.success(&["kill-session", &name]);
+        client.wait().unwrap();
+        capture.join().unwrap();
+        let output = String::from_utf8_lossy(&screen.lock()).into_owned();
+        (name, output)
+    } else {
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let name = created().expect("a new session");
+        assert!(has_panes(&name), "{name}");
+        session.success(&["kill-session", &name]);
+        (name, String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    eprintln!("created {name}: {output}");
+    assert_eq!(inodes, wedged.iter().map(inode).collect::<Vec<_>>());
+    for name in wedged {
+        fs::remove_file(directory.join(name)).unwrap();
+    }
+    output
+}
+
+/// A wedged server can stay for days. Neither one nor several of them may keep a person, or the
+/// shell auto-start that runs `attach -c`, from getting a session.
+#[test]
+fn attach_create_makes_a_session_when_the_only_one_never_answers() {
+    let output = create_beside_wedged_sessions(&["wedged"], "--create-background", false);
+    assert!(
+        output.contains("Session \"wedged\" exists but its server is not responding"),
+        "{output}"
+    );
+    assert!(
+        output.contains("Creating a new session instead."),
+        "{output}"
+    );
+}
+
+#[test]
+fn attach_create_on_a_terminal_makes_a_session_when_none_of_several_answers() {
+    let output = create_beside_wedged_sessions(&["wedged", "stalled"], "-c", true);
+    for name in ["wedged", "stalled"] {
+        assert!(
+            output.contains(&format!(
+                "Session {name:?} exists but its server is not responding"
+            )),
+            "{output}"
+        );
+    }
+    assert!(
+        !output.contains("UNRESPONSIVE"),
+        "a picker opened: {output}"
+    );
+}
+
 #[test]
 fn bootstrap_from_a_client_without_bootstrap_versioning_cannot_create_a_session() {
     let session = Session::new();

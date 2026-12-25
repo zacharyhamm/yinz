@@ -21,7 +21,7 @@ use {
     yinz_cli::sessions::denied_session_message, yinz_cli::sessions::generate_unique_session_name,
     yinz_cli::sessions::get_active_session, yinz_cli::sessions::no_active_session_message,
     yinz_cli::sessions::print_sessions, yinz_cli::sessions::print_sessions_with_index,
-    yinz_cli::sessions::session_listing_error_message,
+    yinz_cli::sessions::select_active_session, yinz_cli::sessions::session_listing_error_message,
     yinz_cli::sessions::undeliverable_kill_message,
     yinz_cli::sessions::unresponsive_session_message, yinz_cli::sessions::ActiveSession,
     yinz_cli::sessions::SessionListing, yinz_ipc::probe::SessionProbe,
@@ -646,6 +646,52 @@ fn ready_active_session(paths: &yinz_runtime::RuntimePaths, within: Duration) ->
     }
 }
 
+/// The active session for a command that creates one if there is none. While no session answers,
+/// this waits for the busy ones, so that none is created beside a session that is only slow. One
+/// that still does not answer `within` that time counts as none: it can stay wedged for days, and
+/// must not keep the person from getting a session.
+fn active_session_before_create(
+    paths: &yinz_runtime::RuntimePaths,
+    within: Duration,
+) -> ActiveSession {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let sessions = get_sessions_with_status(paths).unwrap_or_else(|error| {
+            eprintln!("Error occurred: {error:?}");
+            crate::remote_commands::exit(1);
+        });
+        let answered = sessions
+            .iter()
+            .any(|(_, _, status)| *status == SessionProbe::Alive);
+        let busy: Vec<_> = sessions
+            .iter()
+            .filter(|(_, _, status)| *status == SessionProbe::Unresponsive)
+            .map(|(name, _, _)| name.clone())
+            .collect();
+        if answered || busy.is_empty() {
+            return select_active_session(sessions);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            for name in busy {
+                eprintln!("{}", unresponsive_session_message(name.as_str()));
+            }
+            eprintln!("Creating a new session instead.");
+            return ActiveSession::None;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
+/// The active session for `attach` without a name.
+fn active_session_to_attach(paths: &yinz_runtime::RuntimePaths, create: bool) -> ActiveSession {
+    if create {
+        active_session_before_create(paths, ATTACH_READY_TIMEOUT)
+    } else {
+        ready_active_session(paths, ATTACH_READY_TIMEOUT)
+    }
+}
+
 /// Whether a session to attach to or watch exists. Exits if it cannot be used.
 fn attachable_session_exists(paths: &yinz_runtime::RuntimePaths, name: &SessionName) -> bool {
     ready_session_exists(paths, name, ATTACH_READY_TIMEOUT)
@@ -915,7 +961,7 @@ fn attach_with_session_name(
                 crate::remote_commands::exit(1);
             },
         },
-        None => match ready_active_session(paths, ATTACH_READY_TIMEOUT) {
+        None => match active_session_to_attach(paths, create) {
             ActiveSession::None if create => create_new_client(paths),
             ActiveSession::None => {
                 eprintln!("No active yinz sessions found.");

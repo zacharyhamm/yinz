@@ -783,6 +783,31 @@ fn commands_without_a_name_wait_for_the_only_session_when_it_is_busy() {
     }
 }
 
+#[test]
+fn attach_create_prefers_a_session_that_recovers_to_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let _wedged = Session::with_unresponsive_probes(dir.path(), "wedged", usize::MAX);
+    // Neither answers the first two sweeps, so only waiting for both finds this one.
+    let owner = Session::with_unresponsive_probes(dir.path(), "owner", 2);
+    let output = outside_command(dir.path())
+        .args(["attach", "--create"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stderr.contains("new session"), "{stderr}");
+    assert!(!stdout.contains("Please specify"), "{stdout}");
+    assert!(owner.probes.load(Ordering::SeqCst) >= 3, "{output:?}");
+    let sockets = std::fs::read_dir(owner.path.parent().unwrap())
+        .unwrap()
+        .filter(|entry| {
+            use std::os::unix::fs::FileTypeExt;
+            entry.as_ref().unwrap().file_type().unwrap().is_socket()
+        })
+        .count();
+    assert_eq!(sockets, 2, "{output:?}");
+}
+
 #[cfg(target_os = "linux")]
 #[path = "bubblewrap_cli.rs"]
 mod bubblewrap_cli;
